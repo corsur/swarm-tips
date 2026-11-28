@@ -12,3 +12,15 @@ services/mcp-server/.mcpregistry_*
 logs/
 tests/live/.worker-e2e-client.json
 scripts/season-*-proofs.json
+
+# Preventive secret & local agent config hygiene
+.claude/settings.local.json
+**/.claude/settings.local.json
+**/.mcpregistry_*_token
+**/.env
+**/.env.*
+!**/.env.example
+*recovery_codes*
+*.pem
+*.key
+

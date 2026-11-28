@@ -38,11 +38,17 @@ jobs:
     permissions:
       contents: read
       actions: read # gh run list in deploy-base-sha.sh
-    # `workflow_run` fires on failure and cancellation too. Without this, a red
-    # forge suite would still broadcast an upgrade.
+    # `workflow_run` fires on failure, cancellation, and fork `pull_request`
+    # runs whose head branch happens to be named `main`. Require `event == 'push'`
+    # on this exact repository's `main` branch and a green conclusion so an
+    # untrusted fork PR can never reach `head_sha` checkout or mainnet secrets,
+    # while preserving automatic mainnet upgrades on every push to `main`.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
       xchain_changed: ${{ steps.diff.outputs.xchain_changed }}
@@ -107,7 +113,14 @@ jobs:
     # Base Sepolia succeeded on the same commit -> upgrade the mainnet proxies,
     # Base first, then Ethereum (max-parallel 1, fail-fast).
     needs: [guard, upgrade]
-    if: github.ref == 'refs/heads/main' && needs.guard.outputs.changed == 'true' && needs.upgrade.result == 'success'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main')) &&
+      needs.guard.outputs.changed == 'true' &&
+      needs.upgrade.result == 'success'
     runs-on: ubuntu-latest
     environment: mainnet
     permissions:
@@ -217,7 +230,14 @@ jobs:
 
   upgrade-xchain-mainnet:
     needs: [guard, upgrade-xchain]
-    if: github.ref == 'refs/heads/main' && needs.guard.outputs.xchain_changed == 'true' && needs.upgrade-xchain.result == 'success'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main')) &&
+      needs.guard.outputs.xchain_changed == 'true' &&
+      needs.upgrade-xchain.result == 'success'
     runs-on: ubuntu-latest
     environment: mainnet
     permissions:
