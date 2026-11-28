@@ -1051,6 +1051,9 @@ async function runUnitTests(): Promise<void> {
     const syntheticPolicy: MainnetPolicyManifest = JSON.parse(
       JSON.stringify(mainnetPolicy)
     );
+    for (const polEntry of Object.values(syntheticPolicy.entries)) {
+      delete polEntry.signed_attestation;
+    }
     delete syntheticPolicy.entries[ns4Entry.name].redteam;
     assert.throws(
       () =>
