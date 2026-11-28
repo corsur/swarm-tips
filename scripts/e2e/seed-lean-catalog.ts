@@ -41,6 +41,17 @@ import {
 } from "@solana/web3.js";
 import { loadKeypair } from "./devnet-harness";
 import { LEAN_PROOF_PLATFORM } from "../../tests/harness/shillbot-steps";
+import {
+  LEAN_BOUNTY_POLICY_SIGNER_PUBKEY,
+  SignedPolicyAttestation,
+  verifySignedPolicyAttestation,
+} from "./lean-policy-attestation";
+
+export {
+  LEAN_BOUNTY_POLICY_SIGNER_PUBKEY,
+  SignedPolicyAttestation,
+  verifySignedPolicyAttestation,
+};
 
 const API_BASE = process.env.SHILLBOT_API ?? "https://api.shillbot.org";
 const ESCROW = new BN(2_000_000);
@@ -1074,6 +1085,7 @@ export interface MainnetPolicyEntry {
   literature_checked?: string;
   nonvacuous_witness?: string;
   redteam?: RedTeamAttestation | RedTeamAttestation[];
+  signed_attestation?: SignedPolicyAttestation;
   reason?: string;
 }
 
@@ -1160,6 +1172,16 @@ export function assertMainnetPolicyCoverage(
           `[MAINNET POLICY GUARD] open-problem '${entry.name}' nonvacuous_witness missing on disk: ${witnessAbs}`
         );
       }
+      if (pol.signed_attestation) {
+        const witnessSha = sha256Hex(fs.readFileSync(witnessAbs, "utf8"));
+        verifySignedPolicyAttestation(pol.signed_attestation, {
+          slug: entry.name,
+          status: pol.status,
+          statementSha256: actualSha,
+          nonvacuousSha256: witnessSha,
+          ignoreExpiry: true,
+        });
+      }
     } else if (pol.status === "novel-unpublished") {
       if (!pol.target_frontier?.trim() || !pol.novelty_rationale?.trim()) {
         throw new Error(
@@ -1177,10 +1199,25 @@ export function assertMainnetPolicyCoverage(
           `[MAINNET POLICY GUARD] novel-unpublished '${entry.name}' nonvacuous_witness missing on disk: ${witnessAbs}`
         );
       }
+      if (pol.signed_attestation) {
+        const witnessSha = sha256Hex(fs.readFileSync(witnessAbs, "utf8"));
+        verifySignedPolicyAttestation(pol.signed_attestation, {
+          slug: entry.name,
+          status: pol.status,
+          statementSha256: actualSha,
+          nonvacuousSha256: witnessSha,
+          ignoreExpiry: true,
+        });
+      }
     } else if (pol.status === "published-theorem") {
       if (!pol.reason?.trim()) {
         throw new Error(
           `[MAINNET POLICY GUARD] published-theorem '${entry.name}' must specify reason`
+        );
+      }
+      if (pol.signed_attestation) {
+        throw new Error(
+          `[MAINNET POLICY GUARD] published-theorem '${entry.name}' must never carry a signed_attestation`
         );
       }
     } else {
@@ -1220,11 +1257,14 @@ export function assertMainnetEntryAllowed(
   opts: {
     now?: Date;
     requireRedteam?: boolean;
+    requireSignedAttestation?: boolean;
+    pinnedSignerPubkey?: string;
     catalogDir?: string;
   } = {}
 ): MainnetPolicyEntry {
   const now = opts.now ?? new Date();
   const requireRedteam = opts.requireRedteam ?? true;
+  const requireSignedAttestation = opts.requireSignedAttestation ?? false;
   const catalogDir = opts.catalogDir ?? CATALOG_DIR;
 
   const pol = policy.entries[entry.name];
@@ -1310,9 +1350,8 @@ export function assertMainnetEntryAllowed(
       `[NON-VACUITY GUARD] Refusing to seed '${entry.name}' on mainnet: witness file not found at ${witnessAbs}.`
     );
   }
-  const witnessStripped = stripLeanComments(
-    fs.readFileSync(witnessAbs, "utf8")
-  );
+  const witnessRaw = fs.readFileSync(witnessAbs, "utf8");
+  const witnessStripped = stripLeanComments(witnessRaw);
   if (/\b(sorry|admit|axiom|unsafe|native_decide)\b/.test(witnessStripped)) {
     throw new Error(
       `[NON-VACUITY GUARD] Refusing to seed '${entry.name}' on mainnet: witness ${pol.nonvacuous_witness} contains forbidden token (sorry/admit/axiom/unsafe/native_decide).`
@@ -1354,6 +1393,23 @@ export function assertMainnetEntryAllowed(
         )}..., web_literature_checked=true, attacks=[cheat,disprove,prove], min_iterations=${minIters}, max_age=${maxRedteamDays}d). Run Antigravity lean-redteam / scripts/e2e/redteam-lean-statement.ts first.`
       );
     }
+  }
+
+  if (requireSignedAttestation || pol.signed_attestation) {
+    if (!pol.signed_attestation) {
+      throw new Error(
+        `[POLICY ATTESTATION GUARD] Refusing to seed '${entry.name}' on mainnet: missing CI-signed signed_attestation in mainnet-policy.json. Merge to 'main' and run GitHub Actions workflow '.github/workflows/sign-mainnet-lean-policy.yml' (slug=${entry.name}) to mint a signed Ed25519 attestation.`
+      );
+    }
+    const witnessSha = sha256Hex(witnessRaw);
+    verifySignedPolicyAttestation(pol.signed_attestation, {
+      slug: entry.name,
+      status: pol.status,
+      statementSha256: actualSha,
+      nonvacuousSha256: witnessSha,
+      now,
+      pinnedSignerPubkey: opts.pinnedSignerPubkey,
+    });
   }
 
   return pol;
@@ -3107,6 +3163,7 @@ async function main(): Promise<void> {
   const parsedNetwork = parseNetworkArg(process.argv, process.env);
   const isMainnet = parsedNetwork === "mainnet";
   const checkOnly = process.argv.includes("--check-only");
+  const requireSigned = process.argv.includes("--require-signed");
   const mathlibOnly = process.argv.includes("--mathlib-only");
   const runnerOnly = process.argv.includes("--runner-only");
   const isLadder = process.argv.includes("--ladder");
@@ -3212,6 +3269,7 @@ async function main(): Promise<void> {
     for (const entry of catalog) {
       const policyEntry = assertMainnetEntryAllowed(entry, mainnetPolicy, {
         requireRedteam: true,
+        requireSignedAttestation: !checkOnly || requireSigned,
       });
       assertNotPreviouslySettled(entry, settledIndex, registry);
       if (!runnerOnly) {
@@ -3365,6 +3423,15 @@ async function main(): Promise<void> {
     };
     if (resolvedDep?.moduleId) {
       campPayload.lean_dependencies = [resolvedDep.moduleId];
+    }
+    if (isMainnet) {
+      const policyEntry = mainnetPolicy.entries[entry.name];
+      if (!policyEntry?.signed_attestation) {
+        throw new Error(
+          `[POLICY ATTESTATION GUARD] Missing CI-signed signed_attestation for '${entry.name}'. Merge to 'main' and run '.github/workflows/sign-mainnet-lean-policy.yml' first.`
+        );
+      }
+      campPayload.policy_attestation = policyEntry.signed_attestation;
     }
     const camp = await api(
       "POST",

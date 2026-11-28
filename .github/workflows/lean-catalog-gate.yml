@@ -9,7 +9,10 @@ on:
       - "scripts/e2e/seed-lean-catalog.ts"
       - "scripts/e2e/test-lean-catalog-gate.ts"
       - "scripts/e2e/redteam-lean-statement.ts"
+      - "scripts/e2e/lean-policy-attestation.ts"
+      - "scripts/e2e/sign-mainnet-policy.ts"
       - ".github/workflows/lean-catalog-gate.yml"
+      - ".github/workflows/sign-mainnet-lean-policy.yml"
   push:
     branches: [main]
     paths:
@@ -19,7 +22,10 @@ on:
       - "scripts/e2e/seed-lean-catalog.ts"
       - "scripts/e2e/test-lean-catalog-gate.ts"
       - "scripts/e2e/redteam-lean-statement.ts"
+      - "scripts/e2e/lean-policy-attestation.ts"
+      - "scripts/e2e/sign-mainnet-policy.ts"
       - ".github/workflows/lean-catalog-gate.yml"
+      - ".github/workflows/sign-mainnet-lean-policy.yml"
   workflow_dispatch: {}
 
 concurrency:

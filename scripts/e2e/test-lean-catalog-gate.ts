@@ -55,6 +55,16 @@ import {
   compileRedTeamCandidate,
   extractLeanCodeBlock,
 } from "./redteam-lean-statement";
+import {
+  base58Decode,
+  base58Encode,
+  canonicalLeanPolicyAttestationMessage,
+  deriveEd25519PubkeyBase58FromSeedHex,
+  LEAN_BOUNTY_POLICY_SIGNER_PUBKEY,
+  signPolicyAttestationWithSeedHex,
+  verifySignedPolicyAttestation,
+} from "./lean-policy-attestation";
+import { signMainnetPolicyEntry } from "./sign-mainnet-policy";
 
 function mockJsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -1288,6 +1298,199 @@ async function runUnitTests(): Promise<void> {
   }
   console.log(
     "  [PASS] Mainnet Guardrails 1-4 (open-only/novel-unpublished lock, red-team attestation, non-vacuity check, settled-duplicate lock)"
+  );
+
+  // 10. Cryptographic CI-signed Mainnet Policy Attestation tests (Ed25519 + Rust cross-language parity)
+  {
+    // 10a. Pinned CI pubkey decodes to 32 bytes and round-trips cleanly through base58
+    const pinnedRaw = base58Decode(LEAN_BOUNTY_POLICY_SIGNER_PUBKEY);
+    assert.equal(pinnedRaw.length, 32);
+    assert.equal(base58Encode(pinnedRaw), LEAN_BOUNTY_POLICY_SIGNER_PUBKEY);
+    assert.deepEqual(
+      base58Decode(base58Encode(Buffer.from([0, 0, 1, 2, 255]))),
+      Buffer.from([0, 0, 1, 2, 255])
+    );
+
+    // 10b. Cross-language Ed25519 vector verified identically in Rust (`campaign_service.rs`)
+    const vectorSeedHex = "11".repeat(32);
+    const vectorStmt = "def statementProp : Prop := ∀ n : Nat, n = n\n";
+    const vectorStmtHash = sha256Hex(vectorStmt);
+    const vectorNonvacHash = sha256Hex("example : True := trivial\n");
+    const vectorAtt = signPolicyAttestationWithSeedHex(
+      {
+        schema: "swarm.mainnet-lean-policy-attestation/v1",
+        slug: "cross-lang-vector",
+        status: "open-problem",
+        statement_sha256: vectorStmtHash,
+        nonvacuous_sha256: vectorNonvacHash,
+        literature_checked: "2026-11-28",
+        redteam_provider: "antigravity",
+        redteam_tested_at: "2026-11-28T10:00:00Z",
+        web_literature_checked: true,
+        issued_at: 1795867140,
+        expires_at: 1798459140,
+      },
+      vectorSeedHex
+    );
+    assert.equal(
+      vectorAtt.signer_pubkey,
+      "F25s3DdjXdCxYBhh2z8FBusVEMT4b9bGNFVKJi3wFoF4"
+    );
+    assert.equal(
+      vectorAtt.signature,
+      "4FXiHn7Yzgyv4NKnHCGwKqtJzu1ubJHCPJsCL7DSxWDwzPJ12oiK6cpKfcnKMPiTxq7geQ7ZB6V79X4WQWTeUxHk"
+    );
+    assert.equal(
+      canonicalLeanPolicyAttestationMessage(vectorAtt),
+      [
+        "swarm:mainnet-lean-policy:v1",
+        "slug:cross-lang-vector",
+        "status:open-problem",
+        `statement_sha256:${vectorStmtHash}`,
+        `nonvacuous_sha256:${vectorNonvacHash}`,
+        "literature_checked:2026-11-28",
+        "redteam_provider:antigravity",
+        "redteam_tested_at:2026-11-28T10:00:00Z",
+        "web_literature_checked:true",
+        "issued_at:1795867140",
+        "expires_at:1798459140",
+      ].join("\n")
+    );
+    verifySignedPolicyAttestation(vectorAtt, {
+      slug: "cross-lang-vector",
+      status: "open-problem",
+      statementSha256: vectorStmtHash,
+      nonvacuousSha256: vectorNonvacHash,
+      now: new Date("2026-11-28T12:00:00Z"),
+      pinnedSignerPubkey: vectorAtt.signer_pubkey,
+    });
+
+    // 10c. Full signMainnetPolicyEntry + assertMainnetEntryAllowed roundtrip & tamper/bypass rejections
+    const testSeedHex = "22".repeat(32);
+    const testPubkey = deriveEd25519PubkeyBase58FromSeedHex(testSeedHex);
+    const rogueSeedHex = "33".repeat(32);
+    const ns4Entry = loadCatalog(false).find(
+      (e) =>
+        e.name === "chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium"
+    )!;
+    const realPolicy = loadMainnetPolicy();
+    const fixedNow = new Date("2026-11-28T12:00:00Z");
+
+    // Unsigned entry rejected when requireSignedAttestation=true
+    const unsignedPolicy: MainnetPolicyManifest = {
+      ...realPolicy,
+      entries: {
+        ...realPolicy.entries,
+        [ns4Entry.name]: {
+          ...realPolicy.entries[ns4Entry.name],
+          signed_attestation: undefined,
+        },
+      },
+    };
+    assert.throws(
+      () =>
+        assertMainnetEntryAllowed(ns4Entry, unsignedPolicy, {
+          now: fixedNow,
+          requireRedteam: true,
+          requireSignedAttestation: true,
+          pinnedSignerPubkey: testPubkey,
+        }),
+      /\[POLICY ATTESTATION GUARD\].*missing CI-signed signed_attestation/
+    );
+
+    // Sign with matching seed & verify acceptance
+    const signedAtt = signMainnetPolicyEntry(
+      ns4Entry,
+      unsignedPolicy,
+      testSeedHex,
+      {
+        now: fixedNow,
+        ttlDays: 30,
+        pinnedSignerPubkey: testPubkey,
+      }
+    );
+    const signedPolicy: MainnetPolicyManifest = {
+      ...unsignedPolicy,
+      entries: {
+        ...unsignedPolicy.entries,
+        [ns4Entry.name]: {
+          ...unsignedPolicy.entries[ns4Entry.name],
+          signed_attestation: signedAtt,
+        },
+      },
+    };
+    assertMainnetEntryAllowed(ns4Entry, signedPolicy, {
+      now: fixedNow,
+      requireRedteam: true,
+      requireSignedAttestation: true,
+      pinnedSignerPubkey: testPubkey,
+    });
+
+    // Wrong signer pubkey rejected
+    assert.throws(
+      () =>
+        assertMainnetEntryAllowed(ns4Entry, signedPolicy, {
+          now: fixedNow,
+          requireRedteam: true,
+          requireSignedAttestation: true,
+          pinnedSignerPubkey:
+            deriveEd25519PubkeyBase58FromSeedHex(rogueSeedHex),
+        }),
+      /\[POLICY ATTESTATION GUARD\].*does not match pinned CI signer/
+    );
+
+    // Expired attestation rejected
+    assert.throws(
+      () =>
+        assertMainnetEntryAllowed(ns4Entry, signedPolicy, {
+          now: new Date(fixedNow.getTime() + 31 * 24 * 60 * 60 * 1000),
+          requireRedteam: true,
+          requireSignedAttestation: true,
+          pinnedSignerPubkey: testPubkey,
+        }),
+      /stale|expired/i
+    );
+
+    // Tampered signature rejected
+    const forgedPolicy: MainnetPolicyManifest = {
+      ...signedPolicy,
+      entries: {
+        ...signedPolicy.entries,
+        [ns4Entry.name]: {
+          ...signedPolicy.entries[ns4Entry.name],
+          signed_attestation: {
+            ...signedAtt,
+            signature: vectorAtt.signature,
+          },
+        },
+      },
+    };
+    assert.throws(
+      () =>
+        assertMainnetEntryAllowed(ns4Entry, forgedPolicy, {
+          now: fixedNow,
+          requireRedteam: true,
+          requireSignedAttestation: true,
+          pinnedSignerPubkey: testPubkey,
+        }),
+      /\[POLICY ATTESTATION GUARD\].*invalid Ed25519 signature/
+    );
+
+    // Signer refuses to sign a published-theorem entry
+    const publishedEntry = loadCatalog(false).find(
+      (e) => e.name === "chain-bsd-1-weierstrass-bijection"
+    )!;
+    assert.throws(
+      () =>
+        signMainnetPolicyEntry(publishedEntry, realPolicy, testSeedHex, {
+          now: fixedNow,
+          pinnedSignerPubkey: testPubkey,
+        }),
+      /\[MAINNET POLICY GUARD\].*published-theorem/
+    );
+  }
+  console.log(
+    "  [PASS] Cryptographic CI-signed Mainnet Policy Attestation (base58, Rust cross-language Ed25519 vector, signing, tamper/expiry/rogue rejections)"
   );
   console.log("=== All offline unit tests PASSED ===\n");
 }

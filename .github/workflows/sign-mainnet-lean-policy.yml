@@ -1,0 +1,128 @@
+name: Sign Mainnet Lean Policy
+
+on:
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: "Catalog slug in tests/fixtures/lean/catalog/open/<slug>.lean (must be open-problem or novel-unpublished)"
+        required: true
+        type: string
+      ttl_days:
+        description: "Attestation validity in days (1..30)"
+        required: false
+        default: "30"
+        type: string
+      commit_to_main:
+        description: "Commit the signed attestation into tests/fixtures/lean/catalog/mainnet-policy.json on main"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: sign-mainnet-lean-policy
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sign-policy-attestation:
+    name: Verify Guardrails & Mint Signed Mainnet Policy Attestation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce refs/heads/main & validate inputs
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          SLUG: ${{ inputs.slug }}
+          TTL_DAYS: ${{ inputs.ttl_days }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Refusing to sign Mainnet policy attestation from '${GITHUB_REF}'; signing is strictly restricted to refs/heads/main."
+            exit 1
+          fi
+          if ! [[ "${SLUG}" =~ ^[a-z0-9_-]{1,128}$ ]]; then
+            echo "::error::Invalid slug '${SLUG}' (must match ^[a-z0-9_-]{1,128}$)"
+            exit 1
+          fi
+          if ! [[ "${TTL_DAYS}" =~ ^([1-9]|[12][0-9]|30)$ ]]; then
+            echo "::error::Invalid ttl_days '${TTL_DAYS}' (must be an integer in 1..30)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @swarm-tips/client build
+
+      - name: Install pinned Lean environment
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: proofs/SwarmProofs
+          build: false
+          test: false
+
+      - name: Fetch Mathlib cache and build SwarmProofs
+        working-directory: proofs/SwarmProofs
+        run: lake exe cache get && lake build SwarmProofs
+
+      - name: Run offline catalog & policy unit tests
+        run: npx tsx scripts/e2e/test-lean-catalog-gate.ts --unit-only
+
+      - name: Verify full-Mathlib search & non-vacuity gate on target slug
+        env:
+          SLUG: ${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          npx tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${SLUG}"
+
+      - name: Mint Ed25519 signed Mainnet policy attestation
+        env:
+          SLUG: ${{ inputs.slug }}
+          TTL_DAYS: ${{ inputs.ttl_days }}
+          COMMIT_TO_MAIN: ${{ inputs.commit_to_main }}
+          LEAN_BOUNTY_POLICY_SIGNER_KEY: ${{ secrets.LEAN_BOUNTY_POLICY_SIGNER_KEY }}
+        run: |
+          set -euo pipefail
+          WRITE_FLAG=""
+          if [ "${COMMIT_TO_MAIN}" = "true" ]; then
+            WRITE_FLAG="--write"
+          fi
+          npx tsx scripts/e2e/sign-mainnet-policy.ts \
+            --task="${SLUG}" \
+            --ttl-days="${TTL_DAYS}" \
+            --out=/tmp/signed-attestation.json \
+            ${WRITE_FLAG}
+
+      - name: Upload signed attestation artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: signed-mainnet-lean-policy-${{ inputs.slug }}-${{ github.run_id }}
+          path: /tmp/signed-attestation.json
+          retention-days: 30
+
+      - name: Format, re-verify, and commit updated mainnet-policy.json to main
+        if: ${{ inputs.commit_to_main }}
+        env:
+          SLUG: ${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          pnpm exec prettier --write tests/fixtures/lean/catalog/mainnet-policy.json
+          npx tsx scripts/e2e/test-lean-catalog-gate.ts --unit-only
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tests/fixtures/lean/catalog/mainnet-policy.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(lean-policy): sign Mainnet attestation for ${SLUG}"
+          git push origin HEAD:main
