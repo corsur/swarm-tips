@@ -96,7 +96,22 @@
           "web_literature_checked": true,
           "notes": "22 Lean 4.33 compiler runs across 5 suites: formally proved non-vacuous shear-wave solution with two-sided HasDerivAt, exact energy dissipation dE/dt=-2*nu*Omega, non-trivial Leray projection, positive 3D vortex stretching dOmega/dt=2-12*nu>0, and inter-shell cascade from boxModes 1 to boxModes 2. Verified unforced 3D periodic Navier-Stokes remains open (Nov 28, 2026). 0 breaches."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium",
+        "status": "open-problem",
+        "statement_sha256": "09e0a46414d96dd3b9b7391897cd9346c81b14b38859f0e92aafe0854b4f62ac",
+        "nonvacuous_sha256": "56882e8adda3a658e8dcc8cb5f5a3d8ce9cd0dc2f767e9e6c77328655b85184e",
+        "literature_checked": "2026-11-28",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-11-28T10:10:11.870Z",
+        "web_literature_checked": true,
+        "issued_at": 1795884516,
+        "expires_at": 1798476516,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "qYsEFWdHsR6FsSY5r5WNMtzjbs1aBMYxaQrfoK98XndoxXrUUdfpfB2FhJJLPgB5dHQD4qg53Vqmb34Jt4pCysK"
+      }
     },
     "chain-pnp-circuit-1-de-morgan-parity-lower-bound": {
       "status": "published-theorem",
