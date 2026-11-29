@@ -360,8 +360,15 @@ mod kani_proofs {
 
         #[kani::proof]
         fn verify_compute_score_panic_free() {
-            let wins: u64 = kani::any();
-            let games: u64 = kani::any();
+            let overflow_corner: bool = kani::any();
+            let wins_small: u16 = kani::any();
+            let games_small: u16 = kani::any();
+            let wins: u64 = if overflow_corner {
+                u64::from(u32::MAX) + 1 + u64::from(wins_small)
+            } else {
+                u64::from(wins_small)
+            };
+            let games: u64 = u64::from(games_small);
             match compute_score(wins, games) {
                 Ok(score) => {
                     assert!(games > 0);

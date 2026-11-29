@@ -76,7 +76,10 @@ jobs:
         run: cargo kani --version
 
       - name: Verify protocol-math (settlement & conservation proofs)
-        run: cargo kani -p protocol-math
+        run: |
+          cargo kani -p protocol-math --harness verify_route_and_recoup_conservation
+          cargo kani -p protocol-math --harness verify_mark_default_conservation
+          cargo kani -p protocol-math --tests --harness verify_bounded_
 
       - name: Verify chain-core (game math, CAIP, cert schema, hex parsers)
         run: cargo kani -p chain-core

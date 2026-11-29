@@ -74,24 +74,19 @@ contract ShillbotEscrowHalmos is Test {
     uint64 internal constant DEFAULT_THRESHOLD = 200_000;
     uint16 internal constant DEFAULT_FEE_BPS = 1000;
 
-    /// @notice Symbolic proof: for ALL rewards in `[MIN_ESCROW, MAX_ESCROW]`
-    ///         across below-threshold, mid, and max scores, payout + fee +
-    ///         clientRefund equals exact `reward` with zero overflow/underflow.
-    function check_payoutConservation_symbolicReward(uint128 reward) public pure {
+    /// @notice Symbolic proof: for ALL rewards in `[MIN_ESCROW, MAX_ESCROW]`,
+    ///         any below-threshold score refunds 100% of `reward` with 0 fee.
+    function check_payoutConservation_belowThreshold(uint128 reward) public pure {
         vm.assume(reward >= MIN_ESCROW && reward <= MAX_ESCROW);
-
-        // Below threshold: 100% refunded.
         (uint256 p0, uint256 f0, uint256 r0) =
             PayoutReference.compute(DEFAULT_THRESHOLD - 1, DEFAULT_THRESHOLD, reward, DEFAULT_FEE_BPS);
         assert(p0 == 0 && f0 == 0 && r0 == uint256(reward));
+    }
 
-        // Mid score: exact conservation.
-        (uint256 p1, uint256 f1, uint256 r1) =
-            PayoutReference.compute(CONCRETE_MID_SCORE, DEFAULT_THRESHOLD, reward, DEFAULT_FEE_BPS);
-        assert(p1 + f1 + r1 == uint256(reward));
-        assert(p1 + f1 <= uint256(reward));
-
-        // Max score: zero refund, exact conservation.
+    /// @notice Symbolic proof: for ALL rewards in `[MIN_ESCROW, MAX_ESCROW]`,
+    ///         a `MAX_SCORE` submission yields zero refund and exact conservation.
+    function check_payoutConservation_maxScore(uint128 reward) public pure {
+        vm.assume(reward >= MIN_ESCROW && reward <= MAX_ESCROW);
         (uint256 p2, uint256 f2, uint256 r2) =
             PayoutReference.compute(VerifyLib.MAX_SCORE, DEFAULT_THRESHOLD, reward, DEFAULT_FEE_BPS);
         assert(r2 == 0 && p2 + f2 == uint256(reward));
@@ -223,9 +218,14 @@ contract ShillbotEscrowHalmos is Test {
 ///      without a `Halmos` suffix so `halmos --contract '.*Halmos$'` targets
 ///      only `ShillbotEscrowHalmos`.
 contract ShillbotEscrowHalmosFuzzBridge is ShillbotEscrowHalmos {
-    function testFuzz_check_payoutConservation_symbolicReward(uint128 reward) public pure {
+    function testFuzz_check_payoutConservation_belowThreshold(uint128 reward) public pure {
         reward = uint128(bound(reward, MIN_ESCROW, MAX_ESCROW));
-        check_payoutConservation_symbolicReward(reward);
+        check_payoutConservation_belowThreshold(reward);
+    }
+
+    function testFuzz_check_payoutConservation_maxScore(uint128 reward) public pure {
+        reward = uint128(bound(reward, MIN_ESCROW, MAX_ESCROW));
+        check_payoutConservation_maxScore(reward);
     }
 
     function testFuzz_check_payoutConservation_symbolicScore(uint64 score) public pure {

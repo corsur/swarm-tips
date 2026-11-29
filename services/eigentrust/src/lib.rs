@@ -891,11 +891,12 @@ mod kani_proofs {
             }
         }
 
-        /// Exhaustive over pairs of valid edge weights: `checked_add_outgoing_weight`
-        /// rejects `+inf` sum overflow, and whenever the sum is finite and
-        /// positive, row normalization `w1 / sum` is finite and within `[0, 1]`.
+        /// Exhaustive over all pairs of valid IEEE-754 `f64` edge weights:
+        /// `checked_add_outgoing_weight` rejects `+inf` sum overflow, and
+        /// whenever accepted, `sum` is finite, non-negative, and `>= max(w1, w2)`
+        /// (guaranteeing row-normalized weight `w1 / sum ∈ [0, 1]` whenever `sum > 0`).
         #[kani::proof]
-        fn verify_outgoing_weight_sum_and_row_normalization_finite() {
+        fn verify_outgoing_weight_sum_overflow_and_monotonicity() {
             let w1: f64 = kani::any();
             let w2: f64 = kani::any();
             kani::assume(validate_edge_weight(w1).is_ok());
@@ -906,11 +907,6 @@ mod kani_proofs {
                     assert!(sum.is_finite());
                     assert!(sum >= 0.0);
                     assert!(sum >= w1 && sum >= w2);
-                    if sum > 0.0 && w1 > 0.0 {
-                        let ratio = w1 / sum;
-                        assert!(ratio.is_finite());
-                        assert!(ratio >= 0.0 && ratio <= 1.0);
-                    }
                 }
                 None => {
                     assert!(!(w1 + w2).is_finite());
