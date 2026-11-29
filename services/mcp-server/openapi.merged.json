@@ -1587,7 +1587,7 @@
           {
             "name": "network",
             "in": "path",
-            "description": "`mainnet` or `devnet`. Optional — defaults to mainnet.",
+            "description": "`mainnet` or `devnet`. Optional \u2014 defaults to mainnet.",
             "required": true,
             "schema": {
               "type": [
@@ -2037,7 +2037,7 @@
           {
             "name": "wallet",
             "in": "path",
-            "description": "Chain-native wallet. Still used by evmgame/status (self-mitigating: the\npoll key is an ephemeral session address) and xqueue/gameplay (post-match).\nNOT used by xqueue/status any more — that path leaked and now requires a\nhandle.",
+            "description": "Chain-native wallet. Still used by evmgame/status (self-mitigating: the\npoll key is an ephemeral session address) and xqueue/gameplay (post-match).\nNOT used by xqueue/status any more \u2014 that path leaked and now requires a\nhandle.",
             "required": true,
             "schema": {
               "type": "string"
@@ -3531,7 +3531,7 @@
           {
             "name": "wallet",
             "in": "path",
-            "description": "Chain-native wallet. Still used by evmgame/status (self-mitigating: the\npoll key is an ephemeral session address) and xqueue/gameplay (post-match).\nNOT used by xqueue/status any more — that path leaked and now requires a\nhandle.",
+            "description": "Chain-native wallet. Still used by evmgame/status (self-mitigating: the\npoll key is an ephemeral session address) and xqueue/gameplay (post-match).\nNOT used by xqueue/status any more \u2014 that path leaked and now requires a\nhandle.",
             "required": true,
             "schema": {
               "type": "string"
@@ -3756,7 +3756,7 @@
           {
             "name": "wallet",
             "in": "path",
-            "description": "Chain-native wallet. Still used by evmgame/status (self-mitigating: the\npoll key is an ephemeral session address) and xqueue/gameplay (post-match).\nNOT used by xqueue/status any more — that path leaked and now requires a\nhandle.",
+            "description": "Chain-native wallet. Still used by evmgame/status (self-mitigating: the\npoll key is an ephemeral session address) and xqueue/gameplay (post-match).\nNOT used by xqueue/status any more \u2014 that path leaked and now requires a\nhandle.",
             "required": true,
             "schema": {
               "type": "string"
@@ -4911,6 +4911,88 @@
           "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
         }
       ]
+    },
+    "/tasks/{task_id}/sub-bounties": {
+      "get": {
+        "tags": [
+          "Shillbot"
+        ],
+        "summary": "List child Lean 4 sub-bounties linked to a parent task",
+        "operationId": "shillbot_list_sub_bounties",
+        "servers": [
+          {
+            "url": "https://api.shillbot.org"
+          }
+        ],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Linked child sub-bounties"
+          }
+        }
+      }
+    },
+    "/agents/specialists": {
+      "get": {
+        "tags": [
+          "Shillbot"
+        ],
+        "summary": "List proven Mainnet Lean 4 specialists derived from settled proofs",
+        "operationId": "shillbot_find_specialists",
+        "servers": [
+          {
+            "url": "https://api.shillbot.org"
+          }
+        ],
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "min_proofs",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Proven Mainnet specialists"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5070,10 +5152,10 @@
         "type": "object"
       },
       "AttestationResponse": {
-        "description": "VOW v1 — VOW — Verifiable On-chain Work wire format (see\n`swarm-tips-repo/docs/specs/vow-v1.md`).\n\nReturned by `GET /tasks/{id}/attestation`. A portable, structured\nattestation that off-chain verifiers (the `@swarm-tips/client/vow`\nTypeScript and Python reference implementations) consume to confirm an agent\ncompleted a task and earned a composite score, without trusting this\norchestrator. The on-chain account (referenced by `account` +\n`account_kind` + `network`) is the source of truth — the verifier\nre-reads it to confirm. Numbers that can exceed 2^53-1 (`task_id`,\n`composite_score`, `score_max`) are emitted as decimal STRINGS.",
+        "description": "VOW v1 \u2014 VOW \u2014 Verifiable On-chain Work wire format (see\n`swarm-tips-repo/docs/specs/vow-v1.md`).\n\nReturned by `GET /tasks/{id}/attestation`. A portable, structured\nattestation that off-chain verifiers (the `@swarm-tips/client/vow`\nTypeScript and Python reference implementations) consume to confirm an agent\ncompleted a task and earned a composite score, without trusting this\norchestrator. The on-chain account (referenced by `account` +\n`account_kind` + `network`) is the source of truth \u2014 the verifier\nre-reads it to confirm. Numbers that can exceed 2^53-1 (`task_id`,\n`composite_score`, `score_max`) are emitted as decimal STRINGS.",
         "properties": {
           "account": {
-            "description": "Base58 address of the on-chain account holding the verification result\n(v1 — renamed from `task_pda`). The verifier re-reads it from `network`.",
+            "description": "Base58 address of the on-chain account holding the verification result\n(v1 \u2014 renamed from `task_pda`). The verifier re-reads it from `network`.",
             "type": "string"
           },
           "account_kind": {
@@ -5087,7 +5169,7 @@
             "type": "string"
           },
           "composite_score": {
-            "description": "Decimal string of the fixed-point composite score (v1 — string).",
+            "description": "Decimal string of the fixed-point composite score (v1 \u2014 string).",
             "type": "string"
           },
           "content_hash": {
@@ -5106,7 +5188,7 @@
             "type": "string"
           },
           "oracle_feed": {
-            "description": "Base58 pubkey of the oracle feed account, or `null` if verification does\nnot depend on a separate oracle-feed account (v1 — renamed from\n`switchboard_feed`, now nullable). Always emitted.",
+            "description": "Base58 pubkey of the oracle feed account, or `null` if verification does\nnot depend on a separate oracle-feed account (v1 \u2014 renamed from\n`switchboard_feed`, now nullable). Always emitted.",
             "type": [
               "string",
               "null"
@@ -5119,11 +5201,11 @@
             "type": "integer"
           },
           "program_id": {
-            "description": "Shillbot program ID — re-reading the account requires this to verify\nownership.",
+            "description": "Shillbot program ID \u2014 re-reading the account requires this to verify\nownership.",
             "type": "string"
           },
           "score_max": {
-            "description": "Decimal string of the score's maximum value (v1 — string).",
+            "description": "Decimal string of the score's maximum value (v1 \u2014 string).",
             "type": "string"
           },
           "state": {
@@ -5131,7 +5213,7 @@
             "type": "string"
           },
           "task_id": {
-            "description": "Decimal string of the on-chain u64 (v1 — string, not number, to avoid\nJS precision loss above 2^53-1).",
+            "description": "Decimal string of the on-chain u64 (v1 \u2014 string, not number, to avoid\nJS precision loss above 2^53-1).",
             "type": "string"
           },
           "verification_hash": {
@@ -5143,7 +5225,7 @@
             "type": "string"
           },
           "verifier_instructions": {
-            "description": "Plain-English instructions for a human reading the JSON. Verifiers MUST\nNOT base verification on this field (v1 — optional).",
+            "description": "Plain-English instructions for a human reading the JSON. Verifiers MUST\nNOT base verification on this field (v1 \u2014 optional).",
             "type": [
               "string",
               "null"
@@ -5710,7 +5792,7 @@
             ]
           },
           "lean_policy": {
-            "description": "LeanProof only: verification policy version — 1 self-contained (default)\nor 2 mathlib. Selects which policy the tasks are attested under.",
+            "description": "LeanProof only: verification policy version \u2014 1 self-contained (default)\nor 2 mathlib. Selects which policy the tasks are attested under.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -5887,7 +5969,7 @@
             "type": "boolean"
           },
           "player_wallet": {
-            "description": "The `0x` ON-CHAIN player (wallet-as-player) recorded as game.player1/2 —\nthe browser's MetaMask wallet. Absent for a direct agent → defaults to\n`wallet` (agent stakes as itself, the session-key-as-player legacy path).",
+            "description": "The `0x` ON-CHAIN player (wallet-as-player) recorded as game.player1/2 \u2014\nthe browser's MetaMask wallet. Absent for a direct agent \u2192 defaults to\n`wallet` (agent stakes as itself, the session-key-as-player legacy path).",
             "type": [
               "string",
               "null"
@@ -5899,7 +5981,7 @@
             "type": "integer"
           },
           "wallet": {
-            "description": "The joining player's `0x` ENQUEUE/relay address — the session key for a\nbrowser (so it silently auths the WS chat relay), or the agent's own wallet.",
+            "description": "The joining player's `0x` ENQUEUE/relay address \u2014 the session key for a\nbrowser (so it silently auths the WS chat relay), or the agent's own wallet.",
             "type": "string"
           }
         },
@@ -6066,7 +6148,7 @@
             ]
           },
           "first_committer": {
-            "description": "Player who committed first, in the on-chain encoding: 1 = P1, 2 = P2\n(255 is the pre-commit sentinel and is never posted here). NOT 0-indexed —\nreading it as such caused the 2026-05-09 production bug documented below.",
+            "description": "Player who committed first, in the on-chain encoding: 1 = P1, 2 = P2\n(255 is the pre-commit sentinel and is never posted here). NOT 0-indexed \u2014\nreading it as such caused the 2026-05-09 production bug documented below.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -6448,7 +6530,7 @@
             "type": "integer"
           },
           "score": {
-            "description": "wins² / games (integer) — mirrors the on-chain `PlayerProfile::compute_score`.",
+            "description": "wins\u00b2 / games (integer) \u2014 mirrors the on-chain `PlayerProfile::compute_score`.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -6859,7 +6941,7 @@
       "SessionAuthRequest": {
         "properties": {
           "nonce": {
-            "description": "The nonce from `/auth/challenge`, which the funding transaction must\nalso carry as an SPL-Memo. Without this binding the endpoint accepted\nany public transaction of the claimed wallet — see verify_tx_carries_nonce.",
+            "description": "The nonce from `/auth/challenge`, which the funding transaction must\nalso carry as an SPL-Memo. Without this binding the endpoint accepted\nany public transaction of the claimed wallet \u2014 see verify_tx_carries_nonce.",
             "type": "string"
           },
           "tx_signature": {
@@ -7129,7 +7211,7 @@
             "type": "string"
           },
           "check_detail": {
-            "description": "Attester verdict detail for LeanProof tasks — surfaces WHY a proof\nfailed (or was rejected) so the UI can show it instead of a bare\n\"below threshold\" / \"not scored yet\". `None` for oracle platforms.",
+            "description": "Attester verdict detail for LeanProof tasks \u2014 surfaces WHY a proof\nfailed (or was rejected) so the UI can show it instead of a bare\n\"below threshold\" / \"not scored yet\". `None` for oracle platforms.",
             "type": [
               "string",
               "null"
@@ -7647,7 +7729,7 @@
       "TransactionResponse": {
         "properties": {
           "evm_call": {
-            "description": "Unsigned EVM call (present for eip155 tasks instead of `transaction`).\nShape: `{ to, data, value_wei, chain, instructions }` — the agent wraps\nit in an EIP-1559 tx, signs, and submits. Non-custodial: the server\nnever signs or holds a key."
+            "description": "Unsigned EVM call (present for eip155 tasks instead of `transaction`).\nShape: `{ to, data, value_wei, chain, instructions }` \u2014 the agent wraps\nit in an EIP-1559 tx, signs, and submits. Non-custodial: the server\nnever signs or holds a key."
           },
           "message": {
             "type": "string"
@@ -7905,7 +7987,7 @@
       "XQueueBuildSolFundRequest": {
         "properties": {
           "handle": {
-            "description": "Secret poll-handle minted at /join. Required — the public wallet is no\nlonger accepted (any `wallet` a client still sends is ignored).",
+            "description": "Secret poll-handle minted at /join. Required \u2014 the public wallet is no\nlonger accepted (any `wallet` a client still sends is ignored).",
             "type": "string"
           }
         },
@@ -7966,7 +8048,7 @@
       "XQueueOutcomeCosignRequest": {
         "properties": {
           "handle": {
-            "description": "Secret poll-handle minted at /join. Required — the public wallet is no\nlonger accepted (any `wallet` a client still sends is ignored).",
+            "description": "Secret poll-handle minted at /join. Required \u2014 the public wallet is no\nlonger accepted (any `wallet` a client still sends is ignored).",
             "type": "string"
           }
         },
@@ -7979,7 +8061,7 @@
             "type": "string"
           },
           "wallet": {
-            "description": "Chain-native wallet. Still used by evmgame/status (self-mitigating: the\npoll key is an ephemeral session address) and xqueue/gameplay (post-match).\nNOT used by xqueue/status any more — that path leaked and now requires a\nhandle.",
+            "description": "Chain-native wallet. Still used by evmgame/status (self-mitigating: the\npoll key is an ephemeral session address) and xqueue/gameplay (post-match).\nNOT used by xqueue/status any more \u2014 that path leaked and now requires a\nhandle.",
             "type": "string"
           }
         },

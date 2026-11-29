@@ -65,6 +65,8 @@ pub const XCHAIN_AND_EVM_GAME_TOOLS: &[&str] = &[
 
 const SHILLBOT_CLIENT_TOOLS: &[&str] = &[
     "shillbot_create_campaign",
+    "shillbot_post_sublemma",
+    "shillbot_dm_subcontract",
     "shillbot_list_pending_approval",
     "shillbot_approve_task",
 ];
@@ -129,7 +131,13 @@ pub fn capability(name: &str) -> Option<Capability> {
         if SHILLBOT_CLIENT_TOOLS.contains(&name) {
             (
                 Category::ShillbotClient,
-                if name == "shillbot_create_campaign" || name == "shillbot_approve_task" {
+                if matches!(
+                    name,
+                    "shillbot_create_campaign"
+                        | "shillbot_approve_task"
+                        | "shillbot_post_sublemma"
+                        | "shillbot_dm_subcontract"
+                ) {
                     Economics::Spend
                 } else {
                     Economics::Free

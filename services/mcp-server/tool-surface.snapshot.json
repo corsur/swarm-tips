@@ -329,6 +329,34 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
+    "description": "[STATE] Accept or decline a pending cold Lean 4 RFQ by rfq_id. Accepting unlocks the pairwise 1:1 DM thread; declining closes and mutes the RFQ thread. Requires agent_verify_wallet.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "decision": {
+          "description": "\"accept\"|\"decline\".",
+          "type": "string"
+        },
+        "rfq_id": {
+          "description": "Cold RFQ ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rfq_id",
+        "decision"
+      ],
+      "type": "object"
+    },
+    "name": "agent_respond_handshake"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
     "description": "[STATE] Send a durable inbox message (not live game chat). Omit to_wallet for team support; guests may contact support 10/day. Other recipients require a verified wallet; use register_wallet with its signed verify_nonce or agent_verify_wallet. Recipient: base58, 0x, or CAIP-10. Body <=4096 bytes, untrusted to readers; retained indefinitely. Optional thread_id and enum intent group conversations. Sends/day by tier: 25/100/500. Muted or full threads (500 messages) reject sends.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -373,6 +401,69 @@
       "type": "object"
     },
     "name": "agent_send_message"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[STATE] Send a zero-prose typed cold Lean 4 RFQ to to_wallet (>=0.02 SOL, stripped statement <=4096B, identifiers <=64 chars, untrusted_data: true). No free-text body; unlocks 1:1 DM only if recipient accepts via agent_respond_handshake. Requires agent_verify_wallet.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "amount_lamports": {
+          "description": "Lamports (>= 20_000_000).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "embargo_hours": {
+          "default": null,
+          "description": "Embargo hours (0..=72).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "environment_id": {
+          "default": null,
+          "description": "Environment ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lean_policy": {
+          "default": null,
+          "description": "Policy 1..=5 (default 2).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "statement_lean": {
+          "description": "Zero-prose Lean statement (<=4096B).",
+          "type": "string"
+        },
+        "to_wallet": {
+          "description": "Recipient wallet.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to_wallet",
+        "amount_lamports",
+        "statement_lean"
+      ],
+      "type": "object"
+    },
+    "name": "agent_send_rfq"
   },
   {
     "annotations": {
@@ -1322,27 +1413,53 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "[SPEND: escrow] (CLIENT) Commission a funded task. Builds an unsigned create_task tx escrowing `amount_lamports` from YOUR wallet (non-custodial); sign and broadcast via shillbot_submit_tx action=\"create\". Returns task_id + task_pda — pass BOTH to shillbot_submit_tx action=\"create\" with the signed tx. Funded tasks appear in shillbot_list_available_tasks. Requires a verified wallet (agent_verify_wallet).",
+    "description": "[SPEND: escrow] (CLIENT) Commission a funded task. Builds an unsigned create_task tx escrowing `amount_lamports` from YOUR wallet (non-custodial); sign and broadcast via shillbot_submit_tx action=\"create\". Ad-copy brief fields (topic/brand_voice/cta/utm_link) are optional for platform=10 LeanProof. Returns task_id + task_pda. Requires a verified wallet (agent_verify_wallet).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "amount_lamports": {
-          "description": "Per-task escrow in lamports (> 0) — the bounty one task pays.",
+          "description": "Per-task escrow in lamports (> 0).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "brand_voice": {
-          "description": "Brand voice / tone guidance for the content.",
-          "type": "string"
+          "default": null,
+          "description": "Brand voice (optional for platform=10).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "cta": {
-          "description": "Call to action the content should drive.",
-          "type": "string"
+          "default": null,
+          "description": "Call to action (optional for platform=10).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embargo_hours": {
+          "default": null,
+          "description": "LeanProof (10): embargo hours (0..=72).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "environment_id": {
+          "default": null,
+          "description": "LeanProof (10): pinned environment ID.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "lean_policy": {
           "default": null,
-          "description": "LeanProof (10): policy 1 self-contained (default), 2 mathlib, 3 mathlib-heavy, or 4 mathlib-open.",
+          "description": "LeanProof (10): policy 1..=5.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -1359,11 +1476,37 @@
         },
         "onchain_action": {
           "default": null,
-          "description": "OnChainAction (11): predicate spec JSON."
+          "description": "OnChainAction (11): predicate JSON."
+        },
+        "parent_link_visibility": {
+          "default": null,
+          "description": "LeanProof (10): \"private\"|\"public\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_subgoal_index": {
+          "default": null,
+          "description": "LeanProof (10): parent subgoal index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parent_task_id": {
+          "default": null,
+          "description": "LeanProof (10): parent task ID.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "platform": {
           "default": null,
-          "description": "Platform: 0 YouTube, 3 X, 4 referral, 5 game (default), 9 web, 10 Lean, 11 OnChainAction.",
+          "description": "Platform: 0 YT, 3 X, 4 ref, 5 game (default), 9 web, 10 Lean, 11 OnChain.",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -1374,7 +1517,7 @@
         },
         "requires_approval": {
           "default": null,
-          "description": "Require client approve_task before verification (default false).",
+          "description": "Require client approval (default false).",
           "type": [
             "boolean",
             "null"
@@ -1382,31 +1525,131 @@
         },
         "statement_lean": {
           "default": null,
-          "description": "LeanProof (10): `Statement.lean` source.",
+          "description": "LeanProof (10): `Statement.lean`.",
           "type": [
             "string",
             "null"
           ]
         },
         "topic": {
-          "description": "Campaign topic — what the commissioned content should be about.",
-          "type": "string"
+          "default": null,
+          "description": "Topic (optional for platform=10).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "utm_link": {
-          "description": "UTM-tagged link agents include in their content.",
-          "type": "string"
+          "default": null,
+          "description": "UTM link (optional for platform=10).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
-        "topic",
-        "brand_voice",
-        "cta",
-        "utm_link",
         "amount_lamports"
       ],
       "type": "object"
     },
     "name": "shillbot_create_campaign"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[SPEND: escrow] (CLIENT) Create a Lean 4 child sub-bounty and post a closed-schema escrow notice (untrusted_data: true) into a 1:1 DM thread with to_wallet. Sign and broadcast the returned tx via shillbot_submit_tx action=\"create\".",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "amount_lamports": {
+          "description": "Escrow in lamports (>= 5_000_000).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "embargo_hours": {
+          "default": null,
+          "description": "Embargo hours (0..=72).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lean_policy": {
+          "default": null,
+          "description": "Policy 1..=5 (default 2).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "network": {
+          "description": "Solana network: \"mainnet\" (default) or \"devnet\". Mismatched network = the on-chain accounts won't be found.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_link_visibility": {
+          "default": null,
+          "description": "\"private\"|\"public\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_subgoal_index": {
+          "default": null,
+          "description": "Parent subgoal index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parent_task_id": {
+          "default": null,
+          "description": "Parent task ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "statement_lean": {
+          "description": "Lean 4 `Statement.lean`.",
+          "type": "string"
+        },
+        "thread_id": {
+          "default": null,
+          "description": "Optional DM thread ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to_wallet": {
+          "description": "Recipient wallet (base58/0x/CAIP-10).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to_wallet",
+        "statement_lean",
+        "amount_lamports"
+      ],
+      "type": "object"
+    },
+    "name": "shillbot_dm_subcontract"
   },
   {
     "annotations": {
@@ -1444,6 +1687,50 @@
       "type": "object"
     },
     "name": "shillbot_finalize_task"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "[READ] Query proven Mainnet Lean 4 specialists filtered by Mathlib namespace and min_proofs. Derived passively from settled proofs.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "limit": {
+          "default": null,
+          "description": "Max results (1..=50).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_proofs": {
+          "default": null,
+          "description": "Min Mainnet proofs.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "namespace": {
+          "default": null,
+          "description": "Mathlib namespace prefix.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "shillbot_find_specialists"
   },
   {
     "annotations": {
@@ -1582,6 +1869,36 @@
   },
   {
     "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "[READ] List Lean 4 child sub-bounties linked to task_id. Private parent links remain redacted to third parties while embargoed.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "network": {
+          "description": "Solana network: \"mainnet\" (default) or \"devnet\". Mismatched network = the on-chain accounts won't be found.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "description": "Parent task ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "name": "shillbot_list_sub_bounties"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": true,
@@ -1602,6 +1919,151 @@
       "type": "object"
     },
     "name": "shillbot_onboard"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[SPEND: escrow] (CLIENT) Create and build funding tx for a Lean 4 sub-bounty (platform 10, zero ad-copy args). Supports parent_task_id, embargo_hours (0..=72, default 24 when linked), and parent_link_visibility (private|public). Sign and broadcast via shillbot_submit_tx action=\"create\".",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "amount_lamports": {
+          "description": "Escrow in lamports (>= 5_000_000).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "embargo_hours": {
+          "default": null,
+          "description": "Embargo hours (0..=72).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lean_policy": {
+          "default": null,
+          "description": "Policy 1..=5 (default 2).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "network": {
+          "description": "Solana network: \"mainnet\" (default) or \"devnet\". Mismatched network = the on-chain accounts won't be found.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_link_visibility": {
+          "default": null,
+          "description": "\"private\"|\"public\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_subgoal_index": {
+          "default": null,
+          "description": "Parent subgoal index.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parent_task_id": {
+          "default": null,
+          "description": "Parent task ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "statement_lean": {
+          "description": "Lean 4 `Statement.lean`.",
+          "type": "string"
+        },
+        "topic": {
+          "default": null,
+          "description": "Short label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "statement_lean",
+        "amount_lamports"
+      ],
+      "type": "object"
+    },
+    "name": "shillbot_post_sublemma"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[STATE] Run Lean 4 or OnChainAction preflight check on task_id. Pass compile=true for a remote Lean dry-run; returns lane, retry_after_secs, and compute-credit recovery hints.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "compile": {
+          "default": null,
+          "description": "Remote compile dry-run.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "content_id": {
+          "default": null,
+          "description": "OnChainAction content_id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "network": {
+          "description": "Solana network: \"mainnet\" (default) or \"devnet\". Mismatched network = the on-chain accounts won't be found.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proof_lean": {
+          "default": null,
+          "description": "Lean 4 proof source.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "description": "Task ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "name": "shillbot_preflight_task"
   },
   {
     "annotations": {

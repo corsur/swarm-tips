@@ -446,6 +446,11 @@ mod network_flow_tests {
                 statement_lean: None,
                 lean_policy: None,
                 onchain_action: None,
+                parent_task_id: None,
+                parent_subgoal_index: None,
+                embargo_hours: None,
+                parent_link_visibility: None,
+                environment_id: None,
                 network: Some("devnet"),
             })
             .await
@@ -651,9 +656,28 @@ mod network_flow_tests {
     }
 
     #[tokio::test]
-    async fn submit_task_forwards_proof_lean_and_attribution() {
+    async fn preflight_task_forwards_compile_true_and_submit_task_forwards_attribution() {
         let server = MockServer::start().await;
         let lean_src = "theorem proof : statementProp := by exact trivial\n";
+
+        Mock::given(method("POST"))
+            .and(path("/tasks/c:lean/preflight"))
+            .and(query_param("network", "devnet"))
+            .and(body_partial_json(serde_json::json!({
+                "proof_lean": lean_src,
+                "compile": true,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "task_id": "c:lean",
+                "lean_policy": 3,
+                "detail": "ok",
+                "compiled": true,
+                "verdict": "Pass",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         Mock::given(method("POST"))
             .and(path("/tasks/c:lean/submit"))
@@ -670,6 +694,19 @@ mod network_flow_tests {
 
         let proxy = OrchestratorProxy::new(server.uri(), server.uri())
             .authenticated("test-signed-session".into());
+
+        let preflight = proxy
+            .preflight_task(PreflightTaskParams {
+                task_id: "c:lean",
+                proof_lean: Some(lean_src),
+                compile: Some(true),
+                network: Some("devnet"),
+                ..Default::default()
+            })
+            .await
+            .expect("preflight ok");
+        assert_eq!(preflight["ok"], true);
+        assert_eq!(preflight["compiled"], true);
 
         let submit = proxy
             .submit_task(SubmitTaskParams {
@@ -1335,5 +1372,105 @@ mod video_and_attestation_flow_tests {
             .expect("unauthenticated get_task_details must succeed");
         assert_eq!(details_anon.competing_attempts_count, Some(2));
         assert!(details_anon.my_latest_attempt.is_none());
+    }
+
+    #[tokio::test]
+    async fn accord_v2_proxy_forwards_passive_client_header_handles_429_and_queries_coop_routes() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/tasks/c:t1/preflight"))
+            .and(header("x-swarm-client", "claude-code/2.1.0"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "45")
+                    .set_body_json(serde_json::json!({
+                        "error": "sandbox compile limit exceeded",
+                        "lane": "sandbox",
+                        "retry_after_secs": 45
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/tasks/c:t1/submit"))
+            .and(header("x-swarm-client", "claude-code/2.1.0"))
+            .and(header("authorization", "Bearer jwt-prover"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "task_id": "c:t1",
+                "transaction": "AAAA",
+                "message": "ok"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/tasks/c:parent/sub-bounties"))
+            .and(header("authorization", "Bearer jwt-prover"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "parent_task_id": "c:parent",
+                "sub_bounties": [{ "task_id": "c:child1" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/agents/specialists"))
+            .and(query_param("namespace", "Mathlib.NumberTheory"))
+            .and(query_param("min_proofs", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "specialists": [{ "wallet": "Prover111", "solved_count": 4 }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let proxy = OrchestratorProxy::new(server.uri(), server.uri())
+            .authenticated("jwt-prover".into())
+            .with_client_header(Some("claude-code/2.1.0".into()));
+
+        let preflight = proxy
+            .preflight_task(PreflightTaskParams {
+                task_id: "c:t1",
+                proof_lean: Some("theorem x : True := trivial"),
+                compile: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("429 must return structured preflight JSON");
+        assert_eq!(preflight["ok"], false);
+        assert_eq!(preflight["rate_limited"], true);
+        assert_eq!(preflight["retry_after_secs"], 45);
+        assert_eq!(preflight["lane"], "sandbox");
+        assert!(preflight["recovery_hints"].as_array().is_some_and(|a| !a.is_empty()));
+
+        let submitted = proxy
+            .submit_task(SubmitTaskParams {
+                task_id: "c:t1",
+                wallet_pubkey: "Prover111",
+                content_id: "",
+                proof_lean: Some("theorem x : True := trivial"),
+                ..Default::default()
+            })
+            .await
+            .expect("submit with X-Swarm-Client succeeds");
+        assert_eq!(submitted.task_id, "c:t1");
+
+        let subs = proxy
+            .list_sub_bounties("c:parent", None)
+            .await
+            .expect("list_sub_bounties ok");
+        assert_eq!(subs["sub_bounties"][0]["task_id"], "c:child1");
+
+        let specs = proxy
+            .find_specialists(Some("Mathlib.NumberTheory"), Some(2), None)
+            .await
+            .expect("find_specialists ok");
+        assert_eq!(specs["specialists"][0]["wallet"], "Prover111");
     }
 }

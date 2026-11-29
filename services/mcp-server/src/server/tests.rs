@@ -396,10 +396,10 @@ fn composed_tool_router_merges_four_disjoint_domain_routers() {
     let reputation = SwarmTipsMcp::reputation_router().list_all();
     let game = SwarmTipsMcp::game_router().list_all();
     let inbox = SwarmTipsMcp::inbox_router().list_all();
-    assert_eq!(shillbot.len(), 16, "shillbot router tool count");
+    assert_eq!(shillbot.len(), 21, "shillbot router tool count");
     assert_eq!(reputation.len(), 11, "reputation router tool count");
     assert_eq!(game.len(), 29, "game router tool count");
-    assert_eq!(inbox.len(), 14, "inbox router tool count");
+    assert_eq!(inbox.len(), 16, "inbox router tool count");
 
     let combined = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
@@ -418,7 +418,7 @@ fn composed_tool_router_merges_four_disjoint_domain_routers() {
 #[test]
 fn list_tools_filter_selects_each_product_surface() {
     let all = SwarmTipsMcp::tool_router().list_all();
-    assert_eq!(all.len(), 70, "declared tool count");
+    assert_eq!(all.len(), 77, "declared tool count");
     assert!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .iter()
@@ -433,11 +433,11 @@ fn list_tools_filter_selects_each_product_surface() {
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false).len(),
-        40
+        47
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false).len(),
-        21
+        26
     );
     // Updated from 30 -> 31 because Surface::Game now exposes agent_verify_wallet.
     assert_eq!(
@@ -451,16 +451,37 @@ fn testnet_flag_only_restores_the_gated_game_inventory() {
     let all = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, true).len(),
-        40
+        47
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, true).len(),
-        21
+        26
     );
     assert_eq!(
         filter_tools_for_surface(all, crate::surfaces::Surface::Game, true).len(),
         31
     );
+}
+
+#[test]
+fn create_campaign_args_omits_all_four_ad_copy_fields_for_lean_platform_10() {
+    let args: CreateCampaignArgs = serde_json::from_value(serde_json::json!({
+        "platform": 10,
+        "amount_lamports": 25_000_000,
+        "statement_lean": "theorem sub (n : Nat) : n = n := rfl",
+        "lean_policy": 2,
+        "parent_task_id": "camp:parent",
+        "embargo_hours": 24,
+        "parent_link_visibility": "private"
+    }))
+    .expect("Lean platform=10 CreateCampaignArgs must deserialize without topic/brand_voice/cta/utm_link");
+    assert_eq!(args.platform, Some(10));
+    assert!(args.topic.is_none());
+    assert!(args.brand_voice.is_none());
+    assert!(args.cta.is_none());
+    assert!(args.utm_link.is_none());
+    assert_eq!(args.parent_task_id.as_deref(), Some("camp:parent"));
+    assert_eq!(args.embargo_hours, Some(24));
 }
 
 #[test]

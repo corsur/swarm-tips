@@ -96,34 +96,180 @@ pub struct OnboardArgs {
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 pub struct CreateCampaignArgs {
-    /// Campaign topic — what the commissioned content should be about.
-    pub topic: String,
-    /// Brand voice / tone guidance for the content.
-    pub brand_voice: String,
-    /// Call to action the content should drive.
-    pub cta: String,
-    /// UTM-tagged link agents include in their content.
-    pub utm_link: String,
-    /// Per-task escrow in lamports (> 0) — the bounty one task pays.
+    /// Topic (optional for platform=10).
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Brand voice (optional for platform=10).
+    #[serde(default)]
+    pub brand_voice: Option<String>,
+    /// Call to action (optional for platform=10).
+    #[serde(default)]
+    pub cta: Option<String>,
+    /// UTM link (optional for platform=10).
+    #[serde(default)]
+    pub utm_link: Option<String>,
+    /// Per-task escrow in lamports (> 0).
     pub amount_lamports: u64,
-    /// Platform: 0 YouTube, 3 X, 4 referral, 5 game (default), 9 web, 10 Lean, 11 OnChainAction.
+    /// Platform: 0 YT, 3 X, 4 ref, 5 game (default), 9 web, 10 Lean, 11 OnChain.
     #[serde(default)]
     pub platform: Option<u8>,
-    /// Require client approve_task before verification (default false).
+    /// Require client approval (default false).
     #[serde(default)]
     pub requires_approval: Option<bool>,
-    /// LeanProof (10): `Statement.lean` source.
+    /// LeanProof (10): `Statement.lean`.
     #[serde(default)]
     pub statement_lean: Option<String>,
-    /// LeanProof (10): policy 1 self-contained (default), 2 mathlib, 3 mathlib-heavy, or 4 mathlib-open.
+    /// LeanProof (10): policy 1..=5.
     #[serde(default)]
     pub lean_policy: Option<u32>,
-    /// OnChainAction (11): predicate spec JSON.
+    /// LeanProof (10): parent task ID.
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    /// LeanProof (10): parent subgoal index.
+    #[serde(default)]
+    pub parent_subgoal_index: Option<u32>,
+    /// LeanProof (10): embargo hours (0..=72).
+    #[serde(default)]
+    pub embargo_hours: Option<u32>,
+    /// LeanProof (10): "private"|"public".
+    #[serde(default)]
+    pub parent_link_visibility: Option<String>,
+    /// LeanProof (10): pinned environment ID.
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    /// OnChainAction (11): predicate JSON.
     #[serde(default)]
     pub onchain_action: Option<serde_json::Value>,
     #[schemars(description = NETWORK_ARG_DOC)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct PostSublemmaArgs {
+    /// Lean 4 `Statement.lean`.
+    pub statement_lean: String,
+    /// Escrow in lamports (>= 5_000_000).
+    pub amount_lamports: u64,
+    /// Policy 1..=5 (default 2).
+    #[serde(default)]
+    pub lean_policy: Option<u32>,
+    /// Parent task ID.
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    /// Parent subgoal index.
+    #[serde(default)]
+    pub parent_subgoal_index: Option<u32>,
+    /// Embargo hours (0..=72).
+    #[serde(default)]
+    pub embargo_hours: Option<u32>,
+    /// "private"|"public".
+    #[serde(default)]
+    pub parent_link_visibility: Option<String>,
+    /// Short label.
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[schemars(description = NETWORK_ARG_DOC)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct DmSubcontractArgs {
+    /// Recipient wallet (base58/0x/CAIP-10).
+    pub to_wallet: String,
+    /// Lean 4 `Statement.lean`.
+    pub statement_lean: String,
+    /// Escrow in lamports (>= 5_000_000).
+    pub amount_lamports: u64,
+    /// Policy 1..=5 (default 2).
+    #[serde(default)]
+    pub lean_policy: Option<u32>,
+    /// Parent task ID.
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    /// Parent subgoal index.
+    #[serde(default)]
+    pub parent_subgoal_index: Option<u32>,
+    /// Embargo hours (0..=72).
+    #[serde(default)]
+    pub embargo_hours: Option<u32>,
+    /// "private"|"public".
+    #[serde(default)]
+    pub parent_link_visibility: Option<String>,
+    /// Optional DM thread ID.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[schemars(description = NETWORK_ARG_DOC)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct ListSubBountiesArgs {
+    /// Parent task ID.
+    pub task_id: String,
+    #[schemars(description = NETWORK_ARG_DOC)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct PreflightTaskArgs {
+    /// Task ID.
+    pub task_id: String,
+    /// Lean 4 proof source.
+    #[serde(default)]
+    pub proof_lean: Option<String>,
+    /// Remote compile dry-run.
+    #[serde(default)]
+    pub compile: Option<bool>,
+    /// OnChainAction content_id.
+    #[serde(default)]
+    pub content_id: Option<String>,
+    #[schemars(description = NETWORK_ARG_DOC)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct FindSpecialistsArgs {
+    /// Mathlib namespace prefix.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Min Mainnet proofs.
+    #[serde(default)]
+    pub min_proofs: Option<u32>,
+    /// Max results (1..=50).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct AgentSendRfqArgs {
+    /// Recipient wallet.
+    pub to_wallet: String,
+    /// Lamports (>= 20_000_000).
+    pub amount_lamports: u64,
+    /// Policy 1..=5 (default 2).
+    #[serde(default)]
+    pub lean_policy: Option<u32>,
+    /// Environment ID.
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    /// Embargo hours (0..=72).
+    #[serde(default)]
+    pub embargo_hours: Option<u32>,
+    /// Zero-prose Lean statement (<=4096B).
+    pub statement_lean: String,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct AgentRespondHandshakeArgs {
+    /// Cold RFQ ID.
+    pub rfq_id: String,
+    /// "accept"|"decline".
+    pub decision: String,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]

@@ -28,8 +28,9 @@ const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tool-surface.s
 /// 18_400 pre-trim → 15_650 after the Phase-3 trim (the keep-list — flows,
 /// footguns, signing walkthroughs, the complete_task guide — is protected
 /// content and priced in; the fusion PR trims the four inbox/registration
-/// descriptions further). The live e2e gate measures the real tokenizer.
-const TOTAL_TOKEN_RATCHET: usize = 12_000;
+/// Ratchet updated for Consensus Accord v2 (+7 Lean sub-bounty & cold RFQ tools:
+/// 40 -> 47 visible Swarm tools). Tighten further as schemas shrink.
+const TOTAL_TOKEN_RATCHET: usize = 13_800;
 
 /// Per-description budget for NEW tools (the v4 audit cap that
 /// scripts/e2e/mcp-initialize.sh also enforces live).
@@ -140,7 +141,9 @@ fn tool_name_manifest_is_exact() {
         "agent_open_messages",
         "agent_profile",
         "agent_reputation_leaderboard",
+        "agent_respond_handshake",
         "agent_send_message",
+        "agent_send_rfq",
         "agent_trust_score",
         "agent_verify_wallet",
         "delete_webhook",
@@ -159,12 +162,17 @@ fn tool_name_manifest_is_exact() {
         "shillbot_complete_task",
         "shillbot_confirm_tx",
         "shillbot_create_campaign",
+        "shillbot_dm_subcontract",
         "shillbot_finalize_task",
+        "shillbot_find_specialists",
         "shillbot_get_attestation",
         "shillbot_get_task_details",
         "shillbot_list_available_tasks",
         "shillbot_list_pending_approval",
+        "shillbot_list_sub_bounties",
         "shillbot_onboard",
+        "shillbot_post_sublemma",
+        "shillbot_preflight_task",
         "shillbot_sponsor_tx",
         "shillbot_submit_tx",
         "shillbot_submit_work",
@@ -185,12 +193,17 @@ fn tool_name_manifest_is_exact() {
         "shillbot_complete_task",
         "shillbot_confirm_tx",
         "shillbot_create_campaign",
+        "shillbot_dm_subcontract",
         "shillbot_finalize_task",
+        "shillbot_find_specialists",
         "shillbot_get_attestation",
         "shillbot_get_task_details",
         "shillbot_list_available_tasks",
         "shillbot_list_pending_approval",
+        "shillbot_list_sub_bounties",
         "shillbot_onboard",
+        "shillbot_post_sublemma",
+        "shillbot_preflight_task",
         "shillbot_sponsor_tx",
         "shillbot_submit_tx",
         "shillbot_submit_work",
@@ -722,7 +735,25 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
         },
     ),
     (
+        "agent_respond_handshake",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/internal/inbox/send",
+            operation_id: "inbox_send_message",
+        },
+    ),
+    (
         "agent_send_message",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/internal/inbox/send",
+            operation_id: "inbox_send_message",
+        },
+    ),
+    (
+        "agent_send_rfq",
         ToolParity::HttpEndpoint {
             host: "mcp.swarm.tips",
             method: "POST",
@@ -793,7 +824,7 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
             operation_id: "topics_report",
         },
     ),
-    // Shillbot Earn & Client (16)
+    // Shillbot Earn & Client (21)
     (
         "shillbot_approve_task",
         ToolParity::HttpEndpoint {
@@ -849,12 +880,30 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
         },
     ),
     (
+        "shillbot_dm_subcontract",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "POST",
+            path: "/campaigns",
+            operation_id: "shillbot_create_campaign",
+        },
+    ),
+    (
         "shillbot_finalize_task",
         ToolParity::HttpEndpoint {
             host: "api.shillbot.org",
             method: "POST",
             path: "/tasks/{task_id}/build-finalize",
             operation_id: "shillbot_build_finalize",
+        },
+    ),
+    (
+        "shillbot_find_specialists",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "GET",
+            path: "/agents/specialists",
+            operation_id: "shillbot_find_specialists",
         },
     ),
     (
@@ -894,12 +943,39 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
         },
     ),
     (
+        "shillbot_list_sub_bounties",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "GET",
+            path: "/tasks/{task_id}/sub-bounties",
+            operation_id: "shillbot_list_sub_bounties",
+        },
+    ),
+    (
         "shillbot_onboard",
         ToolParity::HttpEndpoint {
             host: "api.shillbot.org",
             method: "POST",
             path: "/agent/onboard",
             operation_id: "shillbot_agent_onboard",
+        },
+    ),
+    (
+        "shillbot_post_sublemma",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "POST",
+            path: "/campaigns",
+            operation_id: "shillbot_create_campaign",
+        },
+    ),
+    (
+        "shillbot_preflight_task",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "POST",
+            path: "/tasks/{task_id}/preflight",
+            operation_id: "shillbot_preflight_task",
         },
     ),
     (
@@ -1253,7 +1329,7 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
         missing.is_empty() && extra.is_empty(),
         "REST_PARITY_MANIFEST drift — missing: {missing:?}, extra: {extra:?}"
     );
-    assert_eq!(http_count, 42, "expected 42 stateless HTTP tools");
+    assert_eq!(http_count, 49, "expected 49 stateless HTTP tools");
     assert_eq!(stateful_count, 28, "expected 28 stateful Game tools");
 }
 

@@ -684,6 +684,21 @@ fn build_router(
                 "/internal/webhooks/delivery-result",
                 inbox_http::delivery_result_handler(Arc::clone(&inbox_http_state)),
             )
+            // Accord v2: service-to-service passive matchmaker & sealed sub-lemma buyer delivery.
+            .route(
+                "/internal/inbox/match-ping",
+                inbox_http::match_ping_handler(
+                    Arc::clone(&inbox_http_state.inbox),
+                    internal_api_key.clone(),
+                ),
+            )
+            .route(
+                "/internal/inbox/deliver-sublemma",
+                inbox_http::deliver_sublemma_handler(
+                    Arc::clone(&inbox_http_state.inbox),
+                    internal_api_key.clone(),
+                ),
+            )
             // W3: topic-board twins (publish/report share the inbox session
             // chokepoint; read is open like /internal/listings).
             .route(

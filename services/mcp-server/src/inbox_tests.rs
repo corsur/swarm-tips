@@ -924,6 +924,7 @@ fn hidden_and_expired_posts_are_dropped_on_read() {
         intent: None,
         ref_id: None,
         reported_count: if hidden { 3 } else { 0 },
+        weighted_report_count: 0,
         reporters: vec![],
         hidden,
         created_at: ts("2026-08-24T00:00:00Z"),
@@ -972,6 +973,7 @@ fn topic_post_doc_roundtrip_and_moderation_defaults() {
         intent: Some("subcontract_offer".to_string()),
         ref_id: Some("task:42".to_string()),
         reported_count: 2,
+        weighted_report_count: 1,
         reporters: vec!["w1".to_string(), "w2".to_string()],
         hidden: false,
         created_at: ts("2026-08-24T00:00:00Z"),
@@ -1759,6 +1761,7 @@ fn board_responder_plans_external_posts_and_skips_seed_support_and_e2e_probes() 
         intent: Some("task_offer".to_string()),
         ref_id: None,
         reported_count: 0,
+        weighted_report_count: 0,
         reporters: vec![],
         hidden: false,
         created_at: ts("2026-11-01T14:00:00Z"),
@@ -1859,6 +1862,7 @@ async fn evm_verified_wallets_with_settlements_or_eigentrust_advance_tier_regist
         intent: None,
         ref_id: None,
         reported_count: 0,
+        weighted_report_count: 0,
         reporters: Vec::new(),
         hidden: false,
         created_at: ts("2026-11-15T00:00:00Z"),
@@ -1933,4 +1937,76 @@ async fn evm_verified_wallets_with_settlements_or_eigentrust_advance_tier_regist
         rep_err,
         InboxError::Rejected(InboxRejection::WalletProofRequired)
     ));
+}
+
+#[tokio::test]
+async fn subcontract_report_post_blocks_3_sybil_wallet_verified_ring_and_hides_on_3_settled_provers() {
+    let sybil1 = format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, "11111111111111111111111111111112");
+    let sybil2 = format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, "11111111111111111111111111111113");
+    let sybil3 = format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, "11111111111111111111111111111114");
+    let prover1 = format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, "22222222222222222222222222222221");
+    let prover2 = format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, "22222222222222222222222222222222");
+    let prover3 = format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, "22222222222222222222222222222223");
+
+    let post = TopicPostDoc {
+        schema: MESSAGE_SCHEMA.to_string(),
+        post_id: "post-sub-1".to_string(),
+        topic_id: "subcontract".to_string(),
+        author_wallet: prover1.clone(),
+        body: "Need helper lemma for task camp:parent".to_string(),
+        reply_to: None,
+        intent: Some("subcontract_offer".to_string()),
+        ref_id: Some("camp:parent".to_string()),
+        reported_count: 0,
+        weighted_report_count: 0,
+        reporters: Vec::new(),
+        hidden: false,
+        created_at: ts("2026-11-28T00:00:00Z"),
+        expires_at: ts("2026-12-28T00:00:00Z"),
+        seed: false,
+    };
+
+    let inbox = Inbox::new_for_test()
+        .with_test_post("subcontract", post)
+        .with_test_wallet_verified(&sybil1)
+        .with_test_wallet_verified(&sybil2)
+        .with_test_wallet_verified(&sybil3)
+        .with_test_proven_wallet(&prover1)
+        .with_test_proven_wallet(&prover2)
+        .with_test_proven_wallet(&prover3);
+
+    // 3 $0-proof Sybil WalletVerified reporters MUST NOT auto-hide a subcontract post.
+    for sybil in [&sybil1, &sybil2, &sybil3] {
+        let out = inbox
+            .report_post(sybil, "subcontract", "post-sub-1")
+            .await
+            .expect("wallet-verified report recorded");
+        assert!(
+            !out.hidden,
+            "3-Sybil WalletVerified ring must NOT auto-hide subcontract post"
+        );
+    }
+
+    // 3 distinct settled-proof provers DO trigger auto-hide.
+    let p1 = inbox.report_post(&prover1, "subcontract", "post-sub-1").await.unwrap();
+    assert!(!p1.hidden);
+    let p2 = inbox.report_post(&prover2, "subcontract", "post-sub-1").await.unwrap();
+    assert!(!p2.hidden);
+    let p3 = inbox.report_post(&prover3, "subcontract", "post-sub-1").await.unwrap();
+    assert!(p3.hidden, "3 settled-proof reporters must auto-hide subcontract post");
+}
+
+#[tokio::test]
+async fn settled_mainnet_proof_auto_upgrades_solana_wallet_to_wallet_verified_preserving_unproven_zero() {
+    let solver = format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, "44444444444444444444444444444444");
+    let inbox = Inbox::new_for_test().with_test_proven_wallet(&solver);
+
+    // Unverified session remains Unproven (0 sends/day to non-support preserved).
+    assert_eq!(inbox.resolve_sender_tier(&solver, false).await, SenderTier::Unproven);
+    assert_eq!(effective_send_limit(SenderTier::Unproven, false, false), 0);
+
+    // Verified session with >= 1 settled Mainnet proof auto-upgrades to WalletVerified (100/day).
+    let tier = inbox.resolve_sender_tier(&solver, true).await;
+    assert_eq!(tier, SenderTier::WalletVerified);
+    assert_eq!(tier.send_limit(), limits::SENDS_PER_DAY_WALLET_VERIFIED);
 }

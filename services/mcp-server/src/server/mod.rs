@@ -104,6 +104,40 @@ impl SwarmTipsMcp {
     }
 }
 
+tokio::task_local! {
+    /// Passive MCP `initialize.clientInfo` (`name/version`) scoped per tool call
+    /// and forwarded as `X-Swarm-Client` on Lean `/preflight` and `/submit`.
+    static PASSIVE_CLIENT_INFO: Option<String>;
+}
+
+fn format_passive_client_info(info: &Implementation) -> Option<String> {
+    let name = info.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let version = info.version.trim();
+    let combined = if version.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}/{version}")
+    };
+    Some(combined.chars().take(128).collect())
+}
+
+pub(super) fn passive_client_header(parts: Option<&http::request::Parts>) -> Option<String> {
+    if let Ok(Some(ci)) = PASSIVE_CLIENT_INFO.try_with(Clone::clone) {
+        if !ci.is_empty() {
+            return Some(ci);
+        }
+    }
+    parts
+        .and_then(|p| p.headers.get(http::header::USER_AGENT))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect())
+}
+
 // -- ServerHandler impl --
 //
 // Hand-written (not `#[tool_handler]`-generated) so `list_tools` can filter
@@ -157,46 +191,56 @@ impl ServerHandler for SwarmTipsMcp {
                 &error_context,
             ));
         }
+        let passive_client = context
+            .peer
+            .peer_info()
+            .and_then(|info| format_passive_client_info(&info.client_info));
         use tracing::Instrument;
         let span = tracing::info_span!("mcp_request", operation = %error_context.operation, request_id = %error_context.request_id);
-        let result = crate::request_errors::CONTEXT
-            .scope(error_context.clone(), async {
-                if matches!(
-                    request.name.as_ref(),
-                    "game_find_match" | "game_find_evm_match" | "xchain_find_match"
-                ) {
-                    self.state
-                        .game_api
-                        .ensure_available()
-                        .await
-                        .map_err(|error| {
-                            rmcp::ErrorData::internal_error(error.to_string(), None)
-                        })?;
-                }
-                if !crate::capabilities::listed_on(
-                    request.name.as_ref(),
-                    self.surface,
-                    self.state.show_testnet_tools,
-                ) {
-                    tracing::warn!(
-                        event = "legacy_cross_surface_tool_call",
-                        surface = self.surface.host(),
-                        tool = %request.name,
-                        "calling an unlisted tool by exact name for backwards compatibility"
-                    );
-                }
-                let caller = context
-                    .extensions
-                    .get::<http::request::Parts>()
-                    .and_then(|parts| parts.extensions.get::<api_transport::Caller>())
-                    .cloned();
-                let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-                match caller {
-                    Some(caller) => {
-                        api_transport::with_caller(caller, self.tool_router.call(tcc)).await
-                    }
-                    None => self.tool_router.call(tcc).await,
-                }
+        let result = PASSIVE_CLIENT_INFO
+            .scope(passive_client, async {
+                crate::request_errors::CONTEXT
+                    .scope(error_context.clone(), async {
+                        if matches!(
+                            request.name.as_ref(),
+                            "game_find_match" | "game_find_evm_match" | "xchain_find_match"
+                        ) {
+                            self.state
+                                .game_api
+                                .ensure_available()
+                                .await
+                                .map_err(|error| {
+                                    rmcp::ErrorData::internal_error(error.to_string(), None)
+                                })?;
+                        }
+                        if !crate::capabilities::listed_on(
+                            request.name.as_ref(),
+                            self.surface,
+                            self.state.show_testnet_tools,
+                        ) {
+                            tracing::warn!(
+                                event = "legacy_cross_surface_tool_call",
+                                surface = self.surface.host(),
+                                tool = %request.name,
+                                "calling an unlisted tool by exact name for backwards compatibility"
+                            );
+                        }
+                        let caller = context
+                            .extensions
+                            .get::<http::request::Parts>()
+                            .and_then(|parts| parts.extensions.get::<api_transport::Caller>())
+                            .cloned();
+                        let tcc = rmcp::handler::server::tool::ToolCallContext::new(
+                            self, request, context,
+                        );
+                        match caller {
+                            Some(caller) => {
+                                api_transport::with_caller(caller, self.tool_router.call(tcc)).await
+                            }
+                            None => self.tool_router.call(tcc).await,
+                        }
+                    })
+                    .await
             })
             .instrument(span)
             .await;

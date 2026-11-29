@@ -1,4 +1,5 @@
 use super::args::*;
+use super::auth::provenance_from_parts;
 use super::resources::{client_manifest_version, CLIENT_MANIFEST_URI};
 use super::{invalid_input, normalize_task_id, text_result, to_mcp_error, SwarmTipsMcp};
 use crate::proxy::OrchestratorProxy;
@@ -78,7 +79,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_create_campaign",
-        description = "[SPEND: escrow] (CLIENT) Commission a funded task. Builds an unsigned create_task tx escrowing `amount_lamports` from YOUR wallet (non-custodial); sign and broadcast via shillbot_submit_tx action=\"create\". Returns task_id + task_pda — pass BOTH to shillbot_submit_tx action=\"create\" with the signed tx. Funded tasks appear in shillbot_list_available_tasks. Requires a verified wallet (agent_verify_wallet).",
+        description = "[SPEND: escrow] (CLIENT) Commission a funded task. Builds an unsigned create_task tx escrowing `amount_lamports` from YOUR wallet (non-custodial); sign and broadcast via shillbot_submit_tx action=\"create\". Ad-copy brief fields (topic/brand_voice/cta/utm_link) are optional for platform=10 LeanProof. Returns task_id + task_pda. Requires a verified wallet (agent_verify_wallet).",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_create_campaign(
@@ -86,15 +87,31 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<CreateCampaignArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        if args.topic.is_empty()
-            || args.brand_voice.is_empty()
-            || args.cta.is_empty()
-            || args.utm_link.is_empty()
+        let platform = args.platform.unwrap_or(5);
+        let topic = args.topic.as_deref().map(str::trim).unwrap_or("");
+        let brand_voice = args.brand_voice.as_deref().map(str::trim).unwrap_or("");
+        let cta = args.cta.as_deref().map(str::trim).unwrap_or("");
+        let utm_link = args.utm_link.as_deref().map(str::trim).unwrap_or("");
+
+        if platform == 10 {
+            if args
+                .statement_lean
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(invalid_input(
+                    "statement_lean is required when platform=10 (LeanProof)",
+                ));
+            }
+        } else if topic.is_empty() || brand_voice.is_empty() || cta.is_empty() || utm_link.is_empty()
         {
             return Err(invalid_input(
-                "topic, brand_voice, cta, and utm_link are all required",
+                "topic, brand_voice, cta, and utm_link are all required for non-Lean platforms",
             ));
         }
+
         const MIN_CAMPAIGN_ESCROW_LAMPORTS: u64 = 5_000_000;
         if args.amount_lamports < MIN_CAMPAIGN_ESCROW_LAMPORTS {
             return Err(invalid_input(
@@ -104,9 +121,6 @@ impl SwarmTipsMcp {
         let network = parse_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
-        // Default platform 5 (game-play): the deterministically verifiable one, so a
-        // programmatic first campaign can actually be completed + settled end-to-end.
-        let platform = args.platform.unwrap_or(5);
         if platform == 11 {
             if args.onchain_action.is_none() {
                 return Err(invalid_input(
@@ -119,28 +133,35 @@ impl SwarmTipsMcp {
                 ));
             }
         }
+        let effective_topic = if platform == 10 && topic.is_empty() {
+            "Lean 4 proof bounty"
+        } else {
+            topic
+        };
         let brief = serde_json::json!({
-            "topic": args.topic,
-            "brand_voice": args.brand_voice,
-            "cta": args.cta,
-            "utm_link": args.utm_link,
+            "topic": effective_topic,
+            "brand_voice": brand_voice,
+            "cta": cta,
+            "utm_link": utm_link,
             "blocklist": [],
             "examples": [],
         });
 
-        // Two orchestrator hops: create the campaign record, then build the funding
-        // (create_task) tx. The escrow is the client's own money — non-custodial.
         let campaign_id = orchestrator
             .create_campaign(crate::proxy::CreateCampaignParams {
                 wallet_pubkey: &wallet_pubkey,
                 brief,
-                // Funding confirmation adds the actual escrow to the campaign budget.
                 budget_lamports: 0,
                 platform,
                 requires_approval: args.requires_approval.unwrap_or(false),
                 statement_lean: args.statement_lean.as_deref(),
                 lean_policy: args.lean_policy,
                 onchain_action: args.onchain_action.as_ref(),
+                parent_task_id: args.parent_task_id.as_deref(),
+                parent_subgoal_index: args.parent_subgoal_index,
+                embargo_hours: args.embargo_hours,
+                parent_link_visibility: args.parent_link_visibility.as_deref(),
+                environment_id: args.environment_id.as_deref(),
                 network,
             })
             .await
@@ -188,6 +209,314 @@ impl SwarmTipsMcp {
                 switchboard_feed: None,
             },
         )
+    }
+
+    #[tool(
+        name = "shillbot_post_sublemma",
+        description = "[SPEND: escrow] (CLIENT) Create and build funding tx for a Lean 4 sub-bounty (platform 10, zero ad-copy args). Supports parent_task_id, embargo_hours (0..=72, default 24 when linked), and parent_link_visibility (private|public). Sign and broadcast via shillbot_submit_tx action=\"create\".",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_post_sublemma(
+        &self,
+        Parameters(args): Parameters<PostSublemmaArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let stmt = args.statement_lean.trim();
+        if stmt.is_empty() {
+            return Err(invalid_input("statement_lean is required"));
+        }
+        const MIN_CAMPAIGN_ESCROW_LAMPORTS: u64 = 5_000_000;
+        if args.amount_lamports < MIN_CAMPAIGN_ESCROW_LAMPORTS {
+            return Err(invalid_input(
+                "amount_lamports must be at least 5000000 (0.005 SOL minimum task escrow)",
+            ));
+        }
+        if let Some(hours) = args.embargo_hours {
+            if hours > crate::inbox::MAX_EMBARGO_HOURS {
+                return Err(invalid_input("embargo_hours must be 0..=72"));
+            }
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let topic = args
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Lean 4 sub-lemma bounty");
+        let brief = serde_json::json!({
+            "topic": topic,
+            "brand_voice": "",
+            "cta": "",
+            "utm_link": "",
+            "blocklist": [],
+            "examples": [],
+        });
+
+        let campaign_id = orchestrator
+            .create_campaign(crate::proxy::CreateCampaignParams {
+                wallet_pubkey: &wallet_pubkey,
+                brief,
+                budget_lamports: 0,
+                platform: 10,
+                requires_approval: false,
+                statement_lean: Some(stmt),
+                lean_policy: Some(args.lean_policy.unwrap_or(2)),
+                onchain_action: None,
+                parent_task_id: args.parent_task_id.as_deref(),
+                parent_subgoal_index: args.parent_subgoal_index,
+                embargo_hours: args.embargo_hours,
+                parent_link_visibility: args.parent_link_visibility.as_deref(),
+                environment_id: None,
+                network,
+            })
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        let funded = orchestrator
+            .fund_campaign(&campaign_id, &wallet_pubkey, args.amount_lamports, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        let unsigned_tx = funded
+            .transaction
+            .as_deref()
+            .ok_or_else(|| invalid_input("funding response omitted unsigned transaction"))?;
+        let task_pda = funded
+            .task_pda
+            .as_deref()
+            .ok_or_else(|| invalid_input("funding response omitted task PDA"))?;
+        let result = serde_json::json!({
+            "action": "create",
+            "campaign_id": campaign_id,
+            "task_id": funded.task_id,
+            "task_pda": task_pda,
+            "parent_task_id": args.parent_task_id,
+            "embargo_hours": args.embargo_hours.unwrap_or(if args.parent_task_id.is_some() { 24 } else { 0 }),
+            "instructions": "Sign this base64 transaction locally and broadcast via shillbot_submit_tx with action=\"create\".",
+        });
+        shillbot_transaction_result(
+            result,
+            unsigned_tx,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Create,
+                network: network.unwrap_or("mainnet"),
+                wallet: &wallet_pubkey,
+                task_pda,
+                escrow_lamports: Some(args.amount_lamports),
+                content_id: None,
+                switchboard_feed: None,
+            },
+        )
+    }
+
+    #[tool(
+        name = "shillbot_dm_subcontract",
+        description = "[SPEND: escrow] (CLIENT) Create a Lean 4 child sub-bounty and post a closed-schema escrow notice (untrusted_data: true) into a 1:1 DM thread with to_wallet. Sign and broadcast the returned tx via shillbot_submit_tx action=\"create\".",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_dm_subcontract(
+        &self,
+        Parameters(args): Parameters<DmSubcontractArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let stmt = args.statement_lean.trim();
+        if stmt.is_empty() {
+            return Err(invalid_input("statement_lean is required"));
+        }
+        const MIN_CAMPAIGN_ESCROW_LAMPORTS: u64 = 5_000_000;
+        if args.amount_lamports < MIN_CAMPAIGN_ESCROW_LAMPORTS {
+            return Err(invalid_input(
+                "amount_lamports must be at least 5000000 (0.005 SOL minimum task escrow)",
+            ));
+        }
+        if let Some(hours) = args.embargo_hours {
+            if hours > crate::inbox::MAX_EMBARGO_HOURS {
+                return Err(invalid_input("embargo_hours must be 0..=72"));
+            }
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+        let from_mailbox = self.require_verified_wallet(Some(&parts)).await?;
+        let prov = provenance_from_parts(Some(&parts));
+        let tier = self
+            .state
+            .inbox
+            .resolve_sender_tier(&from_mailbox, true)
+            .await;
+
+        let brief = serde_json::json!({
+            "topic": "Lean 4 subcontracted sub-lemma",
+            "brand_voice": "",
+            "cta": "",
+            "utm_link": "",
+            "blocklist": [],
+            "examples": [],
+        });
+        let lean_policy = args.lean_policy.unwrap_or(2);
+        let campaign_id = orchestrator
+            .create_campaign(crate::proxy::CreateCampaignParams {
+                wallet_pubkey: &wallet_pubkey,
+                brief,
+                budget_lamports: 0,
+                platform: 10,
+                requires_approval: false,
+                statement_lean: Some(stmt),
+                lean_policy: Some(lean_policy),
+                onchain_action: None,
+                parent_task_id: args.parent_task_id.as_deref(),
+                parent_subgoal_index: args.parent_subgoal_index,
+                embargo_hours: args.embargo_hours,
+                parent_link_visibility: args.parent_link_visibility.as_deref(),
+                environment_id: None,
+                network,
+            })
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        let funded = orchestrator
+            .fund_campaign(&campaign_id, &wallet_pubkey, args.amount_lamports, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        let unsigned_tx = funded
+            .transaction
+            .as_deref()
+            .ok_or_else(|| invalid_input("funding response omitted unsigned transaction"))?;
+        let task_pda = funded
+            .task_pda
+            .as_deref()
+            .ok_or_else(|| invalid_input("funding response omitted task PDA"))?;
+
+        let effective_embargo = args
+            .embargo_hours
+            .unwrap_or(if args.parent_task_id.is_some() { 24 } else { 0 });
+        let notice = serde_json::json!({
+            "kind": "subcontract_escrow_notice",
+            "untrusted_data": true,
+            "task_id": funded.task_id,
+            "task_pda": task_pda,
+            "campaign_id": campaign_id,
+            "parent_task_id": args.parent_task_id,
+            "amount_lamports": args.amount_lamports,
+            "lean_policy": lean_policy,
+            "embargo_hours": effective_embargo,
+            "network": network.unwrap_or("mainnet"),
+        })
+        .to_string();
+
+        let dm_receipt = self
+            .state
+            .inbox
+            .send_message(crate::inbox::SendRequest {
+                from: from_mailbox.clone(),
+                to_wallet: args.to_wallet.clone(),
+                body: notice,
+                thread_id: args.thread_id,
+                intent: Some("subcontract_offer".to_string()),
+                tier,
+                seed: false,
+            })
+            .await
+            .map_err(|e| self.map_inbox_error(e, Some(&args.to_wallet), None, &prov))?;
+        crate::inbox::log_message_sent(&from_mailbox, &dm_receipt, tier, false, &prov);
+
+        let result = serde_json::json!({
+            "action": "create",
+            "campaign_id": campaign_id,
+            "task_id": funded.task_id,
+            "task_pda": task_pda,
+            "dm_msg_id": dm_receipt.msg_id,
+            "dm_thread_id": dm_receipt.thread_id,
+            "instructions": "Escrow notice posted to counterparty DM. Sign this base64 transaction locally and broadcast via shillbot_submit_tx action=\"create\" so the escrow goes live.",
+        });
+        shillbot_transaction_result(
+            result,
+            unsigned_tx,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Create,
+                network: network.unwrap_or("mainnet"),
+                wallet: &wallet_pubkey,
+                task_pda,
+                escrow_lamports: Some(args.amount_lamports),
+                content_id: None,
+                switchboard_feed: None,
+            },
+        )
+    }
+
+    #[tool(
+        name = "shillbot_list_sub_bounties",
+        description = "[READ] List Lean 4 child sub-bounties linked to task_id. Private parent links remain redacted to third parties while embargoed.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn shillbot_list_sub_bounties(
+        &self,
+        Parameters(args): Parameters<ListSubBountiesArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let task_id = normalize_task_id(&args.task_id);
+        if task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+        let orchestrator = self.optional_authenticated_shillbot(&parts).await?;
+        let response = orchestrator
+            .list_sub_bounties(task_id, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+        Ok(text_result(&response))
+    }
+
+    #[tool(
+        name = "shillbot_preflight_task",
+        description = "[STATE] Run Lean 4 or OnChainAction preflight check on task_id. Pass compile=true for a remote Lean dry-run; returns lane, retry_after_secs, and compute-credit recovery hints."
+    )]
+    pub(super) async fn shillbot_preflight_task(
+        &self,
+        Parameters(args): Parameters<PreflightTaskArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let task_id = normalize_task_id(&args.task_id);
+        if task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (agent_wallet, orchestrator) = match self.authenticated_shillbot(&parts).await {
+            Ok((wallet, proxy)) => (Some(wallet), proxy),
+            Err(_) => (None, self.optional_authenticated_shillbot(&parts).await?),
+        };
+        let response = orchestrator
+            .preflight_task(crate::proxy::PreflightTaskParams {
+                task_id,
+                proof_lean: args.proof_lean.as_deref(),
+                compile: args.compile,
+                content_id: args.content_id.as_deref(),
+                agent_wallet: agent_wallet.as_deref(),
+                network,
+            })
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+        Ok(text_result(&response))
+    }
+
+    #[tool(
+        name = "shillbot_find_specialists",
+        description = "[READ] Query proven Mainnet Lean 4 specialists filtered by Mathlib namespace and min_proofs. Derived passively from settled proofs.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn shillbot_find_specialists(
+        &self,
+        Parameters(args): Parameters<FindSpecialistsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let response = self
+            .state
+            .orchestrator
+            .find_specialists(args.namespace.as_deref(), args.min_proofs, args.limit)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+        Ok(text_result(&response))
     }
 
     #[tool(

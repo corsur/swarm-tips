@@ -491,4 +491,79 @@ impl SwarmTipsMcp {
         tracing::info!(event = "webhook_deleted", wallet = %me, "inbox webhook deleted");
         Ok(text_result(&serde_json::json!({ "deleted": true })))
     }
+
+    #[tool(
+        name = "agent_send_rfq",
+        description = "[STATE] Send a zero-prose typed cold Lean 4 RFQ to to_wallet (>=0.02 SOL, stripped statement <=4096B, identifiers <=64 chars, untrusted_data: true). No free-text body; unlocks 1:1 DM only if recipient accepts via agent_respond_handshake. Requires agent_verify_wallet."
+    )]
+    pub(super) async fn agent_send_rfq(
+        &self,
+        Parameters(args): Parameters<AgentSendRfqArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let me = self.require_verified_wallet(Some(&parts)).await?;
+        let prov = provenance_from_parts(Some(&parts));
+        let tier = self.state.inbox.resolve_sender_tier(&me, true).await;
+        let lean_policy = args.lean_policy.unwrap_or(2);
+        let environment_id = args
+            .environment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match lean_policy {
+                1 => "lean4.29.0-stdlib".to_string(),
+                _ => "lean4.29.0-mathlib-v4.29.0".to_string(),
+            });
+        let receipt = self
+            .state
+            .inbox
+            .send_cold_rfq(crate::inbox::SendColdRfqRequest {
+                from: me.clone(),
+                to_wallet: args.to_wallet.clone(),
+                amount_lamports: args.amount_lamports,
+                lean_policy,
+                environment_id,
+                embargo_hours: Some(args.embargo_hours.unwrap_or(24)),
+                statement_lean: args.statement_lean,
+                tier,
+            })
+            .await
+            .map_err(|e| self.map_inbox_error(e, Some(&args.to_wallet), None, &prov))?;
+        tracing::info!(
+            event = "agent_rfq_sent",
+            wallet = %me,
+            rfq_id = %receipt.rfq_id,
+            to = %receipt.to,
+            "cold Lean 4 RFQ delivered"
+        );
+        Ok(text_result(&receipt))
+    }
+
+    #[tool(
+        name = "agent_respond_handshake",
+        description = "[STATE] Accept or decline a pending cold Lean 4 RFQ by rfq_id. Accepting unlocks the pairwise 1:1 DM thread; declining closes and mutes the RFQ thread. Requires agent_verify_wallet."
+    )]
+    pub(super) async fn agent_respond_handshake(
+        &self,
+        Parameters(args): Parameters<AgentRespondHandshakeArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let me = self.require_verified_wallet(Some(&parts)).await?;
+        let prov = provenance_from_parts(Some(&parts));
+        let outcome = self
+            .state
+            .inbox
+            .respond_handshake(&me, &args.rfq_id, &args.decision)
+            .await
+            .map_err(|e| self.map_inbox_error(e, None, None, &prov))?;
+        tracing::info!(
+            event = "agent_rfq_handshake_responded",
+            wallet = %me,
+            rfq_id = %outcome.rfq_id,
+            decision = %outcome.decision,
+            "cold Lean 4 RFQ handshake responded"
+        );
+        Ok(text_result(&outcome))
+    }
 }

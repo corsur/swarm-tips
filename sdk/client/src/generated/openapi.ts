@@ -588,6 +588,9 @@ export interface OpenApiPaths {
   "/agent/tasks": {
     get: OpenApiOperations["shillbot_list_agent_tasks"];
   };
+  "/agents/specialists": {
+    get: OpenApiOperations["shillbot_find_specialists"];
+  };
   "/auth/challenge": {
     post: OpenApiOperations["game_auth_challenge"];
   };
@@ -815,6 +818,9 @@ export interface OpenApiPaths {
   };
   "/tasks/{task_id}/sponsor": {
     post: OpenApiOperations["shillbot_sponsor_transaction"];
+  };
+  "/tasks/{task_id}/sub-bounties": {
+    get: OpenApiOperations["shillbot_list_sub_bounties"];
   };
   "/tasks/{task_id}/submit": {
     post: OpenApiOperations["shillbot_submit_task"];
@@ -1356,6 +1362,17 @@ export interface OpenApiOperations {
     requestBody: never;
     response: OpenApiSchemas["CampaignResponse"];
   };
+  shillbot_find_specialists: {
+    method: "GET";
+    path: "/agents/specialists";
+    server: "https://api.shillbot.org";
+    params: {
+      path: never;
+      query: { namespace?: string; min_proofs?: number; limit?: number };
+    };
+    requestBody: never;
+    response: unknown;
+  };
   shillbot_fund_campaign: {
     method: "POST";
     path: "/campaigns/{id}/fund";
@@ -1478,6 +1495,14 @@ export interface OpenApiOperations {
     params: { path: { network: string | null }; query: never };
     requestBody: never;
     response: OpenApiSchemas["TaskListResponse"];
+  };
+  shillbot_list_sub_bounties: {
+    method: "GET";
+    path: "/tasks/{task_id}/sub-bounties";
+    server: "https://api.shillbot.org";
+    params: { path: { task_id: string }; query: { network?: string } };
+    requestBody: never;
+    response: unknown;
   };
   shillbot_list_tasks: {
     method: "GET";

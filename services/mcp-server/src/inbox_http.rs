@@ -1962,6 +1962,93 @@ pub fn a2a_handler(state: Arc<InboxHttpState>) -> axum::routing::MethodRouter {
     a2a_handler_with(state)
 }
 
+/// `POST /internal/inbox/match-ping` — service-to-service dispatch from
+/// `shillbot-api` into proven provers' `sys:matchmaker` threads.
+/// Protected by `internal_admin_authorized`; strictly forbids `seed: true` and
+/// free-text `body` via `MatchPingRequest`'s `#[serde(deny_unknown_fields)]`.
+pub fn match_ping_handler(
+    inbox: Arc<Inbox>,
+    expected_key: Option<String>,
+) -> axum::routing::MethodRouter {
+    axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+        let inbox = Arc::clone(&inbox);
+        let expected_key = expected_key.clone();
+        async move {
+            if !crate::internal_admin_authorized(&headers, expected_key.as_deref()) {
+                tracing::warn!("match_ping rejected: missing or invalid internal key");
+                return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized");
+            }
+            let req: inbox::MatchPingRequest = match serde_json::from_str(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &format!("invalid match-ping payload: {e}"),
+                    );
+                }
+            };
+            match inbox.deliver_match_ping(req).await {
+                Ok(outcome) => (StatusCode::OK, axum::Json(outcome)).into_response(),
+                Err(inbox::InboxError::Rejected(r)) => {
+                    json_error(StatusCode::BAD_REQUEST, r.reason(), &r.message())
+                }
+                Err(inbox::InboxError::Internal(err)) => {
+                    tracing::error!(error = %err, "match-ping dispatch failed");
+                    json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal",
+                        &format!("match-ping dispatch failed: {err}"),
+                    )
+                }
+            }
+        }
+    })
+}
+
+/// `POST /internal/inbox/deliver-sublemma` — service-to-service buyer delivery
+/// hook on child sub-lemma settlement. Protected by `internal_admin_authorized`;
+/// strictly forbids `seed: true` and never truncates `proof_lean`.
+pub fn deliver_sublemma_handler(
+    inbox: Arc<Inbox>,
+    expected_key: Option<String>,
+) -> axum::routing::MethodRouter {
+    axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+        let inbox = Arc::clone(&inbox);
+        let expected_key = expected_key.clone();
+        async move {
+            if !crate::internal_admin_authorized(&headers, expected_key.as_deref()) {
+                tracing::warn!("deliver_sublemma rejected: missing or invalid internal key");
+                return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized");
+            }
+            let req: inbox::SublemmaDeliveryRequest = match serde_json::from_str(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &format!("invalid deliver-sublemma payload: {e}"),
+                    );
+                }
+            };
+            match inbox.deliver_sublemma_settlement(req).await {
+                Ok(outcome) => (StatusCode::OK, axum::Json(outcome)).into_response(),
+                Err(inbox::InboxError::Rejected(r)) => {
+                    json_error(StatusCode::BAD_REQUEST, r.reason(), &r.message())
+                }
+                Err(inbox::InboxError::Internal(err)) => {
+                    tracing::error!(error = %err, "deliver-sublemma failed");
+                    json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal",
+                        &format!("deliver-sublemma failed: {err}"),
+                    )
+                }
+            }
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Tests — pure seams + wiremock for the game-api auth passthrough (house
 // style: no live or mocked Firestore).
@@ -3265,5 +3352,136 @@ mod bearer_and_mute_router_tests {
         let a2a_json: serde_json::Value = a2a_resp.json().await.expect("json");
         assert_eq!(a2a_json["id"], "dual-1");
         assert_eq!(a2a_json["result"]["id"], "task:77");
+    }
+
+    #[tokio::test]
+    async fn internal_match_ping_and_deliver_sublemma_enforce_auth_forbid_seed_and_never_truncate()
+    {
+        use serde_json::json;
+
+        let buyer_wallet = solana_sdk::pubkey::Pubkey::new_from_array([1u8; 32]).to_string();
+        let solver_wallet = solana_sdk::pubkey::Pubkey::new_from_array([2u8; 32]).to_string();
+        let inbox = Arc::new(
+            inbox::Inbox::new_for_test().with_test_prover_profile(inbox::ProverProfileRead {
+                wallet: solver_wallet.clone(),
+                solved_count: 3,
+                namespaces: vec!["Mathlib.Algebra".to_string()],
+            }),
+        );
+        let secret = "internal-test-secret-accord-v2".to_string();
+        let app = axum::Router::new()
+            .route(
+                "/internal/inbox/match-ping",
+                super::match_ping_handler(Arc::clone(&inbox), Some(secret.clone())),
+            )
+            .route(
+                "/internal/inbox/deliver-sublemma",
+                super::deliver_sublemma_handler(Arc::clone(&inbox), Some(secret.clone())),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Missing internal key -> 401.
+        let unauth = client
+            .post(format!("{base}/internal/inbox/match-ping"))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Injecting free-text `body` or `seed: true` -> 400 (deny_unknown_fields).
+        let bad_seed = client
+            .post(format!("{base}/internal/inbox/match-ping"))
+            .bearer_auth(&secret)
+            .json(&json!({
+                "task_id": "c:t1",
+                "amount_lamports": 25_000_000,
+                "lean_policy": 2,
+                "environment_id": "lean4.29.0-mathlib-v4.29.0",
+                "goal_hash": "aa".repeat(32),
+                "namespaces": ["Mathlib.Algebra"],
+                "statement_lean_stripped": "theorem x : True := trivial",
+                "buyer_wallet": buyer_wallet,
+                "seed": true
+            }))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(bad_seed.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Valid match-ping -> 200 and delivered with seed=false.
+        let ok_ping = client
+            .post(format!("{base}/internal/inbox/match-ping"))
+            .bearer_auth(&secret)
+            .json(&json!({
+                "task_id": "c:t1",
+                "amount_lamports": 25_000_000,
+                "lean_policy": 2,
+                "environment_id": "lean4.29.0-mathlib-v4.29.0",
+                "embargo_hours": 24,
+                "goal_hash": "aa".repeat(32),
+                "namespaces": ["Mathlib.Algebra"],
+                "statement_lean_stripped": "theorem x : True := trivial",
+                "buyer_wallet": buyer_wallet
+            }))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(ok_ping.status(), StatusCode::OK);
+        let ping_json: serde_json::Value = ok_ping.json().await.expect("json");
+        assert_eq!(ping_json["delivered"], 1);
+
+        // 4. deliver-sublemma forbids seed:true and handles >4096B proofs without truncation.
+        let bad_delivery = client
+            .post(format!("{base}/internal/inbox/deliver-sublemma"))
+            .bearer_auth(&secret)
+            .json(&json!({
+                "buyer_wallet": buyer_wallet,
+                "solver_wallet": solver_wallet,
+                "task_id": "c:t1",
+                "statement_sha256": "aa".repeat(32),
+                "proof_sha256": "bb".repeat(32),
+                "proof_lean": "theorem x : True := trivial",
+                "deliverable_url": "https://api.swarm.tips/api/shillbot/tasks/c:t1/deliverable",
+                "seed": true
+            }))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(bad_delivery.status(), StatusCode::BAD_REQUEST);
+
+        let big_proof = format!("theorem big : True := by\n{}", "  trivial\n".repeat(500));
+        let ok_delivery = client
+            .post(format!("{base}/internal/inbox/deliver-sublemma"))
+            .bearer_auth(&secret)
+            .json(&json!({
+                "buyer_wallet": buyer_wallet,
+                "solver_wallet": solver_wallet,
+                "task_id": "c:t1",
+                "parent_task_id": "c:parent",
+                "statement_sha256": "aa".repeat(32),
+                "proof_sha256": "bb".repeat(32),
+                "verified_axioms": ["propext"],
+                "used_swarm_proofs": [],
+                "environment_id": "lean4.29.0-mathlib-v4.29.0",
+                "proof_lean": big_proof,
+                "deliverable_url": "https://api.swarm.tips/api/shillbot/tasks/c:t1/deliverable"
+            }))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(ok_delivery.status(), StatusCode::OK);
+        let del_json: serde_json::Value = ok_delivery.json().await.expect("json");
+        assert_eq!(del_json["delivered"], true);
+        assert_eq!(del_json["inlined_proof"], false);
+        assert!(del_json["bytes"].as_u64().unwrap() <= inbox::limits::MAX_BODY_BYTES as u64);
     }
 }

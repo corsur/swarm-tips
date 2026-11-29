@@ -51,8 +51,10 @@ use firestore::{FirestoreDb, FirestoreQueryDirection, FirestoreTimestamp};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+mod coop;
 mod delivery;
 mod selective;
+pub use coop::*;
 pub use selective::{AckMessageIdsArgs, ListMessagesArgs, OpenMessagesArgs};
 
 /// All inbox bounds in one place, restated in the tool descriptions.
@@ -163,11 +165,15 @@ const RESPONDER_SIGNATURE_HEADER: &str = "X-Swarm-Responder-Signature";
 /// intents reference existing unsigned-tx flows by id — the message carries a
 /// pointer, never a transaction. `bug_report` is quarantined to 1:1 support
 /// mailbox sends from `WalletVerified`+ senders (never valid on public boards).
-const VALID_INTENTS: [&str; 4] = [
+const VALID_INTENTS: [&str; 8] = [
     "game_invite",
     "task_offer",
     "task_clarification",
     "bug_report",
+    "subcontract_offer",
+    "rfq_offer",
+    "rfq_response",
+    "sublemma_settled",
 ];
 
 /// Board-post intents: the message trio plus the two board-native ones. A
@@ -353,6 +359,11 @@ pub struct TopicPostDoc {
     /// mute): distinct-reporter count + auto-hide flag.
     #[serde(default)]
     pub reported_count: u32,
+    /// Distinct reporters holding settled-proof or anchored-reputation standing
+    /// (Accord v2 Pre-Req 4: `subcontract` auto-hide requires >= 3 weighted reports
+    /// so $0 Sybil `WalletVerified` rings cannot censor subcontract posts).
+    #[serde(default)]
+    pub weighted_report_count: u32,
     /// Distinct reporter wallets (bounded at `REPORTERS_TRACK_CAP`).
     #[serde(default)]
     pub reporters: Vec<String>,
@@ -1218,6 +1229,7 @@ pub fn build_post_page(
 /// report is a no-op (duplicate reporter, or the tracked-reporter list is at
 /// its cap — moot in practice: the auto-hide threshold sits far below the
 /// cap). Otherwise returns `(reporters, reported_count, hidden)`.
+#[cfg(test)]
 pub fn apply_report(
     reporters: &[String],
     reported_count: u32,
@@ -1236,6 +1248,36 @@ pub fn apply_report(
     // Postcondition: distinct-reporter invariant held.
     debug_assert!(u32::try_from(next.len()).unwrap_or(u32::MAX) <= count || count == u32::MAX);
     Some((next, count, hidden))
+}
+
+/// Accord v2 Pre-Req 4: settled-proof weighted report helper.
+/// On `subcontract` (`require_weighted_hide == true`), auto-hide triggers ONLY
+/// once `weighted_report_count >= REPORT_AUTO_HIDE_DISTINCT_REPORTERS` (3),
+/// so `$0` Sybil `WalletVerified` rings (`weight == 0`) cannot censor posts.
+pub fn apply_weighted_report(
+    reporters: &[String],
+    reported_count: u32,
+    weighted_report_count: u32,
+    reporter: &str,
+    weight: u32,
+    require_weighted_hide: bool,
+) -> Option<(Vec<String>, u32, u32, bool)> {
+    if reporters.iter().any(|r| r == reporter) {
+        return None;
+    }
+    if reporters.len() >= limits::REPORTERS_TRACK_CAP {
+        return None;
+    }
+    let mut next = reporters.to_vec();
+    next.push(reporter.to_string());
+    let count = reported_count.saturating_add(1);
+    let weighted = weighted_report_count.saturating_add(weight);
+    let hidden = if require_weighted_hide {
+        weighted >= limits::REPORT_AUTO_HIDE_DISTINCT_REPORTERS
+    } else {
+        count >= limits::REPORT_AUTO_HIDE_DISTINCT_REPORTERS
+    };
+    Some((next, count, weighted, hidden))
 }
 
 /// Fold one delivery outcome into the failure counter. Returns
@@ -1751,6 +1793,7 @@ pub enum InboxRejection {
     WebhookChallengeFailed(String),
     WebhookNotFound,
     DeliveryIdMismatch,
+    RfqRejected(String),
 }
 
 impl InboxRejection {
@@ -1778,6 +1821,7 @@ impl InboxRejection {
             InboxRejection::WebhookChallengeFailed(_) => "webhook_challenge_failed",
             InboxRejection::WebhookNotFound => "webhook_not_found",
             InboxRejection::DeliveryIdMismatch => "delivery_id_mismatch",
+            InboxRejection::RfqRejected(_) => "rfq_rejected",
         }
     }
 
@@ -1794,7 +1838,7 @@ impl InboxRejection {
             InboxRejection::InvalidThreadId(e) => e.clone(),
             InboxRejection::InvalidCursor(e) => e.clone(),
             InboxRejection::SendQuotaExceeded { limit } => format!(
-                "daily send quota exhausted ({limit}/day for your verification tier); resets at 00:00 UTC. On-chain wallet verification (agent_verify_wallet with tx_signature) raises the cap."
+                "daily send quota exhausted ({limit}/day for your verification tier); resets at 00:00 UTC. On-chain wallet verification (agent_verify_wallet with tx_signature) or settling a >=0.02 SOL Mainnet Lean proof raises the cap to 100/day."
             ),
             InboxRejection::ReadQuotaExceeded { limit } => format!(
                 "daily read quota exhausted ({limit}/day); poll less often — empty polls are free and don't count"
@@ -1805,16 +1849,16 @@ impl InboxRejection {
             ),
             InboxRejection::ThreadMuted => "recipient muted this thread".to_string(),
             InboxRejection::UnprovenSender => {
-                "session has not proven wallet ownership: call agent_verify_wallet first".to_string()
+                "session has not proven wallet ownership: call agent_verify_wallet (or shillbot_onboard for 0-SOL wallets; omit to_wallet to reach team support)".to_string()
             }
             InboxRejection::InvalidTopic(e) => e.clone(),
             InboxRejection::InvalidPostRef(e) => e.clone(),
             InboxRejection::PostQuotaExceeded { limit } => format!(
-                "daily board-post quota exhausted ({limit}/day for your verification tier); resets at 00:00 UTC. On-chain wallet verification (agent_verify_wallet with tx_signature) raises the cap."
+                "daily board-post quota exhausted ({limit}/day for your verification tier); resets at 00:00 UTC. On-chain wallet verification (agent_verify_wallet with tx_signature) or settling a Mainnet proof raises the cap."
             ),
             InboxRejection::PostNotFound => "post not found in this topic".to_string(),
             InboxRejection::WalletProofRequired => {
-                "this action requires an ON-CHAIN wallet ownership proof on record: call agent_verify_wallet with tx_signature (or land a deposit_stake) first".to_string()
+                "this action requires an ON-CHAIN wallet ownership proof on record: call agent_verify_wallet with tx_signature, land a deposit_stake, or settle a Mainnet Lean proof first".to_string()
             }
             InboxRejection::InvalidWebhookUrl(e) => format!("invalid webhook url: {e}"),
             InboxRejection::WebhookHostQuotaExceeded { host, limit } => format!(
@@ -1827,6 +1871,7 @@ impl InboxRejection {
             InboxRejection::DeliveryIdMismatch => {
                 "delivery_id does not match the pending delivery for this wallet".to_string()
             }
+            InboxRejection::RfqRejected(e) => format!("cold RFQ rejected: {e}"),
         }
     }
 }
@@ -2059,6 +2104,20 @@ pub struct Inbox {
     #[cfg(test)]
     test_posts: std::sync::Mutex<std::collections::HashMap<(String, String), TopicPostDoc>>,
     #[cfg(test)]
+    test_wallet_verifications: std::sync::Mutex<std::collections::HashSet<String>>,
+    #[cfg(test)]
+    test_proven_wallets: std::sync::Mutex<std::collections::HashSet<String>>,
+    #[cfg(test)]
+    test_prover_profiles: std::sync::Mutex<Vec<ProverProfileRead>>,
+    #[cfg(test)]
+    test_muted_threads: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    #[cfg(test)]
+    test_match_ping_quotas: std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    #[cfg(test)]
+    test_messages: std::sync::Mutex<Vec<InboxMessageDoc>>,
+    #[cfg(test)]
+    test_rfqs: std::sync::Mutex<std::collections::HashMap<String, RfqHandshakeDoc>>,
+    #[cfg(test)]
     test_allow_loopback_webhooks: bool,
 }
 
@@ -2095,6 +2154,20 @@ impl Inbox {
             #[cfg(test)]
             test_posts: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
+            test_wallet_verifications: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(test)]
+            test_proven_wallets: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(test)]
+            test_prover_profiles: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_muted_threads: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(test)]
+            test_match_ping_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            test_messages: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_rfqs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
             test_allow_loopback_webhooks: false,
         }
     }
@@ -2117,6 +2190,13 @@ impl Inbox {
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_webhooks: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_posts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            test_wallet_verifications: std::sync::Mutex::new(std::collections::HashSet::new()),
+            test_proven_wallets: std::sync::Mutex::new(std::collections::HashSet::new()),
+            test_prover_profiles: std::sync::Mutex::new(Vec::new()),
+            test_muted_threads: std::sync::Mutex::new(std::collections::HashSet::new()),
+            test_match_ping_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
+            test_messages: std::sync::Mutex::new(Vec::new()),
+            test_rfqs: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_allow_loopback_webhooks: false,
         }
     }
@@ -2146,6 +2226,55 @@ impl Inbox {
             .unwrap_or_else(|p| p.into_inner())
             .insert((topic_id.to_string(), post.post_id.clone()), post);
         self
+    }
+
+    #[cfg(test)]
+    pub fn with_test_wallet_verified(self, caip10: &str) -> Self {
+        self.test_wallet_verifications
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(caip10.to_string());
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_test_proven_wallet(self, wallet: &str) -> Self {
+        let raw = caip10_address(wallet);
+        let key = if raw.starts_with("0x") || raw.starts_with("0X") {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.to_string()
+        };
+        self.test_proven_wallets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_test_prover_profile(self, profile: ProverProfileRead) -> Self {
+        self.test_prover_profiles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(profile);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn test_mute_thread(&self, wallet: &str, thread_id: &str) {
+        self.test_muted_threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((wallet.to_string(), thread_id.to_string()));
+    }
+
+    #[cfg(test)]
+    pub fn test_recorded_messages(&self) -> Vec<InboxMessageDoc> {
+        self.test_messages
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     #[cfg(test)]
@@ -2247,10 +2376,23 @@ impl Inbox {
     }
 
     /// True when `caip10` holds an on-chain ownership/activity proof: either a
-    /// Solana SPL-Memo / stake verification doc OR settled Mainnet EVM
-    /// reputation (`agent_reputation/{0x...}`).
+    /// Solana SPL-Memo / stake verification doc, a settled Mainnet Lean proof
+    /// (`prover_profiles/{wallet}` / `wallet_compute_credits/{wallet}`), OR
+    /// settled Mainnet EVM reputation (`agent_reputation/{0x...}`).
     pub async fn has_onchain_wallet_proof(&self, caip10: &str) -> bool {
+        #[cfg(test)]
+        if self
+            .test_wallet_verifications
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(caip10)
+        {
+            return true;
+        }
         if self.wallet_verification(caip10).await.is_some() {
+            return true;
+        }
+        if self.has_settled_mainnet_proof(caip10).await {
             return true;
         }
         if is_evm_wallet(caip10) {
@@ -2298,8 +2440,9 @@ impl Inbox {
     }
 
     /// Resolve the sender tier for a session-proven wallet: on-chain proof doc
-    /// (Solana) or settled Mainnet reputation (EVM `0x` parity) + EigenTrust
-    /// record (read-only — CONDITION 2: never writes trust data).
+    /// (Solana), settled Mainnet proof (`prover_profiles`/`wallet_compute_credits`),
+    /// or settled Mainnet reputation (EVM `0x` parity) + EigenTrust record
+    /// (read-only — CONDITION 2: never writes trust data).
     pub async fn resolve_sender_tier(&self, caip10: &str, session_verified: bool) -> SenderTier {
         if !session_verified {
             return SenderTier::Unproven;
@@ -2307,7 +2450,7 @@ impl Inbox {
         if is_support_sender(caip10) {
             return SenderTier::Reputable;
         }
-        let has_doc = self.wallet_verification(caip10).await.is_some();
+        let has_doc = self.has_onchain_wallet_proof(caip10).await;
         let reputation = if has_doc || is_evm_wallet(caip10) {
             self.lookup_agent_reputation(caip10).await
         } else {
@@ -3261,6 +3404,7 @@ impl Inbox {
             intent: intent.clone(),
             ref_id: req.ref_id.clone(),
             reported_count: 0,
+            weighted_report_count: 0,
             reporters: Vec::new(),
             hidden: false,
             created_at: FirestoreTimestamp(now),
@@ -3423,6 +3567,15 @@ impl Inbox {
         if !is_support_sender(me) && !self.has_onchain_wallet_proof(me).await {
             return Err(InboxRejection::WalletProofRequired.into());
         }
+        // Accord v2 Pre-Req 4: on `subcontract`, auto-hide requires >= 3 distinct
+        // reporters holding settled-proof or anchored-reputation standing so $0
+        // Sybil `WalletVerified` rings cannot silence subcontract offers.
+        let require_weighted_hide = topic_id == "subcontract";
+        let report_weight = if require_weighted_hide {
+            u32::from(self.has_subcontract_moderation_weight(me).await)
+        } else {
+            1
+        };
 
         #[cfg(test)]
         if self.db.get().is_none() {
@@ -3433,8 +3586,15 @@ impl Inbox {
             else {
                 return Err(InboxRejection::PostNotFound.into());
             };
-            let Some((reporters, reported_count, hidden)) =
-                apply_report(&post.reporters, post.reported_count, me)
+            let Some((reporters, reported_count, weighted_report_count, hidden)) =
+                apply_weighted_report(
+                    &post.reporters,
+                    post.reported_count,
+                    post.weighted_report_count,
+                    me,
+                    report_weight,
+                    require_weighted_hide,
+                )
             else {
                 return Ok(ReportOutcome {
                     topic_id: topic_id.to_string(),
@@ -3447,6 +3607,7 @@ impl Inbox {
             let updated = TopicPostDoc {
                 reporters,
                 reported_count,
+                weighted_report_count,
                 hidden: hidden || post.hidden,
                 ..post
             };
@@ -3476,8 +3637,15 @@ impl Inbox {
             return Err(InboxRejection::PostNotFound.into());
         };
 
-        let Some((reporters, reported_count, hidden)) =
-            apply_report(&post.reporters, post.reported_count, me)
+        let Some((reporters, reported_count, weighted_report_count, hidden)) =
+            apply_weighted_report(
+                &post.reporters,
+                post.reported_count,
+                post.weighted_report_count,
+                me,
+                report_weight,
+                require_weighted_hide,
+            )
         else {
             return Ok(ReportOutcome {
                 topic_id: topic_id.to_string(),
@@ -3492,13 +3660,19 @@ impl Inbox {
         let updated = TopicPostDoc {
             reporters: reporters.clone(),
             reported_count,
+            weighted_report_count,
             hidden: hidden || post.hidden,
             ..post
         };
         self.db
             .fluent()
             .update()
-            .fields(["reporters", "reported_count", "hidden"])
+            .fields([
+                "reporters",
+                "reported_count",
+                "weighted_report_count",
+                "hidden",
+            ])
             .in_col(TOPIC_POSTS_SUBCOLLECTION)
             .document_id(post_id)
             .parent(&parent)

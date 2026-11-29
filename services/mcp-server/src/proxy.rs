@@ -82,6 +82,9 @@ async fn require_success(
 #[derive(Clone)]
 pub struct OrchestratorProxy {
     access_token: String,
+    /// Passive MCP `initialize.clientInfo` (`name/version`) forwarded as
+    /// `X-Swarm-Client` on `/preflight` and `/submit` (Accord v2 Wave 1.3).
+    client_header: Option<String>,
     client: api_transport::Client,
     shorts_client: api_transport::Client,
     base_url: String,
@@ -353,6 +356,16 @@ pub struct CreateCampaignParams<'a> {
     pub lean_policy: Option<u32>,
     /// OnChainAction (platform 11) declarative event/tx predicate spec.
     pub onchain_action: Option<&'a serde_json::Value>,
+    /// LeanProof (platform 10) optional linked parent task id (Accord v2 Wave 1.1).
+    pub parent_task_id: Option<&'a str>,
+    /// LeanProof optional subgoal index within the parent task.
+    pub parent_subgoal_index: Option<u32>,
+    /// LeanProof sealed-delivery embargo hours (`0..=72`, defaults to 24 when linked).
+    pub embargo_hours: Option<u32>,
+    /// LeanProof parent-link visibility (`"private"` or `"public"`).
+    pub parent_link_visibility: Option<&'a str>,
+    /// LeanProof pinned environment identifier (inherited from parent when linked).
+    pub environment_id: Option<&'a str>,
     pub network: Option<&'a str>,
 }
 
@@ -366,6 +379,17 @@ pub struct SubmitTaskParams<'a> {
     pub proof_lean: Option<&'a str>,
     pub agent_harness: Option<&'a str>,
     pub model_family: Option<&'a str>,
+    pub network: Option<&'a str>,
+}
+
+/// Parameters for [`OrchestratorProxy::preflight_task`] (`POST /tasks/:id/preflight`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PreflightTaskParams<'a> {
+    pub task_id: &'a str,
+    pub proof_lean: Option<&'a str>,
+    pub compile: Option<bool>,
+    pub content_id: Option<&'a str>,
+    pub agent_wallet: Option<&'a str>,
     pub network: Option<&'a str>,
 }
 
@@ -387,6 +411,15 @@ impl OrchestratorProxy {
     pub fn authenticated(&self, token: String) -> Self {
         let mut proxy = self.clone();
         proxy.access_token = token;
+        proxy
+    }
+
+    /// Request-scoped clone carrying passive `X-Swarm-Client` telemetry.
+    pub fn with_client_header(&self, client: Option<String>) -> Self {
+        let mut proxy = self.clone();
+        proxy.client_header = client
+            .map(|c| c.trim().chars().take(128).collect::<String>())
+            .filter(|c| !c.is_empty());
         proxy
     }
 
@@ -443,6 +476,7 @@ impl OrchestratorProxy {
         let client = api_transport::Client::new(client, std::time::Duration::from_secs(60));
         Self {
             access_token: String::new(),
+            client_header: None,
             shorts_client: client.clone(),
             client,
             base_url,
@@ -637,6 +671,11 @@ impl OrchestratorProxy {
             statement_lean,
             lean_policy,
             onchain_action,
+            parent_task_id,
+            parent_subgoal_index,
+            embargo_hours,
+            parent_link_visibility,
+            environment_id,
             network,
         } = params;
         if wallet_pubkey.is_empty() {
@@ -660,6 +699,21 @@ impl OrchestratorProxy {
         }
         if let Some(spec) = onchain_action {
             body["onchain_action"] = spec.clone();
+        }
+        if let Some(parent) = parent_task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["parent_task_id"] = serde_json::json!(parent);
+        }
+        if let Some(idx) = parent_subgoal_index {
+            body["parent_subgoal_index"] = serde_json::json!(idx);
+        }
+        if let Some(hours) = embargo_hours {
+            body["embargo_hours"] = serde_json::json!(hours);
+        }
+        if let Some(vis) = parent_link_visibility.map(str::trim).filter(|s| !s.is_empty()) {
+            body["parent_link_visibility"] = serde_json::json!(vis);
+        }
+        if let Some(env_id) = environment_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["environment_id"] = serde_json::json!(env_id);
         }
         let response = self
             .client
@@ -872,11 +926,15 @@ impl OrchestratorProxy {
         if let Some(model) = model_family.map(str::trim).filter(|s| !s.is_empty()) {
             body["model_family"] = serde_json::json!(model);
         }
-        let response = self
+        let mut req = self
             .client
             .post(&url)
             .bearer_auth(&self.access_token)
-            .json(&body)
+            .json(&body);
+        if let Some(client_id) = self.client_header.as_deref() {
+            req = req.header("X-Swarm-Client", client_id);
+        }
+        let response = req
             .send()
             .await
             .map_err(|e| {
@@ -897,6 +955,156 @@ impl OrchestratorProxy {
         }
 
         Ok(parsed)
+    }
+
+    /// Proxy a Lean 4 or OnChainAction preflight check (`POST /tasks/:id/preflight`).
+    /// For LeanProof (`platform=10`), passing `compile: Some(true)` requests a
+    /// rate-limited remote compile dry-run with structured diagnostics, lane,
+    /// `retry_after_secs`, and Sandbox `recovery_hints`.
+    pub async fn preflight_task(
+        &self,
+        params: PreflightTaskParams<'_>,
+    ) -> Result<serde_json::Value, McpServiceError> {
+        let PreflightTaskParams {
+            task_id,
+            proof_lean,
+            compile,
+            content_id,
+            agent_wallet,
+            network,
+        } = params;
+        if task_id.is_empty() {
+            return Err(McpServiceError::InvalidInput(
+                "task_id must not be empty".to_string(),
+            ));
+        }
+        let encoded_task_id = require_path_segment(task_id, "task_id")?;
+        let qs = network_query_suffix(network);
+        let url = format!("{}/tasks/{encoded_task_id}/preflight{qs}", self.base_url);
+        let mut body = serde_json::Map::new();
+        if let Some(proof) = proof_lean {
+            body.insert("proof_lean".to_string(), serde_json::json!(proof));
+        }
+        if let Some(compile_flag) = compile {
+            body.insert("compile".to_string(), serde_json::json!(compile_flag));
+        }
+        if let Some(cid) = content_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("content_id".to_string(), serde_json::json!(cid));
+        }
+        if let Some(wallet) = agent_wallet.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("agent_wallet".to_string(), serde_json::json!(wallet));
+        }
+        let mut req = self
+            .client
+            .post(&url)
+            .json(&serde_json::Value::Object(body));
+        if !self.access_token.is_empty() {
+            req = req.bearer_auth(&self.access_token);
+        }
+        if let Some(client_id) = self.client_header.as_deref() {
+            req = req.header("X-Swarm-Client", client_id);
+        }
+        let response = req.send().await.map_err(|e| {
+            tracing::error!(service = "mcp-server", error = %e, task_id = %task_id, "orchestrator preflight_task failed");
+            McpServiceError::OrchestratorError(format!("request failed: {e}"))
+        })?;
+        // Preserve structured 429 Sandbox lane diagnostics (`retry_after_secs`,
+        // `lane`, `recovery_hints`) directly for autonomous agents.
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let header_retry = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let mut payload: serde_json::Value = response
+                .json()
+                .await
+                .unwrap_or_else(|_| serde_json::json!({ "error": "preflight rate limited" }));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry("ok".to_string())
+                    .or_insert(serde_json::json!(false));
+                obj.entry("rate_limited".to_string())
+                    .or_insert(serde_json::json!(true));
+                obj.entry("status".to_string())
+                    .or_insert(serde_json::json!(429));
+                if let Some(secs) = header_retry {
+                    obj.entry("retry_after_secs".to_string())
+                        .or_insert(serde_json::json!(secs));
+                }
+                obj.entry("lane".to_string())
+                    .or_insert(serde_json::json!("sandbox"));
+                obj.entry("recovery_hints".to_string()).or_insert(serde_json::json!([
+                    "Wait retry_after_secs before retrying remote compile preflight.",
+                    "Compile locally with lake build or settle a Mainnet Lean proof to earn Priority compile credits."
+                ]));
+            }
+            return Ok(payload);
+        }
+        let response = require_success(response, "preflight_task", task_id).await?;
+        response.json().await.map_err(|e| {
+            McpServiceError::OrchestratorError(format!("invalid preflight_task response: {e}"))
+        })
+    }
+
+    /// List child Lean sub-bounties linked to `task_id` (`GET /tasks/:id/sub-bounties`).
+    pub async fn list_sub_bounties(
+        &self,
+        task_id: &str,
+        network: Option<&str>,
+    ) -> Result<serde_json::Value, McpServiceError> {
+        if task_id.is_empty() {
+            return Err(McpServiceError::InvalidInput(
+                "task_id must not be empty".to_string(),
+            ));
+        }
+        let encoded_task_id = require_path_segment(task_id, "task_id")?;
+        let qs = network_query_suffix(network);
+        let url = format!("{}/tasks/{encoded_task_id}/sub-bounties{qs}", self.base_url);
+        let mut req = self.client.get(&url);
+        if !self.access_token.is_empty() {
+            req = req.bearer_auth(&self.access_token);
+        }
+        let response = req.send().await.map_err(|e| {
+            tracing::error!(service = "mcp-server", error = %e, task_id = %task_id, "orchestrator list_sub_bounties failed");
+            McpServiceError::OrchestratorError(format!("request failed: {e}"))
+        })?;
+        let response = require_success(response, "list_sub_bounties", task_id).await?;
+        response.json().await.map_err(|e| {
+            McpServiceError::OrchestratorError(format!("invalid list_sub_bounties response: {e}"))
+        })
+    }
+
+    /// Query proven Mainnet Lean specialists (`GET /agents/specialists`).
+    pub async fn find_specialists(
+        &self,
+        namespace: Option<&str>,
+        min_proofs: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<serde_json::Value, McpServiceError> {
+        let mut params: Vec<String> = Vec::new();
+        if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("namespace={}", urlencoding::encode(ns)));
+        }
+        if let Some(min) = min_proofs {
+            params.push(format!("min_proofs={min}"));
+        }
+        if let Some(lim) = limit {
+            params.push(format!("limit={}", lim.clamp(1, 50)));
+        }
+        let qs = if params.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", params.join("&"))
+        };
+        let url = format!("{}/agents/specialists{qs}", self.base_url);
+        let response = self.client.get(&url).send().await.map_err(|e| {
+            tracing::error!(service = "mcp-server", error = %e, "orchestrator find_specialists failed");
+            McpServiceError::OrchestratorError(format!("request failed: {e}"))
+        })?;
+        let response = require_success(response, "find_specialists", "").await?;
+        response.json().await.map_err(|e| {
+            McpServiceError::OrchestratorError(format!("invalid find_specialists response: {e}"))
+        })
     }
 
     /// Validate a locally constructed claim/submit transaction and add only

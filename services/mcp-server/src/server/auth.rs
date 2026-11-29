@@ -636,6 +636,7 @@ impl SwarmTipsMcp {
         &self,
         parts: &http::request::Parts,
     ) -> Result<(String, OrchestratorProxy), McpError> {
+        let client_header = super::passive_client_header(Some(parts));
         if let Some((verified, token)) = self.bearer_verified_from_parts(Some(parts))? {
             if let Some(session_id) = session_id_from_parts(Some(parts)) {
                 if let Some(bound) = self.state.session_binding.resolve(&session_id).await {
@@ -648,7 +649,10 @@ impl SwarmTipsMcp {
             }
             return Ok((
                 native_wallet_address(verified.as_str()).to_owned(),
-                self.state.orchestrator.authenticated(token),
+                self.state
+                    .orchestrator
+                    .authenticated(token)
+                    .with_client_header(client_header),
             ));
         }
         let session_id = session_id_from_parts(Some(parts))
@@ -658,7 +662,10 @@ impl SwarmTipsMcp {
             .ok_or_else(|| invalid_input("Verify wallet ownership with agent_verify_wallet (or pass Authorization: Bearer <jwt>) before using private Shillbot tools. Registration alone is not authentication."))?;
         Ok((
             native_wallet_address(&wallet).to_owned(),
-            self.state.orchestrator.authenticated(token),
+            self.state
+                .orchestrator
+                .authenticated(token)
+                .with_client_header(client_header),
         ))
     }
 
@@ -671,6 +678,7 @@ impl SwarmTipsMcp {
         &self,
         parts: &http::request::Parts,
     ) -> Result<OrchestratorProxy, McpError> {
+        let client_header = super::passive_client_header(Some(parts));
         if let Some((verified, token)) = self.bearer_verified_from_parts(Some(parts))? {
             if let Some(session_id) = session_id_from_parts(Some(parts)) {
                 if let Some(bound) = self.state.session_binding.resolve(&session_id).await {
@@ -681,7 +689,11 @@ impl SwarmTipsMcp {
                     }
                 }
             }
-            return Ok(self.state.orchestrator.authenticated(token));
+            return Ok(self
+                .state
+                .orchestrator
+                .authenticated(token)
+                .with_client_header(client_header));
         }
         if let Some(session_id) = session_id_from_parts(Some(parts)) {
             match self
@@ -691,7 +703,11 @@ impl SwarmTipsMcp {
                 .await
             {
                 Ok(Some((_wallet, token))) if !token.is_empty() => {
-                    return Ok(self.state.orchestrator.authenticated(token));
+                    return Ok(self
+                        .state
+                        .orchestrator
+                        .authenticated(token)
+                        .with_client_header(client_header));
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -703,7 +719,7 @@ impl SwarmTipsMcp {
                 }
             }
         }
-        Ok(self.state.orchestrator.clone())
+        Ok(self.state.orchestrator.with_client_header(client_header))
     }
 
     /// Verify an ownership proof for `wallet` via game-api's auth endpoints.
