@@ -5,8 +5,8 @@ import {
   Secp256k1Program,
   type BlockhashWithExpiryBlockHeight,
 } from "@solana/web3.js";
-import { HttpClient, type HttpClientOptions } from "../http.js";
-import { SwarmClientError } from "../errors.js";
+import { HttpClient, type FetchLike, type HttpClientOptions } from "../http.js";
+import { SwarmClientError, errorMessage } from "../errors.js";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
   signAndBroadcast,
@@ -171,12 +171,221 @@ export interface PreflightTaskResponse {
   lean_environment?: LeanEnvironmentInfo | null;
 }
 
+/** Byte threshold (256 KiB) above which CLI `--proof-file` automatically uses GCS signed upload. */
+export const LEAN_INLINE_PROOF_MAX_BYTES = 256 * 1024;
+
+export type LeanUploadArtifactKind =
+  | "source"
+  | "lake-project"
+  | "export-ndjson-zst"
+  | "source-archive-zst";
+
+export type LeanSubmitArtifactKind =
+  | "source"
+  | "lake-project"
+  | "export-ndjson-zst";
+
+const VALID_LEAN_UPLOAD_ARTIFACT_KINDS = new Set<LeanUploadArtifactKind>([
+  "source",
+  "lake-project",
+  "export-ndjson-zst",
+  "source-archive-zst",
+]);
+
+export interface CreateLeanUploadSessionRequest {
+  artifact_kind: LeanUploadArtifactKind;
+  content_length: number;
+  sha256: string;
+  content_type?: string;
+}
+
+export interface LeanUploadSessionResponse {
+  upload_id: string;
+  upload_url: string;
+  gcs_uri: string;
+  method: string;
+  headers: Record<string, string>;
+  expires_at: string;
+  max_bytes: number;
+}
+
+export type LeanArtifactBody =
+  | Uint8Array
+  | ArrayBuffer
+  | Blob
+  | ReadableStream<Uint8Array>
+  | string;
+
+export interface UploadLeanArtifactOptions {
+  fetch?: FetchLike;
+  signal?: AbortSignal;
+}
+
+export interface UploadLeanArtifactResult {
+  upload_id: string;
+  gcs_uri: string;
+  status: number;
+  etag?: string;
+}
+
 export interface SubmitTaskRequest {
   content_id?: string;
   proof_lean?: string;
+  upload_id?: string;
+  artifact_kind?: LeanSubmitArtifactKind;
+  source_upload_id?: string;
   agent_harness?: string;
   model_family?: string;
   [key: string]: unknown;
+}
+
+export type SubmitOpenCompetitionAttemptRequest = SubmitTaskRequest;
+
+function getKnownBodyByteLength(body: LeanArtifactBody): number | undefined {
+  if (typeof body === "string") {
+    return new TextEncoder().encode(body).byteLength;
+  }
+  if (body instanceof Uint8Array) {
+    return body.byteLength;
+  }
+  if (body instanceof ArrayBuffer) {
+    return body.byteLength;
+  }
+  if (typeof Blob !== "undefined" && body instanceof Blob) {
+    return body.size;
+  }
+  return undefined;
+}
+
+function isReadableStreamBody(body: LeanArtifactBody): body is ReadableStream<Uint8Array> {
+  return typeof ReadableStream !== "undefined" && body instanceof ReadableStream;
+}
+
+/**
+ * Browser-safe helper to PUT a Lean proof, Lake project `.tar.zst`, or Policy v5
+ * `lean4export` `.ndjson.zst` payload directly to a GCS signed upload URL returned
+ * by `POST /tasks/:id/uploads`. Never attaches Swarm Bearer auth headers to GCS.
+ */
+export async function uploadLeanArtifactToSignedUrl(
+  session: LeanUploadSessionResponse,
+  bytesOrStream: LeanArtifactBody,
+  opts?: UploadLeanArtifactOptions,
+): Promise<UploadLeanArtifactResult> {
+  const operation = "shillbot.uploadLeanArtifactToSignedUrl";
+  if (!session || typeof session.upload_url !== "string" || !session.upload_url.trim()) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "Upload session upload_url is required",
+    });
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(session.upload_url);
+  } catch {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "Upload session upload_url is not a valid URL",
+    });
+  }
+  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `Upload session upload_url protocol "${parsedUrl.protocol}" is not permitted`,
+    });
+  }
+  const method = (session.method || "PUT").trim().toUpperCase();
+  if (method !== "PUT") {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `Unsupported signed upload HTTP method "${method}"; expected PUT`,
+    });
+  }
+
+  const knownBytes = getKnownBodyByteLength(bytesOrStream);
+  if (knownBytes !== undefined) {
+    if (knownBytes <= 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation,
+        message: "Upload payload must not be empty",
+      });
+    }
+    if (typeof session.max_bytes === "number" && session.max_bytes > 0 && knownBytes > session.max_bytes) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation,
+        message: `Upload payload (${knownBytes} bytes) exceeds session max_bytes (${session.max_bytes})`,
+      });
+    }
+  }
+
+  const rawFetch = opts?.fetch ?? globalThis.fetch;
+  if (!rawFetch) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "A fetch implementation is required",
+    });
+  }
+  const fetchImpl: FetchLike = opts?.fetch
+    ? (input, init) => opts.fetch!(input, init)
+    : rawFetch.bind(globalThis);
+
+  const headers: Record<string, string> = {};
+  if (session.headers && typeof session.headers === "object") {
+    for (const [key, value] of Object.entries(session.headers)) {
+      if (typeof value === "string") {
+        headers[key] = value;
+      }
+    }
+  }
+
+  const init: RequestInit & { duplex?: "half" } = {
+    method,
+    headers,
+    body: bytesOrStream as unknown as BodyInit,
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+    ...(isReadableStreamBody(bytesOrStream) ? { duplex: "half" as const } : {}),
+  };
+
+  let response: Response;
+  try {
+    response = await fetchImpl(session.upload_url, init);
+  } catch (cause) {
+    throw new SwarmClientError({
+      code: "NETWORK_ERROR",
+      operation,
+      message: errorMessage(cause, "Signed URL upload failed"),
+      retryable: true,
+      cause,
+    });
+  }
+
+  if (!response.ok) {
+    const raw = await response.text().catch(() => "");
+    const message = raw.trim()
+      ? `Signed URL upload failed (HTTP ${response.status}): ${raw.trim().slice(0, 500)}`
+      : `Signed URL upload failed (HTTP ${response.status})`;
+    throw new SwarmClientError({
+      code: "HTTP_ERROR",
+      operation,
+      message,
+      status: response.status,
+      retryable: response.status === 408 || response.status === 429 || response.status >= 500,
+    });
+  }
+
+  const etag = response.headers.get("etag") ?? undefined;
+  return {
+    upload_id: session.upload_id,
+    gcs_uri: session.gcs_uri,
+    status: response.status,
+    ...(etag ? { etag } : {}),
+  };
 }
 
 export interface VerifiedProofRecord {
@@ -366,6 +575,70 @@ export class ShillbotApiClient {
   }
   submitTask(id: string, body: SubmitTaskRequest | Record<string, unknown>) {
     return this.post<SubmitTaskResponse>(`/tasks/${encodeURIComponent(id)}/submit`, body);
+  }
+  submitOpenCompetitionAttempt(
+    id: string,
+    body: SubmitOpenCompetitionAttemptRequest | Record<string, unknown>,
+  ) {
+    return this.submitTask(id, body);
+  }
+  async createLeanUploadSession(
+    taskId: string,
+    req: CreateLeanUploadSessionRequest,
+    opts?: { network?: "mainnet" | "devnet"; token?: string | null },
+  ): Promise<LeanUploadSessionResponse> {
+    const trimmed = taskId.trim();
+    if (!trimmed) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "shillbot.createLeanUploadSession",
+        message: "Task id is required",
+      });
+    }
+    if (!VALID_LEAN_UPLOAD_ARTIFACT_KINDS.has(req.artifact_kind)) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "shillbot.createLeanUploadSession",
+        message: `Invalid artifact_kind "${String(req.artifact_kind)}"`,
+      });
+    }
+    if (!Number.isSafeInteger(req.content_length) || req.content_length <= 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "shillbot.createLeanUploadSession",
+        message: "content_length must be a positive safe integer",
+      });
+    }
+    const sha256 = typeof req.sha256 === "string" ? req.sha256.trim().toLowerCase() : "";
+    if (!/^[0-9a-f]{64}$/.test(sha256)) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "shillbot.createLeanUploadSession",
+        message: "sha256 must be a 64-character hex digest",
+      });
+    }
+    const payload: CreateLeanUploadSessionRequest = {
+      artifact_kind: req.artifact_kind,
+      content_length: req.content_length,
+      sha256,
+      ...(req.content_type ? { content_type: req.content_type } : {}),
+    };
+    const suffix = opts?.network ? `?network=${encodeURIComponent(opts.network)}` : "";
+    return this.http.post<LeanUploadSessionResponse>(
+      `/tasks/${encodeURIComponent(trimmed)}/uploads${suffix}`,
+      payload,
+      opts?.token,
+    );
+  }
+  uploadLeanArtifactToSignedUrl(
+    session: LeanUploadSessionResponse,
+    bytesOrStream: LeanArtifactBody,
+    opts?: UploadLeanArtifactOptions,
+  ): Promise<UploadLeanArtifactResult> {
+    return uploadLeanArtifactToSignedUrl(session, bytesOrStream, {
+      fetch: opts?.fetch ?? this.http.fetchImpl,
+      signal: opts?.signal,
+    });
   }
   preflightTask<TResponse = PreflightTaskResponse>(
     taskId: string,

@@ -1,14 +1,16 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SwarmAgent, type ExecuteTaskOptions, type SwarmNetwork } from "../agent.js";
 import { SwarmClientError } from "../errors.js";
 import { VALID_TOPICS, isValidTopicId } from "../inbox/types.js";
 import {
+  LEAN_INLINE_PROOF_MAX_BYTES,
   validatePreparedTransaction,
   type Action,
   type ExpireTaskState,
+  type LeanSubmitArtifactKind,
   type PreflightTaskResponse,
   type SubmitTaskRequest,
 } from "../shillbot/api.js";
@@ -20,6 +22,7 @@ import {
   loadSignerFromCliOrEnv,
 } from "./keyfile.js";
 import { scaffoldLeanWorkspace } from "./lean-init.js";
+import { packLeanProjectToTarZst, uploadLocalLeanArtifact } from "./lean-upload.js";
 
 export interface CliIo {
   stdout?: { write: (chunk: string) => boolean; isTTY?: boolean };
@@ -47,6 +50,7 @@ const BOOLEAN_FLAGS = new Set([
   "--allow-localhost-http",
   "--compile",
   "--force",
+  "--upload",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -140,7 +144,7 @@ Commands:
   tasks init <id> [--dir <path>] [--force]   (scaffold pinned Lean 4 workspace — zero auth / zero SOL)
   tasks check <id> <proof-file> [--compile]  (static or remote compile preflight with diagnostics & compression metrics)
   tasks claim <id> [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
-  tasks submit <id> ([<content_id>] | --content <str> | --proof-file <path> | --proof-lean <src>) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
+  tasks submit <id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
   tasks verify <id> [--attempt-id <id>] [--payout-to <pubkey>] [--no-exec]
   tasks finalize <id> [--no-exec]
   tasks expire <id> [--no-exec]              (client escrow refund past claim/submit deadline or past submitted_at + verification_timeout)
@@ -589,34 +593,136 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const content = getStringFlag(flags, "--content") ?? rest[1];
         const proofFile = getStringFlag(flags, "--proof-file");
         const inlineProofLean = getStringFlag(flags, "--proof-lean");
+        const projectDir = getStringFlag(flags, "--project");
+        const exportFile = getStringFlag(flags, "--export");
+        const sourceArchiveFile = getStringFlag(flags, "--source-archive");
+        const forceUpload = Boolean(flags.get("--upload"));
         const harness = getStringFlag(flags, "--harness");
         const model = getStringFlag(flags, "--model");
-        if (proofFile && inlineProofLean !== undefined) {
-          throw new CliUsageError("Specify either --proof-file or --proof-lean, not both.");
-        }
-        if (!id || (!content && !proofFile && inlineProofLean === undefined)) {
+
+        const artifactSourcesCount = [
+          proofFile !== undefined,
+          inlineProofLean !== undefined,
+          projectDir !== undefined,
+          exportFile !== undefined,
+        ].filter(Boolean).length;
+        if (artifactSourcesCount > 1) {
           throw new CliUsageError(
-            "Usage: swarm tasks submit <task_id> ([<content_id>] | --content <str> | --proof-file <path> | --proof-lean <src>) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]",
+            "Specify only one of --proof-file, --proof-lean, --project, or --export.",
           );
         }
+        if (sourceArchiveFile && !exportFile) {
+          throw new CliUsageError(
+            "Flag --source-archive can only be used together with --export.",
+          );
+        }
+        if (
+          !id ||
+          (!content &&
+            !proofFile &&
+            inlineProofLean === undefined &&
+            !projectDir &&
+            !exportFile)
+        ) {
+          throw new CliUsageError(
+            "Usage: swarm tasks submit <task_id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]",
+          );
+        }
+
+        let resolvedContentId = content;
         let proofLean: string | undefined;
+        let uploadId: string | undefined;
+        let artifactKind: LeanSubmitArtifactKind | undefined;
+        let sourceUploadId: string | undefined;
+
         if (proofFile) {
+          let fileSize: number;
           try {
-            proofLean = readFileSync(proofFile, "utf8");
+            const st = statSync(proofFile);
+            if (!st.isFile()) {
+              throw new CliUsageError(`Proof file ${proofFile} is not a regular file.`);
+            }
+            fileSize = st.size;
           } catch (err) {
+            if (err instanceof CliUsageError) throw err;
             throw new CliUsageError(
               `Failed to read proof file ${proofFile}: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
-          if (!proofLean.trim()) {
+          if (fileSize <= 0) {
             throw new CliUsageError(`Proof file ${proofFile} is empty.`);
+          }
+          if (forceUpload || fileSize > LEAN_INLINE_PROOF_MAX_BYTES) {
+            const uploaded = await uploadLocalLeanArtifact(
+              agent,
+              id,
+              proofFile,
+              "source",
+              "text/plain; charset=utf-8",
+              "Proof file",
+            );
+            resolvedContentId = content ?? `lean4:sha256:${uploaded.sha256}`;
+            uploadId = uploaded.upload_id;
+            artifactKind = "source";
+          } else {
+            try {
+              proofLean = readFileSync(proofFile, "utf8");
+            } catch (err) {
+              throw new CliUsageError(
+                `Failed to read proof file ${proofFile}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+            if (!proofLean.trim()) {
+              throw new CliUsageError(`Proof file ${proofFile} is empty.`);
+            }
           }
         } else if (inlineProofLean !== undefined) {
           if (!inlineProofLean.trim()) {
             throw new CliUsageError("Flag --proof-lean must not be empty.");
           }
           proofLean = inlineProofLean;
+        } else if (projectDir) {
+          const packed = packLeanProjectToTarZst(projectDir);
+          try {
+            const uploaded = await uploadLocalLeanArtifact(
+              agent,
+              id,
+              packed.archivePath,
+              "lake-project",
+              "application/zstd",
+              "Packed Lean project archive",
+            );
+            resolvedContentId = content ?? `lean4:sha256:${uploaded.sha256}`;
+            uploadId = uploaded.upload_id;
+            artifactKind = "lake-project";
+          } finally {
+            packed.cleanup();
+          }
+        } else if (exportFile) {
+          const uploaded = await uploadLocalLeanArtifact(
+            agent,
+            id,
+            exportFile,
+            "export-ndjson-zst",
+            "application/zstd",
+            "Export file",
+          );
+          resolvedContentId = content ?? `lean4:sha256:${uploaded.sha256}`;
+          uploadId = uploaded.upload_id;
+          artifactKind = "export-ndjson-zst";
+          if (sourceArchiveFile) {
+            const uploadedSource = await uploadLocalLeanArtifact(
+              agent,
+              id,
+              sourceArchiveFile,
+              "source-archive-zst",
+              "application/zstd",
+              "Source archive file",
+            );
+            sourceUploadId = uploadedSource.upload_id;
+          }
         }
+
         const payoutTo = getStringFlag(flags, "--payout-to");
         const feePayer = getStringFlag(flags, "--fee-payer");
         const formatOpenCompetitionHuman = (res: {
@@ -636,8 +742,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         };
         if (noExec) {
           const submitBody: SubmitTaskRequest = {
-            content_id: content ?? "",
+            content_id: resolvedContentId ?? "",
             ...(proofLean !== undefined ? { proof_lean: proofLean } : {}),
+            ...(uploadId !== undefined ? { upload_id: uploadId } : {}),
+            ...(artifactKind !== undefined ? { artifact_kind: artifactKind } : {}),
+            ...(sourceUploadId !== undefined ? { source_upload_id: sourceUploadId } : {}),
             ...(harness ? { agent_harness: harness } : {}),
             ...(model ? { model_family: model } : {}),
           };
@@ -650,16 +759,26 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           return 0;
         }
         const execOpts: ExecuteTaskOptions | undefined =
-          payoutTo || feePayer || harness || model || proofLean !== undefined
+          payoutTo ||
+          feePayer ||
+          harness ||
+          model ||
+          proofLean !== undefined ||
+          uploadId !== undefined ||
+          artifactKind !== undefined ||
+          sourceUploadId !== undefined
             ? {
                 ...(payoutTo ? { payoutTo } : {}),
                 ...(feePayer ? { feePayer } : {}),
                 ...(proofLean !== undefined ? { proofLean } : {}),
+                ...(uploadId !== undefined ? { uploadId } : {}),
+                ...(artifactKind !== undefined ? { artifactKind } : {}),
+                ...(sourceUploadId !== undefined ? { sourceUploadId } : {}),
                 ...(harness ? { agentHarness: harness } : {}),
                 ...(model ? { modelFamily: model } : {}),
               }
             : undefined;
-        const res = await agent.tasks.submitAndExecute(id, content, execOpts);
+        const res = await agent.tasks.submitAndExecute(id, resolvedContentId, execOpts);
         if (!jsonMode && res.open_competition === true) {
           formatOpenCompetitionHuman(res);
         } else {

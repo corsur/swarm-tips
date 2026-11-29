@@ -26,10 +26,10 @@ pub const ALLOWED_SWARM_LIBRARY_IMPORTS: &[&str] = &[
     "SwarmProofs.Chains.RHLagarias.Defs.V1",
 ];
 pub const ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
-pub const MAX_DIRECT_DEPENDENCIES: usize = 16;
-pub const MAX_TRANSITIVE_DEPENDENCIES: usize = 128;
-pub const MAX_DEPENDENCY_DEPTH: usize = 16;
-pub const MAX_CLOSURE_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_DIRECT_DEPENDENCIES: usize = 64;
+pub const MAX_TRANSITIVE_DEPENDENCIES: usize = 1024;
+pub const MAX_DEPENDENCY_DEPTH: usize = 64;
+pub const MAX_CLOSURE_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalPackage {
@@ -2052,5 +2052,139 @@ mod tests {
             .frozen_library_modules
             .remove("SwarmProofs.Chains.BSD.Defs.V1");
         assert!(validate_frozen_defs_append_only(&reg, &deleted_v1).is_err());
+    }
+
+    #[test]
+    fn closure_scale_caps_enforce_raised_limits() {
+        assert_eq!(MAX_DIRECT_DEPENDENCIES, 64);
+        assert_eq!(MAX_TRANSITIVE_DEPENDENCIES, 1024);
+        assert_eq!(MAX_DEPENDENCY_DEPTH, 64);
+        assert_eq!(MAX_CLOSURE_SOURCE_BYTES, 128 * 1024 * 1024);
+
+        let env = id('e');
+        let nth_id = |n: usize| format!("sha256:{n:064x}");
+
+        // 1. Direct dependencies: 64 passes, 65 fails closed with ClosureLimit.
+        let direct_modules: Vec<ProofModuleManifest> = (0..=MAX_DIRECT_DEPENDENCIES)
+            .map(|i| module(&nth_id(i), &[], ModuleStatus::Active))
+            .collect();
+        let direct_registry = RegistryManifest {
+            schema: SCHEMA_VERSION.to_string(),
+            environments: Vec::new(),
+            modules: direct_modules,
+            aliases: BTreeMap::new(),
+        };
+        let ok_direct: Vec<String> = (0..MAX_DIRECT_DEPENDENCIES).map(nth_id).collect();
+        assert_eq!(
+            resolve_bundle(&direct_registry, &env, &ok_direct)
+                .unwrap()
+                .modules
+                .len(),
+            MAX_DIRECT_DEPENDENCIES
+        );
+        let too_many_direct: Vec<String> = (0..=MAX_DIRECT_DEPENDENCIES).map(nth_id).collect();
+        assert_eq!(
+            resolve_bundle(&direct_registry, &env, &too_many_direct),
+            Err(RegistryError::ClosureLimit)
+        );
+
+        // 2. Dependency depth: chain of depth 64 (65 nodes, depth 0..=64) passes; depth 65 fails.
+        let mut chain_modules = Vec::new();
+        for i in 0..=(MAX_DEPENDENCY_DEPTH + 1) {
+            let cur = nth_id(10_000 + i);
+            let prev = if i == 0 {
+                Vec::new()
+            } else {
+                vec![nth_id(10_000 + i - 1)]
+            };
+            let mut m = module(&cur, &[], ModuleStatus::Active);
+            m.direct_dependencies = prev;
+            chain_modules.push(m);
+        }
+        let chain_registry = RegistryManifest {
+            schema: SCHEMA_VERSION.to_string(),
+            environments: Vec::new(),
+            modules: chain_modules,
+            aliases: BTreeMap::new(),
+        };
+        let depth_ok_root = nth_id(10_000 + MAX_DEPENDENCY_DEPTH);
+        assert_eq!(
+            resolve_bundle(&chain_registry, &env, &[depth_ok_root])
+                .unwrap()
+                .modules
+                .len(),
+            MAX_DEPENDENCY_DEPTH + 1
+        );
+        let depth_err_root = nth_id(10_000 + MAX_DEPENDENCY_DEPTH + 1);
+        assert_eq!(
+            resolve_bundle(&chain_registry, &env, &[depth_err_root]),
+            Err(RegistryError::ClosureLimit)
+        );
+
+        // 3. Transitive dependencies: 1024 passes, 1025 fails closed with ClosureLimit.
+        // Build 32 intermediate parents each depending on 31 unique leaves -> 32 + 992 = 1024 nodes.
+        let mut trans_modules = Vec::new();
+        let mut parents = Vec::new();
+        let mut seq = 20_000usize;
+        for _ in 0..32 {
+            let mut children = Vec::new();
+            for _ in 0..31 {
+                let leaf_id = nth_id(seq);
+                seq += 1;
+                trans_modules.push(module(&leaf_id, &[], ModuleStatus::Active));
+                children.push(leaf_id);
+            }
+            let parent_id = nth_id(seq);
+            seq += 1;
+            let mut parent = module(&parent_id, &[], ModuleStatus::Active);
+            parent.direct_dependencies = children;
+            trans_modules.push(parent);
+            parents.push(parent_id);
+        }
+        let extra_leaf = nth_id(seq);
+        trans_modules.push(module(&extra_leaf, &[], ModuleStatus::Active));
+        let trans_registry = RegistryManifest {
+            schema: SCHEMA_VERSION.to_string(),
+            environments: Vec::new(),
+            modules: trans_modules,
+            aliases: BTreeMap::new(),
+        };
+        assert_eq!(
+            resolve_bundle(&trans_registry, &env, &parents)
+                .unwrap()
+                .modules
+                .len(),
+            MAX_TRANSITIVE_DEPENDENCIES
+        );
+        let mut parents_plus_one = parents;
+        parents_plus_one.push(extra_leaf);
+        assert_eq!(
+            resolve_bundle(&trans_registry, &env, &parents_plus_one),
+            Err(RegistryError::ClosureLimit)
+        );
+
+        // 4. Closure source bytes: exactly 128 MiB passes; 128 MiB + 1 byte fails.
+        let half = MAX_CLOSURE_SOURCE_BYTES / 2;
+        let mut m1 = module(&nth_id(30_001), &[], ModuleStatus::Active);
+        m1.source_bytes = half;
+        let mut m2 = module(&nth_id(30_002), &[], ModuleStatus::Active);
+        m2.source_bytes = MAX_CLOSURE_SOURCE_BYTES - half;
+        let mut m3 = module(&nth_id(30_003), &[], ModuleStatus::Active);
+        m3.source_bytes = 1;
+        let bytes_registry = RegistryManifest {
+            schema: SCHEMA_VERSION.to_string(),
+            environments: Vec::new(),
+            modules: vec![m1, m2, m3],
+            aliases: BTreeMap::new(),
+        };
+        assert!(resolve_bundle(&bytes_registry, &env, &[nth_id(30_001), nth_id(30_002)]).is_ok());
+        assert_eq!(
+            resolve_bundle(
+                &bytes_registry,
+                &env,
+                &[nth_id(30_001), nth_id(30_002), nth_id(30_003)]
+            ),
+            Err(RegistryError::ClosureLimit)
+        );
     }
 }

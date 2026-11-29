@@ -1,0 +1,462 @@
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Keypair } from "@solana/web3.js";
+import { describe, expect, it, vi } from "vitest";
+import {
+  LEAN_INLINE_PROOF_MAX_BYTES,
+  createSwarmAgent,
+  fromSolanaKeypair,
+} from "../src/index.js";
+import { parseCliArgs, runSwarmCli } from "../src/cli/swarm.js";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeJwt(wallet: string): string {
+  const b64url = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj), "utf8")
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  return `${b64url({ alg: "HS256", typ: "JWT" })}.${b64url({ wallet, exp })}.sig`;
+}
+
+function sha256Hex(data: Uint8Array | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+describe("SDK & CLI Large/Multi-File/Export Lean Uploads (Phases 2 & 3)", () => {
+  it("parses --upload as boolean flag alongside --project, --export, and --source-archive", () => {
+    const parsedUpload = parseCliArgs([
+      "tasks",
+      "submit",
+      "camp:large",
+      "--proof-file",
+      "Big.lean",
+      "--upload",
+      "--json",
+    ]);
+    expect(parsedUpload.positionals).toEqual(["tasks", "submit", "camp:large"]);
+    expect(parsedUpload.flags.get("--proof-file")).toBe("Big.lean");
+    expect(parsedUpload.flags.get("--upload")).toBe(true);
+    expect(parsedUpload.flags.get("--json")).toBe(true);
+
+    const parsedExport = parseCliArgs([
+      "tasks",
+      "submit",
+      "camp:v5",
+      "--export",
+      "proof.ndjson.zst",
+      "--source-archive",
+      "src.tar.zst",
+    ]);
+    expect(parsedExport.flags.get("--export")).toBe("proof.ndjson.zst");
+    expect(parsedExport.flags.get("--source-archive")).toBe("src.tar.zst");
+
+    const parsedProject = parseCliArgs(["tasks", "submit", "camp:proj", "--project", "./my-lean"]);
+    expect(parsedProject.flags.get("--project")).toBe("./my-lean");
+  });
+
+  it("rejects conflicting artifact flags and --source-archive without --export", async () => {
+    const jwt = makeJwt(Keypair.generate().publicKey.toBase58());
+    const noopFetch = vi.fn(async () => jsonResponse({}));
+
+    let err1 = "";
+    const code1 = await runSwarmCli(
+      ["tasks", "submit", "camp:1", "--proof-file", "a.lean", "--project", "./dir"],
+      {
+        stdout: { write: () => true, isTTY: false },
+        stderr: { write: (s) => ((err1 += s), true) },
+        env: { SWARM_AUTH_TOKEN: jwt },
+        fetch: noopFetch as unknown as typeof fetch,
+      },
+    );
+    expect(code1).toBe(2);
+    expect(err1).toContain("only one of");
+
+    let err2 = "";
+    const code2 = await runSwarmCli(
+      ["tasks", "submit", "camp:1", "--source-archive", "src.tar.zst", "content-1"],
+      {
+        stdout: { write: () => true, isTTY: false },
+        stderr: { write: (s) => ((err2 += s), true) },
+        env: { SWARM_AUTH_TOKEN: jwt },
+        fetch: noopFetch as unknown as typeof fetch,
+      },
+    );
+    expect(code2).toBe(2);
+    expect(err2).toContain("--source-archive");
+    expect(noopFetch).not.toHaveBeenCalled();
+  });
+
+  it("automatically routes --proof-file > 256 KiB (and small files with --upload) via POST /tasks/:id/uploads + GCS PUT", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-cli-large-proof-"));
+    try {
+      const largeProofPath = join(dir, "LargeSolution.lean");
+      const line = "-- padding line for large proof test 0123456789abcdef\n";
+      const largeContent =
+        "theorem proof : statementProp := trivial\n" +
+        line.repeat(Math.ceil((LEAN_INLINE_PROOF_MAX_BYTES + 4096) / line.length));
+      writeFileSync(largeProofPath, largeContent, "utf8");
+      const expectedSha = sha256Hex(largeContent);
+      const expectedBytes = Buffer.byteLength(largeContent, "utf8");
+      expect(expectedBytes).toBeGreaterThan(LEAN_INLINE_PROOF_MAX_BYTES);
+
+      const smallProofPath = join(dir, "SmallSolution.lean");
+      const smallContent = "theorem proof : statementProp := trivial\n";
+      writeFileSync(smallProofPath, smallContent, "utf8");
+      const smallSha = sha256Hex(smallContent);
+
+      const jwt = makeJwt(Keypair.generate().publicKey.toBase58());
+      const calls: Array<{
+        url: string;
+        method?: string;
+        auth: string | null;
+        jsonBody?: unknown;
+        putLength?: number;
+        putSha?: string;
+      }> = [];
+
+      let uploadSeq = 0;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const auth = new Headers(init?.headers).get("Authorization");
+        if (url.endsWith("/uploads")) {
+          uploadSeq += 1;
+          const body = JSON.parse(String(init?.body));
+          calls.push({ url, method: init?.method, auth, jsonBody: body });
+          return jsonResponse({
+            upload_id: `upl_src_${uploadSeq}`,
+            upload_url: `https://storage.googleapis.com/swarm-proofs/upl_src_${uploadSeq}?X-Goog-Signature=sig`,
+            gcs_uri: `gs://swarm-proofs/upl_src_${uploadSeq}`,
+            method: "PUT",
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+            expires_at: "2026-11-28T23:00:00Z",
+            max_bytes: 50_000_000,
+          });
+        }
+        if (url.startsWith("https://storage.googleapis.com/")) {
+          const uploaded = new Uint8Array(await new Response(init?.body).arrayBuffer());
+          calls.push({
+            url,
+            method: init?.method,
+            auth,
+            putLength: uploaded.byteLength,
+            putSha: sha256Hex(uploaded),
+          });
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("/submit")) {
+          calls.push({
+            url,
+            method: init?.method,
+            auth,
+            jsonBody: JSON.parse(String(init?.body)),
+          });
+          return jsonResponse(
+            {
+              task_id: "camp:big",
+              attempt_id: `att_big_${uploadSeq}`,
+              open_competition: true,
+              status: "verifying",
+            },
+            202,
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      // 1. Large proof (> 256 KiB) auto-routes to upload session without --upload flag
+      let outLarge = "";
+      const codeLarge = await runSwarmCli(
+        ["tasks", "submit", "camp:big", "--proof-file", largeProofPath, "--json"],
+        {
+          stdout: { write: (s) => ((outLarge += s), true), isTTY: false },
+          stderr: { write: () => true },
+          env: { SWARM_AUTH_TOKEN: jwt },
+          fetch: fetchMock as unknown as typeof fetch,
+        },
+      );
+      expect(codeLarge).toBe(0);
+      expect(JSON.parse(outLarge)).toMatchObject({
+        task_id: "camp:big",
+        attempt_id: "att_big_1",
+        open_competition: true,
+      });
+      expect(calls[0]).toEqual({
+        url: "https://api.shillbot.org/tasks/camp%3Abig/uploads",
+        method: "POST",
+        auth: `Bearer ${jwt}`,
+        jsonBody: {
+          artifact_kind: "source",
+          content_length: expectedBytes,
+          sha256: expectedSha,
+          content_type: "text/plain; charset=utf-8",
+        },
+      });
+      expect(calls[1]).toEqual({
+        url: "https://storage.googleapis.com/swarm-proofs/upl_src_1?X-Goog-Signature=sig",
+        method: "PUT",
+        auth: null,
+        putLength: expectedBytes,
+        putSha: expectedSha,
+      });
+      expect(calls[2].jsonBody).toEqual({
+        content_id: `lean4:sha256:${expectedSha}`,
+        upload_id: "upl_src_1",
+        artifact_kind: "source",
+      });
+      expect((calls[2].jsonBody as Record<string, unknown>).proof_lean).toBeUndefined();
+
+      // 2. Small proof with explicit --upload also routes through upload session
+      let outForced = "";
+      const codeForced = await runSwarmCli(
+        ["tasks", "submit", "camp:big", "--proof-file", smallProofPath, "--upload", "--json"],
+        {
+          stdout: { write: (s) => ((outForced += s), true), isTTY: false },
+          stderr: { write: () => true },
+          env: { SWARM_AUTH_TOKEN: jwt },
+          fetch: fetchMock as unknown as typeof fetch,
+        },
+      );
+      expect(codeForced).toBe(0);
+      expect(JSON.parse(outForced).attempt_id).toBe("att_big_2");
+      expect(calls[3].jsonBody).toMatchObject({
+        artifact_kind: "source",
+        sha256: smallSha,
+      });
+      expect(calls[5].jsonBody).toEqual({
+        content_id: `lean4:sha256:${smallSha}`,
+        upload_id: "upl_src_2",
+        artifact_kind: "source",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("packs --project <dir> into tar.zst excluding .lake, .git, and symlinks, then uploads and submits", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "swarm-cli-project-"));
+    try {
+      const outsideSecret = join(root, "outside-secret.txt");
+      writeFileSync(outsideSecret, "TOP_SECRET_DO_NOT_ARCHIVE", "utf8");
+
+      const projDir = join(root, "my-lean-proj");
+      mkdirSync(join(projDir, "Sub"), { recursive: true });
+      mkdirSync(join(projDir, ".lake", "build"), { recursive: true });
+      mkdirSync(join(projDir, ".git"), { recursive: true });
+      writeFileSync(join(projDir, "lakefile.toml"), 'name = "MyProof"\n', "utf8");
+      writeFileSync(join(projDir, "Solution.lean"), "import Sub.Helper\ntheorem proof : True := trivial\n", "utf8");
+      writeFileSync(join(projDir, "Sub", "Helper.lean"), "def h : Nat := 1\n", "utf8");
+      writeFileSync(join(projDir, ".lake", "build", "cache.olean"), "binary-cache", "utf8");
+      writeFileSync(join(projDir, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+      symlinkSync(outsideSecret, join(projDir, "sneaky-link.lean"));
+
+      const jwt = makeJwt(Keypair.generate().publicKey.toBase58());
+      let uploadedArchiveBytes: Uint8Array | undefined;
+      let uploadReqBody: Record<string, unknown> | undefined;
+      let submitReqBody: Record<string, unknown> | undefined;
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/uploads")) {
+          uploadReqBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return jsonResponse({
+            upload_id: "upl_proj_1",
+            upload_url: "https://storage.googleapis.com/swarm-proofs/proj.tar.zst?sig=1",
+            gcs_uri: "gs://swarm-proofs/proj.tar.zst",
+            method: "PUT",
+            headers: { "Content-Type": "application/zstd" },
+            expires_at: "2026-11-28T23:00:00Z",
+            max_bytes: 500_000_000,
+          });
+        }
+        if (url.startsWith("https://storage.googleapis.com/")) {
+          expect(new Headers(init?.headers).get("Authorization")).toBeNull();
+          uploadedArchiveBytes = new Uint8Array(await new Response(init?.body).arrayBuffer());
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("/submit")) {
+          submitReqBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return jsonResponse(
+            {
+              task_id: "camp:proj",
+              attempt_id: "att_proj_1",
+              open_competition: true,
+              status: "verifying",
+            },
+            202,
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      let out = "";
+      const code = await runSwarmCli(
+        ["tasks", "submit", "camp:proj", "--project", projDir, "--json"],
+        {
+          stdout: { write: (s) => ((out += s), true), isTTY: false },
+          stderr: { write: () => true },
+          env: { SWARM_AUTH_TOKEN: jwt },
+          fetch: fetchMock as unknown as typeof fetch,
+        },
+      );
+      expect(code).toBe(0);
+      expect(JSON.parse(out).attempt_id).toBe("att_proj_1");
+      expect(uploadedArchiveBytes).toBeDefined();
+
+      const archiveSha = sha256Hex(uploadedArchiveBytes!);
+      expect(uploadReqBody).toEqual({
+        artifact_kind: "lake-project",
+        content_length: uploadedArchiveBytes!.byteLength,
+        sha256: archiveSha,
+        content_type: "application/zstd",
+      });
+      expect(submitReqBody).toEqual({
+        content_id: `lean4:sha256:${archiveSha}`,
+        upload_id: "upl_proj_1",
+        artifact_kind: "lake-project",
+      });
+
+      // Verify exact archive members via `tar --zstd -tf`
+      const inspectPath = join(root, "received.tar.zst");
+      writeFileSync(inspectPath, uploadedArchiveBytes!);
+      const listed = spawnSync("tar", ["--zstd", "-tf", inspectPath], { encoding: "utf8" });
+      expect(listed.status).toBe(0);
+      const entries = listed.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      expect(entries).toEqual(["Solution.lean", "Sub/Helper.lean", "lakefile.toml"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uploads --export <path.ndjson.zst> with optional --source-archive <path.tar.zst> and forwards upload IDs on submitWork", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-cli-export-"));
+    try {
+      const exportPath = join(dir, "proof.ndjson.zst");
+      const sourceArchivePath = join(dir, "source.tar.zst");
+      const exportBytes = Buffer.from("fake-zstd-ndjson-export-payload", "utf8");
+      const sourceBytes = Buffer.from("fake-zstd-source-archive-payload", "utf8");
+      writeFileSync(exportPath, exportBytes);
+      writeFileSync(sourceArchivePath, sourceBytes);
+      const exportSha = sha256Hex(exportBytes);
+      const sourceSha = sha256Hex(sourceBytes);
+
+      const kp = Keypair.generate();
+      const jwt = makeJwt(kp.publicKey.toBase58());
+      const uploadRequests: Array<Record<string, unknown>> = [];
+      let submitBody: Record<string, unknown> | undefined;
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/uploads")) {
+          const req = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          uploadRequests.push(req);
+          const id = req.artifact_kind === "export-ndjson-zst" ? "upl_exp_1" : "upl_src_arch_1";
+          return jsonResponse({
+            upload_id: id,
+            upload_url: `https://storage.googleapis.com/swarm-proofs/${id}?sig=ok`,
+            gcs_uri: `gs://swarm-proofs/${id}`,
+            method: "PUT",
+            headers: { "Content-Type": "application/zstd" },
+            expires_at: "2026-11-28T23:00:00Z",
+            max_bytes: 26_843_545_600,
+          });
+        }
+        if (url.startsWith("https://storage.googleapis.com/")) {
+          await new Response(init?.body).arrayBuffer();
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("/submit")) {
+          submitBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return jsonResponse(
+            {
+              task_id: "camp:v5",
+              attempt_id: "att_v5_1",
+              open_competition: true,
+              status: "verifying",
+            },
+            202,
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      let out = "";
+      const code = await runSwarmCli(
+        [
+          "tasks",
+          "submit",
+          "camp:v5",
+          "--export",
+          exportPath,
+          "--source-archive",
+          sourceArchivePath,
+          "--json",
+        ],
+        {
+          stdout: { write: (s) => ((out += s), true), isTTY: false },
+          stderr: { write: () => true },
+          env: { SWARM_AUTH_TOKEN: jwt },
+          fetch: fetchMock as unknown as typeof fetch,
+        },
+      );
+      expect(code).toBe(0);
+      expect(JSON.parse(out).attempt_id).toBe("att_v5_1");
+      expect(uploadRequests).toEqual([
+        {
+          artifact_kind: "export-ndjson-zst",
+          content_length: exportBytes.byteLength,
+          sha256: exportSha,
+          content_type: "application/zstd",
+        },
+        {
+          artifact_kind: "source-archive-zst",
+          content_length: sourceBytes.byteLength,
+          sha256: sourceSha,
+          content_type: "application/zstd",
+        },
+      ]);
+      expect(submitBody).toEqual({
+        content_id: `lean4:sha256:${exportSha}`,
+        upload_id: "upl_exp_1",
+        artifact_kind: "export-ndjson-zst",
+        source_upload_id: "upl_src_arch_1",
+      });
+
+      // Also verify SDK SwarmAgent.submitWork forwards uploadId / artifactKind / sourceUploadId directly
+      submitBody = undefined;
+      const agent = createSwarmAgent({
+        signer: fromSolanaKeypair(kp),
+        token: jwt,
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      const sdkRes = await agent.submitWork("camp:v5", `lean4:sha256:${exportSha}`, {
+        uploadId: "upl_exp_sdk",
+        artifactKind: "export-ndjson-zst",
+        sourceUploadId: "upl_src_sdk",
+      });
+      expect(sdkRes.attempt_id).toBe("att_v5_1");
+      expect(submitBody).toEqual({
+        content_id: `lean4:sha256:${exportSha}`,
+        upload_id: "upl_exp_sdk",
+        artifact_kind: "export-ndjson-zst",
+        source_upload_id: "upl_src_sdk",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

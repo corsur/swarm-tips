@@ -29,6 +29,10 @@ import {
   type Action,
   type BuildVerifyResponse,
   type CampaignListResponse,
+  type CreateLeanUploadSessionRequest,
+  type LeanArtifactBody,
+  type LeanSubmitArtifactKind,
+  type LeanUploadSessionResponse,
   type ListProofsOptions,
   type PreflightTaskRequest,
   type PreflightTaskResponse,
@@ -37,6 +41,8 @@ import {
   type SubmitTaskRequest,
   type SubmitTaskResponse,
   type TaskListResponse,
+  type UploadLeanArtifactOptions,
+  type UploadLeanArtifactResult,
 } from "./shillbot/api.js";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
@@ -140,6 +146,12 @@ export interface ExecuteTaskOptions {
   payoutTo?: string;
   /** Optional inline Lean 4 proof source forwarded as `proof_lean` on `POST /tasks/:id/submit`. */
   proofLean?: string;
+  /** Optional uploaded Lean artifact session ID returned by `POST /tasks/:id/uploads`. */
+  uploadId?: string;
+  /** Optional Lean artifact kind for uploaded submissions (`source`, `lake-project`, or `export-ndjson-zst`). */
+  artifactKind?: LeanSubmitArtifactKind;
+  /** Optional paired Lean source archive upload ID (`source-archive-zst`) for Policy v5 `export-ndjson-zst` submissions. */
+  sourceUploadId?: string;
   /** Optional self-reported prover harness tag forwarded on `POST /tasks/:id/submit`. */
   agentHarness?: string;
   /** Optional self-reported model family tag forwarded on `POST /tasks/:id/submit`. */
@@ -280,6 +292,16 @@ export class SwarmAgent {
       id: string,
       body: SubmitTaskRequest | Record<string, unknown>,
     ) => Promise<SubmitTaskResponse>;
+    createLeanUploadSession: (
+      id: string,
+      req: CreateLeanUploadSessionRequest,
+      opts?: { network?: SwarmNetwork; token?: string | null },
+    ) => Promise<LeanUploadSessionResponse>;
+    uploadLeanArtifactToSignedUrl: (
+      session: LeanUploadSessionResponse,
+      bytesOrStream: LeanArtifactBody,
+      opts?: UploadLeanArtifactOptions,
+    ) => Promise<UploadLeanArtifactResult>;
     preflight: <TResponse = PreflightTaskResponse>(
       id: string,
       opts?: PreflightTaskOptions,
@@ -502,6 +524,10 @@ export class SwarmAgent {
       claim: (id, sponsor = "auto") => self.shillbotClient.claimTask(id, sponsor),
       claimAndExecute: (id, opts) => self.executeClaimOrSubmit(id, "claim", undefined, opts),
       submit: (id, body) => self.shillbotClient.submitTask(id, body),
+      createLeanUploadSession: (id, req, opts) =>
+        self.shillbotClient.createLeanUploadSession(id, req, opts),
+      uploadLeanArtifactToSignedUrl: (session, bytesOrStream, opts) =>
+        self.shillbotClient.uploadLeanArtifactToSignedUrl(session, bytesOrStream, opts),
       preflight<TResponse = PreflightTaskResponse>(id: string, opts?: PreflightTaskOptions) {
         const body: PreflightTaskRequest = {};
         const proofLean = opts?.proof_lean ?? opts?.proofLean;
@@ -740,9 +766,22 @@ export class SwarmAgent {
       if (opts?.proofLean !== undefined && payload.proof_lean === undefined) {
         payload.proof_lean = opts.proofLean;
       }
+      if (opts?.uploadId !== undefined && payload.upload_id === undefined) {
+        payload.upload_id = opts.uploadId;
+      }
+      if (opts?.artifactKind !== undefined && payload.artifact_kind === undefined) {
+        payload.artifact_kind = opts.artifactKind;
+      }
+      if (opts?.sourceUploadId !== undefined && payload.source_upload_id === undefined) {
+        payload.source_upload_id = opts.sourceUploadId;
+      }
       if (contentId !== undefined && contentId !== "") {
         payload.content_id = contentId;
-      } else if (payload.content_id === undefined && payload.proof_lean === undefined) {
+      } else if (
+        payload.content_id === undefined &&
+        payload.proof_lean === undefined &&
+        payload.upload_id === undefined
+      ) {
         payload.content_id = contentId ?? "";
       }
       if (opts?.agentHarness && payload.agent_harness === undefined) {

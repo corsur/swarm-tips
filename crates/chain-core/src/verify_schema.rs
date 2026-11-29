@@ -84,6 +84,16 @@ pub const LEAN_POLICY_V4_ID: [u8; 32] = [
     0xdb, 0xbc, 0xa1, 0x2d, 0x52, 0x0c, 0x63, 0xc2, 0x5b, 0x09, 0xb9, 0x05, 0x69, 0xf2, 0x05, 0x33,
 ];
 
+/// keccak256 of the exact bytes of `policies/lean-attester-policy-v5.json`.
+/// V5 enables export-only independent kernel verification (`export-kernel`
+/// mode checked by dual independent checkers `con-leche` + `con-ron` under
+/// `json-compare`) for arbitrarily large proofs with a 7-day minimum
+/// challenge window. Published policy bytes are immutable.
+pub const LEAN_POLICY_V5_ID: [u8; 32] = [
+    0x96, 0xd9, 0x39, 0xb8, 0xf9, 0xab, 0xc9, 0x3e, 0x62, 0x9c, 0x57, 0x64, 0x9e, 0x31, 0x3e, 0x65,
+    0xa9, 0x92, 0xc3, 0xe8, 0xba, 0x8f, 0x8e, 0xf6, 0xa3, 0x49, 0xd1, 0xd9, 0xbe, 0xc1, 0xe4, 0xbd,
+];
+
 /// keccak256 of the exact bytes of `policies/onchain-action-policy-v1.json` —
 /// the v1 deterministic RPC-quorum `PlatformType::OnChainAction (11)` VOW policy.
 pub const ONCHAIN_ACTION_POLICY_V1_ID: [u8; 32] = [
@@ -318,6 +328,24 @@ mod tests {
             LEAN_POLICY_V4_ID,
             "v4 policy manifest bytes changed — published policy bytes are immutable"
         );
+    }
+
+    #[cfg(feature = "keccak")]
+    #[test]
+    fn lean_policy_v5_id_pins_the_manifest_bytes() {
+        use crate::cert_schema::keccak256;
+        let manifest = include_bytes!("../../../policies/lean-attester-policy-v5.json");
+        assert_eq!(
+            keccak256(manifest),
+            LEAN_POLICY_V5_ID,
+            "v5 policy manifest bytes changed — published policy bytes are immutable"
+        );
+        assert_ne!(LEAN_POLICY_V5_ID, LEAN_POLICY_V4_ID);
+        let mut cert_v4 = sample_attestation();
+        cert_v4.descriptor.policy_id = LEAN_POLICY_V4_ID;
+        let mut cert_v5 = cert_v4.clone();
+        cert_v5.descriptor.policy_id = LEAN_POLICY_V5_ID;
+        assert_ne!(cert_v4.digest(), cert_v5.digest());
     }
 
     #[cfg(feature = "keccak")]

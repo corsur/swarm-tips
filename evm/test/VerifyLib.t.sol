@@ -166,6 +166,11 @@ contract VerifyLibTest is Test {
             0xd6a00cfb261c7136c74c6f29d53a2cfcdbbca12d520c63c25b09b90569f20533,
             "lean-policy-v4 id"
         );
+        assertEq(
+            VerifyLib.LEAN_POLICY_V5_ID,
+            0x96d939b8f9abc93e629c57649e313e65a992c3e8ba8f8ef6a349d1d9bec1e4bd,
+            "lean-policy-v5 id"
+        );
         assertEq(VerifyLib.PLATFORM_ONCHAIN_ACTION, 11, "PlatformType::OnChainAction == 11");
     }
 

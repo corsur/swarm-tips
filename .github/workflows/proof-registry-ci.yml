@@ -56,13 +56,13 @@ jobs:
       - name: Enforce append-only immutability on frozen Defs against origin/main
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main || true
-          if git cat-file -e origin/main:proofs/SwarmProofs/registry.json 2>/dev/null; then
-            git show origin/main:proofs/SwarmProofs/registry.json > /tmp/base-main-registry.json
-            cargo run --locked -p xtask -- check-frozen-defs-append-only --base-registry /tmp/base-main-registry.json
-          else
-            cargo run --locked -p xtask -- check-frozen-defs-append-only
+          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+          if ! git cat-file -e origin/main:proofs/SwarmProofs/registry.json 2>/dev/null; then
+            echo "::error::origin/main:proofs/SwarmProofs/registry.json is missing or unreadable; refusing to skip frozen-Defs append-only check."
+            exit 1
           fi
+          git show origin/main:proofs/SwarmProofs/registry.json > /tmp/base-main-registry.json
+          cargo run --locked -p xtask -- check-frozen-defs-append-only --base-registry /tmp/base-main-registry.json
       - name: Prepare ephemeral audit umbrella
         run: cargo run --locked -p xtask -- prepare-proof-promotion-audit
       - name: Install pinned Lean environment

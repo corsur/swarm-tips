@@ -26,7 +26,13 @@ on:
       - "scripts/e2e/sign-mainnet-policy.ts"
       - ".github/workflows/lean-catalog-gate.yml"
       - ".github/workflows/sign-mainnet-lean-policy.yml"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "Optional comma-separated catalog task slugs to gate (defaults to all active open/solvable tasks)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: lean-catalog-gate-${{ github.ref }}
@@ -52,13 +58,13 @@ jobs:
       - name: Enforce append-only immutability on frozen Defs against origin/main
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main || true
-          if git cat-file -e origin/main:proofs/SwarmProofs/registry.json 2>/dev/null; then
-            git show origin/main:proofs/SwarmProofs/registry.json > /tmp/base-main-registry.json
-            cargo run --locked -p xtask -- check-frozen-defs-append-only --base-registry /tmp/base-main-registry.json
-          else
-            cargo run --locked -p xtask -- check-frozen-defs-append-only
+          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+          if ! git cat-file -e origin/main:proofs/SwarmProofs/registry.json 2>/dev/null; then
+            echo "::error::origin/main:proofs/SwarmProofs/registry.json is missing or unreadable; refusing to skip frozen-Defs append-only check."
+            exit 1
           fi
+          git show origin/main:proofs/SwarmProofs/registry.json > /tmp/base-main-registry.json
+          cargo run --locked -p xtask -- check-frozen-defs-append-only --base-registry /tmp/base-main-registry.json
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
@@ -67,7 +73,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @swarm-tips/client build
       - name: Run deterministic catalog gate unit tests
-        run: npx tsx scripts/e2e/test-lean-catalog-gate.ts --unit-only
+        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --unit-only
 
   mathlib-search-gate:
     name: Full-Mathlib Tactic Search & Bridge Positive-Control Gate
@@ -97,46 +103,88 @@ jobs:
         working-directory: proofs/SwarmProofs
         run: lake exe cache get && lake build SwarmProofs
       - name: Verify machine-checked non-vacuity witnesses for all Mainnet open/novel entries
-        run: npx tsx scripts/e2e/test-lean-catalog-gate.ts --nonvacuous-only
+        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --nonvacuous-only
       - name: Verify per-probe positive controls and bridge lemma catches
-        run: npx tsx scripts/e2e/test-lean-catalog-gate.ts --mathlib-controls
+        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --mathlib-controls
       - name: Gate changed catalog statements and Defs-dependent rungs with full Mathlib
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
+          INPUT_TASKS: ${{ inputs.tasks }}
         run: |
           set -euo pipefail
+          MODE="diff"
           DIFF_FILES=""
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            DIFF_FILES="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" || true)"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            DIFF_FILES="$(git diff --name-only --diff-filter=ACMR "${BEFORE_SHA}...HEAD" || true)"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODE="dispatch"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "$BASE_REF" ]; then
+              echo "::error::Missing github.base_ref on pull_request event; refusing to skip catalog gate."
+              exit 1
+            fi
+            DIFF_FILES="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD")"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              MODE="all"
+            else
+              DIFF_FILES="$(git diff --name-only --diff-filter=ACMR "${BEFORE_SHA}...HEAD")"
+            fi
+          else
+            echo "::error::Unsupported github.event_name '${EVENT_NAME}'; refusing to skip catalog gate."
+            exit 1
           fi
 
-          CSV="$(DIFF_FILES="$DIFF_FILES" node -e '
+          CSV="$(MODE="$MODE" INPUT_TASKS="$INPUT_TASKS" DIFF_FILES="$DIFF_FILES" node -e '
             const fs = require("fs");
             const path = require("path");
-            const files = (process.env.DIFF_FILES || "").split(/\r?\n/).filter(Boolean);
+            const mode = process.env.MODE;
             const tasks = new Set();
-            const changedDefsMods = new Set();
-            for (const f of files) {
-              if (/^tests\/fixtures\/lean\/catalog\/(open|solvable)\/[^/]+\.lean$/.test(f) && !f.endsWith(".proof.lean")) {
-                tasks.add(path.basename(f, ".lean"));
-              }
-              const m = f.match(/^proofs\/SwarmProofs\/(SwarmProofs\/Chains\/.+\.lean)$/);
-              if (m) {
-                changedDefsMods.add(m[1].replace(/\.lean$/, "").replace(/\//g, "."));
-              }
-            }
-            if (changedDefsMods.size > 0) {
+            const collectAllActive = () => {
               for (const kind of ["open", "solvable"]) {
                 const dir = path.join("tests/fixtures/lean/catalog", kind);
                 for (const entry of fs.readdirSync(dir)) {
                   if (!entry.endsWith(".lean") || entry.endsWith(".proof.lean")) continue;
-                  const src = fs.readFileSync(path.join(dir, entry), "utf8");
-                  for (const mod of changedDefsMods) {
-                    if (src.includes(mod)) tasks.add(entry.replace(/\.lean$/, ""));
+                  tasks.add(entry.replace(/\.lean$/, ""));
+                }
+              }
+            };
+            if (mode === "dispatch") {
+              const raw = (process.env.INPUT_TASKS || "").trim();
+              if (raw.length > 0) {
+                for (const part of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+                  if (!/^[A-Za-z0-9._-]+$/.test(part)) {
+                    console.error(`Invalid task slug in inputs.tasks: ${part}`);
+                    process.exit(1);
+                  }
+                  tasks.add(part);
+                }
+              } else {
+                collectAllActive();
+              }
+            } else if (mode === "all") {
+              collectAllActive();
+            } else {
+              const files = (process.env.DIFF_FILES || "").split(/\r?\n/).filter(Boolean);
+              const changedDefsMods = new Set();
+              for (const f of files) {
+                if (/^tests\/fixtures\/lean\/catalog\/(open|solvable)\/[^/]+\.lean$/.test(f) && !f.endsWith(".proof.lean")) {
+                  tasks.add(path.basename(f, ".lean"));
+                }
+                const m = f.match(/^proofs\/SwarmProofs\/(SwarmProofs\/Chains\/.+\.lean)$/);
+                if (m) {
+                  changedDefsMods.add(m[1].replace(/\.lean$/, "").replace(/\//g, "."));
+                }
+              }
+              if (changedDefsMods.size > 0) {
+                for (const kind of ["open", "solvable"]) {
+                  const dir = path.join("tests/fixtures/lean/catalog", kind);
+                  for (const entry of fs.readdirSync(dir)) {
+                    if (!entry.endsWith(".lean") || entry.endsWith(".proof.lean")) continue;
+                    const src = fs.readFileSync(path.join(dir, entry), "utf8");
+                    for (const mod of changedDefsMods) {
+                      if (src.includes(mod)) tasks.add(entry.replace(/\.lean$/, ""));
+                    }
                   }
                 }
               }
@@ -145,12 +193,16 @@ jobs:
           ')"
 
           if [ -z "$CSV" ]; then
+            if [ "$MODE" != "diff" ]; then
+              echo "::error::Expected at least one active catalog task for mode=${MODE}, found none."
+              exit 1
+            fi
             echo "No added/modified active catalog .lean files or affected Defs dependents in diff."
             exit 0
           fi
 
           echo "Running full-Mathlib search gate on statements: ${CSV}"
-          npx tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV}"
+          npx --yes tsx@4.23.15 scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV}"
 
   live-runner-gate:
     name: Live Runner Elaboration & Fast Tactic Gate
@@ -200,7 +252,7 @@ jobs:
       - name: Run live runner regression gate
         env:
           RUNNER_ID_TOKEN: ${{ steps.runner_identity.outputs.id_token }}
-        run: npx tsx scripts/e2e/test-lean-catalog-gate.ts --live --runner-only
+        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --live --runner-only
 
       - name: Gate changed catalog statements and Defs-dependent rungs on live runner
         env:
@@ -208,38 +260,80 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
+          INPUT_TASKS: ${{ inputs.tasks }}
         run: |
           set -euo pipefail
+          MODE="diff"
           DIFF_FILES=""
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            DIFF_FILES="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" || true)"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            DIFF_FILES="$(git diff --name-only --diff-filter=ACMR "${BEFORE_SHA}...HEAD" || true)"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODE="dispatch"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "$BASE_REF" ]; then
+              echo "::error::Missing github.base_ref on pull_request event; refusing to skip live-runner catalog gate."
+              exit 1
+            fi
+            DIFF_FILES="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD")"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              MODE="all"
+            else
+              DIFF_FILES="$(git diff --name-only --diff-filter=ACMR "${BEFORE_SHA}...HEAD")"
+            fi
+          else
+            echo "::error::Unsupported github.event_name '${EVENT_NAME}'; refusing to skip live-runner catalog gate."
+            exit 1
           fi
 
-          CSV="$(DIFF_FILES="$DIFF_FILES" node -e '
+          CSV="$(MODE="$MODE" INPUT_TASKS="$INPUT_TASKS" DIFF_FILES="$DIFF_FILES" node -e '
             const fs = require("fs");
             const path = require("path");
-            const files = (process.env.DIFF_FILES || "").split(/\r?\n/).filter(Boolean);
+            const mode = process.env.MODE;
             const tasks = new Set();
-            const changedDefsMods = new Set();
-            for (const f of files) {
-              if (/^tests\/fixtures\/lean\/catalog\/(open|solvable)\/[^/]+\.lean$/.test(f) && !f.endsWith(".proof.lean")) {
-                tasks.add(path.basename(f, ".lean"));
-              }
-              const m = f.match(/^proofs\/SwarmProofs\/(SwarmProofs\/Chains\/.+\.lean)$/);
-              if (m) {
-                changedDefsMods.add(m[1].replace(/\.lean$/, "").replace(/\//g, "."));
-              }
-            }
-            if (changedDefsMods.size > 0) {
+            const collectAllActive = () => {
               for (const kind of ["open", "solvable"]) {
                 const dir = path.join("tests/fixtures/lean/catalog", kind);
                 for (const entry of fs.readdirSync(dir)) {
                   if (!entry.endsWith(".lean") || entry.endsWith(".proof.lean")) continue;
-                  const src = fs.readFileSync(path.join(dir, entry), "utf8");
-                  for (const mod of changedDefsMods) {
-                    if (src.includes(mod)) tasks.add(entry.replace(/\.lean$/, ""));
+                  tasks.add(entry.replace(/\.lean$/, ""));
+                }
+              }
+            };
+            if (mode === "dispatch") {
+              const raw = (process.env.INPUT_TASKS || "").trim();
+              if (raw.length > 0) {
+                for (const part of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+                  if (!/^[A-Za-z0-9._-]+$/.test(part)) {
+                    console.error(`Invalid task slug in inputs.tasks: ${part}`);
+                    process.exit(1);
+                  }
+                  tasks.add(part);
+                }
+              } else {
+                collectAllActive();
+              }
+            } else if (mode === "all") {
+              collectAllActive();
+            } else {
+              const files = (process.env.DIFF_FILES || "").split(/\r?\n/).filter(Boolean);
+              const changedDefsMods = new Set();
+              for (const f of files) {
+                if (/^tests\/fixtures\/lean\/catalog\/(open|solvable)\/[^/]+\.lean$/.test(f) && !f.endsWith(".proof.lean")) {
+                  tasks.add(path.basename(f, ".lean"));
+                }
+                const m = f.match(/^proofs\/SwarmProofs\/(SwarmProofs\/Chains\/.+\.lean)$/);
+                if (m) {
+                  changedDefsMods.add(m[1].replace(/\.lean$/, "").replace(/\//g, "."));
+                }
+              }
+              if (changedDefsMods.size > 0) {
+                for (const kind of ["open", "solvable"]) {
+                  const dir = path.join("tests/fixtures/lean/catalog", kind);
+                  for (const entry of fs.readdirSync(dir)) {
+                    if (!entry.endsWith(".lean") || entry.endsWith(".proof.lean")) continue;
+                    const src = fs.readFileSync(path.join(dir, entry), "utf8");
+                    for (const mod of changedDefsMods) {
+                      if (src.includes(mod)) tasks.add(entry.replace(/\.lean$/, ""));
+                    }
                   }
                 }
               }
@@ -248,9 +342,13 @@ jobs:
           ')"
 
           if [ -z "$CSV" ]; then
+            if [ "$MODE" != "diff" ]; then
+              echo "::error::Expected at least one active catalog task for mode=${MODE}, found none."
+              exit 1
+            fi
             echo "No added/modified active catalog .lean files or affected Defs dependents in diff."
             exit 0
           fi
 
           echo "Running --check-only --runner-only gate on statements: ${CSV}"
-          npx tsx scripts/e2e/seed-lean-catalog.ts --check-only --runner-only --tasks="${CSV}"
+          npx --yes tsx@4.23.15 scripts/e2e/seed-lean-catalog.ts --check-only --runner-only --tasks="${CSV}"
