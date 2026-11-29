@@ -651,28 +651,9 @@ mod network_flow_tests {
     }
 
     #[tokio::test]
-    async fn preflight_task_forwards_compile_true_and_submit_task_forwards_attribution() {
+    async fn submit_task_forwards_proof_lean_and_attribution() {
         let server = MockServer::start().await;
         let lean_src = "theorem proof : statementProp := by exact trivial\n";
-
-        Mock::given(method("POST"))
-            .and(path("/tasks/c:lean/preflight"))
-            .and(query_param("network", "devnet"))
-            .and(body_partial_json(serde_json::json!({
-                "proof_lean": lean_src,
-                "compile": true,
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ok": true,
-                "task_id": "c:lean",
-                "lean_policy": 3,
-                "detail": "ok",
-                "compiled": true,
-                "verdict": "Pass",
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
 
         Mock::given(method("POST"))
             .and(path("/tasks/c:lean/submit"))
@@ -689,19 +670,6 @@ mod network_flow_tests {
 
         let proxy = OrchestratorProxy::new(server.uri(), server.uri())
             .authenticated("test-signed-session".into());
-
-        let preflight = proxy
-            .preflight_task(PreflightTaskParams {
-                task_id: "c:lean",
-                proof_lean: Some(lean_src),
-                compile: Some(true),
-                network: Some("devnet"),
-                ..Default::default()
-            })
-            .await
-            .expect("preflight ok");
-        assert_eq!(preflight["ok"], true);
-        assert_eq!(preflight["compiled"], true);
 
         let submit = proxy
             .submit_task(SubmitTaskParams {

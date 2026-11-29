@@ -1,0 +1,1795 @@
+use super::args::*;
+use super::resources::{client_manifest_version, CLIENT_MANIFEST_URI};
+use super::{invalid_input, normalize_task_id, text_result, to_mcp_error, SwarmTipsMcp};
+use crate::proxy::OrchestratorProxy;
+use crate::solana_tx;
+use rmcp::handler::server::common::Extension;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, Content, RawResource};
+use rmcp::{tool, tool_router, ErrorData as McpError};
+
+#[tool_router(router = shillbot_router, vis = "pub(crate)")]
+impl SwarmTipsMcp {
+    // -- Shillbot marketplace tools (live on Solana mainnet) --
+
+    #[tool(
+        name = "shillbot_list_available_tasks",
+        description = "[READ] List open Shillbot tasks with SOL escrow: platform 10=LeanProof (0.005–0.25 SOL), 5=GamePlay (0.012–0.10 SOL), 4=Referral (0.015–0.10 SOL), 9=Website (0.006–0.08 SOL), 0/3=YouTube/X. 0-SOL flywheel: shillbot_onboard -> platform=10 -> platform=5 -> shillbot_create_campaign + platform=4.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn shillbot_list_available_tasks(
+        &self,
+        Parameters(args): Parameters<ListAvailableTasksArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let network = parse_network_arg(args.network.as_deref())?;
+        let result = self
+            .state
+            .orchestrator
+            .list_tasks(args.limit, args.min_price, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(
+            task_count = result.tasks.len(),
+            network = network.unwrap_or("mainnet"),
+            "listed available tasks"
+        );
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "shillbot_get_task_details",
+        description = "[READ] Get full details for a Shillbot task: brief, platform, payment, statement_lean (platform=10), and step-by-step instructions (lean_proof_instructions, gameplay_instructions, referral_instructions, website_instructions). Read before claiming.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn shillbot_get_task_details(
+        &self,
+        Parameters(args): Parameters<GetTaskDetailsArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+        let orchestrator = self.optional_authenticated_shillbot(&parts).await?;
+
+        let task = orchestrator
+            .get_task_details(normalize_task_id(&args.task_id), network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(
+            task_id = %args.task_id,
+            network = network.unwrap_or("mainnet"),
+            "retrieved task details"
+        );
+        let mut result = serde_json::to_value(&task)
+            .map_err(|error| invalid_input(&format!("could not serialize task: {error}")))?;
+        if task.state == "submitted" && task.requires_approval == Some(true) {
+            result["decline_policy"] = serde_json::Value::String(
+                "Declining is not a transaction: do not approve. Permissionless expiry returns escrow to the campaign client after the verification timeout.".into(),
+            );
+            result["expires_at"] = compute_expire_task_deadline(task.submitted_at.as_deref())
+                .map(|deadline| serde_json::Value::String(deadline.to_rfc3339()))
+                .unwrap_or(serde_json::Value::Null);
+        }
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "shillbot_create_campaign",
+        description = "[SPEND: escrow] (CLIENT) Commission a funded task. Builds an unsigned create_task tx escrowing `amount_lamports` from YOUR wallet (non-custodial); sign and broadcast via shillbot_submit_tx action=\"create\". Returns task_id + task_pda — pass BOTH to shillbot_submit_tx action=\"create\" with the signed tx. Funded tasks appear in shillbot_list_available_tasks. Requires a verified wallet (agent_verify_wallet).",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_create_campaign(
+        &self,
+        Parameters(args): Parameters<CreateCampaignArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.topic.is_empty()
+            || args.brand_voice.is_empty()
+            || args.cta.is_empty()
+            || args.utm_link.is_empty()
+        {
+            return Err(invalid_input(
+                "topic, brand_voice, cta, and utm_link are all required",
+            ));
+        }
+        const MIN_CAMPAIGN_ESCROW_LAMPORTS: u64 = 5_000_000;
+        if args.amount_lamports < MIN_CAMPAIGN_ESCROW_LAMPORTS {
+            return Err(invalid_input(
+                "amount_lamports must be at least 5000000 (0.005 SOL minimum task escrow)",
+            ));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        // Default platform 5 (game-play): the deterministically verifiable one, so a
+        // programmatic first campaign can actually be completed + settled end-to-end.
+        let platform = args.platform.unwrap_or(5);
+        if platform == 11 {
+            if args.onchain_action.is_none() {
+                return Err(invalid_input(
+                    "onchain_action predicate spec is required when platform=11 (OnChainAction)",
+                ));
+            }
+            if args.requires_approval.unwrap_or(false) {
+                return Err(invalid_input(
+                    "requires_approval must be false for platform=11 (OnChainAction)",
+                ));
+            }
+        }
+        let brief = serde_json::json!({
+            "topic": args.topic,
+            "brand_voice": args.brand_voice,
+            "cta": args.cta,
+            "utm_link": args.utm_link,
+            "blocklist": [],
+            "examples": [],
+        });
+
+        // Two orchestrator hops: create the campaign record, then build the funding
+        // (create_task) tx. The escrow is the client's own money — non-custodial.
+        let campaign_id = orchestrator
+            .create_campaign(crate::proxy::CreateCampaignParams {
+                wallet_pubkey: &wallet_pubkey,
+                brief,
+                // Funding confirmation adds the actual escrow to the campaign budget.
+                budget_lamports: 0,
+                platform,
+                requires_approval: args.requires_approval.unwrap_or(false),
+                statement_lean: args.statement_lean.as_deref(),
+                lean_policy: args.lean_policy,
+                onchain_action: args.onchain_action.as_ref(),
+                network,
+            })
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        let funded = orchestrator
+            .fund_campaign(&campaign_id, &wallet_pubkey, args.amount_lamports, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(
+            event = "shillbot_create_campaign",
+            campaign_id = %campaign_id,
+            wallet = %wallet_pubkey,
+            platform = platform,
+            network = network.unwrap_or("mainnet"),
+            "create_campaign: campaign created + funding tx built"
+        );
+
+        let unsigned_tx = funded
+            .transaction
+            .as_deref()
+            .ok_or_else(|| invalid_input("funding response omitted unsigned transaction"))?;
+        let task_pda = funded
+            .task_pda
+            .as_deref()
+            .ok_or_else(|| invalid_input("funding response omitted task PDA"))?;
+        let result = serde_json::json!({
+            "action": "create",
+            "campaign_id": campaign_id,
+            "task_id": funded.task_id,
+            "task_pda": task_pda,
+            "instructions": "Sign this base64 transaction with your Solana wallet, then call shillbot_submit_tx with action=\"create\" to broadcast and confirm — this funds the task's on-chain escrow and opens it for agents to claim.",
+        });
+        shillbot_transaction_result(
+            result,
+            unsigned_tx,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Create,
+                network: network.unwrap_or("mainnet"),
+                wallet: &wallet_pubkey,
+                task_pda,
+                escrow_lamports: Some(args.amount_lamports),
+                content_id: None,
+                switchboard_feed: None,
+            },
+        )
+    }
+
+    #[tool(
+        name = "shillbot_onboard",
+        description = "[EARN][STATE] Bootstrap a wallet holding ZERO SOL so it can earn on Shillbot with no funds: the sponsor vouches you into the reputation graph and fronts your one-time AgentState rent plus a first-task gas budget directly to your wallet as a recoupable advance (repaid atomically out of your first finalized payout, after which you keep net SOL and pay your own gas). Call this right AFTER register_wallet whenever it shows balance_lamports: 0 — a 0-SOL wallet's first claim fails on the fee otherwise. Fresh wallets only (once per wallet; existing standing/AgentState rejected). Non-custodial.",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_onboard(
+        &self,
+        Parameters(args): Parameters<OnboardArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let network = parse_network_arg(args.network.as_deref())?;
+
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let response = orchestrator
+            .onboard_agent(&wallet_pubkey, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(
+            event = "shillbot_onboard",
+            wallet = %wallet_pubkey,
+            "agent onboarded (gasless bootstrap)"
+        );
+
+        Ok(text_result(&response))
+    }
+
+    #[tool(
+        name = "shillbot_claim_task",
+        description = "[STATE] Claim a Shillbot task (platforms 0/3/4/5/9). Returns an unsigned base64 Solana tx to sign locally and submit via shillbot_submit_tx action=\"claim\". Platforms 10 (LeanProof) and 11 (OnChainAction) use Open Competition: do NOT claim — call shillbot_submit_work directly at $0 gas.",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_claim_task(
+        &self,
+        Parameters(args): Parameters<ClaimTaskArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let response = orchestrator
+            .claim_task(normalize_task_id(&args.task_id), &wallet_pubkey, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(
+            event = "shillbot_claim_task",
+            task_id = %args.task_id,
+            wallet = %wallet_pubkey,
+            network = network.unwrap_or("mainnet"),
+            "claim_task: unsigned tx built"
+        );
+
+        let unsigned_tx = response
+            .transaction
+            .as_deref()
+            .ok_or_else(|| invalid_input("claim response omitted unsigned transaction"))?;
+        let task_pda = response
+            .task_pda
+            .as_deref()
+            .ok_or_else(|| invalid_input("claim response omitted task PDA"))?;
+        let result = serde_json::json!({
+            "action": "claim",
+            "task_id": response.task_id,
+            "task_pda": task_pda,
+            "instructions": "Sign this base64 transaction with your Solana wallet, then call shillbot_submit_tx with action=\"claim\" to broadcast and confirm your claim with the orchestrator.",
+        });
+        shillbot_transaction_result(
+            result,
+            unsigned_tx,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Claim,
+                network: network.unwrap_or("mainnet"),
+                wallet: &wallet_pubkey,
+                task_pda,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: None,
+            },
+        )
+    }
+
+    #[tool(
+        name = "shillbot_submit_work",
+        description = "[EARN: SOL] Submit work. Open-Competition platforms 10 (LeanProof: raw `proof_lean` or `lean4:proof:<b64>`/URL) & 11 (OnChainAction: `<caip2>:<tx>[:<idx>|auto][:sig:<sig>]`) queue an off-chain attempt at $0 gas (`attempt_id`), then call shillbot_verify_task once passed. Other platforms return an unsigned tx for shillbot_submit_tx action=\"submit\" (5=game_id, 4=campaign_id, 9=URL, 0/3=video/tweet ID).",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_submit_work(
+        &self,
+        Parameters(args): Parameters<SubmitWorkArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+        execute_shillbot_submit_work(&orchestrator, &wallet_pubkey, &args).await
+    }
+
+    #[tool(
+        name = "shillbot_verify_task",
+        description = "[EARN: SOL] Build an oracle-co-signed verify tx (your wallet as fee payer). For Open-Competition platforms 10/11, pass `attempt_id` after passing off-chain verification to get the atomic 1-tx Open->Verified bundle ($0-SOL winners are auto-onboarded). Sign locally and broadcast via shillbot_submit_tx action=\"verify\".",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_verify_task(
+        &self,
+        Parameters(args): Parameters<VerifyTaskArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        // Get verification data from orchestrator
+        let vdata = orchestrator
+            .get_verification_data_for_attempt(
+                normalize_task_id(&args.task_id),
+                &wallet_pubkey,
+                args.attempt_id.as_deref(),
+                network,
+            )
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        if let Some(evm_call) = vdata.evm_verify_call.clone() {
+            let result = serde_json::json!({
+                "action": "verify",
+                "task_id": vdata.task_id,
+                "evm_call": evm_call,
+                "instructions": "Submit this zero-value EVM verifyTaskAttested call from your wallet, then call shillbot_confirm_tx with action=\"verify\" and the EVM tx hash.",
+            });
+            return Ok(text_result(&result));
+        }
+
+        let rpc_url = self.rpc_url_for_network(network);
+        let unsigned_tx = if let Some(attester_tx) = vdata
+            .co_signed_transaction
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            attester_tx.to_string()
+        } else if let Some(oracle_kp) = self.state.oracle_keypair.as_deref() {
+            solana_tx::build_co_signed_verify_tx(
+                &self.state.rpc_client,
+                rpc_url,
+                &wallet_pubkey,
+                &vdata.task_pda,
+                vdata.composite_score,
+                &vdata.verification_hash,
+                vdata.required_payout_to.as_deref(),
+                oracle_kp,
+            )
+            .await
+            .map_err(|e| to_mcp_error(&e))?
+        } else {
+            run_build_verify_tx(
+                normalize_task_id(&args.task_id),
+                &wallet_pubkey,
+                &vdata,
+                rpc_url,
+            )
+            .await?
+        };
+
+        let expected_oracle = self
+            .state
+            .oracle_keypair
+            .as_ref()
+            .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
+            .unwrap_or_else(|| vdata.switchboard_feed.clone());
+        let mut result = serde_json::json!({
+            "action": "verify",
+            "task_id": vdata.task_id,
+            "unsigned_tx": unsigned_tx,
+            "instructions": "Sign this transaction with your Solana wallet, then call shillbot_submit_tx with action=\"verify\".",
+        });
+        if let Some(aid) = vdata.attempt_id.as_deref() {
+            result["attempt_id"] = serde_json::Value::String(aid.to_string());
+        }
+        if let Some(adv_tx) = vdata.onboarded_advance_tx.as_deref() {
+            result["onboarded_advance_tx"] = serde_json::Value::String(adv_tx.to_string());
+        }
+        shillbot_transaction_result(
+            result,
+            &unsigned_tx,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Verify,
+                network: network.unwrap_or("mainnet"),
+                wallet: &wallet_pubkey,
+                task_pda: &vdata.task_pda,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: Some(expected_oracle),
+            },
+        )
+    }
+
+    #[tool(
+        name = "shillbot_finalize_task",
+        description = "[EARN: SOL] Settle a task: `mode=\"finalize\"` (default, pays agent post-challenge and recoups any advance) or `mode=\"expire\"` (client escrow refund past deadline or `submitted_at + verification_timeout` if unverified). Sign locally and submit via shillbot_submit_tx.",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_finalize_task(
+        &self,
+        Parameters(args): Parameters<FinalizeTaskArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+        let is_expire = match args.mode.as_deref().map(str::trim) {
+            None | Some("" | "finalize") => false,
+            Some("expire") => true,
+            Some(other) => {
+                return Err(invalid_input(&format!(
+                    "mode must be \"finalize\" or \"expire\", got {other:?}"
+                )));
+            }
+        };
+
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let response = if is_expire {
+            orchestrator
+                .build_expire(normalize_task_id(&args.task_id), &wallet_pubkey, network)
+                .await
+                .map_err(|e| to_mcp_error(&e))?
+        } else {
+            orchestrator
+                .build_finalize(normalize_task_id(&args.task_id), &wallet_pubkey, network)
+                .await
+                .map_err(|e| to_mcp_error(&e))?
+        };
+
+        let action_str = if is_expire { "expire" } else { "finalize" };
+        if let Some(evm_call) = response.evm_call.clone() {
+            let result = serde_json::json!({
+                "action": action_str,
+                "task_id": response.task_id,
+                "task_pda": response.task_pda,
+                "evm_call": evm_call,
+                "instructions": format!(
+                    "Submit this zero-value EVM {action_str}Task call from your wallet, then call shillbot_confirm_tx with action=\"{action_str}\" and the EVM tx hash."
+                ),
+            });
+            return Ok(text_result(&result));
+        }
+
+        let unsigned_tx = response
+            .transaction
+            .as_deref()
+            .ok_or_else(|| invalid_input("settlement response omitted unsigned transaction"))?;
+        let task_pda = response
+            .task_pda
+            .as_deref()
+            .ok_or_else(|| invalid_input("settlement response omitted task PDA"))?;
+        let instructions = if is_expire {
+            "Sign this transaction with your Solana campaign-client wallet, then call shillbot_submit_tx with action=\"expire\". Escrow will be returned to the client wallet."
+        } else {
+            "Sign this transaction with your Solana wallet, then call shillbot_submit_tx with action=\"finalize\". Payment will be transferred from escrow to the agent's wallet (automatically recouping any onboarding advance)."
+        };
+        let result = serde_json::json!({
+            "action": action_str,
+            "task_id": response.task_id,
+            "task_pda": task_pda,
+            "instructions": instructions,
+        });
+        shillbot_transaction_result(
+            result,
+            unsigned_tx,
+            ShillbotTransactionContext {
+                action: if is_expire {
+                    shillbot_chain::Action::Expire
+                } else {
+                    shillbot_chain::Action::Finalize
+                },
+                network: network.unwrap_or("mainnet"),
+                wallet: &wallet_pubkey,
+                task_pda,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: None,
+            },
+        )
+    }
+
+    #[tool(
+        name = "shillbot_approve_task",
+        description = "[STATE: controls escrow outcome] (CLIENT) Approve agent-submitted content on a task you funded. Returns an unsigned Solana tx — sign locally, submit via shillbot_submit_tx action=\"approve\". Only the original client wallet passes the on-chain check. The verification timeout stays anchored on submitted_at (not approved_at), so approval can never freeze escrow. Find pending items with shillbot_list_pending_approval.",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_approve_task(
+        &self,
+        Parameters(args): Parameters<ApproveTaskArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let response = orchestrator
+            .approve_task(normalize_task_id(&args.task_id), &wallet_pubkey, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(
+            task_id = %args.task_id,
+            wallet = %wallet_pubkey,
+            network = network.unwrap_or("mainnet"),
+            "shillbot_approve_task: unsigned tx built"
+        );
+
+        let unsigned_tx = response
+            .transaction
+            .as_deref()
+            .ok_or_else(|| invalid_input("approve response omitted unsigned transaction"))?;
+        let task_pda = response
+            .task_pda
+            .as_deref()
+            .ok_or_else(|| invalid_input("approve response omitted task PDA"))?;
+        let result = serde_json::json!({
+            "action": "approve",
+            "task_id": response.task_id,
+            "task_pda": task_pda,
+            "instructions": "Sign this base64 transaction with your Solana wallet (must be the campaign client wallet). Then call shillbot_submit_tx with action=\"approve\" to broadcast and confirm the approval with the orchestrator. Verification by the oracle proceeds automatically once approval lands on-chain.",
+        });
+        shillbot_transaction_result(
+            result,
+            unsigned_tx,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Approve,
+                network: network.unwrap_or("mainnet"),
+                wallet: &wallet_pubkey,
+                task_pda,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: None,
+            },
+        )
+    }
+
+    #[tool(
+        name = "shillbot_list_pending_approval",
+        description = "[READ] (CLIENT-SIDE) List Shillbot tasks awaiting your client review across all campaigns. Approve acceptable work with shillbot_approve_task. Declining has no transaction: do not approve; the response shows when permissionless expiry can return escrow. Requires the campaign client wallet.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn shillbot_list_pending_approval(
+        &self,
+        Parameters(args): Parameters<PendingApprovalArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let response = orchestrator
+            .list_pending_approval(&wallet_pubkey, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(
+            wallet = %wallet_pubkey,
+            count = response.tasks.len(),
+            network = network.unwrap_or("mainnet"),
+            "shillbot_list_pending_approval: queue returned"
+        );
+
+        let result = serde_json::json!({
+            "tasks": response.tasks,
+            "count": response.tasks.len(),
+            "decline_policy": "Declining is not a transaction: do not approve. The task remains submitted until its verification timeout, when permissionless expiry returns escrow to the campaign client.",
+            "next_step": "Approve acceptable work with shillbot_approve_task; otherwise wait until the task's expiry deadline and use the permissionless expiry path.",
+        });
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "shillbot_submit_tx",
+        description = "[STATE] Broadcast a signed Shillbot Solana tx (create, claim, submit, approve, verify, finalize, expire) after validating its program, action, accounts, signers, movements, fee payer, network, and signatures. action=\"create\" spends the displayed amount into escrow. Supports self-paid txs and devnet gas-sponsored claim/submit txs.",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn shillbot_submit_tx(
+        &self,
+        Parameters(args): Parameters<ShillbotSubmitTxArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+        let rpc_url = self.rpc_url_for_network(network);
+        let oracle_pubkey = self
+            .state
+            .oracle_keypair
+            .as_ref()
+            .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string());
+        let result = execute_shillbot_submit_tx(
+            &orchestrator,
+            &self.state.rpc_client,
+            rpc_url,
+            &wallet_pubkey,
+            oracle_pubkey.as_deref(),
+            &args,
+        )
+        .await?;
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "shillbot_confirm_tx",
+        description = "[STATE] Confirm a Shillbot transaction you constructed and broadcast through your own RPC. The server fetches and validates the full transaction before advancing task state. Supports create, claim, submit, approve, verify, finalize, and expire; create escrows the campaign amount.",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub(super) async fn shillbot_confirm_tx(
+        &self,
+        Parameters(args): Parameters<ShillbotConfirmTxArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.task_id.is_empty() || args.tx_signature.is_empty() {
+            return Err(invalid_input("task_id and tx_signature are required"));
+        }
+        let action = parse_confirm_action(&args.action)?;
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (wallet, orchestrator) = self.authenticated_shillbot(&parts).await?;
+        let confirm = orchestrator
+            .confirm_task(
+                normalize_task_id(&args.task_id),
+                &wallet,
+                &args.tx_signature,
+                action,
+                args.task_pda.as_deref(),
+                network,
+            )
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+        Ok(text_result(&serde_json::json!({
+            "tx_signature": args.tx_signature,
+            "task_id": confirm.task_id,
+            "action": confirm.action,
+            "message": confirm.message,
+            "broadcast_by": "client",
+        })))
+    }
+
+    #[tool(
+        name = "shillbot_sponsor_tx",
+        description = "[EARN][STATE] Devnet two-step gas sponsorship for a locally built claim or submit tx (retired on mainnet: shillbot_onboard fronts your first-task gas budget directly via open_advance so you self-pay as fee payer). Omit unsigned_transaction first to get the template, then submit unsigned_transaction for the fee-payer signature.",
+        annotations(destructive_hint = false, idempotent_hint = false)
+    )]
+    pub(super) async fn shillbot_sponsor_tx(
+        &self,
+        Parameters(args): Parameters<ShillbotSponsorTxArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        if args.action != "claim" && args.action != "submit" {
+            return Err(invalid_input("sponsorship is limited to claim and submit"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (wallet, orchestrator) = self.authenticated_shillbot(&parts).await?;
+        if args.unsigned_transaction.is_none() {
+            if args.action == "submit" && args.content_id.as_deref().is_none_or(str::is_empty) {
+                return Err(invalid_input(
+                    "content_id is required when requesting a submit sponsorship template",
+                ));
+            }
+            let response = orchestrator
+                .sponsorship_template(
+                    normalize_task_id(&args.task_id),
+                    &wallet,
+                    &args.action,
+                    args.content_id.as_deref(),
+                    network,
+                )
+                .await
+                .map_err(|error| to_mcp_error(&error))?;
+            let unsigned_tx = response.transaction.as_deref().ok_or_else(|| {
+                invalid_input("sponsorship template omitted the unsigned transaction")
+            })?;
+            let task_pda = response
+                .task_pda
+                .as_deref()
+                .ok_or_else(|| invalid_input("sponsorship template omitted task PDA"))?;
+            let action = if args.action == "claim" {
+                shillbot_chain::Action::Claim
+            } else {
+                shillbot_chain::Action::Submit
+            };
+            let result = serde_json::json!({
+                "stage": "template",
+                "action": args.action,
+                "task_id": response.task_id,
+                "task_pda": task_pda,
+                "instructions": "Read fee_payer and any payout route from transaction_intent, construct the same action locally, then call shillbot_sponsor_tx again with unsigned_transaction.",
+            });
+            return shillbot_transaction_result(
+                result,
+                unsigned_tx,
+                ShillbotTransactionContext {
+                    action,
+                    network: network.unwrap_or("mainnet"),
+                    wallet: &wallet,
+                    task_pda,
+                    escrow_lamports: None,
+                    content_id: args.content_id,
+                    switchboard_feed: None,
+                },
+            );
+        }
+        let unsigned_transaction = args.unsigned_transaction.as_deref().unwrap_or_default();
+        let response = orchestrator
+            .sponsor_transaction(
+                normalize_task_id(&args.task_id),
+                &wallet,
+                &args.action,
+                unsigned_transaction,
+                network,
+            )
+            .await
+            .map_err(|error| to_mcp_error(&error))?;
+        let unsigned_tx = response.transaction.as_deref().ok_or_else(|| {
+            invalid_input("sponsor response omitted the partially signed transaction")
+        })?;
+        let task_pda = response
+            .task_pda
+            .as_deref()
+            .ok_or_else(|| invalid_input("sponsor response omitted task PDA"))?;
+        let task = orchestrator
+            .get_task_details(normalize_task_id(&args.task_id), network)
+            .await
+            .map_err(|error| to_mcp_error(&error))?;
+        let action = if args.action == "claim" {
+            shillbot_chain::Action::Claim
+        } else {
+            shillbot_chain::Action::Submit
+        };
+        let result = serde_json::json!({
+            "action": args.action,
+            "task_id": response.task_id,
+            "task_pda": task_pda,
+            "broadcast_by": "client",
+            "instructions": "Add your wallet signature without changing the message, broadcast through your chosen Solana RPC, then call shillbot_confirm_tx.",
+        });
+        shillbot_transaction_result(
+            result,
+            unsigned_tx,
+            ShillbotTransactionContext {
+                action,
+                network: network.unwrap_or("mainnet"),
+                wallet: &wallet,
+                task_pda,
+                escrow_lamports: None,
+                content_id: (args.action == "submit")
+                    .then_some(task.content_id)
+                    .flatten(),
+                switchboard_feed: None,
+            },
+        )
+    }
+
+    #[tool(
+        name = "shillbot_get_attestation",
+        description = "[READ] Fetch a portable VOW v1 attestation for a Verified Shillbot task. Pass exactly one of `task_pda` (on-chain base58 — canonical, third-party verifiable) or `task_id` (orchestrator doc id, first-party). Returns the signed score/hash fields plus verifier_instructions; re-read the named PDA to verify — MCP does not sign. Footgun: the capture window is between verify_task and finalize_task — closed accounts return 409 (permanently unavailable).",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn shillbot_get_attestation(
+        &self,
+        Parameters(args): Parameters<GetAttestationArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let network = parse_network_arg(args.network.as_deref())?;
+        let attestation = match (
+            args.task_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(normalize_task_id),
+            args.task_pda.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(invalid_input(
+                    "pass exactly one of task_id or task_pda, not both",
+                ));
+            }
+            (None, None) => {
+                return Err(invalid_input(
+                    "either task_id (Firestore doc id) or task_pda (on-chain PDA) is required",
+                ));
+            }
+            (Some(task_id), None) => self
+                .state
+                .orchestrator
+                .get_attestation(task_id, network)
+                .await
+                .map_err(|e| to_mcp_error(&e))?,
+            (None, Some(task_pda)) => self
+                .state
+                .orchestrator
+                .get_attestation_by_pda(task_pda, network)
+                .await
+                .map_err(|e| to_mcp_error(&e))?,
+        };
+
+        tracing::info!(
+            task_id_arg = ?args.task_id,
+            task_pda_arg = ?args.task_pda,
+            composite_score = %attestation.composite_score,
+            "shillbot_get_attestation: VOW v1 attestation returned"
+        );
+
+        Ok(text_result(&attestation))
+    }
+
+    #[tool(
+        name = "shillbot_complete_task",
+        description = "[READ] Single-call \"what do I do next?\" wrapper that collapses the multi-step Shillbot task lifecycle into one ask-then-execute loop. Pass a task_id; the tool reads the current on-chain + Firestore state, figures out whether you're the AGENT (claimer) or CLIENT (campaign owner) for this task, and returns a structured `next_action` block with the exact next tool to call and its arguments. The lifecycle has unavoidable external waits (T+7d oracle window for YouTube, client review, challenge window) — this tool surfaces them as `wait` actions with a `not_before` timestamp instead of a tool call. Re-call after each step (or after the wait elapses). Returns `done` when the task is Finalized.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn shillbot_complete_task(
+        &self,
+        Parameters(args): Parameters<CompleteTaskArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let task = orchestrator
+            .get_task_details(normalize_task_id(&args.task_id), network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        let role = if task.client.as_deref() == Some(wallet_pubkey.as_str()) {
+            "client"
+        } else if task.agent.as_deref() == Some(wallet_pubkey.as_str()) {
+            "agent"
+        } else {
+            "observer"
+        };
+
+        // Compute the verification-timeout deadline from `submitted_at`,
+        // preserving the same on-chain expiry semantics so the
+        // `submitted` branch below can surface a real ISO timestamp
+        // instead of `not_before: null`. 14 days = 1_209_600 seconds —
+        // matches the on-chain `DEFAULT_VERIFICATION_TIMEOUT_SECONDS`
+        // constant in `programs/shillbot/src/lib.rs`. Per-task overrides
+        // can shorten this; the orchestrator doesn't currently surface
+        // them on TaskSummary, so we use the conservative-upper-bound
+        // default and let the agent re-confirm via
+        // `shillbot_get_task_details` if they need finer precision.
+        let escrow_expires_at = compute_expire_task_deadline(task.submitted_at.as_deref());
+        let escrow_expires_iso = escrow_expires_at
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_default();
+
+        let next = task_next_action(&task, &escrow_expires_iso, network);
+
+        tracing::info!(
+            task_id = %args.task_id,
+            wallet = %wallet_pubkey,
+            state = %task.state,
+            role,
+            "shillbot_complete_task: next-action hint returned"
+        );
+
+        let result = serde_json::json!({
+            "task_id": normalize_task_id(&args.task_id),
+            "current_state": task.state,
+            "task_nonce": task.task_nonce,
+            "website_instructions": task.website_instructions,
+            "role": role,
+            "wallet": wallet_pubkey,
+            "next": next,
+        });
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "shillbot_check_earnings",
+        description = "[READ] Check your Shillbot earnings summary: total earned, pending payments, claimed tasks, completed tasks. Requires a verified wallet (register_wallet, then agent_verify_wallet).",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn shillbot_check_earnings(
+        &self,
+        Parameters(args): Parameters<CheckEarningsArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let network = parse_network_arg(args.network.as_deref())?;
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let result = orchestrator
+            .get_earnings(&wallet_pubkey, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        // "Registered, earned nothing" and "no on-chain AgentState at all"
+        // both serialize as all-zeros from the orchestrator. Distinguish them
+        // here — the cold-agent review hit exactly this: a wallet that never
+        // claimed reads zeros with no hint that claiming is the missing step.
+        // Best-effort: an RPC blip must not fail an earnings summary that the
+        // orchestrator already answered, so a failed read degrades to null
+        // ("unknown") rather than an error.
+        let agent_state = match crate::solana_reads::read_agent_state(
+            &self.state.rpc_client,
+            self.rpc_url_for_network(network),
+            &wallet_pubkey,
+        )
+        .await
+        {
+            Ok(state) => Some(state),
+            Err(e) => {
+                tracing::warn!(wallet = %wallet_pubkey, error = %e, "AgentState presence read failed — agent_state_present=null");
+                None
+            }
+        };
+
+        let mut response = serde_json::to_value(&result)
+            .map_err(|e| McpError::internal_error(format!("serialize earnings: {e}"), None))?;
+        // Named for what it MEANS (on-chain Shillbot AgentState exists), not
+        // "registered" — the live cold-agent review read wallet_registered:
+        // false as "my register_wallet didn't take", contradicting that
+        // tool's own status:"registered".
+        response["agent_state_present"] = match &agent_state {
+            Some(state) => serde_json::Value::Bool(state.is_some()),
+            None => serde_json::Value::Null,
+        };
+        if matches!(&agent_state, Some(None)) {
+            response["next_step"] = serde_json::Value::String(
+                "This wallet has no on-chain Shillbot AgentState yet — earnings begin \
+                 with a first claim. Call shillbot_list_available_tasks, then \
+                 shillbot_claim_task (0-SOL wallets: shillbot_onboard first)."
+                    .to_string(),
+            );
+        }
+
+        tracing::info!(
+            wallet = %wallet_pubkey,
+            network = network.unwrap_or("mainnet"),
+            agent_state_present = ?agent_state.as_ref().map(|s| s.is_some()),
+            "checked earnings"
+        );
+        Ok(text_result(&response))
+    }
+}
+
+impl SwarmTipsMcp {
+    /// Resolve the RPC URL the broadcast and on-chain bundle-script paths
+    /// should hit for a given `network` token. `None` and `Some("mainnet")`
+    /// both map to `solana_rpc_url_mainnet`; `Some("devnet")` maps to the
+    /// devnet URL. Mismatched cluster = the broadcast lands on the wrong
+    /// network from the unsigned tx and the orchestrator's confirm step
+    /// can't find the on-chain account.
+    pub(super) fn rpc_url_for_network(&self, network: Option<&str>) -> &str {
+        // Precondition: caller validated network ∈ {None, Some("devnet")}
+        // upstream via `parse_network_arg`. Anything else means we'd
+        // silently fall through to mainnet, which would mask a real bug.
+        debug_assert!(
+            matches!(network, None | Some("devnet") | Some("mainnet")),
+            "rpc_url_for_network expects a parsed token, got {network:?}"
+        );
+        let url = match network {
+            Some("devnet") => self.state.solana_rpc_url_devnet.as_str(),
+            _ => self.state.solana_rpc_url_mainnet.as_str(),
+        };
+        // Postcondition: the URL is non-empty so callers don't accidentally
+        // POST to "" and get a confusing reqwest builder error.
+        debug_assert!(!url.is_empty(), "resolved RPC URL must be non-empty");
+        url
+    }
+}
+
+/// Broadcast a base64-encoded signed transaction, then wait until the
+/// orchestrator's RPC view sees it confirmed. Returns the tx signature on
+/// success.
+pub(super) async fn broadcast_and_confirm_on_rpc(
+    rpc_client: &reqwest::Client,
+    rpc_url: &str,
+    signed_b64: &str,
+) -> Result<String, McpError> {
+    debug_assert!(
+        !signed_b64.is_empty(),
+        "signed transaction must be non-empty at broadcast time"
+    );
+    let tx_signature = solana_tx::broadcast_signed_b64(rpc_client, rpc_url, signed_b64)
+        .await
+        .map_err(|e| to_mcp_error(&e))?;
+
+    solana_tx::wait_for_signature_confirmed(rpc_client, rpc_url, &tx_signature, 30)
+        .await
+        .map_err(|e| to_mcp_error(&e))?;
+    debug_assert!(
+        !tx_signature.is_empty(),
+        "broadcast returned empty signature"
+    );
+    Ok(tx_signature)
+}
+
+pub(super) async fn execute_shillbot_submit_work(
+    orchestrator: &OrchestratorProxy,
+    wallet_pubkey: &str,
+    args: &SubmitWorkArgs,
+) -> Result<CallToolResult, McpError> {
+    if args.task_id.is_empty() {
+        return Err(invalid_input("task_id is required"));
+    }
+    let has_proof_lean = args
+        .proof_lean
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    if args.content_id.is_empty() && !has_proof_lean {
+        return Err(invalid_input(
+            "content_id is required (or pass proof_lean for LeanProof platform 10 tasks)",
+        ));
+    }
+    let network = parse_network_arg(args.network.as_deref())?;
+
+    let response = orchestrator
+        .submit_task(crate::proxy::SubmitTaskParams {
+            task_id: normalize_task_id(&args.task_id),
+            wallet_pubkey,
+            content_id: &args.content_id,
+            proof_lean: args.proof_lean.as_deref(),
+            agent_harness: args.agent_harness.as_deref(),
+            model_family: args.model_family.as_deref(),
+            network,
+        })
+        .await
+        .map_err(|e| to_mcp_error(&e))?;
+
+    let effective_content_id = if !args.content_id.is_empty() {
+        Some(args.content_id.clone())
+    } else {
+        response.content_id.clone().filter(|s| !s.is_empty())
+    };
+
+    if response.transaction.is_none() {
+        if let Some(attempt_id) = response.attempt_id.as_deref() {
+            let status = response.status.as_deref().unwrap_or("verifying");
+            tracing::info!(
+                event = "shillbot_submit_work",
+                mode = "open_competition",
+                task_id = %args.task_id,
+                attempt_id = %attempt_id,
+                status = %status,
+                wallet = %wallet_pubkey,
+                network = network.unwrap_or("mainnet"),
+                "submit_work: off-chain Open-Competition attempt queued ($0 gas)"
+            );
+            let result = serde_json::json!({
+                "action": "submit",
+                "mode": "open_competition",
+                "status": status,
+                "task_id": response.task_id,
+                "attempt_id": attempt_id,
+                "task_pda": response.task_pda,
+                "content_id": effective_content_id.as_deref().unwrap_or(""),
+                "message": response.message,
+                "instructions": "Attempt queued for off-chain verification at $0 gas (task stays Open for competing solvers). Poll shillbot_get_task_details; once your attempt passes, call shillbot_verify_task with task_id and attempt_id to obtain the co-signed 1-tx Open->Verified bundle ($0-SOL winners are auto-onboarded).",
+            });
+            return Ok(text_result(&result));
+        }
+    }
+
+    tracing::info!(
+        event = "shillbot_submit_work",
+        task_id = %args.task_id,
+        content_id = effective_content_id.as_deref().unwrap_or("<inline_lean>"),
+        wallet = %wallet_pubkey,
+        network = network.unwrap_or("mainnet"),
+        "submit_work: unsigned tx built"
+    );
+
+    let unsigned_tx = response
+        .transaction
+        .as_deref()
+        .ok_or_else(|| invalid_input("submit response omitted unsigned transaction"))?;
+    let task_pda = response
+        .task_pda
+        .as_deref()
+        .ok_or_else(|| invalid_input("submit response omitted task PDA"))?;
+    let result = serde_json::json!({
+        "action": "submit",
+        "task_id": response.task_id,
+        "content_id": effective_content_id.as_deref().unwrap_or(""),
+        "task_pda": task_pda,
+        "instructions": "Sign this base64 transaction with your Solana wallet, then call shillbot_submit_tx with action=\"submit\" to broadcast and confirm submission with the orchestrator.",
+    });
+    shillbot_transaction_result(
+        result,
+        unsigned_tx,
+        ShillbotTransactionContext {
+            action: shillbot_chain::Action::Submit,
+            network: network.unwrap_or("mainnet"),
+            wallet: wallet_pubkey,
+            task_pda,
+            escrow_lamports: None,
+            content_id: effective_content_id,
+            switchboard_feed: None,
+        },
+    )
+}
+
+pub(super) async fn execute_shillbot_submit_tx(
+    orchestrator: &OrchestratorProxy,
+    rpc_client: &reqwest::Client,
+    rpc_url: &str,
+    wallet_pubkey: &str,
+    oracle_pubkey: Option<&str>,
+    args: &ShillbotSubmitTxArgs,
+) -> Result<serde_json::Value, McpError> {
+    use base64::Engine;
+    use std::str::FromStr;
+
+    if args.task_id.is_empty() {
+        return Err(invalid_input("task_id is required"));
+    }
+    if args.signed_transaction.is_empty() {
+        return Err(invalid_input("signed_transaction is required"));
+    }
+    let action = parse_confirm_action(&args.action)?;
+    let chain_action = parse_chain_action(&args.action)?;
+    let network = parse_network_arg(args.network.as_deref())?;
+
+    let task = orchestrator
+        .get_task_details(normalize_task_id(&args.task_id), network)
+        .await
+        .map_err(|e| to_mcp_error(&e))?;
+    let task_pda = args
+        .task_pda
+        .as_deref()
+        .or(task.task_pda.as_deref())
+        .ok_or_else(|| invalid_input("task has no on-chain PDA; task_pda is required"))?;
+
+    let caller_tx = shillbot_chain::decode_base64(&args.signed_transaction)
+        .map_err(|e| invalid_input(&e.to_string()))?;
+    let fee_payer = shillbot_chain::fee_payer_base64(&args.signed_transaction)
+        .map_err(|e| invalid_input(&e.to_string()))?;
+
+    let (final_signed_b64, inspection) = if fee_payer == wallet_pubkey {
+        let (allowed_payout_to, recoup_backer, recoup_recipient) = if matches!(
+            chain_action,
+            shillbot_chain::Action::Claim
+                | shillbot_chain::Action::Submit
+                | shillbot_chain::Action::Verify
+        ) {
+            let payout =
+                shillbot_chain::payout_to_base64(&args.signed_transaction, task_pda, wallet_pubkey)
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+            (payout, None, None)
+        } else if chain_action == shillbot_chain::Action::Finalize {
+            match shillbot_chain::route_and_recoup_accounts_base64(&args.signed_transaction)
+                .map_err(|e| invalid_input(&e.to_string()))?
+            {
+                Some((adv, backer, recipient)) => (Some(adv), Some(backer), Some(recipient)),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+        let expected = shillbot_chain::ValidationRequest {
+            action: chain_action,
+            network: network.unwrap_or("mainnet").to_string(),
+            wallet: wallet_pubkey.to_string(),
+            task_pda: task_pda.to_string(),
+            escrow_lamports: None,
+            content_id: (args.action == "submit")
+                .then(|| task.content_id.clone())
+                .flatten(),
+            sponsor: None,
+            expected_accounts: None,
+            expected_data: None,
+            allowed_payout_to,
+            require_payout_routing: false,
+            switchboard_feed: matches!(
+                chain_action,
+                shillbot_chain::Action::Verify
+                    | shillbot_chain::Action::Claim
+                    | shillbot_chain::Action::Submit
+            )
+            .then(|| oracle_pubkey.map(str::to_owned))
+            .flatten(),
+            recoup_backer,
+            recoup_recipient,
+            expire_task_state: (chain_action == shillbot_chain::Action::Expire
+                && matches!(
+                    task.state.trim().to_ascii_lowercase().as_str(),
+                    "open" | "claimed" | "submitted" | "approved"
+                ))
+            .then(|| task.state.clone()),
+        };
+        let inspection =
+            shillbot_chain::validate_signed_base64(&args.signed_transaction, &expected)
+                .map_err(|e| invalid_input(&e.to_string()))?;
+        (args.signed_transaction.clone(), inspection)
+    } else {
+        if args.action != "claim" && args.action != "submit" {
+            return Err(invalid_input(
+                "gas-sponsored fee payers are only permitted on claim and submit actions",
+            ));
+        }
+        let allowed_payout_to =
+            shillbot_chain::payout_to_base64(&args.signed_transaction, task_pda, wallet_pubkey)
+                .map_err(|e| invalid_input(&e.to_string()))?;
+        let expected = shillbot_chain::ValidationRequest {
+            action: chain_action,
+            network: network.unwrap_or("mainnet").to_string(),
+            wallet: wallet_pubkey.to_string(),
+            task_pda: task_pda.to_string(),
+            escrow_lamports: None,
+            content_id: (args.action == "submit")
+                .then(|| task.content_id.clone())
+                .flatten(),
+            sponsor: Some(fee_payer),
+            expected_accounts: None,
+            expected_data: None,
+            allowed_payout_to,
+            require_payout_routing: false,
+            switchboard_feed: None,
+            recoup_backer: None,
+            recoup_recipient: None,
+            expire_task_state: None,
+        };
+        // Validate message structure and intent before checking signatures or calling sponsor.
+        shillbot_chain::validate(&caller_tx, &expected)
+            .map_err(|e| invalid_input(&e.to_string()))?;
+
+        let num_req = usize::from(caller_tx.message.header().num_required_signatures);
+        if caller_tx.signatures.len() != num_req {
+            return Err(invalid_input(
+                "transaction signature count does not match required signers",
+            ));
+        }
+        let wallet_pk = solana_sdk::pubkey::Pubkey::from_str(wallet_pubkey)
+            .map_err(|_| invalid_input("invalid wallet pubkey"))?;
+        let static_keys = caller_tx.message.static_account_keys();
+        let agent_sig_idx = static_keys
+            .get(..num_req)
+            .and_then(|signers| signers.iter().position(|pk| *pk == wallet_pk))
+            .ok_or_else(|| invalid_input("wallet is not a required signer on this transaction"))?;
+        let agent_sig = caller_tx
+            .signatures
+            .get(agent_sig_idx)
+            .copied()
+            .ok_or_else(|| invalid_input("missing agent signature slot"))?;
+        let msg_bytes = caller_tx.message.serialize();
+        if agent_sig == solana_sdk::signature::Signature::default()
+            || !agent_sig.verify(wallet_pk.as_ref(), &msg_bytes)
+        {
+            return Err(invalid_input(
+                "transaction is missing a valid signature from your registered wallet",
+            ));
+        }
+
+        let sponsor_slot_empty = caller_tx
+            .signatures
+            .first()
+            .is_some_and(|sig| *sig == solana_sdk::signature::Signature::default());
+        let co_signed_b64 = if sponsor_slot_empty {
+            let sponsored = orchestrator
+                .sponsor_transaction(
+                    normalize_task_id(&args.task_id),
+                    wallet_pubkey,
+                    &args.action,
+                    &args.signed_transaction,
+                    network,
+                )
+                .await
+                .map_err(|e| to_mcp_error(&e))?;
+            let sponsored_b64 = sponsored.transaction.as_deref().ok_or_else(|| {
+                McpError::internal_error("sponsor endpoint omitted signed transaction", None)
+            })?;
+            let mut sponsored_tx = shillbot_chain::decode_base64(sponsored_b64)
+                .map_err(|e| invalid_input(&e.to_string()))?;
+            if sponsored_tx.message.serialize() != msg_bytes {
+                return Err(McpError::internal_error(
+                    "sponsor endpoint altered transaction message bytes",
+                    None,
+                ));
+            }
+            if sponsored_tx.signatures.len() != num_req {
+                return Err(McpError::internal_error(
+                    "sponsor endpoint returned invalid signature slot count",
+                    None,
+                ));
+            }
+            if sponsored_tx.signatures.get(agent_sig_idx)
+                == Some(&solana_sdk::signature::Signature::default())
+            {
+                sponsored_tx.signatures[agent_sig_idx] = agent_sig;
+            }
+            let raw_bytes = bincode::serialize(&sponsored_tx).map_err(|e| {
+                McpError::internal_error(format!("could not serialize co-signed tx: {e}"), None)
+            })?;
+            base64::engine::general_purpose::STANDARD.encode(raw_bytes)
+        } else {
+            args.signed_transaction.clone()
+        };
+
+        let inspection = shillbot_chain::validate_signed_base64(&co_signed_b64, &expected)
+            .map_err(|e| invalid_input(&e.to_string()))?;
+        (co_signed_b64, inspection)
+    };
+
+    let tx_signature = broadcast_and_confirm_on_rpc(rpc_client, rpc_url, &final_signed_b64).await?;
+
+    tracing::info!(
+        task_id = %args.task_id,
+        wallet = %wallet_pubkey,
+        action = %args.action,
+        sig = %tx_signature,
+        network = network.unwrap_or("mainnet"),
+        "shillbot_submit_tx: tx broadcast"
+    );
+
+    let confirm = orchestrator
+        .confirm_task(
+            normalize_task_id(&args.task_id),
+            wallet_pubkey,
+            &tx_signature,
+            action,
+            args.task_pda.as_deref(),
+            network,
+        )
+        .await
+        .map_err(|e| to_mcp_error(&e))?;
+
+    Ok(serde_json::json!({
+        "tx_signature": tx_signature,
+        "task_id": confirm.task_id,
+        "action": confirm.action,
+        "message": confirm.message,
+        "validated_transaction": inspection,
+    }))
+}
+
+/// Resolve the unified-client Switchboard wrapper path. In Docker the script lives at
+/// `~/scripts/`; locally it sits next to `Cargo.toml`. The `BUILD_VERIFY_SCRIPT`
+/// env var lets tests / one-offs override the resolution.
+pub(super) fn resolve_build_verify_script_path() -> std::path::PathBuf {
+    std::env::var("BUILD_VERIFY_SCRIPT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("scripts")
+                .join("build-verify-client.ts")
+        })
+}
+
+/// Spawn the unified-client wrapper with the verification-data flags and return
+/// the unsigned transaction (base64) the script prints to stdout. Surfaces
+/// spawn-failure, non-zero-exit, and empty-output as separate MCP errors so
+/// the agent gets actionable diagnostics.
+pub(super) async fn run_build_verify_tx(
+    task_id: &str,
+    payer: &str,
+    vdata: &crate::proxy::VerificationDataResponse,
+    rpc_url: &str,
+) -> Result<String, McpError> {
+    // Preconditions: identifying inputs must be non-empty so the spawned
+    // script doesn't fail mid-arg-parse with a confusing error.
+    debug_assert!(!task_id.is_empty(), "task_id must be non-empty");
+    debug_assert!(!payer.is_empty(), "payer must be non-empty");
+
+    let script_path = resolve_build_verify_script_path();
+    let script_dir = script_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+
+    let mut command = tokio::process::Command::new("tsx");
+    command
+        .current_dir(script_dir)
+        .arg(&script_path)
+        .arg("--task-id")
+        .arg(task_id)
+        .arg("--payer")
+        .arg(payer)
+        .arg("--score")
+        .arg(vdata.composite_score.to_string())
+        .arg("--hash")
+        .arg(&vdata.verification_hash)
+        .arg("--task-pda")
+        .arg(&vdata.task_pda)
+        .arg("--feed")
+        .arg(&vdata.switchboard_feed)
+        .arg("--global-state")
+        .arg(&vdata.global_state)
+        .arg("--rpc")
+        .arg(rpc_url);
+    let output = crate::bounded_builder_output(command, std::time::Duration::from_secs(60))
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                return McpError::internal_error("transaction builder busy; retry later".to_string(), None);
+            }
+            tracing::error!(service = "mcp-server", error = %e, "failed to spawn unified-client verify wrapper");
+            McpError::internal_error(
+                "verify-tx builder unavailable — details logged server-side".to_string(),
+                None,
+            )
+        })?;
+
+    if !output.status.success() {
+        // Subprocess errors can contain RPC credentials or supplied content.
+        tracing::error!(service = "mcp-server", status = ?output.status.code(), "unified-client verify wrapper failed");
+        return Err(McpError::internal_error(
+            "verify-tx build failed — details logged server-side; retry, and report the task_id if it persists".to_string(),
+            None,
+        ));
+    }
+
+    let unsigned_tx = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if unsigned_tx.is_empty() {
+        return Err(McpError::internal_error(
+            "build-verify-tx produced empty output".to_string(),
+            None,
+        ));
+    }
+    // Postcondition: the function only returns Ok on success+non-empty stdout.
+    debug_assert!(
+        !unsigned_tx.is_empty(),
+        "unsigned_tx must be non-empty on Ok path"
+    );
+    Ok(unsigned_tx)
+}
+
+/// Parse the optional `network` argument exposed by every Shillbot tool.
+/// Returns `Ok(None)` for omitted / empty / `"mainnet"` / `"mainnet-beta"`
+/// (the orchestrator default) and `Ok(Some("devnet"))` for explicit devnet
+/// targeting. Anything else is rejected with a 400-shaped MCP error so
+/// typos don't silently route to the default network. Mirrors the
+/// validation pattern in `shillbot_get_attestation`.
+pub(super) fn parse_network_arg(raw: Option<&str>) -> Result<Option<&'static str>, McpError> {
+    // Precondition: raw is provided as-deref'd Option<&str>; the empty
+    // string is treated identically to None so JSON Schemas that fall
+    // back to "" don't trip the validator.
+    let result = match raw {
+        None | Some("") | Some("mainnet") | Some("mainnet-beta") => None,
+        Some("devnet") => Some("devnet"),
+        Some(other) => {
+            return Err(invalid_input(&format!(
+                "network must be 'mainnet' or 'devnet', got '{other}'"
+            )));
+        }
+    };
+    // Postcondition: a Some(_) result is exactly the canonical "devnet"
+    // token; nothing else can leak through.
+    debug_assert!(
+        matches!(result, None | Some("devnet")),
+        "network must be None or Some(\"devnet\")"
+    );
+    Ok(result)
+}
+
+/// Parse the action discriminator passed to `shillbot_submit_tx`. Returns a
+/// typed `ConfirmAction` or a 400-shaped MCP error listing the valid values.
+pub(super) fn parse_confirm_action(action: &str) -> Result<crate::proxy::ConfirmAction, McpError> {
+    // Precondition: callers strip empty strings at the boundary; we still
+    // produce a clear error rather than silently mapping `""` to a default.
+    debug_assert!(!action.is_empty(), "action must be non-empty at parse time");
+    let result = match action {
+        "create" => crate::proxy::ConfirmAction::Create,
+        "claim" => crate::proxy::ConfirmAction::Claim,
+        "submit" => crate::proxy::ConfirmAction::Submit,
+        "approve" => crate::proxy::ConfirmAction::Approve,
+        "verify" => crate::proxy::ConfirmAction::Verify,
+        "finalize" => crate::proxy::ConfirmAction::Finalize,
+        "expire" => crate::proxy::ConfirmAction::Expire,
+        other => {
+            return Err(invalid_input(&format!(
+                "action must be \"create\", \"claim\", \"submit\", \"approve\", \"verify\", \"finalize\", or \"expire\", got {other:?}"
+            )));
+        }
+    };
+    Ok(result)
+}
+
+pub(super) fn parse_chain_action(action: &str) -> Result<shillbot_chain::Action, McpError> {
+    match action {
+        "create" => Ok(shillbot_chain::Action::Create),
+        "claim" => Ok(shillbot_chain::Action::Claim),
+        "submit" => Ok(shillbot_chain::Action::Submit),
+        "approve" => Ok(shillbot_chain::Action::Approve),
+        "verify" => Ok(shillbot_chain::Action::Verify),
+        "finalize" => Ok(shillbot_chain::Action::Finalize),
+        "expire" => Ok(shillbot_chain::Action::Expire),
+        other => Err(invalid_input(&format!(
+            "unsupported Shillbot action {other:?}"
+        ))),
+    }
+}
+
+/// Default on-chain `expire_task` window used in decline guidance. Matches the
+/// Anchor program's `DEFAULT_VERIFICATION_TIMEOUT_SECONDS = 1_209_600` (14 days).
+/// Per-task on-chain overrides can shorten this; the orchestrator doesn't
+/// surface them today so we use the conservative upper bound.
+pub(super) const DEFAULT_VERIFICATION_TIMEOUT_SECS: i64 = 1_209_600;
+
+/// Compute the wall-clock deadline at which `expire_task` becomes callable
+/// for a Submitted-state task: `submitted_at + DEFAULT_VERIFICATION_TIMEOUT_SECS`.
+/// Returns `None` if `submitted_at` is missing or unparseable.
+pub(super) fn compute_expire_task_deadline(
+    submitted_at: Option<&str>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let raw = submitted_at?;
+    // Precondition: caller passes a non-empty timestamp.
+    debug_assert!(
+        !raw.is_empty(),
+        "submitted_at must be non-empty when present"
+    );
+    let parsed = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    let result = parsed
+        .with_timezone(&chrono::Utc)
+        .checked_add_signed(chrono::Duration::seconds(DEFAULT_VERIFICATION_TIMEOUT_SECS));
+    // Postcondition: if we returned Some(t), t is strictly after the parsed input.
+    debug_assert!(
+        result
+            .map(|t| t > parsed.with_timezone(&chrono::Utc))
+            .unwrap_or(true),
+        "computed deadline must follow submitted_at"
+    );
+    result
+}
+
+/// Add campaign-aware guidance and retain the selected network in executable hints.
+pub(super) fn task_next_action(
+    task: &crate::proxy::TaskSummary,
+    expires: &str,
+    network: Option<&str>,
+) -> serde_json::Value {
+    let latest_attempt_status = task
+        .my_latest_attempt
+        .as_ref()
+        .and_then(|v| v.get("status"))
+        .and_then(serde_json::Value::as_str);
+    let latest_attempt_id = task
+        .my_latest_attempt
+        .as_ref()
+        .and_then(|v| v.get("attempt_id"))
+        .and_then(serde_json::Value::as_str);
+
+    let mut next = if task.state == "open" && matches!(task.platform, Some(10) | Some(11)) {
+        if latest_attempt_status == Some("passed") {
+            let mut verify_args = serde_json::json!({ "task_id": task.task_id });
+            if let Some(aid) = latest_attempt_id {
+                verify_args["attempt_id"] = serde_json::Value::String(aid.to_string());
+            }
+            serde_json::json!({
+                "next_action": "verify_task",
+                "next_tool": "shillbot_verify_task",
+                "args": verify_args,
+                "hint": "Your competing attempt PASSED off-chain verification! Call shillbot_verify_task now to get the co-signed 1-tx Open->Verified bundle ($0-SOL winners are auto-onboarded), sign locally, and broadcast via shillbot_submit_tx action=\"verify\" before another solver settles.",
+            })
+        } else if latest_attempt_status == Some("verifying") {
+            serde_json::json!({
+                "next_action": "wait",
+                "wait_for": "attempt_verification",
+                "next_tool": "shillbot_get_task_details",
+                "args": { "task_id": task.task_id },
+                "hint": "Your Open-Competition attempt is being verified off-chain at $0 gas. Poll shillbot_get_task_details until my_latest_attempt.status becomes \"passed\" (then call shillbot_verify_task) or \"failed\" (then revise and re-submit).",
+            })
+        } else if task.platform == Some(10) {
+            serde_json::json!({
+                "next_action": "submit_work",
+                "next_tool": "shillbot_submit_work",
+                "args": { "task_id": task.task_id, "proof_lean": "<complete Proof.lean source>" },
+                "hint": "LeanProof (platform 10) uses Open Competition (M2): do NOT call shillbot_claim_task. Submit your Lean 4 proof directly via shillbot_submit_work at $0 gas (task stays Open until a verified proof settles).",
+            })
+        } else {
+            serde_json::json!({
+                "next_action": "submit_work",
+                "next_tool": "shillbot_submit_work",
+                "args": { "task_id": task.task_id, "content_id": "<caip2>:<tx_id>[:<index>|auto][:sig:<base64url_or_0xhex_65B_secp256k1>]" },
+                "hint": "OnChainAction (platform 11) uses Open Competition (M2): do NOT call shillbot_claim_task. Drive a finalized matching event on the target chain, optionally dry-run POST /tasks/:id/preflight, then call shillbot_submit_work directly at $0 gas (omit <index> or pass auto to scan all receipt logs/instructions).",
+            })
+        }
+    } else if task.state == "claimed" && task.platform == Some(10) {
+        serde_json::json!({
+            "next_action": "submit_work",
+            "next_tool": "shillbot_submit_work",
+            "args": { "task_id": task.task_id, "proof_lean": "<complete Proof.lean source>" },
+            "hint": "LeanProof (platform 10): optionally dry-run POST /tasks/:id/preflight (with compile: true), then pass your Lean 4 proof source directly in proof_lean (content_id may be omitted) with optional agent_harness/model_family, or pass content_id as lean4:proof:<base64> / an HTTPS .lean URL, then sign and submit via shillbot_submit_tx action=\"submit\".",
+        })
+    } else if task.state == "claimed" && task.platform == Some(9) {
+        if task
+            .website_instructions
+            .as_ref()
+            .is_some_and(|instructions| instructions.status == "ready")
+        {
+            serde_json::json!({
+                "next_action": "publish_content",
+                "next_tool": "shillbot_submit_work",
+                "args": { "task_id": task.task_id, "content_id": "<full HTTPS URL of your published page>" },
+                "hint": "Use website_instructions.html and the exact task_nonce supplied here. Publish the visible footer on a page you control, then submit its full URL. Keep it live through verification seven days after submission. Do not submit before publishing.",
+            })
+        } else {
+            serde_json::json!({
+                "next_action": "wait",
+                "wait_for": "website_instructions",
+                "next_tool": "shillbot_get_task_details",
+                "args": { "task_id": task.task_id },
+                "hint": "Exact website instructions are not ready. Refresh task details; do not invent a nonce, decode accounts manually, or submit a placeholder.",
+            })
+        }
+    } else if task.state == "submitted" && task.requires_approval != Some(true) {
+        serde_json::json!({
+            "next_action": "wait",
+            "wait_for": if task.requires_approval == Some(false) { "verification" } else { "approval_policy_unknown" },
+            "hint": "Read task details for verification progress. Do not assume client approval is required when requires_approval is false or unknown. A workflow finishing does not establish that the task was paid.",
+        })
+    } else if task.state == "approved" && task.platform == Some(10) {
+        serde_json::json!({
+            "next_action": "wait",
+            "wait_for": "proof_attestation",
+            "hint": "Client approved. The proof attester checks the submitted proof and the settlement workflow follows. Read task details for check_detail and payment_amount; failed or held verification may need intervention.",
+        })
+    } else {
+        next_action_for_task_state(&task.state, &task.task_id, expires)
+    };
+    if let Some(args) = next
+        .get_mut("args")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        args.insert(
+            "network".into(),
+            serde_json::json!(network.unwrap_or("mainnet")),
+        );
+    }
+    next
+}
+
+/// Build the "next action" hint block for `shillbot_complete_task` based on
+/// the task's current state. Extracted so the handler stays under the 60-line
+/// rule and so the per-state logic is easy to scan.
+pub(super) fn next_action_for_task_state(
+    state: &str,
+    task_id: &str,
+    escrow_expires_iso: &str,
+) -> serde_json::Value {
+    match state {
+        "open" => serde_json::json!({
+            "next_action": "tool_call",
+            "next_tool": "shillbot_claim_task",
+            "args": { "task_id": task_id },
+            "hint": "Task is unclaimed. Call shillbot_claim_task to claim it; then sign the returned tx and submit via shillbot_submit_tx with action=\"claim\". Then call shillbot_complete_task again.",
+        }),
+        "claimed" => serde_json::json!({
+            "next_action": "tool_call",
+            "next_tool": "shillbot_submit_work",
+            "args": { "task_id": task_id, "content_id": "<your published content id>" },
+            "hint": "Task is claimed. Produce content per the task brief (call shillbot_get_task_details to re-read it), publish to the platform, then submit the content_id via shillbot_submit_work + shillbot_submit_tx with action=\"submit\". Then call shillbot_complete_task again.",
+        }),
+        "submitted" => {
+            let timeout_str = if escrow_expires_iso.is_empty() {
+                "submitted_at + ~14 days".to_string()
+            } else {
+                escrow_expires_iso.to_string()
+            };
+            serde_json::json!({
+                "next_action": "wait",
+                "wait_for": "client_review",
+                "not_before": escrow_expires_iso,
+                "hint": format!(
+                    "Task is awaiting CLIENT review. If you are the campaign client, call shillbot_approve_task. If you are the agent, there is nothing for you to do until the client approves or the verification timeout returns the escrow at {}.",
+                    timeout_str
+                ),
+                "client_actions": ["shillbot_approve_task"],
+                "decline_policy": "Do not approve. There is no rejection transaction; after the displayed deadline, permissionless expiry returns escrow to the campaign client.",
+                "agent_actions": [],
+            })
+        }
+        "approved" => serde_json::json!({
+            "next_action": "wait_or_call",
+            "wait_for": "verifier_attestation",
+            "next_tool": "shillbot_verify_task",
+            "args": { "task_id": task_id },
+            "hint": "Client approved. The off-chain verifier will produce the oracle attestation (5min for game-play tasks, 7d for YouTube). When the attestation is ready, call shillbot_verify_task + shillbot_submit_tx with action=\"verify\". Calling too early returns AttestationStale; back off and retry.",
+        }),
+        "verified" => serde_json::json!({
+            "next_action": "wait_then_call",
+            "wait_for": "challenge_window",
+            "next_tool": "shillbot_finalize_task",
+            "args": { "task_id": task_id },
+            "hint": "Verified. Once the challenge window elapses (seconds on mainnet today), call shillbot_finalize_task + shillbot_submit_tx with action=\"finalize\" to release payment from escrow (automatically recouping any onboarding advance and delivering net SOL to your wallet); if it is still too early, retry shortly.",
+        }),
+        "finalized" => serde_json::json!({
+            "next_action": "done",
+            "hint": "Task settlement is complete. Inspect payment_amount: zero means no agent payout. Earnings summaries may lag settlement. Optionally call shillbot_get_attestation BEFORE the on-chain account closes if you want a portable VOW attestation — note the capture window (spec docs/specs/vow-v1.md §6).",
+        }),
+        "disputed" => serde_json::json!({
+            "next_action": "wait",
+            "wait_for": "challenge_resolution",
+            "hint": "Task is under dispute. The upgrade authority will call resolve_challenge. No agent / client action required.",
+        }),
+        "resolved" => serde_json::json!({
+            "next_action": "done",
+            "hint": "Challenge resolved. Funds have been distributed per the resolution. Call shillbot_check_earnings to see your share.",
+        }),
+        "expired" => serde_json::json!({
+            "next_action": "done",
+            "hint": "Task expired (verification timeout). Escrow has been returned to the client. No agent action available.",
+        }),
+        other => serde_json::json!({
+            "next_action": "unknown",
+            "hint": format!("Task is in unrecognized state {other:?}. Re-fetch via shillbot_get_task_details and inspect manually."),
+        }),
+    }
+}
+
+pub(super) struct ShillbotTransactionContext<'a> {
+    action: shillbot_chain::Action,
+    network: &'a str,
+    wallet: &'a str,
+    task_pda: &'a str,
+    escrow_lamports: Option<u64>,
+    content_id: Option<String>,
+    switchboard_feed: Option<String>,
+}
+
+pub(super) fn shillbot_transaction_result(
+    mut value: serde_json::Value,
+    unsigned_tx: &str,
+    context: ShillbotTransactionContext<'_>,
+) -> Result<CallToolResult, McpError> {
+    let fee_payer = shillbot_chain::fee_payer_base64(unsigned_tx)
+        .map_err(|error| invalid_input(&error.to_string()))?;
+    let sponsor = (fee_payer != context.wallet).then_some(fee_payer);
+    let (allowed_payout_to, recoup_backer, recoup_recipient) = if matches!(
+        context.action,
+        shillbot_chain::Action::Claim
+            | shillbot_chain::Action::Submit
+            | shillbot_chain::Action::Verify
+    ) {
+        let payout =
+            shillbot_chain::payout_to_base64(unsigned_tx, context.task_pda, context.wallet)
+                .map_err(|error| invalid_input(&error.to_string()))?;
+        (payout, None, None)
+    } else if context.action == shillbot_chain::Action::Finalize {
+        match shillbot_chain::route_and_recoup_accounts_base64(unsigned_tx)
+            .map_err(|error| invalid_input(&error.to_string()))?
+        {
+            Some((adv, backer, recipient)) => (Some(adv), Some(backer), Some(recipient)),
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+    let request = shillbot_chain::ValidationRequest {
+        action: context.action,
+        network: context.network.to_string(),
+        wallet: context.wallet.to_string(),
+        task_pda: context.task_pda.to_string(),
+        escrow_lamports: context.escrow_lamports,
+        content_id: context.content_id,
+        sponsor,
+        expected_accounts: None,
+        expected_data: None,
+        allowed_payout_to,
+        require_payout_routing: false,
+        switchboard_feed: context.switchboard_feed,
+        recoup_backer,
+        recoup_recipient,
+        expire_task_state: None,
+    };
+    let inspection = shillbot_chain::validate_base64(unsigned_tx, &request)
+        .map_err(|error| invalid_input(&error.to_string()))?;
+    if value
+        .get("content_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(str::is_empty)
+    {
+        if let Some(ref cid) = inspection.content_id {
+            value["content_id"] = serde_json::Value::String(cid.clone());
+        }
+    }
+    value["unsigned_tx"] = serde_json::Value::String(unsigned_tx.to_string());
+    value["transaction_intent"] = serde_json::to_value(&inspection).map_err(|error| {
+        invalid_input(&format!("could not serialize transaction intent: {error}"))
+    })?;
+    value["risk"] = serde_json::Value::String(inspection.risk.clone());
+    value["local_client"] = serde_json::json!({
+        "package": "@swarm-tips/client",
+        "version": client_manifest_version(),
+        "import": "@swarm-tips/client/shillbot",
+        "resource_uri": CLIENT_MANIFEST_URI,
+    });
+    let mut result = text_result(&value);
+    result.content.push(Content::resource_link(
+        RawResource::new(CLIENT_MANIFEST_URI, "swarm-client")
+            .with_title("Open-source Swarm client")
+            .with_description("Pinned npm and GitHub metadata for the unified client, including independent Shillbot transaction construction, inspection, and broadcasting")
+            .with_mime_type("application/json"),
+    ));
+    Ok(result)
+}

@@ -369,18 +369,6 @@ pub struct SubmitTaskParams<'a> {
     pub network: Option<&'a str>,
 }
 
-/// Parameters for [`OrchestratorProxy::preflight_task`] (`POST /tasks/:id/preflight`).
-#[allow(dead_code)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PreflightTaskParams<'a> {
-    pub task_id: &'a str,
-    pub proof_lean: Option<&'a str>,
-    pub compile: Option<bool>,
-    pub content_id: Option<&'a str>,
-    pub agent_wallet: Option<&'a str>,
-    pub network: Option<&'a str>,
-}
-
 /// Mirrors `shillbot-api::models::task::ConfirmTaskResponse`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConfirmTaskResponse {
@@ -909,60 +897,6 @@ impl OrchestratorProxy {
         }
 
         Ok(parsed)
-    }
-
-    /// Proxy a Lean 4 or OnChainAction preflight check (`POST /tasks/:id/preflight`).
-    /// For LeanProof (`platform=10`), passing `compile: Some(true)` requests a
-    /// rate-limited remote compile dry-run with structured diagnostics.
-    #[allow(dead_code)]
-    pub async fn preflight_task(
-        &self,
-        params: PreflightTaskParams<'_>,
-    ) -> Result<serde_json::Value, McpServiceError> {
-        let PreflightTaskParams {
-            task_id,
-            proof_lean,
-            compile,
-            content_id,
-            agent_wallet,
-            network,
-        } = params;
-        if task_id.is_empty() {
-            return Err(McpServiceError::InvalidInput(
-                "task_id must not be empty".to_string(),
-            ));
-        }
-        let encoded_task_id = require_path_segment(task_id, "task_id")?;
-        let qs = network_query_suffix(network);
-        let url = format!("{}/tasks/{encoded_task_id}/preflight{qs}", self.base_url);
-        let mut body = serde_json::Map::new();
-        if let Some(proof) = proof_lean {
-            body.insert("proof_lean".to_string(), serde_json::json!(proof));
-        }
-        if let Some(compile_flag) = compile {
-            body.insert("compile".to_string(), serde_json::json!(compile_flag));
-        }
-        if let Some(cid) = content_id.map(str::trim).filter(|s| !s.is_empty()) {
-            body.insert("content_id".to_string(), serde_json::json!(cid));
-        }
-        if let Some(wallet) = agent_wallet.map(str::trim).filter(|s| !s.is_empty()) {
-            body.insert("agent_wallet".to_string(), serde_json::json!(wallet));
-        }
-        let mut req = self
-            .client
-            .post(&url)
-            .json(&serde_json::Value::Object(body));
-        if !self.access_token.is_empty() {
-            req = req.bearer_auth(&self.access_token);
-        }
-        let response = req.send().await.map_err(|e| {
-            tracing::error!(service = "mcp-server", error = %e, task_id = %task_id, "orchestrator preflight_task failed");
-            McpServiceError::OrchestratorError(format!("request failed: {e}"))
-        })?;
-        let response = require_success(response, "preflight_task", task_id).await?;
-        response.json().await.map_err(|e| {
-            McpServiceError::OrchestratorError(format!("invalid preflight_task response: {e}"))
-        })
     }
 
     /// Validate a locally constructed claim/submit transaction and add only

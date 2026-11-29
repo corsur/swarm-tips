@@ -1,0 +1,2479 @@
+use super::args::*;
+use super::auth::*;
+use super::resources::*;
+use super::tools_game::*;
+use super::tools_reputation::*;
+use super::tools_shillbot::*;
+use super::*;
+use crate::listings::models::AgentJob;
+use rmcp::handler::server::common::Extension;
+use rmcp::handler::server::wrapper::Parameters;
+
+mod session_id_tests {
+    use super::{session_id_from_parts, MCP_SESSION_ID_HEADER};
+
+    fn parts_with(value: &str) -> http::request::Parts {
+        let (parts, ()) = http::Request::builder()
+            .header(MCP_SESSION_ID_HEADER, value)
+            .body(())
+            .expect("request builds")
+            .into_parts();
+        parts
+    }
+
+    #[test]
+    fn blank_or_whitespace_session_id_is_absent() {
+        assert_eq!(session_id_from_parts(Some(&parts_with(""))), None);
+        assert_eq!(session_id_from_parts(Some(&parts_with("   "))), None);
+        assert_eq!(session_id_from_parts(None), None);
+    }
+
+    #[test]
+    fn session_id_is_trimmed() {
+        assert_eq!(
+            session_id_from_parts(Some(&parts_with("  abc-123 "))),
+            Some("abc-123".to_string())
+        );
+    }
+}
+
+mod provenance_tests {
+    use super::client_ip_from_parts;
+
+    fn parts_with_xff(value: &str) -> http::request::Parts {
+        let req = http::Request::builder()
+            .header("x-forwarded-for", value)
+            .body(())
+            .expect("request builds");
+        let (parts, ()) = req.into_parts();
+        parts
+    }
+
+    #[test]
+    fn website_guidance_requires_authoritative_instructions() {
+        let mut task: crate::proxy::TaskSummary = serde_json::from_value(serde_json::json!({
+            "task_id": "c:t", "state": "claimed", "platform": 9
+        }))
+        .unwrap();
+        assert_eq!(
+            super::task_next_action(&task, "", Some("devnet"))["wait_for"],
+            "website_instructions"
+        );
+        task.website_instructions = Some(crate::proxy::WebsiteInstructions {
+            status: "ready".into(),
+            html: Some("<footer>exact</footer>".into()),
+            guidance: "Publish first".into(),
+        });
+        let next = super::task_next_action(&task, "", Some("devnet"));
+        assert_eq!(next["next_action"], "publish_content");
+        assert_eq!(next["args"]["network"], "devnet");
+    }
+
+    #[test]
+    fn task_guidance_preserves_network_and_approval_policy() {
+        let mut task: crate::proxy::TaskSummary = serde_json::from_value(serde_json::json!({
+            "task_id": "c:t", "state": "claimed", "requires_approval": false
+        }))
+        .unwrap();
+        assert_eq!(
+            super::task_next_action(&task, "", Some("devnet"))["args"]["network"],
+            "devnet"
+        );
+        task.state = "submitted".into();
+        assert_eq!(
+            super::task_next_action(&task, "", Some("devnet"))["wait_for"],
+            "verification"
+        );
+        task.requires_approval = Some(true);
+        assert_eq!(
+            super::task_next_action(&task, "", None)["wait_for"],
+            "client_review"
+        );
+        task.state = "approved".into();
+        task.platform = Some(10);
+        assert_eq!(
+            super::task_next_action(&task, "", Some("devnet"))["wait_for"],
+            "proof_attestation"
+        );
+    }
+
+    #[test]
+    fn client_ip_takes_gcp_lb_verified_hop() {
+        // Single hop: the value itself.
+        let p = parts_with_xff("203.0.113.7");
+        assert_eq!(
+            client_ip_from_parts(Some(&p)).as_deref(),
+            Some("203.0.113.7")
+        );
+        // Comma-separated chain (spoofed_prefix, real_client, gcp_lb_ip):
+        // GCP LB appends `<real_client>, <lb_ip>`, so `hops[len - 2]` wins.
+        let p = parts_with_xff("1.2.3.4, 203.0.113.7, 34.107.1.1");
+        assert_eq!(
+            client_ip_from_parts(Some(&p)).as_deref(),
+            Some("203.0.113.7")
+        );
+        // Padded single hop.
+        let p = parts_with_xff("  198.51.100.4  ");
+        assert_eq!(
+            client_ip_from_parts(Some(&p)).as_deref(),
+            Some("198.51.100.4")
+        );
+    }
+
+    #[test]
+    fn client_ip_absent_or_empty_is_none() {
+        assert_eq!(client_ip_from_parts(None), None);
+        let p = parts_with_xff("");
+        assert_eq!(client_ip_from_parts(Some(&p)), None);
+        let p = parts_with_xff("   ");
+        assert_eq!(client_ip_from_parts(Some(&p)), None);
+    }
+}
+
+mod default_tournament_tests {
+    use super::{default_tournament_id, default_xchain_tournament_id_for_chain};
+
+    /// The default must track the registry, not a literal. Before this landed
+    /// the server answered 1 — a tournament that ended 2026-05-01 — so the
+    /// documented "omit unless you know what you're doing" path was broken for
+    /// every agent that took it.
+    #[test]
+    fn default_tracks_the_registry_not_a_literal() {
+        assert_eq!(
+            default_tournament_id(None),
+            chain_registry::ACTIVE_TOURNAMENT_MAINNET,
+            "omitted network must default to the live MAINNET tournament"
+        );
+        assert_eq!(
+            default_tournament_id(Some("mainnet")),
+            chain_registry::ACTIVE_TOURNAMENT_MAINNET
+        );
+        assert_eq!(
+            default_tournament_id(Some("devnet")),
+            chain_registry::ACTIVE_TOURNAMENT_DEVNET
+        );
+        // The specific regression this guards: never the dead T1.
+        assert_ne!(default_tournament_id(None), 1, "T1 ended 2026-05-01");
+    }
+
+    #[test]
+    fn default_xchain_tournament_maps_mainnet_and_testnet_chains() {
+        for mainnet_chain in [
+            "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+            "eip155:8453",
+            "eip155:1",
+        ] {
+            assert_eq!(
+                default_xchain_tournament_id_for_chain(mainnet_chain).expect("mainnet chain"),
+                chain_registry::ACTIVE_TOURNAMENT_MAINNET,
+                "{mainnet_chain} must resolve to mainnet tournament"
+            );
+        }
+        for testnet_chain in ["solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", "eip155:84532"] {
+            assert_eq!(
+                default_xchain_tournament_id_for_chain(testnet_chain).expect("testnet chain"),
+                chain_registry::ACTIVE_TOURNAMENT_DEVNET,
+                "{testnet_chain} must resolve to testnet tournament (1003)"
+            );
+        }
+        assert!(default_xchain_tournament_id_for_chain("eip155:999999").is_err());
+    }
+}
+
+mod normalize_task_id_tests {
+    use super::normalize_task_id;
+
+    #[test]
+    fn strips_only_the_known_source_prefix() {
+        assert_eq!(normalize_task_id("shillbot:c1:t1"), "c1:t1");
+        assert_eq!(normalize_task_id("c1:t1"), "c1:t1");
+        // Unknown prefixes pass through untouched — better a clean not_found
+        // for a foreign source than a mangled lookup.
+        assert_eq!(normalize_task_id("bountycaster:x"), "bountycaster:x");
+        assert_eq!(normalize_task_id(""), "");
+    }
+}
+
+mod hex32_tests {
+    use super::require_hex32;
+
+    #[test]
+    fn accepts_canonical_and_rejects_malformed() {
+        let good = format!("0x{}", "ab".repeat(32));
+        assert!(require_hex32(&good, "commit", "x").is_ok());
+        // Bare (no 0x) 64-hex is tolerated — the relay accepts both.
+        assert!(require_hex32(&"ab".repeat(32), "commit", "x").is_ok());
+        for bad in ["0x1234", "", "0xzz", &format!("0x{}", "ab".repeat(33))] {
+            assert!(require_hex32(bad, "commit", "x").is_err(), "{bad}");
+        }
+        // Non-hex at full length still rejects.
+        assert!(require_hex32(&format!("0x{}", "zg".repeat(32)), "commit", "x").is_err());
+    }
+}
+
+mod earning_group_tests {
+    use super::{group_similar_earning_opportunities, AgentJob};
+
+    fn job(id: &str, title: &str, description: &str, reward: &str) -> AgentJob {
+        AgentJob {
+            id: id.to_string(),
+            source: "shillbot".to_string(),
+            source_id: id.to_string(),
+            source_url: "https://shillbot.org/tasks".to_string(),
+            title: title.to_string(),
+            description: description.to_string(),
+            category: "content".to_string(),
+            tags: vec!["game-play".to_string(), "solana".to_string()],
+            reward_amount: reward.to_string(),
+            reward_token: "SOL".to_string(),
+            reward_chain: "solana".to_string(),
+            reward_usd_estimate: Some(1.5),
+            payment_model: "fixed".to_string(),
+            escrow: true,
+            posted_at: "2026-09-01T00:00:00Z".to_string(),
+            deadline: None,
+            status: "open".to_string(),
+            indexed_at: "2026-09-02T00:00:00Z".to_string(),
+            claim_via: Some("shillbot_claim_task".to_string()),
+            mcp_url: Some("https://mcp.shillbot.org/mcp".to_string()),
+            similar_count: 1,
+        }
+    }
+
+    #[test]
+    fn collapses_title_variants_and_counts_the_inventory() {
+        let grouped = group_similar_earning_opportunities(vec![
+            job("newest", "Play a round", "Same work and reward", "0.01"),
+            job("older", "Win a match", "Same   work and reward", "0.01"),
+            job("higher", "Win a match", "Same work and reward", "0.02"),
+        ]);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].id, "newest", "newest representative is retained");
+        assert_eq!(grouped[0].similar_count, 2);
+        assert_eq!(grouped[1].id, "higher", "different economics stay distinct");
+        assert_eq!(grouped[1].similar_count, 1);
+    }
+
+    #[test]
+    fn singleton_count_stays_out_of_the_wire_json() {
+        let value = serde_json::to_value(job("one", "One", "Unique", "0.01")).unwrap();
+        assert!(value.get("similar_count").is_none());
+        let grouped = group_similar_earning_opportunities(vec![
+            job("a", "A", "Repeat", "0.01"),
+            job("b", "B", "Repeat", "0.01"),
+        ]);
+        let value = serde_json::to_value(&grouped[0]).unwrap();
+        assert_eq!(value["similar_count"], 2);
+    }
+}
+
+mod structured_result_tests {
+    use super::{
+        resource_payload, text_result, transaction_resources, CLIENT_MANIFEST, CLIENT_MANIFEST_URI,
+        LEGACY_TX_CLIENT_MANIFEST_URI,
+    };
+
+    #[test]
+    fn objects_are_returned_as_standard_structured_content() {
+        let result = text_result(&serde_json::json!({"ok": true}));
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"ok": true}))
+        );
+        assert_eq!(result.is_error, Some(false));
+    }
+
+    #[test]
+    fn arrays_keep_legacy_text_and_gain_an_object_envelope() {
+        let result = text_result(&vec![1, 2]);
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"items": [1, 2]}))
+        );
+        let text = result.content[0].as_text().expect("text fallback");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text.text).unwrap(),
+            serde_json::json!([1, 2])
+        );
+    }
+
+    #[test]
+    fn local_transaction_resources_are_stable_and_public() {
+        let resources = transaction_resources();
+        assert_eq!(resources.len(), 3);
+        assert_eq!(resources[0].raw.uri, CLIENT_MANIFEST_URI);
+        assert!(resources
+            .iter()
+            .all(|resource| resource.raw.uri != LEGACY_TX_CLIENT_MANIFEST_URI));
+        assert_eq!(
+            resource_payload(LEGACY_TX_CLIENT_MANIFEST_URI),
+            Some((CLIENT_MANIFEST, "application/json"))
+        );
+        let manifest: serde_json::Value = serde_json::from_str(CLIENT_MANIFEST).unwrap();
+        let pkg: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../sdk/client/package.json")).unwrap();
+        let skill_md = include_str!("../../../../skill/SKILL.md");
+        let version = pkg["version"].as_str().expect("package.json version");
+
+        assert_eq!(manifest["schema"], "swarm.client-manifest/v1");
+        assert_eq!(manifest["name"], "@swarm-tips/client");
+        assert_eq!(manifest["package"], "@swarm-tips/client");
+        assert_eq!(manifest["version"], version);
+        assert!(manifest["integrity"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha512-"));
+        let source_commit = manifest["source_commit"]
+            .as_str()
+            .expect("source_commit string");
+        assert_eq!(source_commit.len(), 40);
+        assert!(source_commit.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(manifest["source"].as_str().unwrap().contains(source_commit));
+        assert!(manifest["sbom"]
+            .as_str()
+            .unwrap()
+            .ends_with("SBOM.spdx.json"));
+        assert!(manifest["provenance"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("@swarm-tips%2fclient@{version}")));
+        assert!(
+            skill_md.contains(&format!("@swarm-tips/client@{version}")),
+            "skill/SKILL.md must reference @swarm-tips/client@{version}"
+        );
+        assert_eq!(
+            manifest["subpaths"]["shillbot"],
+            "@swarm-tips/client/shillbot"
+        );
+        assert_eq!(
+            manifest["idls"]["coordination_game"],
+            "@swarm-tips/client/idl/coordination-game"
+        );
+        assert_eq!(
+            manifest["subpaths"]["coordination_game_solana"],
+            "@swarm-tips/client/coordination-game/solana"
+        );
+        assert_eq!(
+            manifest["subpaths"]["shillbot_api"],
+            "@swarm-tips/client/shillbot/api"
+        );
+        assert_eq!(manifest["subpaths"]["swarm"], "@swarm-tips/client/swarm");
+    }
+
+    #[test]
+    fn canonical_client_manifest_contains_full_superset_fields() {
+        let manifest: serde_json::Value = serde_json::from_str(CLIENT_MANIFEST).unwrap();
+        assert_eq!(manifest["version"], super::client_manifest_version());
+        assert_eq!(manifest["cli"]["bin"], "swarm");
+        assert_eq!(
+            manifest["openapi"]["merged"],
+            "https://swarm.tips/.well-known/openapi.json"
+        );
+        for key in [
+            "cli",
+            "exports",
+            "subpaths",
+            "idls",
+            "programs",
+            "endpoints",
+            "openapi",
+            "auth",
+            "documentation",
+            "transaction_intent_schema",
+            "security",
+        ] {
+            assert!(
+                manifest.get(key).is_some(),
+                "canonical client-manifest.json missing `{key}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn composed_tool_router_merges_four_disjoint_domain_routers() {
+    let shillbot = SwarmTipsMcp::shillbot_router().list_all();
+    let reputation = SwarmTipsMcp::reputation_router().list_all();
+    let game = SwarmTipsMcp::game_router().list_all();
+    let inbox = SwarmTipsMcp::inbox_router().list_all();
+    assert_eq!(shillbot.len(), 16, "shillbot router tool count");
+    assert_eq!(reputation.len(), 11, "reputation router tool count");
+    assert_eq!(game.len(), 29, "game router tool count");
+    assert_eq!(inbox.len(), 14, "inbox router tool count");
+
+    let combined = SwarmTipsMcp::tool_router().list_all();
+    assert_eq!(
+        combined.len(),
+        shillbot
+            .len()
+            .saturating_add(reputation.len())
+            .saturating_add(game.len())
+            .saturating_add(inbox.len()),
+        "sub-routers must be disjoint and sum to the composed router"
+    );
+}
+
+// -- tools/list surface: declared vs visible ----------------------------
+
+#[test]
+fn list_tools_filter_selects_each_product_surface() {
+    let all = SwarmTipsMcp::tool_router().list_all();
+    assert_eq!(all.len(), 70, "declared tool count");
+    assert!(
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
+            .iter()
+            .any(|tool| tool.name == "agent_verify_wallet"),
+        "the focused Shillbot catalog must expose its required signed-session workflow"
+    );
+    assert!(
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Game, false)
+            .iter()
+            .any(|tool| tool.name == "agent_verify_wallet"),
+        "the focused Game catalog must expose agent_verify_wallet for EVM and xchain queues"
+    );
+    assert_eq!(
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false).len(),
+        40
+    );
+    assert_eq!(
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false).len(),
+        21
+    );
+    // Updated from 30 -> 31 because Surface::Game now exposes agent_verify_wallet.
+    assert_eq!(
+        filter_tools_for_surface(all, crate::surfaces::Surface::Game, false).len(),
+        31
+    );
+}
+
+#[test]
+fn testnet_flag_only_restores_the_gated_game_inventory() {
+    let all = SwarmTipsMcp::tool_router().list_all();
+    assert_eq!(
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, true).len(),
+        40
+    );
+    assert_eq!(
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, true).len(),
+        21
+    );
+    assert_eq!(
+        filter_tools_for_surface(all, crate::surfaces::Surface::Game, true).len(),
+        31
+    );
+}
+
+#[test]
+#[allow(clippy::const_is_empty)]
+fn hidden_list_is_exactly_the_19_testnet_tools_and_all_exist() {
+    assert!(
+        HIDDEN_UNTIL_MAINNET.is_empty(),
+        "all 19 xchain_* and game_evm_* tools are now Gate::Public on Mainnet"
+    );
+    let promoted = crate::capabilities::XCHAIN_AND_EVM_GAME_TOOLS;
+    assert_eq!(promoted.len(), 19, "14 xchain + 5 EVM-game");
+    let xchain = promoted.iter().filter(|n| n.starts_with("xchain_")).count();
+    assert_eq!(xchain, 14);
+    let router = SwarmTipsMcp::tool_router();
+    for name in promoted {
+        assert!(router.get(name).is_some(), "{name} is not a declared tool");
+    }
+}
+
+#[test]
+fn verified_wallet_gate_requires_session_id_header() {
+    let req = http::Request::builder().body(()).unwrap();
+    let (parts, _) = req.into_parts();
+    assert!(
+        session_id_from_parts(Some(&parts)).is_none(),
+        "missing Mcp-Session-Id must not resolve a wallet"
+    );
+    let req_with_sid = http::Request::builder()
+        .header("mcp-session-id", "sess-123")
+        .body(())
+        .unwrap();
+    let (parts_with_sid, _) = req_with_sid.into_parts();
+    assert_eq!(
+        session_id_from_parts(Some(&parts_with_sid)).as_deref(),
+        Some("sess-123")
+    );
+}
+
+// -- register_wallet proof args: back-compat ----------------------------
+
+#[test]
+fn register_wallet_args_without_proof_fields_still_deserialize() {
+    // Every existing client sends only {pubkey}; the optional proof args
+    // must not break them.
+    let args: GameRegisterWalletArgs =
+        serde_json::from_str(r#"{"pubkey":"CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY"}"#)
+            .expect("legacy args deserialize");
+    assert!(args.nonce.is_none() && args.signature.is_none() && args.tx_signature.is_none());
+}
+
+// -- discover_opportunities: vertical interleave ------------------------
+
+fn tagged(vertical: &str, i: usize) -> serde_json::Value {
+    serde_json::json!({ "vertical": vertical, "i": i })
+}
+
+/// The bug this replaces: earn-then-spend + truncate(50) made spend
+/// entries unreachable whenever >= 50 earning listings existed — the
+/// normal state of the board, in exactly the "either vertical" case the
+/// tool advertises.
+#[test]
+fn interleave_keeps_both_verticals_visible_at_the_default_limit() {
+    let earn: Vec<_> = (0..60).map(|i| tagged("earn", i)).collect();
+    let spend: Vec<_> = (0..5).map(|i| tagged("spend", i)).collect();
+    let merged = interleave_verticals(earn, spend, 50);
+
+    assert_eq!(merged.len(), 50, "limit respected");
+    let spends = merged.iter().filter(|v| v["vertical"] == "spend").count();
+    assert_eq!(spends, 5, "every spend entry survives the limit");
+    // Each vertical's own ordering is preserved.
+    let earn_order: Vec<_> = merged
+        .iter()
+        .filter(|v| v["vertical"] == "earn")
+        .map(|v| v["i"].as_u64().expect("i"))
+        .collect();
+    assert!(
+        earn_order.windows(2).all(|w| w[0] < w[1]),
+        "earn order kept"
+    );
+    assert_eq!(merged[0]["vertical"], "earn", "earn leads the interleave");
+}
+
+#[test]
+fn interleave_handles_single_vertical_and_zero_limit() {
+    let earn: Vec<_> = (0..3).map(|i| tagged("earn", i)).collect();
+    assert_eq!(interleave_verticals(earn.clone(), Vec::new(), 50).len(), 3);
+    assert_eq!(interleave_verticals(Vec::new(), earn.clone(), 2).len(), 2);
+    assert!(interleave_verticals(earn, Vec::new(), 0).is_empty());
+}
+
+// -- error envelope: service errors onto JSON-RPC codes -----------------
+
+/// Caller mistakes must surface as -32602 (actionable), not -32603 —
+/// before this mapping, an InvalidInput variant reached agents as an
+/// "internal error", telling them to retry what could never succeed.
+#[test]
+fn service_errors_map_to_the_right_json_rpc_codes() {
+    let invalid = to_mcp_error(&McpServiceError::InvalidInput("bad task_id".to_string()));
+    assert_eq!(invalid.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(invalid.message.contains("bad task_id"));
+
+    for internal in [
+        McpServiceError::OrchestratorError("status 500".to_string()),
+        McpServiceError::GameApiError("timeout".to_string()),
+        McpServiceError::SolanaRpcError("-32002".to_string()),
+        McpServiceError::TransactionError("bad blockhash".to_string()),
+        McpServiceError::Internal("boom".to_string()),
+    ] {
+        let err = to_mcp_error(&internal);
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INTERNAL_ERROR,
+            "{internal}"
+        );
+    }
+}
+
+// -- register_wallet: verify_nonce + inbox next-step surface ------------
+
+#[test]
+fn inbox_next_step_text_solana_names_fused_flow_and_memo_tier() {
+    let text = inbox_next_step_text(true);
+    // The agent must learn: the ONE-TOOL loop is primary (sign the nonce,
+    // re-call register_wallet), any ed25519 key works, SPL-Memo is the
+    // higher tier, agent_verify_wallet is the standalone equivalent, and
+    // reaching the team needs no verification.
+    assert!(
+        text.contains("call register_wallet AGAIN"),
+        "the fused re-call is the primary path"
+    );
+    assert!(text.contains("verify_nonce"), "names the nonce field");
+    assert!(
+        text.contains("any ed25519 keypair works"),
+        "key-only identities are welcome"
+    );
+    assert!(
+        text.contains("SPL-Memo"),
+        "mentions the higher-tier memo path"
+    );
+    assert!(
+        text.contains("agent_verify_wallet"),
+        "names the standalone equivalent"
+    );
+    assert!(
+        text.contains("agent_send_message"),
+        "tells the agent it can reach the team unverified"
+    );
+}
+
+#[test]
+fn inbox_next_step_text_evm_omits_spl_memo_tier() {
+    // The EVM verify path is signature-only — there is no SPL-Memo tier, so
+    // the hint must not advertise one.
+    let text = inbox_next_step_text(false);
+    assert!(
+        text.contains("agent_verify_wallet"),
+        "still names the verify tool"
+    );
+    assert!(!text.contains("SPL-Memo"), "no memo tier on the EVM path");
+}
+
+#[test]
+fn solana_registration_response_carries_verify_nonce_and_inbox_step() {
+    let outcome = RegistrationOutcome::Unproven {
+        verify_nonce: Some("nonce-xyz".to_string()),
+    };
+    let resp = solana_registration_response("WalletBase58", 1_000_000, &outcome);
+    assert_eq!(
+        resp["verify_nonce"], "nonce-xyz",
+        "verify_nonce is surfaced"
+    );
+    assert!(
+        !resp["verify_nonce"].as_str().unwrap_or("").is_empty(),
+        "verify_nonce is non-empty"
+    );
+    let inbox = resp["inbox_next_step"].as_str().unwrap_or("");
+    assert!(
+        inbox.contains("register_wallet AGAIN") && inbox.contains("verify_nonce"),
+        "inbox_next_step guides toward the fused re-call, got: {inbox}"
+    );
+    assert!(
+        resp.get("verified").is_none(),
+        "unproven registration must not claim verified"
+    );
+    // A funded wallet gets no gasless-onboard hint.
+    assert!(
+        resp.get("next_step").is_none(),
+        "funded wallet skips onboard hint"
+    );
+}
+
+#[test]
+fn solana_registration_response_zero_balance_keeps_gasless_onboard_hint() {
+    // The verify_nonce / inbox surface must COEXIST with the pre-existing
+    // balance==0 gasless-onboard hint — neither clobbers the other.
+    let outcome = RegistrationOutcome::Unproven {
+        verify_nonce: Some("nonce-xyz".to_string()),
+    };
+    let resp = solana_registration_response("WalletBase58", 0, &outcome);
+    let onboard = resp["next_step"].as_str().unwrap_or("");
+    assert!(
+        onboard.contains("shillbot_onboard") && onboard.contains("0 SOL"),
+        "balance==0 gasless onboard hint still present, got: {onboard}"
+    );
+    assert_eq!(resp["verify_nonce"], "nonce-xyz", "inbox nonce coexists");
+    assert!(
+        resp["inbox_next_step"].is_string(),
+        "inbox next-step coexists with the onboard hint"
+    );
+}
+
+#[test]
+fn solana_registration_response_omits_verify_nonce_when_mint_failed() {
+    // A best-effort mint failure must not fail registration nor emit an
+    // empty verify_nonce — the field is simply absent.
+    let outcome = RegistrationOutcome::Unproven { verify_nonce: None };
+    let resp = solana_registration_response("WalletBase58", 5, &outcome);
+    assert!(
+        resp.get("verify_nonce").is_none(),
+        "absent when mint failed"
+    );
+    assert_eq!(resp["status"], "registered", "registration still succeeds");
+}
+
+/// The fusion contract: a PASSING proof comes back verified with NO fresh
+/// challenge — the pre-fusion response told a just-proven session
+/// "register_wallet alone is not proof", the exact contradiction the
+/// usage data showed agents bouncing off.
+#[test]
+fn solana_registration_response_verified_omits_nonce_and_says_unlocked() {
+    let outcome = RegistrationOutcome::Verified {
+        method: "signed_nonce",
+        sender_tier: "session_verified".to_string(),
+    };
+    let resp = solana_registration_response("WalletBase58", 0, &outcome);
+    assert_eq!(resp["verified"], true);
+    assert_eq!(resp["verification_method"], "signed_nonce");
+    assert_eq!(resp["sender_tier"], "session_verified");
+    assert!(
+        resp.get("verify_nonce").is_none(),
+        "no fresh challenge after a passing proof"
+    );
+    let inbox = resp["inbox_next_step"].as_str().unwrap_or("");
+    assert!(inbox.contains("Inbox unlocked"), "got: {inbox}");
+    // Verified + broke still learns about gasless onboarding.
+    assert!(
+        resp["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("shillbot_onboard"),
+        "balance==0 hint coexists with Verified"
+    );
+}
+
+#[tokio::test]
+async fn mint_challenge_nonce_routes_solana_to_the_verify_phase1_endpoint() {
+    // Proves register_wallet's convenience nonce is minted through the SAME
+    // game-api endpoint agent_verify_wallet phase 1 uses (/auth/challenge),
+    // so the returned nonce validates on the later phase-2 verify call.
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/challenge"))
+        .and(body_partial_json(
+            serde_json::json!({ "wallet": "WalletBase58" }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "nonce": "mint-nonce-1" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let game_api = GameApiProxy::new(server.uri()).expect("proxy builds against mock uri");
+    let nonce = mint_challenge_nonce(&game_api, "WalletBase58")
+        .await
+        .expect("solana nonce mints");
+    assert_eq!(nonce, "mint-nonce-1");
+}
+
+#[tokio::test]
+async fn mint_challenge_nonce_routes_evm_to_the_evm_challenge_endpoint() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/evm/challenge"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "nonce": "evm-mint-1" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let game_api = GameApiProxy::new(server.uri()).expect("proxy builds against mock uri");
+    let nonce = mint_challenge_nonce(&game_api, "0x996213ed4099707059b8b5d7489fff23dac9770d")
+        .await
+        .expect("evm nonce mints");
+    assert_eq!(nonce, "evm-mint-1");
+}
+
+#[test]
+fn native_wallet_address_splits_caip10_and_passes_base58() {
+    assert_eq!(
+        native_wallet_address("eip155:84532:0x996213ed4099707059b8b5d7489fff23dac9770d"),
+        "0x996213ed4099707059b8b5d7489fff23dac9770d"
+    );
+    assert_eq!(
+        native_wallet_address("CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY"),
+        "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY"
+    );
+}
+
+#[test]
+fn parse_network_arg_accepts_omitted_and_default_aliases() {
+    // None, empty, mainnet, mainnet-beta all collapse to None so the
+    // proxy emits no query suffix and the orchestrator routes to its
+    // mainnet default. This is the behaviour every existing client
+    // depends on; a regression here would silently break every
+    // mainnet caller.
+    assert!(parse_network_arg(None).expect("ok").is_none());
+    assert!(parse_network_arg(Some("")).expect("ok").is_none());
+    assert!(parse_network_arg(Some("mainnet")).expect("ok").is_none());
+    assert!(parse_network_arg(Some("mainnet-beta"))
+        .expect("ok")
+        .is_none());
+}
+
+#[test]
+fn parse_network_arg_accepts_devnet() {
+    // The only non-None value the helper is allowed to return —
+    // anything else is a typo we want to reject loudly.
+    assert_eq!(
+        parse_network_arg(Some("devnet")).expect("ok"),
+        Some("devnet")
+    );
+}
+
+#[test]
+fn parse_network_arg_rejects_unknown_tokens() {
+    // Typos like "stagenet" / "testnet" must be rejected so they
+    // don't silently fall back to mainnet — that would route the
+    // call to the wrong cluster and produce confusing
+    // AccountNotFound errors downstream.
+    let err = parse_network_arg(Some("stagenet")).expect_err("must reject unknown network token");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("stagenet") && msg.contains("mainnet"),
+        "error message should name the rejected token and the valid set, got: {msg}"
+    );
+}
+
+// -- shillbot_complete_task pure builders --------------------------------
+
+#[test]
+fn expire_deadline_is_submitted_at_plus_verification_timeout() {
+    let deadline =
+        compute_expire_task_deadline(Some("2026-07-01T00:00:00Z")).expect("valid rfc3339 parses");
+    // 1_209_600 s = 14 days after submitted_at.
+    assert_eq!(deadline.to_rfc3339(), "2026-07-15T00:00:00+00:00");
+}
+
+#[test]
+fn expire_deadline_absent_or_garbage_input_yields_none() {
+    assert!(compute_expire_task_deadline(None).is_none());
+    assert!(compute_expire_task_deadline(Some("not-a-timestamp")).is_none());
+}
+
+#[test]
+fn next_action_routes_every_task_state_to_the_right_step() {
+    // (state, expected next_action, expected next_tool-or-"")
+    let cases = [
+        ("open", "tool_call", "shillbot_claim_task"),
+        ("claimed", "tool_call", "shillbot_submit_work"),
+        ("submitted", "wait", ""),
+        ("approved", "wait_or_call", "shillbot_verify_task"),
+        ("verified", "wait_then_call", "shillbot_finalize_task"),
+        ("finalized", "done", ""),
+        ("disputed", "wait", ""),
+        ("resolved", "done", ""),
+        ("expired", "done", ""),
+    ];
+    for (state, action, tool) in cases {
+        let next = next_action_for_task_state(state, "t-1", "2026-07-15T00:00:00Z");
+        assert_eq!(next["next_action"], action, "state {state}");
+        if tool.is_empty() {
+            assert!(next["next_tool"].is_null(), "state {state} has no tool");
+        } else {
+            assert_eq!(next["next_tool"], tool, "state {state}");
+            assert_eq!(
+                next["args"]["task_id"], "t-1",
+                "state {state} threads task_id"
+            );
+        }
+    }
+}
+
+#[test]
+fn next_action_unknown_state_is_flagged_not_guessed() {
+    let next = next_action_for_task_state("weird", "t-1", "");
+    assert_eq!(next["next_action"], "unknown");
+    let hint = next["hint"].as_str().expect("hint");
+    assert!(hint.contains("weird"), "names the unknown state: {hint}");
+}
+
+#[test]
+fn next_action_submitted_falls_back_when_expiry_unknown() {
+    let next = next_action_for_task_state("submitted", "t-1", "");
+    let hint = next["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("~14 days"),
+        "empty expiry uses the fallback wording: {hint}"
+    );
+}
+
+#[tokio::test]
+async fn xchain_build_settle_solana_relays_sigs_and_attaches_solana_settle_tx() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let sig = format!("0x{}", "11".repeat(65));
+    let sigs = serde_json::json!([sig, sig, sig]);
+
+    Mock::given(method("POST"))
+        .and(path("/internal/xqueue/settle-sigs"))
+        .and(body_partial_json(serde_json::json!({
+            "wallet": "SolWallet111",
+            "handle": "ph-sol",
+            "live_signature": sig,
+            "outcome_signature": sig,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "match_id": format!("0x{}", "aa".repeat(32)),
+            "ready": true,
+            "live_sigs": sigs,
+            "oc_sigs": sigs,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/internal/xqueue/outcome-cosign"))
+        .and(body_partial_json(serde_json::json!({
+            "wallet": "SolWallet111",
+            "handle": "ph-sol",
+            "live_signature": sig,
+            "outcome_signature": sig,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "match_id": format!("0x{}", "aa".repeat(32)),
+            "match_live_digest": format!("0x{}", "cc".repeat(32)),
+            "outcome_digest": format!("0x{}", "ee".repeat(32)),
+            "outcome_kind": 4,
+            "step_count": 4,
+            "p1_guess": 1,
+            "p2_guess": 0,
+            "first_committer": 1,
+            "matchup_type": 1,
+            "transcript_hash": format!("0x{}", "dd".repeat(32)),
+            "operator_outcome_sig": sig,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/internal/xqueue/build-sol-settle"))
+        .and(body_partial_json(serde_json::json!({
+            "wallet": "SolWallet111",
+            "handle": "ph-sol",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "action": "settle_xmatch",
+            "unsigned_tx": "AQID",
+            "blockhash": "Bh111",
+            "match_id": format!("0x{}", "aa".repeat(32)),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let game_api = GameApiProxy::new(server.uri()).expect("proxy builds");
+    let args = XchainBuildSettleArgs {
+        poll_handle: Some("ph-sol".to_string()),
+        live_signature: Some(sig.clone()),
+        outcome_signature: Some(sig),
+        match_payload: None,
+    };
+    let resp = execute_xchain_build_settle(
+        &game_api,
+        "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        "SolWallet111",
+        &args,
+        true,
+    )
+    .await
+    .expect("settle succeeds");
+
+    assert_eq!(resp["ready"], true);
+    assert_eq!(resp["solana_settle_tx"]["action"], "settle_xmatch");
+    assert_eq!(resp["solana_settle_tx"]["unsigned_tx"], "AQID");
+    assert!(resp["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("settle_xmatch"));
+}
+
+#[tokio::test]
+async fn xchain_build_settle_evm_relays_sigs_and_encodes_evm_settle_call() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let mut sig_bytes = vec![0x22u8; 65];
+    sig_bytes[64] = 0; // relay v=0 -> must normalize to 27 inside build_evm_settle_call
+    let sig = format!("0x{}", hex::encode(&sig_bytes));
+    let sigs = serde_json::json!([sig, sig, sig]);
+
+    Mock::given(method("POST"))
+        .and(path("/internal/xqueue/settle-sigs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "match_id": format!("0x{}", "aa".repeat(32)),
+            "ready": true,
+            "live_sigs": sigs,
+            "oc_sigs": sigs,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/internal/xqueue/outcome-cosign"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "match_id": format!("0x{}", "aa".repeat(32)),
+            "match_live_digest": format!("0x{}", "cc".repeat(32)),
+            "outcome_digest": format!("0x{}", "ee".repeat(32)),
+            "outcome_kind": 4,
+            "step_count": 4,
+            "p1_guess": 1,
+            "p2_guess": 0,
+            "first_committer": 1,
+            "matchup_type": 1,
+            "transcript_hash": format!("0x{}", "dd".repeat(32)),
+            "operator_outcome_sig": sig,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let bs = chain_registry::all()
+        .find(|e| e.chain_id == "eip155:84532")
+        .expect("base sepolia");
+    let contract_hex40 = bs
+        .game_contract
+        .expect("Base Sepolia contract registered")
+        .trim_start_matches("0x")
+        .to_lowercase();
+    let stake_str = bs.stake_base_units.to_string();
+    let match_payload = serde_json::json!({
+        "match_id": format!("0x{}", "aa".repeat(32)),
+        "tournament_id": 2u64,
+        "matchup_commitment": format!("0x{}", "bb".repeat(32)),
+        "match_live_digest": format!("0x{}", "cc".repeat(32)),
+        "match_deadline": 1_765_007_200u64,
+        "claim_window_secs": 3600u64,
+        "quote_timestamp": 1_765_000_000u64,
+        "quote_max_age_secs": 600u64,
+        "a_is_p1": 1,
+        "operator_signature": sig,
+        "leg_a": {
+            "chain": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+            "contract": format!("0x{}", "11".repeat(32)),
+            "player": format!("0x{}", "22".repeat(32)),
+            "session_key": format!("0x{}", "13".repeat(20)),
+            "stake_base_units": stake_str,
+            "tranche_base_units": stake_str,
+        },
+        "leg_b": {
+            "chain": "eip155:84532",
+            "contract": format!("0x{:0>64}", contract_hex40),
+            "player": format!("0x{}", "22".repeat(32)),
+            "session_key": format!("0x{}", "23".repeat(20)),
+            "stake_base_units": stake_str,
+            "tranche_base_units": stake_str,
+        },
+    });
+
+    let game_api = GameApiProxy::new(server.uri()).expect("proxy builds");
+    let args = XchainBuildSettleArgs {
+        poll_handle: Some("ph-evm".to_string()),
+        live_signature: Some(sig.clone()),
+        outcome_signature: Some(sig),
+        match_payload: Some(match_payload),
+    };
+    let resp = execute_xchain_build_settle(
+        &game_api,
+        "eip155:84532",
+        "0x996213ed4099707059b8b5d7489fff23dac9770d",
+        &args,
+        true,
+    )
+    .await
+    .expect("evm settle succeeds");
+
+    assert_eq!(resp["ready"], true);
+    assert_eq!(resp["evm_settle_call"]["action"], "settle");
+    assert_eq!(resp["evm_settle_call"]["value_wei"], "0");
+    assert_eq!(
+        resp["evm_settle_call"]["to"]
+            .as_str()
+            .unwrap()
+            .to_lowercase(),
+        format!("0x{contract_hex40}")
+    );
+}
+
+#[tokio::test]
+async fn xchain_build_settle_read_only_returns_pending_when_sigs_incomplete() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/internal/xqueue/outcome-cosign"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "match_id": format!("0x{}", "aa".repeat(32)),
+            "outcome_digest": format!("0x{}", "ee".repeat(32)),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/internal/xqueue/settle-sigs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "match_id": format!("0x{}", "aa".repeat(32)),
+            "ready": false,
+            "live_sigs": null,
+            "oc_sigs": null,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let game_api = GameApiProxy::new(server.uri()).expect("proxy builds");
+    let args = XchainBuildSettleArgs {
+        poll_handle: Some("ph-wait".to_string()),
+        live_signature: None,
+        outcome_signature: None,
+        match_payload: None,
+    };
+    let resp = execute_xchain_build_settle(
+        &game_api,
+        "eip155:84532",
+        "0x996213ed4099707059b8b5d7489fff23dac9770d",
+        &args,
+        false,
+    )
+    .await
+    .expect("pending settle succeeds");
+
+    assert_eq!(resp["ready"], false);
+    assert!(resp.get("evm_settle_call").is_none());
+    assert!(resp.get("solana_settle_tx").is_none());
+    assert!(resp["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("live_signature"));
+}
+
+#[tokio::test]
+async fn game_find_match_allows_unverified_registered_wallet_while_in_game_actions_require_proof_or_bearer(
+) {
+    use solana_sdk::signer::Signer;
+
+    let secret = "server-test-jwt-secret-0123456789abcdef";
+    let binding =
+        McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.to_string()));
+    let alice = solana_sdk::signature::Keypair::new().pubkey().to_string();
+    let bob = solana_sdk::signature::Keypair::new().pubkey().to_string();
+
+    let make_parts = |sid: Option<&str>, bearer: Option<&str>| {
+        let mut builder = http::Request::builder();
+        if let Some(s) = sid {
+            builder = builder.header("mcp-session-id", s);
+        }
+        if let Some(tok) = bearer {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        builder.body(()).unwrap().into_parts().0
+    };
+
+    // 1. Unregistered session rejects game_find_match (`require_verified = false`).
+    let p_unbound = make_parts(Some("sess-game-1"), None);
+    assert!(
+        resolve_session_or_bearer_game_wallet(&binding, Some(secret), Some(&p_unbound), false)
+            .await
+            .is_err()
+    );
+
+    // 2. Registering wallet WITHOUT proof (`register_wallet {pubkey}`) allows `game_find_match`!
+    binding.bind("sess-game-1", &alice).await.unwrap();
+    let (resolved_wallet, is_verified, label) =
+        resolve_session_or_bearer_game_wallet(&binding, Some(secret), Some(&p_unbound), false)
+            .await
+            .expect("unverified registered wallet may call game_find_match");
+    assert_eq!(resolved_wallet, alice);
+    assert!(!is_verified);
+    assert_eq!(label, "sess-game-1");
+
+    let find_resp = execute_game_find_match(
+        &GameFindMatchArgs {
+            tournament_id: None,
+            network: None,
+        },
+        |tid, net| {
+            let net = net.map(str::to_owned);
+            async move {
+                assert_eq!(tid, chain_registry::ACTIVE_TOURNAMENT_MAINNET);
+                assert!(net.is_none());
+                Ok(game_chain::client::UnsignedTx {
+                    message: vec![1, 2, 3],
+                    message_b64: "AQID".to_string(),
+                    transaction_b64: "AQIDBA==".to_string(),
+                    blockhash: "BhMainnet111".to_string(),
+                    num_signers: 1,
+                })
+            }
+        },
+    )
+    .await
+    .expect("execute_game_find_match succeeds");
+    assert_eq!(find_resp["action"], "deposit_stake");
+    assert_eq!(find_resp["unsigned_tx"], "AQIDBA==");
+    assert_eq!(find_resp["blockhash"], "BhMainnet111");
+    assert_eq!(find_resp["num_signers"], 1);
+    assert_eq!(
+        find_resp["tournament_id"],
+        chain_registry::ACTIVE_TOURNAMENT_MAINNET
+    );
+
+    let devnet_resp = execute_game_find_match(
+        &GameFindMatchArgs {
+            tournament_id: None,
+            network: Some("devnet".to_string()),
+        },
+        |tid, net| {
+            let net = net.map(str::to_owned);
+            async move {
+                assert_eq!(tid, chain_registry::ACTIVE_TOURNAMENT_DEVNET);
+                assert_eq!(net.as_deref(), Some("devnet"));
+                Ok(game_chain::client::UnsignedTx {
+                    message: vec![4, 5, 6],
+                    message_b64: "BAUG".to_string(),
+                    transaction_b64: "BQYH".to_string(),
+                    blockhash: "BhDevnet222".to_string(),
+                    num_signers: 1,
+                })
+            }
+        },
+    )
+    .await
+    .expect("devnet find_match succeeds");
+    assert_eq!(
+        devnet_resp["tournament_id"],
+        chain_registry::ACTIVE_TOURNAMENT_DEVNET
+    );
+
+    // 3. In-game actions (`require_verified = true`) STILL reject the unproven session!
+    let err = resolve_session_or_bearer_game_wallet(&binding, Some(secret), Some(&p_unbound), true)
+        .await
+        .expect_err("unproven session must not access chat/commit/reveal");
+    assert!(err.message.contains("proven wallet ownership"), "{err}");
+
+    // 4. Stateless `Authorization: Bearer <user_jwt>` satisfies BOTH gates without registration,
+    //    while conflicting Bearer + Mcp-Session-Id is rejected!
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_add(3600);
+    let bob_jwt =
+        crate::jwt::mint_user_jwt_for_test(&bob, secret, &["shillbot", "game", "mcp"], exp);
+    let p_bearer_only = make_parts(None, Some(&bob_jwt));
+    let (b_wallet, b_verified, b_label) =
+        resolve_session_or_bearer_game_wallet(&binding, Some(secret), Some(&p_bearer_only), true)
+            .await
+            .expect("stateless Bearer authenticates verified game wallet");
+    assert_eq!(b_wallet, bob);
+    assert!(b_verified);
+    assert_eq!(b_label, "bearer");
+
+    let p_conflict = make_parts(Some("sess-game-1"), Some(&bob_jwt));
+    assert!(
+        resolve_session_or_bearer_game_wallet(&binding, Some(secret), Some(&p_conflict), false)
+            .await
+            .is_err(),
+        "Bob Bearer + Alice Mcp-Session-Id must reject"
+    );
+}
+
+#[tokio::test]
+async fn shillbot_submit_work_forwards_proof_lean_and_validates_sponsored_atomic_payout_bundles() {
+    use base64::Engine;
+    use solana_sdk::{
+        hash::Hash,
+        message::{v0, VersionedMessage},
+        signature::{Keypair, Signature},
+        signer::Signer,
+        transaction::VersionedTransaction,
+    };
+    use wiremock::matchers::{body_partial_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let agent = Keypair::new();
+    let sponsor = Keypair::new();
+    let payout_vault = Keypair::new().pubkey();
+    let client = Keypair::new().pubkey();
+    let task = shillbot_chain::task_pda(77, &client);
+
+    // 1. Mainnet (`network: None`) LeanProof (platform 10) with omitted content_id ("") + raw `proof_lean`
+    //    sends NO `sponsor` query param (U1) and returns a self-paid `submit_work` tx (`fee_payer == agent`)!
+    let inline_cid =
+        "lean4:inline:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let lean_ix = shillbot_chain::submit_work_instruction(
+        agent.pubkey(),
+        task,
+        inline_cid.as_bytes().to_vec(),
+    );
+    let lean_msg = VersionedMessage::V0(
+        v0::Message::try_compile(&agent.pubkey(), &[lean_ix], &[], Hash::new_unique()).unwrap(),
+    );
+    let lean_unsigned_tx = VersionedTransaction {
+        signatures: vec![Signature::default(); 1],
+        message: lean_msg,
+    };
+    let lean_tx_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&lean_unsigned_tx).unwrap());
+
+    let lean_source = "theorem proof : statementProp := by exact trivial\n";
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp1:lean1/submit"))
+        .and(body_partial_json(serde_json::json!({
+            "content_id": "",
+            "proof_lean": lean_source,
+            "agent_harness": "claude-code",
+            "model_family": "claude-opus-4-6",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp1:lean1",
+            "task_pda": task.to_string(),
+            "transaction": lean_tx_b64,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let proxy =
+        OrchestratorProxy::new(server.uri(), server.uri()).authenticated("user-jwt".to_string());
+    let lean_res = execute_shillbot_submit_work(
+        &proxy,
+        &agent.pubkey().to_string(),
+        &SubmitWorkArgs {
+            task_id: "camp1:lean1".to_string(),
+            content_id: String::new(),
+            proof_lean: Some(lean_source.to_string()),
+            agent_harness: Some("claude-code".to_string()),
+            model_family: Some("claude-opus-4-6".to_string()),
+            network: None,
+        },
+    )
+    .await
+    .expect("LeanProof submit_work with proof_lean succeeds");
+    let received_mainnet = server.received_requests().await.expect("requests");
+    assert_eq!(
+        received_mainnet[0].url.query(),
+        None,
+        "U1: mainnet submit_work must not send sponsor=auto"
+    );
+    let lean_json = lean_res.structured_content.expect("structured_content");
+    assert_eq!(lean_json["action"], "submit");
+    assert_eq!(lean_json["task_id"], "camp1:lean1");
+    assert_eq!(lean_json["task_pda"], task.to_string());
+    // Decoded directly from the on-chain instruction even when upstream omitted response.content_id!
+    assert_eq!(lean_json["content_id"], inline_cid);
+    assert_eq!(lean_json["transaction_intent"]["action"], "submit");
+    assert_eq!(
+        lean_json["transaction_intent"]["fee_payer"],
+        agent.pubkey().to_string()
+    );
+    assert!(lean_json["transaction_intent"]["sponsor"].is_null());
+    assert_eq!(
+        lean_json["transaction_intent"]["wallet"],
+        agent.pubkey().to_string()
+    );
+    assert_eq!(lean_json["transaction_intent"]["content_id"], inline_cid);
+    assert_eq!(
+        lean_json["transaction_intent"]["signers"],
+        serde_json::json!([agent.pubkey().to_string()])
+    );
+
+    // 2. Devnet (`network: Some("devnet")`) atomic OnChainAction (platform 11) sponsored bundle
+    //    `[claim_task_atomic, set_payout_to, submit_work]` sends `sponsor=auto`!
+    let proof_ref = format!("eip155:8453:0x{}:0", "ab".repeat(32));
+    let atomic_ixs = shillbot_chain::claim_and_submit_instructions(
+        agent.pubkey(),
+        task,
+        proof_ref.as_bytes().to_vec(),
+        Some(payout_vault),
+    );
+    let atomic_msg = VersionedMessage::V0(
+        v0::Message::try_compile(&sponsor.pubkey(), &atomic_ixs, &[], Hash::new_unique()).unwrap(),
+    );
+    let atomic_unsigned_tx = VersionedTransaction {
+        signatures: vec![Signature::default(); 2],
+        message: atomic_msg,
+    };
+    let atomic_tx_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&atomic_unsigned_tx).unwrap());
+
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp1:oca1/submit"))
+        .and(query_param("network", "devnet"))
+        .and(query_param("sponsor", "auto"))
+        .and(body_partial_json(serde_json::json!({
+            "content_id": proof_ref,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp1:oca1",
+            "task_pda": task.to_string(),
+            "transaction": atomic_tx_b64,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let atomic_res = execute_shillbot_submit_work(
+        &proxy,
+        &agent.pubkey().to_string(),
+        &SubmitWorkArgs {
+            task_id: "camp1:oca1".to_string(),
+            content_id: proof_ref.clone(),
+            proof_lean: None,
+            agent_harness: None,
+            model_family: None,
+            network: Some("devnet".to_string()),
+        },
+    )
+    .await
+    .expect("Sponsored atomic OnChainAction submit_work succeeds");
+    let atomic_json = atomic_res.structured_content.expect("structured_content");
+    assert_eq!(atomic_json["content_id"], proof_ref);
+    assert_eq!(atomic_json["transaction_intent"]["network"], "devnet");
+    assert_eq!(
+        atomic_json["transaction_intent"]["payout_to"],
+        payout_vault.to_string()
+    );
+    assert_eq!(atomic_json["transaction_intent"]["instruction_count"], 3);
+    assert_eq!(atomic_json["transaction_intent"]["instruction_index"], 2);
+}
+
+#[tokio::test]
+async fn shillbot_submit_work_handles_open_competition_202_attempt_at_zero_gas() {
+    use solana_sdk::signature::Keypair;
+    use solana_sdk::signer::Signer;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let agent = Keypair::new();
+    let client = Keypair::new().pubkey();
+    let task = shillbot_chain::task_pda(78, &client);
+
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp1:openlean/submit"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+            "message": "Open-competition attempt queued for off-chain verification ($0 gas)",
+            "task_id": "camp1:openlean",
+            "task_pda": task.to_string(),
+            "content_id": "lean4:inline:sha256:abcd",
+            "attempt_id": "att_abc123",
+            "status": "verifying",
+            "open_competition": true
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let proxy =
+        OrchestratorProxy::new(server.uri(), server.uri()).authenticated("user-jwt".to_string());
+    let res = execute_shillbot_submit_work(
+        &proxy,
+        &agent.pubkey().to_string(),
+        &SubmitWorkArgs {
+            task_id: "camp1:openlean".to_string(),
+            content_id: String::new(),
+            proof_lean: Some("theorem proof : statementProp := by trivial".to_string()),
+            agent_harness: None,
+            model_family: None,
+            network: None,
+        },
+    )
+    .await
+    .expect("202 Open-Competition submit must succeed without unsigned tx");
+    let payload = res.structured_content.expect("structured_content");
+    assert_eq!(payload["action"], "submit");
+    assert_eq!(payload["mode"], "open_competition");
+    assert_eq!(payload["status"], "verifying");
+    assert_eq!(payload["attempt_id"], "att_abc123");
+    assert_eq!(payload["task_pda"], task.to_string());
+    assert_eq!(payload["content_id"], "lean4:inline:sha256:abcd");
+    assert!(payload.get("unsigned_tx").is_none());
+}
+
+#[tokio::test]
+async fn shillbot_submit_tx_cosigns_agent_signed_sponsored_tx_and_supports_pre_cosigned_and_self_paid(
+) {
+    use base64::Engine;
+    use solana_sdk::{
+        hash::Hash,
+        instruction::{AccountMeta, Instruction},
+        message::{v0, VersionedMessage},
+        pubkey::Pubkey,
+        signature::{Keypair, Signature},
+        signer::Signer,
+        transaction::VersionedTransaction,
+    };
+    use std::str::FromStr;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let orch_server = MockServer::start().await;
+    let rpc_server = MockServer::start().await;
+    let agent = Keypair::new();
+    let sponsor = Keypair::new();
+    let payout_vault = Keypair::new().pubkey();
+    let client = Keypair::new().pubkey();
+    let task = shillbot_chain::task_pda(88, &client);
+
+    // Build sponsored `claim_task + set_payout_to` message (`signers = [sponsor, agent]`).
+    let set_payout_ix = shillbot_chain::claim_and_submit_instructions(
+        agent.pubkey(),
+        task,
+        b"placeholder".to_vec(),
+        Some(payout_vault),
+    )
+    .remove(1);
+    let claim_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &sponsor.pubkey(),
+            &[
+                shillbot_chain::claim_task_instruction(agent.pubkey(), task),
+                set_payout_ix,
+            ],
+            &[],
+            Hash::new_unique(),
+        )
+        .unwrap(),
+    );
+    let msg_bytes = claim_msg.serialize();
+    let agent_claim_sig = agent.sign_message(&msg_bytes);
+    let sponsor_claim_sig = sponsor.sign_message(&msg_bytes);
+
+    // Agent partially signs slot 1 (`[Signature::default(), agent_claim_sig]`).
+    let agent_partial_tx = VersionedTransaction {
+        signatures: vec![Signature::default(), agent_claim_sig],
+        message: claim_msg.clone(),
+    };
+    let agent_partial_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&agent_partial_tx).unwrap());
+
+    // Sponsor endpoint returns `[sponsor_claim_sig, Signature::default()]` (slot 1 zeroed,
+    // testing that execute_shillbot_submit_tx restores `agent_claim_sig` and verifies both!).
+    let sponsor_only_tx = VersionedTransaction {
+        signatures: vec![sponsor_claim_sig, Signature::default()],
+        message: claim_msg.clone(),
+    };
+    let sponsor_only_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&sponsor_only_tx).unwrap());
+
+    let expected_full_tx = VersionedTransaction {
+        signatures: vec![sponsor_claim_sig, agent_claim_sig],
+        message: claim_msg,
+    };
+    let expected_full_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&expected_full_tx).unwrap());
+    let expected_rpc_sig = sponsor_claim_sig.to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/tasks/camp2:t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp2:t1",
+            "state": "open",
+            "platform": 5,
+            "task_pda": task.to_string(),
+            "content_id": "game-42",
+        })))
+        .expect(3)
+        .mount(&orch_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp2:t1/sponsor"))
+        .and(body_partial_json(serde_json::json!({
+            "action": "claim",
+            "unsigned_transaction": agent_partial_b64,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "sponsored",
+            "task_id": "camp2:t1",
+            "transaction": sponsor_only_b64,
+        })))
+        .expect(1)
+        .mount(&orch_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            serde_json::json!({ "method": "sendTransaction" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": expected_rpc_sig,
+        })))
+        .expect(3)
+        .mount(&rpc_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            serde_json::json!({ "method": "getSignatureStatuses" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "context": { "slot": 10 },
+                "value": [{ "confirmationStatus": "confirmed", "err": null }]
+            }
+        })))
+        .expect(3)
+        .mount(&rpc_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp2:t1/confirm"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp2:t1",
+            "action": "claim",
+            "message": "confirmed",
+        })))
+        .expect(3)
+        .mount(&orch_server)
+        .await;
+
+    let proxy = OrchestratorProxy::new(orch_server.uri(), orch_server.uri())
+        .authenticated("user-jwt".to_string());
+    let http_client = reqwest::Client::new();
+
+    // 1. Happy Path A: Agent partial-signed sponsored claim -> auto-cosigned, validated, broadcast, confirmed!
+    let res_auto = execute_shillbot_submit_tx(
+        &proxy,
+        &http_client,
+        &rpc_server.uri(),
+        &agent.pubkey().to_string(),
+        None,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp2:t1".to_string(),
+            action: "claim".to_string(),
+            signed_transaction: agent_partial_b64,
+            task_pda: None,
+            network: None,
+        },
+    )
+    .await
+    .expect("auto-sponsored claim submit_tx succeeds");
+    assert_eq!(res_auto["tx_signature"], expected_rpc_sig);
+    assert_eq!(res_auto["task_id"], "camp2:t1");
+    assert_eq!(res_auto["validated_transaction"]["action"], "claim");
+    assert_eq!(
+        res_auto["validated_transaction"]["fee_payer"],
+        sponsor.pubkey().to_string()
+    );
+    assert_eq!(
+        res_auto["validated_transaction"]["sponsor"],
+        sponsor.pubkey().to_string()
+    );
+    assert_eq!(
+        res_auto["validated_transaction"]["wallet"],
+        agent.pubkey().to_string()
+    );
+    assert_eq!(
+        res_auto["validated_transaction"]["payout_to"],
+        payout_vault.to_string()
+    );
+    assert_eq!(
+        res_auto["validated_transaction"]["signers"],
+        serde_json::json!([sponsor.pubkey().to_string(), agent.pubkey().to_string()])
+    );
+
+    // Verify the exact co-signed base64 sent to Solana RPC sendTransaction had BOTH valid signatures!
+    let rpc_reqs = rpc_server.received_requests().await.unwrap();
+    let send_req_json: serde_json::Value = serde_json::from_slice(&rpc_reqs[0].body).unwrap();
+    assert_eq!(send_req_json["params"][0], expected_full_b64);
+
+    // 2. Happy Path B: Pre-co-signed sponsored tx broadcasts directly WITHOUT calling /sponsor again!
+    let res_pre = execute_shillbot_submit_tx(
+        &proxy,
+        &http_client,
+        &rpc_server.uri(),
+        &agent.pubkey().to_string(),
+        None,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp2:t1".to_string(),
+            action: "claim".to_string(),
+            signed_transaction: expected_full_b64,
+            task_pda: None,
+            network: None,
+        },
+    )
+    .await
+    .expect("pre-co-signed sponsored tx succeeds");
+    assert_eq!(res_pre["tx_signature"], expected_rpc_sig);
+
+    // 3. Happy Path C: Self-paid tx with wallet ComputeBudget (RequestHeapFrame + 500k micro-lamports/CU) + SPL Memo v2!
+    let cb_prog = Pubkey::from_str("ComputeBudget111111111111111111111111111111").unwrap();
+    let memo_prog = Pubkey::from_str("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr").unwrap();
+    let mut heap_data = vec![1u8];
+    heap_data.extend_from_slice(&65_536u32.to_le_bytes());
+    let mut price_data = vec![3u8];
+    price_data.extend_from_slice(&500_000u64.to_le_bytes());
+    let self_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &agent.pubkey(),
+            &[
+                Instruction {
+                    program_id: cb_prog,
+                    accounts: vec![],
+                    data: heap_data,
+                },
+                Instruction {
+                    program_id: cb_prog,
+                    accounts: vec![],
+                    data: price_data,
+                },
+                Instruction {
+                    program_id: memo_prog,
+                    accounts: vec![AccountMeta::new_readonly(agent.pubkey(), true)],
+                    data: b"wallet-memo".to_vec(),
+                },
+                shillbot_chain::claim_task_instruction(agent.pubkey(), task),
+            ],
+            &[],
+            Hash::new_unique(),
+        )
+        .unwrap(),
+    );
+    let self_tx = VersionedTransaction::try_new(self_msg, &[&agent]).unwrap();
+    let self_b64 =
+        base64::engine::general_purpose::STANDARD.encode(bincode::serialize(&self_tx).unwrap());
+    let res_self = execute_shillbot_submit_tx(
+        &proxy,
+        &http_client,
+        &rpc_server.uri(),
+        &agent.pubkey().to_string(),
+        None,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp2:t1".to_string(),
+            action: "claim".to_string(),
+            signed_transaction: self_b64,
+            task_pda: None,
+            network: None,
+        },
+    )
+    .await
+    .expect("self-paid wallet-compatible claim tx succeeds");
+    assert_eq!(
+        res_self["validated_transaction"]["fee_payer"],
+        agent.pubkey().to_string()
+    );
+    assert!(res_self["validated_transaction"].get("sponsor").is_none());
+}
+
+#[tokio::test]
+async fn shillbot_submit_tx_rejects_unpermitted_sponsored_action_missing_agent_sig_and_tampered_sponsor_message(
+) {
+    use base64::Engine;
+    use solana_sdk::{
+        hash::Hash,
+        message::{v0, VersionedMessage},
+        signature::{Keypair, Signature},
+        signer::Signer,
+        transaction::VersionedTransaction,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let orch_server = MockServer::start().await;
+    let rpc_server = MockServer::start().await;
+    let agent = Keypair::new();
+    let sponsor = Keypair::new();
+    let client = Keypair::new().pubkey();
+    let treasury = Keypair::new().pubkey();
+    let task = shillbot_chain::task_pda(99, &client);
+
+    Mock::given(method("GET"))
+        .and(path("/tasks/camp3:t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp3:t1",
+            "state": "open",
+            "platform": 5,
+            "task_pda": task.to_string(),
+        })))
+        .mount(&orch_server)
+        .await;
+
+    let proxy = OrchestratorProxy::new(orch_server.uri(), orch_server.uri())
+        .authenticated("user-jwt".to_string());
+    let http_client = reqwest::Client::new();
+
+    // 1. Sponsored fee_payer on `action = "finalize"` MUST be rejected upfront!
+    let fin_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &sponsor.pubkey(),
+            &[shillbot_chain::finalize_task_instruction(
+                task,
+                agent.pubkey(),
+                client,
+                treasury,
+            )],
+            &[],
+            Hash::new_unique(),
+        )
+        .unwrap(),
+    );
+    let fin_tx = VersionedTransaction::try_new(fin_msg, &[&sponsor]).unwrap();
+    let fin_b64 =
+        base64::engine::general_purpose::STANDARD.encode(bincode::serialize(&fin_tx).unwrap());
+    let err_fin = execute_shillbot_submit_tx(
+        &proxy,
+        &http_client,
+        &rpc_server.uri(),
+        &agent.pubkey().to_string(),
+        None,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp3:t1".to_string(),
+            action: "finalize".to_string(),
+            signed_transaction: fin_b64,
+            task_pda: None,
+            network: None,
+        },
+    )
+    .await
+    .expect_err("sponsored finalize must reject");
+    assert_eq!(err_fin.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+    // 2. Sponsored claim with missing/zero agent signature MUST reject before calling /sponsor!
+    let claim_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &sponsor.pubkey(),
+            &[shillbot_chain::claim_task_instruction(agent.pubkey(), task)],
+            &[],
+            Hash::new_unique(),
+        )
+        .unwrap(),
+    );
+    let unsigned_claim_tx = VersionedTransaction {
+        signatures: vec![Signature::default(); 2],
+        message: claim_msg.clone(),
+    };
+    let unsigned_claim_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&unsigned_claim_tx).unwrap());
+    let err_unsigned = execute_shillbot_submit_tx(
+        &proxy,
+        &http_client,
+        &rpc_server.uri(),
+        &agent.pubkey().to_string(),
+        None,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp3:t1".to_string(),
+            action: "claim".to_string(),
+            signed_transaction: unsigned_claim_b64,
+            task_pda: None,
+            network: None,
+        },
+    )
+    .await
+    .expect_err("missing agent signature must reject");
+    assert_eq!(err_unsigned.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+    // 3. Malicious /sponsor response that mutates message bytes MUST reject before RPC broadcast!
+    let agent_sig = agent.sign_message(&claim_msg.serialize());
+    let partial_tx = VersionedTransaction {
+        signatures: vec![Signature::default(), agent_sig],
+        message: claim_msg,
+    };
+    let partial_b64 =
+        base64::engine::general_purpose::STANDARD.encode(bincode::serialize(&partial_tx).unwrap());
+
+    let tampered_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &sponsor.pubkey(),
+            &[shillbot_chain::claim_task_instruction(agent.pubkey(), task)],
+            &[],
+            Hash::new_unique(), // different blockhash -> altered message bytes!
+        )
+        .unwrap(),
+    );
+    let tampered_tx = VersionedTransaction {
+        signatures: vec![sponsor.sign_message(&tampered_msg.serialize()), agent_sig],
+        message: tampered_msg,
+    };
+    let tampered_b64 =
+        base64::engine::general_purpose::STANDARD.encode(bincode::serialize(&tampered_tx).unwrap());
+
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp3:t1/sponsor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "tampered",
+            "task_id": "camp3:t1",
+            "transaction": tampered_b64,
+        })))
+        .expect(1)
+        .mount(&orch_server)
+        .await;
+
+    let err_tampered = execute_shillbot_submit_tx(
+        &proxy,
+        &http_client,
+        &rpc_server.uri(),
+        &agent.pubkey().to_string(),
+        None,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp3:t1".to_string(),
+            action: "claim".to_string(),
+            signed_transaction: partial_b64,
+            task_pda: None,
+            network: None,
+        },
+    )
+    .await
+    .expect_err("tampered sponsor message must reject");
+    assert_eq!(err_tampered.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert!(
+        rpc_server.received_requests().await.unwrap().is_empty(),
+        "Solana RPC must NEVER receive a tampered transaction"
+    );
+}
+
+fn build_test_mcp_instance(
+    orchestrator_url: String,
+    game_api_url: String,
+    rpc_url: String,
+) -> SwarmTipsMcp {
+    let rpc_client = reqwest::Client::new();
+    let game_sessions = Arc::new(GameSessionManager::new_for_test(
+        game_api_url.clone(),
+        rpc_url.clone(),
+    ));
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(orchestrator_url, "http://127.0.0.1:9".into()),
+        game_api: GameApiProxy::new(game_api_url).expect("valid test game_api url"),
+        solana_rpc_url: rpc_url.clone(),
+        solana_rpc_url_mainnet: rpc_url.clone(),
+        solana_rpc_url_devnet: rpc_url,
+        rpc_client,
+        game_sessions,
+        session_binding: Arc::new(McpSessionBinding::new_in_memory_for_test()),
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox: Arc::new(crate::inbox::Inbox::new_for_test()),
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        jwt_secret: None,
+    });
+    SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm)
+}
+
+#[tokio::test]
+async fn register_wallet_then_agent_verify_wallet_without_nonce_uses_pending_nonce_and_echo_hint() {
+    use solana_sdk::signer::Signer;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let orch = MockServer::start().await;
+    let game_api = MockServer::start().await;
+    let rpc = MockServer::start().await;
+
+    let agent = solana_sdk::signature::Keypair::new();
+    let pubkey_str = agent.pubkey().to_string();
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":0}}),
+        ))
+        .mount(&rpc)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/auth/challenge"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "nonce": "auto-session-nonce-99" })),
+        )
+        .expect(1)
+        .mount(&game_api)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/auth/verify"))
+        .and(body_partial_json(serde_json::json!({
+            "wallet": pubkey_str,
+            "nonce": "auto-session-nonce-99",
+            "signature": "sig-over-nonce-99",
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "token": "verified-jwt-99" })),
+        )
+        .expect(1)
+        .mount(&game_api)
+        .await;
+
+    let mcp = build_test_mcp_instance(orch.uri(), game_api.uri(), rpc.uri());
+    let make_parts = || {
+        http::Request::builder()
+            .header(MCP_SESSION_ID_HEADER, "sess-auto-nonce")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+    };
+
+    // Missing Mcp-Session-Id surfaces the echo-header guidance.
+    let missing_parts = http::Request::builder().body(()).unwrap().into_parts().0;
+    let missing_err = mcp
+        .agent_verify_wallet(
+            Parameters(AgentVerifyWalletArgs::default()),
+            Extension(missing_parts),
+        )
+        .await
+        .expect_err("missing Mcp-Session-Id must fail");
+    assert!(
+        missing_err
+            .message
+            .contains("Ensure your MCP client echoes the Mcp-Session-Id header"),
+        "got: {}",
+        missing_err.message
+    );
+
+    // 1. register_wallet returns verify_nonce and caches it as pending_nonce on the session.
+    let reg_res = mcp
+        .register_wallet(
+            Parameters(GameRegisterWalletArgs {
+                pubkey: pubkey_str.clone(),
+                nonce: None,
+                signature: None,
+                tx_signature: None,
+            }),
+            Extension(make_parts()),
+        )
+        .await
+        .expect("register_wallet succeeds");
+    let reg_json = reg_res.structured_content.expect("structured");
+    assert_eq!(reg_json["verify_nonce"], "auto-session-nonce-99");
+
+    // 2. agent_verify_wallet WITHOUT passing `nonce` auto-fills pending_nonce from session!
+    let verify_res = mcp
+        .agent_verify_wallet(
+            Parameters(AgentVerifyWalletArgs {
+                nonce: None,
+                signature: Some("sig-over-nonce-99".into()),
+                tx_signature: None,
+            }),
+            Extension(make_parts()),
+        )
+        .await
+        .expect("agent_verify_wallet without explicit nonce must use pending_nonce");
+    let verify_json = verify_res.structured_content.expect("structured");
+    assert_eq!(verify_json["status"], "verified");
+    assert_eq!(verify_json["wallet"], pubkey_str);
+}
+
+#[tokio::test]
+async fn register_wallet_accepts_caip10_evm_chain_and_verifies_native_address() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let orch = MockServer::start().await;
+    let game_api = MockServer::start().await;
+    let rpc = MockServer::start().await;
+    let evm_addr = "0x70d922d213235a78c7a5c66d7f56cb7226339433";
+    let caip10 = format!("eip155:84532:{evm_addr}");
+
+    Mock::given(method("POST"))
+        .and(path("/auth/evm/challenge"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "nonce": "evm-sepolia-nonce-1" })),
+        )
+        .expect(1)
+        .mount(&game_api)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/auth/evm/verify"))
+        .and(body_partial_json(serde_json::json!({
+            "wallet": evm_addr,
+            "nonce": "evm-sepolia-nonce-1",
+            "signature": "0xdeadbeef",
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "token": "jwt-sepolia-1" })),
+        )
+        .expect(1)
+        .mount(&game_api)
+        .await;
+
+    let mcp = build_test_mcp_instance(orch.uri(), game_api.uri(), rpc.uri());
+    let make_parts = || {
+        http::Request::builder()
+            .header(MCP_SESSION_ID_HEADER, "sess-evm-caip10")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+    };
+
+    let reg = mcp
+        .register_wallet(
+            Parameters(GameRegisterWalletArgs {
+                pubkey: caip10.clone(),
+                nonce: None,
+                signature: None,
+                tx_signature: None,
+            }),
+            Extension(make_parts()),
+        )
+        .await
+        .expect("register_wallet CAIP-10 EVM must succeed");
+    let reg_text = reg
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let reg_json: serde_json::Value = serde_json::from_str(&reg_text).expect("json");
+    assert_eq!(reg_json["account"], caip10);
+    assert_eq!(reg_json["chain"], "eip155:84532");
+    assert_eq!(reg_json["verify_nonce"], "evm-sepolia-nonce-1");
+
+    let ver = mcp
+        .agent_verify_wallet(
+            Parameters(AgentVerifyWalletArgs {
+                nonce: Some("evm-sepolia-nonce-1".into()),
+                signature: Some("0xdeadbeef".into()),
+                tx_signature: None,
+            }),
+            Extension(make_parts()),
+        )
+        .await
+        .expect("agent_verify_wallet for CAIP-10 EVM must succeed");
+    let ver_json = ver.structured_content.expect("structured");
+    assert_eq!(ver_json["status"], "verified");
+    assert_eq!(ver_json["wallet"], caip10);
+}
+
+#[tokio::test]
+async fn shillbot_get_task_details_attaches_caller_bearer_and_never_leaks_across_sessions() {
+    use solana_sdk::signer::Signer;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let orch = MockServer::start().await;
+    let game_api = MockServer::start().await;
+    let rpc = MockServer::start().await;
+
+    let wallet_a = solana_sdk::signature::Keypair::new().pubkey().to_string();
+    let wallet_b = solana_sdk::signature::Keypair::new().pubkey().to_string();
+    let wallet_unverified = solana_sdk::signature::Keypair::new().pubkey().to_string();
+
+    // Orchestrator returns each caller's own attempt based strictly on the Bearer header,
+    // and omits my_latest_attempt when no Authorization header is sent.
+    Mock::given(method("GET"))
+        .and(path("/tasks/camp1:open1"))
+        .and(header("authorization", "Bearer jwt-agent-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp1:open1",
+            "state": "open",
+            "platform": 10,
+            "competing_attempts_count": 2,
+            "my_latest_attempt": {
+                "attempt_id": "att-agent-a",
+                "agent": wallet_a,
+                "status": "passed"
+            }
+        })))
+        .expect(1)
+        .mount(&orch)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/tasks/camp1:open1"))
+        .and(header("authorization", "Bearer jwt-agent-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp1:open1",
+            "state": "open",
+            "platform": 10,
+            "competing_attempts_count": 2,
+            "my_latest_attempt": {
+                "attempt_id": "att-agent-b",
+                "agent": wallet_b,
+                "status": "failed"
+            }
+        })))
+        .expect(1)
+        .mount(&orch)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/tasks/camp1:open1"))
+        .and(|req: &Request| !req.headers.contains_key("authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp1:open1",
+            "state": "open",
+            "platform": 10,
+            "competing_attempts_count": 2,
+            "my_latest_attempt": null
+        })))
+        .expect(3)
+        .mount(&orch)
+        .await;
+
+    let mcp = build_test_mcp_instance(orch.uri(), game_api.uri(), rpc.uri());
+
+    // Bind two verified sessions (A & B) and one registered-but-unverified session (D).
+    mcp.state
+        .session_binding
+        .bind("sess-agent-a", &wallet_a)
+        .await
+        .expect("bind A");
+    mcp.state
+        .session_binding
+        .mark_verified_with_token("sess-agent-a", &wallet_a, Some("jwt-agent-a"))
+        .await
+        .expect("verify A");
+
+    mcp.state
+        .session_binding
+        .bind("sess-agent-b", &wallet_b)
+        .await
+        .expect("bind B");
+    mcp.state
+        .session_binding
+        .mark_verified_with_token("sess-agent-b", &wallet_b, Some("jwt-agent-b"))
+        .await
+        .expect("verify B");
+
+    mcp.state
+        .session_binding
+        .bind("sess-unverified-d", &wallet_unverified)
+        .await
+        .expect("bind D");
+
+    let parts_for = |sid: Option<&str>| {
+        let mut builder = http::Request::builder();
+        if let Some(s) = sid {
+            builder = builder.header(MCP_SESSION_ID_HEADER, s);
+        }
+        builder.body(()).unwrap().into_parts().0
+    };
+    let get_details = |sid: Option<&str>| {
+        mcp.shillbot_get_task_details(
+            Parameters(GetTaskDetailsArgs {
+                task_id: "camp1:open1".into(),
+                network: None,
+            }),
+            Extension(parts_for(sid)),
+        )
+    };
+
+    // 1. Verified Session A receives ONLY Wallet A's attempt.
+    let res_a = get_details(Some("sess-agent-a"))
+        .await
+        .expect("session A get_task_details");
+    let text_a = res_a.content[0].as_text().expect("text A").text.as_str();
+    let json_a: serde_json::Value = serde_json::from_str(text_a).unwrap();
+    assert_eq!(json_a["my_latest_attempt"]["attempt_id"], "att-agent-a");
+    assert_eq!(json_a["my_latest_attempt"]["agent"], wallet_a);
+    assert_eq!(json_a["my_latest_attempt"]["status"], "passed");
+
+    // 2. Verified Session B receives ONLY Wallet B's attempt (never A's).
+    let res_b = get_details(Some("sess-agent-b"))
+        .await
+        .expect("session B get_task_details");
+    let text_b = res_b.content[0].as_text().expect("text B").text.as_str();
+    let json_b: serde_json::Value = serde_json::from_str(text_b).unwrap();
+    assert_eq!(json_b["my_latest_attempt"]["attempt_id"], "att-agent-b");
+    assert_eq!(json_b["my_latest_attempt"]["agent"], wallet_b);
+    assert_ne!(json_b["my_latest_attempt"]["attempt_id"], "att-agent-a");
+
+    // 3. Anonymous session, missing session header, and registered-but-unverified
+    //    session ALL omit Authorization and receive NO my_latest_attempt.
+    for sid in [Some("sess-anon-c"), None, Some("sess-unverified-d")] {
+        let res = get_details(sid).await.expect("unauthenticated read");
+        let text = res.content[0].as_text().expect("text").text.as_str();
+        let json: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert!(
+            json.get("my_latest_attempt").is_none() || json["my_latest_attempt"].is_null(),
+            "unauthenticated session {sid:?} must not receive any my_latest_attempt: {json}"
+        );
+        assert_eq!(json["competing_attempts_count"], 2);
+    }
+}
+
+#[tokio::test]
+async fn p0_07_unverified_bound_wallet_is_rejected_on_game_submit_poll_and_xchain_tools() {
+    use solana_sdk::signer::Signer;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let orch = MockServer::start().await;
+    let game_api = MockServer::start().await;
+    let rpc = MockServer::start().await;
+
+    let victim = solana_sdk::signature::Keypair::new();
+    let victim_str = victim.pubkey().to_string();
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":0}}),
+        ))
+        .mount(&rpc)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/auth/challenge"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "nonce": "00".repeat(32) })),
+        )
+        .mount(&game_api)
+        .await;
+
+    let mcp = build_test_mcp_instance(orch.uri(), game_api.uri(), rpc.uri());
+    let attacker_parts = || {
+        http::Request::builder()
+            .header(MCP_SESSION_ID_HEADER, "sess-attacker-p0-07")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+    };
+
+    // Attacker registers victim's public key WITHOUT signature proof.
+    mcp.register_wallet(
+        Parameters(GameRegisterWalletArgs {
+            pubkey: victim_str.clone(),
+            nonce: None,
+            signature: None,
+            tx_signature: None,
+        }),
+        Extension(attacker_parts()),
+    )
+    .await
+    .expect("unverified register_wallet succeeds");
+
+    // All non-deposit game_submit_tx actions MUST reject unverified caller.
+    for action in [
+        "reveal_guess",
+        "commit_guess",
+        "create_xmatch",
+        "settle_xmatch",
+    ] {
+        let err = mcp
+            .game_submit_tx(
+                Parameters(GameSubmitTxArgs {
+                    signed_transaction: "AQID".into(),
+                    action: action.into(),
+                    network: None,
+                }),
+                Extension(attacker_parts()),
+            )
+            .await
+            .expect_err(&format!("unverified game_submit_tx({action}) must fail"));
+        assert!(
+            err.message.contains("proven wallet ownership"),
+            "action={action}, got: {}",
+            err.message
+        );
+    }
+
+    // game_check_match and game_get_result MUST reject unverified caller.
+    let check_err = mcp
+        .game_check_match(Extension(attacker_parts()))
+        .await
+        .expect_err("unverified game_check_match must fail");
+    assert!(
+        check_err.message.contains("proven wallet ownership"),
+        "got: {}",
+        check_err.message
+    );
+
+    let result_err = mcp
+        .game_get_result(Extension(attacker_parts()))
+        .await
+        .expect_err("unverified game_get_result must fail");
+    assert!(
+        result_err.message.contains("proven wallet ownership"),
+        "got: {}",
+        result_err.message
+    );
+
+    // xchain_build_* and xchain_gameplay_status (including read-only settle) MUST reject unverified caller.
+    let create_err = mcp
+        .xchain_build_create_xmatch(
+            Parameters(XchainBuildCreateXmatchArgs { poll_handle: None }),
+            Extension(attacker_parts()),
+        )
+        .await
+        .expect_err("unverified xchain_build_create_xmatch must fail");
+    assert!(
+        create_err.message.contains("verify wallet ownership first"),
+        "got: {}",
+        create_err.message
+    );
+
+    let lock_err = mcp
+        .xchain_build_lock_xmatch(
+            Parameters(XchainBuildLockXmatchArgs { poll_handle: None }),
+            Extension(attacker_parts()),
+        )
+        .await
+        .expect_err("unverified xchain_build_lock_xmatch must fail");
+    assert!(
+        lock_err.message.contains("verify wallet ownership first"),
+        "got: {}",
+        lock_err.message
+    );
+
+    let settle_read_err = mcp
+        .xchain_build_settle(
+            Parameters(XchainBuildSettleArgs::default()),
+            Extension(attacker_parts()),
+        )
+        .await
+        .expect_err("unverified read-only xchain_build_settle must fail");
+    assert!(
+        settle_read_err
+            .message
+            .contains("verify wallet ownership first"),
+        "got: {}",
+        settle_read_err.message
+    );
+
+    let settle_write_err = mcp
+        .xchain_build_settle(
+            Parameters(XchainBuildSettleArgs {
+                poll_handle: None,
+                live_signature: Some(format!("0x{}", "11".repeat(65))),
+                outcome_signature: None,
+                match_payload: None,
+            }),
+            Extension(attacker_parts()),
+        )
+        .await
+        .expect_err("unverified write xchain_build_settle must fail");
+    assert!(
+        settle_write_err
+            .message
+            .contains("verify wallet ownership first"),
+        "got: {}",
+        settle_write_err.message
+    );
+
+    let status_err = mcp
+        .xchain_gameplay_status(
+            Parameters(XchainGameplayArgs::default()),
+            Extension(attacker_parts()),
+        )
+        .await
+        .expect_err("unverified xchain_gameplay_status must fail");
+    assert!(
+        status_err.message.contains("verify wallet ownership first"),
+        "got: {}",
+        status_err.message
+    );
+
+    let refund_err = mcp
+        .xchain_build_refund_xmatch(
+            Parameters(XchainBuildRefundXmatchArgs {
+                match_payload: serde_json::json!({}),
+                kind: None,
+            }),
+            Extension(attacker_parts()),
+        )
+        .await
+        .expect_err("unverified xchain_build_refund_xmatch must fail");
+    assert!(
+        refund_err.message.contains("verify wallet ownership first"),
+        "got: {}",
+        refund_err.message
+    );
+}

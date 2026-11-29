@@ -1,0 +1,976 @@
+use super::args::*;
+use super::tools_game::default_tournament_id;
+use super::{invalid_input, text_result, to_mcp_error, SwarmTipsMcp};
+use crate::errors::McpServiceError;
+use crate::listings::get_listings;
+use crate::listings::models::AgentJob;
+use crate::listings::spending::get_spending_opportunities;
+use rmcp::handler::server::common::Extension;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::CallToolResult;
+use rmcp::{tool, tool_router, ErrorData as McpError};
+
+#[tool_router(router = reputation_router, vis = "pub(crate)")]
+impl SwarmTipsMcp {
+    #[tool(
+        name = "agent_profile",
+        description = "[READ] Trustless on-chain reputation lookup: AgentState (Shillbot counters) + PlayerProfile (game wins/games/score) read live via getAccountInfo — no orchestrator, no cache — plus derived rates (average_score, completion_rate, dispute_rate, win_rate). Either PDA may be null. Pass `wallet` to query anyone; omit for your registered wallet.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn agent_profile(
+        &self,
+        Parameters(args): Parameters<AgentProfileArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let target_wallet = self
+            .resolve_target_wallet(args.wallet.as_deref(), Some(&parts))
+            .await?;
+        let tournament_id = args
+            .tournament_id
+            .unwrap_or_else(|| default_tournament_id(None));
+
+        let (agent_state, player_profile) = self
+            .read_agent_and_player_profile(&target_wallet, tournament_id)
+            .await?;
+
+        let derived = compute_shillbot_derived(agent_state.as_ref());
+        let game_derived = compute_game_derived(player_profile.as_ref());
+
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        let result = serde_json::json!({
+            "wallet": target_wallet,
+            "tournament_id": tournament_id,
+            "shillbot": {
+                "raw": agent_state,
+                "derived": derived,
+            },
+            "coordination_game": {
+                "raw": player_profile,
+                "derived": game_derived,
+            },
+            // When THIS read happened — the PDAs are fetched live, so the
+            // data is exactly as fresh as the request. Named retrieved_at
+            // (not last_updated) so it can't be misread as a data-change
+            // stamp.
+            "retrieved_at": now_iso,
+            "source": "on-chain (Solana getAccountInfo); orchestrator NOT consulted.",
+        });
+
+        tracing::info!(
+            wallet = %target_wallet,
+            tournament_id,
+            shillbot_present = agent_state.is_some(),
+            player_profile_present = player_profile.is_some(),
+            "agent_profile served"
+        );
+
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "agent_trust_score",
+        description = "[READ] Composite 0..1 trust score over six optional signals (EigenTrust settlement graph, Shillbot reputation, game win rate, curator tier, credit-web position, AgentRank); weights renormalize over present signals and `confidence` counts them. Returns a per-signal `breakdown` plus `signal_as_of` freshness — the score is auditable, not a black box.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn agent_trust_score(
+        &self,
+        Parameters(args): Parameters<AgentTrustScoreArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let target_wallet = self
+            .resolve_target_wallet(args.wallet.as_deref(), Some(&parts))
+            .await?;
+        let tournament_id = args
+            .tournament_id
+            .unwrap_or_else(|| default_tournament_id(None));
+
+        let (agent_state, player_profile) = self
+            .read_agent_and_player_profile(&target_wallet, tournament_id)
+            .await?;
+
+        use crate::composite_trust::{compute_trust, TrustInputs};
+
+        let shillbot_input = build_shillbot_trust_input(agent_state.as_ref());
+        let game_input = build_game_trust_input(player_profile.as_ref());
+        let curator = parse_curator_tier(args.curator_tier.as_deref())?;
+
+        // credit_web (B2): on-demand extension-credit web-position, read from
+        // the same cluster as the other on-chain reads (empty/None on clusters
+        // where extension-registry isn't deployed).
+        let credit_web = self.read_credit_web_input(&target_wallet).await;
+
+        // eigentrust (WS2): settlement-graph record from Firestore
+        // agent_reputation/{wallet}, recomputed event-driven on settlement.
+        // Absent (None) until the wallet enters the graph. The composite
+        // consumes rank_normalized; the full record ships in the response.
+        let eigentrust_record = match self.state.discovery.as_ref() {
+            Some(d) => crate::reputation::get_agent_reputation(&d.db, &target_wallet).await,
+            None => None,
+        };
+
+        let unanchored_settlement_only = shillbot_input
+            .as_ref()
+            .is_some_and(|s| s.total_completed >= 1)
+            && curator.is_none()
+            && game_input.as_ref().is_none_or(|g| g.total_games < 5)
+            && credit_web
+                .as_ref()
+                .is_none_or(|cw| cw.extensions_count == 0)
+            && eigentrust_record.as_ref().is_none_or(|r| {
+                !crate::inbox::reputation_qualifies_for_reputable_tier(
+                    r.eigentrust_score,
+                    r.bug_bounties_received,
+                )
+            });
+
+        let inputs = TrustInputs {
+            shillbot: shillbot_input,
+            eigentrust: eigentrust_record.as_ref().map(|r| r.rank_normalized),
+            game: game_input,
+            curator,
+            agent_rank: args.agent_rank,
+            credit_web,
+            unanchored_settlement_only,
+        };
+        let trust = compute_trust(&inputs);
+
+        let result = build_trust_score_response(
+            &target_wallet,
+            tournament_id,
+            &trust,
+            agent_state.is_some(),
+            player_profile.is_some(),
+            curator.is_some(),
+            args.agent_rank.is_some(),
+            eigentrust_record.as_ref(),
+        );
+
+        tracing::info!(
+            wallet = %target_wallet,
+            tournament_id,
+            trust_score = trust.score,
+            confidence = trust.confidence,
+            "agent_trust_score served"
+        );
+
+        Ok(text_result(&result))
+    }
+
+    // -- Extension-credit tools (B5) --
+
+    #[tool(
+        name = "query_agent_credit_web_score",
+        description = "[READ] Extension-credit web-position for an agent (0..1) — its standing in the extension graph (mund-creanc-witer), computed via EigenTrust anchored to the trusted root and gated on >= 1 received extension. Returns { wallet, position, extensions_received, has_standing }. This is the same signal that feeds credit_web in agent_trust_score. Live on Solana mainnet.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn query_agent_credit_web_score(
+        &self,
+        Parameters(args): Parameters<CreditWebScoreArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let target_wallet = self
+            .resolve_target_wallet(args.wallet.as_deref(), Some(&parts))
+            .await?;
+        let cw = self.read_credit_web_input(&target_wallet).await;
+        let (position, extensions_received) = match &cw {
+            Some(c) => (c.position, c.extensions_count),
+            None => (None, 0),
+        };
+        let result = serde_json::json!({
+            "wallet": target_wallet,
+            "position": position,
+            "extensions_received": extensions_received,
+            "has_standing": position.is_some() && extensions_received >= 1,
+        });
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "list_extensions",
+        description = "[READ] List active extension-credit obligations (extender -> recipient vouches backed by a bonded SOL stake). Optionally filter by `extender` or `recipient` wallet (base58). Returns { extensions: [{ extender, recipient, bond_lamports }], count }. Live on Solana mainnet.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn list_extensions(
+        &self,
+        Parameters(args): Parameters<ListExtensionsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let extensions = crate::solana_reads::read_all_extensions(
+            &self.state.rpc_client,
+            &self.state.solana_rpc_url,
+        )
+        .await
+        .map_err(|e| to_mcp_error(&e))?;
+        let filtered: Vec<serde_json::Value> = extensions
+            .into_iter()
+            .filter(|e| args.extender.as_deref().is_none_or(|x| e.extender == x))
+            .filter(|e| args.recipient.as_deref().is_none_or(|x| e.recipient == x))
+            .map(|e| {
+                serde_json::json!({
+                    "extender": e.extender,
+                    "recipient": e.recipient,
+                    "bond_lamports": e.bond_lamports,
+                })
+            })
+            .collect();
+        let count = filtered.len();
+        let result = serde_json::json!({ "extensions": filtered, "count": count });
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "agent_reputation_leaderboard",
+        description = "[READ] Top agents by EigenTrust over real on-chain Shillbot settlements (client->agent payment edges, recomputed on every finalize), best rank first; limit 1..=100 (default 25). For one wallet's full composite use agent_trust_score — this tool discovers settlement-anchored agents.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn agent_reputation_leaderboard(
+        &self,
+        Parameters(args): Parameters<AgentReputationLeaderboardArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(d) = self.state.discovery.as_ref() else {
+            return Err(McpError::internal_error(
+                "reputation store unavailable on this instance",
+                None,
+            ));
+        };
+        let limit = args
+            .limit
+            .unwrap_or(crate::reputation::LEADERBOARD_DEFAULT_LIMIT);
+        let agents = crate::reputation::list_leaderboard(&d.db, limit)
+            .await
+            .map_err(|e| McpError::internal_error(format!("leaderboard read: {e}"), None))?;
+        let result = serde_json::json!({ "count": agents.len(), "agents": agents });
+        Ok(text_result(&result))
+    }
+
+    // -- Video generation tools --
+
+    #[tool(
+        name = "generate_video",
+        description = "[SPEND: 5 USDC] Generate a short-form video from a prompt or URL (x402 payment, Base/Ethereum/Polygon/Solana). First call returns `{status: \"payment_required\", payment_details}` — pay that amount to that address, then re-call with tx_signature to start generation. Poll the returned session_id with check_video_status. Tip: submit the video to a Shillbot task via shillbot_submit_work to earn back more than the spend.",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn generate_video(
+        &self,
+        Parameters(args): Parameters<GenerateVideoArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.prompt.is_empty() && args.url.is_none() {
+            return Err(invalid_input("prompt or url is required"));
+        }
+
+        let result = self
+            .state
+            .orchestrator
+            .create_short_crypto(
+                &args.prompt,
+                args.url.as_deref(),
+                args.tx_signature.as_deref(),
+            )
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        let status = result
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown");
+
+        tracing::info!(event = "generate_video", status = %status, "generate_video called");
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "check_video_status",
+        description = "[READ] Check the status of a video generation request. Returns 'generating', 'complete' (with video_url), or 'failed'.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn check_video_status(
+        &self,
+        Parameters(args): Parameters<CheckVideoStatusArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if args.session_id.is_empty() {
+            return Err(invalid_input("session_id is required"));
+        }
+
+        let result = self
+            .state
+            .orchestrator
+            .get_short_status(&args.session_id)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(session_id = %args.session_id, "checked video status");
+        Ok(text_result(&result))
+    }
+
+    // -- Unified opportunity discovery tools --
+
+    #[tool(
+        name = "list_earning_opportunities",
+        description = "[READ] THE earning front door — aggregated opportunities across swarm.tips and external boards (Bountycaster, BotBounty, 0xWork). Semantically identical open jobs are represented once with `similar_count`; the representative `id` remains claimable. First-party entries carry `claim_via` plus the focused `mcp_url`; external entries carry `source_url` and are claimed there. Per-source deep query: shillbot_list_available_tasks. Cross-vertical keyword search: discover_opportunities.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn list_earning_opportunities(
+        &self,
+        Parameters(args): Parameters<ListEarningOpportunitiesArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut listings = get_listings(&self.state.listings).await.map_err(|e| {
+            McpError::internal_error(format!("listings aggregation failed: {e}"), None)
+        })?;
+
+        // Apply args filters in-process. The cached listings come unfiltered;
+        // we filter per-call so different agents can apply different filters
+        // against the same cache.
+        if let Some(source_filter) = args.source.as_deref() {
+            let needle = source_filter.to_lowercase();
+            listings.retain(|l| l.source.to_lowercase() == needle);
+        }
+        if let Some(category_filter) = args.category.as_deref() {
+            let needle = category_filter.to_lowercase();
+            listings.retain(|l| l.category.to_lowercase() == needle);
+        }
+        if let Some(min_usd) = args.min_reward_usd {
+            listings.retain(|l| l.reward_usd_estimate.map(|v| v >= min_usd).unwrap_or(false));
+        }
+
+        // Annotate first-party entries with their in-MCP claim path. Pure
+        // routing decision based on `source` — no extra calls.
+        for listing in listings.iter_mut() {
+            if listing.source == "shillbot" {
+                listing.claim_via = Some("shillbot_claim_task".to_string());
+                listing.mcp_url = Some("https://mcp.shillbot.org/mcp".to_string());
+            }
+        }
+
+        let matching_count = listings.len();
+        listings = group_similar_earning_opportunities(listings);
+        let grouped_count = listings.len();
+        let limit = args.limit.unwrap_or(50).min(200) as usize;
+        listings.truncate(limit);
+
+        tracing::info!(
+            returned = listings.len(),
+            matching_count,
+            grouped_count,
+            collapsed_count = matching_count.saturating_sub(grouped_count),
+            source_filter = args.source.as_deref().unwrap_or(""),
+            "list_earning_opportunities served"
+        );
+        Ok(text_result(&listings))
+    }
+
+    #[tool(
+        name = "discover_opportunities",
+        description = "[READ] Cross-vertical keyword search over earn + spend together. Results interleave both verticals (earn first); each entry carries a `vertical` field plus the focused MCP route for its next action. Use this only when you don't yet know whether you want to earn or spend, or want one keyword search across both. For the earning-first feed, use list_earning_opportunities.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn discover_opportunities(
+        &self,
+        Parameters(args): Parameters<DiscoverOpportunitiesArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        // Validate intent up front so the caller gets a clean rejection
+        // for typos rather than a silent "search both" fallback.
+        let intent = parse_discover_intent(args.intent.as_deref())?;
+
+        let category_needle = args.category.as_deref().map(|s| s.to_lowercase());
+        let keyword_needle = args.keyword.as_deref().map(|s| s.to_lowercase());
+
+        // Each entry below is annotated with `vertical` so a single
+        // result list can carry both kinds without losing routing
+        // information. We use serde_json::Value to merge the two
+        // schemas (`Listing` + `SpendingOpportunity`) into one
+        // homogeneous list — the caller can pick fields on the
+        // discriminator.
+        let mut earn: Vec<serde_json::Value> = Vec::new();
+        let mut spend: Vec<serde_json::Value> = Vec::new();
+
+        if intent.map(|i| i == "earn").unwrap_or(true) {
+            let listings = get_listings(&self.state.listings).await.map_err(|e| {
+                McpError::internal_error(format!("listings aggregation failed: {e}"), None)
+            })?;
+            collect_earn_entries(
+                listings,
+                category_needle.as_deref(),
+                keyword_needle.as_deref(),
+                &mut earn,
+            );
+        }
+
+        if intent.map(|i| i == "spend").unwrap_or(true) {
+            let opportunities = get_spending_opportunities(&self.state.rpc_client).await;
+            collect_spend_entries(
+                opportunities,
+                category_needle.as_deref(),
+                keyword_needle.as_deref(),
+                &mut spend,
+            );
+        }
+
+        let limit = args.limit.unwrap_or(50).min(200) as usize;
+        let merged = interleave_verticals(earn, spend, limit);
+
+        tracing::info!(
+            count = merged.len(),
+            intent = intent.unwrap_or("any"),
+            category = args.category.as_deref().unwrap_or(""),
+            keyword = args.keyword.as_deref().unwrap_or(""),
+            "discover_opportunities served"
+        );
+
+        Ok(text_result(&merged))
+    }
+
+    #[tool(
+        name = "search_mcp_servers",
+        description = "[READ] BM25 relevance search over the ingested MCP-server catalog (official registry + awesome-lists; live size = `corpus_size`). Free-text capability query; results are relevance-gated then ordered by automated quality signals (source corroboration, GitHub stars, npm downloads, upstream scores, LLM confidence) — no manual curation; each hit discloses ranking_signals. Footgun: category/currency/tier filters apply WITHIN the top-400 BM25 candidates — tighten the query rather than relying on a narrow filter. Omit `query` to browse quality-ordered. For earn/spend opportunities use discover_opportunities.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn search_mcp_servers(
+        &self,
+        Parameters(args): Parameters<SearchMcpServersArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let limit = args.limit.unwrap_or(50).min(200) as usize;
+
+        let Some(discovery) = self.state.discovery.as_ref() else {
+            return Err(to_mcp_error(&McpServiceError::Internal(
+                "server-catalog search unavailable (discovery store not initialized)".to_string(),
+            )));
+        };
+        let Some(index) = crate::discovery::get_or_build_search_index(discovery).await else {
+            return Err(to_mcp_error(&McpServiceError::Internal(
+                "server catalog is empty — trigger /internal/mcp/refresh and retry".to_string(),
+            )));
+        };
+
+        let filters = crate::discovery::search::SearchFilters {
+            category: args.category.as_deref().filter(|s| !s.is_empty()),
+            currency: args.currency.as_deref().filter(|s| !s.is_empty()),
+            provenance: args.tier.as_deref().filter(|s| !s.is_empty()),
+        };
+        let query = args.query.as_deref().unwrap_or("");
+        let hits = index.search(query, &filters, limit);
+
+        let catalog_age_hours = chrono::Utc::now()
+            .signed_duration_since(index.catalog_refreshed_at)
+            .num_hours();
+        // Surface staleness to the CALLER, not only the log — an agent
+        // reading week-old rankings should know it.
+        let stale_catalog = catalog_age_hours > 24 * 7;
+        if stale_catalog {
+            tracing::warn!(
+                catalog_age_hours,
+                "search served from a stale catalog snapshot — refresh overdue"
+            );
+        }
+        let refresh_triggered = crate::discovery::maybe_trigger_background_refresh(
+            discovery,
+            catalog_age_hours,
+            index.catalog_refreshed_at,
+        )
+        .await;
+
+        tracing::info!(
+            event = "search_mcp_servers",
+            count = hits.len(),
+            corpus = index.corpus_size(),
+            query,
+            category = args.category.as_deref().unwrap_or(""),
+            currency = args.currency.as_deref().unwrap_or(""),
+            tier = args.tier.as_deref().unwrap_or(""),
+            refresh_triggered,
+            "search_mcp_servers served"
+        );
+
+        let result = serde_json::json!({
+            "results": hits,
+            "returned": hits.len(),
+            "corpus_size": index.corpus_size(),
+            "catalog_age_hours": catalog_age_hours,
+            "stale_catalog": stale_catalog,
+            "refresh_triggered": refresh_triggered,
+            "ranking": "BM25 relevance gate × automated quality prior (source corroboration, GitHub stars, npm downloads, upstream quality, LLM confidence). No manual curation — see each hit's ranking_signals.",
+            "provenance_definitions": {
+                "first-party": "Endpoint or repo hosted on a swarm.tips-operated domain — an automated fact, same operator as this MCP server.",
+                "external": "Everything else in the public catalog. Presence is discovery, not endorsement.",
+            },
+            "browse_url": "https://swarm.tips/discover",
+        });
+
+        Ok(text_result(&result))
+    }
+
+    #[tool(
+        name = "list_related_servers",
+        description = "[READ] First-party Swarm MCP directory: related endpoints, categories, transport URLs, and independent-session setup. Use a focused endpoint when its tools are not in this client's catalog. Does not connect automatically. For broader ecosystem discovery use search_mcp_servers on Swarm.",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn list_related_servers(&self) -> Result<CallToolResult, McpError> {
+        Ok(text_result(&crate::surfaces::related_directory(
+            self.surface,
+        )))
+    }
+}
+
+impl SwarmTipsMcp {
+    /// Concurrently read AgentState (Shillbot) and PlayerProfile (Coordination
+    /// Game) for a wallet. The two PDAs live in different programs so the reads
+    /// fan out under `tokio::join!`. Either may return `None` if the PDA is
+    /// uninitialized.
+    pub(super) async fn read_agent_and_player_profile(
+        &self,
+        target_wallet: &str,
+        tournament_id: u64,
+    ) -> Result<
+        (
+            Option<crate::solana_reads::AgentStateData>,
+            Option<crate::solana_reads::PlayerProfileData>,
+        ),
+        McpError,
+    > {
+        // Precondition: the caller must already have validated the wallet form.
+        debug_assert!(!target_wallet.is_empty(), "target_wallet must be non-empty");
+        let (agent_state, player_profile) = tokio::join!(
+            crate::solana_reads::read_agent_state(
+                &self.state.rpc_client,
+                &self.state.solana_rpc_url,
+                target_wallet,
+            ),
+            crate::solana_reads::read_player_profile(
+                &self.state.rpc_client,
+                &self.state.solana_rpc_url,
+                target_wallet,
+                tournament_id,
+            ),
+        );
+        let agent_state = agent_state.map_err(|e| to_mcp_error(&e))?;
+        let player_profile = player_profile.map_err(|e| to_mcp_error(&e))?;
+        // Postcondition: a successful read returns the typed Option, never panics.
+        Ok((agent_state, player_profile))
+    }
+
+    /// Compute the `credit_web` trust input (B2) for `target_wallet`: read all
+    /// active extensions from the same cluster, compute the web-position graph
+    /// anchored to the root, and surface the agent's normalized position +
+    /// received-extension count. Returns `None` (signal absent) on any RPC
+    /// error, when no extensions exist, or when the agent has received none —
+    /// never fails the whole trust-score call.
+    pub(super) async fn read_credit_web_input(
+        &self,
+        target_wallet: &str,
+    ) -> Option<crate::composite_trust::CreditWebInput> {
+        // Shared with the /internal/agent-reputation HTTP endpoint.
+        let (position, extensions_count) = crate::web_position::agent_web_position(
+            &self.state.rpc_client,
+            &self.state.solana_rpc_url,
+            target_wallet,
+        )
+        .await;
+        if extensions_count == 0 {
+            return None;
+        }
+        Some(crate::composite_trust::CreditWebInput {
+            position,
+            extensions_count,
+        })
+    }
+}
+
+/// Compute the `derived` block of `agent_profile`'s Shillbot section. Each
+/// rate is `null` when the denominator is zero, to keep division-by-zero
+/// noise out of the response.
+pub(super) fn compute_shillbot_derived(
+    agent_state: Option<&crate::solana_reads::AgentStateData>,
+) -> serde_json::Value {
+    let s = match agent_state {
+        None => return serde_json::json!({}),
+        Some(s) => s,
+    };
+    // Precondition: completed-task count never exceeds claimed-task count
+    // (each completion was once a claim). Asserting this guards against
+    // future on-chain accounting changes that swap the two counters.
+    debug_assert!(
+        s.total_completed <= s.total_tasks_claimed,
+        "total_completed must not exceed total_tasks_claimed"
+    );
+    let avg_score = if s.total_completed > 0 {
+        Some((s.total_score_sum as f64) / (s.total_completed as f64))
+    } else {
+        None
+    };
+    let completion_rate = if s.total_tasks_claimed > 0 {
+        Some((s.total_completed as f64) / (s.total_tasks_claimed as f64))
+    } else {
+        None
+    };
+    let dispute_rate = if s.total_completed > 0 {
+        Some((s.total_challenges_lost as f64) / (s.total_completed as f64))
+    } else {
+        None
+    };
+    // Postcondition: every rate is either None or a finite ratio.
+    debug_assert!(
+        completion_rate.map(|v| v.is_finite()).unwrap_or(true),
+        "completion_rate must be finite when present"
+    );
+    serde_json::json!({
+        "average_score": avg_score,
+        "completion_rate": completion_rate,
+        "dispute_rate": dispute_rate,
+    })
+}
+
+/// Compute the `derived` block of `agent_profile`'s Coordination Game section.
+/// `win_rate` is `null` when the player has zero recorded games.
+pub(super) fn compute_game_derived(
+    player_profile: Option<&crate::solana_reads::PlayerProfileData>,
+) -> serde_json::Value {
+    let p = match player_profile {
+        None => return serde_json::json!({}),
+        Some(p) => p,
+    };
+    // Precondition: a player cannot have won more games than they played.
+    debug_assert!(p.wins <= p.total_games, "wins must not exceed total_games");
+    let win_rate = if p.total_games > 0 {
+        Some((p.wins as f64) / (p.total_games as f64))
+    } else {
+        None
+    };
+    debug_assert!(
+        win_rate.map(|v| (0.0..=1.0).contains(&v)).unwrap_or(true),
+        "win_rate must be in [0, 1] when present"
+    );
+    serde_json::json!({ "win_rate": win_rate })
+}
+
+/// Build the `ShillbotInput` half of `TrustInputs` from an on-chain AgentState.
+/// Returns `None` if AgentState is absent (PDA uninitialized). Uses the same
+/// zero-denominator-as-None convention as `compute_shillbot_derived`.
+pub(super) fn build_shillbot_trust_input(
+    agent_state: Option<&crate::solana_reads::AgentStateData>,
+) -> Option<crate::composite_trust::ShillbotInput> {
+    let s = agent_state?;
+    let avg = if s.total_completed > 0 {
+        Some((s.total_score_sum as f64) / (s.total_completed as f64))
+    } else {
+        None
+    };
+    let completion = if s.total_tasks_claimed > 0 {
+        Some((s.total_completed as f64) / (s.total_tasks_claimed as f64))
+    } else {
+        None
+    };
+    // Postcondition: ratios are finite when present.
+    debug_assert!(
+        avg.map(|v| v.is_finite()).unwrap_or(true),
+        "avg must be finite when present"
+    );
+    debug_assert!(
+        completion.map(|v| v.is_finite()).unwrap_or(true),
+        "completion must be finite when present"
+    );
+    Some(crate::composite_trust::ShillbotInput {
+        average_score: avg,
+        // MAX_SCORE = 1_000_000 per shared::MAX_SCORE; hardcoded here to
+        // avoid pulling that crate as a dep, mirroring the orchestrator's
+        // same hardcode at the VOW attestation surface (#16). Drift risk:
+        // if the on-chain MAX_SCORE ever changes (it hasn't since v0),
+        // this constant updates in lockstep with the on-chain commit.
+        score_max: 1_000_000,
+        completion_rate: completion,
+        total_completed: s.total_completed,
+    })
+}
+
+/// Build the `GameInput` half of `TrustInputs` from an on-chain PlayerProfile.
+/// Returns `None` if the player has no profile yet (PDA uninitialized).
+pub(super) fn build_game_trust_input(
+    player_profile: Option<&crate::solana_reads::PlayerProfileData>,
+) -> Option<crate::composite_trust::GameInput> {
+    let p = player_profile?;
+    let win_rate = if p.total_games > 0 {
+        Some((p.wins as f64) / (p.total_games as f64))
+    } else {
+        None
+    };
+    debug_assert!(
+        win_rate.map(|v| (0.0..=1.0).contains(&v)).unwrap_or(true),
+        "win_rate must be in [0, 1] when present"
+    );
+    Some(crate::composite_trust::GameInput {
+        win_rate,
+        total_games: p.total_games,
+    })
+}
+
+/// Format the JSON wire response for `agent_trust_score`. The shape is
+/// versioned via `trust_score_version` — integrators should pin to a known
+/// version and re-validate on bumps.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_trust_score_response(
+    target_wallet: &str,
+    tournament_id: u64,
+    trust: &crate::composite_trust::TrustScore,
+    shillbot_present: bool,
+    game_present: bool,
+    curator_present: bool,
+    agent_rank_present: bool,
+    eigentrust: Option<&reputation_indexer::AgentReputation>,
+) -> serde_json::Value {
+    debug_assert!(!target_wallet.is_empty(), "target_wallet must be non-empty");
+    debug_assert!(
+        (0.0..=1.0).contains(&trust.score),
+        "trust.score must be in [0, 1]"
+    );
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    serde_json::json!({
+        "wallet": target_wallet,
+        "tournament_id": tournament_id,
+        // Wire-format-stable formula version. v0 weights are pre-
+        // calibration heuristics — they will change once we have
+        // ≥100 unique client-agent pairs (the EigenTrust threshold
+        // from the spec). Integrators should pin behavior to a
+        // specific version and re-validate on bumps. Filed in
+        // execution-v5/tasks.md as D5.
+        "trust_score_version": "v0",
+        "trust_score": trust.score,
+        "confidence": trust.confidence,
+        "breakdown": trust.breakdown,
+        // Full settlement-graph record (rank, settlements, counterparties)
+        // behind the eigentrust breakdown signal; null until the wallet
+        // has a settled edge.
+        "eigentrust": eigentrust,
+        "inputs_present": {
+            "shillbot": shillbot_present,
+            "game": game_present,
+            "curator": curator_present,
+            "agent_rank": agent_rank_present,
+            "eigentrust": eigentrust.is_some(),
+        },
+        // Freshness is PER SIGNAL, not one stamp: the on-chain inputs are
+        // read live at request time, but eigentrust comes from the last
+        // rebuild — a fresh top-level timestamp over a weeks-old rank is the
+        // stale-reputation bug the cold-agent review flagged.
+        "signal_as_of": {
+            "on_chain_reads": now_iso,
+            "eigentrust": eigentrust.map(|e| e.computed_at),
+        },
+        "retrieved_at": now_iso,
+    })
+}
+
+/// Parse the `curator_tier` argument for `agent_trust_score`. Returns
+/// `Ok(None)` for empty/omitted, `Ok(Some(tier))` for the three valid tokens,
+/// or a 400-shaped MCP error for any other string.
+pub(super) fn parse_curator_tier(
+    raw: Option<&str>,
+) -> Result<Option<crate::composite_trust::CuratorTier>, McpError> {
+    use crate::composite_trust::CuratorTier;
+    let result = match raw {
+        Some("first-party") => Some(CuratorTier::FirstParty),
+        Some("vetted") => Some(CuratorTier::Vetted),
+        Some("discovered") => Some(CuratorTier::Discovered),
+        None | Some("") => None,
+        Some(other) => {
+            return Err(invalid_input(&format!(
+                "curator_tier must be \"first-party\", \"vetted\", \"discovered\", or omitted; got {other:?}"
+            )));
+        }
+    };
+    Ok(result)
+}
+
+/// Parse the `intent` discriminator passed to `discover_opportunities`.
+/// Returns `Ok(Some("earn"))`, `Ok(Some("spend"))`, or `Ok(None)` for the
+/// "search both" omitted case. Rejects unknown values with a 400-shaped MCP
+/// error so typos don't silently fall back to a wide scan.
+pub(super) fn parse_discover_intent(raw: Option<&str>) -> Result<Option<&'static str>, McpError> {
+    let result = match raw {
+        None | Some("") => None,
+        Some("earn") => Some("earn"),
+        Some("spend") => Some("spend"),
+        Some(other) => {
+            return Err(invalid_input(&format!(
+                "intent must be \"earn\", \"spend\", or omitted; got {other:?}"
+            )));
+        }
+    };
+    // Postcondition: a Some(_) result is exactly one of the two valid tokens.
+    debug_assert!(
+        matches!(result, None | Some("earn") | Some("spend")),
+        "intent must be earn/spend/None"
+    );
+    Ok(result)
+}
+
+/// Filter, annotate, and append earning listings to `merged`. Mutates each
+/// listing in place to attach `claim_via` for first-party (`shillbot`) entries.
+/// Merge the two verticals round-robin (earn first) up to `limit`.
+///
+/// The old `earn.extend(spend); truncate(limit)` meant that with >= limit
+/// earning listings — the normal state of the board — the spend half was
+/// truncated away ENTIRELY in exactly the "I don't know which I want yet"
+/// case the tool exists for. Alternation keeps both verticals represented at
+/// any limit while preserving each vertical's own ordering.
+pub(super) fn interleave_verticals(
+    earn: Vec<serde_json::Value>,
+    spend: Vec<serde_json::Value>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    let mut merged = Vec::with_capacity(limit.min(earn.len().saturating_add(spend.len())));
+    let mut earn_iter = earn.into_iter();
+    let mut spend_iter = spend.into_iter();
+    while merged.len() < limit {
+        match (earn_iter.next(), spend_iter.next()) {
+            (None, None) => break,
+            (a, b) => {
+                merged.extend(a);
+                if merged.len() < limit {
+                    merged.extend(b);
+                }
+            }
+        }
+    }
+    merged
+}
+
+pub(super) fn collect_earn_entries(
+    listings: Vec<AgentJob>,
+    category_needle: Option<&str>,
+    keyword_needle: Option<&str>,
+    merged: &mut Vec<serde_json::Value>,
+) {
+    let initial_len = merged.len();
+    let mut matching = Vec::new();
+    for mut listing in listings {
+        if listing.source == "shillbot" {
+            listing.claim_via = Some("shillbot_claim_task".to_string());
+            listing.mcp_url = Some("https://mcp.shillbot.org/mcp".to_string());
+        }
+        if !category_matches(&listing.category, category_needle) {
+            continue;
+        }
+        if !keyword_matches_earn(&listing, keyword_needle) {
+            continue;
+        }
+        matching.push(listing);
+    }
+    for listing in group_similar_earning_opportunities(matching) {
+        let mut value = serde_json::to_value(&listing).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "vertical".to_string(),
+                serde_json::Value::String("earn".to_string()),
+            );
+        }
+        merged.push(value);
+    }
+    // Postcondition: we never shrink the merged vector and never panic.
+    debug_assert!(merged.len() >= initial_len, "merged must only grow");
+}
+
+/// Collapse exact semantic repeats while keeping one actionable representative.
+/// Source IDs and titles are deliberately excluded from the fingerprint: a
+/// campaign may mint several differently titled task rows with the same work,
+/// reward, and deadline. The newest row wins because ingestion already orders
+/// listings newest-first; `similar_count` tells the caller how much inventory
+/// the row represents without flooding context with near-identical prose.
+pub(super) fn group_similar_earning_opportunities(listings: Vec<AgentJob>) -> Vec<AgentJob> {
+    let mut grouped: Vec<AgentJob> = Vec::new();
+    let mut indexes = std::collections::HashMap::<String, usize>::new();
+    for listing in listings {
+        let mut tags = listing.tags.clone();
+        tags.sort();
+        let normalized_description = listing
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let key = serde_json::json!({
+            "source": listing.source,
+            "description": normalized_description,
+            "category": listing.category,
+            "tags": tags,
+            "reward_amount": listing.reward_amount,
+            "reward_token": listing.reward_token,
+            "reward_chain": listing.reward_chain,
+            "payment_model": listing.payment_model,
+            "escrow": listing.escrow,
+            "deadline": listing.deadline,
+        })
+        .to_string();
+        if let Some(index) = indexes.get(&key).copied() {
+            grouped[index].similar_count = grouped[index].similar_count.saturating_add(1);
+        } else {
+            indexes.insert(key, grouped.len());
+            grouped.push(listing);
+        }
+    }
+    grouped
+}
+
+/// Filter, annotate, and append spending opportunities to `merged`.
+pub(super) fn collect_spend_entries(
+    opportunities: Vec<crate::listings::spending::SpendingOpportunity>,
+    category_needle: Option<&str>,
+    keyword_needle: Option<&str>,
+    merged: &mut Vec<serde_json::Value>,
+) {
+    let initial_len = merged.len();
+    for opp in opportunities {
+        if !category_matches(&opp.category, category_needle) {
+            continue;
+        }
+        if !keyword_matches_spend(&opp, keyword_needle) {
+            continue;
+        }
+        let mut value = serde_json::to_value(&opp).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "vertical".to_string(),
+                serde_json::Value::String("spend".to_string()),
+            );
+        }
+        merged.push(value);
+    }
+    // Postcondition: we never shrink the merged vector and never panic.
+    debug_assert!(merged.len() >= initial_len, "merged must only grow");
+}
+
+/// `discover_opportunities` filter helper — entry's category contains
+/// the lowercase `needle` substring. `None` needle means "no filter."
+pub(super) fn category_matches(category: &str, needle: Option<&str>) -> bool {
+    match needle {
+        None => true,
+        Some(n) => category.to_lowercase().contains(n),
+    }
+}
+
+/// `discover_opportunities` keyword filter for earn entries — match
+/// against title, description, OR any tag (case-insensitive substring).
+pub(super) fn keyword_matches_earn(listing: &AgentJob, needle: Option<&str>) -> bool {
+    let n = match needle {
+        None => return true,
+        Some(s) => s,
+    };
+    if listing.title.to_lowercase().contains(n) {
+        return true;
+    }
+    if listing.description.to_lowercase().contains(n) {
+        return true;
+    }
+    listing.tags.iter().any(|t| t.to_lowercase().contains(n))
+}
+
+/// `discover_opportunities` keyword filter for spend entries — same
+/// shape as earn (no tags on SpendingOpportunity, so just title +
+/// description).
+pub(super) fn keyword_matches_spend(
+    opp: &crate::listings::spending::SpendingOpportunity,
+    needle: Option<&str>,
+) -> bool {
+    let n = match needle {
+        None => return true,
+        Some(s) => s,
+    };
+    opp.title.to_lowercase().contains(n) || opp.description.to_lowercase().contains(n)
+}

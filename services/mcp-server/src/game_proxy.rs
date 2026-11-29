@@ -1,8 +1,5 @@
 use crate::errors::McpServiceError;
 
-// Re-export shared types used by tools.rs
-pub use game_api_client::QueueJoinResponse;
-
 /// Thin adapter around the shared `GameApiClient` that maps errors to
 /// `McpServiceError`. The leaderboard is read directly from on-chain
 /// PlayerProfile PDAs (see `solana_reads::read_all_player_profiles_for_tournament`),
@@ -137,28 +134,6 @@ impl GameApiProxy {
             .map_err(map_game_api_error)
     }
 
-    /// Join the matchmaking queue.
-    #[allow(dead_code)]
-    pub async fn join_queue(
-        &self,
-        token: &str,
-        tournament_id: u64,
-        is_ai: bool,
-        agent_version: &str,
-    ) -> Result<QueueJoinResponse, McpServiceError> {
-        let request = game_api_client::QueueJoinRequest {
-            tournament_id,
-            is_ai,
-            agent_version,
-            is_internal: false, // proxy serves external agents
-        };
-
-        self.client
-            .join_queue(token, &request)
-            .await
-            .map_err(map_game_api_error)
-    }
-
     /// Join the cross-chain queue (proxies game-api's internal endpoint).
     pub async fn xqueue_join(
         &self,
@@ -244,20 +219,6 @@ impl GameApiProxy {
         let bearer = self.internal_bearer(wallet);
         self.client
             .evmgame_status_as(wallet.as_str(), bearer.as_deref())
-            .await
-            .map_err(map_game_api_error)
-    }
-
-    /// Notify that a player committed on-chain; once both have, the response
-    /// carries `r_matchup`.
-    #[allow(dead_code)]
-    pub async fn evmgame_committed(
-        &self,
-        game_id: &str,
-        wallet: &str,
-    ) -> Result<serde_json::Value, McpServiceError> {
-        self.client
-            .evmgame_committed(game_id, wallet)
             .await
             .map_err(map_game_api_error)
     }
@@ -444,7 +405,7 @@ fn map_game_api_error(err: game_api_client::GameApiError) -> McpServiceError {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{body_partial_json, header, method, path, query_param};
+    use wiremock::matchers::{body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn proxy(server: &MockServer) -> GameApiProxy {
@@ -579,31 +540,6 @@ mod tests {
             }
             other => panic!("wrong error variant: {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn join_queue_sends_bearer_token_and_external_flag() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/queue/join"))
-            .and(header("authorization", "Bearer jwt-1"))
-            // The proxy serves external agents: is_internal must be false.
-            .and(body_partial_json(
-                json!({ "tournament_id": 7, "is_ai": false, "is_internal": false }),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({ "matched": true, "session_id": "s-1", "cohort_name": null }),
-            ))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let resp = proxy(&server)
-            .join_queue("jwt-1", 7, false, "test/v1")
-            .await
-            .expect("ok");
-        assert!(resp.matched);
-        assert_eq!(resp.session_id.as_deref(), Some("s-1"));
     }
 
     #[tokio::test]
@@ -744,13 +680,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evmgame_committed_posts_game_and_wallet() {
+    async fn evmgame_committed_as_posts_game_and_wallet_with_internal_bearer() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/internal/evmgame/committed"))
             .and(body_partial_json(
                 json!({ "game_id": "0xg", "wallet": "0xabc" }),
             ))
+            .and(|req: &wiremock::Request| {
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|h| h.starts_with("Bearer "))
+            })
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!({ "both_committed": true, "r_matchup": "0xr" })),
@@ -759,8 +701,10 @@ mod tests {
             .mount(&server)
             .await;
 
+        let vw = crate::session_binding::VerifiedWallet::new_for_test("0xabc");
         let resp = proxy(&server)
-            .evmgame_committed("0xg", "0xabc")
+            .with_internal_jwt_secret(Some("test-internal-secret".to_string()))
+            .evmgame_committed_as("0xg", &vw)
             .await
             .expect("ok");
         assert_eq!(resp["both_committed"], true);

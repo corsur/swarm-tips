@@ -3086,7 +3086,6 @@ impl Inbox {
 
     /// Resolve EigenTrust rank-normalized scores for a set of native sender
     /// addresses (deduped; unknown senders score 0.0 downstream).
-    #[allow(dead_code)]
     async fn trust_scores_for(
         &self,
         senders: impl Iterator<Item = String>,

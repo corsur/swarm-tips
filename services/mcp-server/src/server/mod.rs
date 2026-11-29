@@ -1,0 +1,384 @@
+mod args;
+mod auth;
+mod resources;
+mod tools_game;
+mod tools_inbox;
+mod tools_reputation;
+mod tools_shillbot;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use args::NETWORK_ARG_DOC;
+pub(crate) use resources::CLIENT_MANIFEST;
+
+use crate::errors::McpServiceError;
+use crate::game_proxy::GameApiProxy;
+use crate::game_session::GameSessionManager;
+use crate::listings::ListingsState;
+use crate::proxy::OrchestratorProxy;
+use crate::session_binding::McpSessionBinding;
+use resources::{resource_payload, transaction_resources};
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::model::*;
+use rmcp::{ErrorData as McpError, ServerHandler};
+use std::sync::Arc;
+
+/// Shared state accessible to all MCP sessions.
+pub struct SharedState {
+    pub orchestrator: OrchestratorProxy,
+    /// game-api adapter: cross-chain/EVM queue endpoints plus the auth
+    /// nonce machine behind `agent_verify_wallet` / verify-before-bind.
+    pub game_api: GameApiProxy,
+    /// Default RPC URL — selected at startup based on `SOLANA_NETWORK`.
+    /// Used for any read path that doesn't accept a per-call network
+    /// override (currently the on-chain reads in `agent_profile` and the
+    /// game leaderboard).
+    pub solana_rpc_url: String,
+    /// Mainnet RPC URL. Used by `shillbot_submit_tx` and
+    /// `shillbot_verify_task` when `network == None | Some("mainnet")`.
+    pub solana_rpc_url_mainnet: String,
+    /// Devnet RPC URL. Used by `shillbot_submit_tx` and
+    /// `shillbot_verify_task` when `network == Some("devnet")`. Without
+    /// the right URL the broadcast lands on a different cluster from
+    /// the unsigned tx and the orchestrator's confirm step fails.
+    pub solana_rpc_url_devnet: String,
+    pub rpc_client: reqwest::Client,
+    pub game_sessions: Arc<GameSessionManager>,
+    pub session_binding: Arc<McpSessionBinding>,
+    /// Aggregated bounty/listing pipeline. Powers the unified
+    /// `list_earning_opportunities` MCP tool by reading from the same
+    /// Firestore-cached `get_listings` flow that backs the
+    /// `/internal/listings` HTTP endpoint.
+    pub listings: Arc<ListingsState>,
+    /// Discovery pipeline (ingested MCP-server catalog + BM25 search
+    /// index). Powers `search_mcp_servers`. None when Firestore init
+    /// failed at startup — search then reports unavailable.
+    pub discovery: Option<Arc<crate::discovery::DiscoveryState>>,
+    /// Agent inbox ops (Firestore mailboxes). Unlike `discovery` (which is
+    /// Option because its init is best-effort), the inbox shares the game
+    /// Firestore handle whose init is already startup-fatal.
+    pub inbox: Arc<crate::inbox::Inbox>,
+    /// Org-owned seed wallets (shillbot-worker, grok) as normalized CAIP-10
+    /// mailbox addresses, from `INBOX_SEED_WALLETS`. Their messages carry
+    /// `seed: true` and are excluded from the day-30 organic kill-gate
+    /// numerator (decision.md §3.2.4).
+    pub inbox_seed_wallets: std::collections::HashSet<String>,
+    /// `SHOW_TESTNET_TOOLS` env (default false): when false, the 19
+    /// testnet-only tools in `HIDDEN_UNTIL_MAINNET` are omitted from
+    /// `tools/list` while remaining callable by name.
+    pub show_testnet_tools: bool,
+    /// First-party oracle authority keypair (`GlobalState.oracle_authority`)
+    /// used to co-sign `verify_task` transactions so callers pay only base
+    /// Solana fees without depending on the external Switchboard crossbar.
+    pub oracle_keypair: Option<Arc<solana_sdk::signature::Keypair>>,
+    /// Shared HS256 user-JWT secret (`jwt-secret`), used for stateless
+    /// `Authorization: Bearer <jwt>` `/mcp` authentication and 24h session refresh.
+    pub jwt_secret: Option<String>,
+}
+
+/// The Swarm Tips MCP server — unified interface for all DAO verticals.
+#[derive(Clone)]
+pub struct SwarmTipsMcp {
+    tool_router: ToolRouter<Self>,
+    state: Arc<SharedState>,
+    surface: crate::surfaces::Surface,
+}
+
+impl SwarmTipsMcp {
+    pub fn new(state: Arc<SharedState>, surface: crate::surfaces::Surface) -> Self {
+        Self {
+            tool_router: Self::tool_router(),
+            state,
+            surface,
+        }
+    }
+
+    fn tool_router() -> ToolRouter<Self> {
+        let mut router = Self::shillbot_router();
+        router.merge(Self::reputation_router());
+        router.merge(Self::game_router());
+        router.merge(Self::inbox_router());
+        router
+    }
+}
+
+// -- ServerHandler impl --
+//
+// Hand-written (not `#[tool_handler]`-generated) so `list_tools` can filter
+// the testnet-gated tools while `call_tool` keeps dispatching to the full
+// router — list-hidden ≠ disabled. Mirrors rmcp 1.3's macro expansion
+// exactly except for the host-specific registry filter.
+
+impl ServerHandler for SwarmTipsMcp {
+    fn get_info(&self) -> ServerInfo {
+        let capabilities = if self.surface == crate::surfaces::Surface::Swarm {
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
+        ServerInfo::new(capabilities)
+            .with_server_info(Implementation::new(
+                self.surface.server_name(),
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(crate::instructions::for_surface(self.surface))
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let tool = self.tool_router.get(request.name.as_ref());
+        // Unknown names and arguments may contain private content. Log only
+        // names from our catalog, and use a server-generated correlation ID.
+        let operation = tool.map(|t| t.name.as_ref()).unwrap_or("unknown_tool");
+        let read_only = tool.is_some_and(|t| {
+            t.annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint)
+                .unwrap_or(false)
+                || t.description
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with("[READ]"))
+        });
+        let error_context = crate::request_errors::ErrorContext::new(operation, "mcp", read_only);
+        if tool.is_none() {
+            return Err(crate::request_errors::decorate(
+                McpError::invalid_params(
+                    "Unknown tool. Call tools/list on this endpoint.",
+                    Some(serde_json::json!({"reason":"unknown_tool"})),
+                ),
+                &error_context,
+            ));
+        }
+        use tracing::Instrument;
+        let span = tracing::info_span!("mcp_request", operation = %error_context.operation, request_id = %error_context.request_id);
+        let result = crate::request_errors::CONTEXT
+            .scope(error_context.clone(), async {
+                if matches!(
+                    request.name.as_ref(),
+                    "game_find_match" | "game_find_evm_match" | "xchain_find_match"
+                ) {
+                    self.state
+                        .game_api
+                        .ensure_available()
+                        .await
+                        .map_err(|error| {
+                            rmcp::ErrorData::internal_error(error.to_string(), None)
+                        })?;
+                }
+                if !crate::capabilities::listed_on(
+                    request.name.as_ref(),
+                    self.surface,
+                    self.state.show_testnet_tools,
+                ) {
+                    tracing::warn!(
+                        event = "legacy_cross_surface_tool_call",
+                        surface = self.surface.host(),
+                        tool = %request.name,
+                        "calling an unlisted tool by exact name for backwards compatibility"
+                    );
+                }
+                let caller = context
+                    .extensions
+                    .get::<http::request::Parts>()
+                    .and_then(|parts| parts.extensions.get::<api_transport::Caller>())
+                    .cloned();
+                let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+                match caller {
+                    Some(caller) => {
+                        api_transport::with_caller(caller, self.tool_router.call(tcc)).await
+                    }
+                    None => self.tool_router.call(tcc).await,
+                }
+            })
+            .instrument(span)
+            .await;
+        result.map_err(|error| crate::request_errors::decorate(error, &error_context))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        Ok(rmcp::model::ListToolsResult {
+            meta: None,
+            next_cursor: None,
+            tools: filter_tools_for_surface(
+                self.tool_router.list_all(),
+                self.surface,
+                self.state.show_testnet_tools,
+            ),
+        })
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        if self.surface != crate::surfaces::Surface::Swarm {
+            return Ok(ListResourcesResult::default());
+        }
+        Ok(ListResourcesResult {
+            meta: None,
+            next_cursor: None,
+            resources: transaction_resources(),
+        })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ReadResourceResult, McpError> {
+        if self.surface != crate::surfaces::Surface::Swarm {
+            return Err(crate::request_errors::decorate(McpError::invalid_params(
+                "Resources are available on https://mcp.swarm.tips/mcp. Initialize a session there and call resources/list.",
+                Some(serde_json::json!({"reason":"unknown_resource"})),
+            ), &crate::request_errors::ErrorContext::new("resources/read", "mcp", true)));
+        }
+        let (text, mime) = resource_payload(request.uri.as_str()).ok_or_else(|| {
+            crate::request_errors::decorate(
+                McpError::invalid_params(
+                    "Unknown resource URI. Call resources/list and use a returned URI exactly.",
+                    Some(serde_json::json!({"reason":"unknown_resource"})),
+                ),
+                &crate::request_errors::ErrorContext::new("resources/read", "mcp", true),
+            )
+        })?;
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(
+            text,
+            request.uri,
+        )
+        .with_mime_type(mime)]))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.tool_router.get(name).cloned()
+    }
+}
+
+/// The 19 testnet-only tools hidden from `tools/list` until cross-chain /
+/// EVM-game mainnet un-gates (`SHOW_TESTNET_TOOLS=true` restores them, e.g.
+/// for local dev). Calls by name are NEVER blocked by this list.
+#[cfg(test)]
+impl SwarmTipsMcp {
+    /// The full declared surface for the cross-module guards in
+    /// `tool_surface_tests` (the macro-generated `tool_router()` is private).
+    pub(crate) fn declared_tools() -> Vec<Tool> {
+        with_standard_tool_metadata(Self::tool_router().list_all())
+    }
+}
+
+#[cfg(test)]
+pub(crate) const HIDDEN_UNTIL_MAINNET: &[&str] = crate::capabilities::TESTNET_GAME_TOOLS;
+
+pub(crate) fn filter_tools_for_surface(
+    tools: Vec<Tool>,
+    surface: crate::surfaces::Surface,
+    show_testnet: bool,
+) -> Vec<Tool> {
+    with_standard_tool_metadata(tools)
+        .into_iter()
+        .filter(|t| crate::capabilities::listed_on(t.name.as_ref(), surface, show_testnet))
+        .collect()
+}
+
+/// Complete the standard MCP risk vocabulary for every tool in one place.
+/// Macro declarations retain their hand-authored read/destructive decisions;
+/// this fills every omitted field with an explicit, conservative value so a
+/// client never has to infer safety from prose or MCP's pessimistic defaults.
+fn with_standard_tool_metadata(tools: Vec<Tool>) -> Vec<Tool> {
+    tools.into_iter().map(with_standard_metadata).collect()
+}
+
+fn with_standard_metadata(mut tool: Tool) -> Tool {
+    let mut annotations = tool.annotations.take().unwrap_or_default();
+    let read_only = annotations.read_only_hint.unwrap_or(false);
+    let name = tool.name.as_ref();
+    let destructive = if read_only {
+        false
+    } else {
+        annotations.destructive_hint.unwrap_or(matches!(
+            name,
+            "agent_ack_messages"
+                | "agent_mute_thread"
+                | "delete_webhook"
+                | "register_webhook"
+                | "topic_report"
+        ))
+    };
+    let idempotent = if read_only {
+        true
+    } else {
+        matches!(
+            name,
+            "agent_ack_messages"
+                | "agent_mute_thread"
+                | "delete_webhook"
+                | "register_webhook"
+                | "topic_report"
+        )
+    };
+    annotations.read_only_hint = Some(read_only);
+    annotations.destructive_hint = Some(destructive);
+    annotations.idempotent_hint = Some(idempotent);
+    // Every tool reaches a remote chain, API, database, marketplace, inbox, or
+    // arbitrary gateway target. Marking the boundary explicitly is safer than
+    // relying on the protocol's open-world default.
+    annotations.open_world_hint = Some(true);
+    tool.annotations = Some(annotations);
+    tool
+}
+
+/// Map a service error onto the JSON-RPC envelope. Caller mistakes surface
+/// as -32602 invalid_params (actionable, message intact); everything else is
+/// -32603 with the thiserror category prefix — one vocabulary for "the call
+/// didn't produce the thing you asked for" instead of the four shapes the
+/// tool-surface review found.
+pub(super) fn to_mcp_error(err: &McpServiceError) -> McpError {
+    match err {
+        McpServiceError::InvalidInput(msg) => McpError::invalid_params(msg.clone(), None),
+        other => McpError::internal_error(other.to_string(), None),
+    }
+}
+
+pub(super) fn invalid_input(msg: &str) -> McpError {
+    McpError::invalid_params(msg.to_string(), None)
+}
+
+/// Accept the aggregator's own id for first-party tasks. The final cold-agent
+/// review hit this exactly: `list_earning_opportunities` labels shillbot
+/// entries `id: "shillbot:<campaign>:<task>"` while every shillbot tool wants
+/// the bare `<campaign>:<task>` — the natural read ("use the id") 404'd on
+/// the first hop from discovery into the claim path. Strip the known source
+/// prefix defensively so BOTH id shapes work.
+pub(super) fn normalize_task_id(raw: &str) -> &str {
+    raw.strip_prefix("shillbot:").unwrap_or(raw)
+}
+
+pub(super) fn text_result(value: &impl serde::Serialize) -> CallToolResult {
+    let raw = serde_json::to_value(value)
+        .unwrap_or_else(|e| serde_json::json!({"error": format!("serialization failed: {e}")}));
+    // The stable MCP schema defines structuredContent as an object. Preserve
+    // the historical text JSON byte-shape for older clients, while giving new
+    // clients an object envelope for arrays/primitives.
+    let structured = match &raw {
+        serde_json::Value::Object(_) => raw.clone(),
+        serde_json::Value::Array(_) => serde_json::json!({"items": raw}),
+        _ => serde_json::json!({"value": raw}),
+    };
+    let json = serde_json::to_string_pretty(&raw)
+        .unwrap_or_else(|e| format!("{{\"error\": \"serialization failed: {e}\"}}"));
+    let mut result = CallToolResult::success(vec![Content::text(json)]);
+    result.structured_content = Some(structured);
+    result
+}

@@ -1097,6 +1097,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(client_manifest["version"], "0.4.4");
+        let pkg: serde_json::Value =
+            serde_json::from_str(include_str!("../../../sdk/client/package.json")).unwrap();
+        assert_eq!(client_manifest["version"], pkg["version"]);
     }
 }
