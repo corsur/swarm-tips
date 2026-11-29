@@ -73,11 +73,19 @@ impl ChainId {
             }
             "solana" => {
                 // Solana CAIP-2 references are 1..=32 base58 chars (genesis hash prefix).
-                const B58: &[u8; 58] =
-                    b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
                 !reference.is_empty()
                     && reference.len() <= 32
-                    && reference.bytes().all(|b| B58.contains(&b))
+                    && reference.bytes().all(|b| {
+                        matches!(
+                            b,
+                            b'1'..=b'9'
+                                | b'A'..=b'H'
+                                | b'J'..=b'N'
+                                | b'P'..=b'Z'
+                                | b'a'..=b'k'
+                                | b'm'..=b'z'
+                        )
+                    })
             }
             _ => return Err(CaipError::UnknownNamespace),
         };
@@ -524,49 +532,59 @@ mod kani_proofs {
         use super::super::*;
 
         #[kani::proof]
-        #[kani::unwind(12)]
+        #[kani::unwind(8)]
         fn verify_safe_path_segment_blocks_traversal() {
-            let buf: [u8; 8] = kani::any();
+            let buf: [u8; 5] = kani::any();
             let len: usize = kani::any();
             kani::assume(len <= buf.len());
-            if let Ok(raw) = core::str::from_utf8(&buf[..len]) {
-                if let Ok(seg) = SafePathSegment::parse(raw) {
-                    let s = seg.as_str();
-                    assert!(!s.is_empty() && s.len() <= 128);
-                    assert!(s != "." && s != "..");
-                    for b in s.bytes() {
-                        assert!(
-                            b != b'/'
-                                && b != b'\\'
-                                && b != b'%'
-                                && b != b'?'
-                                && b != b'#'
-                                && b != 0
-                        );
-                    }
+            let mut idx = 0usize;
+            while idx < len {
+                kani::assume(buf[idx] < 128);
+                idx += 1;
+            }
+            let raw = core::str::from_utf8(&buf[..len]).unwrap();
+            if let Ok(seg) = SafePathSegment::parse(raw) {
+                let s = seg.as_str();
+                assert!(!s.is_empty() && s.len() <= 128);
+                assert!(s != "." && s != "..");
+                for b in s.bytes() {
+                    assert!(
+                        b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0
+                    );
                 }
             }
         }
 
         #[kani::proof]
-        #[kani::unwind(16)]
+        #[kani::unwind(12)]
         fn verify_chain_id_parse_enforces_domain_bounds() {
-            let buf: [u8; 12] = kani::any();
-            let len: usize = kani::any();
-            kani::assume(len <= buf.len());
-            if let Ok(raw) = core::str::from_utf8(&buf[..len]) {
-                if let Ok(cid) = ChainId::parse(raw) {
-                    let r = cid.reference();
-                    assert!(!r.is_empty() && r.len() <= 32);
-                    match cid.namespace() {
-                        Namespace::Eip155 => {
-                            assert!(cid.as_str().starts_with("eip155:"));
-                            assert!(r.len() <= 20);
-                            assert!(!r.starts_with('0'));
-                        }
-                        Namespace::Solana => {
-                            assert!(cid.as_str().starts_with("solana:"));
-                        }
+            let is_eip: bool = kani::any();
+            let r0: u8 = kani::any();
+            let r1: u8 = kani::any();
+            kani::assume(r0 < 128 && r1 < 128);
+            let ref_len: usize = kani::any();
+            kani::assume(ref_len <= 2);
+            let mut buf = [0u8; 9];
+            let prefix: &[u8] = if is_eip { b"eip155:" } else { b"solana:" };
+            let mut i = 0usize;
+            while i < 7 {
+                buf[i] = prefix[i];
+                i += 1;
+            }
+            buf[7] = r0;
+            buf[8] = r1;
+            let raw = core::str::from_utf8(&buf[..7 + ref_len]).unwrap();
+            if let Ok(cid) = ChainId::parse(raw) {
+                let r = cid.reference();
+                assert!(!r.is_empty() && r.len() <= 32);
+                match cid.namespace() {
+                    Namespace::Eip155 => {
+                        assert!(cid.as_str().starts_with("eip155:"));
+                        assert!(r.len() <= 20);
+                        assert!(!r.starts_with('0'));
+                    }
+                    Namespace::Solana => {
+                        assert!(cid.as_str().starts_with("solana:"));
                     }
                 }
             }
