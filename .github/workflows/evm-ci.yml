@@ -81,7 +81,7 @@ jobs:
       - name: Run Halmos symbolic verification
         env:
           FOUNDRY_PROFILE: halmos
-        run: halmos --contract 'Halmos$' --solver-timeout-assertion 30000 --loop 4
+        run: halmos --contract '.*Halmos$' --solver-timeout-assertion 30000 --loop 4
 
   cert-schema-parity:
     # Belt-and-suspenders: regenerate the golden vectors from the Rust

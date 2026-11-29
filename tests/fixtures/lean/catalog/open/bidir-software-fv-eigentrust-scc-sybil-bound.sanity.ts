@@ -219,8 +219,7 @@ function applySCCaps(
       preEff.set(v, pe);
       compSum += pe;
     }
-    const scale =
-      extTotal < compSum && compSum > 0 ? extTotal / compSum : 1;
+    const scale = extTotal < compSum && compSum > 0 ? extTotal / compSum : 1;
     for (const v of comp) {
       cur[v] = scale * preEff.get(v)!;
     }

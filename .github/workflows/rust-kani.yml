@@ -76,17 +76,20 @@ jobs:
         run: cargo kani --version
 
       - name: Verify protocol-math (settlement & conservation proofs)
-        run: cargo kani -p protocol-math --locked
+        run: cargo kani -p protocol-math
 
       - name: Verify chain-core (game math, CAIP, cert schema, hex parsers)
-        run: cargo kani -p chain-core --locked
+        run: cargo kani -p chain-core
 
       - name: Verify safe-http-fetch (exhaustive IPv4/IPv6 SSRF proofs)
         # Pure SSRF IPv4/IPv6 classifier proofs do not need reqwest/native-tls.
-        run: cargo kani -p safe-http-fetch --no-default-features --locked
+        run: cargo kani -p safe-http-fetch --no-default-features
 
       - name: Verify lean-check (bounded comment/string stripper panic-freedom & bounds)
-        run: cargo kani -p lean-check --locked
+        run: cargo kani -p lean-check
 
       - name: Verify eigentrust (exhaustive alpha & finite edge-weight proofs)
-        run: cargo kani -p eigentrust --locked
+        run: cargo kani -p eigentrust
+
+      - name: Assert Cargo.lock remained untouched
+        run: git diff --exit-code Cargo.lock

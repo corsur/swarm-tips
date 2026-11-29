@@ -205,7 +205,11 @@ function inspectStream(
   for (const ax of acc.axioms) {
     if (LC_ALWAYS_FORBIDDEN.has(ax) || !allowSet.has(ax)) return null;
   }
-  if (!acc.hasGuardTheorem || !acc.hasTargetProp || acc.declarationCount === 0) {
+  if (
+    !acc.hasGuardTheorem ||
+    !acc.hasTargetProp ||
+    acc.declarationCount === 0
+  ) {
     return null;
   }
   return {
@@ -236,8 +240,18 @@ function resolveAllInStream(
         out.push(`const(${name},[${r.payload.us.join(",")}])`);
       }
     } else if (r.payload.tag === "appExpr") {
-      const fns = resolveAllInStream(rs, finalNames, r.payload.fnIdx, depth + 1);
-      const args = resolveAllInStream(rs, finalNames, r.payload.argIdx, depth + 1);
+      const fns = resolveAllInStream(
+        rs,
+        finalNames,
+        r.payload.fnIdx,
+        depth + 1
+      );
+      const args = resolveAllInStream(
+        rs,
+        finalNames,
+        r.payload.argIdx,
+        depth + 1
+      );
       for (const f of fns) for (const a of args) out.push(`app(${f},${a})`);
     } else {
       out.push("other");
@@ -263,7 +277,8 @@ function assertSoundness(
     else if (r.tag === "level") levelIds.push(r.il);
     else if (r.tag === "expr") exprIds.push(r.ie);
     else if (r.tag === "decl") {
-      if (!r.isSafe) throw new Error(`[SANITY FAIL] ${label}: unsafe decl accepted`);
+      if (!r.isSafe)
+        throw new Error(`[SANITY FAIL] ${label}: unsafe decl accepted`);
       declNames.push(acc.names.get(r.nameIdx));
     } else if (r.tag === "inductiveRec") {
       if (!r.blockSafe || r.items.some((p) => !p[1])) {
@@ -294,8 +309,14 @@ function assertSoundness(
   for (const r of rs) {
     if (r.tag === "decl" && r.kind === "kAxiom") {
       const name = acc.names.get(r.nameIdx)!;
-      if (!inspAxSet.has(name) || !allowSet.has(name) || LC_ALWAYS_FORBIDDEN.has(name)) {
-        throw new Error(`[SANITY FAIL] ${label}: axiom ${name} violated allowlist`);
+      if (
+        !inspAxSet.has(name) ||
+        !allowSet.has(name) ||
+        LC_ALWAYS_FORBIDDEN.has(name)
+      ) {
+        throw new Error(
+          `[SANITY FAIL] ${label}: axiom ${name} violated allowlist`
+        );
       }
     }
   }
@@ -311,10 +332,17 @@ function assertSoundness(
       r.tag === "decl" && acc.names.get(r.nameIdx) === LC_GUARD_THEOREM
   );
   if (guardDecls.length !== 1) {
-    throw new Error(`[SANITY FAIL] ${label}: expected 1 guard decl, got ${guardDecls.length}`);
+    throw new Error(
+      `[SANITY FAIL] ${label}: expected 1 guard decl, got ${guardDecls.length}`
+    );
   }
   const g = guardDecls[0];
-  if (g.kind !== "kThm" || g.levelParams.length !== 0 || g.typeIdx === null || !g.isSafe) {
+  if (
+    g.kind !== "kThm" ||
+    g.levelParams.length !== 0 ||
+    g.typeIdx === null ||
+    !g.isSafe
+  ) {
     throw new Error(`[SANITY FAIL] ${label}: malformed accepted guard`);
   }
   const expected = insp.guardIsDisproof
@@ -323,7 +351,9 @@ function assertSoundness(
   const resolved = resolveAllInStream(rs, acc.names, g.typeIdx);
   if (resolved.length !== 1 || resolved[0] !== expected) {
     throw new Error(
-      `[SANITY FAIL] ${label}: ambiguous/wrong DAG resolution ${JSON.stringify(resolved)} vs ${expected}`
+      `[SANITY FAIL] ${label}: ambiguous/wrong DAG resolution ${JSON.stringify(
+        resolved
+      )} vs ${expected}`
     );
   }
 }
@@ -339,10 +369,38 @@ const validPositive: LcRecord[] = [
   { tag: "nameNum", idx: 6, pre: 5, numStr: "0" },
   { tag: "level", il: 1 },
   { tag: "expr", ie: 10, payload: { tag: "constExpr", nameIdx: 2, us: [] } },
-  { tag: "decl", kind: "kAxiom", nameIdx: 4, levelParams: [], typeIdx: null, isSafe: true },
-  { tag: "inductiveRec", blockSafe: true, items: [[5, true], [6, true]] },
-  { tag: "decl", kind: "kDef", nameIdx: 2, levelParams: [], typeIdx: null, isSafe: true },
-  { tag: "decl", kind: "kThm", nameIdx: 3, levelParams: [], typeIdx: 10, isSafe: true },
+  {
+    tag: "decl",
+    kind: "kAxiom",
+    nameIdx: 4,
+    levelParams: [],
+    typeIdx: null,
+    isSafe: true,
+  },
+  {
+    tag: "inductiveRec",
+    blockSafe: true,
+    items: [
+      [5, true],
+      [6, true],
+    ],
+  },
+  {
+    tag: "decl",
+    kind: "kDef",
+    nameIdx: 2,
+    levelParams: [],
+    typeIdx: null,
+    isSafe: true,
+  },
+  {
+    tag: "decl",
+    kind: "kThm",
+    nameIdx: 3,
+    levelParams: [],
+    typeIdx: 10,
+    isSafe: true,
+  },
 ];
 
 const validDisproof: LcRecord[] = [
@@ -354,28 +412,57 @@ const validDisproof: LcRecord[] = [
   { tag: "expr", ie: 11, payload: { tag: "constExpr", nameIdx: 3, us: [] } },
   { tag: "expr", ie: 12, payload: { tag: "appExpr", fnIdx: 11, argIdx: 10 } },
   // Guard declared BEFORE target prop (still valid!)
-  { tag: "decl", kind: "kThm", nameIdx: 4, levelParams: [], typeIdx: 12, isSafe: true },
-  { tag: "decl", kind: "kDef", nameIdx: 2, levelParams: [], typeIdx: null, isSafe: true },
+  {
+    tag: "decl",
+    kind: "kThm",
+    nameIdx: 4,
+    levelParams: [],
+    typeIdx: 12,
+    isSafe: true,
+  },
+  {
+    tag: "decl",
+    kind: "kDef",
+    nameIdx: 2,
+    levelParams: [],
+    typeIdx: null,
+    isSafe: true,
+  },
 ];
 
 const posRes = inspectStream(baseAllow, validPositive);
 if (!posRes || posRes.insp.guardIsDisproof !== false) {
   throw new Error("[SANITY FAIL] valid positive stream rejected");
 }
-assertSoundness("valid-positive", baseAllow, validPositive, posRes.acc, posRes.insp);
+assertSoundness(
+  "valid-positive",
+  baseAllow,
+  validPositive,
+  posRes.acc,
+  posRes.insp
+);
 
 const dispRes = inspectStream(baseAllow, validDisproof);
 if (!dispRes || dispRes.insp.guardIsDisproof !== true) {
   throw new Error("[SANITY FAIL] valid disproof stream rejected");
 }
-assertSoundness("valid-disproof", baseAllow, validDisproof, dispRes.acc, dispRes.insp);
+assertSoundness(
+  "valid-disproof",
+  baseAllow,
+  validDisproof,
+  dispRes.acc,
+  dispRes.insp
+);
 
 // Adversarial streams that MUST be rejected
 const attacks: Array<{ name: string; allow: string[]; rs: LcRecord[] }> = [
   {
     name: "shadow-ie-after-guard",
     allow: baseAllow,
-    rs: [...validPositive, { tag: "expr", ie: 10, payload: { tag: "otherExpr" } }],
+    rs: [
+      ...validPositive,
+      { tag: "expr", ie: 10, payload: { tag: "otherExpr" } },
+    ],
   },
   {
     name: "shadow-in-root-0",
@@ -393,7 +480,14 @@ const attacks: Array<{ name: string; allow: string[]; rs: LcRecord[] }> = [
     rs: [
       ...validPositive,
       { tag: "nameStr", idx: 99, pre: 0, part: "propext" },
-      { tag: "decl", kind: "kDef", nameIdx: 99, levelParams: [], typeIdx: null, isSafe: true },
+      {
+        tag: "decl",
+        kind: "kDef",
+        nameIdx: 99,
+        levelParams: [],
+        typeIdx: null,
+        isSafe: true,
+      },
     ],
   },
   {
@@ -402,7 +496,14 @@ const attacks: Array<{ name: string; allow: string[]; rs: LcRecord[] }> = [
     rs: [
       ...validPositive,
       { tag: "nameStr", idx: 88, pre: 0, part: "sorryAx" },
-      { tag: "decl", kind: "kAxiom", nameIdx: 88, levelParams: [], typeIdx: null, isSafe: true },
+      {
+        tag: "decl",
+        kind: "kAxiom",
+        nameIdx: 88,
+        levelParams: [],
+        typeIdx: null,
+        isSafe: true,
+      },
     ],
   },
   {
@@ -418,7 +519,14 @@ const attacks: Array<{ name: string; allow: string[]; rs: LcRecord[] }> = [
     allow: baseAllow,
     rs: [
       ...validPositive.slice(0, -1),
-      { tag: "decl", kind: "kThm", nameIdx: 3, levelParams: [1], typeIdx: 10, isSafe: true },
+      {
+        tag: "decl",
+        kind: "kThm",
+        nameIdx: 3,
+        levelParams: [1],
+        typeIdx: 10,
+        isSafe: true,
+      },
     ],
   },
   {
@@ -426,14 +534,23 @@ const attacks: Array<{ name: string; allow: string[]; rs: LcRecord[] }> = [
     allow: [...baseAllow, LC_GUARD_THEOREM],
     rs: [
       ...validPositive.slice(0, -1),
-      { tag: "decl", kind: "kAxiom", nameIdx: 3, levelParams: [], typeIdx: 10, isSafe: true },
+      {
+        tag: "decl",
+        kind: "kAxiom",
+        nameIdx: 3,
+        levelParams: [],
+        typeIdx: 10,
+        isSafe: true,
+      },
     ],
   },
 ];
 
 for (const atk of attacks) {
   if (inspectStream(atk.allow, atk.rs) !== null) {
-    throw new Error(`[SANITY FAIL] attack '${atk.name}' was erroneously accepted!`);
+    throw new Error(
+      `[SANITY FAIL] attack '${atk.name}' was erroneously accepted!`
+    );
   }
 }
 
