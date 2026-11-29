@@ -105,7 +105,10 @@ impl SwarmTipsMcp {
                     "statement_lean is required when platform=10 (LeanProof)",
                 ));
             }
-        } else if topic.is_empty() || brand_voice.is_empty() || cta.is_empty() || utm_link.is_empty()
+        } else if topic.is_empty()
+            || brand_voice.is_empty()
+            || cta.is_empty()
+            || utm_link.is_empty()
         {
             return Err(invalid_input(
                 "topic, brand_voice, cta, and utm_link are all required for non-Lean platforms",

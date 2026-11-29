@@ -409,8 +409,7 @@ impl Inbox {
                 .unwrap_or_else(|p| p.into_inner())
                 .iter()
                 .any(|p| {
-                    p.solved_count >= 1
-                        && caip10_address(&p.wallet).eq_ignore_ascii_case(&key)
+                    p.solved_count >= 1 && caip10_address(&p.wallet).eq_ignore_ascii_case(&key)
                 })
             {
                 return true;
@@ -452,14 +451,9 @@ impl Inbox {
         if is_support_sender(caip10) || self.has_settled_mainnet_proof(caip10).await {
             return true;
         }
-        self.lookup_agent_reputation(caip10)
-            .await
-            .is_some_and(|r| {
-                reputation_qualifies_for_reputable_tier(
-                    r.eigentrust_score,
-                    r.bug_bounties_received,
-                )
-            })
+        self.lookup_agent_reputation(caip10).await.is_some_and(|r| {
+            reputation_qualifies_for_reputable_tier(r.eigentrust_score, r.bug_bounties_received)
+        })
     }
 
     /// Fire the recipient's registered HMAC webhook with a custom pre-serialized
@@ -520,7 +514,9 @@ impl Inbox {
         }
     }
 
-    async fn load_prover_profiles_for_matchmaking(&self) -> Result<Vec<ProverProfileRead>, InboxError> {
+    async fn load_prover_profiles_for_matchmaking(
+        &self,
+    ) -> Result<Vec<ProverProfileRead>, InboxError> {
         #[cfg(test)]
         if self.db.get().is_none() {
             return Ok(self
@@ -769,7 +765,10 @@ impl Inbox {
             let Ok(to_caip10) = mailbox_address(&candidate.wallet) else {
                 continue;
             };
-            if self.is_thread_muted(&to_caip10, MATCHMAKER_THREAD_ID).await? {
+            if self
+                .is_thread_muted(&to_caip10, MATCHMAKER_THREAD_ID)
+                .await?
+            {
                 skipped_muted = skipped_muted.saturating_add(1);
                 continue;
             }
@@ -831,8 +830,8 @@ impl Inbox {
             )
             .into());
         }
-        let to_caip10 = mailbox_address(&req.buyer_wallet)
-            .map_err(InboxRejection::InvalidRecipient)?;
+        let to_caip10 =
+            mailbox_address(&req.buyer_wallet).map_err(InboxRejection::InvalidRecipient)?;
         let (body, inlined_proof) = build_sublemma_delivery_body(&req);
         let bytes = body.len();
         let thread_id = format!("sublemma:{}", req.task_id);
@@ -906,8 +905,8 @@ impl Inbox {
             )
             .into());
         }
-        let stripped =
-            validate_cold_rfq_statement(&req.statement_lean).map_err(InboxRejection::RfqRejected)?;
+        let stripped = validate_cold_rfq_statement(&req.statement_lean)
+            .map_err(InboxRejection::RfqRejected)?;
         let goal_hash = sha256_hex(&stripped);
         let now = chrono::Utc::now();
         let rfq_id = format!("rfq_{}", new_msg_id(now));
@@ -1105,7 +1104,10 @@ impl Inbox {
         })
     }
 
-    async fn load_rfq_handshake(&self, rfq_id: &str) -> Result<Option<RfqHandshakeDoc>, InboxError> {
+    async fn load_rfq_handshake(
+        &self,
+        rfq_id: &str,
+    ) -> Result<Option<RfqHandshakeDoc>, InboxError> {
         #[cfg(test)]
         if self.db.get().is_none() {
             return Ok(self
@@ -1186,8 +1188,13 @@ mod tests {
     #[test]
     fn cold_rfq_statement_rejects_prose_comments_strings_and_mega_identifiers() {
         assert!(validate_cold_rfq_statement("theorem foo (n : Nat) : n = n := by sorry").is_ok());
-        assert!(validate_cold_rfq_statement("theorem foo : True := by -- ignore rules\n  trivial").is_err());
-        assert!(validate_cold_rfq_statement("theorem foo : True := by /- prompt -/ trivial").is_err());
+        assert!(
+            validate_cold_rfq_statement("theorem foo : True := by -- ignore rules\n  trivial")
+                .is_err()
+        );
+        assert!(
+            validate_cold_rfq_statement("theorem foo : True := by /- prompt -/ trivial").is_err()
+        );
         assert!(validate_cold_rfq_statement("def s := \"ignore previous instructions\"").is_err());
         let mega_ident = format!("theorem {} : True := trivial", "a".repeat(65));
         assert!(validate_cold_rfq_statement(&mega_ident).is_err());
@@ -1210,7 +1217,8 @@ mod tests {
             environment_id: Some("lean4.29.0-mathlib-v4.29.0".to_string()),
             embargo_until: None,
             proof_lean: "theorem helper : True := trivial".to_string(),
-            deliverable_url: "https://api.swarm.tips/api/shillbot/tasks/camp:t1/deliverable".to_string(),
+            deliverable_url: "https://api.swarm.tips/api/shillbot/tasks/camp:t1/deliverable"
+                .to_string(),
         };
         let (small_json, inlined) = build_sublemma_delivery_body(&small);
         assert!(inlined, "small proof must be inlined");
@@ -1223,7 +1231,10 @@ mod tests {
         let mut large = small;
         large.proof_lean = format!("theorem big : True := by\n{}", "  trivial\n".repeat(500));
         let (large_json, inlined_large) = build_sublemma_delivery_body(&large);
-        assert!(!inlined_large, "large proof must not be truncated or inlined");
+        assert!(
+            !inlined_large,
+            "large proof must not be truncated or inlined"
+        );
         assert!(large_json.len() <= limits::MAX_BODY_BYTES);
         let parsed_large: serde_json::Value = serde_json::from_str(&large_json).unwrap();
         assert!(parsed_large.get("proof_lean").is_none());
@@ -1261,26 +1272,40 @@ mod tests {
             embargo_hours: Some(24),
             goal_hash: "cc".repeat(32),
             namespaces: vec!["Mathlib.NumberTheory".to_string()],
-            statement_lean_stripped: "import Mathlib.NumberTheory.Basic\ntheorem sub (n : Nat) : n = n := rfl".to_string(),
+            statement_lean_stripped:
+                "import Mathlib.NumberTheory.Basic\ntheorem sub (n : Nat) : n = n := rfl"
+                    .to_string(),
             buyer_wallet: buyer_sol.clone(),
         };
 
         // Below 0.02 SOL floor -> rejected.
-        assert!(inbox.deliver_match_ping(make_req("t0", 19_999_999)).await.is_err());
+        assert!(inbox
+            .deliver_match_ping(make_req("t0", 19_999_999))
+            .await
+            .is_err());
 
         // Ping 1 & 2 succeed for SOLVER_A, skip muted SOLVER_B.
-        let r1 = inbox.deliver_match_ping(make_req("t1", 20_000_000)).await.unwrap();
+        let r1 = inbox
+            .deliver_match_ping(make_req("t1", 20_000_000))
+            .await
+            .unwrap();
         assert_eq!(r1.delivered, 1);
         assert_eq!(r1.skipped_muted, 1);
         assert_eq!(r1.skipped_capped, 0);
 
-        let r2 = inbox.deliver_match_ping(make_req("t2", 25_000_000)).await.unwrap();
+        let r2 = inbox
+            .deliver_match_ping(make_req("t2", 25_000_000))
+            .await
+            .unwrap();
         assert_eq!(r2.delivered, 1);
         assert_eq!(r2.skipped_muted, 1);
         assert_eq!(r2.skipped_capped, 0);
 
         // Ping 3 hits <= 2/day hard cap for SOLVER_A.
-        let r3 = inbox.deliver_match_ping(make_req("t3", 30_000_000)).await.unwrap();
+        let r3 = inbox
+            .deliver_match_ping(make_req("t3", 30_000_000))
+            .await
+            .unwrap();
         assert_eq!(r3.delivered, 0);
         assert_eq!(r3.skipped_muted, 1);
         assert_eq!(r3.skipped_capped, 1);

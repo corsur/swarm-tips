@@ -3361,13 +3361,13 @@ mod bearer_and_mute_router_tests {
 
         let buyer_wallet = solana_sdk::pubkey::Pubkey::new_from_array([1u8; 32]).to_string();
         let solver_wallet = solana_sdk::pubkey::Pubkey::new_from_array([2u8; 32]).to_string();
-        let inbox = Arc::new(
-            inbox::Inbox::new_for_test().with_test_prover_profile(inbox::ProverProfileRead {
+        let inbox = Arc::new(inbox::Inbox::new_for_test().with_test_prover_profile(
+            inbox::ProverProfileRead {
                 wallet: solver_wallet.clone(),
                 solved_count: 3,
                 namespaces: vec!["Mathlib.Algebra".to_string()],
-            }),
-        );
+            },
+        ));
         let secret = "internal-test-secret-accord-v2".to_string();
         let app = axum::Router::new()
             .route(

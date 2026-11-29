@@ -1447,7 +1447,9 @@ mod video_and_attestation_flow_tests {
         assert_eq!(preflight["rate_limited"], true);
         assert_eq!(preflight["retry_after_secs"], 45);
         assert_eq!(preflight["lane"], "sandbox");
-        assert!(preflight["recovery_hints"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(preflight["recovery_hints"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
 
         let submitted = proxy
             .submit_task(SubmitTaskParams {

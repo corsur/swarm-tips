@@ -709,7 +709,10 @@ impl OrchestratorProxy {
         if let Some(hours) = embargo_hours {
             body["embargo_hours"] = serde_json::json!(hours);
         }
-        if let Some(vis) = parent_link_visibility.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(vis) = parent_link_visibility
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["parent_link_visibility"] = serde_json::json!(vis);
         }
         if let Some(env_id) = environment_id.map(str::trim).filter(|s| !s.is_empty()) {
