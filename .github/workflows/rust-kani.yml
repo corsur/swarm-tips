@@ -1,0 +1,92 @@
+name: Rust Kani Formal Verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/protocol-math/**'
+      - 'crates/chain-core/**'
+      - 'crates/safe-http-fetch/**'
+      - 'services/eigentrust/**'
+      - 'crates/lean-check/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/rust-kani.yml'
+  pull_request:
+    paths:
+      - 'crates/protocol-math/**'
+      - 'crates/chain-core/**'
+      - 'crates/safe-http-fetch/**'
+      - 'services/eigentrust/**'
+      - 'crates/lean-check/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/rust-kani.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KANI_VERSION: "0.67.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/lib/android \
+            "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-kani
+
+      - name: Cache Kani toolchain and binary
+        id: cache-kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+
+      - name: Install and set up Kani
+        if: steps.cache-kani.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --version "${KANI_VERSION}" kani-verifier
+          cargo kani setup
+
+      - name: Verify Kani version
+        run: cargo kani --version
+
+      - name: Verify protocol-math (settlement & conservation proofs)
+        run: cargo kani -p protocol-math --locked
+
+      - name: Verify chain-core (game math, CAIP, cert schema, hex parsers)
+        run: cargo kani -p chain-core --locked
+
+      - name: Verify safe-http-fetch (exhaustive IPv4/IPv6 SSRF proofs)
+        # Pure SSRF IPv4/IPv6 classifier proofs do not need reqwest/native-tls.
+        run: cargo kani -p safe-http-fetch --no-default-features --locked
+
+      - name: Verify lean-check (bounded comment/string stripper panic-freedom & bounds)
+        run: cargo kani -p lean-check --locked
+
+      - name: Verify eigentrust (exhaustive alpha & finite edge-weight proofs)
+        run: cargo kani -p eigentrust --locked

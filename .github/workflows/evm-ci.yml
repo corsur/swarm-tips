@@ -52,6 +52,37 @@ jobs:
       - name: Test (unit + fuzz + invariant)
         run: forge test -vvv
 
+  halmos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: evm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Halmos
+        run: |
+          uv tool install --python 3.12 "halmos==0.3.*"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run Halmos symbolic verification
+        env:
+          FOUNDRY_PROFILE: halmos
+        run: halmos --contract 'Halmos$' --solver-timeout-assertion 30000 --loop 4
+
   cert-schema-parity:
     # Belt-and-suspenders: regenerate the golden vectors from the Rust
     # encoder and fail if they differ from what's committed. The forge job

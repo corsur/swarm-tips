@@ -496,12 +496,16 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         if (jsonMode) {
           writeOutput(stdout, true, result);
         } else {
+          const nextHint =
+            result.lean_policy === 5
+              ? `Next: cd ${result.dir} && lake exe cache get && lake build # then export & submit via: npx @swarm-tips/client tasks submit ${result.task_id} --export proof.ndjson.zst`
+              : `Next: cd ${result.dir} && npx @swarm-tips/client tasks check ${result.task_id} Solution.lean --compile`;
           stdout.write(
             [
               `Scaffolded Lean 4 workspace for ${result.task_id} in ${result.dir}`,
               `Policy: v${result.lean_policy} | Toolchain: ${result.lean_toolchain}`,
               `Files: ${result.files.join(", ")}`,
-              `Next: cd ${result.dir} && npx @swarm-tips/client tasks check ${result.task_id} Solution.lean --compile`,
+              nextHint,
             ].join("\n") + "\n",
           );
         }

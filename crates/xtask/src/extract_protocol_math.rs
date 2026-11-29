@@ -1,25 +1,65 @@
 //! Deterministic Rust AST (`syn`) -> Lean 4 (`v4.33.0-rc2`) extractor for
-//! `crates/protocol-math/src/lib.rs` -> `SwarmProofs.Chains.ProtocolMath.Defs.V1`.
+//! `crates/protocol-math/src/lib.rs` -> `SwarmProofs.Chains.ProtocolMath.Defs.V2`.
 //!
 //! Eliminates the hand-transcription gap between live Rust settlement arithmetic
 //! and Lean 4 specifications by translating the parsed Rust AST directly into
 //! self-contained `UInt64`/`Option` Lean 4 definitions preserving exact `u64`
-//! (`2^64 - 1`) overflow, underflow, and division-by-zero semantics.
+//! (`2^64 - 1`) and `u128` (`2^128 - 1`) overflow, underflow, and division-by-zero
+//! semantics, using explicit static type tracking over parameters, constants,
+//! `let` bindings, widening casts, and parenthesized expressions.
+//!
+//! Frozen `SwarmProofs.Chains.ProtocolMath.Defs.V1` is NEVER overwritten; its
+//! SHA-256 immutability is verified on every extraction/check run.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use syn::{
-    BinOp, Block, Expr, ExprBinary, ExprBlock, ExprCall, ExprCast, ExprField, ExprIf, ExprLit,
-    ExprMatch, ExprMethodCall, ExprParen, ExprPath, ExprReturn, ExprStruct, ExprTry, FnArg, Item,
-    ItemConst, ItemEnum, ItemFn, ItemStruct, Lit, Pat, ReturnType, Stmt, Type, UnOp, Visibility,
+    Attribute, BinOp, Block, Expr, ExprBinary, ExprBlock, ExprCall, ExprCast, ExprField, ExprIf,
+    ExprLit, ExprMatch, ExprMethodCall, ExprParen, ExprPath, ExprReturn, ExprStruct, ExprTry,
+    FnArg, Item, ItemConst, ItemEnum, ItemFn, ItemStruct, Lit, Pat, ReturnType, Stmt, Type, UnOp,
+    Visibility,
 };
 
 pub const PROTOCOL_MATH_REL_RS: &str = "crates/protocol-math/src/lib.rs";
-pub const PROTOCOL_MATH_REL_LEAN: &str =
+pub const PROTOCOL_MATH_V1_REL_LEAN: &str =
     "proofs/SwarmProofs/SwarmProofs/Chains/ProtocolMath/Defs/V1.lean";
+pub const PROTOCOL_MATH_V1_FROZEN_SHA256: &str =
+    "b262371196d872e244cd60b44dabfd3654f10a247ad75226e85bc9d55bb40e5c";
+pub const PROTOCOL_MATH_REL_LEAN: &str =
+    "proofs/SwarmProofs/SwarmProofs/Chains/ProtocolMath/Defs/V2.lean";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustType {
+    U64,
+    U128,
+    Bool,
+    Named(String),
+    Option(Box<RustType>),
+    Unit,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TypeEnv {
+    consts: BTreeMap<String, RustType>,
+    fn_returns: BTreeMap<String, RustType>,
+    struct_fields: BTreeMap<String, BTreeMap<String, RustType>>,
+    locals: BTreeMap<String, RustType>,
+}
+
+impl TypeEnv {
+    fn with_local(&self, name: String, ty: RustType) -> Self {
+        let mut next = self.clone();
+        next.locals.insert(name, ty);
+        next
+    }
+
+    fn lookup_value(&self, ident: &str) -> Option<&RustType> {
+        self.locals.get(ident).or_else(|| self.consts.get(ident))
+    }
+}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -34,7 +74,23 @@ fn is_pub(vis: &Visibility) -> bool {
     matches!(vis, Visibility::Public(_))
 }
 
-fn translate_type(ty: &Type) -> Result<String> {
+fn is_allowed_non_prod_cfg_mod(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let mut allowed = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("test") || meta.path.is_ident("kani") {
+                allowed = true;
+            }
+            Ok(())
+        });
+        allowed
+    })
+}
+
+fn parse_rust_type(ty: &Type) -> Result<RustType> {
     match ty {
         Type::Path(tp) => {
             ensure!(tp.qself.is_none(), "qualified type paths are not supported");
@@ -45,48 +101,310 @@ fn translate_type(ty: &Type) -> Result<String> {
                 .ok_or_else(|| anyhow!("empty type path"))?;
             let ident = seg.ident.to_string();
             match ident.as_str() {
-                "u64" => Ok("UInt64".to_owned()),
-                "u128" => Ok("Nat".to_owned()),
-                "bool" => Ok("Bool".to_owned()),
+                "u64" => Ok(RustType::U64),
+                "u128" => Ok(RustType::U128),
+                "bool" => Ok(RustType::Bool),
                 "Option" => match &seg.arguments {
                     syn::PathArguments::AngleBracketed(ab) if ab.args.len() == 1 => {
                         if let Some(syn::GenericArgument::Type(inner)) = ab.args.first() {
-                            Ok(format!("Option {}", translate_type(inner)?))
+                            Ok(RustType::Option(Box::new(parse_rust_type(inner)?)))
                         } else {
                             bail!("Option generic arg must be a type")
                         }
                     }
                     _ => bail!("Option must have exactly one type argument"),
                 },
-                other => Ok(other.to_owned()),
+                other => Ok(RustType::Named(other.to_owned())),
             }
         }
         _ => bail!("unsupported Rust type in protocol-math"),
     }
 }
 
-fn is_option_return(ret: &ReturnType) -> Result<bool> {
-    match ret {
-        ReturnType::Default => Ok(false),
-        ReturnType::Type(_, ty) => {
-            let rendered = translate_type(ty)?;
-            Ok(rendered.starts_with("Option "))
-        }
+fn render_lean_type(ty: &RustType) -> String {
+    match ty {
+        RustType::U64 => "UInt64".to_owned(),
+        RustType::U128 => "Nat".to_owned(),
+        RustType::Bool => "Bool".to_owned(),
+        RustType::Named(name) => name.clone(),
+        RustType::Option(inner) => format!("Option {}", render_lean_type(inner)),
+        RustType::Unit => "Unit".to_owned(),
     }
 }
 
-fn translate_int_lit(lit_int: &syn::LitInt) -> Result<String> {
-    let val: u64 = lit_int
-        .base10_parse()
-        .context("protocol-math integer literal must fit in u64")?;
-    Ok(format!("({val} : UInt64)"))
+fn translate_type(ty: &Type) -> Result<String> {
+    Ok(render_lean_type(&parse_rust_type(ty)?))
 }
 
-fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
+fn parse_return_type(ret: &ReturnType) -> Result<RustType> {
+    match ret {
+        ReturnType::Default => Ok(RustType::Unit),
+        ReturnType::Type(_, ty) => parse_rust_type(ty),
+    }
+}
+
+fn is_option_return(ret: &ReturnType) -> Result<bool> {
+    Ok(matches!(parse_return_type(ret)?, RustType::Option(_)))
+}
+
+fn infer_int_lit_type(lit_int: &syn::LitInt) -> Result<RustType> {
+    match lit_int.suffix() {
+        "" | "u64" => Ok(RustType::U64),
+        "u128" => Ok(RustType::U128),
+        other => bail!("unsupported integer literal suffix `{other}` in protocol-math"),
+    }
+}
+
+fn translate_int_lit(lit_int: &syn::LitInt) -> Result<(String, RustType)> {
+    match infer_int_lit_type(lit_int)? {
+        RustType::U64 => {
+            let val: u64 = lit_int
+                .base10_parse()
+                .context("protocol-math u64 integer literal must fit in u64")?;
+            Ok((format!("({val} : UInt64)"), RustType::U64))
+        }
+        RustType::U128 => {
+            let val: u128 = lit_int
+                .base10_parse()
+                .context("protocol-math u128 integer literal must fit in u128")?;
+            Ok((format!("({val} : Nat)"), RustType::U128))
+        }
+        _ => bail!("unexpected inferred integer literal type"),
+    }
+}
+
+fn infer_expr_type(expr: &Expr, env: &TypeEnv) -> Result<RustType> {
     match expr {
-        Expr::Paren(ExprParen { expr, .. }) => Ok(format!("({})", translate_expr(expr, false)?)),
+        Expr::Paren(ExprParen { expr, .. }) => infer_expr_type(expr, env),
         Expr::Lit(ExprLit { lit, .. }) => match lit {
-            Lit::Int(li) => translate_int_lit(li),
+            Lit::Int(li) => infer_int_lit_type(li),
+            Lit::Bool(_) => Ok(RustType::Bool),
+            _ => bail!("unsupported literal in protocol-math"),
+        },
+        Expr::Path(ExprPath { path, qself, .. }) => {
+            ensure!(qself.is_none(), "qualified expr paths are not supported");
+            let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+            match segs.as_slice() {
+                [single] if single == "None" => Ok(RustType::Option(Box::new(RustType::Unit))),
+                [single] => env
+                    .lookup_value(single)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("unknown identifier `{single}` during type inference")),
+                [enum_ty, _variant] => Ok(RustType::Named(enum_ty.clone())),
+                other => bail!("unsupported path expression: {:?}", other),
+            }
+        }
+        Expr::Field(ExprField { base, member, .. }) => {
+            let base_ty = infer_expr_type(base, env)?;
+            let RustType::Named(struct_name) = base_ty else {
+                bail!("field access on non-struct type {:?}", base_ty);
+            };
+            let field_name = match member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(_) => bail!("tuple struct field access is not supported"),
+            };
+            let fields = env
+                .struct_fields
+                .get(&struct_name)
+                .ok_or_else(|| anyhow!("unknown struct `{struct_name}` in field access"))?;
+            fields
+                .get(&field_name)
+                .cloned()
+                .ok_or_else(|| anyhow!("unknown field `{struct_name}.{field_name}`"))
+        }
+        Expr::Unary(u) => match u.op {
+            UnOp::Not(_) => Ok(RustType::Bool),
+            _ => bail!("unsupported unary op in protocol-math"),
+        },
+        Expr::Binary(ExprBinary { op, .. }) => match op {
+            BinOp::Eq(_)
+            | BinOp::Ne(_)
+            | BinOp::Lt(_)
+            | BinOp::Le(_)
+            | BinOp::Gt(_)
+            | BinOp::Ge(_)
+            | BinOp::And(_)
+            | BinOp::Or(_) => Ok(RustType::Bool),
+            _ => bail!(
+                "unchecked binary arithmetic is forbidden in protocol-math; use checked_*/saturating_*"
+            ),
+        },
+        Expr::Cast(ExprCast { expr, ty, .. }) => {
+            let target = parse_rust_type(ty)?;
+            ensure!(
+                target == RustType::U128,
+                "only lossless widening casts `as u128` are supported, got `as {}`",
+                render_lean_type(&target)
+            );
+            let src_ty = infer_expr_type(expr, env)?;
+            ensure!(
+                src_ty == RustType::U64,
+                "widening cast `as u128` requires a `u64` operand, got {:?}",
+                src_ty
+            );
+            Ok(RustType::U128)
+        }
+        Expr::Try(ExprTry { expr, .. }) => match infer_expr_type(expr, env)? {
+            RustType::Option(inner) => Ok(*inner),
+            other => bail!("`?` operator requires Option expression, got {:?}", other),
+        },
+        Expr::MethodCall(ExprMethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        }) => {
+            let recv_ty = infer_expr_type(receiver, env)?;
+            let m = method.to_string();
+            match (m.as_str(), args.len()) {
+                ("checked_add" | "checked_sub" | "checked_mul" | "checked_div", 1) => {
+                    match recv_ty {
+                        RustType::U64 => Ok(RustType::Option(Box::new(RustType::U64))),
+                        RustType::U128 => Ok(RustType::Option(Box::new(RustType::U128))),
+                        other => bail!(
+                            "checked arithmetic method `{m}` requires u64 or u128 receiver, got {:?}",
+                            other
+                        ),
+                    }
+                }
+                ("saturating_add" | "saturating_sub" | "min", 1) => {
+                    ensure!(
+                        recv_ty == RustType::U64,
+                        "method `{m}` requires u64 receiver, got {:?}",
+                        recv_ty
+                    );
+                    Ok(RustType::U64)
+                }
+                ("ok", 0) => Ok(recv_ty),
+                _ => bail!("unsupported method call `{m}` in protocol-math"),
+            }
+        }
+        Expr::Call(ExprCall { func, args, .. }) => {
+            let f = match func.as_ref() {
+                Expr::Path(ep) => ep
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect::<Vec<_>>()
+                    .join("::"),
+                _ => bail!("unsupported call target in protocol-math"),
+            };
+            match f.as_str() {
+                "Some" => {
+                    ensure!(args.len() == 1, "`Some` requires exactly 1 argument");
+                    let inner = infer_expr_type(&args[0], env)?;
+                    Ok(RustType::Option(Box::new(inner)))
+                }
+                "u64::try_from" => {
+                    ensure!(
+                        args.len() == 1,
+                        "`u64::try_from` requires exactly 1 argument"
+                    );
+                    Ok(RustType::Option(Box::new(RustType::U64)))
+                }
+                fn_name => env
+                    .fn_returns
+                    .get(fn_name)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("unknown function `{fn_name}` during type inference")),
+            }
+        }
+        Expr::Struct(ExprStruct { path, .. }) => {
+            let ty_name = path
+                .segments
+                .last()
+                .ok_or_else(|| anyhow!("empty struct path"))?
+                .ident
+                .to_string();
+            Ok(RustType::Named(ty_name))
+        }
+        Expr::Return(ExprReturn { expr, .. }) => {
+            let inner = expr
+                .as_deref()
+                .ok_or_else(|| anyhow!("bare `return;` is not supported"))?;
+            infer_expr_type(inner, env)
+        }
+        Expr::If(ExprIf { then_branch, .. }) => infer_block_type(then_branch, env),
+        Expr::Match(ExprMatch { arms, .. }) => {
+            let first = arms
+                .first()
+                .ok_or_else(|| anyhow!("empty match in protocol-math"))?;
+            infer_expr_type(&first.body, env)
+        }
+        Expr::Block(ExprBlock { block, .. }) => infer_block_type(block, env),
+        Expr::Unsafe(_) => bail!("`unsafe` expressions are strictly forbidden in protocol-math"),
+        _ => bail!("unsupported expression in protocol-math"),
+    }
+}
+
+fn infer_block_type(block: &Block, env: &TypeEnv) -> Result<RustType> {
+    infer_stmts_type(&block.stmts, env)
+}
+
+fn extract_local_binding_name_and_type(
+    pat: &Pat,
+    init_expr: &Expr,
+    env: &TypeEnv,
+) -> Result<(String, RustType)> {
+    let (name, annotated_ty) = match pat {
+        Pat::Ident(pi) => (pi.ident.to_string(), None),
+        Pat::Type(pt) => {
+            let inner_name = match pt.pat.as_ref() {
+                Pat::Ident(pi) => pi.ident.to_string(),
+                _ => bail!("unsupported typed let pattern in protocol-math"),
+            };
+            (inner_name, Some(parse_rust_type(&pt.ty)?))
+        }
+        _ => bail!("unsupported let pattern in protocol-math"),
+    };
+    let inferred = infer_expr_type(init_expr, env)?;
+    if let Some(expected) = annotated_ty {
+        ensure!(
+            inferred == expected,
+            "let binding `{name}` type annotation {:?} does not match inferred type {:?}",
+            expected,
+            inferred
+        );
+    }
+    Ok((name, inferred))
+}
+
+fn infer_stmts_type(stmts: &[Stmt], env: &TypeEnv) -> Result<RustType> {
+    if stmts.is_empty() {
+        bail!("empty block in protocol-math");
+    }
+    let first = &stmts[0];
+    let rest = &stmts[1..];
+    match first {
+        Stmt::Local(local) => {
+            let init = local
+                .init
+                .as_ref()
+                .ok_or_else(|| anyhow!("uninitialized let binding not supported"))?;
+            let (name, bound_ty) =
+                extract_local_binding_name_and_type(&local.pat, &init.expr, env)?;
+            let next_env = env.with_local(name, bound_ty);
+            infer_stmts_type(rest, &next_env)
+        }
+        Stmt::Expr(
+            Expr::If(ExprIf {
+                else_branch: None, ..
+            }),
+            _,
+        ) => infer_stmts_type(rest, env),
+        Stmt::Expr(expr, _) => infer_expr_type(expr, env),
+        _ => bail!("unsupported statement in protocol-math"),
+    }
+}
+
+fn translate_expr(expr: &Expr, in_option_do: bool, env: &TypeEnv) -> Result<String> {
+    match expr {
+        Expr::Paren(ExprParen { expr, .. }) => {
+            Ok(format!("({})", translate_expr(expr, false, env)?))
+        }
+        Expr::Lit(ExprLit { lit, .. }) => match lit {
+            Lit::Int(li) => Ok(translate_int_lit(li)?.0),
             Lit::Bool(lb) => Ok(if lb.value { "true" } else { "false" }.to_owned()),
             _ => bail!("unsupported literal in protocol-math"),
         },
@@ -101,7 +419,7 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
             }
         }
         Expr::Field(ExprField { base, member, .. }) => {
-            let b = translate_expr(base, false)?;
+            let b = translate_expr(base, false, env)?;
             let m = match member {
                 syn::Member::Named(id) => id.to_string(),
                 syn::Member::Unnamed(idx) => idx.index.to_string(),
@@ -109,14 +427,14 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
             Ok(format!("{b}.{m}"))
         }
         Expr::Unary(u) => match u.op {
-            UnOp::Not(_) => Ok(format!("(!({}))", translate_expr(&u.expr, false)?)),
+            UnOp::Not(_) => Ok(format!("(!({}))", translate_expr(&u.expr, false, env)?)),
             _ => bail!("unsupported unary op in protocol-math"),
         },
         Expr::Binary(ExprBinary {
             left, op, right, ..
         }) => {
-            let l = translate_expr(left, false)?;
-            let r = translate_expr(right, false)?;
+            let l = translate_expr(left, false, env)?;
+            let r = translate_expr(right, false, env)?;
             let lean_op = match op {
                 BinOp::Eq(_) => "==",
                 BinOp::Ne(_) => "!=",
@@ -133,13 +451,20 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
             Ok(format!("({l} {lean_op} {r})"))
         }
         Expr::Cast(ExprCast { expr, ty, .. }) => {
-            // Only widening `x as u128` (modeled as `UInt64.toNat x`) is permitted.
-            let target = translate_type(ty)?;
+            // Only lossless widening `x as u128` (modeled as `UInt64.toNat x`) is permitted.
+            let target = parse_rust_type(ty)?;
             ensure!(
-                target == "Nat",
-                "only lossless widening casts `as u128` are supported, got `as {target}`"
+                target == RustType::U128,
+                "only lossless widening casts `as u128` are supported, got `as {}`",
+                render_lean_type(&target)
             );
-            let inner = translate_expr(expr, false)?;
+            let src_ty = infer_expr_type(expr, env)?;
+            ensure!(
+                src_ty == RustType::U64,
+                "widening cast `as u128` requires a `u64` operand, got {:?}",
+                src_ty
+            );
+            let inner = translate_expr(expr, false, env)?;
             Ok(format!("({inner}).toNat"))
         }
         Expr::MethodCall(ExprMethodCall {
@@ -149,34 +474,59 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
             ..
         }) => {
             let m = method.to_string();
-            let recv = translate_expr(receiver, false)?;
+            let recv_ty = infer_expr_type(receiver, env)?;
+            let recv = translate_expr(receiver, false, env)?;
+            let arg_tys: Vec<RustType> = args
+                .iter()
+                .map(|a| infer_expr_type(a, env))
+                .collect::<Result<Vec<_>>>()?;
             let arg_list: Vec<String> = args
                 .iter()
-                .map(|a| translate_expr(a, false))
+                .map(|a| translate_expr(a, false, env))
                 .collect::<Result<Vec<_>>>()?;
-            // Detect whether receiver is a widening `u128` (`Nat`) expression vs `u64` (`UInt64`).
-            let recv_is_u128 = matches!(receiver.as_ref(), Expr::Cast(_) | Expr::Paren(_))
-                || recv.ends_with(".toNat")
-                || recv == "prod";
-            match (m.as_str(), arg_list.as_slice()) {
-                ("checked_add", [arg]) => Ok(format!("u64CheckedAdd ({recv}) ({arg})")),
-                ("checked_sub", [arg]) => Ok(format!("u64CheckedSub ({recv}) ({arg})")),
-                ("checked_mul", [arg]) if recv_is_u128 => {
+            match (m.as_str(), &recv_ty, arg_list.as_slice(), arg_tys.as_slice()) {
+                ("checked_add", RustType::U64, [arg], [RustType::U64]) => {
+                    Ok(format!("u64CheckedAdd ({recv}) ({arg})"))
+                }
+                ("checked_sub", RustType::U64, [arg], [RustType::U64]) => {
+                    Ok(format!("u64CheckedSub ({recv}) ({arg})"))
+                }
+                ("checked_mul", RustType::U64, [arg], [RustType::U64]) => {
+                    Ok(format!("u64CheckedMul ({recv}) ({arg})"))
+                }
+                ("checked_div", RustType::U64, [arg], [RustType::U64]) => {
+                    Ok(format!("u64CheckedDiv ({recv}) ({arg})"))
+                }
+                ("checked_add", RustType::U128, [arg], [RustType::U128]) => {
+                    Ok(format!("u128CheckedAdd ({recv}) ({arg})"))
+                }
+                ("checked_sub", RustType::U128, [arg], [RustType::U128]) => {
+                    Ok(format!("u128CheckedSub ({recv}) ({arg})"))
+                }
+                ("checked_mul", RustType::U128, [arg], [RustType::U128]) => {
                     Ok(format!("u128CheckedMul ({recv}) ({arg})"))
                 }
-                ("checked_mul", [arg]) => Ok(format!("u64CheckedMul ({recv}) ({arg})")),
-                ("checked_div", [arg]) if recv_is_u128 => {
+                ("checked_div", RustType::U128, [arg], [RustType::U128]) => {
                     Ok(format!("u128CheckedDiv ({recv}) ({arg})"))
                 }
-                ("checked_div", [arg]) => Ok(format!("u64CheckedDiv ({recv}) ({arg})")),
-                ("saturating_add", [arg]) => Ok(format!("u64SaturatingAdd ({recv}) ({arg})")),
-                ("saturating_sub", [arg]) => Ok(format!("u64SaturatingSub ({recv}) ({arg})")),
-                ("min", [arg]) => Ok(format!("u64Min ({recv}) ({arg})")),
-                ("ok", []) => {
+                ("saturating_add", RustType::U64, [arg], [RustType::U64]) => {
+                    Ok(format!("u64SaturatingAdd ({recv}) ({arg})"))
+                }
+                ("saturating_sub", RustType::U64, [arg], [RustType::U64]) => {
+                    Ok(format!("u64SaturatingSub ({recv}) ({arg})"))
+                }
+                ("min", RustType::U64, [arg], [RustType::U64]) => {
+                    Ok(format!("u64Min ({recv}) ({arg})"))
+                }
+                ("ok", RustType::Option(_), [], []) => {
                     // Only `u64::try_from(quot).ok()` is translated via Expr::Call receiver.
                     Ok(recv)
                 }
-                other => bail!("unsupported method call in protocol-math: {:?}", other),
+                _ => bail!(
+                    "unsupported or type-mismatched method call `{m}` on receiver type {:?} with arg types {:?}",
+                    recv_ty,
+                    arg_tys
+                ),
             }
         }
         Expr::Call(ExprCall { func, args, .. }) => {
@@ -192,11 +542,19 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
             };
             let arg_list: Vec<String> = args
                 .iter()
-                .map(|a| translate_expr(a, false))
+                .map(|a| translate_expr(a, false, env))
                 .collect::<Result<Vec<_>>>()?;
             match (f.as_str(), arg_list.as_slice()) {
                 ("Some", [inner]) => Ok(format!("some ({inner})")),
-                ("u64::try_from", [inner]) => Ok(format!("u128ToU64 ({inner})")),
+                ("u64::try_from", [inner]) => {
+                    let arg_ty = infer_expr_type(&args[0], env)?;
+                    ensure!(
+                        arg_ty == RustType::U128,
+                        "`u64::try_from` expects a `u128` argument, got {:?}",
+                        arg_ty
+                    );
+                    Ok(format!("u128ToU64 ({inner})"))
+                }
                 (fn_name, vals) => {
                     if vals.is_empty() {
                         Ok(fn_name.to_owned())
@@ -216,7 +574,7 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
                 in_option_do,
                 "`?` operator is only supported inside Option-returning functions"
             );
-            translate_expr(expr, false)
+            translate_expr(expr, false, env)
         }
         Expr::Struct(ExprStruct {
             path, fields, rest, ..
@@ -234,7 +592,7 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
                     syn::Member::Named(id) => id.to_string(),
                     syn::Member::Unnamed(_) => bail!("tuple structs are not supported"),
                 };
-                let fval = translate_expr(&f.expr, false)?;
+                let fval = translate_expr(&f.expr, false, env)?;
                 rendered_fields.push(format!("{fname} := {fval}"));
             }
             Ok(format!(
@@ -246,7 +604,7 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
             let inner = expr
                 .as_deref()
                 .ok_or_else(|| anyhow!("bare `return;` is not supported"))?;
-            translate_expr(inner, false)
+            translate_expr(inner, false, env)
         }
         Expr::If(ExprIf {
             cond,
@@ -254,34 +612,36 @@ fn translate_expr(expr: &Expr, in_option_do: bool) -> Result<String> {
             else_branch,
             ..
         }) => {
-            let c = translate_expr(cond, false)?;
-            let t = translate_block(then_branch, in_option_do, 2)?;
+            let c = translate_expr(cond, false, env)?;
+            let t = translate_block(then_branch, in_option_do, 2, env)?;
             let Some((_, else_expr)) = else_branch else {
                 bail!("if-expression without else is only supported as a statement guard");
             };
             let e = match else_expr.as_ref() {
-                Expr::Block(ExprBlock { block, .. }) => translate_block(block, in_option_do, 2)?,
-                other => translate_expr(other, in_option_do)?,
+                Expr::Block(ExprBlock { block, .. }) => {
+                    translate_block(block, in_option_do, 2, env)?
+                }
+                other => translate_expr(other, in_option_do, env)?,
             };
             Ok(format!("if {c} then\n{t}\n  else\n{e}"))
         }
         Expr::Match(ExprMatch { expr, arms, .. }) => {
-            let scrutinee = translate_expr(expr, false)?;
+            let scrutinee = translate_expr(expr, false, env)?;
             let mut out = format!("match {scrutinee} with");
             for arm in arms {
                 ensure!(arm.guard.is_none(), "match guards are not supported");
                 let pat = translate_pat(&arm.pat)?;
                 let body = match arm.body.as_ref() {
                     Expr::Block(ExprBlock { block, .. }) => {
-                        translate_block(block, in_option_do, 4)?
+                        translate_block(block, in_option_do, 4, env)?
                     }
-                    other => format!("    {}", translate_expr(other, in_option_do)?),
+                    other => format!("    {}", translate_expr(other, in_option_do, env)?),
                 };
                 out.push_str(&format!("\n  | {pat} =>\n{body}"));
             }
             Ok(out)
         }
-        Expr::Block(ExprBlock { block, .. }) => translate_block(block, in_option_do, 2),
+        Expr::Block(ExprBlock { block, .. }) => translate_block(block, in_option_do, 2, env),
         Expr::Unsafe(_) => bail!("`unsafe` expressions are strictly forbidden in protocol-math"),
         _ => bail!("unsupported expression in protocol-math"),
     }
@@ -302,12 +662,25 @@ fn translate_pat(pat: &Pat) -> Result<String> {
                 other => bail!("unsupported pattern path: {:?}", other),
             }
         }
+        Pat::Or(po) => {
+            let cases: Vec<String> = po
+                .cases
+                .iter()
+                .map(translate_pat)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(cases.join(" | "))
+        }
         Pat::Wild(_) => Ok("_".to_owned()),
         _ => bail!("unsupported match pattern in protocol-math"),
     }
 }
 
-fn translate_stmts(stmts: &[Stmt], in_option_do: bool, indent: usize) -> Result<String> {
+fn translate_stmts(
+    stmts: &[Stmt],
+    in_option_do: bool,
+    indent: usize,
+    env: &TypeEnv,
+) -> Result<String> {
     let pad = " ".repeat(indent);
     if stmts.is_empty() {
         bail!("empty block in protocol-math");
@@ -316,33 +689,32 @@ fn translate_stmts(stmts: &[Stmt], in_option_do: bool, indent: usize) -> Result<
     let rest = &stmts[1..];
     match first {
         Stmt::Local(local) => {
-            let name = match &local.pat {
-                Pat::Ident(pi) => pi.ident.to_string(),
-                _ => bail!("unsupported let pattern in protocol-math"),
-            };
             let init = local
                 .init
                 .as_ref()
-                .ok_or_else(|| anyhow!("uninitialized let binding `{name}` not supported"))?;
+                .ok_or_else(|| anyhow!("uninitialized let binding not supported"))?;
             ensure!(init.diverge.is_none(), "let-else is not supported");
+            let (name, bound_ty) =
+                extract_local_binding_name_and_type(&local.pat, &init.expr, env)?;
             ensure!(
                 !rest.is_empty(),
                 "let binding `{name}` cannot be final statement"
             );
-            let tail = translate_stmts(rest, in_option_do, indent)?;
+            let next_env = env.with_local(name.clone(), bound_ty);
+            let tail = translate_stmts(rest, in_option_do, indent, &next_env)?;
             match init.expr.as_ref() {
                 Expr::Try(ExprTry { expr, .. }) => {
                     ensure!(
                         in_option_do,
                         "`?` binding only valid in Option-returning function"
                     );
-                    let rhs = translate_expr(expr, false)?;
+                    let rhs = translate_expr(expr, false, env)?;
                     Ok(format!(
                         "{pad}match {rhs} with\n{pad}| none => none\n{pad}| some {name} =>\n{tail}"
                     ))
                 }
                 other => {
-                    let rhs = translate_expr(other, false)?;
+                    let rhs = translate_expr(other, false, env)?;
                     Ok(format!("{pad}let {name} := {rhs}\n{tail}"))
                 }
             }
@@ -361,9 +733,9 @@ fn translate_stmts(stmts: &[Stmt], in_option_do: bool, indent: usize) -> Result<
                 !rest.is_empty(),
                 "guard `if` without else must be followed by remaining statements"
             );
-            let c = translate_expr(cond, false)?;
-            let then_body = translate_block(then_branch, in_option_do, indent + 2)?;
-            let else_body = translate_stmts(rest, in_option_do, indent + 2)?;
+            let c = translate_expr(cond, false, env)?;
+            let then_body = translate_block(then_branch, in_option_do, indent + 2, env)?;
+            let else_body = translate_stmts(rest, in_option_do, indent + 2, env)?;
             Ok(format!(
                 "{pad}if {c} then\n{then_body}\n{pad}else\n{else_body}"
             ))
@@ -373,7 +745,7 @@ fn translate_stmts(stmts: &[Stmt], in_option_do: bool, indent: usize) -> Result<
                 rest.is_empty(),
                 "non-final bare expression statements are not supported"
             );
-            let rendered = translate_expr(expr, in_option_do)?;
+            let rendered = translate_expr(expr, in_option_do, env)?;
             let indented = rendered
                 .lines()
                 .map(|line| format!("{pad}{line}"))
@@ -385,8 +757,13 @@ fn translate_stmts(stmts: &[Stmt], in_option_do: bool, indent: usize) -> Result<
     }
 }
 
-fn translate_block(block: &Block, in_option_do: bool, indent: usize) -> Result<String> {
-    translate_stmts(&block.stmts, in_option_do, indent)
+fn translate_block(
+    block: &Block,
+    in_option_do: bool,
+    indent: usize,
+    env: &TypeEnv,
+) -> Result<String> {
+    translate_stmts(&block.stmts, in_option_do, indent, env)
 }
 
 fn extract_struct(s: &ItemStruct) -> Result<String> {
@@ -429,13 +806,13 @@ fn extract_enum(e: &ItemEnum) -> Result<String> {
     Ok(out)
 }
 
-fn extract_const(c: &ItemConst) -> Result<String> {
+fn extract_const(c: &ItemConst, env: &TypeEnv) -> Result<String> {
     let ty = translate_type(&c.ty)?;
-    let val = translate_expr(&c.expr, false)?;
+    let val = translate_expr(&c.expr, false, env)?;
     Ok(format!("def {} : {} := {}\n", c.ident, ty, val))
 }
 
-fn extract_fn(f: &ItemFn) -> Result<String> {
+fn extract_fn(f: &ItemFn, base_env: &TypeEnv) -> Result<String> {
     ensure!(
         f.sig.unsafety.is_none(),
         "`unsafe fn` is strictly forbidden in protocol-math"
@@ -445,6 +822,7 @@ fn extract_fn(f: &ItemFn) -> Result<String> {
         "generic fns are not supported in protocol-math"
     );
     let mut params = Vec::new();
+    let mut fn_env = base_env.clone();
     for arg in &f.sig.inputs {
         match arg {
             FnArg::Typed(pt) => {
@@ -452,18 +830,17 @@ fn extract_fn(f: &ItemFn) -> Result<String> {
                     Pat::Ident(pi) => pi.ident.to_string(),
                     _ => bail!("unsupported fn param pattern in protocol-math"),
                 };
-                let pty = translate_type(&pt.ty)?;
+                let parsed_ty = parse_rust_type(&pt.ty)?;
+                let pty = render_lean_type(&parsed_ty);
+                fn_env.locals.insert(pname.clone(), parsed_ty);
                 params.push(format!("({pname} : {pty})"));
             }
             FnArg::Receiver(_) => bail!("method receivers are not supported in protocol-math"),
         }
     }
-    let ret_ty = match &f.sig.output {
-        ReturnType::Default => "Unit".to_owned(),
-        ReturnType::Type(_, ty) => translate_type(ty)?,
-    };
+    let ret_ty = render_lean_type(&parse_return_type(&f.sig.output)?);
     let in_opt = is_option_return(&f.sig.output)?;
-    let body = translate_block(&f.block, in_opt, 2)?;
+    let body = translate_block(&f.block, in_opt, 2, &fn_env)?;
     Ok(format!(
         "def {} {} : {} :=\n{}\n",
         f.sig.ident,
@@ -473,11 +850,44 @@ fn extract_fn(f: &ItemFn) -> Result<String> {
     ))
 }
 
-/// Mechanically extract `crates/protocol-math/src/lib.rs` source bytes into a
-/// self-contained Lean 4 (`v4.33.0-rc2`) frozen `Defs/V1.lean` module.
-pub fn extract_rust_source_to_lean(rust_source: &str) -> Result<String> {
+fn collect_type_env(file: &syn::File) -> Result<TypeEnv> {
+    let mut env = TypeEnv::default();
+    for item in &file.items {
+        match item {
+            Item::Const(c) if is_pub(&c.vis) => {
+                env.consts
+                    .insert(c.ident.to_string(), parse_rust_type(&c.ty)?);
+            }
+            Item::Struct(s) if is_pub(&s.vis) => {
+                let mut fields = BTreeMap::new();
+                if let syn::Fields::Named(named) = &s.fields {
+                    for f in &named.named {
+                        let fname = f
+                            .ident
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("unnamed struct field"))?;
+                        fields.insert(fname.to_string(), parse_rust_type(&f.ty)?);
+                    }
+                }
+                env.struct_fields.insert(s.ident.to_string(), fields);
+            }
+            Item::Fn(f) if is_pub(&f.vis) => {
+                env.fn_returns
+                    .insert(f.sig.ident.to_string(), parse_return_type(&f.sig.output)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(env)
+}
+
+fn extract_rust_source_to_lean_internal(
+    rust_source: &str,
+    require_protocol_math_exports: bool,
+) -> Result<String> {
     let file = syn::parse_file(rust_source).context("failed parsing protocol-math Rust AST")?;
     let source_sha = sha256_hex(rust_source.as_bytes());
+    let base_env = collect_type_env(&file)?;
 
     let mut out = String::new();
     out.push_str(
@@ -487,7 +897,7 @@ SPDX-License-Identifier: Apache-2.0
 -/
 
 /-!
-# Mechanically Extracted Rust Settlement Core (`crates/protocol-math/src/lib.rs`)
+# Mechanically Extracted Rust Settlement Core (`crates/protocol-math/src/lib.rs`, V2)
 
 DO NOT EDIT BY HAND.
 Generated deterministically by `cargo xtask extract-protocol-math-lean` directly
@@ -498,10 +908,14 @@ Source SHA-256: `",
     out.push_str(
         "`
 
-Models exact Rust `u64` (`0 .. 2^64 - 1`) and `u128` checked/saturating arithmetic
-semantics (`Option UInt64` for overflow/underflow/div-by-zero rejection), eliminating
-the hand-transcription gap between live Rust settlement code and Lean 4 proofs.
+Models exact Rust `u64` (`0 .. 2^64 - 1`) and `u128` (`0 .. 2^128 - 1`) checked/saturating
+arithmetic semantics (`Option UInt64` for overflow/underflow/div-by-zero rejection),
+including live-contract-aligned V2 payout (`compute_task_payout_v2`) and 9-outcome
+cross-chain leg settlement (`compute_xleg_split_v2`), inside `namespace ProtocolMathV2`
+so frozen `Defs.V1` remains immutable and collision-free.
 -/
+
+namespace ProtocolMathV2
 
 /-- Exact `2^64` modulus matching Rust `u64::MAX + 1`. -/
 def U64_MOD : Nat := 18446744073709551616
@@ -537,6 +951,14 @@ def u64SaturatingSub (a b : UInt64) : UInt64 :=
 def u64Min (a b : UInt64) : UInt64 :=
   if a.toNat ≤ b.toNat then a else b
 
+/-- Rust `u128::checked_add` (modeled in `Nat` with exact `2^128` ceiling). -/
+def u128CheckedAdd (a b : Nat) : Option Nat :=
+  if a + b < U128_MOD then some (a + b) else none
+
+/-- Rust `u128::checked_sub`. -/
+def u128CheckedSub (a b : Nat) : Option Nat :=
+  if b ≤ a then some (a - b) else none
+
 /-- Rust `u128::checked_mul` (modeled in `Nat` with exact `2^128` ceiling). -/
 def u128CheckedMul (a b : Nat) : Option Nat :=
   if a * b < U128_MOD then some (a * b) else none
@@ -564,7 +986,7 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
         match item {
             Item::Const(c) if is_pub(&c.vis) => {
                 seen_names.insert(c.ident.to_string());
-                consts.push(extract_const(c)?);
+                consts.push(extract_const(c, &base_env)?);
             }
             Item::Struct(s) if is_pub(&s.vis) => {
                 seen_names.insert(s.ident.to_string());
@@ -577,7 +999,7 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
             Item::Fn(f) if is_pub(&f.vis) => {
                 let name = f.sig.ident.to_string();
                 seen_names.insert(name.clone());
-                let rendered = extract_fn(f)?;
+                let rendered = extract_fn(f, &base_env)?;
                 if name == "mul_div_u64" {
                     helpers.push(rendered);
                 } else {
@@ -585,11 +1007,22 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
                 }
             }
             Item::Mod(m) => {
-                // Allow `#[cfg(test)] mod tests` only; reject non-test submodules.
-                let is_cfg_test = m.attrs.iter().any(|a| a.path().is_ident("cfg"));
+                // Allow only `#[cfg(test)]` / `#[cfg(kani)]` submodules, or a private wrapper
+                // module whose items are all `#[cfg(test)]` / `#[cfg(kani)]` (used to scope
+                // `#[allow(unexpected_cfgs)]` strictly around `#[cfg(kani)]` harnesses).
+                let all_inner_cfg_only = !is_pub(&m.vis)
+                    && m.content.as_ref().is_some_and(|(_, items)| {
+                        !items.is_empty()
+                            && items.iter().all(|inner| match inner {
+                                Item::Mod(inner_mod) => {
+                                    is_allowed_non_prod_cfg_mod(&inner_mod.attrs)
+                                }
+                                _ => false,
+                            })
+                    });
                 ensure!(
-                    is_cfg_test,
-                    "unexpected non-test submodule `{}` in protocol-math",
+                    is_allowed_non_prod_cfg_mod(&m.attrs) || all_inner_cfg_only,
+                    "unexpected non-test/non-kani submodule `{}` in protocol-math",
                     m.ident
                 );
             }
@@ -597,23 +1030,28 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
         }
     }
 
-    ensure!(
-        seen_names.contains("compute_route_and_recoup")
-            && seen_names.contains("compute_mark_default")
-            && seen_names.contains("compute_task_payout")
-            && seen_names.contains("compute_xleg_split")
-            && seen_names.contains("mul_div_u64"),
-        "protocol-math missing required public settlement functions"
-    );
+    if require_protocol_math_exports {
+        ensure!(
+            seen_names.contains("compute_route_and_recoup")
+                && seen_names.contains("compute_mark_default")
+                && seen_names.contains("compute_task_payout")
+                && seen_names.contains("compute_task_payout_v2")
+                && seen_names.contains("compute_xleg_split")
+                && seen_names.contains("compute_xleg_split_v2")
+                && seen_names.contains("mul_div_u64"),
+            "protocol-math missing required public settlement functions"
+        );
+    }
 
     for block in consts.into_iter().chain(types).chain(helpers).chain(fns) {
         out.push_str(&block);
         out.push('\n');
     }
 
-    // Emit differential `#guard` assertions mirroring `crates/protocol-math`'s Rust unit tests.
-    out.push_str(
-        "-- Differential #guard sanity checks mirroring `crates/protocol-math` Rust unit tests.\n\
+    if require_protocol_math_exports {
+        // Emit differential `#guard` assertions mirroring `crates/protocol-math`'s Rust unit tests.
+        out.push_str(
+            "-- Differential #guard sanity checks mirroring `crates/protocol-math` Rust unit tests.\n\
 #guard compute_route_and_recoup 6624280 1224280 2600000 0 =\n\
   some { to_backer := 2600000, to_recipient := 2800000, new_recouped := 2600000, remaining_balance := 1224280 }\n\
 #guard compute_route_and_recoup 2000000 1224280 100 101 = none\n\
@@ -625,15 +1063,54 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
 #guard compute_task_payout 10000000 699999 700000 1000000 1000 =\n\
   some { payment_amount := 0, fee_amount := 0, client_refund := 10000000 }\n\
 #guard compute_task_payout 1000 5 0 10 1001 = none\n\
+#guard compute_task_payout_v2 1000000 1000000 200000 2500 =\n\
+  some { payment_amount := 750000, fee_amount := 250000, client_refund := 0 }\n\
+#guard compute_task_payout_v2 1000000 600000 200000 1000 =\n\
+  some { payment_amount := 450000, fee_amount := 50000, client_refund := 500000 }\n\
+#guard compute_task_payout_v2 1000000 200000 200000 1000 =\n\
+  some { payment_amount := 0, fee_amount := 0, client_refund := 1000000 }\n\
+#guard compute_task_payout_v2 1000000 1000000 1000000 1000 =\n\
+  some { payment_amount := 0, fee_amount := 0, client_refund := 1000000 }\n\
+#guard compute_task_payout_v2 1000000 500000 200000 2501 = none\n\
 #guard compute_xleg_split 1000000 900000 1000 true XOutcome.P1Wins =\n\
   some { to_player := 1900000, to_fee := 0, to_prize := 0, to_pool_reimburse := 0, tranche_released := 0 }\n\
-#guard compute_xleg_split 18446744073709551615 1 1000 true XOutcome.P1Wins = none\n",
-    );
+#guard compute_xleg_split 18446744073709551615 1 1000 true XOutcome.P1Wins = none\n\
+#guard compute_xleg_split_v2 50000000 40000000 5000 true XOutcomeKind.HeteroP1Wins =\n\
+  some { to_player := 90000000, to_treasury := 0, to_prize := 0, to_pool_reimburse := 0, tranche_released := 0 }\n\
+#guard compute_xleg_split_v2 50000000 40000000 5000 true XOutcomeKind.HeteroP2Wins =\n\
+  some { to_player := 0, to_treasury := 0, to_prize := 0, to_pool_reimburse := 50000000, tranche_released := 40000000 }\n\
+#guard compute_xleg_split_v2 1000001 7000000 5000 true XOutcomeKind.HomogP1Correct =\n\
+  some { to_player := 500000, to_treasury := 250000, to_prize := 250001, to_pool_reimburse := 0, tranche_released := 7000000 }\n\
+#guard compute_xleg_split_v2 1 1 1999 true XOutcomeKind.HomogBothCorrect = none\n\
+#guard compute_xleg_split_v2 1 1 8001 true XOutcomeKind.HomogBothCorrect = none\n\
+#guard compute_xleg_split_v2 18446744073709551615 1 5000 true XOutcomeKind.HeteroP1Wins = none\n",
+        );
+    }
 
+    out.push_str("\nend ProtocolMathV2\n");
     Ok(out)
 }
 
+/// Mechanically extract `crates/protocol-math/src/lib.rs` source bytes into a
+/// self-contained Lean 4 (`v4.33.0-rc2`) `Defs/V2.lean` module.
+pub fn extract_rust_source_to_lean(rust_source: &str) -> Result<String> {
+    extract_rust_source_to_lean_internal(rust_source, true)
+}
+
 pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Result<()> {
+    // Always verify frozen V1.lean remains untouched.
+    let v1_path = repo_root.join(PROTOCOL_MATH_V1_REL_LEAN);
+    let v1_bytes = fs::read(&v1_path)
+        .with_context(|| format!("missing frozen V1 Lean file {}", v1_path.display()))?;
+    let v1_sha = sha256_hex(&v1_bytes);
+    ensure!(
+        v1_sha == PROTOCOL_MATH_V1_FROZEN_SHA256,
+        "frozen {} was mutated! expected sha256:{}, got sha256:{}",
+        PROTOCOL_MATH_V1_REL_LEAN,
+        PROTOCOL_MATH_V1_FROZEN_SHA256,
+        v1_sha
+    );
+
     let rs_path = repo_root.join(PROTOCOL_MATH_REL_RS);
     let lean_path = repo_root.join(PROTOCOL_MATH_REL_LEAN);
     let rust_source = fs::read_to_string(&rs_path)
@@ -654,7 +1131,7 @@ pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Res
             rs_path.display()
         );
         println!(
-            "OK: {} matches Rust AST extraction of {} byte-for-byte",
+            "OK: {} matches Rust AST extraction of {} byte-for-byte (frozen V1 verified)",
             PROTOCOL_MATH_REL_LEAN, PROTOCOL_MATH_REL_RS
         );
         return Ok(());
@@ -667,7 +1144,7 @@ pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Res
     fs::write(&lean_path, &generated)
         .with_context(|| format!("failed writing {}", lean_path.display()))?;
     println!(
-        "Extracted {} -> {} ({} bytes)",
+        "Extracted {} -> {} ({} bytes; frozen V1 untouched)",
         PROTOCOL_MATH_REL_RS,
         PROTOCOL_MATH_REL_LEAN,
         generated.len()
@@ -709,6 +1186,87 @@ mod tests {
         // `unsafe fn` MUST fail extraction closed.
         let unsafe_fn = rs_source.replace("pub fn mul_div_u64", "pub unsafe fn mul_div_u64");
         assert!(extract_rust_source_to_lean(&unsafe_fn).is_err());
+    }
+
+    #[test]
+    fn parenthesized_u64_never_widens_to_u128_while_explicit_cast_widens() {
+        let snippet = r#"
+pub fn mul_paren_u64(a: u64, b: u64) -> Option<u64> {
+    (a).checked_mul(b)
+}
+
+pub fn div_nested_paren_u64(a: u64, b: u64) -> Option<u64> {
+    (((a))).checked_div(b)
+}
+
+pub fn u64_named_prod_stays_u64(a: u64, b: u64) -> Option<u64> {
+    let prod = a.checked_add(1)?;
+    prod.checked_mul(b)
+}
+
+pub fn mul_div_cast_u128(a: u64, b: u64) -> Option<u64> {
+    let numerator = (a as u128).checked_mul(b as u128)?;
+    let quot = numerator.checked_div(10_000u128)?;
+    u64::try_from(quot).ok()
+}
+"#;
+        let lean = extract_rust_source_to_lean_internal(snippet, false).unwrap();
+
+        let fn_body = |name: &str| -> String {
+            let marker = format!("def {name} ");
+            let start = lean.find(&marker).expect("missing extracted def");
+            let tail = &lean[start..];
+            let end = tail.find("\n\n").unwrap_or(tail.len());
+            tail[..end].to_owned()
+        };
+
+        let mul_paren = fn_body("mul_paren_u64");
+        assert!(
+            mul_paren.contains("u64CheckedMul"),
+            "expected u64CheckedMul in:\n{mul_paren}"
+        );
+        assert!(
+            !mul_paren.contains("u128CheckedMul"),
+            "parenthesized u64 must NEVER silently widen to u128CheckedMul:\n{mul_paren}"
+        );
+
+        let div_nested = fn_body("div_nested_paren_u64");
+        assert!(
+            div_nested.contains("u64CheckedDiv"),
+            "expected u64CheckedDiv in:\n{div_nested}"
+        );
+        assert!(
+            !div_nested.contains("u128CheckedDiv"),
+            "nested parenthesized u64 must NEVER silently widen to u128CheckedDiv:\n{div_nested}"
+        );
+
+        let prod_u64 = fn_body("u64_named_prod_stays_u64");
+        assert!(
+            prod_u64.contains("u64CheckedMul"),
+            "u64 local named `prod` must use u64CheckedMul:\n{prod_u64}"
+        );
+        assert!(
+            !prod_u64.contains("u128CheckedMul"),
+            "u64 local named `prod` must NEVER widen to u128CheckedMul:\n{prod_u64}"
+        );
+
+        let cast_u128 = fn_body("mul_div_cast_u128");
+        assert!(
+            cast_u128.contains("u128CheckedMul"),
+            "explicit `(a as u128).checked_mul(b as u128)` must use u128CheckedMul:\n{cast_u128}"
+        );
+        assert!(
+            cast_u128.contains("u128CheckedDiv"),
+            "u128 local `numerator.checked_div(10_000u128)` must use u128CheckedDiv:\n{cast_u128}"
+        );
+
+        // Mixed u128 receiver + u64 arg MUST fail extraction closed.
+        let mismatched = r#"
+pub fn bad_mix(a: u64, b: u64) -> Option<u128> {
+    (a as u128).checked_mul(b)
+}
+"#;
+        assert!(extract_rust_source_to_lean_internal(mismatched, false).is_err());
     }
 
     #[test]

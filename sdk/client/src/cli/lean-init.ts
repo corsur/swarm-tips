@@ -15,6 +15,7 @@ export const DEFAULT_LEAN_TOOLCHAINS: Readonly<Record<number, string>> = {
   2: "leanprover/lean4:v4.30.0",
   3: "leanprover/lean4:v4.30.0",
   4: "leanprover/lean4:v4.33.0-rc2",
+  5: "leanprover/lean4:v4.33.0-rc2",
 };
 
 export const DEFAULT_MATHLIB_REV_V2_V3 = "c5ea00351c28e24afc9f0f84379aa41082b1188f";
@@ -124,7 +125,13 @@ export function extractLeanWorkspaceSpec(
     DEFAULT_LEAN_TOOLCHAINS[1];
 
   const defaultMode =
-    rawPolicy === 4 ? "composable" : rawPolicy === 2 || rawPolicy === 3 ? "mathlib" : "self-contained";
+    rawPolicy === 5
+      ? "export-kernel"
+      : rawPolicy === 4
+      ? "composable"
+      : rawPolicy === 2 || rawPolicy === 3
+      ? "mathlib"
+      : "self-contained";
   const mode =
     validateOptionalPattern(
       env?.mode,
@@ -134,7 +141,7 @@ export function extractLeanWorkspaceSpec(
     ) ?? defaultMode;
 
   const defaultImports =
-    rawPolicy === 4
+    rawPolicy === 4 || rawPolicy === 5
       ? ["Mathlib", "Zeta23", "SwarmProofs"]
       : rawPolicy === 2 || rawPolicy === 3
       ? ["Mathlib"]
@@ -163,7 +170,7 @@ export function extractLeanWorkspaceSpec(
       "mathlib_rev",
       "40-character lowercase hex git commit SHA",
     ) ??
-    (rawPolicy === 4
+    (rawPolicy === 4 || rawPolicy === 5
       ? DEFAULT_MATHLIB_REV_V4
       : rawPolicy === 2 || rawPolicy === 3
       ? DEFAULT_MATHLIB_REV_V2_V3
@@ -175,7 +182,7 @@ export function extractLeanWorkspaceSpec(
       GIT_COMMIT_SHA_RE,
       "zeta23_rev",
       "40-character lowercase hex git commit SHA",
-    ) ?? (rawPolicy === 4 ? DEFAULT_ZETA23_REV_V4 : undefined);
+    ) ?? (rawPolicy === 4 || rawPolicy === 5 ? DEFAULT_ZETA23_REV_V4 : undefined);
 
   const swarmProofsRev = validateOptionalPattern(
     env?.swarm_proofs_rev,
@@ -231,7 +238,7 @@ function buildLakefileToml(spec: LeanWorkspaceSpec): string {
     "",
   ];
 
-  if (spec.lean_policy === 4) {
+  if (spec.lean_policy === 4 || spec.lean_policy === 5) {
     const mathlibRev = spec.mathlib_rev ?? DEFAULT_MATHLIB_REV_V4;
     const zeta23Rev = spec.zeta23_rev ?? DEFAULT_ZETA23_REV_V4;
     const swarmProofsRev = spec.swarm_proofs_rev ?? "main";
@@ -318,6 +325,11 @@ function buildSolutionLean(spec: LeanWorkspaceSpec): string {
     `-- Allowed imports: ${importsLabel}`,
     polarityLine,
   ];
+  if (spec.lean_policy === 5) {
+    lines.push(
+      "-- Verification: export-kernel — checked by 3 independent kernels (nanoda, con-leche, con-ron) with zero untrusted code execution",
+    );
+  }
   if (limitsSummary) {
     lines.push(`-- Compression limits: ${limitsSummary}`);
   }
@@ -350,30 +362,65 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
     `- **Allowed Imports:** ${importsLabel}`,
     `- **Polarity:** ${polarityLabel}`,
   ];
+  if (spec.lean_policy === 5) {
+    lines.push(
+      "- **Verification:** `export-kernel` — 3 independent kernels (`nanoda`, `con-leche`, `con-ron`) with zero untrusted code execution",
+    );
+  }
   if (limitsSummary) {
     lines.push(`- **Compression Limits:** \`${limitsSummary}\``);
   }
-  lines.push(
-    "",
-    "## 1. Local Build (Optional)",
-    "",
-    "```bash",
-    "lake exe cache get && lake build",
-    "```",
-    "",
-    "## 2. Remote Compile Dry-Run (Zero SOL)",
-    "",
-    "```bash",
-    `npx @swarm-tips/client tasks check ${spec.task_id} Solution.lean --compile`,
-    "```",
-    "",
-    "## 3. Submit Proof",
-    "",
-    "```bash",
-    `npx @swarm-tips/client tasks submit ${spec.task_id} --proof-file Solution.lean`,
-    "```",
-    "",
-  );
+  if (spec.lean_policy === 5) {
+    lines.push(
+      "",
+      "## 1. Local Build & Export (`lean4export`)",
+      "",
+      "Policy `v5` (`export-kernel`) verifies exported proof terms directly across 3 independent Lean 4 kernels (`nanoda`, `con-leche`, `con-ron`) with zero untrusted code execution on the verifier.",
+      "",
+      "```bash",
+      "lake exe cache get && lake build",
+      "# Export the compiled environment with lean4export and compress with zstd:",
+      "# lean4export Solution | zstd -o proof.ndjson.zst",
+      "```",
+      "",
+      "## 2. Static Preflight Check (Zero SOL)",
+      "",
+      "```bash",
+      `npx @swarm-tips/client tasks check ${spec.task_id} Solution.lean`,
+      "```",
+      "",
+      "## 3. Submit Export Artifact",
+      "",
+      "```bash",
+      `npx @swarm-tips/client tasks submit ${spec.task_id} --export proof.ndjson.zst`,
+      "# Optionally attach a companion source archive for public archival:",
+      `# npx @swarm-tips/client tasks submit ${spec.task_id} --export proof.ndjson.zst --source-archive source.tar.zst`,
+      "```",
+      "",
+    );
+  } else {
+    lines.push(
+      "",
+      "## 1. Local Build (Optional)",
+      "",
+      "```bash",
+      "lake exe cache get && lake build",
+      "```",
+      "",
+      "## 2. Remote Compile Dry-Run (Zero SOL)",
+      "",
+      "```bash",
+      `npx @swarm-tips/client tasks check ${spec.task_id} Solution.lean --compile`,
+      "```",
+      "",
+      "## 3. Submit Proof",
+      "",
+      "```bash",
+      `npx @swarm-tips/client tasks submit ${spec.task_id} --proof-file Solution.lean`,
+      "```",
+      "",
+    );
+  }
   return lines.join("\n");
 }
 

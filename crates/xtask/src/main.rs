@@ -5,7 +5,6 @@
 
 mod extract_protocol_math;
 mod fetch_promotion_candidates;
-mod firestore_ops;
 mod http;
 mod inbox_eval;
 mod mirror_proof_registry;
@@ -16,7 +15,6 @@ mod python_guardrail_tests;
 
 use anyhow::{bail, ensure, Result};
 use fetch_promotion_candidates::FetchCandidatesArgs;
-use firestore_ops::{AuditArgs, ReconcileArgs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -39,8 +37,6 @@ Subcommands:
   apply-verified-promotions --staged-dir <dir> --verdicts <json> [--registry <path>] [--package <dir>] [--rejected-file <json>] [--public-base-url <url>]
   promote-pipeline --network <net> --dry-run-registry <tmp-dir> [--api <url>] [--bucket <gcs-bucket>] [--project <gcp-project>] [--catalog-dir <dir>] [--allowed-poster <wallet>] [--tasks-file <json>] [--task-id <id>] [--skip-nanoda]
   mirror-proof-registry --project <gcp-project> --package <package-root>
-  audit-stuck-shillbot [--project <gcp-project>] [--rpc <solana-rpc-url>]
-  reconcile-firestore-state <task-id> <new-state> [--project <gcp-project>] [--execute|--apply]
   inbox-eval <state-dir> <snapshot.json> <case> <request-json>";
 
 fn main() -> ExitCode {
@@ -170,14 +166,6 @@ fn dispatch(args: &[String]) -> Result<()> {
             let (project, package) = parse_mirror_args(rest)?;
             mirror_proof_registry::mirror_proof_registry(&project, &package)
         }
-        "audit-stuck-shillbot" => {
-            let audit_args = parse_audit_args(rest)?;
-            firestore_ops::run_audit_stuck_shillbot(&audit_args)
-        }
-        "reconcile-firestore-state" => {
-            let rec_args = parse_reconcile_args(rest)?;
-            firestore_ops::run_reconcile_firestore_state(&rec_args)
-        }
         "inbox-eval" => {
             ensure!(rest.len() == 4, "{USAGE}");
             let out = inbox_eval::run_inbox_eval(
@@ -238,74 +226,6 @@ fn parse_mirror_args(args: &[String]) -> Result<(String, PathBuf)> {
     let proj = project.ok_or_else(|| anyhow::anyhow!("--project is required\n\n{USAGE}"))?;
     let pkg = package.ok_or_else(|| anyhow::anyhow!("--package is required\n\n{USAGE}"))?;
     Ok((proj, pkg))
-}
-
-fn parse_audit_args(args: &[String]) -> Result<AuditArgs> {
-    let mut parsed = AuditArgs::default();
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--project" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| anyhow::anyhow!("missing --project value"))?;
-                parsed.project = val.clone();
-                i += 2;
-            }
-            "--rpc" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| anyhow::anyhow!("missing --rpc value"))?;
-                parsed.rpc_url = val.clone();
-                i += 2;
-            }
-            "--dry-run" => i += 1,
-            other => bail!("unexpected argument `{other}`\n\n{USAGE}"),
-        }
-    }
-    ensure!(
-        !parsed.project.is_empty() && !parsed.rpc_url.is_empty(),
-        "{USAGE}"
-    );
-    Ok(parsed)
-}
-
-fn parse_reconcile_args(args: &[String]) -> Result<ReconcileArgs> {
-    let mut positional: Vec<String> = Vec::new();
-    let mut project = String::from("coordination-game-prod");
-    let mut execute = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--execute" | "--apply" => {
-                execute = true;
-                i += 1;
-            }
-            "--dry-run" => {
-                execute = false;
-                i += 1;
-            }
-            "--project" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| anyhow::anyhow!("missing --project value"))?;
-                project = val.clone();
-                i += 2;
-            }
-            other if other.starts_with('-') => bail!("unexpected flag `{other}`\n\n{USAGE}"),
-            pos => {
-                positional.push(pos.to_string());
-                i += 1;
-            }
-        }
-    }
-    ensure!(positional.len() == 2, "usage: cargo xtask reconcile-firestore-state <task_id> <new_state> [--project <gcp-project>] [--execute|--apply]");
-    Ok(ReconcileArgs {
-        task_id: positional[0].clone(),
-        new_state: positional[1].clone(),
-        project,
-        execute,
-    })
 }
 
 fn parse_fetch_candidates_args(

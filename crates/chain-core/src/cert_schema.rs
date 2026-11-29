@@ -587,3 +587,31 @@ mod tests {
         assert_eq!(timeout_oc.encode().len(), 352);
     }
 }
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    mod proofs {
+        use super::super::*;
+
+        #[kani::proof]
+        fn verify_checkpoint_derive_outcome_kind_total() {
+            let cp = Checkpoint {
+                match_live_digest: [0u8; 32],
+                step_count: kani::any(),
+                p1_commit: [0u8; 32],
+                p2_commit: [0u8; 32],
+                p1_guess: kani::any(),
+                p2_guess: kani::any(),
+                first_committer: kani::any(),
+                matchup_type: kani::any(),
+                transcript_hash: [0u8; 32],
+                r_matchup: [0u8; 32],
+            };
+            let kind = cp.derive_outcome_kind();
+            let wire = kind as u8;
+            assert!(wire <= 8);
+            assert!(OutcomeKind::from_u8(wire) == Some(kind));
+        }
+    }
+}

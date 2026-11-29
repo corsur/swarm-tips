@@ -6,10 +6,46 @@ import {CrossChainGame} from "../src/CrossChainGame.sol";
 import {CertLib} from "../src/CertLib.sol";
 import {ERC1967Proxy} from "../lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
-/// @dev Handler driving randomized lifecycles. Every action keeps a
-///      running tally of stake ETH that has entered the contract and is
-///      not yet refunded/settled, so the invariant can check the contract
-///      never holds less than it owes.
+/// @dev Hostile player contract that reverts on ETH receive to prove
+///      CrossChainGame's push-preferred `_settle` fallback to `withdrawable`
+///      never blocks settlement, refunds, or tranche release.
+contract RevertingCrossChainPlayer {
+    CrossChainGame public immutable game;
+
+    constructor(CrossChainGame game_) {
+        game = game_;
+    }
+
+    function createMatch(
+        bytes32 matchId,
+        address sessionKey,
+        address counterSessionKey,
+        bool playerIsP1,
+        uint64 fundDeadline,
+        uint64 matchDeadline,
+        bytes calldata operatorSig
+    ) external payable {
+        game.createMatch{value: msg.value}(
+            matchId, sessionKey, counterSessionKey, playerIsP1, fundDeadline, matchDeadline, operatorSig
+        );
+    }
+
+    function tryWithdraw() external returns (bool) {
+        try game.withdraw() {
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    receive() external payable {
+        revert("hostile cross-chain receiver");
+    }
+}
+
+/// @dev Handler driving randomized lifecycles including `pause`/`unpause`,
+///      counter-equivocation & local-equivocation slashing, refund paths,
+///      owner pool/prize sweeps, both player seats, and a reverting ETH receiver.
 contract Handler is Test {
     CrossChainGame public game;
 
@@ -18,6 +54,8 @@ contract Handler is Test {
     uint256 public counterPk = 0xCA7;
     address public player = makeAddr("invPlayer");
     address public treasury;
+    address public owner;
+    RevertingCrossChainPlayer public hostilePlayer;
 
     uint128 public constant STAKE = 0.0025 ether;
     uint128 public constant MAX_TRANCHE = 0.005 ether;
@@ -25,6 +63,8 @@ contract Handler is Test {
     bytes32 public constant R_MATCHUP = bytes32(uint256(0xE1));
 
     struct MatchMeta {
+        address playerAddr;
+        bool playerIsP1;
         uint64 quoteTimestamp;
         uint64 matchDeadline;
         uint128 tranche;
@@ -34,17 +74,20 @@ contract Handler is Test {
     mapping(bytes32 => MatchMeta) public meta;
     uint256 public createdCount;
 
-    constructor(CrossChainGame game_, address treasury_) {
+    constructor(CrossChainGame game_, address owner_, address treasury_) {
         game = game_;
+        owner = owner_;
         treasury = treasury_;
+        hostilePlayer = new RevertingCrossChainPlayer(game_);
         vm.deal(player, 1000 ether);
+        vm.deal(address(this), 1000 ether);
     }
 
-    function _legB(uint128 tranche) internal view returns (CertLib.Leg memory) {
+    function _legB(address playerAddr, uint128 tranche) internal view returns (CertLib.Leg memory) {
         return CertLib.Leg({
             chainTag: keccak256("eip155:84532"),
             contractId: bytes32(uint256(uint160(address(game)))),
-            player: bytes32(uint256(uint160(player))),
+            player: bytes32(uint256(uint160(playerAddr))),
             sessionKey: vm.addr(localPk),
             stake: STAKE,
             tranche: tranche
@@ -65,14 +108,13 @@ contract Handler is Test {
                 stake: 0.05 ether,
                 tranche: mm.tranche
             }),
-            legB: _legB(mm.tranche),
+            legB: _legB(mm.playerAddr, mm.tranche),
             quoteTimestamp: mm.quoteTimestamp,
             quoteMaxAgeSecs: 600,
             matchDeadline: mm.matchDeadline,
             claimWindowSecs: CLAIM_WINDOW,
-            // Seat invariant: createMatch uses playerIsP1=true, so the EVM leg
-            // (player) is P1 → aIsP1=0 (the contract enforces (aIsP1==1) != playerIsP1).
-            aIsP1: 0
+            // Seat invariant: contract enforces (aIsP1 == 1) != playerIsP1.
+            aIsP1: mm.playerIsP1 ? 0 : 1
         });
     }
 
@@ -81,7 +123,11 @@ contract Handler is Test {
         return abi.encodePacked(r, s, v);
     }
 
-    function _checkpoint(bytes32 liveDigest, uint8 stepCount) internal pure returns (CertLib.Checkpoint memory) {
+    function _checkpoint(bytes32 liveDigest, uint8 stepCount, bytes32 transcriptSalt)
+        internal
+        pure
+        returns (CertLib.Checkpoint memory)
+    {
         uint8 p1Guess = stepCount >= 3 ? 1 : 255;
         uint8 p2Guess = stepCount == 4 ? 0 : 255;
         return CertLib.Checkpoint({
@@ -93,14 +139,15 @@ contract Handler is Test {
             p2Guess: p2Guess,
             firstCommitter: 1,
             matchupType: 1,
-            transcriptHash: keccak256(abi.encode("t", stepCount)),
+            transcriptHash: keccak256(abi.encode("t", stepCount, transcriptSalt)),
             rMatchup: R_MATCHUP
         });
     }
 
-    function _createFunded() internal returns (bytes32 id) {
+    function _createFunded(bool useHostile, bool playerIsP1) internal returns (bytes32 id) {
         id = keccak256(abi.encode("inv", createdCount));
         createdCount++;
+        address playerAddr = useHostile ? address(hostilePlayer) : player;
         uint64 fundDeadline = uint64(block.timestamp + 1 days);
         uint64 matchDeadline = uint64(block.timestamp + 2 days);
         bytes32 createDigest = keccak256(
@@ -108,35 +155,49 @@ contract Handler is Test {
                 block.chainid,
                 address(game),
                 id,
-                player,
+                playerAddr,
                 vm.addr(localPk),
                 vm.addr(counterPk),
-                true,
+                playerIsP1,
                 fundDeadline,
                 matchDeadline
             )
         );
-        vm.prank(player);
-        game.createMatch{value: STAKE}(
-            id, vm.addr(localPk), vm.addr(counterPk), true, fundDeadline, matchDeadline, _sign(operatorPk, createDigest)
-        );
-        meta[id] = MatchMeta({quoteTimestamp: uint64(block.timestamp), matchDeadline: matchDeadline, tranche: 0});
+        bytes memory sig = _sign(operatorPk, createDigest);
+        if (useHostile) {
+            hostilePlayer.createMatch{value: STAKE}(
+                id, vm.addr(localPk), vm.addr(counterPk), playerIsP1, fundDeadline, matchDeadline, sig
+            );
+        } else {
+            vm.prank(player);
+            game.createMatch{value: STAKE}(
+                id, vm.addr(localPk), vm.addr(counterPk), playerIsP1, fundDeadline, matchDeadline, sig
+            );
+        }
+        meta[id] = MatchMeta({
+            playerAddr: playerAddr,
+            playerIsP1: playerIsP1,
+            quoteTimestamp: uint64(block.timestamp),
+            matchDeadline: matchDeadline,
+            tranche: 0
+        });
         openMatches.push(id);
     }
 
-    function createOnly() external {
-        _createFunded();
+    function createOnly(bool useHostile, bool playerIsP1) external {
+        if (game.paused()) return;
+        _createFunded(useHostile, playerIsP1);
     }
 
-    function createAndLock(uint128 trancheSeed) external {
+    function createAndLock(uint128 trancheSeed, bool useHostile, bool playerIsP1) external {
+        if (game.paused()) return;
         uint128 tranche = uint128(bound(trancheSeed, 0, MAX_TRANCHE));
         if (game.poolFree() < tranche) return;
-        // Respect M6 rolling-24h cap so handler calls don't revert.
         bool newWindow = block.timestamp >= uint256(game.trancheWindowStart()) + 1 days;
         uint256 windowLocked = newWindow ? 0 : game.trancheLockedInWindow();
         if (windowLocked + tranche > game.dailyTrancheCapWei()) return;
 
-        bytes32 id = _createFunded();
+        bytes32 id = _createFunded(useHostile, playerIsP1);
         meta[id].tranche = tranche;
         CertLib.MatchLiveCert memory cert = _cert(id);
         game.lockTranche(cert, _sign(operatorPk, CertLib.matchLiveDigest(cert)));
@@ -148,7 +209,7 @@ contract Handler is Test {
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,, bool localEq, bool counterEq,,,,,,,,,,) = game.matches(id);
         bool canSettle = status == CrossChainGame.Status.Locked
-            || (status == CrossChainGame.Status.Claiming && !localEq && !counterEq);
+            || (status == CrossChainGame.Status.Claiming && !localEq && !counterEq && !game.localEquivocated(id));
         if (!canSettle) return;
 
         uint8 kind = rawKind % 9;
@@ -177,12 +238,17 @@ contract Handler is Test {
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,, bool localEq,,,,,,, uint64 windowEnd,,,,) = game.matches(id);
-        if (status != CrossChainGame.Status.Locked || localEq || block.timestamp > windowEnd) return;
+        if (
+            status != CrossChainGame.Status.Locked || localEq || game.localEquivocated(id)
+                || block.timestamp > windowEnd
+        ) {
+            return;
+        }
 
         uint8 step = stepSeed % 5; // 0..=4
         CertLib.MatchLiveCert memory cert = _cert(id);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
-        CertLib.Checkpoint memory cp = _checkpoint(liveDigest, step);
+        CertLib.Checkpoint memory cp = _checkpoint(liveDigest, step, bytes32(uint256(1)));
         bytes32 cpDigest = CertLib.checkpointDigest(cp);
         bytes[3] memory liveSigs =
             [_sign(counterPk, liveDigest), _sign(localPk, liveDigest), _sign(operatorPk, liveDigest)];
@@ -196,17 +262,57 @@ contract Handler is Test {
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,, bool localEq,,,,,,, uint64 windowEnd,, uint8 bestStep,,) = game.matches(id);
         if (
-            status != CrossChainGame.Status.Claiming || localEq || block.timestamp > windowEnd
-                || bestStep >= CertLib.TERMINAL_STEP_COUNT
+            status != CrossChainGame.Status.Claiming || localEq || game.localEquivocated(id)
+                || block.timestamp > windowEnd || bestStep >= CertLib.TERMINAL_STEP_COUNT
         ) return;
 
         uint8 nextStep = uint8(bound(stepSeed, bestStep + 1, CertLib.TERMINAL_STEP_COUNT));
         CertLib.MatchLiveCert memory cert = _cert(id);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
-        CertLib.Checkpoint memory cp = _checkpoint(liveDigest, nextStep);
+        CertLib.Checkpoint memory cp = _checkpoint(liveDigest, nextStep, bytes32(uint256(1)));
         bytes32 cpDigest = CertLib.checkpointDigest(cp);
         bytes[2] memory cpSigs = [_sign(counterPk, cpDigest), _sign(localPk, cpDigest)];
         game.supersedeClaim(cert, cp, cpSigs);
+    }
+
+    /// @dev Counterparty double-signs at the same stepCount -> counter-equivocation slashing.
+    function submitCounterEquivocationOne(uint256 idx, uint8 stepSeed) external {
+        if (openMatches.length == 0) return;
+        idx = bound(idx, 0, openMatches.length - 1);
+        bytes32 id = openMatches[idx];
+        (CrossChainGame.Status status,,,,,, bool counterEq,,,,,, uint64 windowEnd,,,,) = game.matches(id);
+        if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
+        if (counterEq || block.timestamp > windowEnd) return;
+
+        uint8 step = stepSeed % 5;
+        CertLib.MatchLiveCert memory cert = _cert(id);
+        bytes32 liveDigest = CertLib.matchLiveDigest(cert);
+        CertLib.Checkpoint memory cpA = _checkpoint(liveDigest, step, bytes32(uint256(10)));
+        CertLib.Checkpoint memory cpB = _checkpoint(liveDigest, step, bytes32(uint256(20)));
+        game.submitEquivocationProof(
+            cert,
+            cpA,
+            cpB,
+            _sign(counterPk, CertLib.checkpointDigest(cpA)),
+            _sign(counterPk, CertLib.checkpointDigest(cpB))
+        );
+    }
+
+    /// @dev Local player double-signs at the same stepCount -> immediate local forfeiture path.
+    function proveLocalEquivocationOne(uint256 idx, uint8 stepSeed) external {
+        if (openMatches.length == 0) return;
+        idx = bound(idx, 0, openMatches.length - 1);
+        bytes32 id = openMatches[idx];
+        (CrossChainGame.Status status,,,,, bool localEq,,,,,,,, bytes32 liveDigest,,,) = game.matches(id);
+        if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
+        if (localEq || game.localEquivocated(id) || liveDigest == bytes32(0)) return;
+
+        uint8 step = stepSeed % 5;
+        CertLib.Checkpoint memory cpA = _checkpoint(liveDigest, step, bytes32(uint256(30)));
+        CertLib.Checkpoint memory cpB = _checkpoint(liveDigest, step, bytes32(uint256(40)));
+        game.proveLocalEquivocation(
+            id, cpA, cpB, _sign(localPk, CertLib.checkpointDigest(cpA)), _sign(localPk, CertLib.checkpointDigest(cpB))
+        );
     }
 
     function settleClaimOne(uint256 idx) external {
@@ -215,7 +321,7 @@ contract Handler is Test {
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,, bool localEq,,,,,,, uint64 windowEnd,,,,) = game.matches(id);
         if (status != CrossChainGame.Status.Claiming) return;
-        if (!localEq && block.timestamp <= windowEnd) return;
+        if (!localEq && !game.localEquivocated(id) && block.timestamp <= windowEnd) return;
         game.settleClaim(id);
     }
 
@@ -234,12 +340,45 @@ contract Handler is Test {
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,, bool localEq,,,,,,,,,,, uint64 timeoutOpensAt) = game.matches(id);
         if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
-        if (localEq || block.timestamp <= timeoutOpensAt) return;
+        if (localEq || game.localEquivocated(id) || block.timestamp <= timeoutOpensAt) return;
         game.refundTimeout(id);
     }
 
-    function withdrawOne(bool pullTreasury) external {
-        address target = pullTreasury ? treasury : player;
+    function togglePause() external {
+        bool isPaused = game.paused();
+        vm.prank(owner);
+        if (isPaused) {
+            game.unpause();
+        } else {
+            game.pause();
+        }
+    }
+
+    function poolWithdrawOne(uint96 amtSeed) external {
+        uint256 free = game.poolFree();
+        if (free == 0) return;
+        uint256 amt = bound(amtSeed, 1, free);
+        vm.prank(owner);
+        game.poolWithdraw(amt);
+    }
+
+    function withdrawPrizePoolOne(uint96 amtSeed) external {
+        uint256 prize = game.prizePoolWei();
+        if (prize == 0) return;
+        uint256 amt = bound(amtSeed, 1, prize);
+        vm.prank(owner);
+        game.withdrawPrizePool(treasury, amt);
+    }
+
+    function withdrawOne(uint256 targetSeed) external {
+        uint256 choice = bound(targetSeed, 0, 2);
+        if (choice == 2) {
+            if (game.withdrawable(address(hostilePlayer)) == 0) return;
+            bool ok = hostilePlayer.tryWithdraw();
+            assertFalse(ok, "hostile receiver withdraw must revert in isolation");
+            return;
+        }
+        address target = choice == 1 ? treasury : player;
         if (game.withdrawable(target) == 0) return;
         vm.prank(target);
         game.withdraw();
@@ -259,8 +398,8 @@ contract Handler is Test {
 
 /// @notice Invariant: the contract's ETH balance always equals the sum of
 ///         its tracked buckets (poolFree + poolLocked + prizePool + live
-///         stake escrows + withdrawable credits). No wei is ever created,
-///         destroyed, or stranded outside the accounting across all paths.
+///         stake escrows + withdrawable credits including reverting receivers),
+///         and `poolLocked` always equals the exact sum of live locked tranches.
 contract CrossChainGameInvariantTest is Test {
     CrossChainGame internal game;
     Handler internal handler;
@@ -281,7 +420,7 @@ contract CrossChainGameInvariantTest is Test {
                 5000,
                 0.0025 ether,
                 0.005 ether,
-                100 ether, // M6 daily tranche cap: above the 50-ether pool, so never binds here
+                100 ether,
                 3600,
                 900
             )
@@ -291,9 +430,7 @@ contract CrossChainGameInvariantTest is Test {
         vm.prank(owner);
         game.poolDeposit{value: 50 ether}();
 
-        handler = new Handler(game, treasury);
-        // lockTranche is permissionless now (operator-sig authorized), so the
-        // handler no longer needs to own the game.
+        handler = new Handler(game, owner, treasury);
         targetContract(address(handler));
     }
 
@@ -304,8 +441,6 @@ contract CrossChainGameInvariantTest is Test {
         uint256 n = handler.createdCount();
         for (uint256 i = 0; i < n; i++) {
             bytes32 id = keccak256(abi.encode("inv", i));
-            // Match fields: status(0), player(1) … playerIsP1(4),
-            // localEquivocated(5), counterEquivocated(6), stakeWei(7) …
             (CrossChainGame.Status status,,,,,,, uint128 stakeWei,,,,,,,,,) = game.matches(id);
             if (
                 status == CrossChainGame.Status.Funded || status == CrossChainGame.Status.Locked
@@ -314,8 +449,23 @@ contract CrossChainGameInvariantTest is Test {
                 liveStakes += stakeWei;
             }
         }
-        uint256 credited = game.withdrawable(handler.player()) + game.withdrawable(treasury);
+        uint256 credited = game.withdrawable(handler.player()) + game.withdrawable(address(handler.hostilePlayer()))
+            + game.withdrawable(treasury);
         uint256 tracked = game.poolFree() + game.poolLocked() + game.prizePoolWei() + liveStakes + credited;
         assertEq(address(game).balance, tracked, "contract balance must reconcile with accounting");
+    }
+
+    /// poolLocked must equal the exact sum of trancheWei across all Locked/Claiming matches.
+    function invariant_poolLockedMatchesLiveTranches() public view {
+        uint256 liveTranches;
+        uint256 n = handler.createdCount();
+        for (uint256 i = 0; i < n; i++) {
+            bytes32 id = keccak256(abi.encode("inv", i));
+            (CrossChainGame.Status status,,,,,,,, uint128 trancheWei,,,,,,,,) = game.matches(id);
+            if (status == CrossChainGame.Status.Locked || status == CrossChainGame.Status.Claiming) {
+                liveTranches += trancheWei;
+            }
+        }
+        assertEq(game.poolLocked(), liveTranches, "poolLocked must match sum of live tranches");
     }
 }

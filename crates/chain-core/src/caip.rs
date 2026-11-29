@@ -516,3 +516,60 @@ mod tests {
         );
     }
 }
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    mod proofs {
+        use super::super::*;
+
+        #[kani::proof]
+        #[kani::unwind(12)]
+        fn verify_safe_path_segment_blocks_traversal() {
+            let buf: [u8; 8] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= buf.len());
+            if let Ok(raw) = core::str::from_utf8(&buf[..len]) {
+                if let Ok(seg) = SafePathSegment::parse(raw) {
+                    let s = seg.as_str();
+                    assert!(!s.is_empty() && s.len() <= 128);
+                    assert!(s != "." && s != "..");
+                    for b in s.bytes() {
+                        assert!(
+                            b != b'/'
+                                && b != b'\\'
+                                && b != b'%'
+                                && b != b'?'
+                                && b != b'#'
+                                && b != 0
+                        );
+                    }
+                }
+            }
+        }
+
+        #[kani::proof]
+        #[kani::unwind(16)]
+        fn verify_chain_id_parse_enforces_domain_bounds() {
+            let buf: [u8; 12] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= buf.len());
+            if let Ok(raw) = core::str::from_utf8(&buf[..len]) {
+                if let Ok(cid) = ChainId::parse(raw) {
+                    let r = cid.reference();
+                    assert!(!r.is_empty() && r.len() <= 32);
+                    match cid.namespace() {
+                        Namespace::Eip155 => {
+                            assert!(cid.as_str().starts_with("eip155:"));
+                            assert!(r.len() <= 20);
+                            assert!(!r.starts_with('0'));
+                        }
+                        Namespace::Solana => {
+                            assert!(cid.as_str().starts_with("solana:"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

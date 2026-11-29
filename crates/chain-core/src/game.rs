@@ -319,3 +319,60 @@ mod tests {
         assert_eq!(compute_score(1, 0), Err(GameError::ZeroGames));
     }
 }
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    mod proofs {
+        use super::super::*;
+
+        #[kani::proof]
+        fn verify_amounts_for_kind_conservation() {
+            let kind: u8 = kani::any();
+            let stake: u64 = kani::any();
+            match amounts_for_kind(kind, stake) {
+                Ok(p) => {
+                    assert!(stake > 0 && kind <= TIMEOUT_BOTH_FORFEIT);
+                    let total = u128::from(p.p1)
+                        .saturating_add(u128::from(p.p2))
+                        .saturating_add(u128::from(p.gain));
+                    let expected = u128::from(stake).saturating_mul(2);
+                    assert!(total == expected);
+                }
+                Err(GameError::ZeroStake) => assert!(stake == 0),
+                Err(GameError::UnknownOutcome) => assert!(kind > TIMEOUT_BOTH_FORFEIT),
+                Err(GameError::Overflow) => assert!(stake.checked_mul(2).is_none()),
+                Err(GameError::ZeroGames) => unreachable!(),
+            }
+        }
+
+        #[kani::proof]
+        fn verify_derive_kind_total_and_valid() {
+            let matchup: u8 = kani::any();
+            let p1_guess: u8 = kani::any();
+            let p2_guess: u8 = kani::any();
+            let first_committer: u8 = kani::any();
+            if let Ok(kind) = derive_kind(matchup, p1_guess, p2_guess, first_committer) {
+                assert!(kind <= HETERO_P2_WINS);
+                assert!(outcome_to_wins(kind).is_ok());
+            }
+        }
+
+        #[kani::proof]
+        fn verify_compute_score_panic_free() {
+            let wins: u64 = kani::any();
+            let games: u64 = kani::any();
+            match compute_score(wins, games) {
+                Ok(score) => {
+                    assert!(games > 0);
+                    let lhs = u128::from(score).saturating_mul(u128::from(games));
+                    let rhs = u128::from(wins).saturating_mul(u128::from(wins));
+                    assert!(lhs <= rhs);
+                }
+                Err(GameError::ZeroGames) => assert!(games == 0),
+                Err(GameError::Overflow) => assert!(wins.checked_mul(wins).is_none()),
+                Err(_) => unreachable!(),
+            }
+        }
+    }
+}

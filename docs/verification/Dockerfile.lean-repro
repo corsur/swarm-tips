@@ -1,0 +1,66 @@
+# Reproducible, zero-trust Lean 4 proof verification container.
+#
+# Bundles:
+#   1. `lean-verify-local` (built from `crates/lean-check`, embedding canonical
+#      policies `policies/lean-attester-policy-v{1..5}.json`)
+#   2. `nanoda_bin` (independent Rust Lean 4 kernel typechecker pinned to the
+#      exact commit verified by CI in `scripts/check-proof-nanoda.sh`)
+#
+# Build from the repository root:
+#   docker build -f docs/verification/Dockerfile.lean-repro -t swarm-lean-repro .
+#
+# 1. Print a canonical attester policy manifest (v1..v5):
+#   docker run --rm swarm-lean-repro policy 5
+#
+# 2. Run static two-stage precheck on a campaign statement + proof file:
+#   docker run --rm --network=none -v "$PWD:/work:ro" swarm-lean-repro \
+#     precheck --statement /work/Statement.lean --proof /work/Proof.lean --policy 4
+#
+# 3. Independently verify an exported `export.ndjson` or `.ndjson.zst` archive
+#    downloaded from https://api.shillbot.org/proofs with zero network access:
+#   # Download a verified proof export from the public archive:
+#   curl -fsSL "https://api.shillbot.org/proofs/<task-id>/export.ndjson.zst" \
+#     | zstd -d -o export.ndjson
+#
+#   # Inspect NDJSON axioms, declaration safety, and guard polarity:
+#   docker run --rm --network=none -v "$PWD:/work:ro" swarm-lean-repro \
+#     inspect-export --export /work/export.ndjson --policy 5
+#
+#   # Full independent kernel typecheck via pinned `nanoda_bin`:
+#   docker run --rm --network=none -v "$PWD:/work:ro" swarm-lean-repro \
+#     verify-export \
+#     --export /work/export.ndjson \
+#     --policy 5 \
+#     --nanoda /usr/local/bin/nanoda_bin
+#
+#   # Optional flags:
+#   #   --disproof                       Verify a bidirectional refutation (`Not statementProp`)
+#   #   --challenge /work/challenge.ndjson --con-leche /path/to/con-leche --con-ron /path/to/con-ron
+
+FROM rust:1-bookworm AS lean-check-builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p lean-check --bin lean-verify-local
+
+FROM rust:1-bookworm AS nanoda-builder
+ARG NANODA_REPO=https://github.com/ammkrn/nanoda_lib.git
+ARG NANODA_REVISION=3a2407216ee84a75f9e1aead6803d0578be06ae7
+WORKDIR /build
+RUN git clone --quiet "${NANODA_REPO}" nanoda \
+    && git -C nanoda checkout --quiet "${NANODA_REVISION}" \
+    && cd nanoda \
+    && cargo build --release --locked --bin nanoda_bin
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates zstd \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd -r -m -s /bin/false verifier
+
+COPY --from=lean-check-builder /src/target/release/lean-verify-local /usr/local/bin/lean-verify-local
+COPY --from=nanoda-builder /build/nanoda/target/release/nanoda_bin /usr/local/bin/nanoda_bin
+
+USER verifier
+WORKDIR /work
+ENTRYPOINT ["lean-verify-local"]
+CMD ["--help"]

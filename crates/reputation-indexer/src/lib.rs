@@ -30,7 +30,7 @@
 //! deliberately an opaque string, matching `eigentrust::PeerId`).
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub use eigentrust::{EigenTrustConfig, EigenTrustError};
 
@@ -79,10 +79,13 @@ pub struct AgentReputation {
     pub eigentrust_score: f64,
     /// 1-based rank by score (1 = most trusted).
     pub rank: u32,
-    /// Rank-normalized score in [0, 1]: `1 - (rank-1)/n`. Rank 1 → 1.0.
-    /// This is the value `composite_trust` consumes — raw EigenTrust
-    /// scores sum to 1.0 across the whole graph, so their magnitude is
-    /// graph-size-dependent and meaningless as a per-agent 0..1 signal.
+    /// Anchor-normalized score in [0, 1]: `(score / denom).clamp(0.0, 1.0)`
+    /// where `denom` is anchored to the maximum direct single-hop inflow from
+    /// `pre_trusted` anchors (clamped by the top score, falling back to the
+    /// top score when anchors have no positive outgoing edges). Detached peers
+    /// (`score <= 1e-12`) receive `0.0`. Score-based anchor normalization is
+    /// invariant to downstream dust-Sybil padding, rival-slashing edge pooling,
+    /// and vanity-pubkey tie-breaking.
     pub rank_normalized: f64,
     /// Settlements where this wallet was paid (incoming edges).
     pub settlements_received: u32,
@@ -154,7 +157,14 @@ pub fn build_reputation(
             } else {
                 1.0
             };
-            let w = if d.weight.is_finite() {
+            let w = if !pre_trusted.contains(&d.from) && pre_trusted.contains(&d.to) {
+                // Zero non-anchor return edges targeting pre-trusted anchors so
+                // untrusted peers cannot pump an anchor's stationary score above
+                // its pre-trust baseline (multi-anchor return-edge amplification),
+                // while keeping the sender wallet present in `result.scores` and
+                // preserving anchor-to-anchor edges (`pre_trusted.contains(&d.from)`).
+                0.0
+            } else if d.weight.is_finite() {
                 d.weight.clamp(0.0, max_w)
             } else {
                 0.0
@@ -207,25 +217,56 @@ pub fn build_reputation(
     let mut capped_scores = result.scores;
     cap_at_entry_points(&mut capped_scores, &edges, pre_trusted, config.alpha);
 
-    // Rank by score, descending; ties broken by wallet for determinism.
-    let mut scored: Vec<(String, f64)> = capped_scores.into_iter().collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    // BH-03: Detached / un-anchored wallets (`eigentrust_score <= SCORE_FLOOR`)
-    // MUST receive `rank_normalized = 0.0`. Previously `1.0 - i / n` over all
-    // wallets let a `"1111..."` vanity pubkey with `0.0` score lexicographically
-    // jump to `rank_normalized > 0.97` via zero-score tie-breaking.
     const SCORE_FLOOR: f64 = 1e-12;
-    let n_positive = scored.iter().filter(|(_, s)| *s > SCORE_FLOOR).count();
-    let denom = n_positive.max(1) as f64;
+    let direct_anchor_max =
+        direct_anchor_max_inflow(&capped_scores, &edges, pre_trusted, config.alpha);
+
+    // Deterministic graph-level tie-break salt so equal-score wallets cannot
+    // pre-grind `"1111..."` vanity pubkey prefixes to win rank ties.
+    let graph_salt = compute_graph_salt(capped_scores.keys().map(String::as_str));
+
+    // Rank by score, descending; ties broken by counterparty diversity,
+    // settlement volume, then salted hash (preventing vanity prefix gaming).
+    let mut scored: Vec<(String, f64)> = capped_scores.into_iter().collect();
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                let ca = counterparties.get(a.0.as_str()).map_or(0, HashSet::len);
+                let cb = counterparties.get(b.0.as_str()).map_or(0, HashSet::len);
+                cb.cmp(&ca)
+            })
+            .then_with(|| {
+                let ra = received.get(a.0.as_str()).copied().unwrap_or(0);
+                let rb = received.get(b.0.as_str()).copied().unwrap_or(0);
+                rb.cmp(&ra)
+            })
+            .then_with(|| fnv1a_64_salted(&a.0, graph_salt).cmp(&fnv1a_64_salted(&b.0, graph_salt)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    // Anchor-normalized score in [0, 1]:
+    // - Detached / un-anchored wallets (`eigentrust_score <= SCORE_FLOOR`) MUST
+    //   receive `rank_normalized = 0.0`.
+    // - Positive wallets normalize by `direct_anchor_max` (clamped by
+    //   `max_score`, or `max_score` when anchors have no positive outgoing
+    //   edges) rather than `1.0 - i / n_positive`. This is strictly invariant
+    //   to spawning arbitrary numbers of dust-score Sybils below an attacker,
+    //   invariant to rival-slashing edge pooling, and gives tied scores
+    //   identical `rank_normalized` regardless of pubkey prefix.
+    let max_score = scored.first().map(|(_, s)| *s).unwrap_or(0.0);
+    let denom = if direct_anchor_max > SCORE_FLOOR {
+        direct_anchor_max.min(max_score)
+    } else {
+        max_score
+    };
     let agents: Vec<AgentReputation> = scored
         .into_iter()
         .enumerate()
         .map(|(i, (wallet, score))| AgentReputation {
-            rank_normalized: if score <= SCORE_FLOOR {
+            rank_normalized: if score <= SCORE_FLOOR || denom <= SCORE_FLOOR {
                 0.0
             } else {
-                1.0 - (i as f64) / denom
+                (score / denom).clamp(0.0, 1.0)
             },
             settlements_received: received.get(wallet.as_str()).copied().unwrap_or(0),
             settlements_paid: paid.get(wallet.as_str()).copied().unwrap_or(0),
@@ -263,16 +304,102 @@ pub fn build_reputation(
     })
 }
 
-/// Cycle-safe entry-point cap (`BH-03` + `HIGH-19`):
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn compute_graph_salt<'a>(wallets: impl Iterator<Item = &'a str>) -> u64 {
+    let mut sorted: Vec<&str> = wallets.collect();
+    sorted.sort_unstable();
+    let mut hash = FNV_OFFSET_BASIS;
+    for w in sorted {
+        hash = fnv1a_64_update(hash, w.as_bytes());
+        hash = fnv1a_64_update(hash, &[0xff]);
+    }
+    hash
+}
+
+fn fnv1a_64_salted(wallet: &str, salt: u64) -> u64 {
+    let hash = fnv1a_64_update(FNV_OFFSET_BASIS, &salt.to_le_bytes());
+    fnv1a_64_update(hash, wallet.as_bytes())
+}
+
+/// Compute the maximum direct single-hop trust inflow delivered by `pre_trusted`
+/// anchors to any single non-anchor peer:
+///
+/// ```text
+/// max_{v ∉ pre_trusted} Σ_{a ∈ pre_trusted} (1 − α) · score(a) · w(a, v) / out_sum(a)
+/// ```
+///
+/// Because this denominator depends solely on `pre_trusted` anchors' own
+/// outgoing edges, non-anchor attackers cannot inflate it by pooling edges into
+/// a target (rival-slashing griefing) nor deflate/shift it by appending
+/// downstream dust-score Sybils.
+pub fn direct_anchor_max_inflow(
+    scores: &HashMap<String, f64>,
+    edges: &[eigentrust::TrustEdge],
+    pre_trusted: &HashSet<String>,
+    alpha: f64,
+) -> f64 {
+    let decay = (1.0 - alpha).clamp(0.0, 1.0);
+    let mut anchor_out_sum: HashMap<&str, f64> = HashMap::new();
+    let mut anchor_to_non_anchor: HashMap<(&str, &str), f64> = HashMap::new();
+    for e in edges {
+        if e.weight <= 0.0 || !e.weight.is_finite() || e.from == e.to {
+            continue;
+        }
+        if !pre_trusted.contains(e.from.as_str()) {
+            continue;
+        }
+        *anchor_out_sum.entry(e.from.as_str()).or_insert(0.0) += e.weight;
+        if !pre_trusted.contains(e.to.as_str()) {
+            *anchor_to_non_anchor
+                .entry((e.from.as_str(), e.to.as_str()))
+                .or_insert(0.0) += e.weight;
+        }
+    }
+
+    let mut direct_inflow: HashMap<&str, f64> = HashMap::new();
+    for ((anchor, target), w) in anchor_to_non_anchor {
+        let denom = anchor_out_sum.get(anchor).copied().unwrap_or(0.0);
+        if denom > 0.0 && denom.is_finite() {
+            let anchor_score = scores.get(anchor).copied().unwrap_or(0.0);
+            if anchor_score > 0.0 && anchor_score.is_finite() {
+                *direct_inflow.entry(target).or_insert(0.0) += decay * anchor_score * (w / denom);
+            }
+        }
+    }
+
+    direct_inflow
+        .values()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, f64::max)
+}
+
+/// Cycle-safe entry-point cap (`BH-03` + `HIGH-19` + Phase 0 SCC hardening):
 /// Condenses non-anchor peers into strongly connected components (Tarjan SCC)
 /// and propagates exact `(1.0 - alpha)` row-normalized trust across the acyclic
 /// condensation DAG.
 ///
-/// Any internal cycle — including a 2-wallet `anchor -> entry_sybil <-> sybil_2`
-/// mutual-settlement loop directly adjacent to an anchor — forms a single SCC
-/// whose capacity is bounded strictly by its external incoming trust from
-/// `pre_trusted` anchors and strictly upstream SCCs, preventing random-walk
-/// mass trapping from amplifying `entry_sybil` above its direct anchor allocation.
+/// For singleton SCCs (`comp.len() == 1`), the cap equals exact incoming
+/// external inflow. For non-trivial SCCs (`comp.len() > 1`), two strict bounds
+/// prevent internal cycles from amplifying or cloning standing across Sybils:
+/// 1. **Per-entry hop decay**: every entry `u ∈ comp` with direct external
+///    inflow `ext(u)` contributes at most `ext(u) · (1 − α)^d(u, v)` to `v`
+///    at shortest directed intra-SCC hop distance `d(u, v)` (no cycle recycling).
+/// 2. **SCC mass conservation**: effective scores inside `comp` are scaled so
+///    `Σ_{v ∈ comp} score(v) ≤ Σ_{u ∈ comp} ext(u)`, preventing a Sybil ring
+///    from minting aggregate trust mass beyond its external inflow while
+///    allowing equally root-vouched honest mutual-vouch peers to retain full
+///    individual standing.
 pub fn cap_at_entry_points(
     scores: &mut HashMap<String, f64>,
     edges: &[eigentrust::TrustEdge],
@@ -283,7 +410,11 @@ pub fn cap_at_entry_points(
     let mut out_sum: HashMap<&str, f64> = HashMap::new();
     let mut pair_weight: HashMap<(&str, &str), f64> = HashMap::new();
     for e in edges {
-        if e.weight <= 0.0 || !e.weight.is_finite() || e.from == e.to {
+        if e.weight <= 0.0
+            || !e.weight.is_finite()
+            || e.from == e.to
+            || (!pre_trusted.contains(e.from.as_str()) && pre_trusted.contains(e.to.as_str()))
+        {
             continue;
         }
         *out_sum.entry(e.from.as_str()).or_insert(0.0) += e.weight;
@@ -394,37 +525,138 @@ pub fn cap_at_entry_points(
         }
     }
 
+    const MAX_EXACT_BFS_ENTRIES: usize = 64;
+    let mut pos_in_comp = vec![usize::MAX; n];
     let mut caps = vec![0.0f64; n];
     for (cid, comp) in sccs.iter().enumerate() {
+        let mut node_ext = Vec::with_capacity(comp.len());
         let mut external_inflow = 0.0f64;
         for &v in comp {
+            let mut ext_v = 0.0f64;
             for &(anchor, w) in &incoming_anchors[v] {
                 let denom = out_sum.get(anchor).copied().unwrap_or(0.0);
-                if denom > 0.0 {
+                if denom > 0.0 && denom.is_finite() {
                     let anchor_score = scores.get(anchor).copied().unwrap_or(0.0);
-                    external_inflow += decay * anchor_score * (w / denom);
+                    if anchor_score > 0.0 && anchor_score.is_finite() {
+                        ext_v += decay * anchor_score * (w / denom);
+                    }
                 }
             }
             for &(u_idx, w) in &incoming_non_anchors[v] {
                 if comp_of[u_idx] != cid {
                     let u_name = non_anchors[u_idx].as_str();
                     let denom = out_sum.get(u_name).copied().unwrap_or(0.0);
-                    if denom > 0.0 {
+                    if denom > 0.0 && denom.is_finite() {
                         let u_score = scores.get(u_name).copied().unwrap_or(0.0);
-                        let u_eff = caps[u_idx].min(u_score);
-                        external_inflow += decay * u_eff * (w / denom);
+                        if u_score > 0.0 && u_score.is_finite() {
+                            let u_eff = caps[u_idx].min(u_score);
+                            ext_v += decay * u_eff * (w / denom);
+                        }
+                    }
+                }
+            }
+            node_ext.push(ext_v);
+            external_inflow += ext_v;
+        }
+
+        if comp.len() == 1 {
+            caps[comp[0]] = external_inflow;
+            continue;
+        }
+
+        if external_inflow <= 0.0 || !external_inflow.is_finite() {
+            for &v in comp {
+                caps[v] = 0.0;
+            }
+            continue;
+        }
+
+        let k = comp.len();
+        for (li, &v) in comp.iter().enumerate() {
+            pos_in_comp[v] = li;
+        }
+
+        let mut entries: Vec<(usize, f64)> = node_ext
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| e > 0.0)
+            .map(|(li, &e)| (li, e))
+            .collect();
+        entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut hop_caps = vec![0.0f64; k];
+        let mut dist = vec![usize::MAX; k];
+        let mut queue: VecDeque<usize> = VecDeque::with_capacity(k);
+
+        let exact_count = entries.len().min(MAX_EXACT_BFS_ENTRIES);
+        for &(src_li, src_ext) in &entries[..exact_count] {
+            dist.fill(usize::MAX);
+            queue.clear();
+            dist[src_li] = 0;
+            queue.push_back(src_li);
+            while let Some(u_li) = queue.pop_front() {
+                let d = dist[u_li];
+                let factor = if d == 0 {
+                    1.0
+                } else {
+                    decay.powi(d.min(i32::MAX as usize) as i32)
+                };
+                hop_caps[u_li] += src_ext * factor;
+                let u_global = comp[u_li];
+                for &w_global in &adj[u_global] {
+                    if comp_of[w_global] == cid {
+                        let w_li = pos_in_comp[w_global];
+                        if dist[w_li] == usize::MAX {
+                            dist[w_li] = d.saturating_add(1);
+                            queue.push_back(w_li);
+                        }
                     }
                 }
             }
         }
-        for &v in comp {
-            caps[v] = external_inflow;
+        if entries.len() > exact_count {
+            // Conservative upper bound for tail entries beyond the exact BFS cap:
+            // every node `v != u` is at distance >= 1 (factor <= decay).
+            let tail_sum: f64 = entries[exact_count..].iter().map(|&(_, e)| e).sum();
+            let mut tail_ext = vec![0.0f64; k];
+            for &(li, e) in &entries[exact_count..] {
+                tail_ext[li] = e;
+            }
+            for li in 0..k {
+                hop_caps[li] += tail_ext[li] + decay * (tail_sum - tail_ext[li]);
+            }
+        }
+
+        let mut eff: Vec<f64> = comp
+            .iter()
+            .enumerate()
+            .map(|(li, &v)| {
+                let raw = scores.get(non_anchors[v].as_str()).copied().unwrap_or(0.0);
+                let raw = if raw.is_finite() && raw > 0.0 {
+                    raw
+                } else {
+                    0.0
+                };
+                raw.min(hop_caps[li])
+            })
+            .collect();
+
+        let comp_sum: f64 = eff.iter().sum();
+        if comp_sum > external_inflow && comp_sum > 0.0 {
+            let scale = external_inflow / comp_sum;
+            for x in &mut eff {
+                *x *= scale;
+            }
+        }
+
+        for (li, &v) in comp.iter().enumerate() {
+            caps[v] = eff[li];
         }
     }
 
     for (idx, wallet) in non_anchors.iter().enumerate() {
         if let Some(score) = scores.get_mut(wallet.as_str()) {
-            if *score > caps[idx] {
+            if !score.is_finite() || *score > caps[idx] {
                 *score = caps[idx];
             }
         }
@@ -689,12 +921,39 @@ mod tests {
                         "{label}: ranks are not a permutation"
                     );
 
-                    let n_positive = build
+                    let cfg = EigenTrustConfig::default();
+                    let pre_set = pre(anchors);
+                    let score_map: HashMap<String, f64> = build
                         .agents
                         .iter()
-                        .filter(|a| a.eigentrust_score > 1e-12)
-                        .count();
-                    let denom = n_positive.max(1) as f64;
+                        .map(|a| (a.wallet.clone(), a.eigentrust_score))
+                        .collect();
+                    let mut seen_for_edges: HashSet<&str> = HashSet::new();
+                    let effective_edges: Vec<eigentrust::TrustEdge> = docs
+                        .iter()
+                        .filter(|d| seen_for_edges.insert(d.tx_sig.as_str()) && d.from != d.to)
+                        .map(|d| eigentrust::TrustEdge {
+                            from: d.from.clone(),
+                            to: d.to.clone(),
+                            weight: if !pre_set.contains(&d.from) && pre_set.contains(&d.to) {
+                                0.0
+                            } else {
+                                d.weight.clamp(0.0, 1.0)
+                            },
+                        })
+                        .collect();
+                    let direct_anchor_max =
+                        direct_anchor_max_inflow(&score_map, &effective_edges, &pre_set, cfg.alpha);
+                    let max_score = build
+                        .agents
+                        .first()
+                        .map(|a| a.eigentrust_score)
+                        .unwrap_or(0.0);
+                    let denom = if direct_anchor_max > 1e-12 {
+                        direct_anchor_max.min(max_score)
+                    } else {
+                        max_score
+                    };
                     let mut unique_sigs: std::collections::HashSet<&str> =
                         std::collections::HashSet::new();
                     for d in &docs {
@@ -712,14 +971,19 @@ mod tests {
                     );
 
                     for a in &build.agents {
-                        let expected_norm = if a.eigentrust_score <= 1e-12 {
+                        let expected_norm = if a.eigentrust_score <= 1e-12 || denom <= 1e-12 {
                             0.0
                         } else {
-                            1.0 - ((a.rank as f64 - 1.0) / denom)
+                            (a.eigentrust_score / denom).clamp(0.0, 1.0)
                         };
                         assert!(
                             (a.rank_normalized - expected_norm).abs() < 1e-9,
                             "{label}: rank_normalized formula violated for {}",
+                            a.wallet
+                        );
+                        assert!(
+                            (0.0..=1.0).contains(&a.rank_normalized),
+                            "{label}: rank_normalized out of [0, 1] for {}",
                             a.wallet
                         );
                         // Settlement counters replay the deduped multiset.
@@ -988,5 +1252,310 @@ mod tests {
         assert!((scores["n0"] - 0.85).abs() < 1e-12);
         assert!((scores["n1"] - 0.85 * 0.85).abs() < 1e-12);
         assert!(scores[&format!("n{}", DEPTH - 1)] < 1e-12);
+    }
+
+    #[test]
+    fn multi_anchor_return_edge_cannot_amplify_score() {
+        // Phase 0 Exploit 1 regression: with multiple pre-trusted anchors
+        // `R1..Rk`, an attacker vouched by `R1` previously added `attacker -> R1`
+        // (or `attacker -> relay -> R1`) to pump `R1`'s stationary score 5.26x–10x
+        // above `R2`, letting `R1 -> attacker` amplify `attacker` by 5.26x–10x.
+        // Zeroing non-anchor edges targeting `pre_trusted` must keep all anchors
+        // and equally vouched peers identical while preserving anchor-to-anchor edges.
+        let cfg = EigenTrustConfig::default();
+
+        // 2-anchor direct return edge + 2-hop relay return edge.
+        let docs_2 = vec![
+            edge("t1", "R1", "attacker", 1.0),
+            edge("t2", "R2", "honest", 1.0),
+            edge("t3", "attacker", "R1", 1.0),
+            edge("t4", "attacker", "relay", 1.0),
+            edge("t5", "relay", "R1", 1.0),
+        ];
+        let build_2 = build_reputation(&docs_2, &pre(&["R1", "R2"]), &cfg, chrono::Utc::now())
+            .expect("2-anchor build");
+        fn get<'a>(b: &'a ReputationBuild, w: &str) -> &'a AgentReputation {
+            b.agents
+                .iter()
+                .find(|a| a.wallet == w)
+                .unwrap_or_else(|| panic!("{w} missing"))
+        }
+        assert!(
+            (get(&build_2, "R1").eigentrust_score - get(&build_2, "R2").eigentrust_score).abs()
+                < 1e-9,
+            "R1 ({}) must not be pumped above R2 ({})",
+            get(&build_2, "R1").eigentrust_score,
+            get(&build_2, "R2").eigentrust_score
+        );
+        assert!(
+            (get(&build_2, "attacker").eigentrust_score - get(&build_2, "honest").eigentrust_score)
+                .abs()
+                < 1e-9,
+            "attacker ({}) must not outscore equally vouched honest ({})",
+            get(&build_2, "attacker").eigentrust_score,
+            get(&build_2, "honest").eigentrust_score
+        );
+
+        // 10-anchor return-edge attack (previously ~10x amplification).
+        let anchors_10: Vec<String> = (1..=10).map(|i| format!("R{i}")).collect();
+        let pre_10: HashSet<String> = anchors_10.iter().cloned().collect();
+        let docs_10 = vec![
+            edge("t1", "R1", "attacker", 1.0),
+            edge("t2", "R2", "honest", 1.0),
+            edge("t3", "attacker", "R1", 1.0),
+        ];
+        let build_10 =
+            build_reputation(&docs_10, &pre_10, &cfg, chrono::Utc::now()).expect("10-anchor build");
+        assert!(
+            (get(&build_10, "attacker").eigentrust_score
+                - get(&build_10, "honest").eigentrust_score)
+                .abs()
+                < 1e-9,
+            "10-anchor attacker ({}) amplified over honest ({})",
+            get(&build_10, "attacker").eigentrust_score,
+            get(&build_10, "honest").eigentrust_score
+        );
+
+        // Anchor-to-anchor edges (`R1 -> R2`) remain preserved.
+        let docs_a2a = vec![edge("a1", "R1", "R2", 1.0), edge("a2", "R2", "agent", 1.0)];
+        let build_a2a = build_reputation(&docs_a2a, &pre(&["R1", "R2"]), &cfg, chrono::Utc::now())
+            .expect("anchor-to-anchor build");
+        assert!(
+            get(&build_a2a, "R2").eigentrust_score > get(&build_a2a, "R1").eigentrust_score,
+            "anchor-to-anchor vouch R1 -> R2 must still propagate"
+        );
+    }
+
+    #[test]
+    fn scc_sybil_ring_cannot_clone_top_standing_or_mint_mass() {
+        // Phase 0 Exploit 2 regression: `anchor` pays `honest` and `entry` equally
+        // (weight 1.0). `entry` spins up a 6-node Sybil ring including a vanity
+        // pubkey `"1111111111111111_sybil_1"`. Under uniform SCC capping, all 7
+        // nodes cloned `honest`'s full score and the vanity Sybil took rank 1.
+        // With hop-decayed + mass-conserving SCC capping:
+        //   1. `honest` strictly beats `entry` and every Sybil.
+        //   2. `entry > sybil_1 > sybil_2 > ... > sybil_6` (strict hop decay).
+        //   3. Total mass of `{entry, sybil_1..6}` <= `honest` (zero mass minted).
+        let cfg = EigenTrustConfig::default();
+        let docs = vec![
+            edge("h1", "anchor", "z_honest", 1.0),
+            edge("a1", "anchor", "entry", 1.0),
+            edge("s1", "entry", "1111111111111111_sybil_1", 1.0),
+            edge("s2", "1111111111111111_sybil_1", "sybil_2", 1.0),
+            edge("s3", "sybil_2", "sybil_3", 1.0),
+            edge("s4", "sybil_3", "sybil_4", 1.0),
+            edge("s5", "sybil_4", "sybil_5", 1.0),
+            edge("s6", "sybil_5", "sybil_6", 1.0),
+            edge("s7", "sybil_6", "entry", 1.0),
+        ];
+        let build =
+            build_reputation(&docs, &pre(&["anchor"]), &cfg, chrono::Utc::now()).expect("build");
+        let get = |w: &str| {
+            build
+                .agents
+                .iter()
+                .find(|a| a.wallet == w)
+                .unwrap_or_else(|| panic!("{w} missing"))
+        };
+        let honest = get("z_honest");
+        let ring = [
+            "entry",
+            "1111111111111111_sybil_1",
+            "sybil_2",
+            "sybil_3",
+            "sybil_4",
+            "sybil_5",
+            "sybil_6",
+        ];
+
+        assert!((honest.rank_normalized - 1.0).abs() < 1e-9);
+        assert!(
+            honest.eigentrust_score > get("entry").eigentrust_score * 4.0,
+            "honest ({}) must strictly beat diluted ring entry ({})",
+            honest.eigentrust_score,
+            get("entry").eigentrust_score
+        );
+
+        // Strict hop decay along the ring.
+        for pair in ring.windows(2) {
+            let prev = get(pair[0]);
+            let next = get(pair[1]);
+            assert!(
+                prev.eigentrust_score > next.eigentrust_score,
+                "hop decay violated: {} ({}) vs {} ({})",
+                pair[0],
+                prev.eigentrust_score,
+                pair[1],
+                next.eigentrust_score
+            );
+            assert!(
+                (next.eigentrust_score / prev.eigentrust_score - (1.0 - cfg.alpha)).abs() < 1e-9,
+                "exact (1 - alpha) hop decay expected between {} and {}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Strict mass conservation: entire 7-node ring cannot exceed honest's share.
+        let ring_sum: f64 = ring.iter().map(|w| get(w).eigentrust_score).sum();
+        assert!(
+            ring_sum <= honest.eigentrust_score + 1e-12,
+            "ring total mass ({ring_sum}) exceeded single entry external inflow ({})",
+            honest.eigentrust_score
+        );
+
+        // Vanity Sybil cannot beat honest in rank or rank_normalized.
+        let vanity = get("1111111111111111_sybil_1");
+        assert!(honest.rank < vanity.rank);
+        assert!(vanity.rank_normalized < 0.25);
+    }
+
+    #[test]
+    fn honest_mutual_vouch_preserves_equal_standing_without_inflation() {
+        // Two equally anchor-vouched honest peers who mutually settle with each
+        // other (`peer_a <-> peer_b`) share combined external inflow `2 * I`, so
+        // mass conservation preserves each peer's full `I` (matching `honest`)
+        // while preventing them from inflating above `honest`.
+        let cfg = EigenTrustConfig::default();
+        let docs = vec![
+            edge("t1", "anchor", "honest", 1.0),
+            edge("t2", "anchor", "peer_a", 1.0),
+            edge("t3", "anchor", "peer_b", 1.0),
+            edge("m1", "peer_a", "peer_b", 1.0),
+            edge("m2", "peer_b", "peer_a", 1.0),
+        ];
+        let build =
+            build_reputation(&docs, &pre(&["anchor"]), &cfg, chrono::Utc::now()).expect("build");
+        let get = |w: &str| {
+            build
+                .agents
+                .iter()
+                .find(|a| a.wallet == w)
+                .unwrap_or_else(|| panic!("{w} missing"))
+        };
+        let h = get("honest");
+        let a = get("peer_a");
+        let b = get("peer_b");
+        assert!((a.eigentrust_score - h.eigentrust_score).abs() < 1e-5);
+        assert!((b.eigentrust_score - h.eigentrust_score).abs() < 1e-5);
+        assert!((a.eigentrust_score - b.eigentrust_score).abs() < 1e-12);
+        assert!((h.rank_normalized - 1.0).abs() < 1e-5);
+        assert!((a.rank_normalized - 1.0).abs() < 1e-9);
+        assert!((b.rank_normalized - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dust_external_edge_cannot_bypass_scc_hop_decay() {
+        // An attacker with `anchor -> entry (1.0)` and `entry -> sybil_1 -> sybil_2 -> entry`
+        // tries to seed `dist[sybil_1] = 0` by routing a `1e-6` dust edge `dust -> sybil_1`.
+        // Per-entry hop-decayed capping must still decay `entry`'s inflow by `(1 - alpha)`
+        // at `sybil_1`.
+        let cfg = EigenTrustConfig::default();
+        let docs = vec![
+            edge("t1", "anchor", "honest", 1.0),
+            edge("t2", "anchor", "entry", 1.0),
+            edge("t3", "anchor", "dust", 1e-6),
+            edge("t4", "dust", "sybil_1", 1.0),
+            edge("s1", "entry", "sybil_1", 1.0),
+            edge("s2", "sybil_1", "sybil_2", 1.0),
+            edge("s3", "sybil_2", "entry", 1.0),
+        ];
+        let build =
+            build_reputation(&docs, &pre(&["anchor"]), &cfg, chrono::Utc::now()).expect("build");
+        let score_of = |w: &str| {
+            build
+                .agents
+                .iter()
+                .find(|a| a.wallet == w)
+                .expect("present")
+                .eigentrust_score
+        };
+        let ratio = score_of("sybil_1") / score_of("entry");
+        assert!(
+            ratio < (1.0 - cfg.alpha) + 1e-4,
+            "dust external edge bypassed hop decay: sybil_1/entry = {ratio}"
+        );
+    }
+
+    #[test]
+    fn dust_sybil_padding_cannot_inflate_rank_normalized() {
+        // Phase 0 Exploit 3 regression: an attacker with weight 0.02 vs honest
+        // agents with weight 1.0 previously spawned 500 dust-score Sybils below
+        // themselves (`attacker -> dust_i`) to inflate `n_positive` and jump
+        // `rank_normalized` from 0.02 to ~0.953.
+        let cfg = EigenTrustConfig::default();
+        let mut base_docs = Vec::new();
+        for i in 0..10 {
+            base_docs.push(edge(
+                &format!("h_{i}"),
+                "anchor",
+                &format!("honest_{i:02}"),
+                1.0,
+            ));
+        }
+        base_docs.push(edge("att", "anchor", "attacker", 0.02));
+        // Equal-score vanity vs non-vanity peers for tie-invariance check.
+        base_docs.push(edge("v1", "anchor", "11111111_tied", 0.5));
+        base_docs.push(edge("v2", "anchor", "zzzzzzzz_tied", 0.5));
+
+        let base_build = build_reputation(&base_docs, &pre(&["anchor"]), &cfg, chrono::Utc::now())
+            .expect("base build");
+        let norm_of = |b: &ReputationBuild, w: &str| {
+            b.agents
+                .iter()
+                .find(|a| a.wallet == w)
+                .unwrap_or_else(|| panic!("{w} missing"))
+                .rank_normalized
+        };
+        let base_attacker_norm = norm_of(&base_build, "attacker");
+        assert!(
+            (base_attacker_norm - 0.02).abs() < 1e-6,
+            "expected baseline attacker rank_normalized ~0.02, got {base_attacker_norm}"
+        );
+        // Tied wallets receive identical `rank_normalized` regardless of vanity prefix.
+        assert_eq!(
+            norm_of(&base_build, "11111111_tied"),
+            norm_of(&base_build, "zzzzzzzz_tied")
+        );
+
+        // Attack 1: 500-way dust-Sybil fan-out below `attacker`.
+        let mut padded_docs = base_docs.clone();
+        for i in 0..500 {
+            padded_docs.push(edge(
+                &format!("pad_{i}"),
+                "attacker",
+                &format!("dust_{i:03}"),
+                1.0,
+            ));
+        }
+        let padded_build =
+            build_reputation(&padded_docs, &pre(&["anchor"]), &cfg, chrono::Utc::now())
+                .expect("padded build");
+        let padded_attacker_norm = norm_of(&padded_build, "attacker");
+        assert!(
+            (padded_attacker_norm - base_attacker_norm).abs() < 1e-9,
+            "500 dust Sybils shifted attacker rank_normalized from {base_attacker_norm} to {padded_attacker_norm}"
+        );
+        assert!(
+            norm_of(&padded_build, "dust_000") < 1e-3,
+            "dust Sybil must remain near zero"
+        );
+
+        // Attack 2: 50-hop downstream Sybil chain below `attacker`.
+        let mut chain_docs = base_docs;
+        let mut prev = "attacker".to_string();
+        for i in 0..50 {
+            let next = format!("chain_{i:02}");
+            chain_docs.push(edge(&format!("ch_{i}"), &prev, &next, 1.0));
+            prev = next;
+        }
+        let chain_build =
+            build_reputation(&chain_docs, &pre(&["anchor"]), &cfg, chrono::Utc::now())
+                .expect("chain build");
+        let chain_attacker_norm = norm_of(&chain_build, "attacker");
+        assert!(
+            (chain_attacker_norm - base_attacker_norm).abs() < 1e-9,
+            "50-hop Sybil chain shifted attacker rank_normalized from {base_attacker_norm} to {chain_attacker_norm}"
+        );
     }
 }

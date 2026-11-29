@@ -1,0 +1,1768 @@
+use crate::types::{MAX_COLD_RFQ_IDENT_CHARS, MAX_COLD_RFQ_STATEMENT_BYTES};
+
+/// Tokens rejected in the STATEMENT source (v1 conservatism): a statement that
+/// smuggles axioms or meta-programs is a malformed campaign, not a failed proof.
+pub const STATEMENT_FORBIDDEN: &[&str] = &[
+    "@[extern",
+    "@[implemented_by",
+    "@[csimp",
+    "axiom",
+    "sorry",
+    "sorryAx",
+    "admit",
+    "native_decide",
+    "ofReduceBool",
+    "trustCompiler",
+    "#eval",
+    "#guard_msgs",
+    "#guard",
+    "run_cmd",
+    "run_tac",
+    "run_elab",
+    "by_elab",
+    "elab",
+    "elab_rules",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "declare_syntax_cat",
+    "simproc",
+    "dsimproc",
+    "declare_aesop_rule_sets",
+    "register_simp_attr",
+    "attribute",
+    "export",
+    "unsafe",
+    "unsafeBaseIO",
+    "unsafeIO",
+    "unsafeEIO",
+    "partial",
+    "opaque",
+    "extern",
+    "implemented_by",
+    "csimp",
+    "initialize",
+    "builtin_initialize",
+    "command_elab",
+    "term_elab",
+    "tactic_alt",
+    "System.Process",
+    "IO.Process",
+    "IO.FS",
+    "System.FilePath",
+    "Lean.Environment",
+    "Lean.ofReduceBool",
+    "Lean.trustCompiler",
+];
+
+/// Tokens rejected in the PROOF source. Rejects unsound axioms (`axiom`,
+/// `constant`, `sorry`, `sorryAx`, `admit`, `native_decide`, `ofReduceBool`,
+/// `trustCompiler`), FFI/runtime overrides (`@[extern`, `@[implemented_by`,
+/// `@[csimp`, `unsafe`, `partial`, `opaque`), elaboration/meta commands,
+/// notation overrides, section `variable` injection, namespace shadowing, and
+/// host process/filesystem namespaces.
+pub const PROOF_FORBIDDEN: &[&str] = &[
+    "@[extern",
+    "@[implemented_by",
+    "@[csimp",
+    "axiom",
+    "constant",
+    "sorry",
+    "sorryAx",
+    "admit",
+    "native_decide",
+    "ofReduceBool",
+    "trustCompiler",
+    "#eval",
+    "#guard_msgs",
+    "#guard",
+    "#print",
+    "#reduce",
+    "#synth",
+    "#check",
+    "run_cmd",
+    "run_tac",
+    "run_elab",
+    "by_elab",
+    "elab",
+    "elab_rules",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "declare_syntax_cat",
+    "notation",
+    "local",
+    "scoped",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "simproc",
+    "dsimproc",
+    "declare_aesop_rule_sets",
+    "register_simp_attr",
+    "attribute",
+    "variable",
+    "section",
+    "namespace",
+    "end",
+    "open",
+    "export",
+    "unsafe",
+    "unsafeBaseIO",
+    "unsafeIO",
+    "unsafeEIO",
+    "partial",
+    "opaque",
+    "extern",
+    "implemented_by",
+    "csimp",
+    "init",
+    "initialize",
+    "builtin_initialize",
+    "command_elab",
+    "term_elab",
+    "tactic_alt",
+    "System.Process",
+    "IO.Process",
+    "IO.FS",
+    "System.FilePath",
+    "Lean.Environment",
+    "Lean.ofReduceBool",
+    "Lean.trustCompiler",
+];
+
+/// Forbidden proof tokens in Two-Stage mode (`TargetStatement.lean`,
+/// `Submission.lean`, and `Check.lean` compiled as separate `.olean` modules
+/// and kernel-verified via `lean4export` + `nanoda_bin`).
+///
+/// Permits standard Lean 4 module structuring (`namespace`, `section`, `end`,
+/// `variable`, `include`, `omit`, safe `attribute [...]` / `local instance` /
+/// `local attribute`, and `open [scoped] <Namespace>+ [hiding <Ident>+] [in]`)
+/// inside `Submission.lean` because isolated `.olean` compilation +
+/// `Check.swarm_verify_guard` prevent section variables or helper namespaces
+/// from leaking hypotheses into the verified theorem type. Parser-extension
+/// and meta commands (`#guard_msgs`, `#guard`, `notation`, `infix`, `infixl`,
+/// `infixr`, `prefix`, `postfix`, `declare_syntax_cat`, `simproc`, `dsimproc`,
+/// `declare_aesop_rule_sets`, `register_simp_attr`, `init`, `initialize`,
+/// `builtin_initialize`) and reserved namespaces (`SwarmVerifyTarget`,
+/// `_root_`, `Lean`, `System`, `IO`, `TargetStatement`, `Submission`, `Check`)
+/// remain explicitly blocked so `Submission.lean` cannot alter how `Check.lean`
+/// elaborates `swarm_verify_guard`.
+pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
+    "@[extern",
+    "@[implemented_by",
+    "@[csimp",
+    "axiom",
+    "sorry",
+    "sorryAx",
+    "admit",
+    "native_decide",
+    "ofReduceBool",
+    "trustCompiler",
+    "#eval",
+    "#guard_msgs",
+    "#guard",
+    "run_cmd",
+    "run_tac",
+    "run_elab",
+    "by_elab",
+    "elab",
+    "elab_rules",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "declare_syntax_cat",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "simproc",
+    "dsimproc",
+    "declare_aesop_rule_sets",
+    "register_simp_attr",
+    "attribute",
+    "open",
+    "export",
+    "unsafe",
+    "unsafeBaseIO",
+    "unsafeIO",
+    "unsafeEIO",
+    "partial",
+    "opaque",
+    "extern",
+    "implemented_by",
+    "csimp",
+    "init",
+    "initialize",
+    "builtin_initialize",
+    "command_elab",
+    "term_elab",
+    "tactic_alt",
+    "System.Process",
+    "IO.Process",
+    "IO.FS",
+    "System.FilePath",
+    "Lean.Environment",
+    "Lean.ofReduceBool",
+    "Lean.trustCompiler",
+];
+
+/// Command-level parser-extension / export keywords that are strictly blocked
+/// in command position (start of line, after `;`, after visibility/scope
+/// modifiers `local`/`scoped`/`private`/`protected`/`@[...]`, or inside
+/// `@[...]`) in Two-Stage mode while allowing ordinary local variable and
+/// binder identifiers (`let init := 0`, `fun prefix => ...`, `(postfix : List Nat)`).
+pub const TWO_STAGE_COMMAND_ONLY_FORBIDDEN: &[&str] = &[
+    "init",
+    "prefix",
+    "postfix",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "export",
+    "simproc",
+    "declare_syntax_cat",
+];
+const RESERVED_ROOTS: &[&str] = &[
+    "SwarmVerifyTarget",
+    "_root_",
+    "Lean",
+    "Lake",
+    "System",
+    "IO",
+    "TargetStatement",
+    "Submission",
+    "Check",
+    "Challenge",
+];
+
+pub(crate) fn reserved_namespace_violation(cleaned_proof: &str) -> Option<(String, usize)> {
+    for (idx, line) in cleaned_proof.split('\n').enumerate() {
+        let mut rest = line.trim_start();
+        while let Some(pos) = rest.find("namespace") {
+            let before_ok = rest[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+            let after = &rest[pos + "namespace".len()..];
+            if before_ok && after.starts_with(char::is_whitespace) {
+                let ns_ident = after.split_whitespace().next().unwrap_or("");
+                if ns_ident.is_empty() || !is_valid_lean_namespace_ident(ns_ident) {
+                    return Some((ns_ident.to_string(), idx + 1));
+                }
+                let root = ns_ident.split('.').next().unwrap_or("");
+                if RESERVED_ROOTS.contains(&root) {
+                    return Some((ns_ident.to_string(), idx + 1));
+                }
+            }
+            rest = after;
+        }
+    }
+    None
+}
+pub(crate) fn is_valid_lean_decl_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_alphabetic() && first != '_' {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '\''))
+}
+
+#[derive(Debug, Default)]
+struct LexScanResult {
+    cleaned: String,
+    block_depth: usize,
+    in_string: bool,
+    in_raw_string: bool,
+    malformed_guillemet: bool,
+    has_interpolated_string: bool,
+}
+
+/// Detect disallowed Lean interpolated string literals (`s!"..."`, `m!"..."`, etc.),
+/// unclosed `/- ... -/` block comments, unclosed `"..."` / `r#"..."#` string
+/// literals, or unclosed/unmatched `«...»` guillemet identifiers.
+pub(crate) fn has_unclosed_delimiters(source: &str) -> Option<&'static str> {
+    let scan = scan_lean_comments(source);
+    if scan.has_interpolated_string {
+        Some("interpolated string literal (not permitted by policy)")
+    } else if scan.block_depth > 0 {
+        Some("unclosed block comment `/-`")
+    } else if scan.in_string || scan.in_raw_string {
+        Some("unclosed string literal")
+    } else if scan.malformed_guillemet {
+        Some("unclosed or unmatched guillemet identifier `«...»`")
+    } else {
+        None
+    }
+}
+
+/// Strip `-- ...` line comments and nested `/- ... -/` block comments, mask
+/// string/char literal interiors to spaces, normalize `«ident»` guillemet
+/// identifiers to `ident`, and canonicalize `@[  attr` whitespace while
+/// preserving exact 1-indexed line numbers.
+pub(crate) fn strip_lean_comments(source: &str) -> String {
+    scan_lean_comments(source).cleaned
+}
+
+pub(crate) fn is_ident_continue_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '\'')
+}
+
+fn match_char_literal_len(s: &str) -> Option<usize> {
+    // `s` starts at `'`. Match `'c'`, `'\c'`, `'\xHH'`, or `'\uHHHH'` without crossing `\n`.
+    let rest = s.strip_prefix('\'')?;
+    let mut chars = rest.char_indices();
+    let (_, c1) = chars.next()?;
+    if c1 == '\n' || c1 == '\'' {
+        return None;
+    }
+    if c1 != '\\' {
+        let (close_idx, c2) = chars.next()?;
+        if c2 == '\'' {
+            return Some(1 + close_idx + 1);
+        }
+        return None;
+    }
+    let (_, esc) = chars.next()?;
+    if esc == '\n' {
+        return None;
+    }
+    let hex_digits = match esc {
+        'x' => 2,
+        'u' => 4,
+        _ => 0,
+    };
+    for _ in 0..hex_digits {
+        let (_, hd) = chars.next()?;
+        if !hd.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    let (close_idx, close_q) = chars.next()?;
+    if close_q == '\'' {
+        Some(1 + close_idx + 1)
+    } else {
+        None
+    }
+}
+
+fn match_raw_string_opener(s: &str) -> Option<usize> {
+    // Lean 4 raw string literal: `r` followed by 1+ `#` and `"`. Returns hash count.
+    let after_r = s.strip_prefix('r')?;
+    let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+    if hashes >= 1 && after_r.as_bytes().get(hashes) == Some(&b'"') {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+fn scan_lean_comments(source: &str) -> LexScanResult {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut block_start_out_idx = 0usize;
+    let mut block_start_src_idx = 0usize;
+    let mut in_string = false;
+    let mut raw_string_hashes: Option<usize> = None;
+    let mut in_guillemet = false;
+    let mut malformed_guillemet = false;
+    let mut last_guillemet_char: Option<char> = None;
+    let mut prev_src_char: Option<char> = None;
+    let mut prev_is_ident = false;
+    let mut prev_was_ident_bang = false;
+    let mut has_interpolated_string = false;
+
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                block_depth += 1;
+                out.push_str("  ");
+                i += 2;
+                prev_src_char = Some('-');
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.push_str("  ");
+                i += 2;
+                prev_src_char = Some(' ');
+                if block_depth == 0 {
+                    prev_is_ident = false;
+                    prev_was_ident_bang = false;
+                }
+                continue;
+            }
+            let ch = source[i..].chars().next().unwrap_or('\0');
+            if ch == '\n' {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+            i += ch.len_utf8();
+            prev_src_char = Some(' ');
+            continue;
+        }
+
+        if let Some(hashes) = raw_string_hashes {
+            let ch = source[i..].chars().next().unwrap_or('\0');
+            if ch == '"'
+                && i + 1 + hashes <= bytes.len()
+                && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+            {
+                out.push('"');
+                for _ in 0..hashes {
+                    out.push('#');
+                }
+                i += 1 + hashes;
+                raw_string_hashes = None;
+                prev_src_char = Some('#');
+                prev_is_ident = false;
+                prev_was_ident_bang = false;
+                continue;
+            }
+            if ch == '\n' {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+            i += ch.len_utf8();
+            prev_src_char = Some(' ');
+            continue;
+        }
+
+        if in_string {
+            let ch = source[i..].chars().next().unwrap_or('\0');
+            if ch == '\\' && i + 1 < bytes.len() {
+                i += ch.len_utf8();
+                let next_ch = source[i..].chars().next().unwrap_or('\0');
+                if next_ch == '\n' {
+                    out.push(' ');
+                    out.push('\n');
+                } else {
+                    out.push_str("  ");
+                }
+                i += next_ch.len_utf8();
+                prev_src_char = Some(' ');
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+                out.push('"');
+                i += 1;
+                prev_src_char = Some('"');
+                prev_is_ident = false;
+                prev_was_ident_bang = false;
+                continue;
+            }
+            if ch == '\n' {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+            i += ch.len_utf8();
+            prev_src_char = Some(' ');
+            continue;
+        }
+
+        if in_guillemet {
+            let ch = source[i..].chars().next().unwrap_or('\0');
+            if ch == '\n' || ch == '«' {
+                malformed_guillemet = true;
+                in_guillemet = false;
+                last_guillemet_char = None;
+                out.push(if ch == '\n' { '\n' } else { ' ' });
+                i += ch.len_utf8();
+                prev_src_char = Some(' ');
+                prev_is_ident = false;
+                prev_was_ident_bang = false;
+                continue;
+            }
+            if ch == '»' {
+                in_guillemet = false;
+                i += ch.len_utf8();
+                let next_ch = source[i..].chars().next();
+                if next_ch.is_some_and(|nc| is_ident_continue_char(nc) || nc == '«') {
+                    out.push(' ');
+                }
+                prev_src_char = Some('_');
+                prev_is_ident = true;
+                prev_was_ident_bang = last_guillemet_char == Some('!');
+                last_guillemet_char = None;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_src_char = Some(ch);
+            last_guillemet_char = Some(ch);
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            block_depth = 1;
+            block_start_out_idx = out.len();
+            block_start_src_idx = i;
+            out.push_str("  ");
+            i += 2;
+            prev_src_char = Some(' ');
+            prev_is_ident = false;
+            prev_was_ident_bang = false;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            prev_src_char = Some(' ');
+            prev_is_ident = false;
+            prev_was_ident_bang = false;
+            continue;
+        }
+
+        let prev_ident = prev_src_char.is_some_and(is_ident_continue_char);
+        if !prev_ident {
+            if let Some(hashes) = match_raw_string_opener(&source[i..]) {
+                raw_string_hashes = Some(hashes);
+                out.push('r');
+                for _ in 0..hashes {
+                    out.push('#');
+                }
+                out.push('"');
+                i += 1 + hashes + 1;
+                prev_src_char = Some('"');
+                prev_is_ident = false;
+                prev_was_ident_bang = false;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if let Some(lit_len) = match_char_literal_len(&source[i..]) {
+                    out.push('\'');
+                    out.push(' ');
+                    out.push('\'');
+                    i += lit_len;
+                    prev_src_char = Some('\'');
+                    prev_is_ident = false;
+                    prev_was_ident_bang = false;
+                    continue;
+                }
+            }
+        }
+
+        let ch = source[i..].chars().next().unwrap_or('\0');
+        if ch == '"' {
+            if prev_was_ident_bang {
+                has_interpolated_string = true;
+            }
+            if has_interpolated_string {
+                // Fail-closed: refuse to mask quoted spans after detecting an
+                // interpolated string (`s!"..."` / `m!"..."` / `f!"..."`), so
+                // lexer-inversion payloads can neither hide forbidden tokens
+                // nor zero out `compute_proof_metrics` code lines/bytes.
+                out.push('"');
+                i += 1;
+                prev_src_char = Some('"');
+                prev_is_ident = false;
+                prev_was_ident_bang = false;
+                continue;
+            }
+            in_string = true;
+            out.push('"');
+            i += 1;
+            prev_src_char = Some('"');
+            prev_is_ident = false;
+            prev_was_ident_bang = false;
+            continue;
+        }
+        if ch == '«' {
+            if prev_ident {
+                out.push(' ');
+            }
+            in_guillemet = true;
+            last_guillemet_char = None;
+            i += ch.len_utf8();
+            prev_src_char = Some('«');
+            prev_is_ident = false;
+            prev_was_ident_bang = false;
+            continue;
+        }
+        if ch == '»' {
+            malformed_guillemet = true;
+            out.push(' ');
+            i += ch.len_utf8();
+            prev_src_char = Some(' ');
+            prev_is_ident = false;
+            prev_was_ident_bang = false;
+            continue;
+        }
+        if ch == '@' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            out.push_str("@[");
+            i += 2;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            prev_src_char = Some('[');
+            prev_is_ident = false;
+            prev_was_ident_bang = false;
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+        prev_src_char = Some(ch);
+        prev_was_ident_bang = prev_is_ident && ch == '!';
+        prev_is_ident = is_ident_continue_char(ch) || (prev_is_ident && ch == '!');
+    }
+
+    if in_guillemet {
+        malformed_guillemet = true;
+    }
+    if block_depth > 0 {
+        out.truncate(block_start_out_idx);
+        out.push_str(&source[block_start_src_idx..]);
+    }
+    LexScanResult {
+        cleaned: out,
+        block_depth,
+        in_string,
+        in_raw_string: raw_string_hashes.is_some(),
+        malformed_guillemet,
+        has_interpolated_string,
+    }
+}
+/// Dedicated lexer-safe comment-only stripper for verified deliverables and
+/// `SwarmProofs` archival.
+///
+/// Unlike [`strip_lean_comments`] (which masks string literals to spaces and
+/// unwraps `«guillemets»` for static regex checks), this function strips ONLY
+/// `-- ...` line comments and nested `/- ... -/` (including `/--` and `/-!`)
+/// block comments while preserving normal strings (`"..."`), raw strings
+/// (`r#"..."#`), char literals (`'c'`), and `«guillemet»` identifiers verbatim
+/// so the output compiles identically under `lake build` and `SwarmProofs`.
+pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut block_start_out_idx = 0usize;
+    let mut block_start_src_idx = 0usize;
+    let mut block_emitted_newline = false;
+    let mut in_string = false;
+    let mut raw_string_hashes: Option<usize> = None;
+    let mut in_guillemet = false;
+    let mut prev_src_char: Option<char> = None;
+
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                block_depth += 1;
+                i += 2;
+                prev_src_char = Some('-');
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 && !block_emitted_newline {
+                    let next_is_ws = source[i..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c == ' ' || c == '\t');
+                    if !out.ends_with(|c: char| c.is_whitespace()) && !next_is_ws {
+                        // Emit a single space so `foo/-c-/bar` never merges tokens.
+                        out.push(' ');
+                    } else if out.ends_with(' ') && bytes.get(i) == Some(&b' ') {
+                        // Collapse `foo /- c -/ bar` -> `foo bar` cleanly.
+                        i += 1;
+                    }
+                }
+                prev_src_char = Some(' ');
+                continue;
+            }
+            let ch = source[i..].chars().next().unwrap_or('\0');
+            if ch == '\n' {
+                out.push('\n');
+                block_emitted_newline = true;
+            }
+            i += ch.len_utf8();
+            prev_src_char = Some(' ');
+            continue;
+        }
+
+        if let Some(hashes) = raw_string_hashes {
+            let ch = source[i..].chars().next().unwrap_or('\0');
+            if ch == '"'
+                && i + 1 + hashes <= bytes.len()
+                && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+            {
+                out.push('"');
+                for _ in 0..hashes {
+                    out.push('#');
+                }
+                i += 1 + hashes;
+                raw_string_hashes = None;
+                prev_src_char = Some('#');
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_src_char = Some(ch);
+            continue;
+        }
+
+        if in_string {
+            let ch = source[i..].chars().next().unwrap_or('\0');
+            if ch == '\\' && i + 1 < bytes.len() {
+                out.push(ch);
+                i += ch.len_utf8();
+                let next_ch = source[i..].chars().next().unwrap_or('\0');
+                out.push(next_ch);
+                i += next_ch.len_utf8();
+                prev_src_char = Some(next_ch);
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+                out.push('"');
+                i += 1;
+                prev_src_char = Some('"');
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_src_char = Some(ch);
+            continue;
+        }
+
+        if in_guillemet {
+            let ch = source[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '»' || ch == '\n' {
+                in_guillemet = false;
+            }
+            prev_src_char = Some(ch);
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            block_depth = 1;
+            block_start_out_idx = out.len();
+            block_start_src_idx = i;
+            block_emitted_newline = false;
+            i += 2;
+            prev_src_char = Some(' ');
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            // Trim horizontal spaces directly before the stripped line comment
+            // while preserving indentation on comment-only lines cleanly.
+            while out.ends_with(' ') || out.ends_with('\t') {
+                out.pop();
+            }
+            prev_src_char = Some(' ');
+            continue;
+        }
+
+        let prev_ident = prev_src_char.is_some_and(is_ident_continue_char);
+        if !prev_ident {
+            if let Some(hashes) = match_raw_string_opener(&source[i..]) {
+                raw_string_hashes = Some(hashes);
+                let opener_len = 1 + hashes + 1;
+                out.push_str(&source[i..i + opener_len]);
+                i += opener_len;
+                prev_src_char = Some('"');
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if let Some(lit_len) = match_char_literal_len(&source[i..]) {
+                    out.push_str(&source[i..i + lit_len]);
+                    i += lit_len;
+                    prev_src_char = Some('\'');
+                    continue;
+                }
+            }
+        }
+
+        let ch = source[i..].chars().next().unwrap_or('\0');
+        if ch == '"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            prev_src_char = Some('"');
+            continue;
+        }
+        if ch == '«' {
+            in_guillemet = true;
+            out.push('«');
+            i += ch.len_utf8();
+            prev_src_char = Some('«');
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+        prev_src_char = Some(ch);
+    }
+
+    if block_depth > 0 {
+        out.truncate(block_start_out_idx);
+        out.push_str(&source[block_start_src_idx..]);
+    }
+    out
+}
+
+/// Sanitize a Lean statement for zero-prose cold RFQs and `sys:matchmaker`
+/// pings (Accord v2):
+/// - Strips ALL comments and masks ALL string/char literals via
+///   [`scan_lean_comments`] (rejects unclosed comments/strings, interpolated
+///   strings, and malformed guillemets fail-closed).
+/// - Rejects any identifier token longer than [`MAX_COLD_RFQ_IDENT_CHARS`] (64)
+///   characters to block prompt-injection smuggling via identifier names.
+/// - Enforces non-empty output and byte cap [`MAX_COLD_RFQ_STATEMENT_BYTES`]
+///   (4096 bytes).
+pub fn sanitize_cold_rfq_statement(source: &str) -> Result<String, String> {
+    let scan = scan_lean_comments(source);
+    if scan.block_depth > 0 {
+        return Err("unclosed block comment in RFQ statement".to_string());
+    }
+    if scan.in_string || scan.in_raw_string {
+        return Err("unclosed string literal in RFQ statement".to_string());
+    }
+    if scan.has_interpolated_string {
+        return Err("interpolated strings are disallowed in cold RFQ statements".to_string());
+    }
+    if scan.malformed_guillemet {
+        return Err("malformed guillemet identifier in RFQ statement".to_string());
+    }
+
+    // Remove empty/whitespace-only lines and collapse masked string interiors
+    // (`"   "` -> `""`) so cold RFQs carry strictly executable Lean signatures.
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    for line in scan.cleaned.lines() {
+        let trimmed = line.trim_end();
+        if !trimmed.trim().is_empty() {
+            cleaned_lines.push(trimmed.to_string());
+        }
+    }
+    let normalized = cleaned_lines.join("\n");
+    if normalized.is_empty() {
+        return Err("cold RFQ statement is empty after comment stripping".to_string());
+    }
+    if normalized.len() > MAX_COLD_RFQ_STATEMENT_BYTES {
+        return Err(format!(
+            "cold RFQ statement exceeds {} byte cap ({} bytes)",
+            MAX_COLD_RFQ_STATEMENT_BYTES,
+            normalized.len()
+        ));
+    }
+
+    // Enforce <= 64-char cap on every identifier token segment.
+    let mut run_chars = 0usize;
+    for ch in normalized.chars() {
+        if is_ident_continue_char(ch) {
+            run_chars += 1;
+            if run_chars > MAX_COLD_RFQ_IDENT_CHARS {
+                return Err(format!(
+                    "identifier token exceeds {} char cap in cold RFQ statement",
+                    MAX_COLD_RFQ_IDENT_CHARS
+                ));
+            }
+        } else {
+            run_chars = 0;
+        }
+    }
+
+    Ok(normalized)
+}
+/// Split a source into (import module names, body with the `import` lines
+/// removed). Leading-whitespace `import` lines (followed by any whitespace)
+/// are treated as imports, and all whitespace-separated modules on the line
+/// are extracted. Any `import` line containing comment markers (`/-`, `--`),
+/// quotes, guillemets (`«`, `»`), semicolons, or non-identifier tokens is left
+/// in `body` so the non-header `import` check rejects it.
+pub(crate) fn extract_imports(source: &str) -> (Vec<String>, String) {
+    let mut imports = Vec::new();
+    let mut body_lines = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("import") {
+            if rest.starts_with(char::is_whitespace)
+                && !rest.contains("/-")
+                && !rest.contains("-/")
+                && !rest.contains("--")
+                && !rest.contains('"')
+                && !rest.contains('«')
+                && !rest.contains('»')
+                && !rest.contains(';')
+            {
+                let modules: Vec<&str> = rest.split_whitespace().collect();
+                if !modules.is_empty() && modules.iter().all(|m| is_valid_lean_namespace_ident(m)) {
+                    for module in modules {
+                        imports.push(module.to_string());
+                    }
+                    continue;
+                }
+            }
+        }
+        body_lines.push(line);
+    }
+    (imports, body_lines.join("\n"))
+}
+
+/// Standard Lean 4 & Mathlib ecosystem module roots available whenever `"Mathlib"`
+/// is in the policy import allowlist (`policy >= 2`). `Lean`, `System`, `IO`, and
+/// `Lake` are intentionally excluded so user code can never import `Lean.Elab`,
+/// `Lean.Environment`, or host I/O modules.
+const MATHLIB_ECOSYSTEM_IMPORT_ROOTS: &[&str] = &[
+    "Mathlib",
+    "Std",
+    "Init",
+    "Batteries",
+    "Aesop",
+    "Qq",
+    "ProofWidgets",
+];
+
+pub(crate) fn module_matches_root(module: &str, root: &str) -> bool {
+    module == root
+        || module
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// A module is allowed if it equals an allow-list entry or is a submodule of one
+/// (`Mathlib` allows `Mathlib` and `Mathlib.Data.Nat.Prime`, plus standard
+/// Mathlib ecosystem roots `Std`, `Init`, `Batteries`, `Aesop`, `Qq`,
+/// `ProofWidgets`; never `Mathlibbad` or `Lean.*`).
+pub(crate) fn import_allowed(module: &str, allowlist: &[String]) -> bool {
+    if allowlist
+        .iter()
+        .any(|allowed| module_matches_root(module, allowed))
+    {
+        return true;
+    }
+    if allowlist.iter().any(|allowed| allowed == "Mathlib") {
+        return MATHLIB_ECOSYSTEM_IMPORT_ROOTS
+            .iter()
+            .any(|root| module_matches_root(module, root));
+    }
+    false
+}
+
+/// The first `import` module in `source` that is NOT within `allowlist`, or
+/// `None` if every import is allowed. Lets callers (e.g. campaign creation)
+/// fail fast on a bad mathlib import before a proof is ever submitted — the same
+/// rule the runner enforces at attest time.
+pub fn first_disallowed_import(source: &str, allowlist: &[String]) -> Option<String> {
+    let (imports, body) = extract_imports(source);
+    if let Some(disallowed) = imports
+        .into_iter()
+        .find(|module| !import_allowed(module, allowlist))
+    {
+        return Some(disallowed);
+    }
+    if forbidden_token(&body, &["import"]).is_some() {
+        return Some("import".to_string());
+    }
+    None
+}
+pub(crate) fn is_lean_ident_continue(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?')
+}
+
+fn is_valid_lean_ident_segment(seg: &str) -> bool {
+    if seg.is_empty() || matches!(seg, "in" | "renaming" | "hiding" | "scoped") {
+        return false;
+    }
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_alphabetic() && first != '_' {
+        return false;
+    }
+    chars.all(is_lean_ident_continue)
+}
+
+fn is_valid_lean_namespace_ident(s: &str) -> bool {
+    if s.is_empty() || matches!(s, "in" | "renaming" | "hiding" | "scoped") {
+        return false;
+    }
+    s.split('.').all(is_valid_lean_ident_segment)
+}
+
+/// Unsound / compiler-trust / FFI / meta identifiers that must NEVER be
+/// exempted by a leading `.` (e.g., `_root_.sorryAx`, `.sorryAx`,
+/// `Foo.unsafeBaseIO`), unlike benign field/submodule names such as
+/// `List.init`, `LSeries.notation`, or `Foo.opaque`.
+const DOT_PREFIX_FORBIDDEN_TOKENS: &[&str] = &[
+    "sorry",
+    "sorryAx",
+    "admit",
+    "native_decide",
+    "ofReduceBool",
+    "trustCompiler",
+    "unsafeBaseIO",
+    "unsafeIO",
+    "unsafeEIO",
+    "extern",
+    "implemented_by",
+    "csimp",
+    "command_elab",
+    "term_elab",
+    "tactic_alt",
+    "builtin_initialize",
+];
+
+fn is_safe_directive_ident(ident: &str, two_stage: bool) -> bool {
+    if !is_valid_lean_namespace_ident(ident) {
+        return false;
+    }
+    let proof_forbidden = if two_stage {
+        PROOF_FORBIDDEN_TWO_STAGE
+    } else {
+        PROOF_FORBIDDEN
+    };
+    if STATEMENT_FORBIDDEN.contains(&ident) || proof_forbidden.contains(&ident) {
+        return false;
+    }
+    let mut segments = ident.split('.');
+    let Some(root) = segments.next() else {
+        return false;
+    };
+    if RESERVED_ROOTS.contains(&root)
+        || STATEMENT_FORBIDDEN.contains(&root)
+        || proof_forbidden.contains(&root)
+    {
+        return false;
+    }
+    !segments.any(|seg| {
+        RESERVED_ROOTS.contains(&seg)
+            || STATEMENT_FORBIDDEN.contains(&seg)
+            || DOT_PREFIX_FORBIDDEN_TOKENS.contains(&seg)
+    })
+}
+
+/// Validate an identifier appearing inside a selective open `open Ns (a b)` or
+/// `open Ns hiding a b`. Rejects reserved roots and all unsound/meta/host
+/// tokens while permitting benign Lean member names (e.g. `Nat.Prime`,
+/// `Finset.sum`, `init`) in Two-Stage mode.
+fn is_safe_open_member_ident(ident: &str, two_stage: bool) -> bool {
+    if !is_valid_lean_namespace_ident(ident) {
+        return false;
+    }
+    if STATEMENT_FORBIDDEN.contains(&ident) || DOT_PREFIX_FORBIDDEN_TOKENS.contains(&ident) {
+        return false;
+    }
+    if two_stage {
+        if PROOF_FORBIDDEN_TWO_STAGE.contains(&ident)
+            && !TWO_STAGE_COMMAND_ONLY_FORBIDDEN.contains(&ident)
+        {
+            return false;
+        }
+    } else if PROOF_FORBIDDEN.contains(&ident) {
+        return false;
+    }
+    !ident.split('.').any(|seg| {
+        RESERVED_ROOTS.contains(&seg)
+            || STATEMENT_FORBIDDEN.contains(&seg)
+            || DOT_PREFIX_FORBIDDEN_TOKENS.contains(&seg)
+            || (two_stage
+                && PROOF_FORBIDDEN_TWO_STAGE.contains(&seg)
+                && !TWO_STAGE_COMMAND_ONLY_FORBIDDEN.contains(&seg))
+            || (!two_stage && PROOF_FORBIDDEN.contains(&seg))
+    })
+}
+
+/// Parse an allowed `open [scoped] ...` clause starting at byte 0 of `slice`
+/// (a single uncommented line or line suffix).
+///
+/// Supported forms:
+/// - Whole-line namespace opens: `open Nat`, `open scoped BigOperators`
+/// - Selective opens: `open Nat (Prime gcd)`, `open scoped BigOperators (Finset.sum)`
+/// - Hiding opens: `open Foo hiding bar`, `open scoped Foo hiding bar baz`
+/// - Local `open ... in` declarations/expressions (when `allow_inline_in == true`):
+///   `open Classical in`, `open Classical in theorem proof ...`,
+///   `open Nat (Prime) in ...`
+///
+/// Returns `Some((bytes_consumed, ended_with_in))` on match. When `ended_with_in`
+/// is `true`, ONLY the `open ... in` header is consumed so the trailing
+/// declaration/expression remains intact for full forbidden-token scanning.
+fn parse_open_clause(slice: &str, allow_inline_in: bool) -> Option<(usize, bool)> {
+    let bytes = slice.as_bytes();
+    if !slice.starts_with("open") {
+        return None;
+    }
+    let mut i = "open".len();
+    let ws_after_open = slice[i..].chars().next()?;
+    if !ws_after_open.is_whitespace() {
+        return None;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+
+    // Optional `scoped` modifier.
+    if slice[i..].starts_with("scoped") {
+        let after_scoped = i + "scoped".len();
+        if slice[after_scoped..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+        {
+            i = after_scoped;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+    }
+
+    let mut ns_count = 0usize;
+    let mut prev_was_ns = false;
+    let mut in_hiding = false;
+    let mut hiding_count = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'(' {
+            if !prev_was_ns || in_hiding {
+                return None;
+            }
+            i += 1;
+            let mut member_count = 0usize;
+            loop {
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None; // unclosed `(`
+                }
+                if bytes[i] == b')' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'(' {
+                    return None; // nested `(` disallowed
+                }
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'(' | b')') {
+                    i += 1;
+                }
+                let member = &slice[start..i];
+                if !is_safe_open_member_ident(member, allow_inline_in) {
+                    return None;
+                }
+                member_count += 1;
+            }
+            if member_count == 0 {
+                return None;
+            }
+            prev_was_ns = false;
+            continue;
+        }
+
+        if bytes[i] == b')' {
+            return None;
+        }
+
+        let start = i;
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'(' | b')') {
+            i += 1;
+        }
+        let tok = &slice[start..i];
+        if tok == "in" {
+            if !allow_inline_in || ns_count == 0 || (in_hiding && hiding_count == 0) {
+                return None;
+            }
+            if i < bytes.len() && !matches!(bytes[i], b' ' | b'\t') {
+                return None;
+            }
+            return Some((i, true));
+        }
+        if tok == "hiding" {
+            if in_hiding || ns_count == 0 {
+                return None;
+            }
+            in_hiding = true;
+            prev_was_ns = false;
+            continue;
+        }
+        if in_hiding {
+            if !is_safe_open_member_ident(tok, allow_inline_in) {
+                return None;
+            }
+            hiding_count += 1;
+            prev_was_ns = false;
+        } else {
+            if !is_safe_directive_ident(tok, allow_inline_in) {
+                return None;
+            }
+            ns_count += 1;
+            prev_was_ns = true;
+        }
+    }
+
+    if ns_count == 0 || (in_hiding && hiding_count == 0) {
+        return None;
+    }
+    Some((slice.len(), false))
+}
+
+pub(crate) fn is_allowed_open_directive_line_mode(
+    uncommented_line: &str,
+    allow_trailing_in: bool,
+) -> bool {
+    let trimmed = uncommented_line.trim();
+    let Some((consumed, ended_with_in)) = parse_open_clause(trimmed, allow_trailing_in) else {
+        return false;
+    };
+    if allow_trailing_in {
+        ended_with_in || consumed == trimmed.len()
+    } else {
+        !ended_with_in && consumed == trimmed.len()
+    }
+}
+
+pub(crate) fn is_allowed_open_directive_line(uncommented_line: &str) -> bool {
+    is_allowed_open_directive_line_mode(uncommented_line, false)
+}
+
+/// Blank out allowed `open [scoped] <Namespace>+ [(<Ident>+)] [hiding <Ident>+]`
+/// directives (and when `allow_trailing_in` is set for Two-Stage mode, strip
+/// ONLY the `open ... in` header of local `open ... in <decl/expr>` clauses so
+/// the following declaration/expression is still scanned for forbidden tokens).
+/// Preserves newlines so 1-indexed line numbers remain exact while leaving
+/// `open Foo renaming ...` or bare `scoped` (`scoped instance`) intact.
+fn strip_allowed_open_directives(cleaned_source: &str, allow_trailing_in: bool) -> String {
+    let mut out = String::with_capacity(cleaned_source.len());
+    for (idx, line) in cleaned_source.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if !allow_trailing_in {
+            if !is_allowed_open_directive_line_mode(line, false) {
+                out.push_str(line);
+            }
+            continue;
+        }
+        let mut buf = line.as_bytes().to_vec();
+        let mut search_from = 0usize;
+        while let Some(rel) = line[search_from..].find("open") {
+            let pos = search_from + rel;
+            let prev_char = line[..pos].chars().next_back();
+            let at_line_start = line[..pos].trim().is_empty();
+            let valid_prefix = at_line_start
+                || prev_char.is_some_and(|c| {
+                    c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ';' | '=' | '>' | ':')
+                });
+            if valid_prefix {
+                if let Some((matched_len, ended_with_in)) = parse_open_clause(&line[pos..], true) {
+                    if ended_with_in || (at_line_start && pos + matched_len == line.len()) {
+                        for b in &mut buf[pos..pos + matched_len] {
+                            *b = b' ';
+                        }
+                        search_from = pos + matched_len;
+                        continue;
+                    }
+                }
+            }
+            search_from = pos + "open".len();
+        }
+        out.push_str(std::str::from_utf8(&buf).unwrap_or(line));
+    }
+    out
+}
+
+/// Allow benign `[simp]`, `[instance]`, `[-instance]`, `[ext]`, `[aesop]`, etc.
+/// `attribute [...]` / `local attribute [...]` lines in Two-Stage mode while
+/// rejecting any unsound/FFI/elaborator attributes (`extern`, `implemented_by`,
+/// `csimp`, `init`, `elab`, `macro`, etc.).
+fn is_allowed_two_stage_attribute_line(uncommented_line: &str) -> bool {
+    const SAFE_ATTR_NAMES: &[&str] = &[
+        "simp",
+        "instance",
+        "ext",
+        "norm_cast",
+        "push_cast",
+        "aesop",
+        "measurability",
+        "continuity",
+        "fun_prop",
+        "positivity",
+        "reducible",
+        "semireducible",
+        "irreducible",
+        "inline",
+        "macro_inline",
+    ];
+    let trimmed = uncommented_line.trim();
+    let after_mod = if let Some(rest) = trimmed.strip_prefix("local") {
+        if !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        rest.trim_start()
+    } else {
+        trimmed
+    };
+    let Some(after_attr) = after_mod.strip_prefix("attribute") else {
+        return false;
+    };
+    if !after_attr.starts_with(char::is_whitespace) && !after_attr.starts_with('[') {
+        return false;
+    }
+    let after_attr = after_attr.trim_start();
+    let Some(inside_open) = after_attr.strip_prefix('[') else {
+        return false;
+    };
+    let Some((bracket_body, target_rest)) = inside_open.split_once(']') else {
+        return false;
+    };
+    if target_rest.trim().is_empty() {
+        return false;
+    }
+    for entry in bracket_body.split(',') {
+        let mut parts = entry.split_whitespace();
+        let Some(raw_name) = parts.next() else {
+            return false;
+        };
+        let name = raw_name.strip_prefix('-').unwrap_or(raw_name);
+        if !SAFE_ATTR_NAMES.contains(&name) {
+            return false;
+        }
+        if !parts
+            .all(|p| p.chars().all(|c| c.is_ascii_digit()) || matches!(p, "low" | "mid" | "high"))
+        {
+            return false;
+        }
+    }
+    let mut tokens: Vec<&str> = target_rest.split_whitespace().collect();
+    if tokens.last() == Some(&"in") {
+        tokens.pop();
+    }
+    !tokens.is_empty()
+        && tokens
+            .into_iter()
+            .all(|id| is_safe_directive_ident(id, true))
+}
+
+fn strip_allowed_attribute_directives(cleaned_source: &str) -> String {
+    let mut out = String::with_capacity(cleaned_source.len());
+    for (idx, line) in cleaned_source.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if !is_allowed_two_stage_attribute_line(line) {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Returns `true` when byte offset `abs` in `cleaned` lies inside an unclosed
+/// Lean attribute block `@[...]` (e.g., `@[init foo]`, `@[simp, init]`).
+fn is_inside_attr_brackets(text_before: &str) -> bool {
+    let bytes = text_before.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if depth == 0 {
+            if bytes[i] == b'@' && bytes.get(i + 1) == Some(&b'[') {
+                depth = 1;
+                i += 2;
+                continue;
+            }
+        } else if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    depth > 0
+}
+
+/// Strip a balanced leading `@[...]` attribute group from `s`. Returns
+/// `Some(rest)` if balanced, or `None` if unclosed (meaning the token is inside
+/// `@[...]`).
+fn strip_leading_attr_group(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix("@[")?;
+    let bytes = rest.as_bytes();
+    let mut depth = 1usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(rest[idx + 1..].trim_start());
+            }
+        }
+    }
+    None
+}
+
+enum AttrStrip<'a> {
+    NotAttribute,
+    Unclosed,
+    Stripped(&'a str),
+}
+
+/// Strip a balanced leading `attribute [...]` command modifier from `s`.
+fn strip_leading_attribute_brackets(s: &str) -> AttrStrip<'_> {
+    let Some(after_kw) = s.strip_prefix("attribute") else {
+        return AttrStrip::NotAttribute;
+    };
+    if !after_kw.starts_with(char::is_whitespace) && !after_kw.starts_with('[') {
+        return AttrStrip::NotAttribute;
+    }
+    let trimmed = after_kw.trim_start();
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return AttrStrip::NotAttribute;
+    };
+    let bytes = rest.as_bytes();
+    let mut depth = 1usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return AttrStrip::Stripped(rest[idx + 1..].trim_start());
+            }
+        }
+    }
+    AttrStrip::Unclosed
+}
+
+/// If `s` begins with a Lean `#<ident>` command (such as `#guard_msgs`, `#guard`,
+/// `#check`, `#eval`, `#print`, `#synth`, `#reduce`, or `#guard_msgs(...)`),
+/// return the byte offset immediately after `#<ident>`.
+fn starts_with_hash_command(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix('#')?;
+    let first = rest.chars().next()?;
+    if !first.is_alphabetic() && first != '_' {
+        return None;
+    }
+    let ident_len = rest
+        .char_indices()
+        .find(|&(_, c)| !is_lean_ident_continue(c))
+        .map_or(rest.len(), |(idx, _)| idx);
+    let after_ident = &rest[ident_len..];
+    if after_ident.is_empty()
+        || after_ident.starts_with(char::is_whitespace)
+        || after_ident.starts_with('(')
+        || after_ident.starts_with('[')
+        || after_ident.starts_with('{')
+    {
+        Some(1 + ident_len)
+    } else {
+        None
+    }
+}
+
+/// If `s` begins with a Lean command that can introduce a scoped command via
+/// `<cmd> ... in <next_cmd>`, return the byte offset right after the command
+/// keyword.
+fn starts_with_in_prefix_cmd(s: &str) -> Option<usize> {
+    const IN_PREFIX_CMDS: &[&str] = &[
+        "set_option",
+        "include",
+        "omit",
+        "variable",
+        "universe",
+        "section",
+        "namespace",
+        "open",
+        "attribute",
+    ];
+    for cmd in IN_PREFIX_CMDS {
+        if let Some(after) = s.strip_prefix(cmd) {
+            if after.starts_with(char::is_whitespace)
+                || (*cmd == "attribute" && after.starts_with('['))
+            {
+                return Some(cmd.len());
+            }
+        }
+    }
+    starts_with_hash_command(s)
+}
+
+/// Scan `s` starting at `scan_from` for the first standalone `in` token at
+/// delimiter depth 0 (outside `(...)`, `[...]`, `{...}`), returning the
+/// trimmed slice immediately following `in`.
+fn strip_through_first_top_level_in(s: &str, scan_from: usize) -> Option<&str> {
+    let mut depth = 0usize;
+    for (rel_idx, ch) in s[scan_from..].char_indices() {
+        let abs = scan_from + rel_idx;
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            'i' if depth == 0 && s[abs..].starts_with("in") => {
+                let before_ok = s[..abs]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !is_lean_ident_continue(c) && c != '.');
+                let after_ok = s[abs + 2..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+                if before_ok && after_ok {
+                    return Some(s[abs + 2..].trim_start());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Returns `true` when a token at byte offset `abs` in `cleaned` is in Lean
+/// command position (start of line, after `;`, after visibility/scope/attr
+/// command modifiers `local`/`scoped`/`private`/`protected`/`noncomputable`/
+/// `partial`/`unsafe`/`meta`/`nonrec`/`builtin`/`attribute [...]`/`@[...]`,
+/// after any `<prefix_cmd|#cmd> ... in` command prefix and optional trailing
+/// modifiers, or inside `@[...]`).
+pub(crate) fn is_in_two_stage_command_position(cleaned: &str, abs: usize) -> bool {
+    if is_inside_attr_brackets(&cleaned[..abs]) {
+        return true;
+    }
+    let line_start = cleaned[..abs].rfind('\n').map_or(0, |i| i + 1);
+    let line_prefix = &cleaned[line_start..abs];
+    let mut seg = line_prefix.rsplit(';').next().unwrap_or(line_prefix).trim();
+
+    const CMD_MODIFIERS: &[&str] = &[
+        "local",
+        "scoped",
+        "private",
+        "protected",
+        "noncomputable",
+        "partial",
+        "unsafe",
+        "meta",
+        "nonrec",
+        "builtin",
+        "in",
+    ];
+
+    loop {
+        if seg.is_empty() {
+            return true;
+        }
+        if seg.starts_with("@[") {
+            match strip_leading_attr_group(seg) {
+                Some(next) => {
+                    seg = next;
+                    continue;
+                }
+                None => return true,
+            }
+        }
+        let mut stripped_mod = false;
+        for modifier in CMD_MODIFIERS {
+            if let Some(after) = seg.strip_prefix(modifier) {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    seg = after.trim_start();
+                    stripped_mod = true;
+                    break;
+                }
+            }
+        }
+        if stripped_mod {
+            continue;
+        }
+        // Catch `<set_option|include|omit|variable|universe|section|namespace|open|attribute|#cmd> ... in <modifiers>* <cmd>`
+        // including chained `in` prefixes and arbitrary modifiers after `in`.
+        if let Some(cmd_end) = starts_with_in_prefix_cmd(seg) {
+            if let Some(after_in) = strip_through_first_top_level_in(seg, cmd_end) {
+                seg = after_in;
+                continue;
+            }
+        }
+        // Also handle `attribute [...] <cmd>` (or unclosed `attribute [...`) directly.
+        match strip_leading_attribute_brackets(seg) {
+            AttrStrip::Stripped(next) => {
+                seg = next;
+                continue;
+            }
+            AttrStrip::Unclosed => return true,
+            AttrStrip::NotAttribute => {}
+        }
+        break;
+    }
+    false
+}
+
+/// First forbidden token found in `source` (after stripping Lean comments,
+/// normalizing `«...»` guillemets, and — when scanning proof tokens that
+/// include `"open"` — stripping allowed `open [scoped] ...` directives),
+/// returning both the matched token and its 1-indexed line number.
+pub fn forbidden_token_with_line<'a>(source: &str, tokens: &[&'a str]) -> Option<(&'a str, usize)> {
+    assert!(!tokens.is_empty(), "token list must not be empty");
+    let cleaned = strip_lean_comments(source);
+    let allow_two_stage_structuring = !tokens.contains(&"namespace");
+    let is_two_stage_proof_scan = allow_two_stage_structuring && tokens.contains(&"open");
+    let cleaned = if tokens.contains(&"open") {
+        strip_allowed_open_directives(&cleaned, allow_two_stage_structuring)
+    } else {
+        cleaned
+    };
+    let cleaned = if allow_two_stage_structuring && tokens.contains(&"attribute") {
+        strip_allowed_attribute_directives(&cleaned)
+    } else {
+        cleaned
+    };
+    for token in tokens {
+        if token.starts_with('#') {
+            if let Some(byte_pos) = cleaned.find(token) {
+                let line_no = cleaned[..byte_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+                return Some((token, line_no));
+            }
+            continue;
+        }
+        let command_only =
+            is_two_stage_proof_scan && TWO_STAGE_COMMAND_ONLY_FORBIDDEN.contains(token);
+        let starts_with_punct = token
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+        let is_dotted_token = token.contains('.');
+        let dot_prefix_forbidden = is_dotted_token || DOT_PREFIX_FORBIDDEN_TOKENS.contains(token);
+        let mut offset = 0usize;
+        while let Some(pos) = cleaned[offset..].find(token) {
+            let abs = offset + pos;
+            let prev_char = cleaned[..abs].chars().next_back();
+            let preceded_by_root_dot =
+                cleaned[..abs]
+                    .strip_suffix("_root_.")
+                    .is_some_and(|prefix| {
+                        prefix
+                            .chars()
+                            .next_back()
+                            .is_none_or(|c| !is_lean_ident_continue(c) && c != '.')
+                    });
+            let before_ok = starts_with_punct
+                || preceded_by_root_dot
+                || prev_char.is_none_or(|c| {
+                    !is_lean_ident_continue(c) && (dot_prefix_forbidden || c != '.')
+                });
+            let after = cleaned[abs.saturating_add(token.len())..].chars().next();
+            let after_ok = after.is_none_or(|c| !is_lean_ident_continue(c));
+            if before_ok && after_ok {
+                if command_only && !is_in_two_stage_command_position(&cleaned, abs) {
+                    offset = abs.saturating_add(token.len());
+                    continue;
+                }
+                let line_no = cleaned[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                return Some((token, line_no));
+            }
+            offset = abs.saturating_add(token.len());
+        }
+    }
+    None
+}
+
+/// First forbidden token found in `source` (after stripping Lean comments and
+/// normalizing guillemet identifiers), using word-ish boundary matching so
+/// `taxonomy` doesn't trip `axiom` but `axiom bad : P` and `«axiom»` do.
+pub fn forbidden_token<'a>(source: &str, tokens: &[&'a str]) -> Option<&'a str> {
+    forbidden_token_with_line(source, tokens).map(|(tok, _)| tok)
+}
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    mod proofs {
+        use super::super::*;
+
+        /// Exhaustive over all ASCII strings up to 6 bytes: `scan_lean_comments`
+        /// (backing `strip_lean_comments`) is panic-free, never expands byte
+        /// length, and preserves exact 1-indexed line counts (`\n` count).
+        #[kani::proof]
+        #[kani::unwind(10)]
+        fn verify_strip_lean_comments_ascii_panic_free_and_bounded() {
+            let buf: [u8; 6] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= buf.len());
+            let mut idx = 0usize;
+            while idx < len {
+                kani::assume(buf[idx] < 128);
+                idx += 1;
+            }
+            if let Ok(src) = core::str::from_utf8(&buf[..len]) {
+                let scan = scan_lean_comments(src);
+                assert!(scan.cleaned.len() <= src.len());
+                let in_newlines = src.bytes().filter(|&b| b == b'\n').count();
+                let out_newlines = scan.cleaned.bytes().filter(|&b| b == b'\n').count();
+                assert!(out_newlines == in_newlines);
+            }
+        }
+
+        /// Exhaustive over all ASCII strings up to 6 bytes:
+        /// `strip_lean_comments_preserving_syntax` is panic-free, never expands
+        /// byte length, and preserves exact 1-indexed line counts.
+        #[kani::proof]
+        #[kani::unwind(10)]
+        fn verify_strip_lean_comments_preserving_syntax_panic_free_and_bounded() {
+            let buf: [u8; 6] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= buf.len());
+            let mut idx = 0usize;
+            while idx < len {
+                kani::assume(buf[idx] < 128);
+                idx += 1;
+            }
+            if let Ok(src) = core::str::from_utf8(&buf[..len]) {
+                let stripped = strip_lean_comments_preserving_syntax(src);
+                assert!(stripped.len() <= src.len());
+                let in_newlines = src.bytes().filter(|&b| b == b'\n').count();
+                let out_newlines = stripped.bytes().filter(|&b| b == b'\n').count();
+                assert!(out_newlines == in_newlines);
+            }
+        }
+
+        /// Bounded multi-byte delimiter harness (UTF-8 guillemets `«`/`»`,
+        /// nested block comments `/-`/`-/`, line comments `--`, raw strings
+        /// `r#"..."#`, quotes, escapes, and newlines): both strippers are
+        /// panic-free and bounded by input byte length.
+        #[kani::proof]
+        #[kani::unwind(12)]
+        fn verify_comment_strippers_multibyte_delimiters_bounded() {
+            const ALPHABET: [char; 12] = [
+                'a', '/', '-', '"', '\\', '\n', '!', '«', '»', 'r', '#', '\'',
+            ];
+            let count: usize = kani::any();
+            kani::assume(count <= 4);
+            let mut src = String::with_capacity(8);
+            let mut k = 0usize;
+            while k < count {
+                let pick: usize = kani::any();
+                kani::assume(pick < ALPHABET.len());
+                src.push(ALPHABET[pick]);
+                k += 1;
+            }
+            let scan = scan_lean_comments(&src);
+            assert!(scan.cleaned.len() <= src.len());
+            let stripped = strip_lean_comments_preserving_syntax(&src);
+            assert!(stripped.len() <= src.len());
+        }
+    }
+}

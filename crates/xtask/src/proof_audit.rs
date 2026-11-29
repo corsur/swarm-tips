@@ -2072,6 +2072,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xtask-frozen-defs-{}", uuid::Uuid::new_v4()));
         for rel in [
             "SwarmProofs/Registry.lean",
+            "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
             "environment-lock.json",
             "registry.json",
         ]
@@ -2108,6 +2109,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xtask-append-only-{}", uuid::Uuid::new_v4()));
         for rel in [
             "SwarmProofs/Registry.lean",
+            "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
             "environment-lock.json",
             "registry.json",
         ]

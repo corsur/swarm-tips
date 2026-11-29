@@ -13,9 +13,11 @@ on:
       - ".cargo/config.toml"
       - "proofs/SwarmProofs/**"
       - "proofs/fixtures/**"
+      - "crates/lean-check/**"
       - "crates/proof-registry/**"
       - "crates/protocol-math/**"
       - "crates/xtask/**"
+      - "policies/**"
       - "scripts/*proof*"
       - ".github/workflows/proof-registry-*.yml"
   push:
@@ -26,9 +28,11 @@ on:
       - ".cargo/config.toml"
       - "proofs/SwarmProofs/**"
       - "proofs/fixtures/**"
+      - "crates/lean-check/**"
       - "crates/proof-registry/**"
       - "crates/protocol-math/**"
       - "crates/xtask/**"
+      - "policies/**"
       - "scripts/*proof*"
       - ".github/workflows/proof-registry-*.yml"
 
@@ -44,14 +48,22 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.source_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: proof-registry
+      - name: Format, lint, and test lean-check (canonical policies + verifier CLI)
+        run: |
+          cargo fmt -p lean-check -- --check
+          cargo clippy -p lean-check --all-targets --locked -- -D warnings
+          cargo test --locked -p lean-check
       - name: Validate canonical registry and frozen library hashes
         run: cargo run --locked -p proof-registry --bin proof-registry -- validate proofs/SwarmProofs/registry.json
       - name: Verify mechanical Rust-to-Lean extraction parity for protocol-math
         run: |
           cargo test --locked -p protocol-math
+          cargo test --locked -p xtask -- extract_protocol_math
           cargo run --locked -p xtask -- extract-protocol-math-lean --check
       - name: Enforce append-only immutability on frozen Defs against origin/main
         run: |

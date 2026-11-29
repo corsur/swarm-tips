@@ -2496,14 +2496,17 @@ mod tests {
         };
         let (dir, pkg_dir, out_dir) = setup_temp_workspace("sa-isolation");
         let real_pkg = repo_root().join("proofs/SwarmProofs");
-        for rel in ["environment-lock.json", "SwarmProofs/Registry.lean"]
-            .into_iter()
-            .chain(
-                proof_registry::FROZEN_V1_DEFS_GOLDEN_HASHES
-                    .iter()
-                    .map(|(_, rel_file, _)| *rel_file),
-            )
-        {
+        for rel in [
+            "environment-lock.json",
+            "SwarmProofs/Registry.lean",
+            "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
+        ]
+        .into_iter()
+        .chain(
+            proof_registry::FROZEN_V1_DEFS_GOLDEN_HASHES
+                .iter()
+                .map(|(_, rel_file, _)| *rel_file),
+        ) {
             let dst = pkg_dir.join(rel);
             std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
             std::fs::copy(real_pkg.join(rel), dst).unwrap();

@@ -11,6 +11,22 @@
       "literature_checked": "2026-11-28",
       "nonvacuous_witness": "nonvacuous/bidir-brocard-factorial-squares.nonvacuous.lean"
     },
+    "bidir-software-fv-eigentrust-scc-sybil-bound": {
+      "status": "novel-unpublished",
+      "statement_sha256": "8097117892d968207c08fe2ec8d556019b5d767811c754d2e891539c69c65c6b",
+      "target_frontier": "Software Formal Verification (Rung 1): Patched EigenTrust SCC Hop-Decay, Mass Conservation & Zero Rival-Slashing",
+      "novelty_rationale": "Bespoke arbitrary-graph universal security theorem over Swarm's freshly patched reputation-indexer/web_position algorithm (non-anchor return-edge zeroing, Tarjan SCC intra-component shortest-hop decay, SCC mass-conserving proportional scaling, and direct-anchor-inflow normalization). Bidirectional bounty: prove universal soundness across all finite graphs or exhibit a counterexample.",
+      "literature_checked": "2026-11-29",
+      "nonvacuous_witness": "nonvacuous/bidir-software-fv-eigentrust-scc-sybil-bound.nonvacuous.lean"
+    },
+    "bidir-software-fv-lean-check-ndjson-dag-soundness": {
+      "status": "novel-unpublished",
+      "statement_sha256": "1d2ee1556d101b6ad279577f7512ad66f55ecb014fbbc274663d97c92a785958",
+      "target_frontier": "Software Formal Verification (Rung 3): lean-check Stage B ExportAccumulator Arbitrary-DAG Soundness",
+      "novelty_rationale": "Bespoke structural soundness theorem over arbitrary finite lean4export v3 NDJSON streams for Swarm's freshly patched lean-check Stage B ExportAccumulator (global non-shadowing of in/il/ie/decl identifiers, axiom allowlist + always-forbidden enforcement, unique safe guard theorem & target proposition, and unambiguous final-DAG kernel type resolution). Bidirectional bounty: prove soundness or exhibit a Stage B bypass.",
+      "literature_checked": "2026-11-29",
+      "nonvacuous_witness": "nonvacuous/bidir-software-fv-lean-check-ndjson-dag-soundness.nonvacuous.lean"
+    },
     "chain-bool-fourier-1-parseval-poincare-bonami": {
       "status": "published-theorem",
       "statement_sha256": "ef86fc9fafe7d262cd034fbe22581ae22936eadb81945e8f9fcffe8460bb5251",

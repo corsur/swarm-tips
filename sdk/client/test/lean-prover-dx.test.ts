@@ -6,15 +6,19 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createSwarmAgent,
   fromSolanaKeypair,
+  type CampaignResponse,
+  type CreateCampaignRequest,
   type PreflightTaskResponse,
   type ProofsResponse,
   type TaskResponse,
 } from "../src/index.js";
 import {
+  DEFAULT_LEAN_TOOLCHAINS,
   DEFAULT_MATHLIB_REV_V2_V3,
   DEFAULT_MATHLIB_REV_V4,
   DEFAULT_ZETA23_REV_V4,
   buildLeanWorkspaceFiles,
+  extractLeanWorkspaceSpec,
   scaffoldLeanWorkspace,
 } from "../src/cli/lean-init.js";
 import { parseCliArgs, runSwarmCli } from "../src/cli/swarm.js";
@@ -149,6 +153,75 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
     expect(files["Solution.lean"]).toContain("Mathlib, Zeta23, SwarmProofs");
     expect(files["Solution.lean"]).toContain("max_proof_lines=90, max_proof_bytes=8192, max_line_width=100");
     expect(files["Solution.lean"]).toContain("disproof");
+  });
+
+  it("resolves Policy 5 (export-kernel) defaults in extractLeanWorkspaceSpec without explicit lean_environment", () => {
+    expect(DEFAULT_LEAN_TOOLCHAINS[5]).toBe("leanprover/lean4:v4.33.0-rc2");
+    const spec = extractLeanWorkspaceSpec(
+      {
+        task_id: "camp5:export",
+        state: "open",
+        platform: 10,
+        lean_policy: 5,
+        statement_lean: "-- swarm:polarity=bidirectional\nimport SwarmProofs\ndef statementProp : Prop := True\n",
+      },
+      "camp5:export",
+    );
+
+    expect(spec.lean_policy).toBe(5);
+    expect(spec.lean_toolchain).toBe("leanprover/lean4:v4.33.0-rc2");
+    expect(spec.mode).toBe("export-kernel");
+    expect(spec.import_allowlist).toEqual(["Mathlib", "Zeta23", "SwarmProofs"]);
+    expect(spec.mathlib_rev).toBe(DEFAULT_MATHLIB_REV_V4);
+    expect(spec.zeta23_rev).toBe(DEFAULT_ZETA23_REV_V4);
+    expect(spec.allows_disproof).toBe(true);
+  });
+
+  it("scaffolds Policy 5 (export-kernel) workspace with v4.33.0-rc2, mathlib/Zeta23/SwarmProofs deps, and 3-kernel README", () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-lean-v5-"));
+    try {
+      const task: TaskResponse = {
+        task_id: "camp5:frontier",
+        state: "open",
+        platform: 10,
+        lean_policy: 5,
+        disproof_embargo_hours: 168,
+        statement_lean: "import Mathlib\ndef statementProp : Prop := True\n",
+      };
+      const result = scaffoldLeanWorkspace(task, "camp5:frontier", dir, false);
+      expect(result.ok).toBe(true);
+      expect(result.lean_policy).toBe(5);
+      expect(result.lean_toolchain).toBe("leanprover/lean4:v4.33.0-rc2");
+
+      const toolchain = readFileSync(join(dir, "lean-toolchain"), "utf8");
+      const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
+      const solution = readFileSync(join(dir, "Solution.lean"), "utf8");
+      const readme = readFileSync(join(dir, "README.md"), "utf8");
+
+      expect(toolchain).toBe("leanprover/lean4:v4.33.0-rc2\n");
+      expect(lakefile).toContain('name = "mathlib"');
+      expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V4);
+      expect(lakefile).toContain('name = "Zeta23"');
+      expect(lakefile).toContain(DEFAULT_ZETA23_REV_V4);
+      expect(lakefile).toContain('name = "SwarmProofs"');
+      expect(lakefile).toContain('subDir = "proofs/SwarmProofs"');
+
+      expect(solution).toContain("Policy: v5 (export-kernel) | Toolchain: leanprover/lean4:v4.33.0-rc2");
+      expect(solution).toContain("Allowed imports: Mathlib, Zeta23, SwarmProofs");
+      expect(solution).toContain("nanoda");
+      expect(solution).toContain("con-leche");
+      expect(solution).toContain("con-ron");
+      expect(solution).toContain("zero untrusted code execution");
+
+      expect(readme).toContain("`v5` (`export-kernel`)");
+      expect(readme).toContain("`nanoda`");
+      expect(readme).toContain("`con-leche`");
+      expect(readme).toContain("`con-ron`");
+      expect(readme).toContain("zero untrusted code execution");
+      expect(readme).toContain("tasks submit camp5:frontier --export proof.ndjson.zst");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("rejects non-Lean tasks and tasks with empty statement_lean", () => {
@@ -694,6 +767,78 @@ describe("CLI tasks init, tasks check --compile, tasks submit --proof-file, and 
         },
       };
       expect(taskWithAttempt.my_latest_attempt?.status).toBe("passed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports typed disproof_embargo_hours, lean_verdict, and is_disproof on campaigns/tasks and CLI Policy v5 init", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-cli-init-v5-"));
+    try {
+      const kp = Keypair.generate();
+      const jwt = makeJwt(kp.publicKey.toBase58());
+      const seenCampaignBodies: unknown[] = [];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "https://api.shillbot.org/campaigns" && init?.method === "POST") {
+          seenCampaignBodies.push(JSON.parse(String(init.body)));
+          const resp: CampaignResponse = {
+            campaign_id: "camp:v5-embargo",
+            platform: 10,
+            lean_policy: 5,
+            embargo_hours: 24,
+            disproof_embargo_hours: 168,
+          };
+          return jsonResponse(resp);
+        }
+        if (url === "https://api.shillbot.org/tasks/camp%3Av5-embargo") {
+          const task: TaskResponse = {
+            task_id: "camp:v5-embargo",
+            state: "open",
+            platform: 10,
+            lean_policy: 5,
+            embargo_hours: 24,
+            disproof_embargo_hours: 168,
+            lean_verdict: "disproved",
+            is_disproof: true,
+            statement_lean: "-- swarm:polarity=bidirectional\ndef statementProp : Prop := False\n",
+          };
+          return jsonResponse(task);
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const agent = createSwarmAgent({
+        signer: fromSolanaKeypair(kp),
+        token: jwt,
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      const createReq: CreateCampaignRequest = {
+        platform: 10,
+        lean_policy: 5,
+        budget_lamports: 100_000_000,
+        embargo_hours: 24,
+        disproof_embargo_hours: 168,
+        statement_lean: "-- swarm:polarity=bidirectional\ndef statementProp : Prop := False\n",
+      };
+      const created = await agent.campaigns.create(createReq);
+      expect(created.campaign_id).toBe("camp:v5-embargo");
+      expect(created.disproof_embargo_hours).toBe(168);
+      expect(seenCampaignBodies).toEqual([createReq]);
+
+      let humanOut = "";
+      const code = await runSwarmCli(["tasks", "init", "camp:v5-embargo", "--dir", dir], {
+        stdout: { write: (s) => ((humanOut += s), true), isTTY: true },
+        stderr: { write: () => true },
+        env: {},
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      expect(code).toBe(0);
+      expect(humanOut).toContain("Policy: v5 | Toolchain: leanprover/lean4:v4.33.0-rc2");
+      expect(humanOut).toContain("--export proof.ndjson.zst");
+      expect(readFileSync(join(dir, "lakefile.toml"), "utf8")).toContain('name = "SwarmProofs"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

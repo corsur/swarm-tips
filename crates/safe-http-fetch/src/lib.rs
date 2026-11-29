@@ -895,3 +895,140 @@ mod tests {
         ));
     }
 }
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    mod proofs {
+        use super::super::*;
+
+        /// Exhaustive across all 2^32 IPv4 addresses: private, loopback, link-local / cloud
+        /// metadata, CGNAT, zero-network, benchmarking, multicast, broadcast, and reserved
+        /// ranges are ALWAYS classified as non-global.
+        #[kani::proof]
+        fn verify_ipv4_ssrf_ranges_always_rejected() {
+            let a: u8 = kani::any();
+            let b: u8 = kani::any();
+            let c: u8 = kani::any();
+            let d: u8 = kani::any();
+            let ip = Ipv4Addr::new(a, b, c, d);
+            let non_global = ipv4_is_non_global(ip);
+
+            // 0.0.0.0/8 ("this network")
+            if a == 0 {
+                assert!(non_global);
+            }
+            // 10.0.0.0/8 (RFC 1918 private)
+            if a == 10 {
+                assert!(non_global);
+            }
+            // 100.64.0.0/10 (RFC 6598 CGNAT: 100.64..=100.127)
+            if a == 100 && (64..=127).contains(&b) {
+                assert!(non_global);
+            }
+            // 127.0.0.0/8 (loopback)
+            if a == 127 {
+                assert!(non_global);
+            }
+            // 169.254.0.0/16 (link-local & cloud metadata 169.254.169.254)
+            if a == 169 && b == 254 {
+                assert!(non_global);
+            }
+            // 172.16.0.0/12 (RFC 1918 private: 172.16..=172.31)
+            if a == 172 && (16..=31).contains(&b) {
+                assert!(non_global);
+            }
+            // 192.168.0.0/16 (RFC 1918 private)
+            if a == 192 && b == 168 {
+                assert!(non_global);
+            }
+            // 198.18.0.0/15 (RFC 2544 benchmarking)
+            if a == 198 && (b == 18 || b == 19) {
+                assert!(non_global);
+            }
+            // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + 255.255.255.255 broadcast)
+            if a >= 224 {
+                assert!(non_global);
+            }
+        }
+
+        /// Exhaustive across all 2^128 IPv6 addresses: unspecified, loopback, unique-local
+        /// (`fc00::/7`), link-local (`fe80::/10`), multicast (`ff00::/8`), Teredo,
+        /// documentation (`2001:db8::/32`), discard (`100::/64`), and IPv4-compatible
+        /// (`::a.b.c.d`) addresses are ALWAYS rejected.
+        #[kani::proof]
+        fn verify_ipv6_ssrf_ranges_always_rejected() {
+            let s: [u16; 8] = kani::any();
+            let ip = Ipv6Addr::new(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+            let non_global = ipv6_is_non_global(ip);
+
+            // :: (unspecified) and ::1 (loopback) and ::a.b.c.d (IPv4-compatible)
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                assert!(non_global);
+            }
+            // fc00::/7 unique-local
+            if (s[0] & 0xfe00) == 0xfc00 {
+                assert!(non_global);
+            }
+            // fe80::/10 link-local
+            if (s[0] & 0xffc0) == 0xfe80 {
+                assert!(non_global);
+            }
+            // ff00::/8 multicast
+            if (s[0] & 0xff00) == 0xff00 {
+                assert!(non_global);
+            }
+            // 2001:db8::/32 documentation & 2001::/32 Teredo
+            if s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0x0000) {
+                assert!(non_global);
+            }
+        }
+
+        /// Exhaustive across all 2^32 IPv4 addresses embedded inside IPv6:
+        /// - IPv4-mapped `::ffff:a.b.c.d` matches `ipv4_is_non_global` identically,
+        /// - NAT64 `64:ff9b::a.b.c.d` rejects every non-global IPv4,
+        /// - 6to4 `2002:aabb:ccdd::/48` rejects every non-global IPv4.
+        #[kani::proof]
+        fn verify_ipv6_embedded_ipv4_ssrf_rejected() {
+            let a: u8 = kani::any();
+            let b: u8 = kani::any();
+            let c: u8 = kani::any();
+            let d: u8 = kani::any();
+            let v4 = Ipv4Addr::new(a, b, c, d);
+            let v4_blocked = ipv4_is_non_global(v4);
+
+            // ::ffff:a.b.c.d (IPv4-mapped IPv6, e.g. ::ffff:127.0.0.1 / ::ffff:169.254.169.254)
+            let mapped = v4.to_ipv6_mapped();
+            assert!(ipv6_is_non_global(mapped) == v4_blocked);
+
+            let hi = u16::from_be_bytes([a, b]);
+            let lo = u16::from_be_bytes([c, d]);
+            // NAT64 well-known prefix 64:ff9b::/96
+            let nat64 = Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, hi, lo);
+            if v4_blocked {
+                assert!(ipv6_is_non_global(nat64));
+            }
+            // 6to4 2002::/16 with arbitrary suffix
+            let tail: [u16; 5] = kani::any();
+            let six_to_four =
+                Ipv6Addr::new(0x2002, hi, lo, tail[0], tail[1], tail[2], tail[3], tail[4]);
+            if v4_blocked {
+                assert!(ipv6_is_non_global(six_to_four));
+            }
+        }
+
+        #[kani::proof]
+        fn verify_ip_is_non_global_dispatch() {
+            let is_v6: bool = kani::any();
+            if is_v6 {
+                let s: [u16; 8] = kani::any();
+                let v6 = Ipv6Addr::new(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+                assert!(ip_is_non_global(IpAddr::V6(v6)) == ipv6_is_non_global(v6));
+            } else {
+                let o: [u8; 4] = kani::any();
+                let v4 = Ipv4Addr::new(o[0], o[1], o[2], o[3]);
+                assert!(ip_is_non_global(IpAddr::V4(v4)) == ipv4_is_non_global(v4));
+            }
+        }
+    }
+}

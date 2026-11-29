@@ -1,0 +1,1065 @@
+use serde::{Deserialize, Serialize};
+
+use crate::lexer::is_lean_ident_continue;
+use crate::types::{
+    truncate_for_detail, ConCheckerVerdict, LeanDiagnostic, ALWAYS_FORBIDDEN_AXIOMS, GUARD_THEOREM,
+    SUBMISSION_MODULE, TARGET_STATEMENT_PROP,
+};
+
+fn parse_lean_diagnostic_header(line: &str) -> Option<(String, u32, u32, String, String)> {
+    // Lean 4 format: `<path>:<line>:<col>: <severity>: <message>`
+    for severity in ["error", "warning", "info"] {
+        let marker = format!(": {severity}: ");
+        let Some(sev_pos) = line.find(&marker) else {
+            continue;
+        };
+        let prefix = &line[..sev_pos];
+        let mut rev = prefix.rsplitn(3, ':');
+        let col_str = rev.next()?;
+        let line_str = rev.next()?;
+        let file_raw = rev.next()?;
+        let Ok(col_num) = col_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let Ok(line_num) = line_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let file = file_raw
+            .rsplit('/')
+            .next()
+            .unwrap_or(file_raw)
+            .trim()
+            .to_string();
+        if file.is_empty() {
+            continue;
+        }
+        let message = line[sev_pos + marker.len()..].to_string();
+        return Some((file, line_num, col_num, severity.to_string(), message));
+    }
+    None
+}
+
+/// Parse Lean 4 stdout/stderr into structured diagnostics, adjusting `Submission.lean`
+/// line numbers by `submission_line_delta` so diagnostics point to the solver's raw file.
+pub fn parse_lean_diagnostics(output: &str, submission_line_delta: i32) -> Vec<LeanDiagnostic> {
+    const MAX_DIAGNOSTICS: usize = 20;
+    const MAX_MSG_CHARS: usize = 1_500;
+
+    let mut out: Vec<LeanDiagnostic> = Vec::new();
+    let mut current: Option<LeanDiagnostic> = None;
+
+    for raw_line in output.lines() {
+        if let Some((file, line_num, col_num, severity, message)) =
+            parse_lean_diagnostic_header(raw_line)
+        {
+            if let Some(prev) = current.take() {
+                out.push(prev);
+                if out.len() >= MAX_DIAGNOSTICS {
+                    break;
+                }
+            }
+            let adjusted_line = if file == format!("{SUBMISSION_MODULE}.lean") {
+                let shifted = i64::from(line_num).saturating_add(i64::from(submission_line_delta));
+                u32::try_from(shifted.max(1)).unwrap_or(u32::MAX)
+            } else {
+                line_num
+            };
+            current = Some(LeanDiagnostic {
+                file,
+                line: adjusted_line,
+                column: col_num,
+                severity,
+                message,
+            });
+        } else if let Some(ref mut diag) = current {
+            if diag.message.len() < MAX_MSG_CHARS {
+                diag.message.push('\n');
+                let remaining = MAX_MSG_CHARS.saturating_sub(diag.message.len());
+                diag.message.extend(raw_line.chars().take(remaining));
+            }
+        }
+    }
+
+    if out.len() < MAX_DIAGNOSTICS {
+        if let Some(prev) = current.take() {
+            out.push(prev);
+        }
+    }
+    for diag in &mut out {
+        diag.message = diag.message.trim_end().to_string();
+    }
+    out
+}
+/// Configuration JSON consumed by standalone `nanoda_bin` (`ammkrn/nanoda_lib`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NanodaConfig {
+    pub export_file_path: String,
+    pub use_stdin: bool,
+    pub permitted_axioms: Vec<String>,
+    pub unpermitted_axiom_hard_error: bool,
+    pub nat_extension: bool,
+    pub string_extension: bool,
+    pub print_success_message: bool,
+    /// Must be `false` when `pp_to_stdout` / `pp_output_path` are unset: in
+    /// `ammkrn/nanoda_lib`, `Config::print_axioms` uses `#[serde(default = "default_true")]`
+    /// and `pp_selected_declars(None)` pushes `"Unable to print axioms"` when `true`.
+    pub print_axioms: bool,
+}
+
+impl NanodaConfig {
+    pub fn strict(export_file_path: impl Into<String>, permitted_axioms: &[String]) -> Self {
+        let filtered: Vec<String> = permitted_axioms
+            .iter()
+            .filter(|ax| !ALWAYS_FORBIDDEN_AXIOMS.contains(&ax.as_str()))
+            .cloned()
+            .collect();
+        Self {
+            export_file_path: export_file_path.into(),
+            use_stdin: false,
+            permitted_axioms: filtered,
+            unpermitted_axiom_hard_error: true,
+            nat_extension: true,
+            string_extension: true,
+            print_success_message: true,
+            print_axioms: false,
+        }
+    }
+}
+
+/// Parsed summary of a `lean4export` v3 NDJSON output file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportInspection {
+    pub axioms: Vec<String>,
+    /// Sorted, deduplicated `SwarmProofs.Generated.*` declarations actually
+    /// referenced in `swarm_verify_guard`'s minimal kernel DAG (unused `import`s
+    /// are pruned by `lean4export`, making citations unforgeable).
+    pub used_swarm_proofs: Vec<String>,
+    pub declaration_count: usize,
+    pub has_guard_theorem: bool,
+    pub has_target_prop: bool,
+    /// `false` if `swarm_verify_guard` has exact kernel type
+    /// `const(SwarmVerifyTarget.statementProp, [])`; `true` if it has exact
+    /// kernel type `app(const(Not, []), const(SwarmVerifyTarget.statementProp, []))`.
+    pub guard_is_disproof: bool,
+}
+
+/// Inspect and validate the `lean4export` v3 NDJSON output from a streaming
+/// [`std::io::BufRead`]:
+/// 1. Only v3 NDJSON exports are accepted (legacy non-JSON text exports are
+///    rejected fail-closed because they cannot be independently type-checked by
+///    `nanoda_bin`).
+/// 2. Every exported declaration must be safe (`isUnsafe == false`, `safety == "safe"`).
+/// 3. Every exported axiom (`"axiom"`) must be in `allowlist` and must NOT be
+///    in [`ALWAYS_FORBIDDEN_AXIOMS`] (`sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
+/// 4. `SwarmVerifyTarget.statementProp` must appear as a safe `def` with empty
+///    `levelParams`, and `swarm_verify_guard` must appear as a `thm` with empty
+///    `levelParams` whose exact kernel `"type"` expression is either
+///    `const(SwarmVerifyTarget.statementProp, [])` (`guard_is_disproof == false`)
+///    or `app(const(Not, []), const(SwarmVerifyTarget.statementProp, []))`
+///    (`guard_is_disproof == true`).
+pub fn inspect_lean4export_reader<R: std::io::BufRead>(
+    mut reader: R,
+    allowlist: &[String],
+) -> Result<ExportInspection, String> {
+    assert!(!allowlist.is_empty(), "axiom allowlist must not be empty");
+
+    let mut first_line = String::new();
+    let mut first_line_idx = 0usize;
+    loop {
+        first_line.clear();
+        let n = reader
+            .read_line(&mut first_line)
+            .map_err(|e| format!("failed to read lean4export output: {e}"))?;
+        if n == 0 {
+            return Err("lean4export produced empty output".to_string());
+        }
+        first_line_idx += 1;
+        if !first_line.trim().is_empty() {
+            break;
+        }
+    }
+
+    if !first_line.trim_start().starts_with('{') {
+        return Err(
+            "unsupported non-JSON lean4export format; v3 NDJSON output is required".to_string(),
+        );
+    }
+
+    let inspection = parse_ndjson_export_reader(&first_line, first_line_idx, reader)?;
+
+    for axiom in &inspection.axioms {
+        if ALWAYS_FORBIDDEN_AXIOMS.contains(&axiom.as_str()) {
+            return Err(format!(
+                "export contains forbidden axiom `{}`",
+                truncate_for_detail(axiom)
+            ));
+        }
+        if !allowlist.iter().any(|allowed| allowed == axiom) {
+            return Err(format!(
+                "axiom `{}` is not in the policy allow-list",
+                truncate_for_detail(axiom)
+            ));
+        }
+    }
+
+    if !inspection.has_guard_theorem {
+        return Err(format!(
+            "lean4export output is missing guard theorem `{GUARD_THEOREM}`"
+        ));
+    }
+    if !inspection.has_target_prop {
+        return Err(format!(
+            "lean4export output is missing target proposition `{TARGET_STATEMENT_PROP}`"
+        ));
+    }
+    if inspection.declaration_count == 0 {
+        return Err("lean4export output contained zero declarations".to_string());
+    }
+
+    Ok(inspection)
+}
+
+/// Inspect and validate `lean4export` v3 NDJSON output AND verify that
+/// `swarm_verify_guard`'s exact kernel type matches `expected_disproof`:
+/// - `expected_disproof == false` ⇒ `const(SwarmVerifyTarget.statementProp, [])`
+/// - `expected_disproof == true`  ⇒ `app(const(Not, []), const(SwarmVerifyTarget.statementProp, []))`
+pub fn inspect_lean4export_reader_with_polarity<R: std::io::BufRead>(
+    reader: R,
+    allowlist: &[String],
+    expected_disproof: bool,
+) -> Result<ExportInspection, String> {
+    let inspection = inspect_lean4export_reader(reader, allowlist)?;
+    if inspection.guard_is_disproof != expected_disproof {
+        let actual_desc = if inspection.guard_is_disproof {
+            format!("disproof (`Not {TARGET_STATEMENT_PROP}`)")
+        } else {
+            format!("positive (`{TARGET_STATEMENT_PROP}`)")
+        };
+        let expected_desc = if expected_disproof {
+            format!("disproof (`Not {TARGET_STATEMENT_PROP}`)")
+        } else {
+            format!("positive (`{TARGET_STATEMENT_PROP}`)")
+        };
+        return Err(format!(
+            "guard theorem `{GUARD_THEOREM}` polarity mismatch: export has {actual_desc}, expected {expected_desc}"
+        ));
+    }
+    Ok(inspection)
+}
+
+/// Inspect and validate in-memory `lean4export` output.
+pub fn inspect_lean4export(
+    raw_export: &str,
+    allowlist: &[String],
+) -> Result<ExportInspection, String> {
+    inspect_lean4export_reader(std::io::Cursor::new(raw_export.as_bytes()), allowlist)
+}
+
+/// Inspect and validate in-memory `lean4export` output with expected polarity.
+pub fn inspect_lean4export_with_polarity(
+    raw_export: &str,
+    allowlist: &[String],
+    expected_disproof: bool,
+) -> Result<ExportInspection, String> {
+    inspect_lean4export_reader_with_polarity(
+        std::io::Cursor::new(raw_export.as_bytes()),
+        allowlist,
+        expected_disproof,
+    )
+}
+
+fn check_ndjson_decl_safety(decl_obj: &serde_json::Value, name: &str) -> Result<(), String> {
+    if decl_obj
+        .get("isUnsafe")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return Err(format!(
+            "export contains unsafe declaration `{}`",
+            truncate_for_detail(name)
+        ));
+    }
+    if let Some(safety) = decl_obj.get("safety").and_then(serde_json::Value::as_str) {
+        if safety != "safe" {
+            return Err(format!(
+                "export contains non-safe declaration `{}` (safety={})",
+                truncate_for_detail(name),
+                truncate_for_detail(safety)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_empty_level_params(
+    decl_obj: &serde_json::Value,
+    kind: &str,
+    name: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let level_params = decl_obj
+        .get("levelParams")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("missing `{kind}.levelParams` for `{name}` on line {line_no}"))?;
+    if !level_params.is_empty() {
+        return Err(format!(
+            "{kind} `{name}` must have empty `levelParams` (found {} universe param(s))",
+            level_params.len()
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_name_idx(
+    names: &std::collections::HashMap<u64, String>,
+    idx: u64,
+) -> Result<String, String> {
+    names
+        .get(&idx)
+        .cloned()
+        .ok_or_else(|| format!("lean4export referenced unknown name index {idx}"))
+}
+
+const SWARM_PROOFS_GENERATED_PREFIX: &str = "SwarmProofs.Generated.";
+
+struct ExportAccumulator {
+    names: std::collections::HashMap<u64, String>,
+    /// All `"il"` universe-level indices seen so far (pre-seeded with implicit `0 = Level.zero`).
+    seen_level_ids: std::collections::HashSet<u64>,
+    /// All `"ie"` expression indices seen so far (every `"ie"` must be globally unique).
+    seen_expr_ids: std::collections::HashSet<u64>,
+    /// All declaration names seen across `axiom`/`def`/`thm`/`opaque`/`quot`/`inductive`.
+    seen_decl_names: std::collections::HashSet<String>,
+    /// `"ie"` expr indices matching `const(SwarmVerifyTarget.statementProp, [])`.
+    target_prop_expr_ids: std::collections::HashSet<u64>,
+    /// `"ie"` expr indices matching `const(Not, [])`.
+    not_const_expr_ids: std::collections::HashSet<u64>,
+    /// `"ie"` expr indices matching `app(const(Not, []), const(SwarmVerifyTarget.statementProp, []))`.
+    negated_target_expr_ids: std::collections::HashSet<u64>,
+    axioms: Vec<String>,
+    used_swarm_proofs: Vec<String>,
+    used_swarm_proofs_seen: std::collections::HashSet<String>,
+    declaration_count: usize,
+    has_guard_theorem: bool,
+    guard_is_disproof: bool,
+    has_target_prop: bool,
+}
+
+impl ExportAccumulator {
+    fn new() -> Self {
+        let mut names = std::collections::HashMap::new();
+        names.insert(0, String::new());
+        let mut seen_level_ids = std::collections::HashSet::new();
+        seen_level_ids.insert(0);
+        Self {
+            names,
+            seen_level_ids,
+            seen_expr_ids: std::collections::HashSet::new(),
+            seen_decl_names: std::collections::HashSet::new(),
+            target_prop_expr_ids: std::collections::HashSet::new(),
+            not_const_expr_ids: std::collections::HashSet::new(),
+            negated_target_expr_ids: std::collections::HashSet::new(),
+            axioms: Vec::new(),
+            used_swarm_proofs: Vec::new(),
+            used_swarm_proofs_seen: std::collections::HashSet::new(),
+            declaration_count: 0,
+            has_guard_theorem: false,
+            guard_is_disproof: false,
+            has_target_prop: false,
+        }
+    }
+
+    fn record_used_swarm_proof(&mut self, name: &str) {
+        if name.starts_with(SWARM_PROOFS_GENERATED_PREFIX)
+            && self.used_swarm_proofs_seen.insert(name.to_string())
+        {
+            self.used_swarm_proofs.push(name.to_string());
+        }
+    }
+
+    fn into_inspection(mut self) -> ExportInspection {
+        self.used_swarm_proofs.sort();
+        ExportInspection {
+            axioms: self.axioms,
+            used_swarm_proofs: self.used_swarm_proofs,
+            declaration_count: self.declaration_count,
+            has_guard_theorem: self.has_guard_theorem,
+            has_target_prop: self.has_target_prop,
+            guard_is_disproof: self.guard_is_disproof,
+        }
+    }
+
+    fn process_ndjson_line(&mut self, raw_line: &str, line_no: usize) -> Result<(), String> {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            return Ok(());
+        }
+        let val: serde_json::Value = serde_json::from_str(line)
+            .map_err(|e| format!("malformed lean4export NDJSON on line {line_no}: {e}"))?;
+
+        if let Some(idx) = val.get("in").and_then(serde_json::Value::as_u64) {
+            if self.names.contains_key(&idx) {
+                return Err(format!(
+                    "duplicate lean4export name index {idx} on line {line_no}"
+                ));
+            }
+            if let Some(str_obj) = val.get("str") {
+                let pre = str_obj
+                    .get("pre")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| format!("missing `str.pre` on line {line_no}"))?;
+                let part = str_obj
+                    .get("str")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| format!("missing `str.str` on line {line_no}"))?;
+                let parent = resolve_name_idx(&self.names, pre)?;
+                let full = if parent.is_empty() {
+                    part.to_string()
+                } else {
+                    format!("{parent}.{part}")
+                };
+                self.names.insert(idx, full);
+            } else if let Some(num_obj) = val.get("num") {
+                let pre = num_obj
+                    .get("pre")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| format!("missing `num.pre` on line {line_no}"))?;
+                let part = match num_obj.get("i") {
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+                    _ => return Err(format!("missing `num.i` on line {line_no}")),
+                };
+                let parent = resolve_name_idx(&self.names, pre)?;
+                let full = if parent.is_empty() {
+                    part
+                } else {
+                    format!("{parent}.{part}")
+                };
+                self.names.insert(idx, full);
+            } else {
+                return Err(format!(
+                    "name record `in={idx}` missing `str` or `num` on line {line_no}"
+                ));
+            }
+        }
+
+        if let Some(il) = val.get("il").and_then(serde_json::Value::as_u64) {
+            if !self.seen_level_ids.insert(il) {
+                return Err(format!(
+                    "duplicate lean4export level index {il} on line {line_no}"
+                ));
+            }
+        }
+
+        if let Some(ie) = val.get("ie").and_then(serde_json::Value::as_u64) {
+            if !self.seen_expr_ids.insert(ie) {
+                return Err(format!(
+                    "duplicate lean4export expr index {ie} on line {line_no}"
+                ));
+            }
+            if let Some(const_obj) = val.get("const") {
+                let name_idx = const_obj
+                    .get("name")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| format!("missing `const.name` on line {line_no}"))?;
+                let name = resolve_name_idx(&self.names, name_idx)?;
+                let us = const_obj
+                    .get("us")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| format!("missing `const.us` on line {line_no}"))?;
+                if us.is_empty() {
+                    if name == TARGET_STATEMENT_PROP {
+                        self.target_prop_expr_ids.insert(ie);
+                    } else if name == "Not" {
+                        self.not_const_expr_ids.insert(ie);
+                    }
+                }
+            } else if let Some(app_obj) = val.get("app") {
+                let fn_idx = app_obj
+                    .get("fn")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| format!("missing `app.fn` on line {line_no}"))?;
+                let arg_idx = app_obj
+                    .get("arg")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| format!("missing `app.arg` on line {line_no}"))?;
+                if self.not_const_expr_ids.contains(&fn_idx)
+                    && self.target_prop_expr_ids.contains(&arg_idx)
+                {
+                    self.negated_target_expr_ids.insert(ie);
+                }
+            }
+        }
+
+        for kind in ["axiom", "def", "thm", "opaque", "quot"] {
+            if let Some(decl_obj) = val.get(kind) {
+                let name_idx = decl_obj
+                    .get("name")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| format!("missing `{kind}.name` on line {line_no}"))?;
+                let name = resolve_name_idx(&self.names, name_idx)?;
+                check_ndjson_decl_safety(decl_obj, &name)?;
+                if name == GUARD_THEOREM {
+                    if kind != "thm" {
+                        return Err(format!(
+                            "guard declaration `{GUARD_THEOREM}` must be a `thm`, found `{kind}`"
+                        ));
+                    }
+                    if self.has_guard_theorem {
+                        return Err(format!(
+                            "duplicate guard theorem `{GUARD_THEOREM}` on line {line_no}"
+                        ));
+                    }
+                    check_empty_level_params(decl_obj, kind, &name, line_no)?;
+                    let type_idx = decl_obj
+                        .get("type")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            format!("missing `thm.type` for `{GUARD_THEOREM}` on line {line_no}")
+                        })?;
+                    if self.target_prop_expr_ids.contains(&type_idx) {
+                        self.guard_is_disproof = false;
+                    } else if self.negated_target_expr_ids.contains(&type_idx) {
+                        self.guard_is_disproof = true;
+                    } else {
+                        return Err(format!(
+                            "guard theorem `{GUARD_THEOREM}` has invalid kernel type expr {type_idx} \
+                             (must be exact `{TARGET_STATEMENT_PROP}` or `Not {TARGET_STATEMENT_PROP}`)"
+                        ));
+                    }
+                    self.has_guard_theorem = true;
+                }
+                if name == TARGET_STATEMENT_PROP {
+                    if kind != "def" {
+                        return Err(format!(
+                            "target proposition `{TARGET_STATEMENT_PROP}` must be a `def`, found `{kind}`"
+                        ));
+                    }
+                    if self.has_target_prop {
+                        return Err(format!(
+                            "duplicate target proposition `{TARGET_STATEMENT_PROP}` on line {line_no}"
+                        ));
+                    }
+                    check_empty_level_params(decl_obj, kind, &name, line_no)?;
+                    self.has_target_prop = true;
+                }
+                if !self.seen_decl_names.insert(name.clone()) {
+                    return Err(format!(
+                        "duplicate lean4export declaration `{}` on line {line_no}",
+                        truncate_for_detail(&name)
+                    ));
+                }
+                self.declaration_count += 1;
+                self.record_used_swarm_proof(&name);
+                if kind == "axiom" {
+                    self.axioms.push(name);
+                }
+            }
+        }
+
+        if let Some(ind_obj) = val.get("inductive") {
+            check_ndjson_decl_safety(ind_obj, "<inductive>")?;
+            for sub_key in ["types", "ctors", "recs"] {
+                if let Some(arr) = ind_obj.get(sub_key).and_then(serde_json::Value::as_array) {
+                    for item in arr {
+                        let name_idx = item
+                            .get("name")
+                            .and_then(serde_json::Value::as_u64)
+                            .ok_or_else(|| {
+                                format!("missing `inductive.{sub_key}.name` on line {line_no}")
+                            })?;
+                        let name = resolve_name_idx(&self.names, name_idx)?;
+                        if name == GUARD_THEOREM || name == TARGET_STATEMENT_PROP {
+                            return Err(format!(
+                                "reserved verification symbol `{name}` cannot be an inductive declaration"
+                            ));
+                        }
+                        check_ndjson_decl_safety(item, &name)?;
+                        if !self.seen_decl_names.insert(name.clone()) {
+                            return Err(format!(
+                                "duplicate lean4export declaration `{}` on line {line_no}",
+                                truncate_for_detail(&name)
+                            ));
+                        }
+                        self.declaration_count += 1;
+                        self.record_used_swarm_proof(&name);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_ndjson_export_reader<R: std::io::BufRead>(
+    first_line: &str,
+    first_line_no: usize,
+    mut reader: R,
+) -> Result<ExportInspection, String> {
+    let mut acc = ExportAccumulator::new();
+    acc.process_ndjson_line(first_line, first_line_no)?;
+
+    let mut line_buf = String::new();
+    let mut line_no = first_line_no;
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_line(&mut line_buf)
+            .map_err(|e| format!("failed to read lean4export NDJSON: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        acc.process_ndjson_line(&line_buf, line_no)?;
+    }
+
+    Ok(acc.into_inspection())
+}
+
+/// Validate the standalone `nanoda_bin` execution result and return the positive
+/// count of kernel-checked declarations (`Checked <N> declarations with no errors`).
+pub fn evaluate_nanoda_output(run: &LeanRun) -> Result<usize, String> {
+    if run.timed_out {
+        return Err("nanoda kernel check exceeded the policy wall-clock cap".to_string());
+    }
+    if !run.exit_ok {
+        return Err(format!(
+            "nanoda kernel verification failed: {}",
+            truncate(&run.output)
+        ));
+    }
+    if run
+        .output
+        .contains("skipping exported but unpermitted axioms")
+        || run.output.contains("pretty printer errors")
+    {
+        return Err(format!(
+            "nanoda reported unpermitted axioms or errors: {}",
+            truncate(&run.output)
+        ));
+    }
+
+    let mut checked_counts = Vec::new();
+    for line in run.output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Checked ") {
+            if let Some(num_str) = rest.strip_suffix(" declarations with no errors") {
+                if let Ok(count) = num_str.trim().parse::<usize>() {
+                    checked_counts.push(count);
+                }
+            }
+        }
+    }
+    if checked_counts.len() != 1 {
+        return Err(format!(
+            "expected exactly one `Checked <N> declarations with no errors` line from nanoda, found {}",
+            checked_counts.len()
+        ));
+    }
+    let count = checked_counts[0];
+    if count == 0 {
+        return Err("nanoda checked 0 declarations".to_string());
+    }
+    Ok(count)
+}
+
+fn combine_checker_streams(stdout: &str, stderr: &str) -> String {
+    let err_trim = stderr.trim();
+    let out_trim = stdout.trim();
+    match (err_trim.is_empty(), out_trim.is_empty()) {
+        (false, false) => truncate(&format!("{err_trim}\n{out_trim}")),
+        (false, true) => truncate(err_trim),
+        (true, false) => truncate(out_trim),
+        (true, true) => String::new(),
+    }
+}
+
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let abs = offset + pos;
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+        let after_ok = haystack[abs + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = abs + needle.len();
+    }
+    false
+}
+
+fn parse_justified_count_from_summary(line: &str) -> Option<u64> {
+    let just_pos = line.find("justified")?;
+    let before = line[..just_pos].trim_end();
+    let tokens: Vec<&str> = before.split_whitespace().collect();
+    if let Some(&last) = tokens.last() {
+        if let Ok(n) = last.trim_matches(',').parse::<u64>() {
+            return Some(n);
+        }
+        if matches!(
+            last,
+            "axiom"
+                | "axioms"
+                | "hole"
+                | "holes"
+                | "theorem"
+                | "theorems"
+                | "declaration"
+                | "declarations"
+        ) && tokens.len() >= 2
+        {
+            if let Ok(n) = tokens[tokens.len() - 2].trim_matches(',').parse::<u64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluate raw exit code + stdout/stderr from `leanprover/con-leche --compare`
+/// or `leanprover/con-ron --compare` against their upstream arena CLI contract:
+/// - Exit `0` AND stdout contains `accepted <N> ... justified ...` AND a
+///   per-hole justified line citing `expected_justified_symbol` (e.g.
+///   `swarm_verify_guard`) → [`ConCheckerVerdict::Accepted`].
+/// - Exit `1` → [`ConCheckerVerdict::Rejected`].
+/// - Exit `2` → [`ConCheckerVerdict::Declined`] (unsupported feature / limit,
+///   e.g. `con-ron` 32-bit handle table overflow → triggers `nanoda_bin` fallback).
+/// - Any other exit code or missing acceptance / justified symbol proof line →
+///   [`ConCheckerVerdict::Error`] (fail closed).
+pub fn evaluate_con_checker_output(
+    checker_name: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    expected_justified_symbol: &str,
+) -> ConCheckerVerdict {
+    match exit_code {
+        Some(1) => {
+            let detail = combine_checker_streams(stdout, stderr);
+            if detail.is_empty() {
+                ConCheckerVerdict::Rejected(format!("{checker_name} rejected proof (exit code 1)"))
+            } else {
+                ConCheckerVerdict::Rejected(format!("{checker_name} rejected proof: {detail}"))
+            }
+        }
+        Some(2) => {
+            let detail = combine_checker_streams(stdout, stderr);
+            if detail.is_empty() {
+                ConCheckerVerdict::Declined(format!("{checker_name} declined proof (exit code 2)"))
+            } else {
+                ConCheckerVerdict::Declined(format!("{checker_name} declined proof: {detail}"))
+            }
+        }
+        Some(0) => {
+            if expected_justified_symbol.is_empty() {
+                return ConCheckerVerdict::Error(format!(
+                    "{checker_name}: expected_justified_symbol must not be empty"
+                ));
+            }
+            let summary_line = stdout
+                .lines()
+                .find(|line| line.contains("accepted ") && line.contains("justified"));
+            let Some(summary) = summary_line else {
+                return ConCheckerVerdict::Error(format!(
+                    "{checker_name} exited 0 without an `accepted ... justified` summary line: {}",
+                    combine_checker_streams(stdout, stderr)
+                ));
+            };
+
+            let declarations = summary
+                .find("accepted ")
+                .and_then(|pos| summary[pos + "accepted ".len()..].split_whitespace().next())
+                .and_then(|tok| tok.trim_matches(',').parse::<u64>().ok())
+                .unwrap_or(0);
+            if declarations == 0 {
+                return ConCheckerVerdict::Error(format!(
+                    "{checker_name} exited 0 with 0 accepted declarations in summary: {}",
+                    truncate(summary)
+                ));
+            }
+
+            let mut per_symbol_justified_lines = 0u64;
+            let mut matched_expected_symbol = false;
+            for line in stdout.lines() {
+                if line.contains("accepted ") {
+                    continue;
+                }
+                if let Some(j_pos) = line.find("justified") {
+                    per_symbol_justified_lines = per_symbol_justified_lines.saturating_add(1);
+                    if contains_word_bounded(&line[..j_pos], expected_justified_symbol) {
+                        matched_expected_symbol = true;
+                    }
+                }
+            }
+
+            if !matched_expected_symbol {
+                return ConCheckerVerdict::Error(format!(
+                    "{checker_name} exited 0 without justifying expected symbol `{expected_justified_symbol}`: {}",
+                    truncate(stdout.trim())
+                ));
+            }
+
+            let justified_count =
+                parse_justified_count_from_summary(summary).unwrap_or(per_symbol_justified_lines);
+            if justified_count == 0 {
+                return ConCheckerVerdict::Error(format!(
+                    "{checker_name} exited 0 reporting 0 justified declarations: {}",
+                    truncate(summary)
+                ));
+            }
+
+            ConCheckerVerdict::Accepted {
+                declarations,
+                justified_count,
+            }
+        }
+        other => {
+            let detail = combine_checker_streams(stdout, stderr);
+            if detail.is_empty() {
+                ConCheckerVerdict::Error(format!("{checker_name} exited unexpectedly ({other:?})"))
+            } else {
+                ConCheckerVerdict::Error(format!(
+                    "{checker_name} exited unexpectedly ({other:?}): {detail}"
+                ))
+            }
+        }
+    }
+}
+
+/// Streaming Stage B verdict evaluator combining `lean4export` inspection with
+/// standalone `nanoda_bin` external kernel verification.
+pub fn evaluate_stage_b_reader<R: std::io::BufRead>(
+    export_reader: R,
+    nanoda_run: &LeanRun,
+    allowlist: &[String],
+) -> LeanEvaluation {
+    assert!(!allowlist.is_empty(), "axiom allowlist must not be empty");
+    let inspection = match inspect_lean4export_reader(export_reader, allowlist) {
+        Ok(ins) => ins,
+        Err(detail) => return LeanEvaluation::fail(detail),
+    };
+    let checked_count = match evaluate_nanoda_output(nanoda_run) {
+        Ok(c) => c,
+        Err(detail) => return LeanEvaluation::fail(detail),
+    };
+    let detail = format!(
+        "proof kernel-checked by nanoda ({checked_count} declarations); axioms: [{}]",
+        inspection
+            .axioms
+            .iter()
+            .map(|a| truncate_for_detail(a))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    LeanEvaluation {
+        passed: true,
+        axioms: inspection.axioms,
+        detail,
+    }
+}
+
+/// Streaming Stage B verdict evaluator enforcing expected positive vs. disproof
+/// kernel polarity on `swarm_verify_guard`.
+pub fn evaluate_stage_b_reader_with_polarity<R: std::io::BufRead>(
+    export_reader: R,
+    nanoda_run: &LeanRun,
+    allowlist: &[String],
+    expected_disproof: bool,
+) -> LeanEvaluation {
+    assert!(!allowlist.is_empty(), "axiom allowlist must not be empty");
+    let inspection =
+        match inspect_lean4export_reader_with_polarity(export_reader, allowlist, expected_disproof)
+        {
+            Ok(ins) => ins,
+            Err(detail) => return LeanEvaluation::fail(detail),
+        };
+    let checked_count = match evaluate_nanoda_output(nanoda_run) {
+        Ok(c) => c,
+        Err(detail) => return LeanEvaluation::fail(detail),
+    };
+    let detail = format!(
+        "proof kernel-checked by nanoda ({checked_count} declarations); axioms: [{}]",
+        inspection
+            .axioms
+            .iter()
+            .map(|a| truncate_for_detail(a))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    LeanEvaluation {
+        passed: true,
+        axioms: inspection.axioms,
+        detail,
+    }
+}
+
+/// Full pure Stage B verdict evaluator combining in-memory `lean4export`
+/// inspection with standalone `nanoda_bin` external kernel verification.
+pub fn evaluate_stage_b(
+    raw_export: &str,
+    nanoda_run: &LeanRun,
+    allowlist: &[String],
+) -> LeanEvaluation {
+    evaluate_stage_b_reader(
+        std::io::Cursor::new(raw_export.as_bytes()),
+        nanoda_run,
+        allowlist,
+    )
+}
+
+/// Full pure Stage B verdict evaluator enforcing expected guard polarity.
+pub fn evaluate_stage_b_with_polarity(
+    raw_export: &str,
+    nanoda_run: &LeanRun,
+    allowlist: &[String],
+    expected_disproof: bool,
+) -> LeanEvaluation {
+    evaluate_stage_b_reader_with_polarity(
+        std::io::Cursor::new(raw_export.as_bytes()),
+        nanoda_run,
+        allowlist,
+        expected_disproof,
+    )
+}
+
+/// Raw result of one lean invocation. Produced by the runner's process spawn,
+/// consumed by [`evaluate_lean_output`] or [`evaluate_nanoda_output`].
+#[derive(Debug, Clone)]
+pub struct LeanRun {
+    pub timed_out: bool,
+    pub exit_ok: bool,
+    pub output: String,
+}
+
+/// Verdict derived from a lean run. `axioms` is populated on a pass so the
+/// attester can re-check them; on a fail it is the offending/empty set and
+/// `detail` explains why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanEvaluation {
+    pub passed: bool,
+    pub axioms: Vec<String>,
+    pub detail: String,
+}
+
+impl LeanEvaluation {
+    fn fail(detail: impl Into<String>) -> Self {
+        Self {
+            passed: false,
+            axioms: Vec::new(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Decide pass/fail from a lean run. Pure — unit-tested with canned output.
+///
+///   timeout               → fail
+///   nonzero exit          → fail
+///   `sorry` / `sorryAx`   → fail
+///   ≠ 1 guard axioms line → fail (0 = never ran, >1 = forged output)
+///   axiom ∉ allow-list    → fail
+///   else                  → pass (with the allow-listed axiom set)
+pub fn evaluate_lean_output(run: &LeanRun, allowlist: &[String]) -> LeanEvaluation {
+    assert!(!allowlist.is_empty(), "axiom allowlist must not be empty");
+    if run.timed_out {
+        return LeanEvaluation::fail("lean check exceeded the policy wall-clock cap");
+    }
+    if !run.exit_ok {
+        return LeanEvaluation::fail(format!(
+            "lean elaboration failed: {}",
+            truncate(&run.output)
+        ));
+    }
+    if run.output.contains("declaration uses `sorry`") || run.output.contains("sorryAx") {
+        return LeanEvaluation::fail("proof uses sorry");
+    }
+
+    let axiom_lines: Vec<&str> = run
+        .output
+        .lines()
+        .filter(|line| is_guard_axioms_line(line))
+        .collect();
+    if axiom_lines.len() != 1 {
+        return LeanEvaluation::fail(format!(
+            "expected exactly one `#print axioms {GUARD_THEOREM}` result line, found {}",
+            axiom_lines.len()
+        ));
+    }
+    let axioms = parse_axioms(axiom_lines[0]);
+    for axiom in &axioms {
+        if ALWAYS_FORBIDDEN_AXIOMS.contains(&axiom.as_str())
+            || !allowlist.iter().any(|allowed| allowed == axiom)
+        {
+            // The axiom name comes from Lean's stdout, which the submitted
+            // proof influences. Echoing it back unbounded let a submission
+            // decide the size of our response body; truncate it.
+            return LeanEvaluation::fail(format!(
+                "axiom `{}` is not in the policy allow-list",
+                truncate_for_detail(axiom)
+            ));
+        }
+    }
+    let detail = format!(
+        "proof checked; axioms: [{}]",
+        axioms
+            .iter()
+            .map(|a| truncate_for_detail(a))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    LeanEvaluation {
+        passed: true,
+        axioms,
+        detail,
+    }
+}
+/// `#print axioms` result lines for the guard theorem, both shapes:
+///   `'swarm_verify_guard' depends on axioms: [a, b]`
+///   `'swarm_verify_guard' does not depend on any axioms`
+fn is_guard_axioms_line(line: &str) -> bool {
+    let prefix = format!("'{GUARD_THEOREM}'");
+    let line = line.trim_start();
+    line.starts_with(&prefix)
+        && (line.contains("depends on axioms:") || line.contains("does not depend on any axioms"))
+}
+
+/// Extract the axiom names from a guard axioms line ([] when axiom-free).
+pub fn parse_axioms(line: &str) -> Vec<String> {
+    let Some(open) = line.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = line.rfind(']') else {
+        return Vec::new();
+    };
+    if close <= open {
+        return Vec::new();
+    }
+    line[open.saturating_add(1)..close]
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn truncate(s: &str) -> String {
+    const MAX: usize = 2_000;
+    if s.len() <= MAX {
+        return s.to_string();
+    }
+    let cut = s
+        .char_indices()
+        .take_while(|(i, _)| *i < MAX)
+        .last()
+        .map(|(i, c)| i.saturating_add(c.len_utf8()))
+        .unwrap_or(0);
+    format!("{}…", &s[..cut])
+}

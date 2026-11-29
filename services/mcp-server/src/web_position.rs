@@ -29,17 +29,20 @@ pub struct ExtensionEdge {
 /// edges, anchored to `root`. The root itself is excluded from the result.
 ///
 /// Raw EigenTrust scores sum to 1.0 across all peers, so any single agent's
-/// raw score is small; we rescale by the maximum non-root score so the
-/// best-standing agent maps to ~1.0 — the 0..1 domain the `credit_web` signal
-/// expects. Returns an empty map when there are no edges or no positive
-/// non-root score.
+/// raw score is small; we rescale by `direct_root_max` — the maximum direct
+/// single-hop inflow from `root` to any direct root-vouched recipient — and
+/// clamp to `[0.0, 1.0]`. Anchoring the denominator solely to `root`'s own
+/// outgoing edges maps top direct root-vouched agents to `1.0` while making it
+/// impossible for non-root attackers to inflate the denominator by funneling
+/// edges into a target to slash honest rivals' `web_position`. Returns an empty
+/// map when there are no edges or `root` has no positive outgoing vouches.
 pub fn compute_web_positions(extensions: &[ExtensionEdge], root: &str) -> HashMap<String, f64> {
     if extensions.is_empty() {
         return HashMap::new();
     }
     let edges: Vec<TrustEdge> = extensions
         .iter()
-        .filter(|e| e.extender != e.recipient)
+        .filter(|e| e.extender != e.recipient && e.recipient != root)
         .map(|e| TrustEdge {
             from: e.extender.clone(),
             to: e.recipient.clone(),
@@ -53,7 +56,13 @@ pub fn compute_web_positions(extensions: &[ExtensionEdge], root: &str) -> HashMa
     let mut pre_trusted: HashSet<String> = HashSet::new();
     pre_trusted.insert(root.to_string());
 
-    let config = EigenTrustConfig::default();
+    // Use 1e-12 L1 tolerance (converges in <=270 iterations at alpha=0.1, well
+    // within max_iterations=500) so direct-root scores match `direct_root_max`
+    // to <1e-10 rather than drifting by ~1e-6 power-iteration residual.
+    let config = EigenTrustConfig {
+        tolerance: 1e-12,
+        ..EigenTrustConfig::default()
+    };
     let result = match compute_eigentrust(&edges, &pre_trusted, &config) {
         Ok(r) => r,
         Err(e) => {
@@ -65,27 +74,26 @@ pub fn compute_web_positions(extensions: &[ExtensionEdge], root: &str) -> HashMa
         }
     };
 
-    // Keep `root` present during SCC condensation capping so direct-anchor
-    // external inflow is computed from `scores[root]` with exact `(1 - alpha)`
-    // row-normalized decay, preventing root-vouched `A <-> Sybil` mutual-vouch
-    // rings from inflating above `A`'s direct root allocation (P2-28).
+    // Keep `root` present during SCC condensation capping and direct-root
+    // denominator computation so direct-anchor inflow is computed from
+    // `scores[root]` with exact `(1 - alpha)` row-normalized decay, preventing
+    // root-vouched `A <-> Sybil` rings from inflating (P2-28) and preventing
+    // non-root attackers from raising the normalization denominator to slash
+    // honest rivals (Phase 0 Exploit 4).
     let mut scores: HashMap<String, f64> = result.scores;
     reputation_indexer::cap_at_entry_points(&mut scores, &edges, &pre_trusted, config.alpha);
+    let direct_root_max =
+        reputation_indexer::direct_anchor_max_inflow(&scores, &edges, &pre_trusted, config.alpha);
     scores.remove(root);
 
-    let max_non_root = scores
-        .values()
-        .copied()
-        .filter(|s| s.is_finite())
-        .fold(0.0_f64, f64::max);
-    if !max_non_root.is_finite() || max_non_root <= 0.0 {
+    if !direct_root_max.is_finite() || direct_root_max <= 0.0 {
         return HashMap::new();
     }
     scores
         .into_iter()
         .map(|(id, s)| {
-            let norm = if s.is_finite() {
-                (s / max_non_root).clamp(0.0, 1.0)
+            let norm = if s.is_finite() && s > 0.0 {
+                (s / direct_root_max).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -232,6 +240,97 @@ mod tests {
             "sybil ({}) must not outrank `honest` ({})",
             pos["sybil"],
             pos["honest"]
+        );
+    }
+
+    #[test]
+    fn single_attacker_cannot_slash_honest_rival_via_concentrated_vouch() {
+        // Phase 0 Exploit 4 regression (single-attacker 47.4% rival-slashing):
+        // `root` vouches equally for `honest_rival`, `peer`, and `attacker`.
+        // `attacker` funnels a huge-bond edge into `peer`, pushing `scores[peer]`
+        // to `1.9x` `scores[honest_rival]`. Under `max_non_root` normalization,
+        // `honest_rival` was slashed from `1.0` to `1/1.9 ≈ 0.526` (-47.4%).
+        // With direct-root-anchored normalization, `honest_rival` stays at `1.0`.
+        let exts = vec![
+            ext(ROOT, "honest_rival"),
+            ext(ROOT, "peer"),
+            ext(ROOT, "attacker"),
+            ExtensionEdge {
+                extender: "attacker".into(),
+                recipient: "peer".into(),
+                bond_lamports: 100_000_000_000,
+            },
+        ];
+        let pos = compute_web_positions(&exts, ROOT);
+        assert!(
+            (pos["honest_rival"] - 1.0).abs() < 1e-9,
+            "honest_rival must suffer 0% slashing, got {}",
+            pos["honest_rival"]
+        );
+        assert!((pos["peer"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pooled_attacker_edges_into_target_cannot_slash_honest_agent() {
+        // Phase 0 Exploit 4 regression (multi-attacker edge pooling):
+        // `root` vouches equally for `honest`, `a1`, and `a2`. Both `a1` and `a2`
+        // funnel huge-bond edges into `target`, raising `scores[target]` to `1.8x`
+        // `scores[honest]`. `honest` must remain at `1.0` (0% slashing).
+        let exts = vec![
+            ext(ROOT, "honest"),
+            ext(ROOT, "a1"),
+            ext(ROOT, "a2"),
+            ExtensionEdge {
+                extender: "a1".into(),
+                recipient: "target".into(),
+                bond_lamports: 100_000_000_000,
+            },
+            ExtensionEdge {
+                extender: "a2".into(),
+                recipient: "target".into(),
+                bond_lamports: 100_000_000_000,
+            },
+        ];
+        let pos = compute_web_positions(&exts, ROOT);
+        assert!(
+            (pos["honest"] - 1.0).abs() < 1e-9,
+            "honest must retain ~1.0 despite pooled attacker edges into target, got {}",
+            pos["honest"]
+        );
+        assert!((pos["target"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn six_node_sybil_ring_cannot_clone_top_web_position() {
+        // Phase 0 Exploit 2 end-to-end check in `web_position`:
+        // `root -> honest` and `root -> a`, where `a` creates a 6-Sybil cycle.
+        // `honest` retains `1.0`, every Sybil decays strictly by `(1 - alpha)`
+        // per hop below `a`, and the entire ring's total web_position <= 1.0.
+        let mut exts = vec![ext(ROOT, "honest"), ext(ROOT, "a")];
+        let ring = ["a", "s1", "s2", "s3", "s4", "s5", "s6"];
+        for i in 0..ring.len() {
+            exts.push(ExtensionEdge {
+                extender: ring[i].into(),
+                recipient: ring[(i + 1) % ring.len()].into(),
+                bond_lamports: 100_000_000_000,
+            });
+        }
+        let pos = compute_web_positions(&exts, ROOT);
+        assert!((pos["honest"] - 1.0).abs() < 1e-9);
+        for pair in ring.windows(2) {
+            assert!(
+                pos[pair[0]] > pos[pair[1]],
+                "expected strict hop decay: {} ({}) > {} ({})",
+                pair[0],
+                pos[pair[0]],
+                pair[1],
+                pos[pair[1]]
+            );
+        }
+        let ring_sum: f64 = ring.iter().map(|w| pos[*w]).sum();
+        assert!(
+            ring_sum <= 1.0 + 1e-9,
+            "7-node Sybil ring total web_position ({ring_sum}) exceeded 1.0"
         );
     }
 }

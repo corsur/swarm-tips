@@ -28,7 +28,7 @@
 //! - `t^(k)` is the global trust vector at iteration `k`.
 //! - `p` is the pre-trust vector (uniform over pre-trusted peers,
 //!   ‖p‖₁ = 1).
-//! - `α ∈ [0, 1]` blends pre-trust with computed trust each
+//! - `α ∈ (0, 1]` blends pre-trust with computed trust each
 //!   iteration. Typical: `α = 0.1` (small enough that trust still
 //!   flows through the graph, large enough that pre-trusted peers
 //!   anchor the computation against malicious collectives).
@@ -91,7 +91,7 @@ pub struct TrustEdge {
 /// Configuration for one EigenTrust run.
 #[derive(Debug, Clone)]
 pub struct EigenTrustConfig {
-    /// α — pre-trust blend factor. 0 ≤ α ≤ 1. Typical: 0.1.
+    /// α — pre-trust blend factor. 0 < α ≤ 1. Typical: 0.1.
     pub alpha: f64,
     /// Maximum number of iterations before giving up. This crate's Default is
     /// 500 (the doc used to say 100, which no config in the tree actually uses).
@@ -122,7 +122,7 @@ impl Default for EigenTrustConfig {
 /// Errors that can arise validating inputs to `compute_eigentrust`.
 #[derive(Debug, Error, PartialEq)]
 pub enum EigenTrustError {
-    #[error("alpha must be in [0, 1], got {0}")]
+    #[error("alpha must be in (0, 1], got {0}")]
     InvalidAlpha(f64),
     #[error("max_iterations must be ≥ 1, got 0")]
     InvalidMaxIterations,
@@ -134,6 +134,8 @@ pub enum EigenTrustError {
     NegativeEdgeWeight(f64, PeerId, PeerId),
     #[error("edge weight is not finite: {0} on edge {1} → {2}")]
     NonFiniteEdgeWeight(f64, PeerId, PeerId),
+    #[error("outgoing edge weight sum overflowed to non-finite for peer {0}")]
+    OutgoingWeightOverflow(PeerId),
 }
 
 /// Result of one EigenTrust run.
@@ -151,30 +153,14 @@ pub struct EigenTrustResult {
     pub converged: bool,
 }
 
-/// Compute global trust scores for every peer that appears in any
-/// edge or pre-trusted set.
-///
-/// Algorithm:
-/// 1. Validate inputs (config bounds, edge weights non-negative).
-/// 2. Collect the peer set (every distinct peer in edges or
-///    `pre_trusted`).
-/// 3. Build the row-normalized trust matrix `C`. For each peer
-///    `from`, sum its outgoing edge weights, then divide each edge
-///    by the sum so each row sums to 1. If a peer has no outgoing
-///    edges, route its trust to the pre-trusted set (the standard
-///    EigenTrust handling for "stranded" peers — without this they
-///    are sinks and the computation diverges).
-/// 4. Initialize `t^(0) = p` (uniform over pre-trusted peers).
-/// 5. Iterate `t^(k+1) = (1 − α) · Cᵀ · t^(k) + α · p` until the L₁
-///    change is ≤ tolerance or `max_iterations` is reached.
-/// 6. Return scores normalized to sum to 1.0.
-pub fn compute_eigentrust(
-    edges: &[TrustEdge],
-    pre_trusted: &HashSet<PeerId>,
-    config: &EigenTrustConfig,
-) -> Result<EigenTrustResult, EigenTrustError> {
-    // 1. Validate.
-    if !(0.0..=1.0).contains(&config.alpha) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeightValidationError {
+    NonFinite,
+    Negative,
+}
+
+fn validate_config(config: &EigenTrustConfig) -> Result<(), EigenTrustError> {
+    if !config.alpha.is_finite() || config.alpha <= 0.0 || config.alpha > 1.0 {
         return Err(EigenTrustError::InvalidAlpha(config.alpha));
     }
     if config.max_iterations == 0 {
@@ -185,28 +171,81 @@ pub fn compute_eigentrust(
     if config.tolerance.is_nan() || config.tolerance <= 0.0 {
         return Err(EigenTrustError::InvalidTolerance(config.tolerance));
     }
+    Ok(())
+}
+
+fn validate_edge_weight(weight: f64) -> Result<(), WeightValidationError> {
+    if !weight.is_finite() {
+        return Err(WeightValidationError::NonFinite);
+    }
+    if weight < 0.0 {
+        return Err(WeightValidationError::Negative);
+    }
+    Ok(())
+}
+
+fn checked_add_outgoing_weight(current_sum: f64, weight: f64) -> Option<f64> {
+    let next = current_sum + weight;
+    if next.is_finite() {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+/// Compute global trust scores for every peer that appears in any
+/// non-self edge or pre-trusted set.
+///
+/// Algorithm:
+/// 1. Validate inputs (config bounds with `α ∈ (0, 1]`, edge weights finite
+///    and non-negative).
+/// 2. Collect the peer set (every distinct peer in non-self edges or
+///    `pre_trusted`). Self-loops (`from == to`) are ignored after input
+///    validation for parity with `reputation-indexer` and `web_position`.
+/// 3. Build the row-normalized trust matrix `C`. For each peer
+///    `from`, sum its outgoing non-self edge weights (rejecting `f64`
+///    overflow to `+inf`), then divide each edge by the sum so each row
+///    sums to 1. If a peer has no outgoing edges, route its trust to the
+///    pre-trusted set (the standard EigenTrust handling for "stranded"
+///    peers — without this they are sinks and the computation diverges).
+/// 4. Initialize `t^(0) = p` (uniform over pre-trusted peers).
+/// 5. Iterate `t^(k+1) = (1 − α) · Cᵀ · t^(k) + α · p` until the L₁
+///    change is ≤ tolerance or `max_iterations` is reached.
+/// 6. Return scores normalized to sum to 1.0.
+pub fn compute_eigentrust(
+    edges: &[TrustEdge],
+    pre_trusted: &HashSet<PeerId>,
+    config: &EigenTrustConfig,
+) -> Result<EigenTrustResult, EigenTrustError> {
+    // 1. Validate.
+    validate_config(config)?;
     if pre_trusted.is_empty() {
         return Err(EigenTrustError::NoPreTrustedPeers);
     }
     for e in edges {
-        if !e.weight.is_finite() {
-            return Err(EigenTrustError::NonFiniteEdgeWeight(
-                e.weight,
-                e.from.clone(),
-                e.to.clone(),
-            ));
-        }
-        if e.weight < 0.0 {
-            return Err(EigenTrustError::NegativeEdgeWeight(
-                e.weight,
-                e.from.clone(),
-                e.to.clone(),
-            ));
+        match validate_edge_weight(e.weight) {
+            Ok(()) => {}
+            Err(WeightValidationError::NonFinite) => {
+                return Err(EigenTrustError::NonFiniteEdgeWeight(
+                    e.weight,
+                    e.from.clone(),
+                    e.to.clone(),
+                ));
+            }
+            Err(WeightValidationError::Negative) => {
+                return Err(EigenTrustError::NegativeEdgeWeight(
+                    e.weight,
+                    e.from.clone(),
+                    e.to.clone(),
+                ));
+            }
         }
     }
 
     // 2. Collect peers — deterministic order so the score map is
-    // reproducible across runs (same input → same output).
+    // reproducible across runs (same input → same output). Self-loops are
+    // ignored after weight validation for parity with `reputation-indexer`
+    // and `web_position`.
     let mut peers: Vec<PeerId> = Vec::new();
     let mut peer_index: HashMap<PeerId, usize> = HashMap::new();
     let add_peer = |id: &PeerId, peers: &mut Vec<PeerId>, idx: &mut HashMap<PeerId, usize>| {
@@ -221,6 +260,9 @@ pub fn compute_eigentrust(
         add_peer(id, &mut peers, &mut peer_index);
     }
     for e in edges {
+        if e.from == e.to {
+            continue;
+        }
         add_peer(&e.from, &mut peers, &mut peer_index);
         add_peer(&e.to, &mut peers, &mut peer_index);
     }
@@ -232,16 +274,23 @@ pub fn compute_eigentrust(
     // for stranded peers, not a sink).
     let mut out_sum: Vec<f64> = vec![0.0; n];
     for e in edges {
+        if e.from == e.to {
+            continue;
+        }
         let i = peer_index[&e.from];
-        out_sum[i] += e.weight;
+        out_sum[i] = checked_add_outgoing_weight(out_sum[i], e.weight)
+            .ok_or_else(|| EigenTrustError::OutgoingWeightOverflow(e.from.clone()))?;
     }
     // For every peer, an `outgoing` list of (j, c_ij) pairs.
     let mut outgoing: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     for e in edges {
+        if e.from == e.to {
+            continue;
+        }
         let i = peer_index[&e.from];
         let j = peer_index[&e.to];
         let s = out_sum[i];
-        if s > 0.0 {
+        if s > 0.0 && e.weight > 0.0 {
             outgoing[i].push((j, e.weight / s));
         }
     }
@@ -604,48 +653,97 @@ mod tests {
     }
 
     #[test]
-    fn alpha_zero_does_not_panic() {
-        // With α=0 the iteration is plain power iteration on Cᵀ
-        // (no pre-trust anchor). NOT recommended — it reduces sybil
-        // resistance to zero — but the implementation must not
-        // panic and must return scores summing to 1. Convergence
-        // depends on graph aperiodicity; we don't assert convergence
-        // here (a periodic graph would oscillate forever) — only
-        // that the run completes and the scores are well-formed.
+    fn rejects_alpha_zero_and_non_finite_alpha() {
+        // α = 0 disables pre-trust teleportation, breaking contraction
+        // convergence and allowing unanchored periodic loops.
         let edges = vec![edge("seed", "a", 1.0), edge("a", "seed", 1.0)];
-        let cfg = EigenTrustConfig {
-            alpha: 0.0,
-            ..Default::default()
-        };
-        let result = compute_eigentrust(&edges, &pre(&["seed"]), &cfg).unwrap();
-        let total: f64 = result.scores.values().sum();
-        assert!((total - 1.0).abs() < 1e-9, "scores sum to {total}");
-        assert!(result.scores["seed"] >= 0.0);
-        assert!(result.scores["a"] >= 0.0);
+        for bad_alpha in [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY] {
+            let cfg = EigenTrustConfig {
+                alpha: bad_alpha,
+                ..Default::default()
+            };
+            let err = compute_eigentrust(&edges, &pre(&["seed"]), &cfg).unwrap_err();
+            assert_eq!(err, EigenTrustError::InvalidAlpha(bad_alpha));
+        }
+        let nan_err = compute_eigentrust(
+            &edges,
+            &pre(&["seed"]),
+            &EigenTrustConfig {
+                alpha: f64::NAN,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        match nan_err {
+            EigenTrustError::InvalidAlpha(a) => assert!(a.is_nan()),
+            other => panic!("expected InvalidAlpha(NaN), got {other:?}"),
+        }
     }
 
     #[test]
-    fn alpha_zero_aperiodic_graph_converges() {
-        // With α=0 on an aperiodic graph (chain with reflexive
-        // endpoint) the power iteration does converge to the
-        // dominant eigenvector. Verifies the α=0 code path works
-        // when the graph is well-behaved.
-        let edges = vec![
-            edge("seed", "a", 1.0),
-            edge("a", "b", 0.5),
-            edge("a", "seed", 0.5),
-            edge("b", "seed", 1.0),
-        ];
-        let cfg = EigenTrustConfig {
-            alpha: 0.0,
-            ..Default::default()
-        };
-        let result = compute_eigentrust(&edges, &pre(&["seed"]), &cfg).unwrap();
-        let total: f64 = result.scores.values().sum();
-        assert!((total - 1.0).abs() < 1e-9);
-        assert!(result.scores["seed"] > 0.0);
-        assert!(result.scores["a"] > 0.0);
-        assert!(result.scores["b"] > 0.0);
+    fn rejects_outgoing_weight_sum_overflow() {
+        // Two near-f64::MAX edges from the same peer overflow `out_sum[i]` to
+        // +inf, which would silently turn `e.weight / out_sum[i]` into 0.0
+        // and break row-stochasticity if unchecked.
+        let edges = vec![edge("seed", "a", f64::MAX), edge("seed", "b", f64::MAX)];
+        let err =
+            compute_eigentrust(&edges, &pre(&["seed"]), &EigenTrustConfig::default()).unwrap_err();
+        assert_eq!(err, EigenTrustError::OutgoingWeightOverflow("seed".into()));
+    }
+
+    #[test]
+    fn ignores_self_loops_for_parity_with_callers() {
+        // Self-loops must be ignored after weight validation so `eigentrust`
+        // matches `reputation-indexer` and `web_position` and cannot trap
+        // mass on a self-vouching peer.
+        let clean_edges = vec![edge("seed", "a", 1.0), edge("a", "b", 1.0)];
+        let mut with_self_loops = clean_edges.clone();
+        with_self_loops.push(edge("a", "a", 100.0));
+        with_self_loops.push(edge("b", "b", 50.0));
+        with_self_loops.push(edge("self_only", "self_only", 10.0));
+
+        let clean = compute_eigentrust(&clean_edges, &pre(&["seed"]), &EigenTrustConfig::default())
+            .unwrap();
+        let noisy = compute_eigentrust(
+            &with_self_loops,
+            &pre(&["seed"]),
+            &EigenTrustConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(clean.scores, noisy.scores);
+        assert!(
+            !noisy.scores.contains_key("self_only"),
+            "self-loop-only peer must not enter the score map"
+        );
+
+        // Stranded peer with a huge self-loop still routes to pre_trusted,
+        // matching the graph without the self-loop.
+        let stranded_clean = compute_eigentrust(
+            &[edge("seed", "a", 1.0)],
+            &pre(&["seed"]),
+            &EigenTrustConfig::default(),
+        )
+        .unwrap();
+        let stranded_with_self = compute_eigentrust(
+            &[edge("seed", "a", 1.0), edge("a", "a", 1_000.0)],
+            &pre(&["seed"]),
+            &EigenTrustConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(stranded_clean.scores, stranded_with_self.scores);
+
+        // Invalid weights on self-loops are still rejected during validation.
+        let err = compute_eigentrust(
+            &[edge("a", "a", -1.0)],
+            &pre(&["seed"]),
+            &EigenTrustConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            EigenTrustError::NegativeEdgeWeight(-1.0, "a".into(), "a".into())
+        );
     }
 
     #[test]
@@ -724,5 +822,100 @@ mod tests {
             result.scores["agent_x"],
             result.scores["agent_y"]
         );
+    }
+}
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    mod proofs {
+        use super::super::*;
+
+        /// Exhaustive across all IEEE-754 `f64` bit patterns for `alpha` and
+        /// `tolerance` and all `usize` for `max_iterations`: `validate_config`
+        /// accepts if and only if `alpha ∈ (0, 1]` (finite), `max_iterations ≥ 1`,
+        /// and `tolerance > 0` (non-NaN), guaranteeing `1.0 - alpha ∈ [0, 1]`.
+        #[kani::proof]
+        fn verify_validate_config_alpha_and_bounds() {
+            let alpha: f64 = kani::any();
+            let max_iterations: usize = kani::any();
+            let tolerance: f64 = kani::any();
+            let cfg = EigenTrustConfig {
+                alpha,
+                max_iterations,
+                tolerance,
+            };
+            match validate_config(&cfg) {
+                Ok(()) => {
+                    assert!(alpha.is_finite());
+                    assert!(alpha > 0.0 && alpha <= 1.0);
+                    let one_minus_alpha = 1.0 - alpha;
+                    assert!(one_minus_alpha.is_finite());
+                    assert!(one_minus_alpha >= 0.0 && one_minus_alpha <= 1.0);
+                    assert!(max_iterations >= 1);
+                    assert!(!tolerance.is_nan() && tolerance > 0.0);
+                }
+                Err(EigenTrustError::InvalidAlpha(_)) => {
+                    assert!(!alpha.is_finite() || alpha <= 0.0 || alpha > 1.0);
+                }
+                Err(EigenTrustError::InvalidMaxIterations) => {
+                    assert!(alpha.is_finite() && alpha > 0.0 && alpha <= 1.0);
+                    assert!(max_iterations == 0);
+                }
+                Err(EigenTrustError::InvalidTolerance(_)) => {
+                    assert!(alpha.is_finite() && alpha > 0.0 && alpha <= 1.0);
+                    assert!(max_iterations >= 1);
+                    assert!(tolerance.is_nan() || tolerance <= 0.0);
+                }
+                Err(_) => unreachable!(),
+            }
+        }
+
+        /// Exhaustive across all IEEE-754 `f64` edge weights: NaN, ±inf, and
+        /// negative values are always rejected; accepted weights are finite
+        /// and non-negative.
+        #[kani::proof]
+        fn verify_validate_edge_weight_finite_and_non_negative() {
+            let weight: f64 = kani::any();
+            match validate_edge_weight(weight) {
+                Ok(()) => {
+                    assert!(weight.is_finite());
+                    assert!(weight >= 0.0);
+                }
+                Err(WeightValidationError::NonFinite) => {
+                    assert!(!weight.is_finite());
+                }
+                Err(WeightValidationError::Negative) => {
+                    assert!(weight.is_finite() && weight < 0.0);
+                }
+            }
+        }
+
+        /// Exhaustive over pairs of valid edge weights: `checked_add_outgoing_weight`
+        /// rejects `+inf` sum overflow, and whenever the sum is finite and
+        /// positive, row normalization `w1 / sum` is finite and within `[0, 1]`.
+        #[kani::proof]
+        fn verify_outgoing_weight_sum_and_row_normalization_finite() {
+            let w1: f64 = kani::any();
+            let w2: f64 = kani::any();
+            kani::assume(validate_edge_weight(w1).is_ok());
+            kani::assume(validate_edge_weight(w2).is_ok());
+
+            match checked_add_outgoing_weight(w1, w2) {
+                Some(sum) => {
+                    assert!(sum.is_finite());
+                    assert!(sum >= 0.0);
+                    assert!(sum >= w1 && sum >= w2);
+                    if sum > 0.0 && w1 > 0.0 {
+                        let ratio = w1 / sum;
+                        assert!(ratio.is_finite());
+                        assert!(ratio >= 0.0 && ratio <= 1.0);
+                    }
+                }
+                None => {
+                    assert!(!(w1 + w2).is_finite());
+                }
+            }
+        }
     }
 }

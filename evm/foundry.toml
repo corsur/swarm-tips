@@ -10,10 +10,20 @@ optimizer_runs = 200
 # Cross-chain certs are large calldata structs; via-IR avoids stack-too-deep
 # in the settle/claim verification paths and is the modern default.
 via_ir = true
-fuzz = { runs = 512 }
-invariant = { runs = 64, depth = 32 }
+fuzz = { runs = 1000 }
+invariant = { runs = 256, depth = 64 }
 # Golden cert vectors authored by chain-core live one level up.
 fs_permissions = [{ access = "read", path = "../tests/fixtures" }]
+
+[profile.halmos]
+src = "src"
+test = "test/halmos"
+# CrossChainGame's MatchLiveCert calldata struct requires via-IR + Yul stack
+# allocation (`optimizer = false` hits solc stack-too-deep on CrossChainGame.sol),
+# so use minimal `optimizer_runs = 1` with `via_ir = true`.
+via_ir = true
+optimizer = true
+optimizer_runs = 1
 
 [rpc_endpoints]
 base_sepolia = "https://sepolia.base.org"

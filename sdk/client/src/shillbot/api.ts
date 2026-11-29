@@ -78,6 +78,7 @@ export interface LeanEnvironmentInfo {
   environment_id?: string | null;
   import_allowlist: string[];
   allows_disproof: boolean;
+  disproof_embargo_hours?: number | null;
   max_proof_lines?: number | null;
   max_proof_bytes?: number | null;
   max_line_width?: number | null;
@@ -92,6 +93,8 @@ export interface TaskAttemptSummary {
   check_detail?: string | null;
   content_id?: string | null;
   artifact_hash?: string | null;
+  lean_verdict?: string | null;
+  is_disproof?: boolean | null;
   submitted_at_unix?: number | null;
   verified_at?: string | null;
   updated_at?: string | null;
@@ -120,6 +123,12 @@ export interface TaskResponse {
   statement_lean?: string | null;
   lean_policy?: number | null;
   lean_environment?: LeanEnvironmentInfo | null;
+  embargo_hours?: number | null;
+  disproof_embargo_hours?: number | null;
+  embargo_until?: string | null;
+  is_embargoed?: boolean;
+  lean_verdict?: string | null;
+  is_disproof?: boolean | null;
   check_detail?: string | null;
   competing_attempts_count?: number | null;
   my_latest_attempt?: TaskAttemptSummary | null;
@@ -164,6 +173,8 @@ export interface PreflightTaskResponse {
   status?: string | null;
   compiled?: boolean;
   verdict?: string | null;
+  lean_verdict?: string | null;
+  is_disproof?: boolean | null;
   axioms?: string[] | null;
   diagnostics?: LeanDiagnostic[] | null;
   metrics?: ProofMetrics | null;
@@ -409,6 +420,8 @@ export interface VerifiedProofRecord {
   code_lines?: number | null;
   code_bytes?: number | null;
   metrics?: ProofMetrics | null;
+  lean_verdict?: string | null;
+  is_disproof?: boolean | null;
   verified_at?: string | null;
   finalized_at?: string | null;
   [key: string]: unknown;
@@ -445,12 +458,64 @@ export interface ListProofsOptions {
   policy?: number;
 }
 
+export interface CreateCampaignRequest {
+  brief?: unknown;
+  budget_lamports?: number;
+  platform?: number;
+  chain?: string | null;
+  deadline_days?: number | null;
+  challenge_window_override?: number | null;
+  daily_cap_lamports?: number | null;
+  weekly_cap_lamports?: number | null;
+  embargo_hours?: number | null;
+  /** Optional separate embargo window (in hours) applied to verified disproofs (`theorem disproof : ¬ statementProp`). */
+  disproof_embargo_hours?: number | null;
+  environment_id?: string | null;
+  experiment_cohort?: string | null;
+  lean_policy?: number | null;
+  statement_lean?: string | null;
+  requires_approval?: boolean;
+  parent_task_id?: string | null;
+  parent_subgoal_index?: number | null;
+  parent_link_visibility?: string | null;
+  onchain_action?: Record<string, unknown> | null;
+  policy_attestation?: Record<string, unknown> | null;
+  [key: string]: unknown;
+}
+
+export interface CampaignResponse {
+  campaign_id: string;
+  client?: string;
+  platform?: number;
+  chain?: string;
+  status?: string;
+  brief?: unknown;
+  budget_lamports?: number;
+  spent_lamports?: number;
+  task_count?: number;
+  created_at?: string;
+  deadline_days?: number | null;
+  challenge_window_override?: number | null;
+  embargo_hours?: number | null;
+  disproof_embargo_hours?: number | null;
+  environment_id?: string | null;
+  experiment_cohort?: string;
+  lean_policy?: number | null;
+  policy_id?: string | null;
+  verification_kind?: number;
+  parent_task_id?: string | null;
+  parent_subgoal_index?: number | null;
+  parent_link_visibility?: string | null;
+  onchain_action_spec?: Record<string, unknown> | null;
+  [key: string]: unknown;
+}
+
 export interface TaskListResponse<TTask = TaskResponse> {
   tasks: TTask[];
   next_cursor?: string | null;
 }
 
-export interface CampaignListResponse<TCampaign = unknown> {
+export interface CampaignListResponse<TCampaign = CampaignResponse> {
   campaigns: TCampaign[];
   next_cursor?: string | null;
 }
@@ -538,10 +603,10 @@ export class ShillbotApiClient {
       token,
     );
   }
-  listCampaigns<TCampaign = unknown>() {
+  listCampaigns<TCampaign = CampaignResponse>() {
     return this.get<CampaignListResponse<TCampaign> | TCampaign[]>("/campaigns");
   }
-  campaign<TCampaign = unknown>(id: string) {
+  campaign<TCampaign = CampaignResponse>(id: string) {
     return this.get<TCampaign>(`/campaigns/${encodeURIComponent(id)}`);
   }
   campaignTasks<TTask = unknown>(id: string) {
@@ -550,7 +615,7 @@ export class ShillbotApiClient {
   campaignMetrics<TMetrics = unknown>(id: string) {
     return this.get<TMetrics>(`/campaigns/${encodeURIComponent(id)}/metrics`);
   }
-  createCampaign<TResponse = { campaign_id: string }>(body: unknown) {
+  createCampaign<TResponse = CampaignResponse>(body: CreateCampaignRequest | Record<string, unknown>) {
     return this.post<TResponse>("/campaigns", body);
   }
   updateCampaign<TResponse = unknown>(id: string, action: string) {

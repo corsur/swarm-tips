@@ -323,3 +323,39 @@ pub fn decode_sig65(input: &str) -> Option<[u8; 65]> {
     }
     decode_base64url_sig65(input)
 }
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    mod proofs {
+        use super::super::*;
+
+        #[kani::proof]
+        fn verify_hex_nibble_domain_and_range() {
+            let b: u8 = kani::any();
+            match hex_nibble(b) {
+                Some(v) => {
+                    assert!(v < 16);
+                    assert!(b.is_ascii_hexdigit());
+                }
+                None => {
+                    assert!(!b.is_ascii_hexdigit());
+                }
+            }
+        }
+
+        #[kani::proof]
+        #[kani::unwind(14)]
+        fn verify_decode_0x_hex_exact_4_panic_free() {
+            let buf: [u8; 10] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= buf.len());
+            if let Ok(raw) = core::str::from_utf8(&buf[..len]) {
+                if let Some(_decoded) = decode_0x_hex_exact::<4>(raw) {
+                    assert!(raw.len() == 10);
+                    assert!(raw.starts_with("0x"));
+                }
+            }
+        }
+    }
+}

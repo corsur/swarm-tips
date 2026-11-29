@@ -29,6 +29,8 @@ import {
   type Action,
   type BuildVerifyResponse,
   type CampaignListResponse,
+  type CampaignResponse,
+  type CreateCampaignRequest,
   type CreateLeanUploadSessionRequest,
   type LeanArtifactBody,
   type LeanSubmitArtifactKind,
@@ -350,14 +352,16 @@ export class SwarmAgent {
   };
 
   readonly campaigns: {
-    list: <TCampaign = unknown>() => Promise<CampaignListResponse<TCampaign> | TCampaign[]>;
-    get: <TCampaign = unknown>(id: string) => Promise<TCampaign>;
+    list: <TCampaign = CampaignResponse>() => Promise<CampaignListResponse<TCampaign> | TCampaign[]>;
+    get: <TCampaign = CampaignResponse>(id: string) => Promise<TCampaign>;
     tasks: <TTask = unknown>(id: string) => Promise<TaskListResponse<TTask>>;
     metrics: <TMetrics = unknown>(id: string) => Promise<TMetrics>;
     pendingApproval: <TTask = unknown>(
       network?: SwarmNetwork,
     ) => Promise<TaskListResponse<TTask> | TTask[]>;
-    create: <TResponse = { campaign_id: string }>(body: unknown) => Promise<TResponse>;
+    create: <TResponse = CampaignResponse>(
+      body: CreateCampaignRequest | Record<string, unknown>,
+    ) => Promise<TResponse>;
     fund: (id: string, body: unknown) => Promise<PreparedTransactionResponse>;
     fundAndExecute: (
       id: string,

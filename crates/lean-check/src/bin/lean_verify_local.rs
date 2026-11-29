@@ -1,0 +1,1059 @@
+//! Standalone, zero-credential local Lean verification CLI (`lean-verify-local`).
+//!
+//! Runs the exact same pure static precheck, `lean4export` v3 NDJSON kernel DAG
+//! inspection, canonical policy definitions, and external kernel verifier output
+//! evaluation used by the Swarm Tips / Shillbot verification pipeline.
+
+#![deny(warnings)]
+#![deny(clippy::all)]
+
+use std::fs::File;
+use std::io::{BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use lean_check::{
+    canonical_policy_json, compute_proof_metrics, evaluate_con_checker_output,
+    evaluate_nanoda_output, inspect_lean4export_reader_with_polarity, policy_mode_and_imports,
+    precheck_two_stage, statement_allows_disproof, CheckMode, CheckRequest, ConCheckerVerdict,
+    ExportInspection, KernelVerdictRecord, LeanRun, NanodaConfig, TwoStagePreCheck, GUARD_THEOREM,
+};
+use serde_json::{json, Value};
+
+const DEFAULT_POLICY_VERSION: u32 = 5;
+
+const USAGE: &str = "\
+usage: lean-verify-local <subcommand> [options]
+
+Subcommands:
+  precheck --statement <Statement.lean> --proof <Proof.lean> [--policy <1..5>]
+      Run exact two-stage static precheck (policy allowlist, compression limits,
+      and bidirectional polarity) and print a JSON verdict.
+
+  inspect-export --export <export.ndjson> [--policy <1..5>] [--disproof]
+      Inspect a lean4export v3 NDJSON file (axioms, declaration safety, guard
+      theorem polarity, and SwarmProofs citations) and print JSON metrics.
+
+  verify-export --export <export.ndjson> [--policy <1..5>] [--disproof]
+                [--challenge <challenge.ndjson>]
+                [--nanoda <path>] [--con-leche <path>] [--con-ron <path>]
+      Run lean4export inspection AND invoke any provided independent kernel
+      verifier binaries (nanoda_bin, con-leche, con-ron), printing a JSON verdict.
+
+  policy <1..5>
+      Print the exact canonical lean-attester-policy JSON bytes for version 1..=5.
+
+Exit codes:
+  0  Check passed / command succeeded
+  1  Check failed or invalid invocation";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliCommand {
+    Help,
+    Policy {
+        version: u32,
+    },
+    Precheck {
+        statement_path: PathBuf,
+        proof_path: PathBuf,
+        policy_version: u32,
+    },
+    InspectExport {
+        export_path: PathBuf,
+        policy_version: u32,
+        disproof: bool,
+    },
+    VerifyExport {
+        export_path: PathBuf,
+        policy_version: u32,
+        disproof: bool,
+        challenge_path: Option<PathBuf>,
+        nanoda_bin: Option<PathBuf>,
+        con_leche_bin: Option<PathBuf>,
+        con_ron_bin: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PolicyFields {
+    version: u32,
+    mode: CheckMode,
+    statement_def: String,
+    entry_theorem: String,
+    axiom_allowlist: Vec<String>,
+    import_allowlist: Vec<String>,
+    max_build_secs: u64,
+    max_build_mem_mb: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CommandOutcome {
+    passed: bool,
+    stdout_bytes: Vec<u8>,
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn write_json(prefix: &str, value: &impl serde::Serialize) -> Result<Self, String> {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let filename = format!(
+            "lean-verify-local-{prefix}-{}-{seq}.json",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(filename);
+        let payload = serde_json::to_vec_pretty(value)
+            .map_err(|e| format!("failed to serialize {prefix} config: {e}"))?;
+        std::fs::write(&path, payload)
+            .map_err(|e| format!("failed to write temporary file {}: {e}", path.display()))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn load_policy_fields(version: u32) -> Result<PolicyFields, String> {
+    let raw = canonical_policy_json(version)
+        .ok_or_else(|| format!("unknown lean policy version `{version}` (expected 1..=5)"))?;
+    let (mode, import_allowlist) = policy_mode_and_imports(version)?;
+    let parsed: Value = serde_json::from_slice(raw)
+        .map_err(|e| format!("invalid canonical policy v{version} JSON: {e}"))?;
+
+    let statement_def = parsed
+        .get("statement_def")
+        .and_then(Value::as_str)
+        .unwrap_or("statementProp")
+        .to_string();
+    let entry_theorem = parsed
+        .get("entry_theorem")
+        .and_then(Value::as_str)
+        .unwrap_or("proof")
+        .to_string();
+    let axiom_allowlist: Vec<String> = parsed
+        .get("axiom_allowlist")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if axiom_allowlist.is_empty() {
+        return Err(format!(
+            "canonical policy v{version} has empty axiom_allowlist"
+        ));
+    }
+    let max_build_secs = parsed
+        .get("max_build_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(120);
+    let max_build_mem_mb = parsed
+        .get("max_build_mem_mb")
+        .and_then(Value::as_u64)
+        .unwrap_or(4096);
+
+    Ok(PolicyFields {
+        version,
+        mode,
+        statement_def,
+        entry_theorem,
+        axiom_allowlist,
+        import_allowlist,
+        max_build_secs,
+        max_build_mem_mb,
+    })
+}
+
+fn parse_policy_version(raw: &str) -> Result<u32, String> {
+    let version = raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid policy version `{raw}` (expected integer 1..=5)"))?;
+    if canonical_policy_json(version).is_none() {
+        return Err(format!(
+            "unsupported policy version `{version}` (expected 1..=5)"
+        ));
+    }
+    Ok(version)
+}
+
+fn take_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    let arg = &args[*idx];
+    let prefix = format!("{flag}=");
+    if let Some(eq_val) = arg.strip_prefix(&prefix) {
+        if eq_val.is_empty() {
+            return Err(format!("{flag} requires a non-empty value"));
+        }
+        *idx += 1;
+        return Ok(eq_val.to_string());
+    }
+    let val = args
+        .get(*idx + 1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    if val.is_empty() {
+        return Err(format!("{flag} requires a non-empty value"));
+    }
+    *idx += 2;
+    Ok(val.clone())
+}
+
+fn parse_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Err(USAGE.to_string());
+    };
+    let rest = &args[1..];
+    match cmd {
+        "--help" | "-h" | "help" => Ok(CliCommand::Help),
+        "policy" => {
+            if rest.len() != 1 {
+                return Err("usage: lean-verify-local policy <1..5>".to_string());
+            }
+            let version = parse_policy_version(&rest[0])?;
+            Ok(CliCommand::Policy { version })
+        }
+        "precheck" => {
+            let mut statement_path: Option<PathBuf> = None;
+            let mut proof_path: Option<PathBuf> = None;
+            let mut policy_version = DEFAULT_POLICY_VERSION;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--statement" || arg.starts_with("--statement=") {
+                    statement_path =
+                        Some(PathBuf::from(take_flag_value(rest, &mut i, "--statement")?));
+                } else if arg == "--proof" || arg.starts_with("--proof=") {
+                    proof_path = Some(PathBuf::from(take_flag_value(rest, &mut i, "--proof")?));
+                } else if arg == "--policy" || arg.starts_with("--policy=") {
+                    let raw = take_flag_value(rest, &mut i, "--policy")?;
+                    policy_version = parse_policy_version(&raw)?;
+                } else {
+                    return Err(format!(
+                        "unexpected argument `{arg}` for `precheck`\n\n{USAGE}"
+                    ));
+                }
+            }
+            let statement_path = statement_path
+                .ok_or_else(|| "missing required `--statement <Statement.lean>`".to_string())?;
+            let proof_path =
+                proof_path.ok_or_else(|| "missing required `--proof <Proof.lean>`".to_string())?;
+            Ok(CliCommand::Precheck {
+                statement_path,
+                proof_path,
+                policy_version,
+            })
+        }
+        "inspect-export" => {
+            let mut export_path: Option<PathBuf> = None;
+            let mut policy_version = DEFAULT_POLICY_VERSION;
+            let mut disproof = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--export" || arg.starts_with("--export=") {
+                    export_path = Some(PathBuf::from(take_flag_value(rest, &mut i, "--export")?));
+                } else if arg == "--policy" || arg.starts_with("--policy=") {
+                    let raw = take_flag_value(rest, &mut i, "--policy")?;
+                    policy_version = parse_policy_version(&raw)?;
+                } else if arg == "--disproof" {
+                    disproof = true;
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "unexpected argument `{arg}` for `inspect-export`\n\n{USAGE}"
+                    ));
+                }
+            }
+            let export_path = export_path
+                .ok_or_else(|| "missing required `--export <export.ndjson>`".to_string())?;
+            Ok(CliCommand::InspectExport {
+                export_path,
+                policy_version,
+                disproof,
+            })
+        }
+        "verify-export" => {
+            let mut export_path: Option<PathBuf> = None;
+            let mut policy_version = DEFAULT_POLICY_VERSION;
+            let mut disproof = false;
+            let mut challenge_path: Option<PathBuf> = None;
+            let mut nanoda_bin: Option<PathBuf> = None;
+            let mut con_leche_bin: Option<PathBuf> = None;
+            let mut con_ron_bin: Option<PathBuf> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if arg == "--export" || arg.starts_with("--export=") {
+                    export_path = Some(PathBuf::from(take_flag_value(rest, &mut i, "--export")?));
+                } else if arg == "--policy" || arg.starts_with("--policy=") {
+                    let raw = take_flag_value(rest, &mut i, "--policy")?;
+                    policy_version = parse_policy_version(&raw)?;
+                } else if arg == "--disproof" {
+                    disproof = true;
+                    i += 1;
+                } else if arg == "--challenge" || arg.starts_with("--challenge=") {
+                    challenge_path =
+                        Some(PathBuf::from(take_flag_value(rest, &mut i, "--challenge")?));
+                } else if arg == "--nanoda" || arg.starts_with("--nanoda=") {
+                    nanoda_bin = Some(PathBuf::from(take_flag_value(rest, &mut i, "--nanoda")?));
+                } else if arg == "--con-leche" || arg.starts_with("--con-leche=") {
+                    con_leche_bin =
+                        Some(PathBuf::from(take_flag_value(rest, &mut i, "--con-leche")?));
+                } else if arg == "--con-ron" || arg.starts_with("--con-ron=") {
+                    con_ron_bin = Some(PathBuf::from(take_flag_value(rest, &mut i, "--con-ron")?));
+                } else {
+                    return Err(format!(
+                        "unexpected argument `{arg}` for `verify-export`\n\n{USAGE}"
+                    ));
+                }
+            }
+            let export_path = export_path
+                .ok_or_else(|| "missing required `--export <export.ndjson>`".to_string())?;
+            Ok(CliCommand::VerifyExport {
+                export_path,
+                policy_version,
+                disproof,
+                challenge_path,
+                nanoda_bin,
+                con_leche_bin,
+                con_ron_bin,
+            })
+        }
+        other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+    }
+}
+
+fn json_bytes(val: &Value) -> Result<Vec<u8>, String> {
+    let mut s =
+        serde_json::to_string_pretty(val).map_err(|e| format!("failed to format JSON: {e}"))?;
+    s.push('\n');
+    Ok(s.into_bytes())
+}
+
+fn run_precheck(
+    statement_path: &Path,
+    proof_path: &Path,
+    policy_version: u32,
+) -> Result<CommandOutcome, String> {
+    let policy = load_policy_fields(policy_version)?;
+    let statement = std::fs::read_to_string(statement_path).map_err(|e| {
+        format!(
+            "failed to read statement file {}: {e}",
+            statement_path.display()
+        )
+    })?;
+    let proof = std::fs::read_to_string(proof_path)
+        .map_err(|e| format!("failed to read proof file {}: {e}", proof_path.display()))?;
+
+    let allows_disproof = statement_allows_disproof(&statement);
+    let metrics = compute_proof_metrics(&proof);
+    let req = CheckRequest {
+        statement,
+        proof,
+        statement_def: policy.statement_def,
+        entry_theorem: policy.entry_theorem,
+        axiom_allowlist: policy.axiom_allowlist,
+        max_build_secs: policy.max_build_secs,
+        max_build_mem_mb: policy.max_build_mem_mb,
+        mode: policy.mode,
+        import_allowlist: policy.import_allowlist,
+    };
+
+    match precheck_two_stage(&req) {
+        TwoStagePreCheck::Proceed(plan) => {
+            let body = json!({
+                "verdict": "proceed",
+                "passed": true,
+                "policy_version": policy.version,
+                "mode": policy.mode,
+                "allows_disproof": allows_disproof,
+                "expected_disproof": plan.expected_disproof,
+                "submission_line_delta": plan.submission_line_delta,
+                "metrics": metrics,
+            });
+            Ok(CommandOutcome {
+                passed: true,
+                stdout_bytes: json_bytes(&body)?,
+            })
+        }
+        TwoStagePreCheck::Fail { detail } => {
+            let body = json!({
+                "verdict": "fail",
+                "passed": false,
+                "policy_version": policy.version,
+                "mode": policy.mode,
+                "allows_disproof": allows_disproof,
+                "detail": detail,
+                "metrics": metrics,
+            });
+            Ok(CommandOutcome {
+                passed: false,
+                stdout_bytes: json_bytes(&body)?,
+            })
+        }
+        TwoStagePreCheck::StatementRejected { detail } => {
+            let body = json!({
+                "verdict": "statement_rejected",
+                "passed": false,
+                "policy_version": policy.version,
+                "mode": policy.mode,
+                "allows_disproof": allows_disproof,
+                "detail": detail,
+                "metrics": metrics,
+            });
+            Ok(CommandOutcome {
+                passed: false,
+                stdout_bytes: json_bytes(&body)?,
+            })
+        }
+    }
+}
+
+fn inspect_export_file(
+    export_path: &Path,
+    allowlist: &[String],
+    disproof: bool,
+) -> Result<ExportInspection, String> {
+    let file = File::open(export_path)
+        .map_err(|e| format!("failed to open export file {}: {e}", export_path.display()))?;
+    let reader = BufReader::new(file);
+    inspect_lean4export_reader_with_polarity(reader, allowlist, disproof)
+}
+
+fn run_inspect_export(
+    export_path: &Path,
+    policy_version: u32,
+    disproof: bool,
+) -> Result<CommandOutcome, String> {
+    let policy = load_policy_fields(policy_version)?;
+    match inspect_export_file(export_path, &policy.axiom_allowlist, disproof) {
+        Ok(inspection) => {
+            let body = json!({
+                "passed": true,
+                "policy_version": policy.version,
+                "expected_disproof": disproof,
+                "guard_is_disproof": inspection.guard_is_disproof,
+                "declaration_count": inspection.declaration_count,
+                "has_guard_theorem": inspection.has_guard_theorem,
+                "has_target_prop": inspection.has_target_prop,
+                "axioms": inspection.axioms,
+                "used_swarm_proofs": inspection.used_swarm_proofs,
+            });
+            Ok(CommandOutcome {
+                passed: true,
+                stdout_bytes: json_bytes(&body)?,
+            })
+        }
+        Err(detail) => {
+            let body = json!({
+                "passed": false,
+                "policy_version": policy.version,
+                "expected_disproof": disproof,
+                "detail": detail,
+            });
+            Ok(CommandOutcome {
+                passed: false,
+                stdout_bytes: json_bytes(&body)?,
+            })
+        }
+    }
+}
+
+fn invoke_nanoda(
+    nanoda_bin: &Path,
+    export_path: &Path,
+    allowlist: &[String],
+) -> (Result<usize, String>, u64) {
+    let start = Instant::now();
+    let export_str = export_path.to_string_lossy().into_owned();
+    let config = NanodaConfig::strict(export_str, allowlist);
+    let cfg_guard = match TempFileGuard::write_json("nanoda", &config) {
+        Ok(g) => g,
+        Err(e) => return (Err(e), duration_ms(start)),
+    };
+    let output = match Command::new(nanoda_bin).arg(&cfg_guard.path).output() {
+        Ok(out) => out,
+        Err(e) => {
+            return (
+                Err(format!(
+                    "failed to spawn nanoda binary {}: {e}",
+                    nanoda_bin.display()
+                )),
+                duration_ms(start),
+            );
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout.into_owned(),
+        (true, false) => stderr.into_owned(),
+        (true, true) => String::new(),
+    };
+    let run = LeanRun {
+        timed_out: false,
+        exit_ok: output.status.success(),
+        output: combined,
+    };
+    (evaluate_nanoda_output(&run), duration_ms(start))
+}
+
+fn invoke_con_checker(
+    checker_name: &str,
+    checker_bin: &Path,
+    export_path: &Path,
+    challenge_path: Option<&Path>,
+) -> KernelVerdictRecord {
+    let start = Instant::now();
+    let mut cmd = Command::new(checker_bin);
+    if let Some(challenge) = challenge_path {
+        cmd.arg("--compare").arg(challenge).arg(export_path);
+    } else {
+        cmd.arg(export_path);
+    }
+    let verdict = match cmd.output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            evaluate_con_checker_output(
+                checker_name,
+                output.status.code(),
+                &stdout,
+                &stderr,
+                GUARD_THEOREM,
+            )
+        }
+        Err(e) => ConCheckerVerdict::Error(format!(
+            "failed to spawn {checker_name} binary {}: {e}",
+            checker_bin.display()
+        )),
+    };
+    KernelVerdictRecord {
+        checker: checker_name.to_string(),
+        verdict,
+        duration_ms: duration_ms(start),
+    }
+}
+
+fn duration_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_verify_export(
+    export_path: &Path,
+    policy_version: u32,
+    disproof: bool,
+    challenge_path: Option<&Path>,
+    nanoda_bin: Option<&Path>,
+    con_leche_bin: Option<&Path>,
+    con_ron_bin: Option<&Path>,
+) -> Result<CommandOutcome, String> {
+    let policy = load_policy_fields(policy_version)?;
+    let inspection = match inspect_export_file(export_path, &policy.axiom_allowlist, disproof) {
+        Ok(ins) => ins,
+        Err(detail) => {
+            let body = json!({
+                "passed": false,
+                "policy_version": policy.version,
+                "expected_disproof": disproof,
+                "detail": detail,
+                "kernel_verdicts": [],
+            });
+            return Ok(CommandOutcome {
+                passed: false,
+                stdout_bytes: json_bytes(&body)?,
+            });
+        }
+    };
+
+    let mut checkers_invoked = 0usize;
+    let mut checkers_accepted = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    let mut nanoda_json = Value::Null;
+    let mut kernel_verdicts: Vec<KernelVerdictRecord> = Vec::new();
+
+    if let Some(nanoda) = nanoda_bin {
+        checkers_invoked += 1;
+        let (res, elapsed) = invoke_nanoda(nanoda, export_path, &policy.axiom_allowlist);
+        match res {
+            Ok(checked_declarations) => {
+                checkers_accepted += 1;
+                nanoda_json = json!({
+                    "passed": true,
+                    "checked_declarations": checked_declarations,
+                    "duration_ms": elapsed,
+                });
+            }
+            Err(err) => {
+                failures.push(err.clone());
+                nanoda_json = json!({
+                    "passed": false,
+                    "detail": err,
+                    "duration_ms": elapsed,
+                });
+            }
+        }
+    }
+
+    for (name, bin_opt) in [("con-leche", con_leche_bin), ("con-ron", con_ron_bin)] {
+        if let Some(bin) = bin_opt {
+            checkers_invoked += 1;
+            let rec = invoke_con_checker(name, bin, export_path, challenge_path);
+            match &rec.verdict {
+                ConCheckerVerdict::Accepted { .. } => {
+                    checkers_accepted += 1;
+                }
+                ConCheckerVerdict::Rejected(msg) | ConCheckerVerdict::Error(msg) => {
+                    failures.push(msg.clone());
+                }
+                ConCheckerVerdict::Declined(_) => {}
+            }
+            kernel_verdicts.push(rec);
+        }
+    }
+
+    let passed = if checkers_invoked == 0 {
+        true
+    } else if !failures.is_empty() {
+        false
+    } else {
+        checkers_accepted > 0
+    };
+
+    let detail = if passed {
+        if checkers_invoked == 0 {
+            format!(
+                "lean4export inspection passed ({} declarations; no external kernel binary provided)",
+                inspection.declaration_count
+            )
+        } else {
+            format!(
+                "verified by {checkers_accepted}/{checkers_invoked} external kernel checker(s) ({} declarations)",
+                inspection.declaration_count
+            )
+        }
+    } else if !failures.is_empty() {
+        failures.join("; ")
+    } else {
+        "all external kernel checkers declined — failing closed".to_string()
+    };
+
+    let body = json!({
+        "passed": passed,
+        "policy_version": policy.version,
+        "expected_disproof": disproof,
+        "guard_is_disproof": inspection.guard_is_disproof,
+        "declaration_count": inspection.declaration_count,
+        "axioms": inspection.axioms,
+        "used_swarm_proofs": inspection.used_swarm_proofs,
+        "nanoda": nanoda_json,
+        "kernel_verdicts": kernel_verdicts,
+        "detail": detail,
+    });
+    Ok(CommandOutcome {
+        passed,
+        stdout_bytes: json_bytes(&body)?,
+    })
+}
+
+fn execute(cmd: CliCommand) -> Result<CommandOutcome, String> {
+    match cmd {
+        CliCommand::Help => Ok(CommandOutcome {
+            passed: true,
+            stdout_bytes: format!("{USAGE}\n").into_bytes(),
+        }),
+        CliCommand::Policy { version } => {
+            let bytes = canonical_policy_json(version)
+                .ok_or_else(|| format!("unknown policy version `{version}`"))?;
+            Ok(CommandOutcome {
+                passed: true,
+                stdout_bytes: bytes.to_vec(),
+            })
+        }
+        CliCommand::Precheck {
+            statement_path,
+            proof_path,
+            policy_version,
+        } => run_precheck(&statement_path, &proof_path, policy_version),
+        CliCommand::InspectExport {
+            export_path,
+            policy_version,
+            disproof,
+        } => run_inspect_export(&export_path, policy_version, disproof),
+        CliCommand::VerifyExport {
+            export_path,
+            policy_version,
+            disproof,
+            challenge_path,
+            nanoda_bin,
+            con_leche_bin,
+            con_ron_bin,
+        } => run_verify_export(
+            &export_path,
+            policy_version,
+            disproof,
+            challenge_path.as_deref(),
+            nanoda_bin.as_deref(),
+            con_leche_bin.as_deref(),
+            con_ron_bin.as_deref(),
+        ),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = match parse_args(&args) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match execute(cmd) {
+        Ok(outcome) => {
+            if let Err(e) = std::io::stdout().write_all(&outcome.stdout_bytes) {
+                eprintln!("error: failed writing stdout: {e}");
+                return ExitCode::FAILURE;
+            }
+            if outcome.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lean_check::LEAN_POLICY_V5_JSON;
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lean-verify-local-test-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn parse_args_handles_all_subcommands_and_errors() {
+        assert_eq!(parse_args(&args(&["--help"])).unwrap(), CliCommand::Help);
+        assert_eq!(
+            parse_args(&args(&["policy", "5"])).unwrap(),
+            CliCommand::Policy { version: 5 }
+        );
+        assert!(parse_args(&args(&["policy", "0"])).is_err());
+        assert!(parse_args(&args(&["policy", "6"])).is_err());
+        assert!(parse_args(&args(&["policy"])).is_err());
+
+        assert_eq!(
+            parse_args(&args(&[
+                "precheck",
+                "--statement",
+                "S.lean",
+                "--proof=P.lean",
+                "--policy",
+                "4",
+            ]))
+            .unwrap(),
+            CliCommand::Precheck {
+                statement_path: PathBuf::from("S.lean"),
+                proof_path: PathBuf::from("P.lean"),
+                policy_version: 4,
+            }
+        );
+        assert!(parse_args(&args(&["precheck", "--statement", "S.lean"])).is_err());
+
+        assert_eq!(
+            parse_args(&args(&[
+                "inspect-export",
+                "--export=out.ndjson",
+                "--policy=3",
+                "--disproof",
+            ]))
+            .unwrap(),
+            CliCommand::InspectExport {
+                export_path: PathBuf::from("out.ndjson"),
+                policy_version: 3,
+                disproof: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args(&args(&[
+                "verify-export",
+                "--export",
+                "out.ndjson",
+                "--policy",
+                "5",
+                "--disproof",
+                "--challenge",
+                "chal.ndjson",
+                "--nanoda",
+                "/bin/nanoda",
+                "--con-leche=/bin/con-leche",
+                "--con-ron",
+                "/bin/con-ron",
+            ]))
+            .unwrap(),
+            CliCommand::VerifyExport {
+                export_path: PathBuf::from("out.ndjson"),
+                policy_version: 5,
+                disproof: true,
+                challenge_path: Some(PathBuf::from("chal.ndjson")),
+                nanoda_bin: Some(PathBuf::from("/bin/nanoda")),
+                con_leche_bin: Some(PathBuf::from("/bin/con-leche")),
+                con_ron_bin: Some(PathBuf::from("/bin/con-ron")),
+            }
+        );
+
+        assert!(parse_args(&args(&[])).is_err());
+        assert!(parse_args(&args(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn execute_policy_prints_exact_canonical_bytes() {
+        let out = execute(CliCommand::Policy { version: 5 }).unwrap();
+        assert!(out.passed);
+        assert_eq!(out.stdout_bytes, LEAN_POLICY_V5_JSON);
+        let parsed: Value = serde_json::from_slice(&out.stdout_bytes).unwrap();
+        assert_eq!(parsed["version"], 5);
+        assert_eq!(parsed["mode"], "export-kernel");
+    }
+
+    #[test]
+    fn execute_precheck_passes_valid_and_rejects_sorry_and_bad_imports() {
+        let dir = temp_dir("precheck");
+        let stmt = dir.join("Statement.lean");
+        let good_proof = dir.join("GoodProof.lean");
+        let bad_proof = dir.join("BadProof.lean");
+        let import_proof = dir.join("ImportProof.lean");
+
+        std::fs::write(&stmt, "def statementProp : Prop := 1 + 1 = 2\n").unwrap();
+        std::fs::write(&good_proof, "theorem proof : statementProp := rfl\n").unwrap();
+        std::fs::write(&bad_proof, "theorem proof : statementProp := sorry\n").unwrap();
+        std::fs::write(
+            &import_proof,
+            "import Mathlib\ntheorem proof : statementProp := rfl\n",
+        )
+        .unwrap();
+
+        let ok = execute(CliCommand::Precheck {
+            statement_path: stmt.clone(),
+            proof_path: good_proof,
+            policy_version: 1,
+        })
+        .unwrap();
+        assert!(ok.passed);
+        let ok_json: Value = serde_json::from_slice(&ok.stdout_bytes).unwrap();
+        assert_eq!(ok_json["verdict"], "proceed");
+        assert_eq!(ok_json["expected_disproof"], false);
+
+        let fail_sorry = execute(CliCommand::Precheck {
+            statement_path: stmt.clone(),
+            proof_path: bad_proof,
+            policy_version: 1,
+        })
+        .unwrap();
+        assert!(!fail_sorry.passed);
+        let fail_json: Value = serde_json::from_slice(&fail_sorry.stdout_bytes).unwrap();
+        assert_eq!(fail_json["verdict"], "fail");
+        assert!(fail_json["detail"].as_str().unwrap().contains("sorry"));
+
+        // Policy v1 rejects Mathlib imports, while policy v4 allows them.
+        let fail_v1_import = execute(CliCommand::Precheck {
+            statement_path: stmt.clone(),
+            proof_path: import_proof.clone(),
+            policy_version: 1,
+        })
+        .unwrap();
+        assert!(!fail_v1_import.passed);
+
+        let ok_v4_import = execute(CliCommand::Precheck {
+            statement_path: stmt,
+            proof_path: import_proof,
+            policy_version: 4,
+        })
+        .unwrap();
+        assert!(ok_v4_import.passed);
+
+        // Bidirectional disproof passes when statement opts in.
+        let bidir_stmt = dir.join("BidirStatement.lean");
+        let disproof = dir.join("Disproof.lean");
+        std::fs::write(
+            &bidir_stmt,
+            "-- swarm:polarity=bidirectional\ndef statementProp : Prop := False\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &disproof,
+            "theorem disproof : ¬ statementProp := fun h => h\n",
+        )
+        .unwrap();
+        let ok_disproof = execute(CliCommand::Precheck {
+            statement_path: bidir_stmt,
+            proof_path: disproof,
+            policy_version: 4,
+        })
+        .unwrap();
+        assert!(ok_disproof.passed);
+        let disproof_json: Value = serde_json::from_slice(&ok_disproof.stdout_bytes).unwrap();
+        assert_eq!(disproof_json["allows_disproof"], true);
+        assert_eq!(disproof_json["expected_disproof"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const VALID_POSITIVE_EXPORT: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":"regular","safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+
+    #[test]
+    fn execute_inspect_export_validates_polarity_and_axioms() {
+        let dir = temp_dir("inspect");
+        let export_path = dir.join("export.ndjson");
+        std::fs::write(&export_path, VALID_POSITIVE_EXPORT).unwrap();
+
+        let ok = execute(CliCommand::InspectExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+        })
+        .unwrap();
+        assert!(ok.passed);
+        let ok_json: Value = serde_json::from_slice(&ok.stdout_bytes).unwrap();
+        assert_eq!(ok_json["declaration_count"], 2);
+        assert_eq!(ok_json["guard_is_disproof"], false);
+
+        let mismatch = execute(CliCommand::InspectExport {
+            export_path,
+            policy_version: 5,
+            disproof: true,
+        })
+        .unwrap();
+        assert!(!mismatch.passed);
+        let mismatch_json: Value = serde_json::from_slice(&mismatch.stdout_bytes).unwrap();
+        assert!(mismatch_json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("polarity mismatch"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_verify_export_invokes_kernel_binaries_and_enforces_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("verify");
+        let export_path = dir.join("export.ndjson");
+        std::fs::write(&export_path, VALID_POSITIVE_EXPORT).unwrap();
+
+        let write_script = |name: &str, body: &str| -> PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let nanoda_ok = write_script("nanoda-ok", "echo 'Checked 2 declarations with no errors'");
+        let nanoda_fail = write_script("nanoda-fail", "echo 'type error' >&2; exit 1");
+        let con_leche_ok = write_script(
+            "con-leche-ok",
+            "echo 'con-leche: accepted 2 declarations, 1 axioms justified by the solution'\n\
+             echo 'con-leche: theorem swarm_verify_guard justified by the solution'",
+        );
+        let con_ron_declined = write_script(
+            "con-ron-declined",
+            "echo 'con-ron: declined: handle table limit' >&2; exit 2",
+        );
+
+        // 1. Both nanoda + con-leche pass -> pass.
+        let both_ok = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: None,
+            nanoda_bin: Some(nanoda_ok.clone()),
+            con_leche_bin: Some(con_leche_ok.clone()),
+            con_ron_bin: None,
+        })
+        .unwrap();
+        assert!(both_ok.passed);
+        let both_json: Value = serde_json::from_slice(&both_ok.stdout_bytes).unwrap();
+        assert_eq!(both_json["nanoda"]["checked_declarations"], 2);
+        assert_eq!(both_json["kernel_verdicts"][0]["checker"], "con-leche");
+
+        // 2. Failing nanoda rejects even if con-leche accepts.
+        let nanoda_rejected = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: None,
+            nanoda_bin: Some(nanoda_fail),
+            con_leche_bin: Some(con_leche_ok),
+            con_ron_bin: None,
+        })
+        .unwrap();
+        assert!(!nanoda_rejected.passed);
+
+        // 3. Lone declined con-ron fails closed; declined con-ron + passing nanoda passes.
+        let lone_declined = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: None,
+            nanoda_bin: None,
+            con_leche_bin: None,
+            con_ron_bin: Some(con_ron_declined.clone()),
+        })
+        .unwrap();
+        assert!(!lone_declined.passed);
+
+        let fallback_ok = execute(CliCommand::VerifyExport {
+            export_path,
+            policy_version: 5,
+            disproof: false,
+            challenge_path: None,
+            nanoda_bin: Some(nanoda_ok),
+            con_leche_bin: None,
+            con_ron_bin: Some(con_ron_declined),
+        })
+        .unwrap();
+        assert!(fallback_ok.passed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,675 @@
+use super::{allowlist, ok_run};
+use crate::*;
+
+#[test]
+fn axiom_free_proof_passes() {
+    let run = ok_run("'swarm_verify_guard' does not depend on any axioms\n");
+    assert!(evaluate_lean_output(&run, &allowlist()).passed);
+}
+
+#[test]
+fn allowlisted_axioms_pass_and_are_returned() {
+    let run =
+        ok_run("'swarm_verify_guard' depends on axioms: [propext, Classical.choice, Quot.sound]\n");
+    let outcome = evaluate_lean_output(&run, &allowlist());
+    assert!(outcome.passed, "{}", outcome.detail);
+    assert_eq!(
+        outcome.axioms,
+        vec!["propext", "Classical.choice", "Quot.sound"]
+    );
+}
+
+#[test]
+fn sorry_ax_fails() {
+    let run = ok_run(
+        "Check.lean:2:8: warning: declaration uses `sorry`\n\
+         'swarm_verify_guard' depends on axioms: [sorryAx]\n",
+    );
+    assert!(!evaluate_lean_output(&run, &allowlist()).passed);
+}
+
+/// RED-TEAM: `native_decide` in the proof survives the token scan (it is
+/// not in PROOF_FORBIDDEN) and RUNS, but yields `Lean.ofReduceBool`, which
+/// is outside the allow-list → scored 0. The point of the isolation work is
+/// that this arbitrary code runs in the credential-less runner, so running
+/// it buys the attacker nothing.
+#[test]
+fn redteam_native_decide_axiom_fails() {
+    let run = ok_run("'swarm_verify_guard' depends on axioms: [Lean.ofReduceBool]\n");
+    let outcome = evaluate_lean_output(&run, &allowlist());
+    assert!(!outcome.passed);
+    assert!(outcome.detail.contains("Lean.ofReduceBool"), "{outcome:?}");
+}
+
+#[test]
+fn custom_axiom_fails() {
+    let run = ok_run("'swarm_verify_guard' depends on axioms: [propext, badAxiom]\n");
+    assert!(!evaluate_lean_output(&run, &allowlist()).passed);
+}
+
+#[test]
+fn nonzero_exit_fails() {
+    let run = LeanRun {
+        timed_out: false,
+        exit_ok: false,
+        output: "Check.lean:2:33: error: Type mismatch".to_string(),
+    };
+    assert!(!evaluate_lean_output(&run, &allowlist()).passed);
+}
+
+#[test]
+fn timeout_fails() {
+    let run = LeanRun {
+        timed_out: true,
+        exit_ok: false,
+        output: String::new(),
+    };
+    let outcome = evaluate_lean_output(&run, &allowlist());
+    assert!(!outcome.passed);
+    assert!(outcome.detail.contains("wall-clock"), "{outcome:?}");
+}
+
+/// RED-TEAM: a proof that forges a guard line (e.g. via elaboration-time
+/// IO) yields TWO matching lines — must fail even with exit 0.
+#[test]
+fn redteam_duplicated_guard_line_fails_forged_output() {
+    let run = ok_run(
+        "'swarm_verify_guard' does not depend on any axioms\n\
+         'swarm_verify_guard' does not depend on any axioms\n",
+    );
+    assert!(!evaluate_lean_output(&run, &allowlist()).passed);
+}
+
+#[test]
+fn missing_guard_line_fails() {
+    let run = ok_run("'proof' does not depend on any axioms\n");
+    assert!(!evaluate_lean_output(&run, &allowlist()).passed);
+}
+
+#[test]
+fn parse_axioms_extracts_names() {
+    assert_eq!(
+        parse_axioms("'swarm_verify_guard' depends on axioms: [propext, Quot.sound]"),
+        vec!["propext".to_string(), "Quot.sound".to_string()]
+    );
+    assert!(parse_axioms("'swarm_verify_guard' does not depend on any axioms").is_empty());
+}
+
+#[test]
+fn stage_b_export_and_nanoda_accept_clean_and_zero_axiom_and_reject_spoofs_and_bad_axioms() {
+    let allow = allowlist();
+    let nanoda_ok = LeanRun {
+        timed_out: false,
+        exit_ok: true,
+        output: "Checked 12 declarations with no errors\n".to_string(),
+    };
+
+    // 1. Clean 0-axiom positive NDJSON export passes (`guard_is_disproof == false`):
+    let zero_ax_ndjson = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":"regular","safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let ins0 = inspect_lean4export(zero_ax_ndjson, &allow).expect("valid positive export");
+    assert!(!ins0.guard_is_disproof);
+    let eval0 = evaluate_stage_b_with_polarity(zero_ax_ndjson, &nanoda_ok, &allow, false);
+    assert!(eval0.passed, "{}", eval0.detail);
+    assert!(eval0.axioms.is_empty());
+    // Positive export MUST fail if disproof polarity was expected:
+    let eval0_wrong_pol = evaluate_stage_b_with_polarity(zero_ax_ndjson, &nanoda_ok, &allow, true);
+    assert!(!eval0_wrong_pol.passed);
+    assert!(
+        eval0_wrong_pol.detail.contains("polarity mismatch"),
+        "{}",
+        eval0_wrong_pol.detail
+    );
+
+    // 2. Clean standard-axiom NDJSON export ({propext, Classical.choice, Quot.sound}) passes:
+    let std_ax_ndjson = r#"{"in":1,"str":{"pre":0,"str":"propext"}}
+{"in":2,"str":{"pre":0,"str":"Classical"}}
+{"in":3,"str":{"pre":2,"str":"choice"}}
+{"in":4,"str":{"pre":0,"str":"Quot"}}
+{"in":5,"str":{"pre":4,"str":"sound"}}
+{"in":6,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":7,"str":{"pre":6,"str":"statementProp"}}
+{"in":8,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":7,"us":[]}}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"axiom":{"name":3,"levelParams":[],"type":0,"isUnsafe":false}}
+{"axiom":{"name":5,"levelParams":[],"type":0,"isUnsafe":false}}
+{"def":{"name":7,"levelParams":[],"type":0,"value":0,"hints":"regular","safety":"safe"}}
+{"thm":{"name":8,"levelParams":[],"type":1,"value":0}}
+"#;
+    let eval_std = evaluate_stage_b(std_ax_ndjson, &nanoda_ok, &allow);
+    assert!(eval_std.passed, "{}", eval_std.detail);
+    assert_eq!(
+        eval_std.axioms,
+        vec!["propext", "Classical.choice", "Quot.sound"]
+    );
+
+    // 3. Reject `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and custom axioms:
+    for (bad_parent, bad_leaf) in [
+        ("", "sorryAx"),
+        ("Lean", "ofReduceBool"),
+        ("Lean", "trustCompiler"),
+        ("User", "cheatAxiom"),
+    ] {
+        let export_bad = if bad_parent.is_empty() {
+            format!(
+                r#"{{"in":1,"str":{{"pre":0,"str":"{bad_leaf}"}}}}
+{{"in":2,"str":{{"pre":0,"str":"SwarmVerifyTarget"}}}}
+{{"in":3,"str":{{"pre":2,"str":"statementProp"}}}}
+{{"in":4,"str":{{"pre":0,"str":"swarm_verify_guard"}}}}
+{{"ie":0,"sort":0}}
+{{"ie":1,"const":{{"name":3,"us":[]}}}}
+{{"axiom":{{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}}}
+{{"def":{{"name":3,"levelParams":[],"type":0,"value":0,"safety":"safe"}}}}
+{{"thm":{{"name":4,"levelParams":[],"type":1,"value":0}}}}
+"#
+            )
+        } else {
+            format!(
+                r#"{{"in":1,"str":{{"pre":0,"str":"{bad_parent}"}}}}
+{{"in":2,"str":{{"pre":1,"str":"{bad_leaf}"}}}}
+{{"in":3,"str":{{"pre":0,"str":"SwarmVerifyTarget"}}}}
+{{"in":4,"str":{{"pre":3,"str":"statementProp"}}}}
+{{"in":5,"str":{{"pre":0,"str":"swarm_verify_guard"}}}}
+{{"ie":0,"sort":0}}
+{{"ie":1,"const":{{"name":4,"us":[]}}}}
+{{"axiom":{{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}}}
+{{"def":{{"name":4,"levelParams":[],"type":0,"value":0,"safety":"safe"}}}}
+{{"thm":{{"name":5,"levelParams":[],"type":1,"value":0}}}}
+"#
+            )
+        };
+        // Even if a misconfigured caller included `sorryAx` in allowlist, ALWAYS_FORBIDDEN_AXIOMS rejects it:
+        let mut permissive = allow.clone();
+        permissive.push("sorryAx".to_string());
+        let bad_eval = evaluate_stage_b(&export_bad, &nanoda_ok, &permissive);
+        assert!(!bad_eval.passed, "must reject {bad_parent}.{bad_leaf}");
+        assert!(bad_eval.detail.contains(bad_leaf), "{}", bad_eval.detail);
+    }
+
+    // 4. Reject unsafe declaration in export:
+    let unsafe_ndjson = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"unsafe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let eval_unsafe = evaluate_stage_b(unsafe_ndjson, &nanoda_ok, &allow);
+    assert!(!eval_unsafe.passed);
+    assert!(
+        eval_unsafe.detail.contains("safety"),
+        "{}",
+        eval_unsafe.detail
+    );
+
+    // 5. Reject missing `swarm_verify_guard` or missing `SwarmVerifyTarget.statementProp`:
+    let no_guard = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"ie":0,"sort":0}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+"#;
+    assert!(!evaluate_stage_b(no_guard, &nanoda_ok, &allow).passed);
+
+    let no_target = r#"{"in":1,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"thm":{"name":1,"levelParams":[],"type":0,"value":0}}
+"#;
+    assert!(!evaluate_stage_b(no_target, &nanoda_ok, &allow).passed);
+
+    // 6. Legacy non-JSON `#NS` / `#AX` text export format MUST be rejected fail-closed (P0-02):
+    let text_legacy = "1 #NS 0 propext\n2 #NS 0 SwarmVerifyTarget\n3 #NS 2 statementProp\n4 #NS 0 swarm_verify_guard\n#AX 1 0\n#DEF 3 0 0\n#THM 4 3 0\n";
+    let eval_text = evaluate_stage_b(text_legacy, &nanoda_ok, &allow);
+    assert!(
+        !eval_text.passed,
+        "legacy text format must be rejected fail-closed"
+    );
+    assert!(eval_text.detail.contains("NDJSON"), "{}", eval_text.detail);
+
+    // 7. Reject nanoda 0-declaration or skipped-axiom runs, and enforce `print_axioms: false`:
+    let cfg_val = serde_json::to_value(NanodaConfig::strict("/tmp/export.ndjson", &allow))
+        .expect("serialize NanodaConfig");
+    assert_eq!(cfg_val["print_axioms"], serde_json::json!(false));
+    assert_eq!(
+        cfg_val["unpermitted_axiom_hard_error"],
+        serde_json::json!(true)
+    );
+    let nanoda_zero = LeanRun {
+        timed_out: false,
+        exit_ok: true,
+        output: "Checked 0 declarations with no errors\n".to_string(),
+    };
+    assert!(!evaluate_stage_b(zero_ax_ndjson, &nanoda_zero, &allow).passed);
+}
+
+#[test]
+fn p0_02_stage_b_enforces_exact_guard_kernel_type_thm_kind_empty_level_params_and_polarity() {
+    let allow = allowlist();
+    let nanoda_ok = LeanRun {
+        timed_out: false,
+        exit_ok: true,
+        output: "Checked 4 declarations with no errors\n".to_string(),
+    };
+
+    // 1. Valid disproof (`app(const(Not, []), const(SwarmVerifyTarget.statementProp, []))`)
+    //    passes ONLY when `expected_disproof == true`:
+    let valid_disproof = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"Not"}}
+{"in":4,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"ie":2,"const":{"name":3,"us":[]}}
+{"ie":3,"app":{"fn":2,"arg":1}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":4,"levelParams":[],"type":3,"value":0}}
+"#;
+    let ins_disproof = inspect_lean4export_with_polarity(valid_disproof, &allow, true)
+        .expect("valid disproof export must pass when expected_disproof=true");
+    assert!(ins_disproof.guard_is_disproof);
+    assert!(evaluate_stage_b_with_polarity(valid_disproof, &nanoda_ok, &allow, true).passed);
+
+    // Disproof MUST be rejected on a positive-only task (`expected_disproof == false`):
+    let err_disproof_on_pos = inspect_lean4export_with_polarity(valid_disproof, &allow, false)
+        .expect_err("disproof export must fail when expected_disproof=false");
+    assert!(
+        err_disproof_on_pos.contains("polarity mismatch"),
+        "{err_disproof_on_pos}"
+    );
+
+    // 2. Forged tautology `thm swarm_verify_guard : statementProp → statementProp`
+    //    (uses zero axioms AND references SwarmVerifyTarget.statementProp in DAG!) MUST FAIL:
+    let forged_tautology = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"h"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"ie":2,"forallE":{"name":4,"type":1,"body":1,"binderInfo":"default"}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":0}}
+"#;
+    let err_taut = inspect_lean4export(forged_tautology, &allow)
+        .expect_err("forged forallE tautology guard must be rejected");
+    assert!(err_taut.contains("invalid kernel type"), "{err_taut}");
+
+    // 3. Forged double negation `Not (Not SwarmVerifyTarget.statementProp)` MUST FAIL:
+    let forged_double_not = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"Not"}}
+{"in":4,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"ie":2,"const":{"name":3,"us":[]}}
+{"ie":3,"app":{"fn":2,"arg":1}}
+{"ie":4,"app":{"fn":2,"arg":3}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":4,"levelParams":[],"type":4,"value":0}}
+"#;
+    assert!(inspect_lean4export(forged_double_not, &allow).is_err());
+
+    // 4. Forged `def swarm_verify_guard` (non-`thm`) MUST FAIL:
+    let forged_def_guard = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"def":{"name":3,"levelParams":[],"type":1,"value":0,"safety":"safe"}}
+"#;
+    let err_def = inspect_lean4export(forged_def_guard, &allow)
+        .expect_err("def swarm_verify_guard must be rejected");
+    assert!(err_def.contains("must be a `thm`"), "{err_def}");
+
+    // 5. Forged `thm swarm_verify_guard` with non-empty `levelParams` MUST FAIL:
+    let forged_level_params = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"u"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[4],"type":1,"value":0}}
+"#;
+    let err_lp = inspect_lean4export(forged_level_params, &allow)
+        .expect_err("non-empty levelParams on guard must be rejected");
+    assert!(err_lp.contains("levelParams"), "{err_lp}");
+
+    // 6. Forged universe-polymorphic `const(SwarmVerifyTarget.statementProp, [1])` MUST FAIL:
+    let forged_const_us = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[1]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    assert!(inspect_lean4export(forged_const_us, &allow).is_err());
+
+    // 7. Forged `axiom` smuggled on the same JSON line as an `"in"` name record MUST FAIL:
+    let smuggled_same_line = r#"{"in":1,"str":{"pre":0,"str":"sorryAx"},"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"in":2,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":3,"str":{"pre":2,"str":"statementProp"}}
+{"in":4,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":3,"us":[]}}
+{"def":{"name":3,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":4,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_smuggle = inspect_lean4export(smuggled_same_line, &allow)
+        .expect_err("axiom smuggled on same line as `in` must be rejected");
+    assert!(err_smuggle.contains("sorryAx"), "{err_smuggle}");
+}
+
+#[test]
+fn parse_lean_diagnostics_preserves_multiline_goals_and_adjusts_submission_lines() {
+    let req = CheckRequest {
+        statement: "import Mathlib\nopen Real\ndef statementProp : Prop := True".to_string(),
+        proof: "import Mathlib\n\ntheorem proof : statementProp := by\n  exact missing_lemma\n"
+            .to_string(),
+        statement_def: "statementProp".to_string(),
+        entry_theorem: "proof".to_string(),
+        axiom_allowlist: vec!["propext".to_string()],
+        max_build_secs: 60,
+        max_build_mem_mb: 4096,
+        mode: CheckMode::Mathlib,
+        import_allowlist: vec!["Mathlib".to_string()],
+    };
+    let plan = match precheck_two_stage(&req) {
+        TwoStagePreCheck::Proceed(p) => p,
+        other => panic!("expected Proceed, got {other:?}"),
+    };
+    // Header in Submission.lean is:
+    // 1: import TargetStatement
+    // 2: open Real
+    // 3: (blank)
+    // 4: (blank from proof line 2)
+    // 5: theorem proof : statementProp := by (proof line 3)
+    // 6:   exact missing_lemma               (proof line 4)
+    assert_eq!(plan.submission_line_delta, -2);
+
+    let lean_stderr = "\
+/tmp/work/Submission.lean:6:8: error: unknown identifier 'missing_lemma'
+/tmp/work/Submission.lean:5:34: error: unsolved goals
+⊢ True
+/tmp/work/Check.lean:4:1: warning: unused variable
+";
+    let diags = parse_lean_diagnostics(lean_stderr, plan.submission_line_delta);
+    assert_eq!(diags.len(), 3);
+    assert_eq!(diags[0].file, "Submission.lean");
+    assert_eq!(diags[0].line, 4);
+    assert_eq!(diags[0].column, 8);
+    assert_eq!(diags[0].severity, "error");
+    assert_eq!(diags[0].message, "unknown identifier 'missing_lemma'");
+
+    assert_eq!(diags[1].line, 3);
+    assert!(diags[1].message.contains("unsolved goals"));
+    assert!(diags[1].message.contains("⊢ True"));
+
+    // Non-Submission files are NOT line-shifted.
+    assert_eq!(diags[2].file, "Check.lean");
+    assert_eq!(diags[2].line, 4);
+    assert_eq!(diags[2].severity, "warning");
+}
+
+#[test]
+fn inspect_lean4export_extracts_used_swarm_proofs_from_kernel_dag() {
+    let ndjson = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"SwarmProofs"}}
+{"in":5,"str":{"pre":4,"str":"Generated"}}
+{"in":6,"str":{"pre":5,"str":"LemmaB"}}
+{"in":7,"str":{"pre":6,"str":"proof"}}
+{"in":8,"str":{"pre":5,"str":"LemmaA"}}
+{"in":9,"str":{"pre":8,"str":"proof"}}
+{"in":10,"str":{"pre":0,"str":"Prop"}}
+{"ie":1,"sort":0}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":1,"value":1,"hints":{"opaque":null},"safety":"safe"}}
+{"thm":{"name":7,"levelParams":[],"type":1,"value":1}}
+{"thm":{"name":9,"levelParams":[],"type":1,"value":1}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":2}}
+"#;
+    let allowlist = vec!["propext".to_string()];
+    let ins = inspect_lean4export(ndjson, &allowlist).expect("valid export");
+    assert_eq!(
+        ins.used_swarm_proofs,
+        vec![
+            "SwarmProofs.Generated.LemmaA.proof".to_string(),
+            "SwarmProofs.Generated.LemmaB.proof".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn phase3_evaluate_con_checker_output_covers_all_verdict_branches_and_spoofs() {
+    // 1. Upstream con-leche --compare exit 0 with justified swarm_verify_guard -> Accepted:
+    let leche_ok = "\
+con-leche: accepted 142 declarations, 1 axioms justified by the solution /tmp/solution.ndjson (58912 declarations accepted) (--verified)
+con-leche: theorem swarm_verify_guard justified by the solution
+";
+    assert_eq!(
+        evaluate_con_checker_output("con-leche", Some(0), leche_ok, "", GUARD_THEOREM),
+        ConCheckerVerdict::Accepted {
+            declarations: 142,
+            justified_count: 1,
+        }
+    );
+
+    // 2. Upstream con-ron --compare exit 0 -> Accepted:
+    let ron_ok = "\
+con-ron: accepted 15 declarations, 1 axioms justified by the solution /tmp/sol.ndjson (1024 declarations accepted) (--verified)
+con-ron: theorem swarm_verify_guard justified by the solution
+";
+    assert_eq!(
+        evaluate_con_checker_output("con-ron", Some(0), ron_ok, "", GUARD_THEOREM),
+        ConCheckerVerdict::Accepted {
+            declarations: 15,
+            justified_count: 1,
+        }
+    );
+
+    // 3. Exit 0 missing `swarm_verify_guard` per-hole justified line -> Error (fail closed!):
+    let missing_guard = "\
+con-leche: accepted 142 declarations, 1 axioms justified by the solution /tmp/swarm_verify_guard.ndjson (58912 declarations accepted) (--verified)
+con-leche: theorem other_lemma justified by the solution
+";
+    assert!(
+        matches!(
+            evaluate_con_checker_output("con-leche", Some(0), missing_guard, "", GUARD_THEOREM),
+            ConCheckerVerdict::Error(msg) if msg.contains("swarm_verify_guard")
+        ),
+        "solution path containing guard name must NEVER satisfy per-hole justification"
+    );
+
+    // 4. Exit 0 with substring-only symbol name (`fake_swarm_verify_guard`) -> Error:
+    let substr_guard = "\
+con-leche: accepted 10 declarations, 1 axioms justified by the solution /tmp/sol.ndjson
+con-leche: theorem fake_swarm_verify_guard justified by the solution
+";
+    assert!(matches!(
+        evaluate_con_checker_output("con-leche", Some(0), substr_guard, "", GUARD_THEOREM),
+        ConCheckerVerdict::Error(_)
+    ));
+
+    // 5. Exit 0 missing `accepted ... justified` summary -> Error:
+    assert!(matches!(
+        evaluate_con_checker_output(
+            "con-leche",
+            Some(0),
+            "con-leche: theorem swarm_verify_guard justified by the solution\n",
+            "",
+            GUARD_THEOREM
+        ),
+        ConCheckerVerdict::Error(_)
+    ));
+
+    // 6. Exit 1 -> Rejected:
+    assert!(matches!(
+        evaluate_con_checker_output(
+            "con-leche",
+            Some(1),
+            "",
+            "con-leche: theorem swarm_verify_guard: type mismatch",
+            GUARD_THEOREM
+        ),
+        ConCheckerVerdict::Rejected(msg) if msg.contains("type mismatch")
+    ));
+
+    // 7. Exit 2 -> Declined (e.g. con-ron 32-bit handle table overflow):
+    assert!(matches!(
+        evaluate_con_checker_output(
+            "con-ron",
+            Some(2),
+            "",
+            "con-ron: declined: arena handle table capacity exceeded",
+            GUARD_THEOREM
+        ),
+        ConCheckerVerdict::Declined(msg) if msg.contains("arena handle table")
+    ));
+
+    // 8. Exit 3 or signal (`None`) -> Error:
+    assert!(matches!(
+        evaluate_con_checker_output(
+            "con-ron",
+            Some(3),
+            "",
+            "con-ron: malformed JSON on line 42",
+            GUARD_THEOREM
+        ),
+        ConCheckerVerdict::Error(msg) if msg.contains("malformed JSON")
+    ));
+    assert!(matches!(
+        evaluate_con_checker_output("con-ron", None, "", "killed by SIGABRT", GUARD_THEOREM),
+        ConCheckerVerdict::Error(_)
+    ));
+}
+
+#[test]
+fn phase0_rejects_duplicate_expr_level_and_decl_names_globally() {
+    let allow = allowlist();
+
+    // 1. Duplicate non-tracked `"ie"` record (two `"ie": 7` records) MUST be rejected:
+    let dup_ie = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"ie":7,"sort":0}
+{"ie":7,"sort":0}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_ie = inspect_lean4export(dup_ie, &allow)
+        .expect_err("duplicate non-tracked ie=7 must be rejected");
+    assert!(
+        err_ie.contains("duplicate lean4export expr index 7"),
+        "{err_ie}"
+    );
+
+    // 2. Duplicate `"il"` level index MUST be rejected (including overriding implicit level 0):
+    let dup_il = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"il":1,"succ":0}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_il = inspect_lean4export(dup_il, &allow).expect_err("duplicate il=1 must be rejected");
+    assert!(
+        err_il.contains("duplicate lean4export level index 1"),
+        "{err_il}"
+    );
+
+    // 3. Duplicate non-guard declaration name (two `"thm"` records named `"helper"`) MUST be rejected:
+    let dup_thm = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"helper"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":4,"levelParams":[],"type":0,"value":0}}
+{"thm":{"name":4,"levelParams":[],"type":0,"value":0}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_thm =
+        inspect_lean4export(dup_thm, &allow).expect_err("duplicate thm helper must be rejected");
+    assert!(
+        err_thm.contains("duplicate lean4export declaration `helper`"),
+        "{err_thm}"
+    );
+
+    // 4. Cross-kind duplicate (`def` + `thm` sharing name `"helper"` via distinct `"in"` indices) MUST be rejected:
+    let dup_cross_kind = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"helper"}}
+{"in":5,"str":{"pre":0,"str":"helper"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"def":{"name":4,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":5,"levelParams":[],"type":0,"value":0}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_cross = inspect_lean4export(dup_cross_kind, &allow)
+        .expect_err("cross-kind duplicate helper must be rejected");
+    assert!(
+        err_cross.contains("duplicate lean4export declaration `helper`"),
+        "{err_cross}"
+    );
+
+    // 5. Duplicate inductive declaration colliding with an earlier `def` MUST be rejected:
+    let dup_inductive = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"Foo"}}
+{"in":5,"str":{"pre":4,"str":"mk"}}
+{"in":6,"str":{"pre":4,"str":"rec"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"def":{"name":5,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"inductive":{"types":[{"name":4}],"ctors":[{"name":5}],"recs":[{"name":6}]}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_ind = inspect_lean4export(dup_inductive, &allow)
+        .expect_err("inductive ctor colliding with def must be rejected");
+    assert!(
+        err_ind.contains("duplicate lean4export declaration `Foo.mk`"),
+        "{err_ind}"
+    );
+
+    // 6. Legitimate inductive with distinct `types`/`ctors`/`recs` (`Foo`, `Foo.mk`, `Foo.rec`) PASSES:
+    let valid_inductive = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"Foo"}}
+{"in":5,"str":{"pre":4,"str":"mk"}}
+{"in":6,"str":{"pre":4,"str":"rec"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"inductive":{"types":[{"name":4}],"ctors":[{"name":5}],"recs":[{"name":6}]}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let ins_ok = inspect_lean4export(valid_inductive, &allow)
+        .expect("distinct inductive type/ctor/rec names must pass");
+    assert_eq!(ins_ok.declaration_count, 5);
+}
