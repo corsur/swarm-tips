@@ -171,6 +171,16 @@ for (const src of sources) {
           throw new Error(`Duplicate operationId across services: ${op.operationId}`);
         }
         seenOperationIds.add(op.operationId);
+        for (const param of [...(item.parameters ?? []), ...(op.parameters ?? [])]) {
+          if (param?.in === "path") {
+            const placeholder = `{${param.name}}`;
+            if (!pathKey.includes(placeholder)) {
+              throw new Error(
+                `Phantom OpenAPI path parameter '${param.name}' on ${method.toUpperCase()} ${pathKey} (${src.serverUrl}): path template does not contain ${placeholder}. Add #[into_params(parameter_in = Query)] on the Rust query struct.`
+              );
+            }
+          }
+        }
         op.servers = [
           {
             url: src.serverUrl,

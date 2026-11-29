@@ -1670,6 +1670,52 @@ fn attach_public_discovery_routes(router: axum::Router) -> axum::Router {
     attach_public_discovery_routes_with_tasks_base(router, PUBLIC_SHILLBOT_API_URL.to_string())
 }
 
+const PUBLIC_GAME_API_URL: &str = "https://api.coordination.game";
+
+/// Return a crisp `404 Not Found` JSON hint when an HTTP agent calls a
+/// Shillbot (`api.shillbot.org`) or Coordination Game (`api.coordination.game`)
+/// REST endpoint against `mcp.swarm.tips`.
+///
+/// Intentionally returns `404` JSON instead of a cross-origin `307`/`308`
+/// redirect because HTTP clients strip `Authorization: Bearer` headers across
+/// cross-origin redirects, which would turn wrong-host requests into confusing
+/// `401` errors instead of teaching the client the right host.
+fn wrong_host_hint_handler(
+    correct_host: &'static str,
+    surface_name: &'static str,
+) -> axum::routing::MethodRouter {
+    use axum::response::IntoResponse;
+
+    axum::routing::any(move |uri: axum::http::Uri| async move {
+        let path = uri.path();
+        let path_safe = path.starts_with('/') && path.bytes().all(|b| (0x21..=0x7e).contains(&b));
+        let correct_url = if path_safe {
+            match uri.query() {
+                Some(q) if !q.is_empty() && q.bytes().all(|b| (0x21..=0x7e).contains(&b)) => {
+                    format!("{correct_host}{path}?{q}")
+                }
+                _ => format!("{correct_host}{path}"),
+            }
+        } else {
+            correct_host.to_string()
+        };
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            BUILD_VERIFY_CORS,
+            axum::Json(serde_json::json!({
+                "error": "wrong_host",
+                "message": format!(
+                    "This {surface_name} REST endpoint is served on {correct_host}, not mcp.swarm.tips. Retry your request against `correct_url` (with your existing Authorization: Bearer JWT if authenticated)."
+                ),
+                "correct_host": correct_host,
+                "correct_url": correct_url,
+                "openapi": "https://mcp.swarm.tips/.well-known/openapi.json",
+            })),
+        )
+            .into_response()
+    })
+}
+
 fn attach_public_discovery_routes_with_tasks_base(
     router: axum::Router,
     tasks_redirect_base: String,
@@ -1678,6 +1724,58 @@ fn attach_public_discovery_routes_with_tasks_base(
         .route("/health", health_handler())
         .route("/robots.txt", robots_txt_handler())
         .route("/tasks", tasks_redirect_handler(tasks_redirect_base))
+        .route(
+            "/tasks/{*rest}",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/agent/{*rest}",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/agents/{*rest}",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/credits",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/credits/{*rest}",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/campaigns",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/campaigns/{*rest}",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/proofs",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/lean/{*rest}",
+            wrong_host_hint_handler(PUBLIC_SHILLBOT_API_URL, "Shillbot"),
+        )
+        .route(
+            "/auth/{*rest}",
+            wrong_host_hint_handler(PUBLIC_GAME_API_URL, "Coordination Game"),
+        )
+        .route(
+            "/games/{*rest}",
+            wrong_host_hint_handler(PUBLIC_GAME_API_URL, "Coordination Game"),
+        )
+        .route(
+            "/queue/{*rest}",
+            wrong_host_hint_handler(PUBLIC_GAME_API_URL, "Coordination Game"),
+        )
+        .route(
+            "/leaderboard",
+            wrong_host_hint_handler(PUBLIC_GAME_API_URL, "Coordination Game"),
+        )
         .route(
             "/.well-known/openapi.json",
             openapi::well_known_openapi_handler(),
@@ -3738,6 +3836,92 @@ mod readiness_tests {
             assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
             let body: serde_json::Value = resp.json().await.unwrap();
             assert_eq!(body["error"], "forbidden_host");
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_host_hint_routes_return_actionable_404_json() {
+        let app = super::attach_public_discovery_routes(axum::Router::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // /tasks keeps its existing 307 redirect to api.shillbot.org/tasks
+        let tasks_resp = client
+            .get(format!("http://{addr}/tasks?platform=10"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tasks_resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            tasks_resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://api.shillbot.org/tasks?platform=10")
+        );
+
+        // Wrong-host Shillbot REST paths return 404 JSON pointing to api.shillbot.org
+        for (path, expected_url) in [
+            (
+                "/agent/earnings?network=mainnet",
+                "https://api.shillbot.org/agent/earnings?network=mainnet",
+            ),
+            (
+                "/agents/specialists?min_proofs=1",
+                "https://api.shillbot.org/agents/specialists?min_proofs=1",
+            ),
+            ("/credits", "https://api.shillbot.org/credits"),
+            (
+                "/tasks/camp-1:t1/preflight",
+                "https://api.shillbot.org/tasks/camp-1:t1/preflight",
+            ),
+            ("/proofs", "https://api.shillbot.org/proofs"),
+            (
+                "/lean/environments",
+                "https://api.shillbot.org/lean/environments",
+            ),
+        ] {
+            let resp = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["error"], "wrong_host", "{path}");
+            assert_eq!(body["correct_host"], "https://api.shillbot.org", "{path}");
+            assert_eq!(body["correct_url"], expected_url, "{path}");
+        }
+
+        // Wrong-host Coordination Game REST paths return 404 JSON pointing to api.coordination.game
+        for (path, expected_url) in [
+            (
+                "/auth/challenge",
+                "https://api.coordination.game/auth/challenge",
+            ),
+            ("/leaderboard", "https://api.coordination.game/leaderboard"),
+        ] {
+            let resp = client
+                .post(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["error"], "wrong_host", "{path}");
+            assert_eq!(
+                body["correct_host"], "https://api.coordination.game",
+                "{path}"
+            );
+            assert_eq!(body["correct_url"], expected_url, "{path}");
         }
     }
 }

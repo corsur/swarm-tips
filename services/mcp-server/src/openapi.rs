@@ -1018,6 +1018,43 @@ mod tests {
         for p in required_paths {
             assert!(paths.contains_key(p), "missing OpenAPI path: {p}");
         }
+
+        // Guard against utoipa IntoParams defaulting query structs to `in: "path"`.
+        for (label, doc) in [
+            ("mcp-server", &v),
+            (
+                "openapi.merged.json",
+                &serde_json::from_str::<serde_json::Value>(&openapi_json_string())
+                    .expect("embedded merged openapi parses"),
+            ),
+        ] {
+            let doc_paths = doc["paths"].as_object().expect("paths object");
+            for (path_key, item) in doc_paths {
+                let Some(item_obj) = item.as_object() else {
+                    continue;
+                };
+                for method in ["get", "post", "put", "patch", "delete", "options", "head"] {
+                    let Some(op) = item_obj.get(method) else {
+                        continue;
+                    };
+                    if let Some(params) = op.get("parameters").and_then(|p| p.as_array()) {
+                        for param in params {
+                            if param.get("in").and_then(|s| s.as_str()) == Some("path") {
+                                let name = param
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or_default();
+                                assert!(
+                                    path_key.contains(&format!("{{{name}}}")),
+                                    "{label}: phantom `in: path` parameter `{name}` on {} {path_key}",
+                                    method.to_uppercase()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
