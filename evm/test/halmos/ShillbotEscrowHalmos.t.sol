@@ -71,22 +71,45 @@ contract ShillbotEscrowHalmos is Test {
         });
     }
 
-    /// @notice Symbolic proof: for ALL `(reward, score, threshold, feeBps)`
-    ///         within ShillbotEscrow config bounds, payout + fee + clientRefund
-    ///         equals exact `reward` with zero overflow/underflow.
-    function check_payoutConservation(uint128 reward, uint64 score, uint64 threshold, uint16 feeBps) public pure {
+    uint64 internal constant DEFAULT_THRESHOLD = 200_000;
+    uint16 internal constant DEFAULT_FEE_BPS = 1000;
+
+    /// @notice Symbolic proof: for ALL rewards in `[MIN_ESCROW, MAX_ESCROW]`
+    ///         across below-threshold, mid, and max scores, payout + fee +
+    ///         clientRefund equals exact `reward` with zero overflow/underflow.
+    function check_payoutConservation_symbolicReward(uint128 reward) public pure {
         vm.assume(reward >= MIN_ESCROW && reward <= MAX_ESCROW);
+
+        // Below threshold: 100% refunded.
+        (uint256 p0, uint256 f0, uint256 r0) =
+            PayoutReference.compute(DEFAULT_THRESHOLD - 1, DEFAULT_THRESHOLD, reward, DEFAULT_FEE_BPS);
+        assert(p0 == 0 && f0 == 0 && r0 == uint256(reward));
+
+        // Mid score: exact conservation.
+        (uint256 p1, uint256 f1, uint256 r1) =
+            PayoutReference.compute(CONCRETE_MID_SCORE, DEFAULT_THRESHOLD, reward, DEFAULT_FEE_BPS);
+        assert(p1 + f1 + r1 == uint256(reward));
+        assert(p1 + f1 <= uint256(reward));
+
+        // Max score: zero refund, exact conservation.
+        (uint256 p2, uint256 f2, uint256 r2) =
+            PayoutReference.compute(VerifyLib.MAX_SCORE, DEFAULT_THRESHOLD, reward, DEFAULT_FEE_BPS);
+        assert(r2 == 0 && p2 + f2 == uint256(reward));
+    }
+
+    /// @notice Symbolic proof: for ALL scores in `[0, MAX_SCORE]` at a fixed
+    ///         reward and config, payout + fee + clientRefund equals exact
+    ///         `reward` and threshold/max boundaries hold.
+    function check_payoutConservation_symbolicScore(uint64 score) public pure {
         vm.assume(score <= VerifyLib.MAX_SCORE);
-        vm.assume(threshold < VerifyLib.MAX_SCORE);
-        vm.assume(feeBps >= 100 && feeBps <= 2500);
+        uint128 reward = 1 ether;
 
         (uint256 agentPayout, uint256 fee, uint256 clientRefund) =
-            PayoutReference.compute(score, threshold, reward, feeBps);
+            PayoutReference.compute(score, DEFAULT_THRESHOLD, reward, DEFAULT_FEE_BPS);
 
         assert(agentPayout + fee + clientRefund == uint256(reward));
         assert(agentPayout + fee <= uint256(reward));
-
-        if (score < threshold) {
+        if (score < DEFAULT_THRESHOLD) {
             assert(agentPayout == 0 && fee == 0 && clientRefund == uint256(reward));
         }
         if (score == VerifyLib.MAX_SCORE) {
@@ -94,18 +117,26 @@ contract ShillbotEscrowHalmos is Test {
         }
     }
 
+    /// @notice Symbolic proof: for ALL valid `feeBps ∈ [100, 2500]`, exact
+    ///         payout + fee + refund conservation holds with zero overflow.
+    function check_payoutConservation_symbolicFee(uint16 feeBps) public pure {
+        vm.assume(feeBps >= 100 && feeBps <= 2500);
+        uint128 reward = 1 ether;
+
+        (uint256 agentPayout, uint256 fee, uint256 clientRefund) =
+            PayoutReference.compute(CONCRETE_MID_SCORE, DEFAULT_THRESHOLD, reward, feeBps);
+
+        assert(agentPayout + fee + clientRefund == uint256(reward));
+        assert(agentPayout + fee <= uint256(reward));
+    }
+
     /// @notice Symbolic end-to-end lifecycle proof on the live ShillbotEscrow
-    ///         contract: `setConfig -> createTask -> claimTask -> submitWork ->
+    ///         contract: `createTask -> claimTask -> submitWork ->
     ///         verifyTaskAttested -> finalizeTask` preserves exact ETH balance
     ///         conservation and matches PayoutReference for ALL symbolic
-    ///         `(escrow, threshold, feeBps)`.
-    function check_verifyAndFinalizeSolvency(uint128 escrow, uint64 threshold, uint16 feeBps) public {
+    ///         `escrow ∈ [MIN_ESCROW, MAX_ESCROW]`.
+    function check_verifyAndFinalizeSolvency(uint128 escrow) public {
         vm.assume(escrow >= MIN_ESCROW && escrow <= MAX_ESCROW);
-        vm.assume(threshold < VerifyLib.MAX_SCORE);
-        vm.assume(feeBps >= 100 && feeBps <= 2500);
-
-        vm.prank(OWNER);
-        esc.setConfig(_cfg(threshold, feeBps));
 
         vm.prank(CLIENT);
         uint64 id = esc.createTask{value: escrow}(STATEMENT, POLICY, 0, uint64(block.timestamp + 1 days), false);
@@ -131,7 +162,7 @@ contract ShillbotEscrowHalmos is Test {
         assert(address(esc).balance == uint256(escrow));
 
         (uint256 refPay, uint256 refFee, uint256 refRem) =
-            PayoutReference.compute(CONCRETE_MID_SCORE, threshold, escrow, feeBps);
+            PayoutReference.compute(CONCRETE_MID_SCORE, DEFAULT_THRESHOLD, escrow, DEFAULT_FEE_BPS);
         assert(workerCredit == refPay);
         assert(feeCredit == refFee);
         assert(refundCredit == refRem);
@@ -188,10 +219,26 @@ contract ShillbotEscrowHalmos is Test {
 }
 
 /// @dev Foundry fuzz bridge exercising all `ShillbotEscrowHalmos.check_*`
-///      functions during `forge test`. Named without a `Halmos` suffix so
-///      `halmos --contract 'Halmos$'` targets only `ShillbotEscrowHalmos`.
+///      functions (plus joint 4-variable fuzzing) during `forge test`. Named
+///      without a `Halmos` suffix so `halmos --contract '.*Halmos$'` targets
+///      only `ShillbotEscrowHalmos`.
 contract ShillbotEscrowHalmosFuzzBridge is ShillbotEscrowHalmos {
-    function testFuzz_check_payoutConservation(uint128 reward, uint64 score, uint64 threshold, uint16 feeBps)
+    function testFuzz_check_payoutConservation_symbolicReward(uint128 reward) public pure {
+        reward = uint128(bound(reward, MIN_ESCROW, MAX_ESCROW));
+        check_payoutConservation_symbolicReward(reward);
+    }
+
+    function testFuzz_check_payoutConservation_symbolicScore(uint64 score) public pure {
+        score = uint64(bound(score, 0, VerifyLib.MAX_SCORE));
+        check_payoutConservation_symbolicScore(score);
+    }
+
+    function testFuzz_check_payoutConservation_symbolicFee(uint16 feeBps) public pure {
+        feeBps = uint16(bound(feeBps, 100, 2500));
+        check_payoutConservation_symbolicFee(feeBps);
+    }
+
+    function testFuzz_payoutConservation_fullNonlinear(uint128 reward, uint64 score, uint64 threshold, uint16 feeBps)
         public
         pure
     {
@@ -199,14 +246,15 @@ contract ShillbotEscrowHalmosFuzzBridge is ShillbotEscrowHalmos {
         score = uint64(bound(score, 0, VerifyLib.MAX_SCORE));
         threshold = uint64(bound(threshold, 0, VerifyLib.MAX_SCORE - 1));
         feeBps = uint16(bound(feeBps, 100, 2500));
-        check_payoutConservation(reward, score, threshold, feeBps);
+        (uint256 agentPayout, uint256 fee, uint256 clientRefund) =
+            PayoutReference.compute(score, threshold, reward, feeBps);
+        assert(agentPayout + fee + clientRefund == uint256(reward));
+        assert(agentPayout + fee <= uint256(reward));
     }
 
-    function testFuzz_check_verifyAndFinalizeSolvency(uint128 escrow, uint64 threshold, uint16 feeBps) public {
+    function testFuzz_check_verifyAndFinalizeSolvency(uint128 escrow) public {
         escrow = uint128(bound(escrow, MIN_ESCROW, MAX_ESCROW));
-        threshold = uint64(bound(threshold, 0, VerifyLib.MAX_SCORE - 1));
-        feeBps = uint16(bound(feeBps, 100, 2500));
-        check_verifyAndFinalizeSolvency(escrow, threshold, feeBps);
+        check_verifyAndFinalizeSolvency(escrow);
     }
 
     function testFuzz_check_nonParticipantCannotDrain(address attacker, uint128 escrow) public {

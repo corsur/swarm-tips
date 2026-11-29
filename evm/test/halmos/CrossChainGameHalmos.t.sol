@@ -26,6 +26,9 @@ contract CrossChainGameHalmos is Test {
     bytes32 internal constant CHAIN_TAG = keccak256("eip155:84532");
     bytes32 internal constant MATCH_ID = keccak256("halmos-xmatch-1");
     bytes32 internal constant R_MATCHUP = bytes32(uint256(0xE1));
+    // Precomputed sha256(abi.encodePacked(R_MATCHUP)) to avoid Halmos 0.3's Z3
+    // precompile bitvector-sort mismatch on EVM sha256 (0x02) during setUp().
+    bytes32 internal constant MATCHUP_COMMITMENT = 0x42c2c82b6b734f89bb7c81658621db603fa12a14587cb1c94b6e7d40f2b92159;
 
     uint128 internal constant DEFAULT_STAKE = 0.0025 ether;
     uint128 internal constant DEFAULT_TRANCHE = 0.004 ether;
@@ -93,7 +96,7 @@ contract CrossChainGameHalmos is Test {
         preCert = CertLib.MatchLiveCert({
             matchId: MATCH_ID,
             tournamentId: 1,
-            matchupCommitment: sha256(abi.encodePacked(R_MATCHUP)),
+            matchupCommitment: MATCHUP_COMMITMENT,
             legA: CertLib.Leg({
                 chainTag: keccak256("solana:devnet"),
                 contractId: bytes32(uint256(1)),
@@ -215,23 +218,15 @@ contract CrossChainGameHalmos is Test {
         }
     }
 
-    /// @notice Symbolic payoff conservation & payout ceiling proof across ALL
-    ///         9 outcome kinds, BOTH player seats, and ALL valid
-    ///         `(stake, tranche, splitBps)`: no unilateral winner can ever
-    ///         overdraw `stake + tranche`, every wei is strictly conserved, and
-    ///         every full loss routes 100% of stake to `toPoolReimburse`.
-    function check_unilateralWinnerCannotOverdraw(
+    /// @dev Shared pure payoff conservation & overdraw check used by both
+    ///      linearized Halmos symbolic proofs and full joint Foundry fuzzing.
+    function _verifyOutcomeConservation(
         uint128 stake,
         uint128 tranche,
         uint16 splitBps,
         uint8 outcomeKind,
         bool localIsP1
-    ) public pure {
-        vm.assume(stake >= 0.0001 ether && stake <= 100 ether);
-        vm.assume(uint256(tranche) <= uint256(stake) * 10);
-        vm.assume(splitBps >= 2000 && splitBps <= 8000);
-        vm.assume(outcomeKind <= 8);
-
+    ) internal pure {
         uint256 toPlayer;
         uint256 toTreasury;
         uint256 toPrize;
@@ -279,6 +274,33 @@ contract CrossChainGameHalmos is Test {
         assert(toPlayer <= totalIn);
     }
 
+    /// @notice Symbolic proof across ALL 9 outcome kinds, BOTH seats, and ALL
+    ///         symbolic `(stake, tranche)` at default `splitBps = 5000`: exact
+    ///         conservation and winner payout ceiling hold.
+    function check_unilateralWinnerCannotOverdraw_symbolicStake(
+        uint128 stake,
+        uint128 tranche,
+        uint8 outcomeKind,
+        bool localIsP1
+    ) public pure {
+        vm.assume(stake >= 0.0001 ether && stake <= 100 ether);
+        vm.assume(uint256(tranche) <= uint256(stake) * 10);
+        vm.assume(outcomeKind <= 8);
+        _verifyOutcomeConservation(stake, tranche, 5000, outcomeKind, localIsP1);
+    }
+
+    /// @notice Symbolic proof across ALL 9 outcome kinds, BOTH seats, and ALL
+    ///         valid `splitBps ∈ [2000, 8000]`: exact conservation and winner
+    ///         payout ceiling hold.
+    function check_unilateralWinnerCannotOverdraw_symbolicSplit(uint16 splitBps, uint8 outcomeKind, bool localIsP1)
+        public
+        pure
+    {
+        vm.assume(splitBps >= 2000 && splitBps <= 8000);
+        vm.assume(outcomeKind <= 8);
+        _verifyOutcomeConservation(1 ether, 1.6 ether, splitBps, outcomeKind, localIsP1);
+    }
+
     /// @notice Symbolic on-chain settlement proof on the live CrossChainGame
     ///         proxy across ALL valid `treasurySplitBps ∈ [2000, 8000]` and
     ///         symbolic pool float `extraPool`: exact ETH solvency holds and
@@ -316,8 +338,9 @@ contract CrossChainGameHalmos is Test {
 }
 
 /// @dev Foundry fuzz bridge exercising all `CrossChainGameHalmos.check_*`
-///      functions during `forge test`. Named without a `Halmos` suffix so
-///      `halmos --contract 'Halmos$'` targets only `CrossChainGameHalmos`.
+///      functions (plus full 5-variable joint fuzzing) during `forge test`.
+///      Named without a `Halmos` suffix so `halmos --contract '.*Halmos$'`
+///      targets only `CrossChainGameHalmos`.
 contract CrossChainGameHalmosFuzzBridge is CrossChainGameHalmos {
     function testFuzz_check_refundConservation(uint128 stakeCfg, uint128 poolFloat) public {
         stakeCfg = uint128(bound(stakeCfg, 0.0001 ether, 10 ether));
@@ -329,7 +352,29 @@ contract CrossChainGameHalmosFuzzBridge is CrossChainGameHalmos {
         check_doubleClaimImpossible(refundPath);
     }
 
-    function testFuzz_check_unilateralWinnerCannotOverdraw(
+    function testFuzz_check_unilateralWinnerCannotOverdraw_symbolicStake(
+        uint128 stake,
+        uint128 tranche,
+        uint8 outcomeKind,
+        bool localIsP1
+    ) public pure {
+        stake = uint128(bound(stake, 0.0001 ether, 100 ether));
+        tranche = uint128(bound(tranche, 0, uint256(stake) * 10));
+        outcomeKind = uint8(bound(outcomeKind, 0, 8));
+        check_unilateralWinnerCannotOverdraw_symbolicStake(stake, tranche, outcomeKind, localIsP1);
+    }
+
+    function testFuzz_check_unilateralWinnerCannotOverdraw_symbolicSplit(
+        uint16 splitBps,
+        uint8 outcomeKind,
+        bool localIsP1
+    ) public pure {
+        splitBps = uint16(bound(splitBps, 2000, 8000));
+        outcomeKind = uint8(bound(outcomeKind, 0, 8));
+        check_unilateralWinnerCannotOverdraw_symbolicSplit(splitBps, outcomeKind, localIsP1);
+    }
+
+    function testFuzz_unilateralWinnerCannotOverdraw_fullNonlinear(
         uint128 stake,
         uint128 tranche,
         uint16 splitBps,
@@ -340,7 +385,7 @@ contract CrossChainGameHalmosFuzzBridge is CrossChainGameHalmos {
         tranche = uint128(bound(tranche, 0, uint256(stake) * 10));
         splitBps = uint16(bound(splitBps, 2000, 8000));
         outcomeKind = uint8(bound(outcomeKind, 0, 8));
-        check_unilateralWinnerCannotOverdraw(stake, tranche, splitBps, outcomeKind, localIsP1);
+        _verifyOutcomeConservation(stake, tranche, splitBps, outcomeKind, localIsP1);
     }
 
     function testFuzz_check_settleSolvencyOnChain(uint16 splitBps, uint128 extraPool) public {
