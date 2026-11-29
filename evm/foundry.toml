@@ -18,6 +18,9 @@ fs_permissions = [{ access = "read", path = "../tests/fixtures" }]
 [profile.halmos]
 src = "src"
 test = "test/halmos"
+# Foundry's default dynamic_test_linking rewrites `new Contract(...)` into
+# `vm.deployCode(...)`, which Halmos does not support symbolically.
+dynamic_test_linking = false
 # CrossChainGame's MatchLiveCert calldata struct requires via-IR + Yul stack
 # allocation (`optimizer = false` hits solc stack-too-deep on CrossChainGame.sol),
 # so use minimal `optimizer_runs = 1` with `via_ir = true`.
