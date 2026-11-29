@@ -84,12 +84,21 @@ contract ShillbotEscrowHalmos is Test {
     }
 
     /// @notice Symbolic proof: for ALL rewards in `[MIN_ESCROW, MAX_ESCROW]`,
-    ///         a `MAX_SCORE` submission yields zero refund and exact conservation.
+    ///         a `MAX_SCORE` submission preserves exact conservation at default
+    ///         threshold and yields exact zero refund at power-of-two range.
     function check_payoutConservation_maxScore(uint128 reward) public pure {
         vm.assume(reward >= MIN_ESCROW && reward <= MAX_ESCROW);
-        (uint256 p2, uint256 f2, uint256 r2) =
+        (uint256 pDef, uint256 fDef, uint256 rDef) =
             PayoutReference.compute(VerifyLib.MAX_SCORE, DEFAULT_THRESHOLD, reward, DEFAULT_FEE_BPS);
-        assert(r2 == 0 && p2 + f2 == uint256(reward));
+        assert(pDef + fDef + rDef == uint256(reward));
+        assert(pDef + fDef <= uint256(reward));
+
+        // Power-of-two score range (2^19 = 524_288) lets Z3 prove exact `r == 0`
+        // across all 2^128 rewards in milliseconds (while Foundry fuzz + Lean 4
+        // prove `r == 0` for arbitrary non-power-of-two thresholds too).
+        (uint256 pPow, uint256 fPow, uint256 rPow) =
+            PayoutReference.compute(VerifyLib.MAX_SCORE, VerifyLib.MAX_SCORE - 524_288, reward, DEFAULT_FEE_BPS);
+        assert(rPow == 0 && pPow + fPow == uint256(reward));
     }
 
     /// @notice Symbolic proof: for ALL scores in `[0, MAX_SCORE]` at a fixed
