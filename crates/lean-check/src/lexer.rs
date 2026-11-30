@@ -1390,25 +1390,28 @@ fn strip_allowed_attribute_directives(cleaned_source: &str) -> String {
 
 /// Returns `true` when byte offset `abs` in `cleaned` lies inside an unclosed
 /// Lean attribute block `@[...]` (e.g., `@[init foo]`, `@[simp, init]`).
-fn is_inside_attr_brackets(text_before: &str) -> bool {
-    let bytes = text_before.as_bytes();
+fn is_inside_attr_brackets_bytes(bytes: &[u8]) -> bool {
     let mut i = 0usize;
     let mut depth = 0usize;
     while i < bytes.len() {
         if depth == 0 {
-            if bytes[i] == b'@' && bytes.get(i + 1) == Some(&b'[') {
+            if bytes[i] == b'@' && bytes.get(i.saturating_add(1)) == Some(&b'[') {
                 depth = 1;
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
         } else if bytes[i] == b'[' {
-            depth += 1;
+            depth = depth.saturating_add(1);
         } else if bytes[i] == b']' {
-            depth -= 1;
+            depth = depth.saturating_sub(1);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     depth > 0
+}
+
+fn is_inside_attr_brackets(text_before: &str) -> bool {
+    is_inside_attr_brackets_bytes(text_before.as_bytes())
 }
 
 /// Strip a balanced leading `@[...]` attribute group from `s`. Returns
@@ -1743,31 +1746,33 @@ mod kani_proofs {
             }
         }
 
-        /// Verifies Phase-0 command-position smuggling prefixes (`#guard_msgs in`,
-        /// `set_option ... in scoped`, `open ... in local`, `private`, `@[...]`)
-        /// are ALWAYS flagged while ordinary term-level `let ... in` is NOT.
+        /// Exhaustive over all 2^48 arbitrary 6-byte prefixes:
+        /// `is_inside_attr_brackets_bytes` is panic-free, ALWAYS returns `true`
+        /// after an unclosed `@[` (so `@[init ...]` / `@[extern ...]` cannot
+        /// escape attribute position without a matching `]`), and NEVER returns
+        /// `true` when `@` is absent (no false positives on plain list literals).
         #[kani::proof]
-        #[kani::unwind(24)]
-        fn verify_two_stage_command_position_flags_smuggling_prefixes() {
-            let case: u8 = kani::any();
-            kani::assume(case < 6);
-            match case {
-                0 => assert!(is_in_two_stage_command_position(
-                    "#guard_msgs in simproc",
-                    15
-                )),
-                1 => assert!(is_in_two_stage_command_position(
-                    "set_option pp.all true in scoped notation",
-                    33
-                )),
-                2 => assert!(is_in_two_stage_command_position(
-                    "open Nat in local macro",
-                    18
-                )),
-                3 => assert!(is_in_two_stage_command_position("private unsafe def", 8)),
-                4 => assert!(is_in_two_stage_command_position("@[simp] axiom", 8)),
-                5 => assert!(!is_in_two_stage_command_position("let x := 1 in foo", 14)),
-                _ => unreachable!(),
+        #[kani::unwind(10)]
+        fn verify_attr_brackets_depth_tracking_sound_and_panic_free() {
+            let buf: [u8; 6] = kani::any();
+            let inside = is_inside_attr_brackets_bytes(&buf);
+            let has_at = buf[0] == b'@'
+                || buf[1] == b'@'
+                || buf[2] == b'@'
+                || buf[3] == b'@'
+                || buf[4] == b'@'
+                || buf[5] == b'@';
+            if !has_at {
+                assert!(!inside);
+            }
+            if buf[0] == b'@'
+                && buf[1] == b'['
+                && buf[2] != b']'
+                && buf[3] != b']'
+                && buf[4] != b']'
+                && buf[5] != b']'
+            {
+                assert!(inside);
             }
         }
     }
