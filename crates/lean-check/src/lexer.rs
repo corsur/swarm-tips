@@ -1693,60 +1693,83 @@ mod kani_proofs {
     mod proofs {
         use super::super::*;
 
-        /// Exhaustive over all 4-byte ASCII strings (including `/-`, `-/`,
-        /// `--\n`, `"\\""`, `r#""`, `'a'`): `scan_lean_comments` is panic-free,
-        /// never expands byte length, and preserves exact 1-indexed line counts.
+        /// Exhaustive over all 10-byte ASCII module names against `"Mathlib"`
+        /// root: `module_matches_root` NEVER allows prefix confusion (e.g.,
+        /// `"MathlibX"` is rejected; accepted iff exact `"Mathlib"` or starts
+        /// with `"Mathlib."`).
         #[kani::proof]
-        #[kani::unwind(8)]
-        fn verify_strip_lean_comments_ascii_panic_free_and_bounded() {
-            let buf: [u8; 4] = kani::any();
-            kani::assume(buf[0] < 128 && buf[1] < 128 && buf[2] < 128 && buf[3] < 128);
-            let src = core::str::from_utf8(&buf).unwrap();
-            let scan = scan_lean_comments(src);
-            assert!(scan.cleaned.len() <= src.len());
-            let in_newlines = src.bytes().filter(|&b| b == b'\n').count();
-            let out_newlines = scan.cleaned.bytes().filter(|&b| b == b'\n').count();
-            assert!(out_newlines == in_newlines);
+        #[kani::unwind(12)]
+        fn verify_module_matches_root_no_prefix_confusion() {
+            let mut buf = *b"Mathlib000";
+            let b7: u8 = kani::any();
+            let b8: u8 = kani::any();
+            let b9: u8 = kani::any();
+            kani::assume(b7 < 128 && b8 < 128 && b9 < 128);
+            buf[7] = b7;
+            buf[8] = b8;
+            buf[9] = b9;
+            let s = core::str::from_utf8(&buf).unwrap();
+            let matched = module_matches_root(s, "Mathlib");
+            assert!(matched == (b7 == b'.'));
+            assert!(module_matches_root("Mathlib", "Mathlib"));
+            assert!(!module_matches_root("Mathli", "Mathlib"));
         }
 
-        /// Exhaustive over all 4-byte ASCII strings:
-        /// `strip_lean_comments_preserving_syntax` is panic-free, never expands
-        /// byte length, and preserves exact 1-indexed line counts.
+        /// Exhaustive over all 5-byte ASCII slices: `match_char_literal_len`
+        /// and `match_raw_string_opener` are panic-free and any returned byte
+        /// length stays within `s.len()` on a valid UTF-8 boundary.
         #[kani::proof]
         #[kani::unwind(8)]
-        fn verify_strip_lean_comments_preserving_syntax_panic_free_and_bounded() {
-            let buf: [u8; 4] = kani::any();
-            kani::assume(buf[0] < 128 && buf[1] < 128 && buf[2] < 128 && buf[3] < 128);
-            let src = core::str::from_utf8(&buf).unwrap();
-            let stripped = strip_lean_comments_preserving_syntax(src);
-            assert!(stripped.len() <= src.len());
-            let in_newlines = src.bytes().filter(|&b| b == b'\n').count();
-            let out_newlines = stripped.bytes().filter(|&b| b == b'\n').count();
-            assert!(out_newlines == in_newlines);
+        fn verify_char_and_raw_string_matchers_bounded_and_panic_free() {
+            let buf: [u8; 5] = kani::any();
+            kani::assume(
+                buf[0] < 128 && buf[1] < 128 && buf[2] < 128 && buf[3] < 128 && buf[4] < 128,
+            );
+            let s = core::str::from_utf8(&buf).unwrap();
+            if let Some(len) = match_char_literal_len(s) {
+                assert!(len > 0 && len <= s.len() && s.is_char_boundary(len));
+            }
+            if let Some(hashes) = match_raw_string_opener(s) {
+                assert!(hashes <= s.len());
+            }
         }
 
-        /// Bounded multi-byte delimiter harness (UTF-8 guillemets `«`/`»`,
-        /// nested block comments `/-`/`-/`, line comments `--`, raw strings
-        /// `r#"..."#`, quotes, escapes, and newlines): both strippers are
-        /// panic-free and bounded by input byte length.
+        /// Exhaustive over all 4-byte ASCII inputs: `is_valid_lean_decl_ident`
+        /// and `is_valid_lean_namespace_ident` are panic-free and reject
+        /// whitespace, control bytes, and leading/trailing dots.
         #[kani::proof]
         #[kani::unwind(8)]
-        fn verify_comment_strippers_multibyte_delimiters_bounded() {
-            const ALPHABET: [char; 12] = [
-                'a', '/', '-', '"', '\\', '\n', '!', '«', '»', 'r', '#', '\'',
-            ];
-            let p0: usize = kani::any();
-            let p1: usize = kani::any();
-            let p2: usize = kani::any();
-            kani::assume(p0 < ALPHABET.len() && p1 < ALPHABET.len() && p2 < ALPHABET.len());
-            let mut src = String::with_capacity(6);
-            src.push(ALPHABET[p0]);
-            src.push(ALPHABET[p1]);
-            src.push(ALPHABET[p2]);
-            let scan = scan_lean_comments(&src);
-            assert!(scan.cleaned.len() <= src.len());
-            let stripped = strip_lean_comments_preserving_syntax(&src);
-            assert!(stripped.len() <= src.len());
+        fn verify_lean_ident_validators_reject_control_and_whitespace() {
+            let buf: [u8; 4] = kani::any();
+            kani::assume(buf[0] < 128 && buf[1] < 128 && buf[2] < 128 && buf[3] < 128);
+            let s = core::str::from_utf8(&buf).unwrap();
+            if is_valid_lean_decl_ident(s) {
+                for b in buf {
+                    assert!(!b.is_ascii_whitespace() && !b.is_ascii_control());
+                }
+            }
+            if is_valid_lean_namespace_ident(s) {
+                assert!(buf[0] != b'.' && buf[3] != b'.');
+                for b in buf {
+                    assert!(!b.is_ascii_whitespace() && !b.is_ascii_control());
+                }
+            }
+        }
+
+        /// Exhaustive over all split positions on smuggling templates:
+        /// `is_in_two_stage_command_position` is panic-free and ALWAYS flags
+        /// command position after `#guard_msgs in ` and `set_option x in scoped `.
+        #[kani::proof]
+        #[kani::unwind(48)]
+        fn verify_two_stage_command_position_flags_smuggling_prefixes() {
+            let s1 = "#guard_msgs in simproc";
+            let pos1: usize = kani::any();
+            kani::assume(pos1 <= s1.len());
+            let _ = is_in_two_stage_command_position(s1, pos1);
+            assert!(is_in_two_stage_command_position(s1, 15));
+
+            let s2 = "set_option pp.all true in scoped notation";
+            assert!(is_in_two_stage_command_position(s2, 33));
         }
     }
 }

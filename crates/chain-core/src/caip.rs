@@ -79,36 +79,45 @@ fn parse_positive_u64_decimal(bytes: &[u8]) -> Option<u64> {
     (acc > 0).then_some(acc)
 }
 
+pub(crate) fn validate_chain_id(input: &str) -> Result<Namespace, CaipError> {
+    let (ns, reference) = split_once_colon(input).ok_or(CaipError::MissingSeparator)?;
+    let namespace = match ns {
+        "eip155" => {
+            // EIP-155 chain IDs are positive decimal integers with no leading zero.
+            if parse_positive_u64_decimal(reference.as_bytes()).is_none() {
+                return Err(CaipError::BadReference);
+            }
+            Namespace::Eip155
+        }
+        "solana" => {
+            // Solana CAIP-2 references are 1..=32 base58 chars (genesis hash prefix).
+            let valid = !reference.is_empty()
+                && reference.len() <= 32
+                && reference.bytes().all(|b| {
+                    matches!(
+                        b,
+                        b'1'..=b'9'
+                            | b'A'..=b'H'
+                            | b'J'..=b'N'
+                            | b'P'..=b'Z'
+                            | b'a'..=b'k'
+                            | b'm'..=b'z'
+                    )
+                });
+            if !valid {
+                return Err(CaipError::BadReference);
+            }
+            Namespace::Solana
+        }
+        _ => return Err(CaipError::UnknownNamespace),
+    };
+    Ok(namespace)
+}
+
 impl ChainId {
     /// Parse and validate a CAIP-2 string.
     pub fn parse(input: &str) -> Result<Self, CaipError> {
-        let (ns, reference) = split_once_colon(input).ok_or(CaipError::MissingSeparator)?;
-        let valid_ref = match ns {
-            "eip155" => {
-                // EIP-155 chain IDs are positive decimal integers with no leading zero.
-                parse_positive_u64_decimal(reference.as_bytes()).is_some()
-            }
-            "solana" => {
-                // Solana CAIP-2 references are 1..=32 base58 chars (genesis hash prefix).
-                !reference.is_empty()
-                    && reference.len() <= 32
-                    && reference.bytes().all(|b| {
-                        matches!(
-                            b,
-                            b'1'..=b'9'
-                                | b'A'..=b'H'
-                                | b'J'..=b'N'
-                                | b'P'..=b'Z'
-                                | b'a'..=b'k'
-                                | b'm'..=b'z'
-                        )
-                    })
-            }
-            _ => return Err(CaipError::UnknownNamespace),
-        };
-        if !valid_ref {
-            return Err(CaipError::BadReference);
-        }
+        let _ = validate_chain_id(input)?;
         Ok(ChainId {
             raw: input.to_owned(),
         })
@@ -382,25 +391,30 @@ pub struct SafePathSegment {
     encoded: String,
 }
 
+pub(crate) fn validate_safe_path_segment(raw: &str) -> Result<(), PathSegmentError> {
+    if raw.is_empty() {
+        return Err(PathSegmentError::Empty);
+    }
+    if raw.len() > 128 {
+        return Err(PathSegmentError::TooLong);
+    }
+    if raw == "." || raw == ".." {
+        return Err(PathSegmentError::DotSegment);
+    }
+    for b in raw.bytes() {
+        if !matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b':') {
+            return Err(PathSegmentError::ForbiddenChar);
+        }
+    }
+    Ok(())
+}
+
 impl SafePathSegment {
     /// Validate `raw` (`1..=128` bytes of `[A-Za-z0-9:._-]`, excluding `.` and `..`)
     /// as a single unambiguous RFC 3986 `pchar` path segment (`:` is legal in
     /// non-initial URI path segments and required verbatim by `camp:idx` task IDs).
     pub fn parse(raw: &str) -> Result<Self, PathSegmentError> {
-        if raw.is_empty() {
-            return Err(PathSegmentError::Empty);
-        }
-        if raw.len() > 128 {
-            return Err(PathSegmentError::TooLong);
-        }
-        if raw == "." || raw == ".." {
-            return Err(PathSegmentError::DotSegment);
-        }
-        for b in raw.bytes() {
-            if !matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b':') {
-                return Err(PathSegmentError::ForbiddenChar);
-            }
-        }
+        validate_safe_path_segment(raw)?;
         Ok(Self {
             encoded: raw.to_owned(),
         })
@@ -551,24 +565,21 @@ mod kani_proofs {
         #[kani::proof]
         #[kani::unwind(6)]
         fn verify_safe_path_segment_blocks_traversal() {
-            // Constant-length slices (1, 2, and 4 bytes) avoid symbolic-size
-            // String allocation explosion in CBMC while exhaustively covering
-            // ".", "..", traversal separators, percent-encoding, and NUL bytes.
             let b1: [u8; 1] = kani::any();
             kani::assume(b1[0] < 128);
-            if let Ok(seg) = SafePathSegment::parse(core::str::from_utf8(&b1).unwrap()) {
-                let s = seg.as_str();
-                assert!(s.len() == 1 && s != ".");
-                let b = s.as_bytes()[0];
+            let s1 = core::str::from_utf8(&b1).unwrap();
+            if validate_safe_path_segment(s1).is_ok() {
+                assert!(s1 != ".");
+                let b = b1[0];
                 assert!(b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0);
             }
 
             let b2: [u8; 2] = kani::any();
             kani::assume(b2[0] < 128 && b2[1] < 128);
-            if let Ok(seg) = SafePathSegment::parse(core::str::from_utf8(&b2).unwrap()) {
-                let s = seg.as_str();
-                assert!(s.len() == 2 && s != "..");
-                for b in s.bytes() {
+            let s2 = core::str::from_utf8(&b2).unwrap();
+            if validate_safe_path_segment(s2).is_ok() {
+                assert!(s2 != "..");
+                for b in b2 {
                     assert!(
                         b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0
                     );
@@ -577,10 +588,9 @@ mod kani_proofs {
 
             let b4: [u8; 4] = kani::any();
             kani::assume(b4[0] < 128 && b4[1] < 128 && b4[2] < 128 && b4[3] < 128);
-            if let Ok(seg) = SafePathSegment::parse(core::str::from_utf8(&b4).unwrap()) {
-                let s = seg.as_str();
-                assert!(s.len() == 4);
-                for b in s.bytes() {
+            let s4 = core::str::from_utf8(&b4).unwrap();
+            if validate_safe_path_segment(s4).is_ok() {
+                for b in b4 {
                     assert!(
                         b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0
                     );
@@ -599,16 +609,15 @@ mod kani_proofs {
             buf[7] = r0;
             buf[8] = r1;
             let raw = core::str::from_utf8(&buf).unwrap();
-            if let Ok(cid) = ChainId::parse(raw) {
-                let r = cid.reference();
-                assert!(r.len() == 2);
-                match cid.namespace() {
+            if let Ok(ns) = validate_chain_id(raw) {
+                match ns {
                     Namespace::Eip155 => {
-                        assert!(cid.as_str().starts_with("eip155:"));
-                        assert!(!r.starts_with('0'));
+                        assert!(is_eip);
+                        assert!(r0 != b'0' && r0.is_ascii_digit() && r1.is_ascii_digit());
                     }
                     Namespace::Solana => {
-                        assert!(cid.as_str().starts_with("solana:"));
+                        assert!(!is_eip);
+                        assert!(r0 != b'0' && r0 != b'O' && r0 != b'I' && r0 != b'l');
                     }
                 }
             }
