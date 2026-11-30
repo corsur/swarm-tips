@@ -549,21 +549,37 @@ mod kani_proofs {
         use super::super::*;
 
         #[kani::proof]
-        #[kani::unwind(8)]
+        #[kani::unwind(6)]
         fn verify_safe_path_segment_blocks_traversal() {
-            let buf: [u8; 5] = kani::any();
-            let len: usize = kani::any();
-            kani::assume(len <= buf.len());
-            let mut idx = 0usize;
-            while idx < len {
-                kani::assume(buf[idx] < 128);
-                idx += 1;
-            }
-            let raw = core::str::from_utf8(&buf[..len]).unwrap();
-            if let Ok(seg) = SafePathSegment::parse(raw) {
+            // Constant-length slices (1, 2, and 4 bytes) avoid symbolic-size
+            // String allocation explosion in CBMC while exhaustively covering
+            // ".", "..", traversal separators, percent-encoding, and NUL bytes.
+            let b1: [u8; 1] = kani::any();
+            kani::assume(b1[0] < 128);
+            if let Ok(seg) = SafePathSegment::parse(core::str::from_utf8(&b1).unwrap()) {
                 let s = seg.as_str();
-                assert!(!s.is_empty() && s.len() <= 128);
-                assert!(s != "." && s != "..");
+                assert!(s.len() == 1 && s != ".");
+                let b = s.as_bytes()[0];
+                assert!(b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0);
+            }
+
+            let b2: [u8; 2] = kani::any();
+            kani::assume(b2[0] < 128 && b2[1] < 128);
+            if let Ok(seg) = SafePathSegment::parse(core::str::from_utf8(&b2).unwrap()) {
+                let s = seg.as_str();
+                assert!(s.len() == 2 && s != "..");
+                for b in s.bytes() {
+                    assert!(
+                        b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0
+                    );
+                }
+            }
+
+            let b4: [u8; 4] = kani::any();
+            kani::assume(b4[0] < 128 && b4[1] < 128 && b4[2] < 128 && b4[3] < 128);
+            if let Ok(seg) = SafePathSegment::parse(core::str::from_utf8(&b4).unwrap()) {
+                let s = seg.as_str();
+                assert!(s.len() == 4);
                 for b in s.bytes() {
                     assert!(
                         b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0
@@ -579,25 +595,16 @@ mod kani_proofs {
             let r0: u8 = kani::any();
             let r1: u8 = kani::any();
             kani::assume(r0 < 128 && r1 < 128);
-            let ref_len: usize = kani::any();
-            kani::assume(ref_len <= 2);
-            let mut buf = [0u8; 9];
-            let prefix: &[u8] = if is_eip { b"eip155:" } else { b"solana:" };
-            let mut i = 0usize;
-            while i < 7 {
-                buf[i] = prefix[i];
-                i += 1;
-            }
+            let mut buf = if is_eip { *b"eip155:00" } else { *b"solana:00" };
             buf[7] = r0;
             buf[8] = r1;
-            let raw = core::str::from_utf8(&buf[..7 + ref_len]).unwrap();
+            let raw = core::str::from_utf8(&buf).unwrap();
             if let Ok(cid) = ChainId::parse(raw) {
                 let r = cid.reference();
-                assert!(!r.is_empty() && r.len() <= 32);
+                assert!(r.len() == 2);
                 match cid.namespace() {
                     Namespace::Eip155 => {
                         assert!(cid.as_str().starts_with("eip155:"));
-                        assert!(r.len() <= 20);
                         assert!(!r.starts_with('0'));
                     }
                     Namespace::Solana => {

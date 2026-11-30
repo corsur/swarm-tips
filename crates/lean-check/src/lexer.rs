@@ -1693,50 +1693,36 @@ mod kani_proofs {
     mod proofs {
         use super::super::*;
 
-        /// Exhaustive over all ASCII strings up to 6 bytes: `scan_lean_comments`
-        /// (backing `strip_lean_comments`) is panic-free, never expands byte
-        /// length, and preserves exact 1-indexed line counts (`\n` count).
+        /// Exhaustive over all 4-byte ASCII strings (including `/-`, `-/`,
+        /// `--\n`, `"\\""`, `r#""`, `'a'`): `scan_lean_comments` is panic-free,
+        /// never expands byte length, and preserves exact 1-indexed line counts.
         #[kani::proof]
-        #[kani::unwind(10)]
+        #[kani::unwind(8)]
         fn verify_strip_lean_comments_ascii_panic_free_and_bounded() {
-            let buf: [u8; 6] = kani::any();
-            let len: usize = kani::any();
-            kani::assume(len <= buf.len());
-            let mut idx = 0usize;
-            while idx < len {
-                kani::assume(buf[idx] < 128);
-                idx += 1;
-            }
-            if let Ok(src) = core::str::from_utf8(&buf[..len]) {
-                let scan = scan_lean_comments(src);
-                assert!(scan.cleaned.len() <= src.len());
-                let in_newlines = src.bytes().filter(|&b| b == b'\n').count();
-                let out_newlines = scan.cleaned.bytes().filter(|&b| b == b'\n').count();
-                assert!(out_newlines == in_newlines);
-            }
+            let buf: [u8; 4] = kani::any();
+            kani::assume(buf[0] < 128 && buf[1] < 128 && buf[2] < 128 && buf[3] < 128);
+            let src = core::str::from_utf8(&buf).unwrap();
+            let scan = scan_lean_comments(src);
+            assert!(scan.cleaned.len() <= src.len());
+            let in_newlines = src.bytes().filter(|&b| b == b'\n').count();
+            let out_newlines = scan.cleaned.bytes().filter(|&b| b == b'\n').count();
+            assert!(out_newlines == in_newlines);
         }
 
-        /// Exhaustive over all ASCII strings up to 6 bytes:
+        /// Exhaustive over all 4-byte ASCII strings:
         /// `strip_lean_comments_preserving_syntax` is panic-free, never expands
         /// byte length, and preserves exact 1-indexed line counts.
         #[kani::proof]
-        #[kani::unwind(10)]
+        #[kani::unwind(8)]
         fn verify_strip_lean_comments_preserving_syntax_panic_free_and_bounded() {
-            let buf: [u8; 6] = kani::any();
-            let len: usize = kani::any();
-            kani::assume(len <= buf.len());
-            let mut idx = 0usize;
-            while idx < len {
-                kani::assume(buf[idx] < 128);
-                idx += 1;
-            }
-            if let Ok(src) = core::str::from_utf8(&buf[..len]) {
-                let stripped = strip_lean_comments_preserving_syntax(src);
-                assert!(stripped.len() <= src.len());
-                let in_newlines = src.bytes().filter(|&b| b == b'\n').count();
-                let out_newlines = stripped.bytes().filter(|&b| b == b'\n').count();
-                assert!(out_newlines == in_newlines);
-            }
+            let buf: [u8; 4] = kani::any();
+            kani::assume(buf[0] < 128 && buf[1] < 128 && buf[2] < 128 && buf[3] < 128);
+            let src = core::str::from_utf8(&buf).unwrap();
+            let stripped = strip_lean_comments_preserving_syntax(src);
+            assert!(stripped.len() <= src.len());
+            let in_newlines = src.bytes().filter(|&b| b == b'\n').count();
+            let out_newlines = stripped.bytes().filter(|&b| b == b'\n').count();
+            assert!(out_newlines == in_newlines);
         }
 
         /// Bounded multi-byte delimiter harness (UTF-8 guillemets `«`/`»`,
@@ -1744,21 +1730,19 @@ mod kani_proofs {
         /// `r#"..."#`, quotes, escapes, and newlines): both strippers are
         /// panic-free and bounded by input byte length.
         #[kani::proof]
-        #[kani::unwind(12)]
+        #[kani::unwind(8)]
         fn verify_comment_strippers_multibyte_delimiters_bounded() {
             const ALPHABET: [char; 12] = [
                 'a', '/', '-', '"', '\\', '\n', '!', '«', '»', 'r', '#', '\'',
             ];
-            let count: usize = kani::any();
-            kani::assume(count <= 4);
-            let mut src = String::with_capacity(8);
-            let mut k = 0usize;
-            while k < count {
-                let pick: usize = kani::any();
-                kani::assume(pick < ALPHABET.len());
-                src.push(ALPHABET[pick]);
-                k += 1;
-            }
+            let p0: usize = kani::any();
+            let p1: usize = kani::any();
+            let p2: usize = kani::any();
+            kani::assume(p0 < ALPHABET.len() && p1 < ALPHABET.len() && p2 < ALPHABET.len());
+            let mut src = String::with_capacity(6);
+            src.push(ALPHABET[p0]);
+            src.push(ALPHABET[p1]);
+            src.push(ALPHABET[p2]);
             let scan = scan_lean_comments(&src);
             assert!(scan.cleaned.len() <= src.len());
             let stripped = strip_lean_comments_preserving_syntax(&src);

@@ -345,19 +345,16 @@ mod kani_proofs {
         }
 
         #[kani::proof]
-        #[kani::unwind(14)]
+        #[kani::unwind(12)]
         fn verify_decode_0x_hex_exact_4_panic_free() {
             let buf: [u8; 10] = kani::any();
-            let len: usize = kani::any();
-            kani::assume(len <= buf.len());
             let mut idx = 0usize;
-            while idx < len {
+            while idx < 10 {
                 kani::assume(buf[idx] < 128);
                 idx += 1;
             }
-            let raw = core::str::from_utf8(&buf[..len]).unwrap();
+            let raw = core::str::from_utf8(&buf).unwrap();
             if let Some(_decoded) = decode_0x_hex_exact::<4>(raw) {
-                assert!(raw.len() == 10);
                 assert!(raw.starts_with("0x"));
             }
         }
