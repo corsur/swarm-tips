@@ -58,18 +58,35 @@ impl fmt::Display for CaipError {
     }
 }
 
+fn split_once_colon(s: &str) -> Option<(&str, &str)> {
+    let idx = s.as_bytes().iter().position(|&b| b == b':')?;
+    let next = idx.checked_add(1)?;
+    Some((&s[..idx], &s[next..]))
+}
+
+fn parse_positive_u64_decimal(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 20 || bytes[0] == b'0' {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let digit = b.checked_sub(b'0')?;
+        acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    (acc > 0).then_some(acc)
+}
+
 impl ChainId {
     /// Parse and validate a CAIP-2 string.
     pub fn parse(input: &str) -> Result<Self, CaipError> {
-        let (ns, reference) = input.split_once(':').ok_or(CaipError::MissingSeparator)?;
+        let (ns, reference) = split_once_colon(input).ok_or(CaipError::MissingSeparator)?;
         let valid_ref = match ns {
             "eip155" => {
                 // EIP-155 chain IDs are positive decimal integers with no leading zero.
-                !reference.is_empty()
-                    && reference.len() <= 20
-                    && !reference.starts_with('0')
-                    && reference.bytes().all(|b| b.is_ascii_digit())
-                    && reference.parse::<u64>().map(|v| v > 0).unwrap_or(false)
+                parse_positive_u64_decimal(reference.as_bytes()).is_some()
             }
             "solana" => {
                 // Solana CAIP-2 references are 1..=32 base58 chars (genesis hash prefix).
@@ -109,7 +126,7 @@ impl ChainId {
     /// The chain reference (the part after `:`), e.g. `84532`.
     pub fn reference(&self) -> &str {
         // Validated at construction; the separator exists.
-        self.raw.split_once(':').map(|(_, r)| r).unwrap_or("")
+        split_once_colon(&self.raw).map(|(_, r)| r).unwrap_or("")
     }
 
     pub fn as_str(&self) -> &str {
