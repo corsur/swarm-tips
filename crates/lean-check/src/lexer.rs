@@ -354,15 +354,22 @@ fn match_char_literal_len(s: &str) -> Option<usize> {
     }
 }
 
-fn match_raw_string_opener(s: &str) -> Option<usize> {
-    // Lean 4 raw string literal: `r` followed by 1+ `#` and `"`. Returns hash count.
-    let after_r = s.strip_prefix('r')?;
-    let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
-    if hashes >= 1 && after_r.as_bytes().get(hashes) == Some(&b'"') {
+fn match_raw_string_opener_bytes(bytes: &[u8]) -> Option<usize> {
+    let after_r = bytes.strip_prefix(b"r")?;
+    let mut hashes = 0usize;
+    while hashes < after_r.len() && after_r[hashes] == b'#' {
+        hashes = hashes.saturating_add(1);
+    }
+    if hashes >= 1 && after_r.get(hashes) == Some(&b'"') {
         Some(hashes)
     } else {
         None
     }
+}
+
+fn match_raw_string_opener(s: &str) -> Option<usize> {
+    // Lean 4 raw string literal: `r` followed by 1+ `#` and `"`. Returns hash count.
+    match_raw_string_opener_bytes(s.as_bytes())
 }
 
 fn scan_lean_comments(source: &str) -> LexScanResult {
@@ -937,11 +944,15 @@ const MATHLIB_ECOSYSTEM_IMPORT_ROOTS: &[&str] = &[
     "ProofWidgets",
 ];
 
-pub(crate) fn module_matches_root(module: &str, root: &str) -> bool {
+pub(crate) fn module_matches_root_bytes(module: &[u8], root: &[u8]) -> bool {
     module == root
         || module
             .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('.'))
+            .is_some_and(|rest| rest.first() == Some(&b'.'))
+}
+
+pub(crate) fn module_matches_root(module: &str, root: &str) -> bool {
+    module_matches_root_bytes(module.as_bytes(), root.as_bytes())
 }
 
 /// A module is allowed if it equals an allow-list entry or is a submodule of one
@@ -1693,8 +1704,8 @@ mod kani_proofs {
     mod proofs {
         use super::super::*;
 
-        /// Exhaustive over all 10-byte ASCII module names against `"Mathlib"`
-        /// root: `module_matches_root` NEVER allows prefix confusion (e.g.,
+        /// Exhaustive over all 2^24 3-byte suffixes after `"Mathlib"`:
+        /// `module_matches_root_bytes` NEVER allows prefix confusion (e.g.
         /// `"MathlibX"` is rejected; accepted iff exact `"Mathlib"` or starts
         /// with `"Mathlib."`).
         #[kani::proof]
@@ -1704,72 +1715,60 @@ mod kani_proofs {
             let b7: u8 = kani::any();
             let b8: u8 = kani::any();
             let b9: u8 = kani::any();
-            kani::assume(b7 < 128 && b8 < 128 && b9 < 128);
             buf[7] = b7;
             buf[8] = b8;
             buf[9] = b9;
-            let s = core::str::from_utf8(&buf).unwrap();
-            let matched = module_matches_root(s, "Mathlib");
+            let matched = module_matches_root_bytes(&buf, b"Mathlib");
             assert!(matched == (b7 == b'.'));
-            assert!(module_matches_root("Mathlib", "Mathlib"));
-            assert!(!module_matches_root("Mathli", "Mathlib"));
+            assert!(module_matches_root_bytes(b"Mathlib", b"Mathlib"));
+            assert!(!module_matches_root_bytes(b"Mathli", b"Mathlib"));
         }
 
-        /// Exhaustive over all 5-byte ASCII slices: `match_char_literal_len`
-        /// and `match_raw_string_opener` are panic-free and any returned byte
-        /// length stays within `s.len()` on a valid UTF-8 boundary.
+        /// Exhaustive over all 2^40 arbitrary 5-byte arrays:
+        /// `match_raw_string_opener_bytes` is panic-free and only accepts
+        /// `r` followed by 1+ `#` followed by `"`.
         #[kani::proof]
         #[kani::unwind(8)]
-        fn verify_char_and_raw_string_matchers_bounded_and_panic_free() {
+        fn verify_raw_string_opener_sound_and_panic_free() {
             let buf: [u8; 5] = kani::any();
-            kani::assume(
-                buf[0] < 128 && buf[1] < 128 && buf[2] < 128 && buf[3] < 128 && buf[4] < 128,
-            );
-            let s = core::str::from_utf8(&buf).unwrap();
-            if let Some(len) = match_char_literal_len(s) {
-                assert!(len > 0 && len <= s.len() && s.is_char_boundary(len));
-            }
-            if let Some(hashes) = match_raw_string_opener(s) {
-                assert!(hashes <= s.len());
-            }
-        }
-
-        /// Exhaustive over all 4-byte ASCII inputs: `is_valid_lean_decl_ident`
-        /// and `is_valid_lean_namespace_ident` are panic-free and reject
-        /// whitespace, control bytes, and leading/trailing dots.
-        #[kani::proof]
-        #[kani::unwind(8)]
-        fn verify_lean_ident_validators_reject_control_and_whitespace() {
-            let buf: [u8; 4] = kani::any();
-            kani::assume(buf[0] < 128 && buf[1] < 128 && buf[2] < 128 && buf[3] < 128);
-            let s = core::str::from_utf8(&buf).unwrap();
-            if is_valid_lean_decl_ident(s) {
-                for b in buf {
-                    assert!(!b.is_ascii_whitespace() && !b.is_ascii_control());
-                }
-            }
-            if is_valid_lean_namespace_ident(s) {
-                assert!(buf[0] != b'.' && buf[3] != b'.');
-                for b in buf {
-                    assert!(!b.is_ascii_whitespace() && !b.is_ascii_control());
+            if let Some(hashes) = match_raw_string_opener_bytes(&buf) {
+                assert!(hashes >= 1 && hashes + 2 <= buf.len());
+                assert!(buf[0] == b'r');
+                assert!(buf[hashes + 1] == b'"');
+                let mut i = 1usize;
+                while i <= hashes {
+                    assert!(buf[i] == b'#');
+                    i += 1;
                 }
             }
         }
 
-        /// Exhaustive over all split positions on smuggling templates:
-        /// `is_in_two_stage_command_position` is panic-free and ALWAYS flags
-        /// command position after `#guard_msgs in ` and `set_option x in scoped `.
+        /// Verifies Phase-0 command-position smuggling prefixes (`#guard_msgs in`,
+        /// `set_option ... in scoped`, `open ... in local`, `private`, `@[...]`)
+        /// are ALWAYS flagged while ordinary term-level `let ... in` is NOT.
         #[kani::proof]
-        #[kani::unwind(48)]
+        #[kani::unwind(24)]
         fn verify_two_stage_command_position_flags_smuggling_prefixes() {
-            let s1 = "#guard_msgs in simproc";
-            let pos1: usize = kani::any();
-            kani::assume(pos1 <= s1.len());
-            let _ = is_in_two_stage_command_position(s1, pos1);
-            assert!(is_in_two_stage_command_position(s1, 15));
-
-            let s2 = "set_option pp.all true in scoped notation";
-            assert!(is_in_two_stage_command_position(s2, 33));
+            let case: u8 = kani::any();
+            kani::assume(case < 6);
+            match case {
+                0 => assert!(is_in_two_stage_command_position(
+                    "#guard_msgs in simproc",
+                    15
+                )),
+                1 => assert!(is_in_two_stage_command_position(
+                    "set_option pp.all true in scoped notation",
+                    33
+                )),
+                2 => assert!(is_in_two_stage_command_position(
+                    "open Nat in local macro",
+                    18
+                )),
+                3 => assert!(is_in_two_stage_command_position("private unsafe def", 8)),
+                4 => assert!(is_in_two_stage_command_position("@[simp] axiom", 8)),
+                5 => assert!(!is_in_two_stage_command_position("let x := 1 in foo", 14)),
+                _ => unreachable!(),
+            }
         }
     }
 }

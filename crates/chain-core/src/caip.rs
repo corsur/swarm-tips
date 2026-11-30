@@ -58,10 +58,16 @@ impl fmt::Display for CaipError {
     }
 }
 
-fn split_once_colon(s: &str) -> Option<(&str, &str)> {
-    let idx = s.as_bytes().iter().position(|&b| b == b':')?;
-    let next = idx.checked_add(1)?;
-    Some((&s[..idx], &s[next..]))
+fn split_once_colon_bytes(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let next = i.checked_add(1)?;
+            return Some((&bytes[..i], &bytes[next..]));
+        }
+        i = i.saturating_add(1);
+    }
+    None
 }
 
 fn parse_positive_u64_decimal(bytes: &[u8]) -> Option<u64> {
@@ -79,21 +85,21 @@ fn parse_positive_u64_decimal(bytes: &[u8]) -> Option<u64> {
     (acc > 0).then_some(acc)
 }
 
-pub(crate) fn validate_chain_id(input: &str) -> Result<Namespace, CaipError> {
-    let (ns, reference) = split_once_colon(input).ok_or(CaipError::MissingSeparator)?;
+pub(crate) fn validate_chain_id_bytes(input: &[u8]) -> Result<Namespace, CaipError> {
+    let (ns, reference) = split_once_colon_bytes(input).ok_or(CaipError::MissingSeparator)?;
     let namespace = match ns {
-        "eip155" => {
+        b"eip155" => {
             // EIP-155 chain IDs are positive decimal integers with no leading zero.
-            if parse_positive_u64_decimal(reference.as_bytes()).is_none() {
+            if parse_positive_u64_decimal(reference).is_none() {
                 return Err(CaipError::BadReference);
             }
             Namespace::Eip155
         }
-        "solana" => {
+        b"solana" => {
             // Solana CAIP-2 references are 1..=32 base58 chars (genesis hash prefix).
             let valid = !reference.is_empty()
                 && reference.len() <= 32
-                && reference.bytes().all(|b| {
+                && reference.iter().all(|&b| {
                     matches!(
                         b,
                         b'1'..=b'9'
@@ -117,7 +123,7 @@ pub(crate) fn validate_chain_id(input: &str) -> Result<Namespace, CaipError> {
 impl ChainId {
     /// Parse and validate a CAIP-2 string.
     pub fn parse(input: &str) -> Result<Self, CaipError> {
-        let _ = validate_chain_id(input)?;
+        let _ = validate_chain_id_bytes(input.as_bytes())?;
         Ok(ChainId {
             raw: input.to_owned(),
         })
@@ -135,7 +141,7 @@ impl ChainId {
     /// The chain reference (the part after `:`), e.g. `84532`.
     pub fn reference(&self) -> &str {
         // Validated at construction; the separator exists.
-        split_once_colon(&self.raw).map(|(_, r)| r).unwrap_or("")
+        self.raw.split_once(':').map(|(_, r)| r).unwrap_or("")
     }
 
     pub fn as_str(&self) -> &str {
@@ -391,17 +397,17 @@ pub struct SafePathSegment {
     encoded: String,
 }
 
-pub(crate) fn validate_safe_path_segment(raw: &str) -> Result<(), PathSegmentError> {
+pub(crate) fn validate_safe_path_segment_bytes(raw: &[u8]) -> Result<(), PathSegmentError> {
     if raw.is_empty() {
         return Err(PathSegmentError::Empty);
     }
     if raw.len() > 128 {
         return Err(PathSegmentError::TooLong);
     }
-    if raw == "." || raw == ".." {
+    if raw == b"." || raw == b".." {
         return Err(PathSegmentError::DotSegment);
     }
-    for b in raw.bytes() {
+    for &b in raw {
         if !matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b':') {
             return Err(PathSegmentError::ForbiddenChar);
         }
@@ -414,7 +420,7 @@ impl SafePathSegment {
     /// as a single unambiguous RFC 3986 `pchar` path segment (`:` is legal in
     /// non-initial URI path segments and required verbatim by `camp:idx` task IDs).
     pub fn parse(raw: &str) -> Result<Self, PathSegmentError> {
-        validate_safe_path_segment(raw)?;
+        validate_safe_path_segment_bytes(raw.as_bytes())?;
         Ok(Self {
             encoded: raw.to_owned(),
         })
@@ -566,19 +572,15 @@ mod kani_proofs {
         #[kani::unwind(6)]
         fn verify_safe_path_segment_blocks_traversal() {
             let b1: [u8; 1] = kani::any();
-            kani::assume(b1[0] < 128);
-            let s1 = core::str::from_utf8(&b1).unwrap();
-            if validate_safe_path_segment(s1).is_ok() {
-                assert!(s1 != ".");
+            if validate_safe_path_segment_bytes(&b1).is_ok() {
+                assert!(b1 != *b".");
                 let b = b1[0];
                 assert!(b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0);
             }
 
             let b2: [u8; 2] = kani::any();
-            kani::assume(b2[0] < 128 && b2[1] < 128);
-            let s2 = core::str::from_utf8(&b2).unwrap();
-            if validate_safe_path_segment(s2).is_ok() {
-                assert!(s2 != "..");
+            if validate_safe_path_segment_bytes(&b2).is_ok() {
+                assert!(b2 != *b"..");
                 for b in b2 {
                     assert!(
                         b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0
@@ -587,9 +589,7 @@ mod kani_proofs {
             }
 
             let b4: [u8; 4] = kani::any();
-            kani::assume(b4[0] < 128 && b4[1] < 128 && b4[2] < 128 && b4[3] < 128);
-            let s4 = core::str::from_utf8(&b4).unwrap();
-            if validate_safe_path_segment(s4).is_ok() {
+            if validate_safe_path_segment_bytes(&b4).is_ok() {
                 for b in b4 {
                     assert!(
                         b != b'/' && b != b'\\' && b != b'%' && b != b'?' && b != b'#' && b != 0
@@ -604,12 +604,10 @@ mod kani_proofs {
             let is_eip: bool = kani::any();
             let r0: u8 = kani::any();
             let r1: u8 = kani::any();
-            kani::assume(r0 < 128 && r1 < 128);
             let mut buf = if is_eip { *b"eip155:00" } else { *b"solana:00" };
             buf[7] = r0;
             buf[8] = r1;
-            let raw = core::str::from_utf8(&buf).unwrap();
-            if let Ok(ns) = validate_chain_id(raw) {
+            if let Ok(ns) = validate_chain_id_bytes(&buf) {
                 match ns {
                     Namespace::Eip155 => {
                         assert!(is_eip);

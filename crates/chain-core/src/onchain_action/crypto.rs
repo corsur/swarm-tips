@@ -126,11 +126,10 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn decode_hex_body_exact<const N: usize>(hex_body: &str) -> Option<[u8; N]> {
-    if hex_body.len() != N.checked_mul(2)? {
+fn decode_hex_body_exact_bytes<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    if bytes.len() != N.checked_mul(2)? {
         return None;
     }
-    let bytes = hex_body.as_bytes();
     let mut out = [0u8; N];
     let mut i = 0usize;
     while i < N {
@@ -142,10 +141,14 @@ fn decode_hex_body_exact<const N: usize>(hex_body: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+pub(crate) fn decode_0x_hex_exact_bytes<const N: usize>(input: &[u8]) -> Option<[u8; N]> {
+    let hex_body = input.strip_prefix(b"0x")?;
+    decode_hex_body_exact_bytes::<N>(hex_body)
+}
+
 /// Decode a `0x`-prefixed lowercase or mixed-case hex string of exact byte length `N`.
 pub fn decode_0x_hex_exact<const N: usize>(input: &str) -> Option<[u8; N]> {
-    let hex_body = input.strip_prefix("0x")?;
-    decode_hex_body_exact::<N>(hex_body)
+    decode_0x_hex_exact_bytes::<N>(input.as_bytes())
 }
 
 /// Decode a `0x`-prefixed hex string of `1..=MAX_BYTES` bytes.
@@ -316,10 +319,10 @@ pub fn decode_sig65(input: &str) -> Option<[u8; 65]> {
         .strip_prefix("0x")
         .or_else(|| input.strip_prefix("0X"))
     {
-        return decode_hex_body_exact::<65>(hex_body);
+        return decode_hex_body_exact_bytes::<65>(hex_body.as_bytes());
     }
     if input.len() == 130 {
-        return decode_hex_body_exact::<65>(input);
+        return decode_hex_body_exact_bytes::<65>(input.as_bytes());
     }
     decode_base64url_sig65(input)
 }
@@ -348,14 +351,8 @@ mod kani_proofs {
         #[kani::unwind(12)]
         fn verify_decode_0x_hex_exact_4_panic_free() {
             let buf: [u8; 10] = kani::any();
-            let mut idx = 0usize;
-            while idx < 10 {
-                kani::assume(buf[idx] < 128);
-                idx += 1;
-            }
-            let raw = core::str::from_utf8(&buf).unwrap();
-            if let Some(_decoded) = decode_0x_hex_exact::<4>(raw) {
-                assert!(raw.starts_with("0x"));
+            if let Some(_decoded) = decode_0x_hex_exact_bytes::<4>(&buf) {
+                assert!(buf[0] == b'0' && buf[1] == b'x');
             }
         }
     }
