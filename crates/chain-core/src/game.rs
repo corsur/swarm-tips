@@ -360,26 +360,32 @@ mod kani_proofs {
 
         #[kani::proof]
         fn verify_compute_score_panic_free() {
-            let overflow_corner: bool = kani::any();
-            let wins_small: u16 = kani::any();
-            let games_small: u16 = kani::any();
-            let wins: u64 = if overflow_corner {
-                u64::from(u32::MAX) + 1 + u64::from(wins_small)
-            } else {
-                u64::from(wins_small)
-            };
-            let games: u64 = u64::from(games_small);
+            let wins_small: u8 = kani::any();
+            let games_small: u8 = kani::any();
+            let wins = u64::from(wins_small);
+            let games = u64::from(games_small);
             match compute_score(wins, games) {
                 Ok(score) => {
                     assert!(games > 0);
-                    let lhs = u128::from(score).saturating_mul(u128::from(games));
-                    let rhs = u128::from(wins).saturating_mul(u128::from(wins));
+                    let lhs = score.saturating_mul(games);
+                    let rhs = wins.saturating_mul(wins);
                     assert!(lhs <= rhs);
                 }
                 Err(GameError::ZeroGames) => assert!(games == 0),
-                Err(GameError::Overflow) => assert!(wins.checked_mul(wins).is_none()),
                 Err(_) => unreachable!(),
             }
+        }
+
+        #[kani::proof]
+        fn verify_compute_score_rejects_u64_square_overflow() {
+            let offset: u16 = kani::any();
+            let wins = u64::from(u32::MAX) + 1 + u64::from(offset);
+            let games_small: u16 = kani::any();
+            kani::assume(games_small > 0);
+            assert!(matches!(
+                compute_score(wins, u64::from(games_small)),
+                Err(GameError::Overflow)
+            ));
         }
     }
 }

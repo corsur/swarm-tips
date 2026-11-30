@@ -33,8 +33,26 @@ env:
 
 jobs:
   kani:
+    name: Kani (${{ matrix.crate }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: protocol-math
+            cmd: |
+              cargo kani -p protocol-math --harness verify_route_and_recoup_conservation
+              cargo kani -p protocol-math --harness verify_mark_default_conservation
+              cargo kani -p protocol-math --tests --harness verify_bounded_
+          - crate: chain-core
+            cmd: cargo kani -p chain-core
+          - crate: safe-http-fetch
+            cmd: cargo kani -p safe-http-fetch --no-default-features
+          - crate: lean-check
+            cmd: cargo kani -p lean-check
+          - crate: eigentrust
+            cmd: cargo kani -p eigentrust
     steps:
       - name: Reclaim runner disk space
         run: |
@@ -55,7 +73,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: rust-kani
+          shared-key: rust-kani-${{ matrix.crate }}
 
       - name: Cache Kani toolchain and binary
         id: cache-kani
@@ -75,24 +93,8 @@ jobs:
       - name: Verify Kani version
         run: cargo kani --version
 
-      - name: Verify protocol-math (settlement & conservation proofs)
-        run: |
-          cargo kani -p protocol-math --harness verify_route_and_recoup_conservation
-          cargo kani -p protocol-math --harness verify_mark_default_conservation
-          cargo kani -p protocol-math --tests --harness verify_bounded_
-
-      - name: Verify chain-core (game math, CAIP, cert schema, hex parsers)
-        run: cargo kani -p chain-core
-
-      - name: Verify safe-http-fetch (exhaustive IPv4/IPv6 SSRF proofs)
-        # Pure SSRF IPv4/IPv6 classifier proofs do not need reqwest/native-tls.
-        run: cargo kani -p safe-http-fetch --no-default-features
-
-      - name: Verify lean-check (bounded comment/string stripper panic-freedom & bounds)
-        run: cargo kani -p lean-check
-
-      - name: Verify eigentrust (exhaustive alpha & finite edge-weight proofs)
-        run: cargo kani -p eigentrust
+      - name: Verify ${{ matrix.crate }}
+        run: ${{ matrix.cmd }}
 
       - name: Assert Cargo.lock remained untouched
         run: git diff --exit-code Cargo.lock
