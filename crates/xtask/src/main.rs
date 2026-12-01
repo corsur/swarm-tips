@@ -23,6 +23,7 @@ usage: cargo xtask <subcommand> [args...]
 
 Subcommands:
   extract-protocol-math-lean [--check]
+  check-protocol-math-wiring
   prepare-proof-promotion-audit [--package <dir>]
   check-proof-sources [--package <dir>]
   check-frozen-defs-append-only [--base-registry <path>] [--package <dir>]
@@ -82,6 +83,11 @@ fn dispatch(args: &[String]) -> Result<()> {
                 _ => bail!("{USAGE}"),
             };
             extract_protocol_math::run_extract_protocol_math_lean(&root, check_only)
+        }
+        "check-protocol-math-wiring" => {
+            ensure!(rest.is_empty(), "{USAGE}");
+            let root = workspace_root()?;
+            extract_protocol_math::run_check_protocol_math_wiring(&root)
         }
         "prepare-proof-promotion-audit" => {
             let pkg = parse_optional_package(rest)?;

@@ -1152,6 +1152,61 @@ pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Res
     Ok(())
 }
 
+/// Verify that all three live Solana Anchor programs (`shillbot`,
+/// `coordination-game`, `extension-credit`) depend on `crates/protocol-math`
+/// and directly invoke the mechanically extracted settlement functions
+/// (`compute_task_payout_v2`, `compute_xleg_split_v2`,
+/// `compute_route_and_recoup`, `compute_mark_default`), preventing shadow-crate
+/// drift between Lean-verified specs and deployed on-chain programs.
+pub fn run_check_protocol_math_wiring(repo_root: &Path) -> Result<()> {
+    let required_manifests = [
+        ("programs/shillbot/Cargo.toml", "protocol-math"),
+        ("programs/coordination-game/Cargo.toml", "protocol-math"),
+        ("programs/extension-credit/Cargo.toml", "protocol-math"),
+    ];
+    for (rel_path, needle) in required_manifests {
+        let path = repo_root.join(rel_path);
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        ensure!(
+            content.contains(needle),
+            "{rel_path} must depend on `{needle}` (no shadow-crate drift)"
+        );
+    }
+
+    let required_callsites = [
+        (
+            "programs/shillbot/src/scoring.rs",
+            "protocol_math::compute_task_payout_v2(",
+        ),
+        (
+            "programs/coordination-game/src/payoff.rs",
+            "protocol_math::compute_xleg_split_v2(",
+        ),
+        (
+            "programs/extension-credit/src/instructions/route_and_recoup.rs",
+            "protocol_math::compute_route_and_recoup(",
+        ),
+        (
+            "programs/extension-credit/src/instructions/mark_default.rs",
+            "protocol_math::compute_mark_default(",
+        ),
+    ];
+    for (rel_path, callsite) in required_callsites {
+        let path = repo_root.join(rel_path);
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        ensure!(
+            content.contains(callsite),
+            "{rel_path} must delegate directly to `{callsite}`"
+        );
+    }
+    println!(
+        "OK: shillbot, coordination-game, and extension-credit are wired directly to protocol-math"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

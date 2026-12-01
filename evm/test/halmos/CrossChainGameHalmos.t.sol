@@ -48,6 +48,10 @@ contract CrossChainGameHalmos is Test {
     CertLib.OutcomeCert internal preOutcomeHomogHalf;
     bytes[3] internal preLiveSigs;
     bytes[3] internal preOutcomeSigs;
+    CertLib.Checkpoint internal preCpLocalWin;
+    bytes[2] internal preCpLocalWinSigs;
+    CertLib.Checkpoint internal preCpLocalLose;
+    bytes[2] internal preCpLocalLoseSigs;
 
     function setUp() public {
         vm.warp(BASE_TS);
@@ -137,6 +141,36 @@ contract CrossChainGameHalmos is Test {
         });
         bytes32 ocDigest = CertLib.outcomeDigest(preOutcomeHomogHalf);
         preOutcomeSigs = [_sign(COUNTER_PK, ocDigest), _sign(LOCAL_PK, ocDigest), _sign(OPERATOR_PK, ocDigest)];
+
+        preCpLocalWin = CertLib.Checkpoint({
+            matchLiveDigest: liveDigest,
+            stepCount: 1,
+            p1Commit: keccak256("p1"),
+            p2Commit: bytes32(0),
+            p1Guess: 255,
+            p2Guess: 255,
+            firstCommitter: 1, // local is P1 => TIMEOUT_P1_WINS (WinAll)
+            matchupType: 255,
+            transcriptHash: keccak256("t1-win"),
+            rMatchup: bytes32(0)
+        });
+        bytes32 cpWinDigest = CertLib.checkpointDigest(preCpLocalWin);
+        preCpLocalWinSigs = [_sign(COUNTER_PK, cpWinDigest), _sign(LOCAL_PK, cpWinDigest)];
+
+        preCpLocalLose = CertLib.Checkpoint({
+            matchLiveDigest: liveDigest,
+            stepCount: 1,
+            p1Commit: bytes32(0),
+            p2Commit: keccak256("p2"),
+            p1Guess: 255,
+            p2Guess: 255,
+            firstCommitter: 2, // local is P1 => TIMEOUT_P2_WINS (LoseAll)
+            matchupType: 255,
+            transcriptHash: keccak256("t1-lose"),
+            rMatchup: bytes32(0)
+        });
+        bytes32 cpLoseDigest = CertLib.checkpointDigest(preCpLocalLose);
+        preCpLocalLoseSigs = [_sign(COUNTER_PK, cpLoseDigest), _sign(LOCAL_PK, cpLoseDigest)];
     }
 
     function _sign(uint256 pk, bytes32 d) internal pure returns (bytes memory) {
@@ -335,6 +369,48 @@ contract CrossChainGameHalmos is Test {
                     + game.withdrawable(TREASURY)
         );
     }
+
+    /// @notice Symbolic proof across EVERY timestamp `t` in the post-window
+    ///         cross-leg mirror range `(claimWindowEnd, timeoutOpensAt]`:
+    ///         a local `WinAll` claim ALWAYS reverts (`DeadlinePassed`), while a
+    ///         local `LoseAll` mirror claim SUCCEEDS, sets `lateMirrorClaim`,
+    ///         and preserves full ETH solvency when settled.
+    function check_lateMirrorSkewWindowEnforcesLoseAllOnly(uint32 skewOffset, bool tryLocalWin) public {
+        vm.prank(OWNER);
+        game.poolDeposit{value: 1 ether}();
+
+        vm.prank(PLAYER);
+        game.createMatch{value: DEFAULT_STAKE}(
+            MATCH_ID, localSession, counterSession, true, FUND_DEADLINE, MATCH_DEADLINE, preSignedCreateSig
+        );
+        game.lockTranche(preCert, preSignedLockSig);
+
+        (,,,,,,,,,,,, uint64 windowEnd,,,, uint64 timeoutOpensAt) = game.matches(MATCH_ID);
+        uint256 maxOffset = uint256(timeoutOpensAt) - uint256(windowEnd);
+        vm.assume(skewOffset >= 1 && uint256(skewOffset) <= maxOffset);
+
+        vm.warp(uint256(windowEnd) + uint256(skewOffset));
+        if (tryLocalWin) {
+            (bool ok,) = address(game)
+                .call(
+                    abi.encodeCall(CrossChainGame.openClaim, (preCert, preCpLocalWin, preLiveSigs, preCpLocalWinSigs))
+                );
+            assert(!ok);
+            assert(!game.lateMirrorClaim(MATCH_ID));
+        } else {
+            (bool ok,) = address(game)
+                .call(
+                    abi.encodeCall(CrossChainGame.openClaim, (preCert, preCpLocalLose, preLiveSigs, preCpLocalLoseSigs))
+                );
+            assert(ok);
+            assert(game.lateMirrorClaim(MATCH_ID));
+            (,,,,,,,,,,,, uint64 newEnd,,,,) = game.matches(MATCH_ID);
+            vm.warp(uint256(newEnd) + 1);
+            game.settleClaim(MATCH_ID);
+            assert(game.poolLocked() == 0);
+            assert(game.poolFree() == 1 ether + uint256(DEFAULT_STAKE));
+        }
+    }
 }
 
 /// @dev Foundry fuzz bridge exercising all `CrossChainGameHalmos.check_*`
@@ -392,5 +468,10 @@ contract CrossChainGameHalmosFuzzBridge is CrossChainGameHalmos {
         splitBps = uint16(bound(splitBps, 2000, 8000));
         extraPool = uint128(bound(extraPool, 0, 50 ether));
         check_settleSolvencyOnChain(splitBps, extraPool);
+    }
+
+    function testFuzz_check_lateMirrorSkewWindowEnforcesLoseAllOnly(uint32 skewOffset, bool tryLocalWin) public {
+        skewOffset = uint32(bound(skewOffset, 1, 6 * CLAIM_WINDOW + 2 * SKEW));
+        check_lateMirrorSkewWindowEnforcesLoseAllOnly(skewOffset, tryLocalWin);
     }
 }

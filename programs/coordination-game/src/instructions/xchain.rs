@@ -466,6 +466,23 @@ pub(crate) fn maybe_extend_claim_window(m: &mut XChainMatch, now: i64) -> Result
     Ok(())
 }
 
+/// Caps a `WinAll` outcome to `HomogBothCorrect` (`KeepStake`) when a match
+/// entered `Claiming` via the post-`claim_window_end` cross-leg mirror window.
+/// This guarantees a late-mirrored leg can never draw from operator float while
+/// still letting an honest player recover 100% of their stake if challenged
+/// with a stale losing checkpoint.
+pub(crate) fn cap_late_mirror_outcome(
+    is_late_mirror: bool,
+    outcome_kind: u8,
+    local_is_p1: bool,
+) -> u8 {
+    if is_late_mirror && crate::payoff::is_xleg_win_all(outcome_kind, local_is_p1) {
+        crate::payoff::XKIND_HOMOG_BOTH_CORRECT
+    } else {
+        outcome_kind
+    }
+}
+
 pub fn open_xclaim(
     ctx: Context<OpenXClaim>,
     cert: MatchLiveCertArg,
@@ -480,7 +497,19 @@ pub fn open_xclaim(
         CoordinationError::XInvalidStatus
     );
     let window_end = ctx.accounts.xmatch.claim_window_end;
-    require!(now <= window_end, CoordinationError::XDeadlinePassed);
+    let is_late_mirror = now > window_end;
+    if is_late_mirror {
+        let opens_at = compute_refund_timeout_opens_at(
+            ctx.accounts.xmatch.match_deadline,
+            ctx.accounts.pool.max_claim_window_secs,
+            ctx.accounts.pool.skew_margin_secs,
+            window_end,
+        )?;
+        require!(
+            i128::from(now) <= opens_at,
+            CoordinationError::XDeadlinePassed
+        );
+    }
 
     let live_digest = verify_match_live(
         &ctx.accounts.xmatch,
@@ -499,12 +528,23 @@ pub fn open_xclaim(
     // settle a fabricated matchup on this operator-less path.
     cp.verify_matchup_binding(&cert.matchup_commitment)?;
 
+    let claimed_outcome = cp.derive_claim_outcome();
     let m = &mut ctx.accounts.xmatch;
+    if is_late_mirror {
+        // Past the initial claim window, ONLY a local `LoseAll` forfeiture
+        // (exact mirror of a `WinAll` claim opened/superseded on the opposite
+        // chain under clock skew or relay delay) may enter `Claiming`.
+        require!(
+            crate::payoff::is_xleg_lose_all(claimed_outcome, m.is_p1()),
+            CoordinationError::XDeadlinePassed
+        );
+        m.set_late_mirror_claim();
+    }
     maybe_extend_claim_window(m, now)?;
     m.status = XChainStatus::Claiming;
     m.match_live_digest = live_digest;
     m.best_step_count = cp.step_count;
-    m.best_outcome_kind = cp.derive_claim_outcome();
+    m.best_outcome_kind = claimed_outcome;
     emit!(XClaimOpened {
         match_id: m.match_id,
         claimed_outcome: m.best_outcome_kind,
@@ -542,7 +582,11 @@ pub fn supersede_xclaim(
     let m = &mut ctx.accounts.xmatch;
     maybe_extend_claim_window(m, now)?;
     m.best_step_count = cp.step_count;
-    m.best_outcome_kind = cp.derive_claim_outcome();
+    m.best_outcome_kind = cap_late_mirror_outcome(
+        m.is_late_mirror_claim(),
+        cp.derive_claim_outcome(),
+        m.is_p1(),
+    );
     emit!(XClaimSuperseded {
         match_id: m.match_id,
         step_count: m.best_step_count,
@@ -606,8 +650,9 @@ pub fn submit_equivocation_proof(
     maybe_extend_claim_window(m, now)?;
     m.counter_equivocated = true;
     m.status = XChainStatus::Claiming;
+    let raw_outcome = equivocation_outcome(local_is_p1, m.local_equivocated, m.counter_equivocated);
     m.best_outcome_kind =
-        equivocation_outcome(local_is_p1, m.local_equivocated, m.counter_equivocated);
+        cap_late_mirror_outcome(m.is_late_mirror_claim(), raw_outcome, local_is_p1);
     m.best_step_count = u8::MAX; // equivocation verdict is final
     emit!(XEquivocationProven {
         match_id: m.match_id,
@@ -1567,6 +1612,53 @@ mod chain_tag_tests {
         assert!(
             leg_b_timeout_opens_at
                 >= i128::from(leg_a.claim_window_end) + 2 * i128::from(skew_margin_secs)
+        );
+    }
+
+    #[test]
+    fn late_mirror_claim_flag_and_win_cap_preserve_zero_float_drain() {
+        let mut m = dummy_xmatch();
+        assert!(m.is_p1());
+        assert!(!m.claim_extended());
+        assert!(!m.is_late_mirror_claim());
+
+        m.set_claim_extended();
+        m.set_late_mirror_claim();
+        assert!(m.is_p1(), "p1 bit preserved");
+        assert!(m.claim_extended(), "claim_extended bit preserved");
+        assert!(m.is_late_mirror_claim(), "late_mirror bit set");
+        assert_eq!(XChainMatch::SPACE, 211);
+
+        // Normal window: WinAll is preserved.
+        assert_eq!(
+            super::cap_late_mirror_outcome(false, crate::payoff::XKIND_TIMEOUT_P1_WINS, true),
+            crate::payoff::XKIND_TIMEOUT_P1_WINS
+        );
+        // Late mirror: WinAll for local seat is capped to HomogBothCorrect (KeepStake, 0 tranche drawn).
+        assert_eq!(
+            super::cap_late_mirror_outcome(true, crate::payoff::XKIND_TIMEOUT_P1_WINS, true),
+            crate::payoff::XKIND_HOMOG_BOTH_CORRECT
+        );
+        assert_eq!(
+            super::cap_late_mirror_outcome(true, crate::payoff::XKIND_HETERO_P1_WINS, true),
+            crate::payoff::XKIND_HOMOG_BOTH_CORRECT
+        );
+        assert_eq!(
+            super::cap_late_mirror_outcome(true, crate::payoff::XKIND_TIMEOUT_P2_WINS, false),
+            crate::payoff::XKIND_HOMOG_BOTH_CORRECT
+        );
+        // Late mirror: LoseAll and non-WinAll outcomes remain unchanged.
+        assert_eq!(
+            super::cap_late_mirror_outcome(true, crate::payoff::XKIND_TIMEOUT_P2_WINS, true),
+            crate::payoff::XKIND_TIMEOUT_P2_WINS
+        );
+        assert_eq!(
+            super::cap_late_mirror_outcome(true, crate::payoff::XKIND_HOMOG_P1_CORRECT, true),
+            crate::payoff::XKIND_HOMOG_P1_CORRECT
+        );
+        assert_eq!(
+            super::cap_late_mirror_outcome(true, crate::payoff::XKIND_BOTH_WRONG, true),
+            crate::payoff::XKIND_BOTH_WRONG
         );
     }
 }

@@ -468,4 +468,103 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
       "equivocating local player forfeits entire stake"
     );
   });
+
+  it("clock-skew late mirror: rejects WinAll past windowEnd, accepts LoseAll mirror, and caps WinAll supersede to KeepStake", async () => {
+    // 1) LoseAll late mirror past windowEnd succeeds and reimburses 100% stake to pool.
+    const mLose = await lockMatch(ctx, {
+      seed: "clock-skew-late-mirror-lose",
+      matchupCommitment: keccak256(enc("commit-late-mirror-1")),
+      player,
+    });
+    await ctx.rt.warpTo(mLose.windowEnd + 5);
+
+    // Local is P1: step1Checkpoint has firstCommitter=1 => TimeoutP1Wins (WinAll) => MUST revert!
+    let winErr: unknown;
+    try {
+      await openXclaim(ctx, mLose, step1Checkpoint(mLose));
+    } catch (e) {
+      winErr = e;
+    }
+    assert.isDefined(winErr, "WinAll open_xclaim past windowEnd must revert");
+    assert.match(String(winErr), /XDeadlinePassed/);
+
+    // Local LoseAll (firstCommitter=2 => TimeoutP2Wins) succeeds in the late mirror window!
+    const cpLose: Checkpoint = {
+      ...step1Checkpoint(mLose),
+      p1Commit: new Uint8Array(32),
+      p2Commit: keccak256(enc("p2c")),
+      firstCommitter: 2,
+    };
+    await openXclaim(ctx, mLose, cpLose);
+    const afterOpen = await ctx.rt.program.account.xChainMatch.fetch(
+      mLose.xmatchPda
+    );
+    assert.equal(
+      (afterOpen.playerIsP1 & 0x04) !== 0,
+      true,
+      "late-mirror bit set"
+    );
+    assert.equal(
+      (await readXmatch(ctx, mLose.xmatchPda)).statusLabel,
+      "Claiming"
+    );
+
+    await ctx.rt.warpTo(Number(afterOpen.claimWindowEnd) + 1);
+    const ledLose = await ledgerAround(mLose);
+    const lLose = await ledLose.open();
+    await settleXclaim(ctx, mLose, { cranker });
+    await ledLose.close(lLose);
+    assertConservation(lLose);
+    assert.equal(
+      lLose.delta("player").toString(),
+      "0",
+      "late-mirrored loser forfeits stake to pool"
+    );
+
+    // 2) Superseding a late-mirrored LoseAll with a higher-step WinAll caps to KeepStake (0 float drawn).
+    const mCap = await lockMatch(ctx, {
+      seed: "clock-skew-late-mirror-cap",
+      matchupCommitment: keccak256(enc("commit-late-mirror-2")),
+      player,
+    });
+    await ctx.rt.warpTo(mCap.windowEnd + 10);
+    const cpCapLose: Checkpoint = {
+      ...step1Checkpoint(mCap),
+      p1Commit: new Uint8Array(32),
+      p2Commit: keccak256(enc("p2c-cap")),
+      firstCommitter: 2,
+    };
+    await openXclaim(ctx, mCap, cpCapLose);
+
+    const cpHigherWin: Checkpoint = {
+      ...step1Checkpoint(mCap),
+      stepCount: 3,
+      p1Commit: keccak256(enc("p1c-cap")),
+      p2Commit: keccak256(enc("p2c-cap")),
+      p1Guess: 1,
+      p2Guess: 255,
+      firstCommitter: 1, // TimeoutP1Wins (WinAll for P1) -> must cap to HomogBothCorrect (0)
+    };
+    await supersedeXclaim(ctx, mCap, cpHigherWin);
+    const afterCap = await ctx.rt.program.account.xChainMatch.fetch(
+      mCap.xmatchPda
+    );
+    assert.equal(
+      afterCap.bestOutcomeKind,
+      0,
+      "WinAll supersede on late mirror must cap to HomogBothCorrect (KeepStake)"
+    );
+
+    await ctx.rt.warpTo(Number(afterCap.claimWindowEnd) + 1);
+    const ledCap = await ledgerAround(mCap);
+    const lCap = await ledCap.open();
+    await settleXclaim(ctx, mCap, { cranker });
+    await ledCap.close(lCap);
+    assertConservation(lCap);
+    assert.equal(
+      lCap.delta("player").toString(),
+      STAKE.toString(),
+      "honest player recovers exact stake with 0 operator float consumed"
+    );
+  });
 });

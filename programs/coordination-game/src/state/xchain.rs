@@ -97,6 +97,7 @@ impl XChainMatch {
 
     pub const PLAYER_IS_P1_MASK: u8 = 0x01;
     pub const CLAIM_EXTENDED_FLAG: u8 = 0x02;
+    pub const LATE_MIRROR_CLAIM_FLAG: u8 = 0x04;
 
     pub fn is_p1(&self) -> bool {
         (self.player_is_p1 & Self::PLAYER_IS_P1_MASK) != 0
@@ -108,6 +109,14 @@ impl XChainMatch {
 
     pub fn set_claim_extended(&mut self) {
         self.player_is_p1 |= Self::CLAIM_EXTENDED_FLAG;
+    }
+
+    pub fn is_late_mirror_claim(&self) -> bool {
+        (self.player_is_p1 & Self::LATE_MIRROR_CLAIM_FLAG) != 0
+    }
+
+    pub fn set_late_mirror_claim(&mut self) {
+        self.player_is_p1 |= Self::LATE_MIRROR_CLAIM_FLAG;
     }
 }
 

@@ -33,57 +33,27 @@ pub fn compute_payment(
         ShillbotError::ScoreOutOfBounds
     );
 
-    if composite_score < quality_threshold {
-        return Ok((0, 0));
-    }
-
-    let score_range = MAX_SCORE
-        .checked_sub(quality_threshold)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-
-    // Edge case: threshold == MAX_SCORE means no payment is possible for any score.
-    // score_range == 0 would cause division by zero.
-    if score_range == 0 {
-        return Ok((0, 0));
-    }
-
-    let score_above = composite_score
-        .checked_sub(quality_threshold)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-
-    // gross_payment = escrow * score_above / score_range (u128 intermediate)
-    let numerator = (escrow_lamports as u128)
-        .checked_mul(score_above as u128)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let gross_payment_128 = numerator
-        .checked_div(score_range as u128)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let gross_payment =
-        u64::try_from(gross_payment_128).map_err(|_| error!(ShillbotError::ArithmeticOverflow))?;
-
-    // fee = gross_payment * protocol_fee_bps / 10_000 (u128 intermediate)
-    let fee_numerator = (gross_payment as u128)
-        .checked_mul(protocol_fee_bps as u128)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let fee_128 = fee_numerator
-        .checked_div(10_000u128)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let fee = u64::try_from(fee_128).map_err(|_| error!(ShillbotError::ArithmeticOverflow))?;
-
-    let payment = gross_payment
-        .checked_sub(fee)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
+    // Delegate payout arithmetic directly to the shared `no_std` protocol-math
+    // core (mechanically extracted to SwarmProofs.Chains.ProtocolMath.Defs.V2).
+    let split = protocol_math::compute_task_payout_v2(
+        escrow_lamports,
+        composite_score,
+        quality_threshold,
+        u64::from(protocol_fee_bps),
+    )
+    .ok_or(ShillbotError::ArithmeticOverflow)?;
 
     // Postcondition: payment + fee must not exceed escrow
-    let total_out = payment
-        .checked_add(fee)
+    let total_out = split
+        .payment_amount
+        .checked_add(split.fee_amount)
         .ok_or(ShillbotError::ArithmeticOverflow)?;
     require!(
         total_out <= escrow_lamports,
         ShillbotError::PaymentExceedsEscrow
     );
 
-    Ok((payment, fee))
+    Ok((split.payment_amount, split.fee_amount))
 }
 
 /// Computes the minimum challenge bond: multiplier * escrow_lamports.

@@ -15,11 +15,11 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     let advance_ai = ctx.accounts.advance.to_account_info();
     let rent_floor = Rent::get()?.minimum_balance(advance_ai.data_len());
     let balance = advance_ai.lamports();
-    let available = balance.saturating_sub(rent_floor);
 
     let backer = ctx.accounts.advance.backer;
     let recipient = ctx.accounts.advance.recipient;
     let advance_lamports = ctx.accounts.advance.advance_lamports;
+    let recouped_lamports = ctx.accounts.advance.recouped_lamports;
 
     // Checks: the close target / seeds already bind the backer; assert the
     // recipient seed matches and the account is in a sane state.
@@ -31,19 +31,22 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     let outstanding = ctx.accounts.advance.outstanding()?;
     require!(outstanding > 0, ExtensionCreditError::AlreadyFullyRecouped);
 
-    // Effects: record recoupment, capped at the principal outstanding.
+    // Effects: delegate split arithmetic directly to the shared `no_std`
+    // protocol-math core (mechanically extracted into SwarmProofs.Chains.ProtocolMath).
     // Backer sweeps up to outstanding debt; any excess belongs to the recipient.
-    let to_backer = available.min(outstanding);
-    let to_recipient = available
-        .checked_sub(to_backer)
-        .ok_or(ExtensionCreditError::ArithmeticOverflow)?;
+    let split = protocol_math::compute_mark_default(
+        balance,
+        rent_floor,
+        advance_lamports,
+        recouped_lamports,
+    )
+    .ok_or(ExtensionCreditError::ArithmeticOverflow)?;
+    let to_backer = split.to_backer;
+    let to_recipient = split.to_recipient;
 
     let total_recouped = {
         let advance = &mut ctx.accounts.advance;
-        advance.recouped_lamports = advance
-            .recouped_lamports
-            .saturating_add(to_backer)
-            .min(advance.advance_lamports);
+        advance.recouped_lamports = split.new_recouped;
         advance.recouped_lamports
     };
 

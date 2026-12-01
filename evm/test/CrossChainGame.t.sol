@@ -1361,5 +1361,97 @@ contract CrossChainGameTest is Test {
 
         vm.store(address(game), keccak256(abi.encode(probeId, uint256(14))), bytes32(uint256(1)));
         assertTrue(game.claimExtended(probeId), "slot 14: claimExtended");
+
+        vm.store(address(game), keccak256(abi.encode(probeId, uint256(15))), bytes32(uint256(1)));
+        assertTrue(game.lateMirrorClaim(probeId), "slot 15: lateMirrorClaim");
+    }
+
+    /// Cross-chain clock-skew / late-supersede float-drain regression test:
+    /// 1) Past `claimWindowEnd` (`D + W + 2` under clock skew, or `D + 2*W` after
+    ///    a counterparty supersede), a local `WinAll` `openClaim` MUST revert
+    ///    `DeadlinePassed`, while a local `LoseAll` mirror `openClaim` SUCCEEDS
+    ///    up to `timeoutOpensAt`, marks `lateMirrorClaim[id] = true`, blocks
+    ///    `refundTimeout` flat-refund, and reimburses 100% of stake to the pool.
+    /// 2) If a stale `LoseAll` is filed in the late mirror window, an honest
+    ///    player superseding with a higher-step `WinAll` checkpoint gets capped
+    ///    to `HOMOG_BOTH_CORRECT` (`KeepStake`: 100% stake back, 0 tranche drawn).
+    /// 3) Strictly past `timeoutOpensAt`, even `LoseAll` reverts `DeadlinePassed`.
+    function test_clockSkew_lateMirrorOpenClaim_blocksFloatDrain_and_capsWinAllSupersede() public {
+        uint256 baseSnap = vm.snapshotState();
+
+        // Case 1: Clock-skew / late-supersede LoseAll mirror blocks RefundedTimeout float drain.
+        bytes32 idMirror = keccak256("clock-skew-late-mirror-lose");
+        _fund(idMirror, false); // local player is P2
+        _lock(idMirror, STAKE);
+        CertLib.MatchLiveCert memory certM = _cert(idMirror, false, STAKE);
+        bytes32 ldM = CertLib.matchLiveDigest(certM);
+        (,,,,,,,,,,,, uint64 windowEnd,,,, uint64 timeoutOpensAt) = game.matches(idMirror);
+
+        // Warp 2 seconds past initial claimWindowEnd (cross-chain clock skew / relay lag).
+        vm.warp(windowEnd + 2);
+
+        // Local WinAll (TIMEOUT_P2_WINS for P2) MUST be rejected past claimWindowEnd.
+        CertLib.Checkpoint memory cpLocalWin = _checkpoint(ldM, 1, 255, 255, 2);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.openClaim(certM, cpLocalWin, _liveSigs(certM), _cpSigs(cpLocalWin));
+
+        // Local LoseAll (TIMEOUT_P1_WINS for P2 — exact mirror of P1's WinAll on Solana) SUCCEEDS!
+        CertLib.Checkpoint memory cpLocalLose = _checkpoint(ldM, 1, 255, 255, 1);
+        game.openClaim(certM, cpLocalLose, _liveSigs(certM), _cpSigs(cpLocalLose));
+        assertTrue(game.lateMirrorClaim(idMirror), "lateMirrorClaim recorded");
+        assertEq(uint8(_status(idMirror)), uint8(CrossChainGame.Status.Claiming));
+
+        (,,,,,,,,,,,, uint64 extendedEnd,,,,) = game.matches(idMirror);
+        assertEq(extendedEnd, windowEnd + 2 + CLAIM_WINDOW, "grants full response window");
+
+        uint256 poolFreeBefore = game.poolFree();
+        vm.warp(extendedEnd + 1);
+        game.settleClaim(idMirror);
+        assertEq(uint8(_status(idMirror)), uint8(CrossChainGame.Status.ClaimSettled));
+        // Operator pool recovers both locked tranche AND full loser stake (0-net float drift).
+        assertEq(game.poolFree(), poolFreeBefore + 2 * STAKE, "pool reimbursed stake + released tranche");
+
+        // Case 2: Honest player challenging a stale late-mirror LoseAll with a higher-step
+        // WinAll checkpoint recovers 100% of stake (`KeepStake`) with 0 operator float drawn!
+        vm.revertToState(baseSnap);
+        bytes32 idCap = keccak256("clock-skew-late-mirror-supersede-cap");
+        _fund(idCap, false); // local player is P2
+        _lock(idCap, STAKE);
+        CertLib.MatchLiveCert memory certC = _cert(idCap, false, STAKE);
+        bytes32 ldC = CertLib.matchLiveDigest(certC);
+        (,,,,,,,,,,,, uint64 windowEndC,,,,) = game.matches(idCap);
+
+        vm.warp(windowEndC + CLAIM_WINDOW); // late mirror window (D + 2*W)
+        CertLib.Checkpoint memory cpStaleLose = _checkpoint(ldC, 1, 255, 255, 1); // TIMEOUT_P1_WINS = LoseAll for P2
+        game.openClaim(certC, cpStaleLose, _liveSigs(certC), _cpSigs(cpStaleLose));
+        assertTrue(game.lateMirrorClaim(idCap));
+
+        // Local P2 supersedes with step-3 TIMEOUT_P2_WINS (WinAll for P2) -> capped to HOMOG_BOTH_CORRECT!
+        CertLib.Checkpoint memory cpHigherWin = _checkpoint(ldC, 3, 255, 1, 2);
+        game.supersedeClaim(certC, cpHigherWin, _cpSigs(cpHigherWin));
+        (,,,,,,,,,,,, uint64 extendedEndC,,, uint8 cappedOutcome,) = game.matches(idCap);
+        assertEq(cappedOutcome, CertLib.HOMOG_BOTH_CORRECT, "WinAll supersede on late mirror capped to KeepStake");
+
+        uint256 playerBefore = player.balance + game.withdrawable(player);
+        uint256 poolFreeBeforeCap = game.poolFree();
+        vm.warp(extendedEndC + 1);
+        game.settleClaim(idCap);
+        assertEq(player.balance + game.withdrawable(player), playerBefore + STAKE, "honest player recovers full stake");
+        assertEq(game.poolFree(), poolFreeBeforeCap + STAKE, "tranche 100% released; 0 float drawn");
+
+        // Case 3: Past timeoutOpensAt, even LoseAll openClaim reverts DeadlinePassed.
+        vm.revertToState(baseSnap);
+        bytes32 idExpired = keccak256("clock-skew-late-mirror-past-timeout");
+        _fund(idExpired, false);
+        _lock(idExpired, STAKE);
+        CertLib.MatchLiveCert memory certE = _cert(idExpired, false, STAKE);
+        bytes32 ldE = CertLib.matchLiveDigest(certE);
+        (,,,,,,,,,,,,,,,, uint64 timeoutE) = game.matches(idExpired);
+        assertEq(timeoutE, timeoutOpensAt);
+
+        vm.warp(timeoutE + 1);
+        CertLib.Checkpoint memory cpLateLose = _checkpoint(ldE, 1, 255, 255, 1);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.openClaim(certE, cpLateLose, _liveSigs(certE), _cpSigs(cpLateLose));
     }
 }

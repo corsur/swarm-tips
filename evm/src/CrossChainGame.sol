@@ -444,9 +444,14 @@ contract CrossChainGame is
     // ---------------------------------------------------------------------
 
     /// @notice Open a claim with the latest both-player-co-signed
-    ///         checkpoint when the counterparty stalls. The claimed outcome
-    ///         must be exactly what the checkpoint entitles under the
-    ///         timeout semantics (committer/revealer wins).
+    ///         checkpoint when the counterparty stalls. Inside the initial
+    ///         window (`block.timestamp <= m.claimWindowEnd`), any valid
+    ///         checkpoint is accepted. Inside the post-window cross-leg mirror
+    ///         window (`m.claimWindowEnd < block.timestamp <= m.timeoutOpensAt`),
+    ///         ONLY a local `LoseAll` forfeiture (exact mirror of a `WinAll`
+    ///         claim opened/superseded on the opposite chain under clock skew
+    ///         or relay delay) is accepted, and `lateMirrorClaim[matchId]` is
+    ///         set so subsequent supersedes can never draw operator float.
     function openClaim(
         CertLib.MatchLiveCert calldata cert,
         CertLib.Checkpoint calldata cp,
@@ -455,11 +460,10 @@ contract CrossChainGame is
     ) external {
         Match storage m = matches[cert.matchId];
         if (m.status != Status.Locked || localEquivocated[cert.matchId] || m.localEquivocated) revert InvalidStatus();
-        // Use the window snapshotted at lock (M2) — never the live config.
+        // Use the windows snapshotted at lock (M2) — never the live config.
         uint64 windowEnd = m.claimWindowEnd;
-        // Claims may only be filed inside the window; after it closes the
-        // refund backstop takes over.
-        if (block.timestamp > windowEnd) revert DeadlinePassed();
+        bool isLateMirror = block.timestamp > windowEnd;
+        if (isLateMirror && block.timestamp > m.timeoutOpensAt) revert DeadlinePassed();
 
         bytes32 liveDigest = _verifyMatchLive(m, cert, liveSigs);
         if (liveDigest != m.matchLiveDigest) revert CertMismatch();
@@ -468,12 +472,29 @@ contract CrossChainGame is
         _verifyCheckpoint(cert, cp, cpSigs);
         _verifyMatchupBinding(cp, cert.matchupCommitment);
 
+        uint8 claimedOutcome = CertLib.deriveClaimOutcome(cp);
+        if (isLateMirror) {
+            if (_classify(claimedOutcome, m.playerIsP1) != Result.LoseAll) revert DeadlinePassed();
+            lateMirrorClaim[cert.matchId] = true;
+        }
+
         _maybeExtendClaimWindow(cert.matchId, m, cert.claimWindowSecs);
         m.status = Status.Claiming;
         m.matchLiveDigest = liveDigest;
         m.bestStepCount = cp.stepCount;
-        m.bestOutcomeKind = CertLib.deriveClaimOutcome(cp);
+        m.bestOutcomeKind = claimedOutcome;
         emit ClaimOpened(cert.matchId, m.bestOutcomeKind, m.claimWindowEnd);
+    }
+
+    /// @dev Caps a `WinAll` outcome to `HOMOG_BOTH_CORRECT` (`KeepStake`) when
+    ///      a match entered `Claiming` via the late cross-leg mirror window.
+    ///      Guarantees zero operator-float draw on late mirrors while letting
+    ///      an honest player recover 100% of their stake against stale claims.
+    function _capLateMirrorOutcome(bytes32 matchId, uint8 outcomeKind, bool localIsP1) private view returns (uint8) {
+        if (lateMirrorClaim[matchId] && _classify(outcomeKind, localIsP1) == Result.WinAll) {
+            return CertLib.HOMOG_BOTH_CORRECT;
+        }
+        return outcomeKind;
     }
 
     /// @dev The initial claim window closes at matchDeadline + claimWindowSecs —
@@ -537,7 +558,7 @@ contract CrossChainGame is
         _maybeExtendClaimWindow(cert.matchId, m, cert.claimWindowSecs);
 
         m.bestStepCount = cp.stepCount;
-        m.bestOutcomeKind = CertLib.deriveClaimOutcome(cp);
+        m.bestOutcomeKind = _capLateMirrorOutcome(cert.matchId, CertLib.deriveClaimOutcome(cp), m.playerIsP1);
         emit ClaimSuperseded(cert.matchId, cp.stepCount, m.bestOutcomeKind);
     }
 
@@ -591,7 +612,8 @@ contract CrossChainGame is
         // Verdict from flags only — order-independent, never read from the
         // current claim outcome.
         bool localEq = m.localEquivocated || localEquivocated[cert.matchId];
-        m.bestOutcomeKind = _equivocationOutcome(m.playerIsP1, localEq, m.counterEquivocated);
+        uint8 eqOutcome = _equivocationOutcome(m.playerIsP1, localEq, m.counterEquivocated);
+        m.bestOutcomeKind = _capLateMirrorOutcome(cert.matchId, eqOutcome, m.playerIsP1);
         m.bestStepCount = type(uint8).max; // equivocation verdict is final
         emit EquivocationProven(cert.matchId, signerA, m.bestOutcomeKind);
     }
@@ -960,6 +982,12 @@ contract CrossChainGame is
     /// @notice Appended per-match single-extension guard for challenge/supersede response windows.
     mapping(bytes32 => bool) public claimExtended;
 
+    /// @notice Appended per-match flag set when `openClaim` enters `Claiming` inside
+    ///         the post-`claimWindowEnd` cross-leg mirror window (`LoseAll` only).
+    ///         Caps any later `supersedeClaim`/`submitEquivocationProof` outcome so
+    ///         a late-mirrored leg can never consume operator float (`tranche`).
+    mapping(bytes32 => bool) public lateMirrorClaim;
+
     /// @dev Reserved storage gap for future UUPS upgrades.
-    uint256[48] private __gap;
+    uint256[47] private __gap;
 }

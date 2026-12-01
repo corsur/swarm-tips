@@ -237,18 +237,35 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (CrossChainGame.Status status,,,,, bool localEq,,,,,,, uint64 windowEnd,,,,) = game.matches(id);
-        if (
-            status != CrossChainGame.Status.Locked || localEq || game.localEquivocated(id)
-                || block.timestamp > windowEnd
-        ) {
+        (CrossChainGame.Status status,,,, bool isP1, bool localEq,,,,,,, uint64 windowEnd,,,, uint64 timeoutOpensAt) =
+            game.matches(id);
+        if (status != CrossChainGame.Status.Locked || localEq || game.localEquivocated(id)) {
             return;
         }
+        if (block.timestamp > timeoutOpensAt) return;
 
-        uint8 step = stepSeed % 5; // 0..=4
         CertLib.MatchLiveCert memory cert = _cert(id);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
-        CertLib.Checkpoint memory cp = _checkpoint(liveDigest, step, bytes32(uint256(1)));
+        CertLib.Checkpoint memory cp;
+        if (block.timestamp > windowEnd) {
+            // Late mirror window: only local LoseAll is valid.
+            uint8 loserFirstCommitter = isP1 ? 2 : 1;
+            cp = CertLib.Checkpoint({
+                matchLiveDigest: liveDigest,
+                stepCount: 1,
+                p1Commit: loserFirstCommitter == 1 ? keccak256("p1") : bytes32(0),
+                p2Commit: loserFirstCommitter == 2 ? keccak256("p2") : bytes32(0),
+                p1Guess: 255,
+                p2Guess: 255,
+                firstCommitter: loserFirstCommitter,
+                matchupType: 255,
+                transcriptHash: bytes32(uint256(1)),
+                rMatchup: bytes32(0)
+            });
+        } else {
+            uint8 step = stepSeed % 5; // 0..=4
+            cp = _checkpoint(liveDigest, step, bytes32(uint256(1)));
+        }
         bytes32 cpDigest = CertLib.checkpointDigest(cp);
         bytes[3] memory liveSigs =
             [_sign(counterPk, liveDigest), _sign(localPk, liveDigest), _sign(operatorPk, liveDigest)];
@@ -467,5 +484,20 @@ contract CrossChainGameInvariantTest is Test {
             }
         }
         assertEq(game.poolLocked(), liveTranches, "poolLocked must match sum of live tranches");
+    }
+
+    /// Any match that entered Claiming via the late cross-leg mirror window can
+    /// NEVER hold a WinAll `bestOutcomeKind` (zero operator float draw possible).
+    function invariant_lateMirrorNeverHoldsWinAll() public view {
+        uint256 n = handler.createdCount();
+        for (uint256 i = 0; i < n; i++) {
+            bytes32 id = keccak256(abi.encode("inv", i));
+            if (!game.lateMirrorClaim(id)) continue;
+            (,,,, bool isP1,,,,,,,,,,, uint8 outcomeKind,) = game.matches(id);
+            bool p1Wins = outcomeKind == CertLib.HETERO_P1_WINS || outcomeKind == CertLib.TIMEOUT_P1_WINS;
+            bool p2Wins = outcomeKind == CertLib.HETERO_P2_WINS || outcomeKind == CertLib.TIMEOUT_P2_WINS;
+            bool localWins = (p1Wins && isP1) || (p2Wins && !isP1);
+            assertFalse(localWins, "lateMirrorClaim must never hold a WinAll outcome");
+        }
     }
 }

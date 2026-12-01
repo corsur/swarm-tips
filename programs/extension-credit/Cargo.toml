@@ -22,6 +22,7 @@ custom-panic = []
 [dependencies]
 anchor-lang = "0.32.1"
 extension-registry = { path = "../extension-registry", features = ["cpi"] }
+protocol-math = { path = "../../crates/protocol-math" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

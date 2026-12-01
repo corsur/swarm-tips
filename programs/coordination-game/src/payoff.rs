@@ -104,16 +104,6 @@ pub use chain_core::game::{
     TIMEOUT_P2_WINS as XKIND_TIMEOUT_P2_WINS,
 };
 
-/// The local player's result on this leg.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum XResult {
-    WinAll,            // own stake + opponent counter-value (from tranche)
-    LoseAll,           // full forfeit: 100% pool reimbursement (0-net cross-leg float drift)
-    KeepStake,         // homogeneous both-correct
-    HalfBack,          // homogeneous, locally correct
-    ForfeitToTreasury, // both-wrong / both-forfeit: treasury + prize pool
-}
-
 /// How a cross-chain leg routes its escrowed stake and locked tranche.
 /// Conservation invariant (asserted): `stake + tranche == to_player +
 /// to_treasury + to_prize + to_pool_reimburse + tranche_released`.
@@ -126,58 +116,48 @@ pub struct XLegResolution {
     pub tranche_released: u64,
 }
 
-fn classify_xleg(outcome_kind: u8, local_is_p1: bool) -> Result<XResult> {
-    let result = match outcome_kind {
-        XKIND_HOMOG_BOTH_CORRECT => XResult::KeepStake,
-        XKIND_BOTH_WRONG | XKIND_TIMEOUT_BOTH_FORFEIT => XResult::ForfeitToTreasury,
-        XKIND_HOMOG_P1_CORRECT => {
-            if local_is_p1 {
-                XResult::HalfBack
-            } else {
-                XResult::ForfeitToTreasury
-            }
-        }
-        XKIND_HOMOG_P2_CORRECT => {
-            if local_is_p1 {
-                XResult::ForfeitToTreasury
-            } else {
-                XResult::HalfBack
-            }
-        }
-        XKIND_HETERO_P1_WINS | XKIND_TIMEOUT_P1_WINS => {
-            if local_is_p1 {
-                XResult::WinAll
-            } else {
-                XResult::LoseAll
-            }
-        }
-        XKIND_HETERO_P2_WINS | XKIND_TIMEOUT_P2_WINS => {
-            if local_is_p1 {
-                XResult::LoseAll
-            } else {
-                XResult::WinAll
-            }
-        }
+fn outcome_kind_from_u8(outcome_kind: u8) -> Result<protocol_math::XOutcomeKind> {
+    use protocol_math::XOutcomeKind;
+    let kind = match outcome_kind {
+        XKIND_HOMOG_BOTH_CORRECT => XOutcomeKind::HomogBothCorrect,
+        XKIND_HOMOG_P1_CORRECT => XOutcomeKind::HomogP1Correct,
+        XKIND_HOMOG_P2_CORRECT => XOutcomeKind::HomogP2Correct,
+        XKIND_BOTH_WRONG => XOutcomeKind::BothWrong,
+        XKIND_HETERO_P1_WINS => XOutcomeKind::HeteroP1Wins,
+        XKIND_HETERO_P2_WINS => XOutcomeKind::HeteroP2Wins,
+        XKIND_TIMEOUT_P1_WINS => XOutcomeKind::TimeoutP1Wins,
+        XKIND_TIMEOUT_P2_WINS => XOutcomeKind::TimeoutP2Wins,
+        XKIND_TIMEOUT_BOTH_FORFEIT => XOutcomeKind::TimeoutBothForfeit,
         _ => return Err(error!(CoordinationError::InvalidGameState)),
     };
-    Ok(result)
+    Ok(kind)
 }
 
-/// Split `amount` into the treasury cut and its remainder. The remainder
-/// (which absorbs rounding dust) always goes to the complementary bucket.
-fn treasury_cut(amount: u64, treasury_split_bps: u16) -> Result<(u64, u64)> {
-    let cut = amount
-        .checked_mul(treasury_split_bps as u64)
-        .and_then(|v| v.checked_div(10_000))
-        .ok_or(CoordinationError::ArithmeticOverflow)?;
-    let remainder = amount
-        .checked_sub(cut)
-        .ok_or(CoordinationError::ArithmeticOverflow)?;
-    Ok((cut, remainder))
+/// Returns `true` iff `outcome_kind` pays the local player `stake + tranche`
+/// (`WinAll`, consuming operator float).
+pub(crate) fn is_xleg_win_all(outcome_kind: u8, local_is_p1: bool) -> bool {
+    match outcome_kind {
+        XKIND_HETERO_P1_WINS | XKIND_TIMEOUT_P1_WINS => local_is_p1,
+        XKIND_HETERO_P2_WINS | XKIND_TIMEOUT_P2_WINS => !local_is_p1,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `outcome_kind` forfeits 100% of the local player's stake
+/// to reimburse the operator float pool (`LoseAll`, exact mirror of `WinAll`
+/// on the opposite chain).
+pub(crate) fn is_xleg_lose_all(outcome_kind: u8, local_is_p1: bool) -> bool {
+    match outcome_kind {
+        XKIND_HETERO_P1_WINS | XKIND_TIMEOUT_P1_WINS => !local_is_p1,
+        XKIND_HETERO_P2_WINS | XKIND_TIMEOUT_P2_WINS => local_is_p1,
+        _ => false,
+    }
 }
 
 /// Route one cross-chain leg's funds. `treasury_split_bps` must be in
-/// [MIN, MAX] (same bound as same-chain). Asserts conservation on exit.
+/// [MIN, MAX] (same bound as same-chain). Delegates arithmetic directly to
+/// `protocol_math::compute_xleg_split_v2` (mechanically extracted into
+/// `SwarmProofs.Chains.ProtocolMath.Defs.V2`) and asserts conservation on exit.
 pub fn resolve_xleg(
     outcome_kind: u8,
     local_is_p1: bool,
@@ -192,53 +172,23 @@ pub fn resolve_xleg(
         CoordinationError::InvalidGameState
     );
 
-    let mut res = XLegResolution {
-        to_player: 0,
-        to_treasury: 0,
-        to_prize: 0,
-        to_pool_reimburse: 0,
-        tranche_released: tranche, // released unless a win consumes it
-    };
+    let kind = outcome_kind_from_u8(outcome_kind)?;
+    let split = protocol_math::compute_xleg_split_v2(
+        stake,
+        tranche,
+        u64::from(treasury_split_bps),
+        local_is_p1,
+        kind,
+    )
+    .ok_or(CoordinationError::ArithmeticOverflow)?;
 
-    match classify_xleg(outcome_kind, local_is_p1)? {
-        XResult::WinAll => {
-            // Winner takes own stake + the cross-chain counter-value of the
-            // opponent's stake, paid from the locked tranche.
-            res.to_player = stake
-                .checked_add(tranche)
-                .ok_or(CoordinationError::ArithmeticOverflow)?;
-            res.tranche_released = 0;
-        }
-        XResult::LoseAll => {
-            // Full local forfeit: 100% of stake reimburses the operator float
-            // pool (whose opposite-leg float paid the winner), keeping
-            // WinAll + LoseAll at 0-net float drift across both chains
-            // (matching same-chain gain = 0 on winner-takes-all).
-            res.to_treasury = 0;
-            res.to_pool_reimburse = stake;
-        }
-        XResult::KeepStake => res.to_player = stake,
-        XResult::HalfBack => {
-            // Half the local stake back; the rest forfeits to treasury +
-            // local prize pool (same shape as same-chain homogeneous). The
-            // odd-stake dust lands in the forfeit and is conserved.
-            let half = stake
-                .checked_div(2)
-                .ok_or(CoordinationError::ArithmeticOverflow)?;
-            let forfeit = stake
-                .checked_sub(half)
-                .ok_or(CoordinationError::ArithmeticOverflow)?;
-            let (cut, remainder) = treasury_cut(forfeit, treasury_split_bps)?;
-            res.to_player = half;
-            res.to_treasury = cut;
-            res.to_prize = remainder;
-        }
-        XResult::ForfeitToTreasury => {
-            let (cut, remainder) = treasury_cut(stake, treasury_split_bps)?;
-            res.to_treasury = cut;
-            res.to_prize = remainder;
-        }
-    }
+    let res = XLegResolution {
+        to_player: split.to_player,
+        to_treasury: split.to_treasury,
+        to_prize: split.to_prize,
+        to_pool_reimburse: split.to_pool_reimburse,
+        tranche_released: split.tranche_released,
+    };
 
     // Postcondition: every lamport of stake + locked tranche routed once.
     let out = res

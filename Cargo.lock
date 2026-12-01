@@ -1420,6 +1420,7 @@ version = "0.1.0"
 dependencies = [
  "anchor-lang",
  "chain-core",
+ "protocol-math",
  "solana-keccak-hasher",
  "solana-secp256k1-recover",
  "solana-sha256-hasher",
@@ -1990,6 +1991,7 @@ version = "0.1.0"
 dependencies = [
  "anchor-lang",
  "extension-registry",
+ "protocol-math",
 ]
 
 [[package]]
@@ -4833,6 +4835,7 @@ name = "shillbot"
 version = "0.1.0"
 dependencies = [
  "anchor-lang",
+ "protocol-math",
  "serde_json",
  "shared",
  "solana-define-syscall",

@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'programs/coordination-game/**'
+      - 'crates/protocol-math/**'
       - 'crates/shared/**'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
@@ -24,6 +25,7 @@ on:
   pull_request:
     paths:
       - 'programs/coordination-game/**'
+      - 'crates/protocol-math/**'
       - 'crates/shared/**'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
@@ -83,6 +85,7 @@ jobs:
           filters: |
             program:
               - 'programs/coordination-game/**'
+              - 'crates/protocol-math/**'
               - 'crates/shared/**'
               - 'Anchor.toml'
 

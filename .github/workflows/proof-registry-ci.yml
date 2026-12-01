@@ -65,6 +65,7 @@ jobs:
           cargo test --locked -p protocol-math
           cargo test --locked -p xtask -- extract_protocol_math
           cargo run --locked -p xtask -- extract-protocol-math-lean --check
+          cargo run --locked -p xtask -- check-protocol-math-wiring
       - name: Enforce append-only immutability on frozen Defs against origin/main
         run: |
           set -euo pipefail
