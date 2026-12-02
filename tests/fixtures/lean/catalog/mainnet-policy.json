@@ -138,7 +138,22 @@
           "web_literature_checked": true,
           "notes": "12 Lean 4.33 compiler runs across 5 suites: verified exact Tarski open-set semantics (U ==> V = interior (U^c U V)) on Mathlib Opens X, proved full soundness and Lindenbaum-Tarski Heyting algebra completeness of the 9-axiom IntDerives system, proved Type 0 equivalence to single-space topological completeness via countable disjoint unions, and showed prime-filter embeddings fail to preserve arbitrary Ax (OnePoint N violates LEM); confirmed Kuznetsov's 1975 problem over IPC remains open as of Dec 2, 2026 (only bi-Heyting/HB refuted, arXiv:2104.05961). 0 breaches."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-phil-kuznetsov-topological-completeness",
+        "status": "open-problem",
+        "statement_sha256": "7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189",
+        "nonvacuous_sha256": "11a2e4a7a235a2a9455b1dcbc08bfafe13e5854264dd42dfc67eb1100485f021",
+        "literature_checked": "2026-12-02",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-02T15:06:20.450Z",
+        "web_literature_checked": true,
+        "issued_at": 1796225368,
+        "expires_at": 1798817368,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "3T8dA9wyDqCEncTTZyatjjEgzSBKP5TxFuV39aY3cp2hnVeACWgJbgMAcmeLtj77m7ztrqFagX4TtdzgpAPoiegt"
+      }
     },
     "bidir-phys-kochen-specker-3d-lt31": {
       "status": "open-problem",
