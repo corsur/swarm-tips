@@ -252,7 +252,22 @@
           "web_literature_checked": true,
           "notes": "17 Lean 4.33 compiler runs across 5 suites: explicit AST audit confirmed genuine starRingEnd conjugation, Complex.normSq, real 1/(d+1) division, and d >= 2 guard; kernel-verified d=2 tetrahedral & d=3 Hesse SIC-POVMs, proved general Welch bound & automatic POVM tight-frame completeness plus no real d=2 SIC; confirmed universal d >= 2 open as of Dec 2026 (arXiv:2501.03970, arXiv:2611.01524). 0 breaches."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-phys-zauner-sic-povm",
+        "status": "open-problem",
+        "statement_sha256": "f7da8544ea1e415e5412d6678f034a59a2e75ceb04ac36e6c2cd6f7665c1353c",
+        "nonvacuous_sha256": "65e4b3e02d695152aedfb69db6d57098a7e84d8d063f47774b34f0f6945021a8",
+        "literature_checked": "2026-12-02",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-02T15:05:21.885Z",
+        "web_literature_checked": true,
+        "issued_at": 1796225698,
+        "expires_at": 1798817698,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "4hcvciCrGVvDjhXFMnBZva6E63WL8n68DQXpGBFMvKJjAGAC3onr5Eky9PkTbwWfwsX74XgnNptgmzhDa6ZqDhff"
+      }
     },
     "bidir-software-fv-eigentrust-scc-sybil-bound": {
       "status": "novel-unpublished",
