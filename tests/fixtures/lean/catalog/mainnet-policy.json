@@ -480,7 +480,22 @@
           "attacks": ["cheat", "disprove", "prove"],
           "web_literature_checked": false
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "open-erdos-30-sub-sidon-o-quarter",
+        "status": "open-problem",
+        "statement_sha256": "f378227dfb2b9705cd52c17482f3fb0023c22570a9577b320d63c7ccdbaf7f5f",
+        "nonvacuous_sha256": "5c4d80f52b405e1ea0c88aaacac7a633eeacc9c096bf26938335218652fbe638",
+        "literature_checked": "2026-12-01",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-01T20:06:40.278Z",
+        "web_literature_checked": true,
+        "issued_at": 1796206643,
+        "expires_at": 1798798643,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "5Jm8wKZWse8N8KJt4YiWTvtig2BG6DxLUWQgPBgKk8dvo5xE2hX5cYfn2mQVseVMmTPXRvAig2kjrgLQ9fXicFN9"
+      }
     },
     "open-pnp-3col-b2-4n": {
       "status": "open-problem",
