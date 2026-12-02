@@ -579,7 +579,22 @@
           "attacks": ["cheat", "disprove", "prove"],
           "web_literature_checked": false
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "open-pnp-3col-u2-6n",
+        "status": "open-problem",
+        "statement_sha256": "20cfd59e4e8779ab7ce048a006870b0bb072bb3cbdbb84bc96f9f1d5eaa0ac88",
+        "nonvacuous_sha256": "35fb62bed3625540258d2a12191929e89fbbf03d05784e52be581b3ad5b94c3e",
+        "literature_checked": "2026-12-01",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-01T20:06:34.856Z",
+        "web_literature_checked": true,
+        "issued_at": 1796206035,
+        "expires_at": 1798798035,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "3dfv4HCFvegnu7HWVCGDzndZcfwDgp2yhzRW4z9WYJ37dybMCk4CEipS2eijtQgPxop9H1LiPWxmSxXUTMrkJuWh"
+      }
     },
     "post-rh-chebyshev-psi-envelope": {
       "status": "published-theorem",
