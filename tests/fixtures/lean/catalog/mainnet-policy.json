@@ -351,7 +351,22 @@
           "attacks": ["cheat", "disprove", "prove"],
           "web_literature_checked": false
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "open-bsd-congruent-three-primes-567",
+        "status": "open-problem",
+        "statement_sha256": "2cd04fa53b7132e0bdf1cecfa8b5946f1257e8c0cef0de635c32c660238a8e06",
+        "nonvacuous_sha256": "df690ca5cf3870b1b00cfe23f5592c51fbcd7a21296fb7a4e944e0d88a16e419",
+        "literature_checked": "2026-12-01",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-01T18:17:25.175Z",
+        "web_literature_checked": true,
+        "issued_at": 1796206254,
+        "expires_at": 1798798254,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "5KiAc846aYMpKDRTKYEgwMQQ2hFCNMiHaeyRYTexLvvsuKCubebZME9FjhBiam3LqPzD3paJEqbFsb53ZLQeYvwM"
+      }
     },
     "open-erdos-30-sidon-epsilon": {
       "status": "open-problem",
