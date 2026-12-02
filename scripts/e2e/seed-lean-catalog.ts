@@ -964,6 +964,30 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     escrowLamports: 60_000_000,
     cta: `Open Problem: Prove Legendre's Conjecture (prime p with n^2 < p < (n+1)^2 for all n >= 1) ${SPDX_CTA_NOTE}`,
   },
+  "bidir-phil-efx-four-agents": {
+    escrowLamports: 60_000_000,
+    cta: `Philosophy [Distributive Justice, Prove-or-Disprove]: Complete EFX allocation existence for 4 strictly positive additive agents over arbitrary m goods ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phil-condorcet-winning-set-4": {
+    escrowLamports: 60_000_000,
+    cta: `Philosophy [Democratic Theory, Prove-or-Disprove]: Condorcet dimension 4 vs 5 — does every finite strict-preference election admit a Condorcet winning set of size <= 4? ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phil-kuznetsov-topological-completeness": {
+    escrowLamports: 60_000_000,
+    cta: `Philosophy [Philosophy of Logic, Prove-or-Disprove]: Kuznetsov's Problem (1975) — is every intermediate logic over IPC topologically complete on Opens X? ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phys-zauner-sic-povm": {
+    escrowLamports: 75_000_000,
+    cta: `Theoretical Physics & QBism [Quantum Foundations, Prove-or-Disprove]: Zauner's Conjecture (1999) — does a SIC-POVM exist in C^d for every d >= 2? ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phys-kochen-specker-3d-lt31": {
+    escrowLamports: 60_000_000,
+    cta: `Theoretical Physics [Quantum Contextuality, Prove-or-Disprove]: Minimum 3D Kochen-Specker set — prove no 3D KS system has <= 30 rays (Conway-Kochen 31 minimal) or exhibit one ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phys-smale-6th-planar-6body": {
+    escrowLamports: 75_000_000,
+    cta: `Theoretical Physics [Classical Mechanics, Prove-or-Disprove]: Smale's 6th Problem — finiteness of planar 6-body Newtonian central configurations for all positive masses ${SPDX_CTA_NOTE}`,
+  },
 };
 
 export const REDUCTION_CHAIN_FILES = [

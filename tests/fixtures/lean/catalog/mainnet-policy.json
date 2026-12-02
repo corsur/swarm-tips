@@ -11,6 +11,204 @@
       "literature_checked": "2026-11-28",
       "nonvacuous_witness": "nonvacuous/bidir-brocard-factorial-squares.nonvacuous.lean"
     },
+    "bidir-phil-condorcet-winning-set-4": {
+      "status": "open-problem",
+      "statement_sha256": "0af152d5b078b27dec19a222bd271d0829903b5eef619c238a5cc1ad5212c79a",
+      "open_problem_ref": "https://github.com/pras1712/condorcet-dimension-4",
+      "world_record": "Universal upper bound <= 5 proved (Song-Nguyen-Lin, improving Charikar et al. 2025 <= 6); lower bound >= 4 proved & Lean-formalized Nov 20, 2026 ('Elections with Condorcet Dimension 4', opposition > 51.48% vs every triple); whether maximum Condorcet dimension is 4 or 5 remains open.",
+      "literature_checked": "2026-12-02",
+      "nonvacuous_witness": "nonvacuous/bidir-phil-condorcet-winning-set-4.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "0af152d5b078b27dec19a222bd271d0829903b5eef619c238a5cc1ad5212c79a",
+          "provider": "xai",
+          "model": "grok-4",
+          "iterations": 9,
+          "duration_secs": 169,
+          "tested_at": "2026-12-02T14:54:43.807Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        },
+        {
+          "passed": true,
+          "statement_sha256": "0af152d5b078b27dec19a222bd271d0829903b5eef619c238a5cc1ad5212c79a",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 10,
+          "duration_secs": 1080,
+          "tested_at": "2026-12-02T15:10:48.656Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "10 Lean 4.33 compiler runs across 5 suites: verified non-vacuity (S.Nonempty, rank-reversal invariance, strict 2*card < n matching Elkind-Lang-Saffidine 2015), proved all boundary regimes (m <= 7, n <= 7), reproduced Geist's 6x6 dim-3 separation and the exact (m=8, n=8) covering barrier, and tested cyclic/grade-table perturbations (<= 0.42 opposition for k=4); live web/arXiv/HexagonMath check (Dec 2, 2026) confirms max Condorcet dimension 4 vs 5 remains open between Song-Nguyen-Lin (<= 5, SODA 2026) and Ramakrishnan-Wang (>= 4, Nov 2026). 0 breaches."
+        }
+      ]
+    },
+    "bidir-phil-efx-four-agents": {
+      "status": "open-problem",
+      "statement_sha256": "fd64bec5985c8373589a944469e77f00d47e3bd013191611dfba8bd05a4431b2",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Envy-free_item_allocation#EFX",
+      "world_record": "Complete EFX proved for n <= 3 additive agents (Chaudhury-Garg-Mehlhorn 2020) and for n = 4 additive agents with m <= 9 goods (Mehlhorn et al. Aug 2026) or 1 charity item (Berger et al. 2022); unrestricted m for n = 4 strictly positive additive agents remains open.",
+      "literature_checked": "2026-12-02",
+      "nonvacuous_witness": "nonvacuous/bidir-phil-efx-four-agents.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "fd64bec5985c8373589a944469e77f00d47e3bd013191611dfba8bd05a4431b2",
+          "provider": "xai",
+          "model": "grok-4",
+          "iterations": 12,
+          "duration_secs": 191,
+          "tested_at": "2026-12-02T11:03:59.562Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        },
+        {
+          "passed": true,
+          "statement_sha256": "fd64bec5985c8373589a944469e77f00d47e3bd013191611dfba8bd05a4431b2",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 11,
+          "duration_secs": 530,
+          "tested_at": "2026-12-02T15:05:20.759Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "11 Lean 4.33 compiler runs across 6 suites: proved IsEFX4 equals standard Finset.erase EFX (no Nat-sub truncation), complete partition & non-vacuity, m <= 4 & no empty bundle for m >= 5, Plaut-Roughgarden identical-valuation EFX directly on IsEFX4, refuted EF1/leximin shortcuts, searched 4,100+ m=10..12 matrices; confirmed open beyond m <= 9 (arXiv:2608.08590, Dec 2026). 0 breaches."
+        }
+      ]
+    },
+    "bidir-phil-kuznetsov-topological-completeness": {
+      "status": "open-problem",
+      "statement_sha256": "7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189",
+      "open_problem_ref": "https://arxiv.org/abs/2104.05961",
+      "world_record": "Kripke-incomplete intermediate logics exist (Shehtman 1977; Litak 2004) and bi-Heyting/HB topological incompleteness was proved (Bezhanishvili-Gabelaia-Jibladze, J. Math. Log. 2022); Kuznetsov's original topological completeness problem for standard intermediate logics over IPC remains open.",
+      "literature_checked": "2026-12-02",
+      "nonvacuous_witness": "nonvacuous/bidir-phil-kuznetsov-topological-completeness.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189",
+          "provider": "xai",
+          "model": "grok-4",
+          "iterations": 9,
+          "duration_secs": 142,
+          "tested_at": "2026-12-02T14:57:06.580Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        },
+        {
+          "passed": true,
+          "statement_sha256": "7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 12,
+          "duration_secs": 820,
+          "tested_at": "2026-12-02T15:06:20.450Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "12 Lean 4.33 compiler runs across 5 suites: verified exact Tarski open-set semantics (U ==> V = interior (U^c U V)) on Mathlib Opens X, proved full soundness and Lindenbaum-Tarski Heyting algebra completeness of the 9-axiom IntDerives system, proved Type 0 equivalence to single-space topological completeness via countable disjoint unions, and showed prime-filter embeddings fail to preserve arbitrary Ax (OnePoint N violates LEM); confirmed Kuznetsov's 1975 problem over IPC remains open as of Dec 2, 2026 (only bi-Heyting/HB refuted, arXiv:2104.05961). 0 breaches."
+        }
+      ]
+    },
+    "bidir-phys-kochen-specker-3d-lt31": {
+      "status": "open-problem",
+      "statement_sha256": "5703edf245ce503f6d70bf772669e5181e6aaa2ad31f5f665834d14969bf7989",
+      "open_problem_ref": "https://kochen-specker.info/",
+      "world_record": "Minimum 3D Kochen-Specker order bounded in [24, 31] (Conway-Kochen 31 upper bound; Li-Bright-Ganesh & Kirchweger-Peitl-Szeider >= 24 in 2023; recent Lean/SAT lower-bound progress >= 25); Trandafir-Cabello conjecture 31 is minimal; existence of order <= 30 remains open.",
+      "literature_checked": "2026-12-02",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-kochen-specker-3d-lt31.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "5703edf245ce503f6d70bf772669e5181e6aaa2ad31f5f665834d14969bf7989",
+          "provider": "xai",
+          "model": "grok-4",
+          "iterations": 9,
+          "duration_secs": 149,
+          "tested_at": "2026-12-02T15:02:12.057Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        },
+        {
+          "passed": true,
+          "statement_sha256": "5703edf245ce503f6d70bf772669e5181e6aaa2ad31f5f665834d14969bf7989",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 15,
+          "duration_secs": 420,
+          "tested_at": "2026-12-02T15:05:44.138Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "Adversarial Lean 4 red-team audit (15 compiler runs, 6 proof suites) found zero formalization loopholes: Lagrange's identity confirms cross3Sq!=0 strictly enforces linear independence over R, Conway-Kochen 31 satisfies IsKSSet3D 31 and is formally verified vertex-critical (all 31 deletions at n=30 are 010-colorable), C4-free combinatorics resolves n<=6 while a C4-free non-010-colorable 20-ray ZMod 5 system proves real-geometric depth, and literature as of Dec 2026 (Li-Ganesh arXiv:2611.35799) confirms the minimum 3D KS order remains open in [25..31]. 0 breaches."
+        }
+      ]
+    },
+    "bidir-phys-smale-6th-planar-6body": {
+      "status": "open-problem",
+      "statement_sha256": "e9ac095df87005b4510825e7575c7ae843f7c9c49deea9d1c1acf67f348b0656",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Smale%27s_problems#Problem_6",
+      "world_record": "Planar central-configuration finiteness proved for N <= 4 (Hampton-Moeckel 2006) and all positive masses at N = 5 (Oct 2026); at N = 6 proved only outside an exceptional algebraic hypersurface of masses (Oct 2026); all positive masses for N = 6 remains open.",
+      "literature_checked": "2026-12-02",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-smale-6th-planar-6body.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "e9ac095df87005b4510825e7575c7ae843f7c9c49deea9d1c1acf67f348b0656",
+          "provider": "xai",
+          "model": "grok-4",
+          "iterations": 9,
+          "duration_secs": 168,
+          "tested_at": "2026-12-02T15:05:00.862Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        },
+        {
+          "passed": true,
+          "statement_sha256": "e9ac095df87005b4510825e7575c7ae843f7c9c49deea9d1c1acf67f348b0656",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 16,
+          "duration_secs": 608,
+          "tested_at": "2026-12-02T15:05:23.031Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "16 Lean 4.33 compiler runs across 6 suites: verified exact Newtonian CC sign & virial identity lam = U > 0 via 0-sorry regular hexagon proof, strict denominator positivity (no 0/0 loophole), full Sim+(2) translation/scaling/rotation orbit elimination, and positive-mass guard; confirmed unconditional N=6 all-positive-masses finiteness remains open as of Dec 2, 2026 (post-Oct 2026 N=5 & arXiv:2610.23329 Part I). 0 breaches."
+        }
+      ]
+    },
+    "bidir-phys-zauner-sic-povm": {
+      "status": "open-problem",
+      "statement_sha256": "f7da8544ea1e415e5412d6678f034a59a2e75ceb04ac36e6c2cd6f7665c1353c",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/SIC-POVM#Zauner's_conjecture",
+      "world_record": "Exact or numerical SIC-POVMs constructed past d = 193 and conditionally linked to real-quadratic Stark conjectures (Appleby-Flammia-Kopp); universal existence for all finite dimensions d >= 2 remains open.",
+      "literature_checked": "2026-12-02",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-zauner-sic-povm.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "f7da8544ea1e415e5412d6678f034a59a2e75ceb04ac36e6c2cd6f7665c1353c",
+          "provider": "xai",
+          "model": "grok-4",
+          "iterations": 9,
+          "duration_secs": 155,
+          "tested_at": "2026-12-02T14:59:42.354Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        },
+        {
+          "passed": true,
+          "statement_sha256": "f7da8544ea1e415e5412d6678f034a59a2e75ceb04ac36e6c2cd6f7665c1353c",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 17,
+          "duration_secs": 700,
+          "tested_at": "2026-12-02T15:05:21.885Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "17 Lean 4.33 compiler runs across 5 suites: explicit AST audit confirmed genuine starRingEnd conjugation, Complex.normSq, real 1/(d+1) division, and d >= 2 guard; kernel-verified d=2 tetrahedral & d=3 Hesse SIC-POVMs, proved general Welch bound & automatic POVM tight-frame completeness plus no real d=2 SIC; confirmed universal d >= 2 open as of Dec 2026 (arXiv:2501.03970, arXiv:2611.01524). 0 breaches."
+        }
+      ]
+    },
     "bidir-software-fv-eigentrust-scc-sybil-bound": {
       "status": "novel-unpublished",
       "statement_sha256": "8097117892d968207c08fe2ec8d556019b5d767811c754d2e891539c69c65c6b",

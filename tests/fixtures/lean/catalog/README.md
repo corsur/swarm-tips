@@ -69,3 +69,9 @@ elaborates under the cap; otherwise it stays here as deferred).
 | open/chain-rh-meta-2-nonstandard-ultrapower-pi1.lean           | Track E [2/4 → Π₁⁰ RH Metamathematics] | Full `Δ₀` Łoś ultrapower theorem (`BoundedArithFormula`) & Robinson `Δ₀` overspill |
 | open/chain-rh-meta-3-godel-kleene-pi1-unprovability.lean       | Track E [3/4 → Π₁⁰ RH Metamathematics] | `Nat.Partrec.Code` Π₁⁰ compiler + Gödel–Turing RE unprovability + non-conservativity barrier      |
 | open/chain-rh-meta-4-zfc-inaccessible-universe-reflection.lean | Track E [4/4 → Π₁⁰ RH Metamathematics] | Zermelo (1930): `Cardinal.IsInaccessible κ ↔ V_{κ.ord}` is an ω-standard ZFC Replacement universe |
+| open/bidir-phil-efx-four-agents.lean                           | Philosophy [Distributive Justice]      | Bidirectional: complete EFX allocation existence for 4 strictly positive additive agents          |
+| open/bidir-phil-condorcet-winning-set-4.lean                   | Philosophy [Democratic Theory]         | Bidirectional: Condorcet dimension `4` vs `5` — winning set size `≤ 4` (post-Nov 2026 frontier)   |
+| open/bidir-phil-kuznetsov-topological-completeness.lean        | Philosophy [Philosophy of Logic]       | Bidirectional: Kuznetsov's Problem (1975) topological completeness of intermediate logics over IPC |
+| open/bidir-phys-zauner-sic-povm.lean                           | Physics [Quantum Foundations / QBism]  | Bidirectional: Zauner's Conjecture (1999) universal SIC-POVM existence in `ℂ^d` for all `d ≥ 2`   |
+| open/bidir-phys-kochen-specker-3d-lt31.lean                    | Physics [Quantum Contextuality]        | Bidirectional: minimum 3D Kochen–Specker system `≤ 30` rays (Conway–Kochen 31 optimality)         |
+| open/bidir-phys-smale-6th-planar-6body.lean                    | Physics [Classical Mechanics]          | Bidirectional: Smale's 6th Problem finiteness of planar 6-body central configurations (`m_i > 0`) |
