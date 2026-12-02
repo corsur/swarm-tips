@@ -75,7 +75,22 @@
           "web_literature_checked": true,
           "notes": "11 Lean 4.33 compiler runs across 6 suites: proved IsEFX4 equals standard Finset.erase EFX (no Nat-sub truncation), complete partition & non-vacuity, m <= 4 & no empty bundle for m >= 5, Plaut-Roughgarden identical-valuation EFX directly on IsEFX4, refuted EF1/leximin shortcuts, searched 4,100+ m=10..12 matrices; confirmed open beyond m <= 9 (arXiv:2608.08590, Dec 2026). 0 breaches."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-phil-efx-four-agents",
+        "status": "open-problem",
+        "statement_sha256": "fd64bec5985c8373589a944469e77f00d47e3bd013191611dfba8bd05a4431b2",
+        "nonvacuous_sha256": "d3aea5f1513dcbebbab278280c9d5d530abe776c263f8a8be35515692f06954a",
+        "literature_checked": "2026-12-02",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-02T15:05:20.759Z",
+        "web_literature_checked": true,
+        "issued_at": 1796224926,
+        "expires_at": 1798816926,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "2uCMazjMMx7aMP3BXJiYG9rb24upAU9jYbe3mf25KWkt5buGihaAFYEu6dQ9fQKZmLiLpsKGcuEawz8HWcJqWDDt"
+      }
     },
     "bidir-phil-kuznetsov-topological-completeness": {
       "status": "open-problem",
