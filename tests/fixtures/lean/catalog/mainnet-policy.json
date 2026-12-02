@@ -239,7 +239,22 @@
           "attacks": ["cheat", "disprove", "prove"],
           "web_literature_checked": false
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "erdos-straus",
+        "status": "open-problem",
+        "statement_sha256": "d57907a45edbdd5fbf57c1b0858a19aac7c2cec17df395b7b18db5fca16be923",
+        "nonvacuous_sha256": "bd0d71f67b32bde85e6424040110cca0134534f018f1f8b5dbb8daf04477a624",
+        "literature_checked": "2026-12-01",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-01T14:58:59.151Z",
+        "web_literature_checked": true,
+        "issued_at": 1796207105,
+        "expires_at": 1798799105,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "eZJyYCc9vd7qy8EWUQMvNw6nLMRcKN15vz142fwXxc5ykipDGZyWiGhnWXSTfDAh4ih4gSgNmUUQhrQFghUM7fC"
+      }
     },
     "goldbach": {
       "status": "open-problem",
