@@ -186,7 +186,22 @@
           "web_literature_checked": true,
           "notes": "Adversarial Lean 4 red-team audit (15 compiler runs, 6 proof suites) found zero formalization loopholes: Lagrange's identity confirms cross3Sq!=0 strictly enforces linear independence over R, Conway-Kochen 31 satisfies IsKSSet3D 31 and is formally verified vertex-critical (all 31 deletions at n=30 are 010-colorable), C4-free combinatorics resolves n<=6 while a C4-free non-010-colorable 20-ray ZMod 5 system proves real-geometric depth, and literature as of Dec 2026 (Li-Ganesh arXiv:2611.35799) confirms the minimum 3D KS order remains open in [25..31]. 0 breaches."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-phys-kochen-specker-3d-lt31",
+        "status": "open-problem",
+        "statement_sha256": "5703edf245ce503f6d70bf772669e5181e6aaa2ad31f5f665834d14969bf7989",
+        "nonvacuous_sha256": "993298ec804335bbe3ac351f7c3f54ed611d962426620979d5f1a7a524eb8654",
+        "literature_checked": "2026-12-02",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-02T15:05:44.138Z",
+        "web_literature_checked": true,
+        "issued_at": 1796225890,
+        "expires_at": 1798817890,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "3U4znz3J7ZaWZgpSrfm2mfhomJQuhZiH3V49mzFsgyX8KjoZo82u9XwCFJ1dwUXuVhGUnSYTnvUjXkxUghpZtiBf"
+      }
     },
     "bidir-phys-smale-6th-planar-6body": {
       "status": "open-problem",
