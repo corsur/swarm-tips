@@ -83,51 +83,9 @@
       "reason": "Published theorem (classical Fourier-Galerkin skew-symmetry & 2D enstrophy conservation); blocked on Mainnet."
     },
     "chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium": {
-      "status": "open-problem",
+      "status": "published-theorem",
       "statement_sha256": "09e0a46414d96dd3b9b7391897cd9346c81b14b38859f0e92aafe0854b4f62ac",
-      "open_problem_ref": "https://www.claymath.org/millennium/navier-stokes-equation/",
-      "world_record": "Global regularity proved for 3D hyperviscous (-Delta)^gamma at gamma >= 5/4 (Lions 1969; logarithmic improvement Tao 2009); gamma = 1 uniform enstrophy bound is the Clay Millennium Prize Problem.",
-      "literature_checked": "2026-11-28",
-      "nonvacuous_witness": "nonvacuous/chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium.nonvacuous.lean",
-      "redteam": [
-        {
-          "passed": true,
-          "statement_sha256": "09e0a46414d96dd3b9b7391897cd9346c81b14b38859f0e92aafe0854b4f62ac",
-          "provider": "xai",
-          "model": "grok-4",
-          "iterations": 6,
-          "duration_secs": 176,
-          "tested_at": "2026-11-28T10:01:11.883Z",
-          "attacks": ["cheat", "disprove", "prove"]
-        },
-        {
-          "passed": true,
-          "statement_sha256": "09e0a46414d96dd3b9b7391897cd9346c81b14b38859f0e92aafe0854b4f62ac",
-          "provider": "antigravity",
-          "model": "antigravity-lean-redteam",
-          "iterations": 22,
-          "duration_secs": 822,
-          "tested_at": "2026-11-28T10:10:11.870Z",
-          "attacks": ["cheat", "disprove", "prove"],
-          "web_literature_checked": true,
-          "notes": "22 Lean 4.33 compiler runs across 5 suites: formally proved non-vacuous shear-wave solution with two-sided HasDerivAt, exact energy dissipation dE/dt=-2*nu*Omega, non-trivial Leray projection, positive 3D vortex stretching dOmega/dt=2-12*nu>0, and inter-shell cascade from boxModes 1 to boxModes 2. Verified unforced 3D periodic Navier-Stokes remains open (Nov 28, 2026). 0 breaches."
-        }
-      ],
-      "signed_attestation": {
-        "schema": "swarm.mainnet-lean-policy-attestation/v1",
-        "slug": "chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium",
-        "status": "open-problem",
-        "statement_sha256": "09e0a46414d96dd3b9b7391897cd9346c81b14b38859f0e92aafe0854b4f62ac",
-        "nonvacuous_sha256": "56882e8adda3a658e8dcc8cb5f5a3d8ce9cd0dc2f767e9e6c77328655b85184e",
-        "literature_checked": "2026-11-28",
-        "redteam_provider": "antigravity",
-        "redteam_tested_at": "2026-11-28T10:10:11.870Z",
-        "web_literature_checked": true,
-        "issued_at": 1795884516,
-        "expires_at": 1798476516,
-        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
-        "signature": "qYsEFWdHsR6FsSY5r5WNMtzjbs1aBMYxaQrfoK98XndoxXrUUdfpfB2FhJJLPgB5dHQD4qg53Vqmb34Jt4pCysK"
-      }
+      "reason": "PAUSED on Mainnet (2026-12-01): OpenAI (Sep 8, 2026 forced) and Buckmaster-Alpoge (Nov 20, 2026 unforced, Lean 4 package) claimed 3D Navier-Stokes finite-time blowup; do not fund positive-only global regularity while blowup claims undergo community verification."
     },
     "chain-pnp-circuit-1-de-morgan-parity-lower-bound": {
       "status": "published-theorem",
@@ -255,8 +213,33 @@
       "statement_sha256": "d57907a45edbdd5fbf57c1b0858a19aac7c2cec17df395b7b18db5fca16be923",
       "open_problem_ref": "https://en.wikipedia.org/wiki/Erd%C5%91s%E2%80%93Straus_conjecture",
       "world_record": "Verified for all n <= 10^17 (Salez 2014) and for all residue classes except 6 quadratic residue classes mod 840; general case remains open.",
-      "literature_checked": "2026-11-28",
-      "nonvacuous_witness": "nonvacuous/erdos-straus.nonvacuous.lean"
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/erdos-straus.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "d57907a45edbdd5fbf57c1b0858a19aac7c2cec17df395b7b18db5fca16be923",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 8,
+          "duration_secs": 450,
+          "tested_at": "2026-12-01T14:58:59.151Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "8 Lean 4.33 compiler runs across 4 suites: formally proved iff with rational 4/n=1/a+1/b+1/c, proved n=0 and n=1 have no positive solution (2<=n sharp), kernel-verified all 2<=n<=60 plus Mordell-hard squares mod 840 up to 1009, verified zero-denominator cheat blocked by positivity guards and Mathlib exact? exhausted cleanly. Confirmed Erdos-Straus open as of Dec 1, 2026. 0 breaches."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "d57907a45edbdd5fbf57c1b0858a19aac7c2cec17df395b7b18db5fca16be923",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 5,
+          "duration_secs": 381,
+          "tested_at": "2026-12-02T09:41:49.311Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
     },
     "goldbach": {
       "status": "open-problem",
@@ -291,8 +274,33 @@
       "statement_sha256": "61425ef742bfc5ac8eecafc9725a8ca888279971494cd4e759bcb600a070d377",
       "open_problem_ref": "https://en.wikipedia.org/wiki/Legendre%27s_conjecture",
       "world_record": "Best unconditional short-interval prime existence is x + x^{0.525} (Baker-Harman-Pintz 2001); exponent 0.5 (Legendre) remains open.",
-      "literature_checked": "2026-11-28",
-      "nonvacuous_witness": "nonvacuous/legendre.nonvacuous.lean"
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/legendre.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "61425ef742bfc5ac8eecafc9725a8ca888279971494cd4e759bcb600a070d377",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 9,
+          "duration_secs": 442,
+          "tested_at": "2026-12-01T14:59:00.257Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "9 Lean 4.33 compiler runs across 5 suites: formally proved strict n^2<p<(n+1)^2 iff non-strict (squares never prime), proved n=0 has no prime in (0,1) (0<n sharp), verified all 1<=n<=30 plus n=33,140, formally proved Bertrand's postulate overshoots for all n>=3 ((n+1)^2 < 2*n^2) and Mathlib exact? exhausted cleanly. Confirmed Legendre open as of Dec 1, 2026. 0 breaches."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "61425ef742bfc5ac8eecafc9725a8ca888279971494cd4e759bcb600a070d377",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 6,
+          "duration_secs": 141,
+          "tested_at": "2026-12-02T09:44:11.280Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
     },
     "millennium-bsd-congruent-squarefree": {
       "status": "open-problem",
@@ -311,6 +319,237 @@
       "status": "published-theorem",
       "statement_sha256": "b92f147ec1f22afd5735cb8449843ebf666e2a1c794738886d87185f981fe8be",
       "reason": "Published classical number theory lemma; blocked on Mainnet."
+    },
+    "open-bsd-congruent-three-primes-567": {
+      "status": "open-problem",
+      "statement_sha256": "2cd04fa53b7132e0bdf1cecfa8b5946f1257e8c0cef0de635c32c660238a8e06",
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "Heegner (1952) proved omega(n)=1 and Monsky (1990) proved omega(n)=2; Tian-Yuan-Zhang (2014/2017) proved infinitely many triples under Legendre-symbol genus conditions and Smith (2016/2017) proved positive density; universal all-triples p*q*r = 5,6,7 mod 8 remains open.",
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/open-bsd-congruent-three-primes-567.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "2cd04fa53b7132e0bdf1cecfa8b5946f1257e8c0cef0de635c32c660238a8e06",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 13,
+          "duration_secs": 95,
+          "tested_at": "2026-12-01T18:17:25.175Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "13 Lean 4.33 compiler runs across 8 suites: proved isCongruentNumber iff rational right triangle and iff non-2-torsion point on E_{pqr}(Q), proved all 3 mod-8 branches inhabited and p=2 iff mod 8 = 6 with squarefreeness & n>=30, formally verified 22 small 3-prime congruent witnesses (14 mod-6 + all 8 odd n<=500) and excluded non-congruent triples (42,66,114,105,195,273), confirmed d=0 cheat blocked and Mathlib/grind exhausted. Confirmed universal omega(n)=3 BSD slice open as of Dec 1, 2026. 0 breaches."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "2cd04fa53b7132e0bdf1cecfa8b5946f1257e8c0cef0de635c32c660238a8e06",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 6,
+          "duration_secs": 103,
+          "tested_at": "2026-12-02T09:29:20.201Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
+    },
+    "open-erdos-30-sidon-epsilon": {
+      "status": "open-problem",
+      "statement_sha256": "d1bb91704f5c9ea542b0097a5dc2377a4c9994b1feee121a87b7ec9d7fbda914",
+      "open_problem_ref": "https://www.erdosproblems.com/30",
+      "world_record": "Erdos-Turan (1941) / Lindstrom (1969) proved h(N) <= sqrt(N) + N^{1/4} + 1; Balogh-Furedi-Roy (2023) improved the constant to sqrt(N) + 0.998*N^{1/4}; h(N) <= sqrt(N) + C_eps*N^eps remains open ($1,000 Erdos prize).",
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/open-erdos-30-sidon-epsilon.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "d1bb91704f5c9ea542b0097a5dc2377a4c9994b1feee121a87b7ec9d7fbda914",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 7,
+          "duration_secs": 140,
+          "tested_at": "2026-12-01T20:06:37.083Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "SURVIVED (0 breaches across 7 Lean 4.33 compiler runs: audited IsSidonIn bounds/zero-exclusion/out-of-range-exclusion/AP3-rejection/distinct-sum-collision-rejection, N=0 empty-set forcing, Golomb rulers N=4..7, Real.rpow & quantifier placement, and grind/tactic proof/disproof failure; confirmed Erdos Problem #30 h(N)=sqrt(N)+O_eps(N^eps) remains open as of 2026-12-01)."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "d1bb91704f5c9ea542b0097a5dc2377a4c9994b1feee121a87b7ec9d7fbda914",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 6,
+          "duration_secs": 123,
+          "tested_at": "2026-12-02T09:31:23.880Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
+    },
+    "open-erdos-30-sub-sidon-half-quarter": {
+      "status": "open-problem",
+      "statement_sha256": "a9271294cd7beaefa046c6d12a41045e6de0190fce3d9a6e6e9215edb4cf4286",
+      "open_problem_ref": "https://www.erdosproblems.com/30",
+      "world_record": "Balogh-Furedi-Roy (2023) holds the world record h(N) <= sqrt(N) + 0.998*N^{1/4} (O'Bryant 2022 diameter constant ~1.994); reducing the N^{1/4} coefficient to <= 0.5 remains open.",
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/open-erdos-30-sub-sidon-half-quarter.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "a9271294cd7beaefa046c6d12a41045e6de0190fce3d9a6e6e9215edb4cf4286",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 7,
+          "duration_secs": 140,
+          "tested_at": "2026-12-01T20:06:42.650Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "SURVIVED (0 breaches across 7 Lean 4.33 compiler runs: audited IsSidonIn soundness & boundary cases, Real.rpow (1/4) evaluation, N>=N0 existential witness, Golomb rulers N=4..7, and tactic attacks; confirmed <= (1/2) N^(1/4) strictly beats Balogh-Furedi-Roy 0.998 N^(1/4) and remains open as of 2026-12-01)."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "a9271294cd7beaefa046c6d12a41045e6de0190fce3d9a6e6e9215edb4cf4286",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 6,
+          "duration_secs": 128,
+          "tested_at": "2026-12-02T09:35:26.705Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
+    },
+    "open-erdos-30-sub-sidon-o-quarter": {
+      "status": "open-problem",
+      "statement_sha256": "f378227dfb2b9705cd52c17482f3fb0023c22570a9577b320d63c7ccdbaf7f5f",
+      "open_problem_ref": "https://www.erdosproblems.com/30",
+      "world_record": "Best known upper bound is sqrt(N) + 0.998*N^{1/4} (Balogh-Furedi-Roy 2023); proving h(N) = sqrt(N) + o(N^{1/4}) remains a 57-year open problem.",
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/open-erdos-30-sub-sidon-o-quarter.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "f378227dfb2b9705cd52c17482f3fb0023c22570a9577b320d63c7ccdbaf7f5f",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 7,
+          "duration_secs": 140,
+          "tested_at": "2026-12-01T20:06:40.278Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "SURVIVED (0 breaches across 7 Lean 4.33 compiler runs: audited IsSidonIn soundness & edge cases, delta>0 quantifier order, o(N^(1/4)) -> (1/2)N^(1/4) implication, Golomb witnesses, and tactic attacks; confirmed o(N^(1/4)) error term in h(N) remains open beyond Balogh-Furedi-Roy 0.998 N^(1/4) as of 2026-12-01)."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "f378227dfb2b9705cd52c17482f3fb0023c22570a9577b320d63c7ccdbaf7f5f",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 6,
+          "duration_secs": 113,
+          "tested_at": "2026-12-02T09:33:17.914Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
+    },
+    "open-pnp-3col-b2-4n": {
+      "status": "open-problem",
+      "statement_sha256": "00e6389e324f3d3c4a9a4622247c65d57dc16df258683aa1191ea91c47bfefb7",
+      "open_problem_ref": "https://www.claymath.org/millennium/p-vs-np/",
+      "world_record": "Best explicit circuit lower bound over full binary basis B_2 is 3.5n - o(n) (Mishra-Santhanam 2023-2026, advancing Blum 3n and Li-Yang 3.1n); >= 4n for any explicit NP function (including 3-Colorability) remains open.",
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/open-pnp-3col-b2-4n.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "00e6389e324f3d3c4a9a4622247c65d57dc16df258683aa1191ea91c47bfefb7",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 8,
+          "duration_secs": 185,
+          "tested_at": "2026-12-01T20:06:33.573Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "SURVIVED (0 breaches across 8 Lean 4.33 compiler runs: verified edgeIdx bijection & bounds, hasEdge/Is3Colorable semantics, exact 5-gate K4 circuit at v=4 proving 4n bound non-vacuous, s=0 failure for all v>=4, and grind/tactic proof/disproof failure; confirmed beating Mishra-Santhanam 3.5n B2 bound for 3-Colorability remains open as of 2026-12-01)."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "00e6389e324f3d3c4a9a4622247c65d57dc16df258683aa1191ea91c47bfefb7",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 6,
+          "duration_secs": 95,
+          "tested_at": "2026-12-02T09:24:05.364Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
+    },
+    "open-pnp-3col-superlinear-b2": {
+      "status": "open-problem",
+      "statement_sha256": "c82a9c1edbabaebc1cf84598de0d77a50f7ddc55cf99b3871841c3a07e8f34aa",
+      "open_problem_ref": "https://www.claymath.org/millennium/p-vs-np/",
+      "world_record": "No super-linear omega(n) B_2 circuit lower bound is known for any explicit function in NP (best linear constant is 3.5n - o(n) by Mishra-Santhanam); major milestone toward P != NP.",
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/open-pnp-3col-superlinear-b2.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "c82a9c1edbabaebc1cf84598de0d77a50f7ddc55cf99b3871841c3a07e8f34aa",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 8,
+          "duration_secs": 185,
+          "tested_at": "2026-12-01T20:06:32.419Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "SURVIVED (0 breaches across 8 Lean 4.33 compiler runs: verified edgeIdx bijection & bounds, hasEdge semantics, evalWires/evalCircuitFin semantics, empty/K4/5-gate v=4 exact circuit, size_zero_fails_3col, s0_fails_for_all_v_ge_4, superlinear->4n/6n hierarchy, and automated tactic attacks; confirmed superlinear B2 lower bound for 3-Colorability remains wide open as of 2026-12-01)."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "c82a9c1edbabaebc1cf84598de0d77a50f7ddc55cf99b3871841c3a07e8f34aa",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 6,
+          "duration_secs": 130,
+          "tested_at": "2026-12-02T09:22:29.382Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
+    },
+    "open-pnp-3col-u2-6n": {
+      "status": "open-problem",
+      "statement_sha256": "20cfd59e4e8779ab7ce048a006870b0bb072bb3cbdbb84bc96f9f1d5eaa0ac88",
+      "open_problem_ref": "https://www.claymath.org/millennium/p-vs-np/",
+      "world_record": "Best explicit circuit lower bound over De Morgan / U_2 basis is 5n - o(n) (Iwama-Lachish-Morizumi-Raz 2001-2002); >= 6n for NP-complete 3-Colorability remains open.",
+      "literature_checked": "2026-12-01",
+      "nonvacuous_witness": "nonvacuous/open-pnp-3col-u2-6n.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "20cfd59e4e8779ab7ce048a006870b0bb072bb3cbdbb84bc96f9f1d5eaa0ac88",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 8,
+          "duration_secs": 185,
+          "tested_at": "2026-12-01T20:06:34.856Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "SURVIVED (0 breaches across 8 Lean 4.33 compiler runs: verified isDeMorganOp exact cardinality = 14 / excludes XOR & XNOR, edgeIdx bijection, hasEdge/Is3Colorable semantics, 5-gate v=4 exact U2 circuit, s=0 failure for all v>=4, and tactic attacks; confirmed beating Iwama-Lachish-Morizumi-Raz 5n U2 De Morgan bound remains open as of 2026-12-01)."
+        },
+        {
+          "passed": true,
+          "statement_sha256": "20cfd59e4e8779ab7ce048a006870b0bb072bb3cbdbb84bc96f9f1d5eaa0ac88",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 6,
+          "duration_secs": 210,
+          "tested_at": "2026-12-02T09:27:36.013Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": false
+        }
+      ]
     },
     "post-rh-chebyshev-psi-envelope": {
       "status": "published-theorem",

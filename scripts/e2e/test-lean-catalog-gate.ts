@@ -26,6 +26,7 @@ import {
   CATALOG_DIR,
   CHAIN_TASK_CONFIG,
   CatalogEntry,
+  FRONTIER_TASK_CONFIG,
   classifyMathlibProbeSlice,
   fetchSettledMainnetIndex,
   findUnbakedSwarmDefsImports,
@@ -37,9 +38,11 @@ import {
   MainnetPolicyManifest,
   negateStatementProp,
   normalizedStatementSha256,
+  orderCatalogParentsFirst,
   parseLeanPolicyArg,
   parseNetworkArg,
   ProofRegistryManifest,
+  resolveSubBountyCampaignFields,
   sha256Hex,
   UNFOLD_DEFS_BY_MODULE,
   WRAPPER_DEFS_BY_MODULE,
@@ -1038,15 +1041,26 @@ async function runUnitTests(): Promise<void> {
       /not classified in mainnet-policy\.json/
     );
 
-    // 9c. Open problems without red-team attestation fail closed when requireRedteam=true
+    // 9c. Paused Navier-Stokes (Sep/Nov 2026 blowup claims) MUST be blocked on Mainnet;
+    // active open problems without red-team attestation fail closed when requireRedteam=true
     const ns4Entry = openByName.get(
       "chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium"
     )!;
     assert.equal(
       ns4Entry.dependsOn,
       undefined,
-      "3D Navier-Stokes Millennium frontier must be decoupled from paid Rung 1-3 prerequisites"
+      "3D Navier-Stokes Millennium frontier must remain decoupled from paid Rung 1-3 prerequisites"
     );
+    assert.throws(
+      () =>
+        assertMainnetEntryAllowed(ns4Entry, mainnetPolicy, {
+          now: fixedNow,
+        }),
+      /published-theorem/
+    );
+
+    const pnpEntry = openByName.get("open-pnp-3col-superlinear-b2")!;
+    assert.ok(pnpEntry, "open-pnp-3col-superlinear-b2 must exist in catalog");
 
     const syntheticPolicy: MainnetPolicyManifest = JSON.parse(
       JSON.stringify(mainnetPolicy)
@@ -1054,10 +1068,11 @@ async function runUnitTests(): Promise<void> {
     for (const polEntry of Object.values(syntheticPolicy.entries)) {
       delete polEntry.signed_attestation;
     }
-    delete syntheticPolicy.entries[ns4Entry.name].redteam;
+    delete syntheticPolicy.entries[pnpEntry.name].redteam;
+    syntheticPolicy.entries[pnpEntry.name].literature_checked = "2026-11-28";
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(ns4Entry, syntheticPolicy, {
+        assertMainnetEntryAllowed(pnpEntry, syntheticPolicy, {
           now: fixedNow,
           requireRedteam: true,
         }),
@@ -1065,10 +1080,10 @@ async function runUnitTests(): Promise<void> {
     );
 
     // 9d. Offline LLM attestation with web_literature_checked=false MUST fail closed (prevents missing newly published proofs like Nov 6, 2026 Aaronson-Ambainis)
-    const ns4Sha = sha256Hex(ns4Entry.statement);
-    syntheticPolicy.entries[ns4Entry.name].redteam = {
+    const pnpSha = sha256Hex(pnpEntry.statement);
+    syntheticPolicy.entries[pnpEntry.name].redteam = {
       passed: true,
-      statement_sha256: ns4Sha,
+      statement_sha256: pnpSha,
       provider: "xai",
       model: "grok-4",
       iterations: 6,
@@ -1079,7 +1094,7 @@ async function runUnitTests(): Promise<void> {
     };
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(ns4Entry, syntheticPolicy, {
+        assertMainnetEntryAllowed(pnpEntry, syntheticPolicy, {
           now: fixedNow,
           requireRedteam: true,
         }),
@@ -1087,9 +1102,9 @@ async function runUnitTests(): Promise<void> {
     );
 
     // Valid web-literature-checked Antigravity red-team attestation bound to statement_sha256 passes
-    syntheticPolicy.entries[ns4Entry.name].redteam = {
+    syntheticPolicy.entries[pnpEntry.name].redteam = {
       passed: true,
-      statement_sha256: ns4Sha,
+      statement_sha256: pnpSha,
       provider: "antigravity",
       model: "antigravity-subagent",
       iterations: 6,
@@ -1098,15 +1113,16 @@ async function runUnitTests(): Promise<void> {
       attacks: ["cheat", "disprove", "prove"],
       web_literature_checked: true,
     };
-    assertMainnetEntryAllowed(ns4Entry, syntheticPolicy, {
+    syntheticPolicy.entries[pnpEntry.name].literature_checked = "2026-11-28";
+    assertMainnetEntryAllowed(pnpEntry, syntheticPolicy, {
       now: fixedNow,
       requireRedteam: true,
     });
 
     // Missing 'disprove' attack fails
-    syntheticPolicy.entries[ns4Entry.name].redteam = {
+    syntheticPolicy.entries[pnpEntry.name].redteam = {
       passed: true,
-      statement_sha256: ns4Sha,
+      statement_sha256: pnpSha,
       provider: "xai",
       model: "grok-4",
       iterations: 6,
@@ -1117,7 +1133,7 @@ async function runUnitTests(): Promise<void> {
     };
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(ns4Entry, syntheticPolicy, {
+        assertMainnetEntryAllowed(pnpEntry, syntheticPolicy, {
           now: fixedNow,
           requireRedteam: true,
         }),
@@ -1125,9 +1141,9 @@ async function runUnitTests(): Promise<void> {
     );
 
     // Stale literature_checked (>30d) fails
-    syntheticPolicy.entries[ns4Entry.name].redteam = {
+    syntheticPolicy.entries[pnpEntry.name].redteam = {
       passed: true,
-      statement_sha256: ns4Sha,
+      statement_sha256: pnpSha,
       provider: "antigravity",
       model: "antigravity-subagent",
       iterations: 6,
@@ -1136,25 +1152,25 @@ async function runUnitTests(): Promise<void> {
       attacks: ["cheat", "disprove", "prove"],
       web_literature_checked: true,
     };
-    syntheticPolicy.entries[ns4Entry.name].literature_checked = "2026-10-01";
+    syntheticPolicy.entries[pnpEntry.name].literature_checked = "2026-10-01";
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(ns4Entry, syntheticPolicy, {
+        assertMainnetEntryAllowed(pnpEntry, syntheticPolicy, {
           now: fixedNow,
           requireRedteam: true,
         }),
       /literature_checked .* is stale/
     );
-    syntheticPolicy.entries[ns4Entry.name].literature_checked = "2026-11-28";
+    syntheticPolicy.entries[pnpEntry.name].literature_checked = "2026-11-28";
 
     // Statement SHA-256 drift fails closed
-    const modifiedNs4: CatalogEntry = {
-      ...ns4Entry,
-      statement: `${ns4Entry.statement}\n-- edited\n`,
+    const modifiedPnp: CatalogEntry = {
+      ...pnpEntry,
+      statement: `${pnpEntry.statement}\n-- edited\n`,
     };
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(modifiedNs4, syntheticPolicy, {
+        assertMainnetEntryAllowed(modifiedPnp, syntheticPolicy, {
           now: fixedNow,
           requireRedteam: true,
         }),
@@ -1372,27 +1388,40 @@ async function runUnitTests(): Promise<void> {
     const testSeedHex = "22".repeat(32);
     const testPubkey = deriveEd25519PubkeyBase58FromSeedHex(testSeedHex);
     const rogueSeedHex = "33".repeat(32);
-    const ns4Entry = loadCatalog(false).find(
-      (e) =>
-        e.name === "chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium"
+    const pnpSignEntry = loadCatalog(false).find(
+      (e) => e.name === "open-pnp-3col-superlinear-b2"
     )!;
     const realPolicy = loadMainnetPolicy();
-    const fixedNow = new Date("2026-11-28T12:00:00Z");
+    const fixedNow = new Date("2026-12-01T12:00:00Z");
 
     // Unsigned entry rejected when requireSignedAttestation=true
     const unsignedPolicy: MainnetPolicyManifest = {
       ...realPolicy,
       entries: {
         ...realPolicy.entries,
-        [ns4Entry.name]: {
-          ...realPolicy.entries[ns4Entry.name],
+        [pnpSignEntry.name]: {
+          ...realPolicy.entries[pnpSignEntry.name],
+          literature_checked: "2026-12-01",
+          redteam: [
+            {
+              passed: true,
+              statement_sha256: sha256Hex(pnpSignEntry.statement),
+              provider: "antigravity",
+              model: "antigravity-lean-redteam",
+              iterations: 10,
+              duration_secs: 240,
+              tested_at: "2026-12-01T09:00:00Z",
+              attacks: ["cheat", "disprove", "prove"],
+              web_literature_checked: true,
+            },
+          ],
           signed_attestation: undefined,
         },
       },
     };
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(ns4Entry, unsignedPolicy, {
+        assertMainnetEntryAllowed(pnpSignEntry, unsignedPolicy, {
           now: fixedNow,
           requireRedteam: true,
           requireSignedAttestation: true,
@@ -1403,7 +1432,7 @@ async function runUnitTests(): Promise<void> {
 
     // Sign with matching seed & verify acceptance
     const signedAtt = signMainnetPolicyEntry(
-      ns4Entry,
+      pnpSignEntry,
       unsignedPolicy,
       testSeedHex,
       {
@@ -1416,13 +1445,13 @@ async function runUnitTests(): Promise<void> {
       ...unsignedPolicy,
       entries: {
         ...unsignedPolicy.entries,
-        [ns4Entry.name]: {
-          ...unsignedPolicy.entries[ns4Entry.name],
+        [pnpSignEntry.name]: {
+          ...unsignedPolicy.entries[pnpSignEntry.name],
           signed_attestation: signedAtt,
         },
       },
     };
-    assertMainnetEntryAllowed(ns4Entry, signedPolicy, {
+    assertMainnetEntryAllowed(pnpSignEntry, signedPolicy, {
       now: fixedNow,
       requireRedteam: true,
       requireSignedAttestation: true,
@@ -1432,7 +1461,7 @@ async function runUnitTests(): Promise<void> {
     // Wrong signer pubkey rejected
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(ns4Entry, signedPolicy, {
+        assertMainnetEntryAllowed(pnpSignEntry, signedPolicy, {
           now: fixedNow,
           requireRedteam: true,
           requireSignedAttestation: true,
@@ -1445,7 +1474,7 @@ async function runUnitTests(): Promise<void> {
     // Expired attestation rejected
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(ns4Entry, signedPolicy, {
+        assertMainnetEntryAllowed(pnpSignEntry, signedPolicy, {
           now: new Date(fixedNow.getTime() + 31 * 24 * 60 * 60 * 1000),
           requireRedteam: true,
           requireSignedAttestation: true,
@@ -1459,8 +1488,8 @@ async function runUnitTests(): Promise<void> {
       ...signedPolicy,
       entries: {
         ...signedPolicy.entries,
-        [ns4Entry.name]: {
-          ...signedPolicy.entries[ns4Entry.name],
+        [pnpSignEntry.name]: {
+          ...signedPolicy.entries[pnpSignEntry.name],
           signed_attestation: {
             ...signedAtt,
             signature: vectorAtt.signature,
@@ -1470,7 +1499,7 @@ async function runUnitTests(): Promise<void> {
     };
     assert.throws(
       () =>
-        assertMainnetEntryAllowed(ns4Entry, forgedPolicy, {
+        assertMainnetEntryAllowed(pnpSignEntry, forgedPolicy, {
           now: fixedNow,
           requireRedteam: true,
           requireSignedAttestation: true,
@@ -1479,7 +1508,7 @@ async function runUnitTests(): Promise<void> {
       /\[POLICY ATTESTATION GUARD\].*invalid Ed25519 signature/
     );
 
-    // Signer refuses to sign a published-theorem entry
+    // Signer refuses to sign a published-theorem entry (including paused Navier-Stokes)
     const publishedEntry = loadCatalog(false).find(
       (e) => e.name === "chain-bsd-1-weierstrass-bijection"
     )!;
@@ -1494,6 +1523,96 @@ async function runUnitTests(): Promise<void> {
   }
   console.log(
     "  [PASS] Cryptographic CI-signed Mainnet Policy Attestation (base58, Rust cross-language Ed25519 vector, signing, tamper/expiry/rogue rejections)"
+  );
+
+  // 11. Accord v2 Frontier Sub-Bounty Seeder helpers (parent ordering, parentSlug auto-resolution, CLI overrides, fail-closed missing parent)
+  {
+    const openByName = new Map(loadCatalog(false).map((e) => [e.name, e]));
+    const pnpParent = openByName.get("open-pnp-3col-superlinear-b2")!;
+    const pnpChild0 = openByName.get("open-pnp-3col-b2-4n")!;
+    const pnpChild1 = openByName.get("open-pnp-3col-u2-6n")!;
+    const bsdChild = openByName.get("open-bsd-congruent-three-primes-567")!;
+    const sidonParent = openByName.get("open-erdos-30-sidon-epsilon")!;
+    const sidonChild0 = openByName.get("open-erdos-30-sub-sidon-o-quarter")!;
+    const sidonChild1 = openByName.get("open-erdos-30-sub-sidon-half-quarter")!;
+    for (const e of [
+      pnpParent,
+      pnpChild0,
+      pnpChild1,
+      bsdChild,
+      sidonParent,
+      sidonChild0,
+      sidonChild1,
+    ]) {
+      assert.ok(e, "all 7 new frontier catalog entries must load");
+      assert.ok(
+        FRONTIER_TASK_CONFIG[e.name]?.escrowLamports,
+        `${e.name} must define FRONTIER_TASK_CONFIG escrow`
+      );
+    }
+
+    // Parents always sort before linked children
+    const ordered = orderCatalogParentsFirst([
+      pnpChild1,
+      sidonChild0,
+      pnpParent,
+      sidonParent,
+    ]);
+    assert.deepEqual(
+      ordered.map((e) => e.name),
+      [
+        "open-pnp-3col-superlinear-b2",
+        "open-erdos-30-sidon-epsilon",
+        "open-pnp-3col-u2-6n",
+        "open-erdos-30-sub-sidon-o-quarter",
+      ]
+    );
+
+    // Parent returns empty sub-bounty fields
+    assert.deepEqual(resolveSubBountyCampaignFields(pnpParent, new Map()), {});
+
+    // Child auto-resolves parentSlug -> parent_task_id with public visibility and 0h embargo
+    const openMap = new Map<string, string>([
+      ["catalog:open-pnp-3col-superlinear-b2", "camp-pnp:task-pnp"],
+      ["catalog:millennium-bsd-congruent-squarefree", "camp-bsd:task-bsd"],
+    ]);
+    assert.deepEqual(resolveSubBountyCampaignFields(pnpChild0, openMap), {
+      parent_task_id: "camp-pnp:task-pnp",
+      parent_subgoal_index: 0,
+      embargo_hours: 0,
+      parent_link_visibility: "public",
+    });
+    assert.deepEqual(resolveSubBountyCampaignFields(bsdChild, openMap), {
+      parent_task_id: "camp-bsd:task-bsd",
+      parent_subgoal_index: 0,
+      embargo_hours: 0,
+      parent_link_visibility: "public",
+    });
+
+    // CLI overrides take precedence over FRONTIER_TASK_CONFIG defaults
+    assert.deepEqual(
+      resolveSubBountyCampaignFields(pnpChild1, new Map(), {
+        parentTaskId: "override-parent:1",
+        parentSubgoalIndex: 7,
+        embargoHours: 24,
+        parentLinkVisibility: "private",
+      }),
+      {
+        parent_task_id: "override-parent:1",
+        parent_subgoal_index: 7,
+        embargo_hours: 24,
+        parent_link_visibility: "private",
+      }
+    );
+
+    // Missing parent fails closed
+    assert.throws(
+      () => resolveSubBountyCampaignFields(sidonChild0, openMap),
+      /\[SUB-BOUNTY GUARD\].*has no open task on target network/
+    );
+  }
+  console.log(
+    "  [PASS] Accord v2 frontier sub-bounty ordering, parentSlug resolution, CLI overrides & fail-closed missing-parent guard"
   );
   console.log("=== All offline unit tests PASSED ===\n");
 }

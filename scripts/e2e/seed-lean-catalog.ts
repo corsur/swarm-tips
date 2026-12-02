@@ -902,6 +902,74 @@ export const CHAIN_TASK_CONFIG: Record<string, ChainTaskMeta> = {
   },
 };
 
+export interface FrontierTaskMeta {
+  escrowLamports: number;
+  cta: string;
+  parentSlug?: string;
+  parentSubgoalIndex?: number;
+  embargoHours?: number;
+  parentLinkVisibility?: "public" | "private";
+}
+
+export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
+  "open-pnp-3col-superlinear-b2": {
+    escrowLamports: 250_000_000,
+    cta: `Millennium P vs NP [Parent]: Prove super-linear omega(n) B2 circuit lower bound for NP-complete 3-Colorability ${SPDX_CTA_NOTE}`,
+  },
+  "open-pnp-3col-b2-4n": {
+    escrowLamports: 120_000_000,
+    parentSlug: "open-pnp-3col-superlinear-b2",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium P vs NP [Child 0]: Break 3.5n B2 world record -> prove >= 4n B2 circuit lower bound for 3-Colorability ${SPDX_CTA_NOTE}`,
+  },
+  "open-pnp-3col-u2-6n": {
+    escrowLamports: 100_000_000,
+    parentSlug: "open-pnp-3col-superlinear-b2",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium P vs NP [Child 1]: Break 5n U2 De Morgan world record -> prove >= 6n De Morgan circuit lower bound for 3-Colorability ${SPDX_CTA_NOTE}`,
+  },
+  "open-bsd-congruent-three-primes-567": {
+    escrowLamports: 120_000_000,
+    parentSlug: "millennium-bsd-congruent-squarefree",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium BSD [Child 0 -> millennium-bsd-congruent-squarefree]: Prove universal 3-prime congruent number slice p*q*r = 5, 6, 7 (mod 8) ${SPDX_CTA_NOTE}`,
+  },
+  "open-erdos-30-sidon-epsilon": {
+    escrowLamports: 150_000_000,
+    cta: `Erdos #30 ($1,000 Prize) [Parent]: Prove Sidon set upper bound |A| <= sqrt(N) + C_eps * N^eps for every eps > 0 ${SPDX_CTA_NOTE}`,
+  },
+  "open-erdos-30-sub-sidon-o-quarter": {
+    escrowLamports: 100_000_000,
+    parentSlug: "open-erdos-30-sidon-epsilon",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Erdos #30 [Child 0]: Break 57-year N^(1/4) Sidon exponent barrier -> prove |A| <= sqrt(N) + o(N^(1/4)) ${SPDX_CTA_NOTE}`,
+  },
+  "open-erdos-30-sub-sidon-half-quarter": {
+    escrowLamports: 80_000_000,
+    parentSlug: "open-erdos-30-sidon-epsilon",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Erdos #30 [Child 1]: Break Balogh-Furedi-Roy 0.998*N^(1/4) world record -> prove |A| <= sqrt(N) + (1/2)*N^(1/4) ${SPDX_CTA_NOTE}`,
+  },
+  "erdos-straus": {
+    escrowLamports: 60_000_000,
+    cta: `Open Problem: Prove the Erdos-Straus Conjecture 4/n = 1/a + 1/b + 1/c for all n >= 2 ${SPDX_CTA_NOTE}`,
+  },
+  legendre: {
+    escrowLamports: 60_000_000,
+    cta: `Open Problem: Prove Legendre's Conjecture (prime p with n^2 < p < (n+1)^2 for all n >= 1) ${SPDX_CTA_NOTE}`,
+  },
+};
+
 export const REDUCTION_CHAIN_FILES = [
   "rh_lagarias_chain.lean",
   "bsd_congruent_chain.lean",
@@ -929,6 +997,10 @@ export interface CatalogEntry {
   customCta?: string;
   dependsOn?: string;
   declaredLeanPolicy?: 1 | 2 | 3 | 4;
+  parentSlug?: string;
+  parentSubgoalIndex?: number;
+  embargoHours?: number;
+  parentLinkVisibility?: "public" | "private";
 }
 
 export interface ProofRegistryModule {
@@ -1601,6 +1673,7 @@ export function loadCatalog(includeSolvable = false): CatalogEntry[] {
       const statement = fs.readFileSync(path.join(dir, f), "utf8");
       const headerMeta = parseStatementHeaderMeta(statement);
       const chainMeta = CHAIN_TASK_CONFIG[name];
+      const frontierMeta = FRONTIER_TASK_CONFIG[name];
       if (
         headerMeta.dependsOn &&
         chainMeta?.dependsOn &&
@@ -1613,6 +1686,8 @@ export function loadCatalog(includeSolvable = false): CatalogEntry[] {
       const dependsOn = headerMeta.dependsOn ?? chainMeta?.dependsOn;
       const defaultEscrowLamports = chainMeta
         ? chainMeta.escrowLamports
+        : frontierMeta
+        ? frontierMeta.escrowLamports
         : name.startsWith("tier1-")
         ? 5_000_000
         : name.startsWith("tier2-")
@@ -1636,9 +1711,13 @@ export function loadCatalog(includeSolvable = false): CatalogEntry[] {
         companionProof,
         sanityScriptPath,
         defaultEscrowLamports,
-        customCta: chainMeta?.cta,
+        customCta: chainMeta?.cta ?? frontierMeta?.cta,
         dependsOn,
         declaredLeanPolicy: headerMeta.leanPolicy,
+        parentSlug: frontierMeta?.parentSlug,
+        parentSubgoalIndex: frontierMeta?.parentSubgoalIndex,
+        embargoHours: frontierMeta?.embargoHours,
+        parentLinkVisibility: frontierMeta?.parentLinkVisibility,
       });
     }
   }
@@ -3016,28 +3095,94 @@ export async function verifyStatementElaborates(
   );
 }
 
-async function existingOpenTopics(
+async function existingOpenTaskMap(
   bearer: string,
   network: string,
   fetchImpl: typeof fetch = fetch,
   apiBase: string = API_BASE
-): Promise<Set<string>> {
+): Promise<Map<string, string>> {
   const res = (await api(
     "GET",
-    `/tasks?network=${network}&limit=100`,
+    `/tasks?network=${network}&state=open&limit=100`,
     bearer,
     undefined,
     fetchImpl,
     apiBase
-  )) as { tasks?: Array<{ state?: string; campaign_topic?: string }> };
-  const topics = new Set<string>();
+  )) as {
+    tasks?: Array<{
+      task_id?: string;
+      state?: string;
+      campaign_topic?: string;
+    }>;
+  };
+  const byTopic = new Map<string, string>();
   for (const t of res.tasks ?? []) {
     const st = String(t.state ?? "").toLowerCase();
-    if (st === "open" && t.campaign_topic) {
-      topics.add(t.campaign_topic);
+    if (st === "open" && t.campaign_topic && t.task_id) {
+      if (!byTopic.has(t.campaign_topic)) {
+        byTopic.set(t.campaign_topic, t.task_id);
+      }
     }
   }
-  return topics;
+  return byTopic;
+}
+
+export function orderCatalogParentsFirst(
+  entries: CatalogEntry[]
+): CatalogEntry[] {
+  const parents: CatalogEntry[] = [];
+  const children: CatalogEntry[] = [];
+  for (const e of entries) {
+    if (e.parentSlug) {
+      children.push(e);
+    } else {
+      parents.push(e);
+    }
+  }
+  return [...parents, ...children];
+}
+
+export interface SubBountyOverrides {
+  parentTaskId?: string;
+  parentSubgoalIndex?: number;
+  embargoHours?: number;
+  parentLinkVisibility?: "public" | "private";
+}
+
+export function resolveSubBountyCampaignFields(
+  entry: CatalogEntry,
+  openTaskIdByTopic: ReadonlyMap<string, string>,
+  overrides: SubBountyOverrides = {}
+): Record<string, unknown> {
+  let parentTaskId = overrides.parentTaskId?.trim() || undefined;
+  if (!parentTaskId && entry.parentSlug) {
+    const parentTopic = entry.parentSlug.startsWith("catalog:")
+      ? entry.parentSlug
+      : `catalog:${entry.parentSlug}`;
+    parentTaskId = openTaskIdByTopic.get(parentTopic);
+    if (!parentTaskId) {
+      throw new Error(
+        `[SUB-BOUNTY GUARD] Refusing to seed child '${entry.name}': parent '${parentTopic}' has no open task on target network. Seed '${entry.parentSlug}' first or pass --parent-task-id=<id>.`
+      );
+    }
+  }
+  if (!parentTaskId) {
+    return {};
+  }
+  const fields: Record<string, unknown> = {
+    parent_task_id: parentTaskId,
+  };
+  const subgoalIdx =
+    overrides.parentSubgoalIndex ?? entry.parentSubgoalIndex ?? undefined;
+  if (subgoalIdx !== undefined) {
+    fields.parent_subgoal_index = subgoalIdx;
+  }
+  const embargoHours = overrides.embargoHours ?? entry.embargoHours ?? 0;
+  fields.embargo_hours = embargoHours;
+  const visibility =
+    overrides.parentLinkVisibility ?? entry.parentLinkVisibility ?? "public";
+  fields.parent_link_visibility = visibility;
+  return fields;
 }
 
 async function verifyReductionChainFiles(): Promise<void> {
@@ -3173,6 +3318,35 @@ async function main(): Promise<void> {
     .find((a) => a.startsWith("--reserved-for-wallet="))
     ?.replace("--reserved-for-wallet=", "")
     .trim();
+  const parentTaskIdArg = process.argv
+    .find((a) => a.startsWith("--parent-task-id="))
+    ?.replace("--parent-task-id=", "")
+    .trim();
+  const parentSubgoalIndexRaw = process.argv
+    .find((a) => a.startsWith("--parent-subgoal-index="))
+    ?.replace("--parent-subgoal-index=", "")
+    .trim();
+  const parentSubgoalIndexArg =
+    parentSubgoalIndexRaw !== undefined && parentSubgoalIndexRaw !== ""
+      ? Number(parentSubgoalIndexRaw)
+      : undefined;
+  const embargoHoursRaw = process.argv
+    .find((a) => a.startsWith("--embargo-hours="))
+    ?.replace("--embargo-hours=", "")
+    .trim();
+  const embargoHoursArg =
+    embargoHoursRaw !== undefined && embargoHoursRaw !== ""
+      ? Number(embargoHoursRaw)
+      : undefined;
+  const parentLinkVisibilityRaw = process.argv
+    .find((a) => a.startsWith("--parent-link-visibility="))
+    ?.replace("--parent-link-visibility=", "")
+    .trim();
+  const parentLinkVisibilityArg =
+    parentLinkVisibilityRaw === "public" ||
+    parentLinkVisibilityRaw === "private"
+      ? parentLinkVisibilityRaw
+      : undefined;
   const network = parsedNetwork;
   const leanPolicy = parseLeanPolicyArg(process.argv);
   const deadlineDays = parseDeadlineDaysArg(process.argv);
@@ -3375,13 +3549,15 @@ async function main(): Promise<void> {
 
   const forceReseed = process.argv.includes("--force");
   console.log(`lean_policy: ${leanPolicy}`);
+  const openTaskIdByTopic = await existingOpenTaskMap(bearer, network);
   const already = forceReseed
     ? new Set<string>()
-    : await existingOpenTopics(bearer, network);
+    : new Set<string>(openTaskIdByTopic.keys());
+  const orderedCatalog = orderCatalogParentsFirst(catalog);
   let created = 0;
   let skipped = 0;
 
-  for (const entry of catalog) {
+  for (const entry of orderedCatalog) {
     const entryEscrow = escrowArg
       ? escrowLamports
       : isMainnet
@@ -3408,6 +3584,16 @@ async function main(): Promise<void> {
       runnerToken,
       runLocalMathlibSearch: true,
     });
+    const subBountyFields = resolveSubBountyCampaignFields(
+      entry,
+      openTaskIdByTopic,
+      {
+        parentTaskId: parentTaskIdArg,
+        parentSubgoalIndex: parentSubgoalIndexArg,
+        embargoHours: embargoHoursArg,
+        parentLinkVisibility: parentLinkVisibilityArg,
+      }
+    );
     const campPayload: Record<string, unknown> = {
       brief: {
         topic,
@@ -3420,6 +3606,7 @@ async function main(): Promise<void> {
       statement_lean: entry.statement,
       lean_policy: leanPolicy,
       deadline_days: deadlineDays,
+      ...subBountyFields,
     };
     if (resolvedDep?.moduleId) {
       campPayload.lean_dependencies = [resolvedDep.moduleId];
@@ -3491,12 +3678,18 @@ async function main(): Promise<void> {
         )} must be in (0, ${entryEscrow}]`
       );
     }
+    openTaskIdByTopic.set(topic, String(fund.task_id));
+    const parentNote = subBountyFields.parent_task_id
+      ? ` [parent=${String(subBountyFields.parent_task_id)} vis=${String(
+          subBountyFields.parent_link_visibility
+        )} embargo=${String(subBountyFields.embargo_hours)}h]`
+      : "";
     console.log(
       `  [${network}] seeded ${entry.kind}/${entry.name} (${(
         entryEscrow / LAMPORTS_PER_SOL
-      ).toFixed(4)} SOL) -> campaign ${campaignId} task ${fund.task_id} pda ${
-        fund.task_pda
-      } (tx ${sig})`
+      ).toFixed(4)} SOL)${parentNote} -> campaign ${campaignId} task ${
+        fund.task_id
+      } pda ${fund.task_pda} (tx ${sig})`
     );
     created++;
   }
