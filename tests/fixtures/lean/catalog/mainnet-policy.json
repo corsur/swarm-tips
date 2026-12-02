@@ -315,7 +315,22 @@
           "attacks": ["cheat", "disprove", "prove"],
           "web_literature_checked": false
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "legendre",
+        "status": "open-problem",
+        "statement_sha256": "61425ef742bfc5ac8eecafc9725a8ca888279971494cd4e759bcb600a070d377",
+        "nonvacuous_sha256": "4cba6468ad6f2912ddd5b3621938a97e95e6cbeef29900326d2e347f81cb19eb",
+        "literature_checked": "2026-12-01",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-01T14:59:00.257Z",
+        "web_literature_checked": true,
+        "issued_at": 1796207363,
+        "expires_at": 1798799363,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "S3pDGk1YDxaiHwkTYrp4rqwH2G4dcZMYCmTsAWupy2qU9pkYyuF3rZBfQS24S57MRHwWQ3M6jvbChGJrTXz1niR"
+      }
     },
     "millennium-bsd-congruent-squarefree": {
       "status": "open-problem",
