@@ -42,7 +42,22 @@
           "web_literature_checked": true,
           "notes": "10 Lean 4.33 compiler runs across 5 suites: verified non-vacuity (S.Nonempty, rank-reversal invariance, strict 2*card < n matching Elkind-Lang-Saffidine 2015), proved all boundary regimes (m <= 7, n <= 7), reproduced Geist's 6x6 dim-3 separation and the exact (m=8, n=8) covering barrier, and tested cyclic/grade-table perturbations (<= 0.42 opposition for k=4); live web/arXiv/HexagonMath check (Dec 2, 2026) confirms max Condorcet dimension 4 vs 5 remains open between Song-Nguyen-Lin (<= 5, SODA 2026) and Ramakrishnan-Wang (>= 4, Nov 2026). 0 breaches."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-phil-condorcet-winning-set-4",
+        "status": "open-problem",
+        "statement_sha256": "0af152d5b078b27dec19a222bd271d0829903b5eef619c238a5cc1ad5212c79a",
+        "nonvacuous_sha256": "5907f406fdc88b92b7d9c13cfa95e6b9b465dc394036e05f445c54044db96616",
+        "literature_checked": "2026-12-02",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-02T15:10:48.656Z",
+        "web_literature_checked": true,
+        "issued_at": 1796225164,
+        "expires_at": 1798817164,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "Vhcp4PVD9vuPLLXJtzKvD3vEMAZSNk2aAzExVc4utw94eiz5dyyZizaq9DVXanW9jfxCnSAXZPQt3QT17Czt5eu"
+      }
     },
     "bidir-phil-efx-four-agents": {
       "status": "open-problem",
