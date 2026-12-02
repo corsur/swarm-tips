@@ -234,7 +234,22 @@
           "web_literature_checked": true,
           "notes": "16 Lean 4.33 compiler runs across 6 suites: verified exact Newtonian CC sign & virial identity lam = U > 0 via 0-sorry regular hexagon proof, strict denominator positivity (no 0/0 loophole), full Sim+(2) translation/scaling/rotation orbit elimination, and positive-mass guard; confirmed unconditional N=6 all-positive-masses finiteness remains open as of Dec 2, 2026 (post-Oct 2026 N=5 & arXiv:2610.23329 Part I). 0 breaches."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-phys-smale-6th-planar-6body",
+        "status": "open-problem",
+        "statement_sha256": "e9ac095df87005b4510825e7575c7ae843f7c9c49deea9d1c1acf67f348b0656",
+        "nonvacuous_sha256": "7f6cbc19611de1f1eacdb4035a2bbebfcd3ab07397600f7aa96ac0b25828b6bf",
+        "literature_checked": "2026-12-02",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-02T15:05:23.031Z",
+        "web_literature_checked": true,
+        "issued_at": 1796226099,
+        "expires_at": 1798818099,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "3bpcXQd4x32Xedv4uCU2tp7VornZCBAeRfYbUe6fpYoVwKUFdvuNjXNjooSy2ZPFs6p78FsuViJmh7Y9SKEgsEHt"
+      }
     },
     "bidir-phys-zauner-sic-povm": {
       "status": "open-problem",
