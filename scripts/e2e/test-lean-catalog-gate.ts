@@ -1574,7 +1574,6 @@ async function runUnitTests(): Promise<void> {
     // Child auto-resolves parentSlug -> parent_task_id with public visibility and 0h embargo
     const openMap = new Map<string, string>([
       ["catalog:open-pnp-3col-superlinear-b2", "camp-pnp:task-pnp"],
-      ["catalog:millennium-bsd-congruent-squarefree", "camp-bsd:task-bsd"],
     ]);
     assert.deepEqual(resolveSubBountyCampaignFields(pnpChild0, openMap), {
       parent_task_id: "camp-pnp:task-pnp",
@@ -1582,12 +1581,7 @@ async function runUnitTests(): Promise<void> {
       embargo_hours: 0,
       parent_link_visibility: "public",
     });
-    assert.deepEqual(resolveSubBountyCampaignFields(bsdChild, openMap), {
-      parent_task_id: "camp-bsd:task-bsd",
-      parent_subgoal_index: 0,
-      embargo_hours: 0,
-      parent_link_visibility: "public",
-    });
+    assert.deepEqual(resolveSubBountyCampaignFields(bsdChild, openMap), {});
 
     // CLI overrides take precedence over FRONTIER_TASK_CONFIG defaults
     assert.deepEqual(

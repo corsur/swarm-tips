@@ -934,11 +934,7 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
   },
   "open-bsd-congruent-three-primes-567": {
     escrowLamports: 120_000_000,
-    parentSlug: "millennium-bsd-congruent-squarefree",
-    parentSubgoalIndex: 0,
-    embargoHours: 0,
-    parentLinkVisibility: "public",
-    cta: `Millennium BSD [Child 0 -> millennium-bsd-congruent-squarefree]: Prove universal 3-prime congruent number slice p*q*r = 5, 6, 7 (mod 8) ${SPDX_CTA_NOTE}`,
+    cta: `Millennium BSD (Policy 4, next frontier after semiprimes): Prove universal 3-prime congruent number slice p*q*r = 5, 6, 7 (mod 8) ${SPDX_CTA_NOTE}`,
   },
   "open-erdos-30-sidon-epsilon": {
     escrowLamports: 150_000_000,
