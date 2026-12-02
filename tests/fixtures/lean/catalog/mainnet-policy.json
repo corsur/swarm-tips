@@ -399,7 +399,22 @@
           "attacks": ["cheat", "disprove", "prove"],
           "web_literature_checked": false
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "open-erdos-30-sidon-epsilon",
+        "status": "open-problem",
+        "statement_sha256": "d1bb91704f5c9ea542b0097a5dc2377a4c9994b1feee121a87b7ec9d7fbda914",
+        "nonvacuous_sha256": "d19f6477adb0d926464a921b19c71cc1d2e005e2ac139bc65903401bbedc762e",
+        "literature_checked": "2026-12-01",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-01T20:06:37.083Z",
+        "web_literature_checked": true,
+        "issued_at": 1796206459,
+        "expires_at": 1798798459,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "ww7NmRrtqZojWjkkYRTb3o18149RKW9rxPpEr6hfH3hsBwxN45md9gkJw89o8NZVv3bmT9AVuj7SDZJ7yC244Yq"
+      }
     },
     "open-erdos-30-sub-sidon-half-quarter": {
       "status": "open-problem",
