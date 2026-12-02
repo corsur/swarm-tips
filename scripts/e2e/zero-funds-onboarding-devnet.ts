@@ -320,10 +320,15 @@ async function main(): Promise<void> {
   const onbBefore = await bal(onbAuth.publicKey);
   const sig = await connection.sendRawTransaction(tx.serialize());
   await connection.confirmTransaction(sig, "confirmed");
-  const txInfo = await connection.getTransaction(sig, {
-    commitment: "confirmed",
-    maxSupportedTransactionVersion: 0,
-  });
+  let txInfo = null;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    txInfo = await connection.getTransaction(sig, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    if (txInfo?.meta) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
   const fee = txInfo?.meta?.fee ?? 0;
 
   let task = await shillbot.account.task.fetch(taskPda);

@@ -398,11 +398,12 @@ contract CrossChainGameHalmos is Test {
             assert(!ok);
             assert(!game.lateMirrorClaim(MATCH_ID));
         } else {
-            (bool ok,) = address(game)
-                .call(
-                    abi.encodeCall(CrossChainGame.openClaim, (preCert, preCpLocalLose, preLiveSigs, preCpLocalLoseSigs))
-                );
-            assert(ok);
+            // Direct call (matching `lockTranche` / `settle` above) so Halmos
+            // discards symbolic `f_sign_s > secp256k1n/2` (`ECDSAInvalidSignatureS`)
+            // paths from its uninterpreted `vm.sign` model while checking all
+            // valid-signature executions; `CrossChainGameHalmosFuzzBridge` runs
+            // real ECDSA over 1,000 fuzz runs and fails on any unexpected revert.
+            game.openClaim(preCert, preCpLocalLose, preLiveSigs, preCpLocalLoseSigs);
             assert(game.lateMirrorClaim(MATCH_ID));
             (,,,,,,,,,,,, uint64 newEnd,,,,) = game.matches(MATCH_ID);
             vm.warp(uint256(newEnd) + 1);
