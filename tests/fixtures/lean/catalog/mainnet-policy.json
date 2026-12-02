@@ -483,7 +483,22 @@
           "attacks": ["cheat", "disprove", "prove"],
           "web_literature_checked": false
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "open-pnp-3col-b2-4n",
+        "status": "open-problem",
+        "statement_sha256": "00e6389e324f3d3c4a9a4622247c65d57dc16df258683aa1191ea91c47bfefb7",
+        "nonvacuous_sha256": "fc52c8f226d54a59b903b5dfd15352d982bd02d44f32798f31f4ce8cc5a268fd",
+        "literature_checked": "2026-12-01",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-01T20:06:33.573Z",
+        "web_literature_checked": true,
+        "issued_at": 1796205828,
+        "expires_at": 1798797828,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "ZiSB1v9gtqJa1eeMdDshzyjX8dMAN4bTXUREjdYA2sJqc8Z2HVcFhUAh3ebQmT9n4q7fevQRaeTAJj5KJGS25YQ"
+      }
     },
     "open-pnp-3col-superlinear-b2": {
       "status": "open-problem",
