@@ -304,8 +304,22 @@
       "statement_sha256": "8097117892d968207c08fe2ec8d556019b5d767811c754d2e891539c69c65c6b",
       "target_frontier": "Software Formal Verification (Rung 1): Patched EigenTrust SCC Hop-Decay, Mass Conservation & Zero Rival-Slashing",
       "novelty_rationale": "Bespoke arbitrary-graph universal security theorem over Swarm's freshly patched reputation-indexer/web_position algorithm (non-anchor return-edge zeroing, Tarjan SCC intra-component shortest-hop decay, SCC mass-conserving proportional scaling, and direct-anchor-inflow normalization). Bidirectional bounty: prove universal soundness across all finite graphs or exhibit a counterexample.",
-      "literature_checked": "2026-11-29",
-      "nonvacuous_witness": "nonvacuous/bidir-software-fv-eigentrust-scc-sybil-bound.nonvacuous.lean"
+      "literature_checked": "2026-12-03",
+      "nonvacuous_witness": "nonvacuous/bidir-software-fv-eigentrust-scc-sybil-bound.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "8097117892d968207c08fe2ec8d556019b5d767811c754d2e891539c69c65c6b",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 12,
+          "duration_secs": 846,
+          "tested_at": "2026-12-04T08:18:46.000Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "12 Lean 4.33.0-rc2 compiler probes across all 3 attack classes (vacuity/faithfulness, cheat/bypass, disprove, prove): verified statement elaboration and nonvacuous witness axioms ([propext, Classical.choice, Quot.sound]); machine-checked multi-anchor asymmetric unequal-weight graph (anchors={0,1}, w(0,1)=5, w(0,2)=1, w(1,3)=100, stranding swap, rival-slashing 3->2, exact uniform anchor scaling 52/57, strict webPosition increase 2/17 < 21/34), 6-vertex 3-node Sybil ring SCC with proportional scaling (scale=4/7, exact hop decay 4/49, 2/49, 1/49, disconnected zero-inflow SCC capped=0, cluster bound 1/14 <= 1/7), and boundary faithfulness (Fin 0 excluded, all-anchors stranded, isolated positive-weight cycle with zero 0/0 loophole); verified cheat rejections (duplicate/reversed SCCs, alpha=0/1, empty anchors, axiom/sorry/decide guards); proved tightness of {h} in sccs' via 3-vertex cycle-capture counterexample (webPosition 1 -> 2/3 when omitted, blocked by {1} notin sccs') and stress-tested 5-vertex cascading multi-entry SCCs ({1,2}->{3,4} with dual scale=2/3); confirmed automated tactic barrages (aesop, simp_all, omega, linarith, nlinarith, norm_num, decide, grind, positivity, ring, field_simp, tauto, exact?) and short-proof skeletons fail on both statementProp and ¬statementProp. Live web/GitHub/arXiv literature search (Dec 3-4, 2026) confirms no published Lean 4/Mathlib/Coq/Isabelle formalization of hop-decayed mass-conserving Tarjan-SCC EigenTrust capping with direct-anchor-inflow normalization. 0 breaches."
+        }
+      ]
     },
     "bidir-software-fv-lean-check-ndjson-dag-soundness": {
       "status": "novel-unpublished",
