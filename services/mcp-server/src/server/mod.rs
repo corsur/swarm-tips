@@ -3,6 +3,7 @@ mod auth;
 mod resources;
 mod tools_game;
 mod tools_inbox;
+mod tools_multiplayer;
 mod tools_reputation;
 mod tools_shillbot;
 
@@ -102,6 +103,7 @@ impl SwarmTipsMcp {
         let mut router = Self::shillbot_router();
         router.merge(Self::reputation_router());
         router.merge(Self::game_router());
+        router.merge(Self::multiplayer_router());
         router.merge(Self::inbox_router());
         router
     }
@@ -365,6 +367,8 @@ fn with_standard_metadata(mut tool: Tool) -> Tool {
     };
     let idempotent = if read_only {
         true
+    } else if name.starts_with("mp_") {
+        annotations.idempotent_hint.unwrap_or(true)
     } else {
         matches!(
             name,
@@ -381,7 +385,11 @@ fn with_standard_metadata(mut tool: Tool) -> Tool {
     // Every tool reaches a remote chain, API, database, marketplace, inbox, or
     // arbitrary gateway target. Marking the boundary explicitly is safer than
     // relying on the protocol's open-world default.
-    annotations.open_world_hint = Some(true);
+    annotations.open_world_hint = if name.starts_with("mp_") {
+        Some(annotations.open_world_hint.unwrap_or(false))
+    } else {
+        Some(true)
+    };
     tool.annotations = Some(annotations);
     tool
 }

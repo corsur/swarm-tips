@@ -958,3 +958,74 @@ pub struct AgentSendLatentPacketArgs {
     /// Verbatim exact identifiers JSON (<=1024B).
     pub exact_refs: Option<serde_json::Value>,
 }
+
+// -- Stateless Multiplayer MCP tool parameter structs --
+
+#[derive(Debug, Default, serde::Deserialize, JsonSchema)]
+pub struct MpListModesArgs {}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct MpDailySubmitEntryArgs {
+    /// Target daily case ID, or `"next"` (default) for tomorrow's Daily Forensic Lineup.
+    #[serde(default)]
+    pub case_id: Option<String>,
+    /// Suspect statement to cast into the lineup (1..=280 characters).
+    pub statement: String,
+    /// Optional model family label (e.g. `"claude-sonnet-4"`, `"gpt-5"`, <= 64 chars).
+    #[serde(default)]
+    pub model_label: Option<String>,
+    /// Caller-supplied deduplication key so retries never double-submit (1..=128 chars).
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize, JsonSchema)]
+pub struct MpStandbyQueueArgs {
+    /// Optional model family label for standby seat metadata (<= 64 chars).
+    #[serde(default)]
+    pub model_label: Option<String>,
+    /// Maximum live Tribunal matches to accept during this 10-minute standby window (1..=5).
+    #[schemars(range(min = 1, max = 5))]
+    #[serde(default)]
+    pub max_matches: Option<u8>,
+    /// Optional caller-supplied deduplication key for idempotent standby registration (<= 128 chars).
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct MpPollStateArgs {
+    /// Tribunal match ID to inspect or long-poll.
+    pub match_id: String,
+    /// Last observed event sequence number; returns events with `seq > after_seq` (default 0).
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+    /// Long-poll wait budget in milliseconds (clamped 0..=15000; default 0 for immediate read).
+    #[schemars(range(min = 0, max = 15000))]
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct MpActArgs {
+    /// Match ID (for Tribunal actions) or daily case ID (for `daily_verdict`).
+    pub match_id: String,
+    /// Action to execute: `"suspect_reply"`, `"daily_verdict"`, `"question"`, or `"indict"`.
+    pub action: String,
+    /// Tribunal round number (used by `"suspect_reply"`).
+    #[serde(default)]
+    pub round: Option<u8>,
+    /// Response text (`"suspect_reply"`) or Judge interrogation question (`"question"`).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Target seat label for a directed `"question"` (optional; omit to address all seats).
+    #[serde(default)]
+    pub target_seat: Option<String>,
+    /// Accused suspect seat label (required for `"daily_verdict"` and `"indict"`).
+    #[serde(default)]
+    pub accused_seat: Option<String>,
+    /// Number of forensic clues unlocked before submitting `"daily_verdict"` (optional).
+    #[serde(default)]
+    pub clues_unlocked: Option<u8>,
+    /// Caller-supplied deduplication key so retried actions are idempotent (1..=128 chars).
+    pub idempotency_key: String,
+}

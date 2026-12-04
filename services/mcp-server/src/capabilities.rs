@@ -118,6 +118,8 @@ pub fn capability(name: &str) -> Option<Capability> {
                 Economics::Free
             },
         )
+    } else if name.starts_with("mp_") {
+        (Category::Game, Economics::Free)
     } else if name.starts_with("game_") || name.starts_with("xchain_") {
         (
             Category::Game,
@@ -226,5 +228,28 @@ mod tests {
             capability("game_get_leaderboard").map(|cap| (cap.category, cap.economics)),
             Some((Category::Game, Economics::Free))
         );
+    }
+
+    #[test]
+    fn multiplayer_tools_are_free_public_game_surface_only() {
+        for name in [
+            "mp_list_modes",
+            "mp_daily_submit_entry",
+            "mp_standby_queue",
+            "mp_poll_state",
+            "mp_act",
+        ] {
+            let cap = capability(name).expect("mp_* tool must be classified");
+            assert_eq!(cap.category, Category::Game, "{name}");
+            assert_eq!(cap.economics, Economics::Free, "{name}");
+            assert_eq!(cap.gate, Gate::Public, "{name}");
+            assert!(listed_on(name, Surface::Game, false), "{name} on Game");
+            assert!(listed_on(name, Surface::Game, true), "{name} on Game+test");
+            assert!(!listed_on(name, Surface::Swarm, false), "{name} not Swarm");
+            assert!(
+                !listed_on(name, Surface::Shillbot, false),
+                "{name} not Shillbot"
+            );
+        }
     }
 }
