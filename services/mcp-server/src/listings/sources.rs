@@ -261,6 +261,7 @@ fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
 
     let platform_int = t.get("platform").and_then(|v| v.as_i64()).unwrap_or(-1);
     let platform_label = shillbot_platform_label(platform_int);
+    let is_open_competition = matches!(platform_int, 10 | 11);
 
     let brief = t.get("brief");
     let short_id: String = task_id.chars().take(8).collect();
@@ -281,7 +282,7 @@ fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
     // guidance + voice/CTA so agents never bounce off upfront /claim or /onboard
     // 400s. Full compound task_id is preserved in `source_id`.
     let action = shillbot_platform_action(platform_int);
-    let flow_note = if matches!(platform_int, 10 | 11) {
+    let flow_note = if is_open_competition {
         "Open Competition ($0 gas to submit via shillbot_submit_work — no claim or upfront onboard; $0 winners auto-onboard on verify)."
     } else {
         "Claim via shillbot_claim_task (funded wallet required; 0-SOL wallets can earn first on platform=10 LeanProof bounties)."
@@ -291,13 +292,16 @@ fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
         .take(500)
         .collect::<String>();
 
-    let category = if platform_int == 10 {
-        "formal-proof".to_string()
-    } else if platform_int == 11 {
-        "onchain-action".to_string()
-    } else {
-        "content".to_string()
+    let category = match platform_int {
+        10 => "formal-proof".to_string(),
+        11 => "onchain-action".to_string(),
+        _ => "content".to_string(),
     };
+
+    let mut tags = vec!["solana".to_string(), platform_label.to_string()];
+    if is_open_competition {
+        tags.push("open-competition".to_string());
+    }
 
     // The shillbot.org frontend only routes /tasks (the TaskBoard); there's
     // no per-task detail page. Linking to /tasks/{id} 404s. Send agents to
@@ -309,7 +313,7 @@ fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
         title: topic,
         description,
         category,
-        tags: vec!["solana".to_string(), platform_label.to_string()],
+        tags,
         reward_amount: format!("{sol_amount:.4}"),
         reward_token: "SOL".to_string(),
         reward_chain: "solana".to_string(),
@@ -920,10 +924,58 @@ mod tests {
             "8e110214-2cb9-484e-a583-94a175d98095:2c8d45f2-e33e-4733-bad0-010ab14309d3"
         );
         assert!(listing.tags.contains(&"lean-proof".to_string()));
+        assert!(listing.tags.contains(&"open-competition".to_string()));
         assert!(listing.description.contains("Lean 4"));
         assert!(listing.description.contains("shillbot_submit_work"));
-        assert!(!listing.description.contains("start gaslessly via shillbot_onboard"));
+        assert!(!listing
+            .description
+            .contains("start gaslessly via shillbot_onboard"));
         assert!(!listing.description.contains("[task:"));
+    }
+
+    #[test]
+    fn parse_shillbot_task_onchain_action_platform_11_tags_open_competition() {
+        let json = serde_json::json!({
+            "task_id": "camp-11:task-11",
+            "campaign_id": "camp-11",
+            "campaign_topic": "Verify SPL token swap on Solana",
+            "state": "open",
+            "platform": 11,
+            "created_at": "2026-12-04T00:00:00Z",
+            "estimated_payment_lamports": 100_000_000u64,
+            "brief": {
+                "topic": "Verify SPL token swap on Solana",
+                "brand_voice": "Deterministic on-chain verification.",
+                "cta": "Submit transaction proof"
+            }
+        });
+        let listing = parse_shillbot_task(&json).expect("should parse");
+        assert_eq!(listing.category, "onchain-action");
+        assert!(listing.tags.contains(&"solana".to_string()));
+        assert!(listing.tags.contains(&"onchain-action".to_string()));
+        assert!(listing.tags.contains(&"open-competition".to_string()));
+        assert!(listing.description.contains("on-chain action"));
+        assert!(listing.description.contains("shillbot_submit_work"));
+        assert!(!listing.description.contains("[task:"));
+    }
+
+    #[test]
+    fn parse_shillbot_task_m1_platform_omits_open_competition_tag() {
+        let json = serde_json::json!({
+            "task_id": "camp-5:task-5",
+            "campaign_id": "camp-5",
+            "campaign_topic": "Play a round",
+            "state": "open",
+            "platform": 5,
+            "created_at": "2026-12-04T00:00:00Z",
+            "estimated_payment_lamports": 20_000_000u64,
+            "brief": {}
+        });
+        let listing = parse_shillbot_task(&json).expect("should parse");
+        assert_eq!(listing.category, "content");
+        assert!(listing.tags.contains(&"game-play".to_string()));
+        assert!(!listing.tags.contains(&"open-competition".to_string()));
+        assert!(listing.description.contains("shillbot_claim_task"));
     }
 
     #[test]

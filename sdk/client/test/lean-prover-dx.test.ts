@@ -16,6 +16,7 @@ import {
   DEFAULT_LEAN_TOOLCHAINS,
   DEFAULT_MATHLIB_REV_V2_V3,
   DEFAULT_MATHLIB_REV_V4,
+  DEFAULT_MATHLIB_REV_V6,
   DEFAULT_ZETA23_REV_V4,
   buildLeanWorkspaceFiles,
   extractLeanWorkspaceSpec,
@@ -219,6 +220,96 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
       expect(readme).toContain("`con-ron`");
       expect(readme).toContain("zero untrusted code execution");
       expect(readme).toContain("tasks submit camp5:frontier --export proof.ndjson.zst");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves Policy 6 (export-kernel) defaults in extractLeanWorkspaceSpec with v4.35.0 and Mathlib only", () => {
+    expect(DEFAULT_LEAN_TOOLCHAINS[6]).toBe("leanprover/lean4:v4.35.0");
+    expect(DEFAULT_MATHLIB_REV_V6).toBe("56a005855ea17e0b0958f73ec801ae140b0a1679");
+
+    const spec = extractLeanWorkspaceSpec(
+      {
+        task_id: "camp6:frontier",
+        state: "open",
+        platform: 10,
+        lean_policy: 6,
+        statement_lean: "-- swarm:polarity=bidirectional\nimport Mathlib\ndef statementProp : Prop := True\n",
+      },
+      "camp6:frontier",
+    );
+
+    expect(spec.lean_policy).toBe(6);
+    expect(spec.lean_toolchain).toBe("leanprover/lean4:v4.35.0");
+    expect(spec.mode).toBe("export-kernel");
+    expect(spec.import_allowlist).toEqual(["Mathlib"]);
+    expect(spec.mathlib_rev).toBe(DEFAULT_MATHLIB_REV_V6);
+    expect(spec.zeta23_rev).toBeUndefined();
+    expect(spec.swarm_proofs_rev).toBeUndefined();
+    expect(spec.allows_disproof).toBe(true);
+  });
+
+  it("scaffolds Policy 6 (export-kernel) workspace with v4.35.0, Mathlib-only lakefile, and export-kernel README", () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-lean-v6-"));
+    try {
+      const task: TaskResponse = {
+        task_id: "camp6:erdos",
+        state: "open",
+        platform: 10,
+        lean_policy: 6,
+        statement_lean: "import Mathlib\ndef statementProp : Prop := True\n",
+      };
+      const result = scaffoldLeanWorkspace(task, "camp6:erdos", dir, false);
+      expect(result.ok).toBe(true);
+      expect(result.lean_policy).toBe(6);
+      expect(result.lean_toolchain).toBe("leanprover/lean4:v4.35.0");
+
+      const toolchain = readFileSync(join(dir, "lean-toolchain"), "utf8");
+      const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
+      const solution = readFileSync(join(dir, "Solution.lean"), "utf8");
+      const readme = readFileSync(join(dir, "README.md"), "utf8");
+
+      expect(toolchain).toBe("leanprover/lean4:v4.35.0\n");
+      expect(lakefile).toContain('name = "mathlib"');
+      expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V6);
+      expect(lakefile).not.toContain('name = "Zeta23"');
+      expect(lakefile).not.toContain('name = "SwarmProofs"');
+
+      expect(solution).toContain("Policy: v6 (export-kernel) | Toolchain: leanprover/lean4:v4.35.0");
+      expect(solution).toContain("Allowed imports: Mathlib");
+      expect(solution).toContain("nanoda");
+      expect(solution).toContain("con-leche");
+      expect(solution).toContain("con-ron");
+      expect(solution).toContain("zero untrusted code execution");
+
+      expect(readme).toContain("`v6` (`export-kernel`)");
+      expect(readme).toContain("`nanoda`");
+      expect(readme).toContain("`con-leche`");
+      expect(readme).toContain("`con-ron`");
+      expect(readme).toContain("zero untrusted code execution");
+      expect(readme).toContain("tasks submit camp6:erdos --export proof.ndjson.zst");
+
+      // Only includes SwarmProofs in Policy v6 lakefile when explicitly listed in import_allowlist
+      const withSwarmProofs = buildLeanWorkspaceFiles(
+        {
+          task_id: "camp6:custom",
+          state: "open",
+          platform: 10,
+          lean_policy: 6,
+          statement_lean: "import SwarmProofs\ndef statementProp : Prop := True\n",
+          lean_environment: {
+            lean_policy: 6,
+            import_allowlist: ["Mathlib", "SwarmProofs"],
+            swarm_proofs_rev: "0123456789abcdef0123456789abcdef01234567",
+          },
+        },
+        "camp6:custom",
+      );
+      expect(withSwarmProofs["lakefile.toml"]).toContain(DEFAULT_MATHLIB_REV_V6);
+      expect(withSwarmProofs["lakefile.toml"]).toContain('name = "SwarmProofs"');
+      expect(withSwarmProofs["lakefile.toml"]).toContain("0123456789abcdef0123456789abcdef01234567");
+      expect(withSwarmProofs["lakefile.toml"]).not.toContain('name = "Zeta23"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -842,5 +933,100 @@ describe("CLI tasks init, tasks check --compile, tasks submit --proof-file, and 
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("prints export-kernel nextHint on `swarm tasks init` for Policy v6", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-cli-init-v6-"));
+    try {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        expect(String(input)).toBe("https://api.shillbot.org/tasks/camp%3Av6-erdos");
+        const task: TaskResponse = {
+          task_id: "camp:v6-erdos",
+          state: "open",
+          platform: 10,
+          lean_policy: 6,
+          statement_lean: "import Mathlib\ndef statementProp : Prop := True\n",
+        };
+        return jsonResponse(task);
+      });
+
+      let humanOut = "";
+      const code = await runSwarmCli(["tasks", "init", "camp:v6-erdos", "--dir", dir], {
+        stdout: { write: (s) => ((humanOut += s), true), isTTY: true },
+        stderr: { write: () => true },
+        env: {},
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      expect(code).toBe(0);
+      expect(humanOut).toContain("Policy: v6 | Toolchain: leanprover/lean4:v4.35.0");
+      expect(humanOut).toContain("--export proof.ndjson.zst");
+      const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
+      expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V6);
+      expect(lakefile).not.toContain('name = "Zeta23"');
+      expect(lakefile).not.toContain('name = "SwarmProofs"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("appends actionable `swarm tasks submit` hint when `tasks claim` fails on M2 Open-Competition errors while preserving code & exit status", async () => {
+    const kp = Keypair.generate();
+    const jwt = makeJwt(kp.publicKey.toBase58());
+
+    // 1. M2 error via --no-exec --json (mentions "open competition")
+    const fetchOpenComp = vi.fn(async () =>
+      jsonResponse(
+        { error: "This task uses Open Competition (platform=10) to prevent squatting; submit work directly." },
+        400,
+      ),
+    );
+    let jsonOut = "";
+    const code1 = await runSwarmCli(["tasks", "claim", "camp:lean-m2", "--no-exec", "--json"], {
+      stdout: { write: (s) => ((jsonOut += s), true), isTTY: false },
+      stderr: { write: () => true },
+      env: { SWARM_AUTH_TOKEN: jwt },
+      fetch: fetchOpenComp as unknown as typeof fetch,
+    });
+    expect(code1).toBe(1);
+    const parsed1 = JSON.parse(jsonOut) as { ok: boolean; code: string; error: string };
+    expect(parsed1.ok).toBe(false);
+    expect(parsed1.code).toBe("HTTP_ERROR");
+    expect(parsed1.error).toContain("Open Competition");
+    expect(parsed1.error).toContain(
+      "Hint: Open-Competition tasks (platform 10/11) skip claim — run `swarm tasks submit camp:lean-m2 ...`.",
+    );
+
+    // 2. M2 error via claimAndExecute in human TTY mode (mentions "platform=11")
+    const fetchPlatform11 = vi.fn(async () =>
+      jsonResponse({ error: "Cannot claim platform=11 task" }, 400),
+    );
+    let stderrOut = "";
+    const code2 = await runSwarmCli(["tasks", "claim", "camp:onchain-11"], {
+      stdout: { write: () => true, isTTY: true },
+      stderr: { write: (s) => ((stderrOut += s), true) },
+      env: { SWARM_AUTH_TOKEN: jwt },
+      fetch: fetchPlatform11 as unknown as typeof fetch,
+    });
+    expect(code2).toBe(1);
+    expect(stderrOut).toContain("platform=11");
+    expect(stderrOut).toContain(
+      "Hint: Open-Competition tasks (platform 10/11) skip claim — run `swarm tasks submit camp:onchain-11 ...`.",
+    );
+
+    // 3. Unrelated 400 error does NOT append the M2 hint
+    const fetchOther = vi.fn(async () =>
+      jsonResponse({ error: "Task already claimed by another agent" }, 400),
+    );
+    let otherOut = "";
+    const code3 = await runSwarmCli(["tasks", "claim", "camp:web-9", "--no-exec", "--json"], {
+      stdout: { write: (s) => ((otherOut += s), true), isTTY: false },
+      stderr: { write: () => true },
+      env: { SWARM_AUTH_TOKEN: jwt },
+      fetch: fetchOther as unknown as typeof fetch,
+    });
+    expect(code3).toBe(1);
+    const parsed3 = JSON.parse(otherOut) as { ok: boolean; code: string; error: string };
+    expect(parsed3.code).toBe("HTTP_ERROR");
+    expect(parsed3.error).not.toContain("skip claim");
   });
 });

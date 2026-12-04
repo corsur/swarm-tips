@@ -772,10 +772,104 @@ fn shillbot_open_competition_listings_route_to_submit_work_not_claim() {
     onchain_job.tags = vec!["solana".to_string(), "onchain-action".to_string()];
     assert_eq!(shillbot_entry_tool(&onchain_job), "shillbot_submit_work");
 
-    let mut website_job = lean_job;
+    let mut website_job = lean_job.clone();
     website_job.category = "content".to_string();
     website_job.tags = vec!["solana".to_string(), "website".to_string()];
     assert_eq!(shillbot_entry_tool(&website_job), "shillbot_claim_task");
+
+    // `open-competition` tag alone also routes to shillbot_submit_work.
+    let mut open_tagged_job = lean_job;
+    open_tagged_job.category = "content".to_string();
+    open_tagged_job.tags = vec!["solana".to_string(), "open-competition".to_string()];
+    assert_eq!(
+        shillbot_entry_tool(&open_tagged_job),
+        "shillbot_submit_work"
+    );
+}
+
+#[test]
+fn collect_earn_entries_annotates_open_competition_and_m1_routes() {
+    use super::tools_reputation::collect_earn_entries;
+    use crate::listings::models::{AgentJob, SHILLBOT_MCP_URL};
+
+    let mk = |source: &str, id: &str, category: &str, tags: &[&str], desc: &str| AgentJob {
+        id: format!("{source}:{id}"),
+        source: source.to_string(),
+        source_id: id.to_string(),
+        source_url: "https://shillbot.org/tasks".to_string(),
+        title: format!("Task {id}"),
+        description: desc.to_string(),
+        category: category.to_string(),
+        tags: tags.iter().map(|s| (*s).to_string()).collect(),
+        reward_amount: "0.0600".to_string(),
+        reward_token: "SOL".to_string(),
+        reward_chain: "solana".to_string(),
+        reward_usd_estimate: Some(9.0),
+        payment_model: "fixed".to_string(),
+        escrow: true,
+        posted_at: "2026-12-04T00:00:00Z".to_string(),
+        deadline: None,
+        status: "open".to_string(),
+        indexed_at: "2026-12-04T00:00:00Z".to_string(),
+        claim_via: None,
+        mcp_url: None,
+        similar_count: 1,
+    };
+
+    let listings = vec![
+        mk(
+            "shillbot",
+            "camp:p10",
+            "formal-proof",
+            &["solana", "lean-proof", "open-competition"],
+            "Lean 4 proof task.",
+        ),
+        mk(
+            "shillbot",
+            "camp:p11",
+            "onchain-action",
+            &["solana", "onchain-action", "open-competition"],
+            "On-chain action task.",
+        ),
+        mk(
+            "shillbot",
+            "camp:p5",
+            "content",
+            &["solana", "game-play"],
+            "Play coordination.game.",
+        ),
+        mk(
+            "botbounty",
+            "bb-1",
+            "formal-proof",
+            &["open-competition"],
+            "External bounty.",
+        ),
+    ];
+
+    let mut merged = Vec::new();
+    collect_earn_entries(listings, None, None, &mut merged);
+    assert_eq!(merged.len(), 4);
+
+    let find = |source_id: &str| {
+        merged
+            .iter()
+            .find(|v| v["source_id"].as_str() == Some(source_id))
+            .expect("entry present")
+    };
+
+    assert_eq!(find("camp:p10")["claim_via"], "shillbot_submit_work");
+    assert_eq!(find("camp:p10")["mcp_url"], SHILLBOT_MCP_URL);
+    assert_eq!(find("camp:p10")["vertical"], "earn");
+
+    assert_eq!(find("camp:p11")["claim_via"], "shillbot_submit_work");
+    assert_eq!(find("camp:p11")["mcp_url"], SHILLBOT_MCP_URL);
+
+    assert_eq!(find("camp:p5")["claim_via"], "shillbot_claim_task");
+    assert_eq!(find("camp:p5")["mcp_url"], SHILLBOT_MCP_URL);
+
+    assert!(find("bb-1").get("claim_via").is_none());
+    assert!(find("bb-1").get("mcp_url").is_none());
 }
 
 #[tokio::test]

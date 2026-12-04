@@ -497,7 +497,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           writeOutput(stdout, true, result);
         } else {
           const nextHint =
-            result.lean_policy === 5
+            result.lean_policy === 5 || result.lean_policy === 6
               ? `Next: cd ${result.dir} && lake exe cache get && lake build # then export & submit via: npx @swarm-tips/client tasks submit ${result.task_id} --export proof.ndjson.zst`
               : `Next: cd ${result.dir} && npx @swarm-tips/client tasks check ${result.task_id} Solution.lean --compile`;
           stdout.write(
@@ -586,11 +586,28 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           payoutTo || feePayer
             ? { ...(payoutTo ? { payoutTo } : {}), ...(feePayer ? { feePayer } : {}) }
             : undefined;
-        const res = noExec
-          ? await agent.tasks.claim(id)
-          : await agent.tasks.claimAndExecute(id, execOpts);
-        writeOutput(stdout, jsonMode, res);
-        return 0;
+        try {
+          const res = noExec
+            ? await agent.tasks.claim(id)
+            : await agent.tasks.claimAndExecute(id, execOpts);
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        } catch (err) {
+          if (
+            err instanceof SwarmClientError &&
+            /open[\s_-]*competition|platform\s*=\s*(?:10|11)\b|squat/i.test(err.message)
+          ) {
+            throw new SwarmClientError({
+              code: err.code,
+              operation: err.operation,
+              status: err.status,
+              retryable: err.retryable,
+              cause: err,
+              message: `${err.message} Hint: Open-Competition tasks (platform 10/11) skip claim — run \`swarm tasks submit ${id} ...\`.`,
+            });
+          }
+          throw err;
+        }
       }
       if (sub === "submit") {
         const id = rest[0]?.trim();

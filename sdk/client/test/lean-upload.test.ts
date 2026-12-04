@@ -460,3 +460,311 @@ describe("SDK & CLI Large/Multi-File/Export Lean Uploads (Phases 2 & 3)", () => 
     }
   });
 });
+
+describe("GCS Chunked Resumable Upload + Retry (uploadLocalFileResumable)", () => {
+  const makeSession = (id = "upl_resumable_1") => ({
+    upload_id: id,
+    upload_url: `https://storage.googleapis.com/upload/storage/v1/b/swarm-proofs/o?uploadType=resumable&upload_id=${id}`,
+    gcs_uri: `gs://swarm-proofs/${id}.ndjson.zst`,
+    method: "PUT",
+    headers: { "Content-Type": "application/zstd" },
+    expires_at: "2026-12-04T23:00:00Z",
+    max_bytes: 26_843_545_600,
+  });
+
+  it("uses single-request streaming PUT fast path when file size <= chunkBytes", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-resumable-small-"));
+    try {
+      const { uploadLocalFileResumable } = await import("../src/cli/lean-upload.js");
+      const filePath = join(dir, "small.ndjson.zst");
+      const payload = Buffer.from("0123456789abcdef", "utf8"); // 16 bytes
+      writeFileSync(filePath, payload);
+
+      const seen: Array<{ method?: string; contentRange: string | null; auth: string | null; bytes: Uint8Array }> = [];
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const hdrs = new Headers(init?.headers);
+        const bytes = new Uint8Array(await new Response(init?.body).arrayBuffer());
+        seen.push({
+          method: init?.method,
+          contentRange: hdrs.get("content-range"),
+          auth: hdrs.get("authorization"),
+          bytes,
+        });
+        return new Response("", { status: 200, headers: { ETag: '"small-etag"' } });
+      });
+
+      const res = await uploadLocalFileResumable(makeSession("upl_small"), filePath, {
+        chunkBytes: 16, // size === chunkBytes -> fast path
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      expect(res).toEqual({
+        upload_id: "upl_small",
+        gcs_uri: "gs://swarm-proofs/upl_small.ndjson.zst",
+        status: 200,
+        etag: '"small-etag"',
+      });
+      expect(seen).toHaveLength(1);
+      expect(seen[0].method).toBe("PUT");
+      expect(seen[0].contentRange).toBeNull();
+      expect(seen[0].auth).toBeNull();
+      expect(Buffer.from(seen[0].bytes).equals(payload)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("chunks files > chunkBytes with Content-Range, honors 308 partial Range commits, and recovers from 503 + network errors via bytes */<total> probe", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-resumable-chunked-"));
+    try {
+      const { uploadLocalFileResumable } = await import("../src/cli/lean-upload.js");
+      const filePath = join(dir, "large.ndjson.zst");
+      const payload = Buffer.from("0123456789abcdefghijklmnopqrstuvwxyzABCD", "utf8"); // 40 bytes
+      writeFileSync(filePath, payload);
+
+      const received = Buffer.alloc(payload.length);
+      let committedEnd = -1; // highest contiguous byte index committed on server
+      let callCount = 0;
+      const recordedRanges: string[] = [];
+      const sleepCalls: number[] = [];
+
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        callCount += 1;
+        const hdrs = new Headers(init?.headers);
+        expect(hdrs.get("authorization")).toBeNull();
+        expect(hdrs.get("content-type")).toBe("application/zstd");
+        const contentRange = hdrs.get("content-range") ?? "";
+        const contentLength = hdrs.get("content-length") ?? "";
+        recordedRanges.push(`${contentRange}|len=${contentLength}`);
+
+        // Status/offset probe: `Content-Range: bytes */40`
+        if (contentRange === `bytes */${payload.length}`) {
+          expect(contentLength).toBe("0");
+          return new Response("", {
+            status: 308,
+            headers: committedEnd >= 0 ? { Range: `bytes=0-${committedEnd}` } : {},
+          });
+        }
+
+        const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange);
+        expect(m).not.toBeNull();
+        const start = Number(m![1]);
+        const end = Number(m![2]);
+        const total = Number(m![3]);
+        expect(total).toBe(payload.length);
+        const chunk = Buffer.from(await new Response(init?.body).arrayBuffer());
+        expect(chunk.length).toBe(end - start + 1);
+        expect(Number(contentLength)).toBe(chunk.length);
+
+        // Call 1: chunk 0-15 -> GCS commits partial range 0-9 (10 bytes)!
+        if (callCount === 1) {
+          chunk.copy(received, start, 0, 10);
+          committedEnd = 9;
+          return new Response("", { status: 308, headers: { Range: "bytes=0-9" } });
+        }
+        // Call 2: resumed chunk 10-25 -> simulate transient HTTP 503
+        if (callCount === 2) {
+          return new Response("Backend temporarily unavailable", { status: 503 });
+        }
+        // Call 3 is offset probe (returns Range: bytes=0-9)
+        // Call 4: retry chunk 10-25 -> succeeds (308 Range: bytes=0-25)
+        if (callCount === 4) {
+          chunk.copy(received, start);
+          committedEnd = end;
+          return new Response("", { status: 308, headers: { Range: `bytes=0-${committedEnd}` } });
+        }
+        // Call 5: final chunk 26-39 -> simulate transient network drop (before server commits)
+        if (callCount === 5) {
+          throw new TypeError("ECONNRESET");
+        }
+        // Call 6 is offset probe (returns Range: bytes=0-25)
+        // Call 7: retry final chunk 26-39 -> 200 OK with ETag!
+        chunk.copy(received, start);
+        committedEnd = end;
+        return new Response("", { status: 200, headers: { ETag: '"chunked-etag-40"' } });
+      });
+
+      const res = await uploadLocalFileResumable(makeSession("upl_chunked"), filePath, {
+        chunkBytes: 16,
+        baseDelayMs: 1000,
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+        },
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      expect(res).toEqual({
+        upload_id: "upl_chunked",
+        gcs_uri: "gs://swarm-proofs/upl_chunked.ndjson.zst",
+        status: 200,
+        etag: '"chunked-etag-40"',
+      });
+      expect(received.equals(payload)).toBe(true);
+      expect(sha256Hex(received)).toBe(sha256Hex(payload));
+      expect(recordedRanges).toEqual([
+        "bytes 0-15/40|len=16",
+        "bytes 10-25/40|len=16",
+        "bytes */40|len=0",
+        "bytes 10-25/40|len=16",
+        "bytes 26-39/40|len=14",
+        "bytes */40|len=0",
+        "bytes 26-39/40|len=14",
+      ]);
+      // Both failures were isolated (consecutiveFailures reset after call 4 succeeded) -> 1s each
+      expect(sleepCalls).toEqual([1000, 1000]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("completes immediately when offset query returns 200/201 after final chunk network drop", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-resumable-probe-done-"));
+    try {
+      const { uploadLocalFileResumable } = await import("../src/cli/lean-upload.js");
+      const filePath = join(dir, "done.ndjson.zst");
+      writeFileSync(filePath, Buffer.alloc(32, 0x41));
+
+      let seq = 0;
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        seq += 1;
+        const range = new Headers(init?.headers).get("content-range");
+        if (seq === 1) {
+          expect(range).toBe("bytes 0-15/32");
+          return new Response("", { status: 308, headers: { Range: "bytes=0-15" } });
+        }
+        if (seq === 2) {
+          expect(range).toBe("bytes 16-31/32");
+          throw new Error("socket hang up after server commit");
+        }
+        expect(range).toBe("bytes */32");
+        return new Response("", { status: 201, headers: { ETag: '"already-finalized"' } });
+      });
+
+      const res = await uploadLocalFileResumable(makeSession("upl_done"), filePath, {
+        chunkBytes: 16,
+        sleep: async () => undefined,
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      expect(res).toEqual({
+        upload_id: "upl_done",
+        gcs_uri: "gs://swarm-proofs/upl_done.ndjson.zst",
+        status: 201,
+        etag: '"already-finalized"',
+      });
+      expect(seq).toBe(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries up to 5 times with 1s/2s/4s/8s/16s exponential backoff and fails fast on non-retryable 403", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-resumable-retry-"));
+    try {
+      const { uploadLocalFileResumable } = await import("../src/cli/lean-upload.js");
+      const filePath = join(dir, "retry.ndjson.zst");
+      writeFileSync(filePath, Buffer.alloc(32, 0x42));
+
+      // 1. Exhaust 5 retries on persistent 503
+      const delays: number[] = [];
+      const fetch503 = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const range = new Headers(init?.headers).get("content-range");
+        if (range === "bytes */32") {
+          return new Response("", { status: 308 });
+        }
+        return new Response("overloaded", { status: 503 });
+      });
+
+      await expect(
+        uploadLocalFileResumable(makeSession("upl_503"), filePath, {
+          chunkBytes: 16,
+          sleep: async (ms) => {
+            delays.push(ms);
+          },
+          fetch: fetch503 as unknown as typeof fetch,
+        }),
+      ).rejects.toMatchObject({
+        code: "HTTP_ERROR",
+        status: 503,
+        retryable: true,
+      });
+      expect(delays).toEqual([1000, 2000, 4000, 8000, 16000]);
+
+      // 2. Non-retryable 403 fails immediately with 0 retries
+      const delays403: number[] = [];
+      const fetch403 = vi.fn(async () => new Response("Forbidden", { status: 403 }));
+      await expect(
+        uploadLocalFileResumable(makeSession("upl_403"), filePath, {
+          chunkBytes: 16,
+          sleep: async (ms) => {
+            delays403.push(ms);
+          },
+          fetch: fetch403 as unknown as typeof fetch,
+        }),
+      ).rejects.toMatchObject({
+        code: "HTTP_ERROR",
+        status: 403,
+        retryable: false,
+      });
+      expect(delays403).toEqual([]);
+      expect(fetch403).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("routes uploadLocalLeanArtifact through chunked upload using SwarmAgent fetch when size > chunkBytes", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-resumable-agent-"));
+    try {
+      const { uploadLocalLeanArtifact } = await import("../src/cli/lean-upload.js");
+      const filePath = join(dir, "export.ndjson.zst");
+      const payload = Buffer.from("ABCDEFGHIJKLMNOPQRSTUVWX", "utf8"); // 24 bytes
+      writeFileSync(filePath, payload);
+      const expectedSha = sha256Hex(payload);
+
+      const kp = Keypair.generate();
+      const jwt = makeJwt(kp.publicKey.toBase58());
+      const ranges: string[] = [];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/uploads")) {
+          return jsonResponse(makeSession("upl_agent_chunked"));
+        }
+        const range = new Headers(init?.headers).get("content-range") ?? "";
+        ranges.push(range);
+        if (range === "bytes 0-15/24") {
+          return new Response("", { status: 308, headers: { Range: "bytes=0-15" } });
+        }
+        return new Response("", { status: 200, headers: { ETag: '"agent-etag"' } });
+      });
+
+      const agent = createSwarmAgent({
+        signer: fromSolanaKeypair(kp),
+        token: jwt,
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      const uploaded = await uploadLocalLeanArtifact(
+        agent,
+        "camp:v6",
+        filePath,
+        "export-ndjson-zst",
+        "application/zstd",
+        "Export file",
+        { chunkBytes: 16, sleep: async () => undefined },
+      );
+
+      expect(uploaded).toEqual({
+        upload_id: "upl_agent_chunked",
+        sha256: expectedSha,
+        size: 24,
+        gcs_uri: "gs://swarm-proofs/upl_agent_chunked.ndjson.zst",
+        etag: '"agent-etag"',
+      });
+      expect(ranges).toEqual(["bytes 0-15/24", "bytes 16-23/24"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

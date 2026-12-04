@@ -8,11 +8,22 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import type { SwarmAgent } from "../agent.js";
-import type { LeanUploadArtifactKind } from "../shillbot/api.js";
+import { SwarmClientError } from "../errors.js";
+import type { FetchLike } from "../http.js";
+import {
+  DEFAULT_RESUMABLE_UPLOAD_CHUNK_BYTES,
+  uploadLeanArtifactChunkedToSignedUrl,
+  uploadLeanArtifactToSignedUrl,
+  type LeanUploadArtifactKind,
+  type LeanUploadSessionResponse,
+  type UploadLeanArtifactChunkedOptions,
+  type UploadLeanArtifactResult,
+} from "../shillbot/api.js";
 import { CliUsageError } from "./keyfile.js";
 
 const EXCLUDED_PROJECT_ENTRIES = new Set([".lake", ".git"]);
@@ -33,11 +44,19 @@ export interface UploadedLocalLeanFile {
   sha256: string;
   size: number;
   gcs_uri: string;
+  etag?: string;
+}
+
+export interface UploadLocalFileResumableOptions extends UploadLeanArtifactChunkedOptions {
+  /** Optional known regular-file byte length (skips an extra stat when already computed). */
+  size?: number;
+  /** Human-readable file label for error messages (default: `"Artifact file"`). */
+  label?: string;
 }
 
 /**
  * Stream-hash a local regular file using SHA-256 without loading the whole file
- * into memory (safe for multi-gigabyte Policy v5 `.ndjson.zst` exports).
+ * into memory (safe for multi-gigabyte Policy v5/v6 `.ndjson.zst` exports).
  */
 export async function sha256LocalFile(
   filePath: string,
@@ -179,8 +198,102 @@ export function packLeanProjectToTarZst(projectDir: string): PackedLeanProject {
 }
 
 /**
+ * Upload a local regular file to a GCS resumable signed upload session:
+ * - Files `<= chunkBytes` (default `64 MiB`): single-request streaming `PUT` (fast path).
+ * - Files `> chunkBytes`: bounded-memory chunked resumable `PUT` (`Content-Range`) reading
+ *   each `[offset, end]` slice directly from disk via `fs.open` + `fileHandle.read`, with
+ *   `308` partial-range resume and exponential backoff retry + GCS offset recovery.
+ */
+export async function uploadLocalFileResumable(
+  session: LeanUploadSessionResponse,
+  filePath: string,
+  opts?: UploadLocalFileResumableOptions,
+): Promise<UploadLeanArtifactResult> {
+  const label = opts?.label ?? "Artifact file";
+  let size = opts?.size;
+  if (size === undefined) {
+    let stats;
+    try {
+      stats = statSync(filePath);
+    } catch (err) {
+      throw new CliUsageError(
+        `Failed to stat ${label.toLowerCase()} ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!stats.isFile()) {
+      throw new CliUsageError(`${label} ${filePath} is not a regular file.`);
+    }
+    size = stats.size;
+  }
+  if (!Number.isSafeInteger(size) || size <= 0) {
+    throw new CliUsageError(`${label} ${filePath} is empty.`);
+  }
+  if (typeof session.max_bytes === "number" && session.max_bytes > 0 && size > session.max_bytes) {
+    throw new CliUsageError(
+      `${label} ${filePath} (${size} bytes) exceeds upload session max_bytes (${session.max_bytes}).`,
+    );
+  }
+
+  const chunkBytes = opts?.chunkBytes ?? DEFAULT_RESUMABLE_UPLOAD_CHUNK_BYTES;
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "lean.uploadLocalFileResumable",
+      message: "chunkBytes must be a positive safe integer",
+    });
+  }
+
+  if (size <= chunkBytes) {
+    const nodeStream = createReadStream(filePath);
+    try {
+      const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+      return await uploadLeanArtifactToSignedUrl(session, webStream, {
+        fetch: opts?.fetch,
+        signal: opts?.signal,
+      });
+    } catch (err) {
+      nodeStream.destroy();
+      throw err;
+    }
+  }
+
+  const handle = await openFile(filePath, "r");
+  try {
+    const readChunk = async (offset: number, length: number): Promise<Uint8Array> => {
+      const buf = Buffer.allocUnsafe(length);
+      let totalRead = 0;
+      while (totalRead < length) {
+        const { bytesRead } = await handle.read(
+          buf,
+          totalRead,
+          length - totalRead,
+          offset + totalRead,
+        );
+        if (bytesRead === 0) {
+          throw new SwarmClientError({
+            code: "STORAGE_ERROR",
+            operation: "lean.uploadLocalFileResumable",
+            message: `Unexpected EOF reading ${filePath} at offset ${offset + totalRead} (expected ${size} bytes)`,
+          });
+        }
+        totalRead += bytesRead;
+      }
+      return buf;
+    };
+
+    return await uploadLeanArtifactChunkedToSignedUrl(session, size, readChunk, {
+      ...opts,
+      chunkBytes,
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
  * Compute SHA-256, create a GCS signed upload session via `POST /tasks/:id/uploads`,
- * and stream the local file directly to the signed PUT URL.
+ * and upload the local file directly to the signed PUT URL (streaming single PUT for
+ * `<= 64 MiB`, chunked resumable PUT + retry for `> 64 MiB`).
  */
 export async function uploadLocalLeanArtifact(
   agent: SwarmAgent,
@@ -189,6 +302,7 @@ export async function uploadLocalLeanArtifact(
   artifactKind: LeanUploadArtifactKind,
   contentType: string,
   label = "Artifact file",
+  opts?: UploadLocalFileResumableOptions,
 ): Promise<UploadedLocalLeanFile> {
   const { sha256, size } = await sha256LocalFile(filePath, label);
   const session = await agent.tasks.createLeanUploadSession(taskId, {
@@ -202,18 +316,37 @@ export async function uploadLocalLeanArtifact(
       `${label} ${filePath} (${size} bytes) exceeds upload session max_bytes (${session.max_bytes}).`,
     );
   }
-  const nodeStream = createReadStream(filePath);
-  try {
-    const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
-    await agent.tasks.uploadLeanArtifactToSignedUrl(session, webStream);
-  } catch (err) {
-    nodeStream.destroy();
-    throw err;
+
+  const chunkBytes = opts?.chunkBytes ?? DEFAULT_RESUMABLE_UPLOAD_CHUNK_BYTES;
+  let uploadRes: UploadLeanArtifactResult;
+  if (size <= chunkBytes) {
+    const nodeStream = createReadStream(filePath);
+    try {
+      const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+      uploadRes = await agent.tasks.uploadLeanArtifactToSignedUrl(session, webStream, {
+        fetch: opts?.fetch,
+        signal: opts?.signal,
+      });
+    } catch (err) {
+      nodeStream.destroy();
+      throw err;
+    }
+  } else {
+    const agentFetch = (agent as unknown as { fetchImpl?: FetchLike }).fetchImpl;
+    uploadRes = await uploadLocalFileResumable(session, filePath, {
+      ...opts,
+      size,
+      label,
+      chunkBytes,
+      fetch: opts?.fetch ?? agentFetch,
+    });
   }
+
   return {
     upload_id: session.upload_id,
     sha256,
     size,
     gcs_uri: session.gcs_uri,
+    ...(uploadRes.etag ? { etag: uploadRes.etag } : {}),
   };
 }

@@ -673,3 +673,209 @@ fn phase0_rejects_duplicate_expr_level_and_decl_names_globally() {
         .expect("distinct inductive type/ctor/rec names must pass");
     assert_eq!(ins_ok.declaration_count, 5);
 }
+
+#[test]
+fn compact_id_set_handles_dense_duplicates_sparse_jumps_and_u64_max() {
+    use crate::kernel::CompactIdSet;
+
+    // 1. Dense sequential IDs stay 100% in the compact bitset with zero overflow entries.
+    let mut dense = CompactIdSet::new();
+    for id in 0..10_000u64 {
+        assert!(!dense.contains(id));
+        assert!(dense.insert(id), "first insert of {id} must succeed");
+        assert!(dense.contains(id));
+        assert!(
+            !dense.insert(id),
+            "duplicate insert of {id} must return false"
+        );
+    }
+    assert_eq!(dense.overflow_len(), 0);
+    assert_eq!(dense.dense_word_count(), (9_999 / 64) + 1);
+    assert!(!dense.contains(10_000));
+
+    // 2. Large adversarial jump (`1_000_000_000`) spills to overflow without growing `words`.
+    let mut sparse = CompactIdSet::new();
+    assert!(sparse.insert(1_000_000_000));
+    assert_eq!(
+        sparse.dense_word_count(),
+        0,
+        "large sparse jump must not allocate dense bitset"
+    );
+    assert_eq!(sparse.overflow_len(), 1);
+    assert!(sparse.contains(1_000_000_000));
+    assert!(!sparse.insert(1_000_000_000));
+
+    // 3. `u64::MAX` and exact dense-limit boundary (`1 << 30`) use overflow cleanly.
+    let dense_limit = 1u64 << 30;
+    assert!(sparse.insert(dense_limit));
+    assert!(!sparse.insert(dense_limit));
+    assert!(sparse.contains(dense_limit));
+    assert!(sparse.insert(u64::MAX));
+    assert!(!sparse.insert(u64::MAX));
+    assert!(sparse.contains(u64::MAX));
+    assert_eq!(sparse.dense_word_count(), 0);
+    assert_eq!(sparse.overflow_len(), 3);
+
+    // 4. Overflow ID later overtaken by dense frontier still deduplicates accurately.
+    let mut overtake = CompactIdSet::new();
+    let target = 2_000_000u64;
+    assert!(overtake.insert(target));
+    assert_eq!(overtake.dense_word_count(), 0);
+    assert_eq!(overtake.overflow_len(), 1);
+    for step in [0u64, 500_000, 1_000_000, 1_500_000, 2_000_064] {
+        assert!(overtake.insert(step));
+    }
+    assert!(overtake.dense_word_count() > (target / 64) as usize);
+    assert!(overtake.contains(target));
+    assert!(
+        !overtake.insert(target),
+        "duplicate must still be caught after dense frontier overtakes overflow entry"
+    );
+    assert!(overtake.insert(target + 1));
+    assert!(!overtake.insert(target + 1));
+}
+
+#[test]
+fn inspect_lean4export_reader_compact_id_set_dense_sparse_and_u64_max() {
+    let allow = allowlist();
+
+    // 1. Dense sequential `"ie"` (0..200) and `"il"` (1..130) pass, while duplicate dense `"ie"` fails.
+    let mut dense_ndjson = String::from(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+         {\"in\":1,\"str\":{\"pre\":0,\"str\":\"SwarmVerifyTarget\"}}\n\
+         {\"in\":2,\"str\":{\"pre\":1,\"str\":\"statementProp\"}}\n\
+         {\"in\":3,\"str\":{\"pre\":0,\"str\":\"swarm_verify_guard\"}}\n",
+    );
+    for il in 1..=130u64 {
+        dense_ndjson.push_str(&format!("{{\"il\":{il},\"succ\":0}}\n"));
+    }
+    dense_ndjson.push_str("{\"ie\":0,\"sort\":0}\n");
+    dense_ndjson.push_str("{\"ie\":1,\"const\":{\"name\":2,\"us\":[]}}\n");
+    for ie in 2..200u64 {
+        dense_ndjson.push_str(&format!("{{\"ie\":{ie},\"sort\":0}}\n"));
+    }
+    let tail =
+        "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":0,\"safety\":\"safe\"}}\n\
+                {\"thm\":{\"name\":3,\"levelParams\":[],\"type\":1,\"value\":0}}\n";
+
+    let valid_dense = format!("{dense_ndjson}{tail}");
+    let ins = inspect_lean4export_reader_with_polarity(
+        std::io::Cursor::new(valid_dense.as_bytes()),
+        &allow,
+        false,
+    )
+    .expect("dense sequential export must pass");
+    assert_eq!(ins.declaration_count, 2);
+
+    let dup_dense = format!("{dense_ndjson}{{\"ie\":137,\"sort\":0}}\n{tail}");
+    let err_dup_dense = inspect_lean4export_reader_with_polarity(
+        std::io::Cursor::new(dup_dense.as_bytes()),
+        &allow,
+        false,
+    )
+    .expect_err("duplicate dense ie=137 must be rejected");
+    assert!(
+        err_dup_dense.contains("duplicate lean4export expr index 137"),
+        "{err_dup_dense}"
+    );
+
+    // 2. Implicit level 0 redefinition must still be rejected.
+    let dup_il0 = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"il":0,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_il0 = inspect_lean4export_reader_with_polarity(
+        std::io::Cursor::new(dup_il0.as_bytes()),
+        &allow,
+        false,
+    )
+    .expect_err("redefining implicit il=0 must be rejected");
+    assert!(
+        err_il0.contains("duplicate lean4export level index 0"),
+        "{err_il0}"
+    );
+
+    // 3. Adversarial large jump `1_000_000_000` passes once and fails when duplicated.
+    let jump_ok = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"il":1000000000,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"ie":1000000000,"sort":0}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    assert!(inspect_lean4export_reader_with_polarity(
+        std::io::Cursor::new(jump_ok.as_bytes()),
+        &allow,
+        false,
+    )
+    .is_ok());
+
+    let jump_dup = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"ie":1000000000,"sort":0}
+{"ie":1000000000,"sort":0}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_jump = inspect_lean4export_reader_with_polarity(
+        std::io::Cursor::new(jump_dup.as_bytes()),
+        &allow,
+        false,
+    )
+    .expect_err("duplicate sparse ie=1000000000 must be rejected");
+    assert!(
+        err_jump.contains("duplicate lean4export expr index 1000000000"),
+        "{err_jump}"
+    );
+
+    // 4. `u64::MAX` overflow ID passes once and fails when duplicated.
+    let max_id = u64::MAX;
+    let max_ok = format!(
+        "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"SwarmVerifyTarget\"}}}}\n\
+         {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"statementProp\"}}}}\n\
+         {{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"swarm_verify_guard\"}}}}\n\
+         {{\"il\":{max_id},\"succ\":0}}\n\
+         {{\"ie\":0,\"sort\":0}}\n\
+         {{\"ie\":1,\"const\":{{\"name\":2,\"us\":[]}}}}\n\
+         {{\"ie\":{max_id},\"sort\":0}}\n\
+         {tail}"
+    );
+    assert!(inspect_lean4export_reader_with_polarity(
+        std::io::Cursor::new(max_ok.as_bytes()),
+        &allow,
+        false,
+    )
+    .is_ok());
+
+    let max_dup = format!(
+        "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"SwarmVerifyTarget\"}}}}\n\
+         {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"statementProp\"}}}}\n\
+         {{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"swarm_verify_guard\"}}}}\n\
+         {{\"il\":{max_id},\"succ\":0}}\n\
+         {{\"il\":{max_id},\"succ\":0}}\n\
+         {{\"ie\":0,\"sort\":0}}\n\
+         {{\"ie\":1,\"const\":{{\"name\":2,\"us\":[]}}}}\n\
+         {tail}"
+    );
+    let err_max = inspect_lean4export_reader_with_polarity(
+        std::io::Cursor::new(max_dup.as_bytes()),
+        &allow,
+        false,
+    )
+    .expect_err("duplicate u64::MAX level ID must be rejected");
+    assert!(
+        err_max.contains(&format!("duplicate lean4export level index {max_id}")),
+        "{err_max}"
+    );
+}

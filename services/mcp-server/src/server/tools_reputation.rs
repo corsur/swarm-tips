@@ -335,10 +335,7 @@ impl SwarmTipsMcp {
         // Annotate first-party entries with their in-MCP entry tool. Open-Competition
         // platforms (LeanProof / OnChainAction) skip claiming and submit directly.
         for listing in listings.iter_mut() {
-            if listing.source == "shillbot" {
-                listing.claim_via = Some(shillbot_entry_tool(listing).to_string());
-                listing.mcp_url = Some("https://mcp.shillbot.org/mcp".to_string());
-            }
+            listing.annotate_first_party_route();
         }
 
         let matching_count = listings.len();
@@ -832,20 +829,11 @@ pub(super) fn interleave_verticals(
     merged
 }
 
-/// Pick the in-MCP entry tool for a Shillbot listing: Open-Competition tasks
-/// (`formal-proof` / `lean-proof` / `onchain-action`) skip claiming and go
-/// straight to `shillbot_submit_work` at `$0` gas.
+/// Pick the in-MCP entry tool for a Shillbot listing. Delegates to the shared
+/// classifier in [`crate::listings::models::shillbot_claim_via`].
+#[cfg(test)]
 pub(super) fn shillbot_entry_tool(listing: &AgentJob) -> &'static str {
-    let is_open_competition = listing.category.eq_ignore_ascii_case("formal-proof")
-        || listing.category.eq_ignore_ascii_case("onchain-action")
-        || listing.tags.iter().any(|t| {
-            t.eq_ignore_ascii_case("lean-proof") || t.eq_ignore_ascii_case("onchain-action")
-        });
-    if is_open_competition {
-        "shillbot_submit_work"
-    } else {
-        "shillbot_claim_task"
-    }
+    crate::listings::models::shillbot_claim_via(listing)
 }
 
 pub(super) fn collect_earn_entries(
@@ -857,10 +845,7 @@ pub(super) fn collect_earn_entries(
     let initial_len = merged.len();
     let mut matching = Vec::new();
     for mut listing in listings {
-        if listing.source == "shillbot" {
-            listing.claim_via = Some(shillbot_entry_tool(&listing).to_string());
-            listing.mcp_url = Some("https://mcp.shillbot.org/mcp".to_string());
-        }
+        listing.annotate_first_party_route();
         if !category_matches(&listing.category, category_needle) {
             continue;
         }

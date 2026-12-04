@@ -1546,5 +1546,3 @@ fn proof_gated_onboarding_and_open_competition_surface_has_no_stale_traps() {
         );
     }
 }
-
-

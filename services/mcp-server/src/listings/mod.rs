@@ -745,7 +745,12 @@ pub fn listings_handler(state: Arc<ListingsState>) -> axum::routing::MethodRoute
         let state = state.clone();
         async move {
             match get_listings(&state).await {
-                Ok(listings) => (LISTINGS_CORS_HEADERS, axum::Json(listings)).into_response(),
+                Ok(mut listings) => {
+                    for listing in listings.iter_mut() {
+                        listing.annotate_first_party_route();
+                    }
+                    (LISTINGS_CORS_HEADERS, axum::Json(listings)).into_response()
+                }
                 Err(e) => {
                     tracing::error!(error = %e, "listings ingestion failed");
                     (
@@ -949,5 +954,99 @@ mod cors_tests {
             .get("Access-Control-Allow-Methods")
             .unwrap()
             .contains("GET"));
+    }
+
+    #[tokio::test]
+    async fn listings_handler_annotates_first_party_routes_on_rest_response() {
+        let mk_job = |source: &str, id: &str, category: &str, tags: &[&str]| AgentJob {
+            id: format!("{source}:{id}"),
+            source: source.to_string(),
+            source_id: id.to_string(),
+            source_url: "https://shillbot.org/tasks".to_string(),
+            title: format!("Job {id}"),
+            description: "Job description".to_string(),
+            category: category.to_string(),
+            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+            reward_amount: "0.0500".to_string(),
+            reward_token: "SOL".to_string(),
+            reward_chain: "solana".to_string(),
+            reward_usd_estimate: Some(7.5),
+            payment_model: "fixed".to_string(),
+            escrow: true,
+            posted_at: "2026-12-04T00:00:00Z".to_string(),
+            deadline: None,
+            status: "open".to_string(),
+            indexed_at: "2026-12-04T00:00:00Z".to_string(),
+            claim_via: None,
+            mcp_url: None,
+            similar_count: 1,
+        };
+
+        let cached_jobs = vec![
+            mk_job(
+                "shillbot",
+                "c1:t10",
+                "formal-proof",
+                &["solana", "lean-proof", "open-competition"],
+            ),
+            mk_job(
+                "shillbot",
+                "c2:t11",
+                "onchain-action",
+                &["solana", "onchain-action", "open-competition"],
+            ),
+            mk_job("shillbot", "c3:t5", "content", &["solana", "game-play"]),
+            mk_job("bountycaster", "bc1", "formal-proof", &["open-competition"]),
+        ];
+
+        let state = Arc::new(ListingsState::new_for_test());
+        write_cache(&state, &cached_jobs, Utc::now()).await;
+
+        let app = axum::Router::new().route("/internal/listings", listings_handler(state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/internal/listings"))
+            .send()
+            .await
+            .expect("GET /internal/listings");
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        let body: Vec<serde_json::Value> = resp.json().await.expect("valid json array");
+        assert_eq!(body.len(), 4);
+
+        let by_id = |source_id: &str| {
+            body.iter()
+                .find(|v| v["source_id"].as_str() == Some(source_id))
+                .expect("listing present")
+        };
+
+        let lean = by_id("c1:t10");
+        assert_eq!(lean["claim_via"].as_str(), Some("shillbot_submit_work"));
+        assert_eq!(lean["mcp_url"].as_str(), Some(models::SHILLBOT_MCP_URL));
+
+        let onchain = by_id("c2:t11");
+        assert_eq!(onchain["claim_via"].as_str(), Some("shillbot_submit_work"));
+        assert_eq!(onchain["mcp_url"].as_str(), Some(models::SHILLBOT_MCP_URL));
+
+        let gameplay = by_id("c3:t5");
+        assert_eq!(gameplay["claim_via"].as_str(), Some("shillbot_claim_task"));
+        assert_eq!(gameplay["mcp_url"].as_str(), Some(models::SHILLBOT_MCP_URL));
+
+        let external = by_id("bc1");
+        assert!(external.get("claim_via").is_none());
+        assert!(external.get("mcp_url").is_none());
     }
 }

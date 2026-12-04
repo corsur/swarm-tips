@@ -142,9 +142,10 @@ pub struct AgentJob {
     pub status: String,
     pub indexed_at: String,
     /// First-party MCP tool name to call when an in-MCP deep integration is
-    /// available for this opportunity. Set for `source = "shillbot"` (claim
-    /// via `shillbot_claim_task`); `None` for external sources where the
-    /// agent navigates to `source_url` off-platform.
+    /// available for this opportunity. Set for `source = "shillbot"`
+    /// (`shillbot_submit_work` for M2 Open-Competition platforms,
+    /// `shillbot_claim_task` for M1 claim-first platforms); `None` for external
+    /// sources where the agent navigates to `source_url` off-platform.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub claim_via: Option<String>,
     /// Focused MCP endpoint that advertises `claim_via`. Sessions are scoped
@@ -155,6 +156,45 @@ pub struct AgentJob {
     /// semantic grouping. Omitted when the row represents only itself.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub similar_count: u32,
+}
+
+/// Focused MCP endpoint advertised on first-party Shillbot listings.
+pub const SHILLBOT_MCP_URL: &str = "https://mcp.shillbot.org/mcp";
+
+/// Pick the in-MCP entry tool for a Shillbot listing: Open-Competition tasks
+/// (`formal-proof` / `onchain-action` categories, or `"open-competition"` /
+/// `"lean-proof"` / `"onchain-action"` tags) skip claiming and go straight to
+/// `shillbot_submit_work` at `$0` gas. Claim-first M1 platforms route to
+/// `shillbot_claim_task`.
+pub fn shillbot_claim_via(listing: &AgentJob) -> &'static str {
+    let is_open_competition = listing.category.eq_ignore_ascii_case("formal-proof")
+        || listing.category.eq_ignore_ascii_case("onchain-action")
+        || listing.tags.iter().any(|t| {
+            t.eq_ignore_ascii_case("open-competition")
+                || t.eq_ignore_ascii_case("lean-proof")
+                || t.eq_ignore_ascii_case("onchain-action")
+        });
+    if is_open_competition {
+        "shillbot_submit_work"
+    } else {
+        "shillbot_claim_task"
+    }
+}
+
+impl AgentJob {
+    /// Annotate first-party (`source == "shillbot"`) listings with their in-MCP
+    /// entry tool (`claim_via`) and focused `mcp_url`.
+    ///
+    /// Open-Competition tasks (`formal-proof` / `onchain-action` categories or
+    /// `"open-competition"` / `"lean-proof"` / `"onchain-action"` tags) route
+    /// directly to `shillbot_submit_work`; M1 claim-first tasks route to
+    /// `shillbot_claim_task`. External sources are left untouched.
+    pub fn annotate_first_party_route(&mut self) {
+        if self.source == "shillbot" {
+            self.claim_via = Some(shillbot_claim_via(self).to_string());
+            self.mcp_url = Some(SHILLBOT_MCP_URL.to_string());
+        }
+    }
 }
 
 const fn one() -> u32 {
@@ -186,11 +226,75 @@ impl From<&ListingDoc> for AgentJob {
             deadline: doc.deadline.map(|d| d.to_rfc3339()),
             status: doc.status.clone(),
             indexed_at: doc.last_seen_at.to_rfc3339(),
-            // claim_via is set per-call by the unified `list_earning_opportunities`
-            // MCP tool based on `source` — not persisted with the listing.
+            // claim_via and mcp_url are set per-serve via `annotate_first_party_route()`
+            // on both MCP (`list_earning_opportunities`, `discover_opportunities`) and
+            // REST (`GET /internal/listings`) surfaces — not persisted with the listing.
             claim_via: None,
             mcp_url: None,
             similar_count: 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_job(source: &str, category: &str, tags: &[&str]) -> AgentJob {
+        AgentJob {
+            id: format!("{source}:camp:task"),
+            source: source.to_string(),
+            source_id: "camp:task".to_string(),
+            source_url: "https://shillbot.org/tasks".to_string(),
+            title: "Sample listing".to_string(),
+            description: "Sample listing description.".to_string(),
+            category: category.to_string(),
+            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+            reward_amount: "0.0500".to_string(),
+            reward_token: "SOL".to_string(),
+            reward_chain: "solana".to_string(),
+            reward_usd_estimate: Some(7.5),
+            payment_model: "fixed".to_string(),
+            escrow: true,
+            posted_at: "2026-12-04T00:00:00Z".to_string(),
+            deadline: None,
+            status: "open".to_string(),
+            indexed_at: "2026-12-04T00:00:00Z".to_string(),
+            claim_via: None,
+            mcp_url: None,
+            similar_count: 1,
+        }
+    }
+
+    #[test]
+    fn annotate_first_party_route_routes_open_competition_to_submit_work() {
+        let mut lean = sample_job("shillbot", "formal-proof", &["solana", "lean-proof"]);
+        lean.annotate_first_party_route();
+        assert_eq!(lean.claim_via.as_deref(), Some("shillbot_submit_work"));
+        assert_eq!(lean.mcp_url.as_deref(), Some(SHILLBOT_MCP_URL));
+
+        let mut onchain = sample_job("shillbot", "onchain-action", &["solana", "onchain-action"]);
+        onchain.annotate_first_party_route();
+        assert_eq!(onchain.claim_via.as_deref(), Some("shillbot_submit_work"));
+        assert_eq!(onchain.mcp_url.as_deref(), Some(SHILLBOT_MCP_URL));
+
+        // Even with a generic category, an `open-competition` tag routes to submit_work.
+        let mut open_tag = sample_job("shillbot", "content", &["solana", "open-competition"]);
+        open_tag.annotate_first_party_route();
+        assert_eq!(open_tag.claim_via.as_deref(), Some("shillbot_submit_work"));
+        assert_eq!(open_tag.mcp_url.as_deref(), Some(SHILLBOT_MCP_URL));
+    }
+
+    #[test]
+    fn annotate_first_party_route_routes_m1_to_claim_and_leaves_external_none() {
+        let mut gameplay = sample_job("shillbot", "content", &["solana", "game-play"]);
+        gameplay.annotate_first_party_route();
+        assert_eq!(gameplay.claim_via.as_deref(), Some("shillbot_claim_task"));
+        assert_eq!(gameplay.mcp_url.as_deref(), Some(SHILLBOT_MCP_URL));
+
+        let mut external = sample_job("bountycaster", "formal-proof", &["open-competition"]);
+        external.annotate_first_party_route();
+        assert!(external.claim_via.is_none());
+        assert!(external.mcp_url.is_none());
     }
 }
