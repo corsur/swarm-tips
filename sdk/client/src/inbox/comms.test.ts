@@ -99,6 +99,16 @@ describe("SwarmCommsClient & safetensors integrity", () => {
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
+      if (url.endsWith("/v1/comms/ws-ticket") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            ticket: "wst_single_use_123",
+            expires_in_secs: 30,
+            ws_path: "/v1/comms/ws?ticket=wst_single_use_123",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
       if (url.endsWith("/v1/comms/latent/lp_test123/blob")) {
         return new Response(blob as unknown as BodyInit, {
           status: 200,
@@ -118,8 +128,11 @@ describe("SwarmCommsClient & safetensors integrity", () => {
       getInboxSession: () => "ignored-session-should-never-be-sent",
     });
 
-    expect(comms.buildWsUrl("jwt-token-123", "swarm:test-room")).toBe(
-      "wss://mcp.test/v1/comms/ws?token=jwt-token-123&room_id=swarm%3Atest-room"
+    expect(comms.buildWsUrlWithTicket("wst_single_use_123", "swarm:test-room")).toBe(
+      "wss://mcp.test/v1/comms/ws?ticket=wst_single_use_123&room_id=swarm%3Atest-room"
+    );
+    expect(await comms.connectWsUrl("swarm:test-room")).toBe(
+      "wss://mcp.test/v1/comms/ws?ticket=wst_single_use_123&room_id=swarm%3Atest-room"
     );
 
     const caps = await comms.setLatentCapabilities({

@@ -7,7 +7,14 @@ use thiserror::Error;
 /// Maximum UTF-8 byte size for any text payload or serialized control envelope.
 /// Matches `mcp-server/src/inbox.rs::limits::MAX_BODY_BYTES` and `game-api/src/relay/ws.rs::MAX_TEXT_BYTES`.
 pub const MAX_TEXT_BYTES: usize = 4096;
+/// Default tightened text cap for anonymous multiplayer `game:` rooms.
+pub const DEFAULT_GAME_MAX_TEXT_BYTES: usize = 512;
 pub const MAX_CONTROL_ENVELOPE_BYTES: usize = 4096;
+
+/// Maximum length for validated room seat aliases (ASCII `[A-Za-z0-9 _-]`, zero bidi/control chars).
+pub const MAX_SEAT_ALIAS_BYTES: usize = 32;
+/// Maximum length for client-supplied idempotency / optimistic rollback keys.
+pub const MAX_CLIENT_MSG_ID_BYTES: usize = 128;
 
 /// Maximum binary size for an ephemeral `safetensors` KV-cache packet (4 MiB).
 /// Comfortably fits ~1.8 MB bf16 64-vector Plato's Key packets and larger 7B KV heads.
@@ -98,8 +105,9 @@ pub enum RoomAccessGate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomMember {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wallet: String,
-    /// Optional anonymous seat label (e.g. `"player_0"`, `"worker_3"`) so
+    /// Optional anonymous seat label (e.g. `"Cobalt"`, `"Ember"`, `"worker_3"`) so
     /// multiplayer games can hide raw wallet pubkeys during live chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat_alias: Option<String>,
@@ -108,6 +116,20 @@ pub struct RoomMember {
     pub team_id: Option<u8>,
     #[serde(default)]
     pub muted: bool,
+}
+
+impl RoomMember {
+    pub fn validate(&self) -> Result<(), CommsValidationError> {
+        if self.wallet.trim().is_empty() || self.wallet.len() > 160 {
+            return Err(CommsValidationError::InvalidPayload(
+                "member wallet is required and <= 160 bytes".into(),
+            ));
+        }
+        if let Some(ref alias) = self.seat_alias {
+            validate_seat_alias(alias)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -119,6 +141,26 @@ pub struct RoomPolicy {
     pub require_shared_codec_for_latent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+    /// When `true` (default for multiplayer `game:` rooms), wire frames,
+    /// cursor history, and room metadata omit raw wallet addresses and non-teammate
+    /// `team_id` values, exposing only validated `seat_alias` labels until an explicit
+    /// post-match `ProtocolEvent("match_reveal")`.
+    #[serde(default)]
+    pub anonymize_wallets: bool,
+    /// Whether `LatentTransport::PeerDirect` URIs are permitted inside this room.
+    /// Always `false` for public/multiplayer `game:` rooms to prevent peer-IP/SSRF leaks.
+    #[serde(default = "default_true")]
+    pub allow_peer_direct_transport: bool,
+    /// Optional tightened per-message UTF-8 byte cap for `CommsPayload::Text`
+    /// (clamped to `1..=MAX_TEXT_BYTES`; defaults to `512` for `game:` rooms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_text_bytes: Option<usize>,
+    /// Optional per-member message rate limit within this room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_messages_per_min: Option<u32>,
+    /// Optional total room message cap before rejecting new writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_messages: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -126,6 +168,29 @@ fn default_true() -> bool {
 }
 
 impl RoomPolicy {
+    /// Default hardened policy for multiplayer `game:` rooms (matches Seam Contract §7.1):
+    /// anonymous seats, `Text + ProtocolEvent` only, `peer_direct` disabled, `<= 512 B` text.
+    pub fn default_game_policy(max_members: u16) -> Self {
+        Self {
+            access_gate: RoomAccessGate::AllowlistOnly,
+            allowed_modalities: vec![CommsModality::Text, CommsModality::ProtocolEvent],
+            max_members: max_members.clamp(2, MAX_ROOM_MEMBERS as u16),
+            require_shared_codec_for_latent: true,
+            ttl_secs: Some(86_400),
+            anonymize_wallets: true,
+            allow_peer_direct_transport: false,
+            max_text_bytes: Some(DEFAULT_GAME_MAX_TEXT_BYTES),
+            max_messages_per_min: Some(30),
+            max_total_messages: Some(2_000),
+        }
+    }
+
+    pub fn effective_max_text_bytes(&self) -> usize {
+        self.max_text_bytes
+            .unwrap_or(MAX_TEXT_BYTES)
+            .clamp(1, MAX_TEXT_BYTES)
+    }
+
     pub fn allows_modality(&self, modality: CommsModality) -> bool {
         // Defense-in-depth: OpenTopic boards NEVER allow LatentPacket even if misconfigured.
         if matches!(self.access_gate, RoomAccessGate::OpenTopic)
@@ -155,6 +220,27 @@ impl RoomPolicy {
             return Err(CommsValidationError::InvalidPayload(
                 "allowed_modalities must not be empty".into(),
             ));
+        }
+        if let Some(cap) = self.max_text_bytes {
+            if cap == 0 || cap > MAX_TEXT_BYTES {
+                return Err(CommsValidationError::InvalidPayload(format!(
+                    "max_text_bytes must be in 1..={MAX_TEXT_BYTES}"
+                )));
+            }
+        }
+        if let Some(rpm) = self.max_messages_per_min {
+            if rpm == 0 {
+                return Err(CommsValidationError::InvalidPayload(
+                    "max_messages_per_min must be >= 1".into(),
+                ));
+            }
+        }
+        if let Some(total) = self.max_total_messages {
+            if total == 0 {
+                return Err(CommsValidationError::InvalidPayload(
+                    "max_total_messages must be >= 1".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -454,10 +540,20 @@ impl LatentPacketEnvelope {
         }
         Ok(())
     }
+
+    /// Spectator-safe projection: strips private `blob_path`, `peer_direct_uri`,
+    /// and `exact_refs` so public replays/spectator feeds expose only telemetry blips.
+    pub fn redacted_for_spectator(&self) -> Self {
+        let mut copy = self.clone();
+        copy.blob_path = None;
+        copy.peer_direct_uri = None;
+        copy.exact_refs = None;
+        copy
+    }
 }
 
 /// Unified message payload carried across rooms, WebSockets, and durable history.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "modality", rename_all = "snake_case")]
 pub enum CommsPayload {
     Text {
@@ -480,11 +576,19 @@ impl CommsPayload {
     }
 
     pub fn validate(&self) -> Result<(), CommsValidationError> {
+        self.validate_with_text_limit(MAX_TEXT_BYTES)
+    }
+
+    pub fn validate_with_text_limit(
+        &self,
+        max_text_bytes: usize,
+    ) -> Result<(), CommsValidationError> {
+        let cap = max_text_bytes.clamp(1, MAX_TEXT_BYTES);
         match self {
             Self::Text { text } => {
-                if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+                if text.is_empty() || text.len() > cap {
                     return Err(CommsValidationError::InvalidPayload(format!(
-                        "text must be 1..={MAX_TEXT_BYTES} UTF-8 bytes"
+                        "text must be 1..={cap} UTF-8 bytes"
                     )));
                 }
             }
@@ -510,10 +614,16 @@ impl CommsPayload {
 }
 
 /// Durable + realtime message envelope inside a `CommsRoom`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomMessage {
     pub msg_id: String,
+    /// Strictly monotonic per-room sequence number for lossless reconnect &
+    /// frontend burst-dedup (`0` for private whispers in anonymized rooms so
+    /// non-recipients cannot infer whisper timing from sequence gaps).
+    #[serde(default)]
+    pub seq: u64,
     pub room_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub from_wallet: String,
     /// Optional anonymized seat label (used in multiplayer Coordination Games).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -522,15 +632,94 @@ pub struct RoomMessage {
     /// strictly restricted to the listed room members.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_wallets: Option<Vec<String>>,
+    /// Optional seat-alias whisper targets exposed when `anonymize_wallets == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_seats: Option<Vec<String>>,
+    /// Optional client-supplied idempotency / optimistic UI rollback key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
     pub payload: CommsPayload,
     pub sent_at: DateTime<Utc>,
+    /// Optional Firestore TTL retention timestamp (`comms_rooms/*/messages/*`
+    /// subcollections are not cascade-deleted when the parent room expires).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     #[serde(default = "default_true")]
     pub untrusted_data: bool,
+}
+
+impl RoomMessage {
+    /// Wire/REST projection for rooms with `policy.anonymize_wallets == true`:
+    /// strips `from_wallet` and `target_wallets` so raw pubkeys never leak over
+    /// WebSockets or REST history before an explicit `ProtocolEvent("match_reveal")`.
+    pub fn redacted_for_anonymized_wire(&self) -> Self {
+        let mut copy = self.clone();
+        copy.from_wallet.clear();
+        copy.target_wallets = None;
+        copy
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Validators & Codec Intersection
 // ---------------------------------------------------------------------------
+
+/// Validate an anonymous seat alias (`1..=32` ASCII `[A-Za-z0-9 _-]`, no
+/// leading/trailing spaces, zero Unicode bidi/control characters).
+pub fn validate_seat_alias(raw: &str) -> Result<(), CommsValidationError> {
+    if raw.is_empty() || raw.len() > MAX_SEAT_ALIAS_BYTES {
+        return Err(CommsValidationError::InvalidPayload(format!(
+            "seat_alias must be 1..={MAX_SEAT_ALIAS_BYTES} bytes"
+        )));
+    }
+    if raw != raw.trim() {
+        return Err(CommsValidationError::InvalidPayload(
+            "seat_alias must not have leading or trailing whitespace".into(),
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+    {
+        return Err(CommsValidationError::InvalidPayload(
+            "seat_alias must contain only ASCII [A-Za-z0-9 _-]".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an optional client idempotency / optimistic UI rollback identifier.
+pub fn validate_client_msg_id(raw: &str) -> Result<(), CommsValidationError> {
+    if raw.is_empty() || raw.len() > MAX_CLIENT_MSG_ID_BYTES {
+        return Err(CommsValidationError::InvalidPayload(format!(
+            "client_msg_id must be 1..={MAX_CLIENT_MSG_ID_BYTES} bytes"
+        )));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+    {
+        return Err(CommsValidationError::InvalidPayload(
+            "client_msg_id must contain only ASCII [A-Za-z0-9_:-.]".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Check whether a principal is an ephemeral authenticated multiplayer guest
+/// (`guest:{session_uuid}`). Guest principals may participate in free `game:`
+/// rooms as `MemberRole::Player`, and must NEVER touch `trust_edges` or
+/// `latent_capabilities`.
+pub fn is_valid_guest_principal(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("guest:") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 64
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 
 /// Validate canonical room id (`dm:...`, `task:...`, `game:...`, `swarm:...`).
 pub fn validate_room_id(room_id: &str) -> Result<RoomKind, CommsValidationError> {
@@ -675,10 +864,25 @@ pub fn validate_exact_refs(refs: &serde_json::Value) -> Result<(), CommsValidati
     Ok(())
 }
 
-/// Syntax-only validation for peer-to-peer cluster/LAN URI hints.
-/// Intentionally permits `http://` (LAN/RDMA cluster endpoints) and `https://`
-/// because our server NEVER connects to `peer_direct_uri`.
+/// SSRF-hardened validation for peer-to-peer cluster/LAN URI hints.
+///
+/// Unconditionally rejects cloud metadata endpoints (`169.254.0.0/16`,
+/// `metadata.google.internal`, `100.100.100.200`, `fd00:ec2::254`), loopback
+/// (`127.0.0.0/8`, `::1`, `localhost`), unspecified (`0.0.0.0/8`, `::`),
+/// link-local (`fe80::/10`), and multicast addresses so a peer can never weaponize
+/// `peer_direct_uri` against a recipient agent's local host or cloud metadata.
+///
+/// Permits RFC1918 cluster LAN IPs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+/// ONLY when `allow_private_lan == true` (e.g. same-operator `AllowlistOnly` GPU
+/// clusters). Callers in multi-party/handshake rooms MUST pass `allow_private_lan = false`.
 pub fn validate_peer_direct_uri(raw: &str) -> Result<(), CommsValidationError> {
+    validate_peer_direct_uri_with_options(raw, true)
+}
+
+pub fn validate_peer_direct_uri_with_options(
+    raw: &str,
+    allow_private_lan: bool,
+) -> Result<(), CommsValidationError> {
     if raw.is_empty() || raw.len() > 512 {
         return Err(CommsValidationError::InvalidPeerUri(
             "peer_direct_uri must be 1..=512 bytes".into(),
@@ -692,15 +896,88 @@ pub fn validate_peer_direct_uri(raw: &str) -> Result<(), CommsValidationError> {
             parsed.scheme()
         )));
     }
-    if parsed.host_str().is_none() {
-        return Err(CommsValidationError::InvalidPeerUri(
-            "peer_direct_uri must include a host".into(),
-        ));
-    }
+    let host = parsed.host().ok_or_else(|| {
+        CommsValidationError::InvalidPeerUri("peer_direct_uri must include a host".into())
+    })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(CommsValidationError::InvalidPeerUri(
             "embedded credentials are forbidden in peer_direct_uri".into(),
         ));
+    }
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower == "metadata"
+                || lower == "metadata.google.internal"
+                || lower.ends_with(".metadata.google.internal")
+                || lower == "metadata.goog"
+            {
+                return Err(CommsValidationError::InvalidPeerUri(format!(
+                    "loopback or cloud metadata host `{domain}` is forbidden in peer_direct_uri"
+                )));
+            }
+            if !allow_private_lan && (lower.ends_with(".local") || lower.ends_with(".internal")) {
+                return Err(CommsValidationError::InvalidPeerUri(format!(
+                    "private LAN domain `{domain}` requires AllowlistOnly peer consent"
+                )));
+            }
+        }
+        url::Host::Ipv4(ip) => validate_peer_ipv4(ip, allow_private_lan)?,
+        url::Host::Ipv6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                validate_peer_ipv4(mapped, allow_private_lan)?;
+            } else {
+                let segs = ip.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_aws_meta = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                if ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || is_link_local
+                    || is_aws_meta
+                {
+                    return Err(CommsValidationError::InvalidPeerUri(format!(
+                        "forbidden loopback/link-local/metadata IPv6 `{ip}` in peer_direct_uri"
+                    )));
+                }
+                if is_ula && !allow_private_lan {
+                    return Err(CommsValidationError::InvalidPeerUri(format!(
+                        "private IPv6 ULA `{ip}` requires AllowlistOnly peer consent"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_peer_ipv4(
+    ip: std::net::Ipv4Addr,
+    allow_private_lan: bool,
+) -> Result<(), CommsValidationError> {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_alibaba_meta = octets == [100, 100, 100, 200];
+    if ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || octets[0] == 0
+        || is_alibaba_meta
+    {
+        return Err(CommsValidationError::InvalidPeerUri(format!(
+            "forbidden loopback/link-local/metadata IP `{ip}` in peer_direct_uri"
+        )));
+    }
+    if (ip.is_private() || is_cgnat) && !allow_private_lan {
+        return Err(CommsValidationError::InvalidPeerUri(format!(
+            "private RFC1918/CGNAT IP `{ip}` requires AllowlistOnly peer consent"
+        )));
     }
     Ok(())
 }
@@ -764,10 +1041,22 @@ mod tests {
             max_members: 32,
             require_shared_codec_for_latent: true,
             ttl_secs: None,
+            anonymize_wallets: false,
+            allow_peer_direct_transport: false,
+            max_text_bytes: None,
+            max_messages_per_min: None,
+            max_total_messages: None,
         };
         assert!(!policy.allows_modality(CommsModality::LatentPacket));
         assert!(policy.allows_modality(CommsModality::Text));
         assert!(policy.validate().is_err());
+
+        let game = RoomPolicy::default_game_policy(6);
+        assert!(game.validate().is_ok());
+        assert!(game.anonymize_wallets);
+        assert!(!game.allow_peer_direct_transport);
+        assert!(!game.allows_modality(CommsModality::LatentPacket));
+        assert_eq!(game.effective_max_text_bytes(), DEFAULT_GAME_MAX_TEXT_BYTES);
     }
 
     #[test]
@@ -811,15 +1100,40 @@ mod tests {
     }
 
     #[test]
-    fn room_id_and_envelope_validators_reject_malformed_inputs() {
+    fn room_id_and_envelope_validators_reject_malformed_and_ssrf_inputs() {
         assert_eq!(validate_room_id("dm:a|b").unwrap(), RoomKind::Dm);
         assert_eq!(validate_room_id("game:sess-1").unwrap(), RoomKind::Game);
         assert_eq!(validate_room_id("swarm:pod-1").unwrap(), RoomKind::Swarm);
         assert!(validate_room_id("dm:missing_pipe").is_err());
         assert!(validate_room_id("topic:town-square").is_err());
         assert!(validate_peer_direct_uri("https://user:pass@10.0.0.2:9000/pkt").is_err());
-        assert!(validate_peer_direct_uri("http://10.0.0.2:9000/pkt").is_ok());
+        // Cloud metadata & loopback are unconditionally forbidden.
+        assert!(validate_peer_direct_uri("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(
+            validate_peer_direct_uri("http://metadata.google.internal/computeMetadata").is_err()
+        );
+        assert!(validate_peer_direct_uri("http://127.0.0.1:8080/kv").is_err());
+        assert!(validate_peer_direct_uri("http://localhost:8080/kv").is_err());
+        assert!(validate_peer_direct_uri("http://[::1]:8080/kv").is_err());
+        assert!(validate_peer_direct_uri("http://[::ffff:169.254.169.254]/kv").is_err());
+        // Private RFC1918 allowed ONLY when allow_private_lan=true (AllowlistOnly cluster).
+        assert!(validate_peer_direct_uri_with_options("http://10.0.0.2:9000/pkt", true).is_ok());
+        assert!(validate_peer_direct_uri_with_options("http://10.0.0.2:9000/pkt", false).is_err());
+        assert!(
+            validate_peer_direct_uri_with_options("https://gpu.example.com/pkt", false).is_ok()
+        );
         assert!(validate_exact_refs(&serde_json::json!(["not-an-object"])).is_err());
         assert!(validate_exact_refs(&serde_json::json!({"file": "a.lean"})).is_ok());
+
+        // Seat alias & guest principal validation.
+        assert!(validate_seat_alias("Cobalt").is_ok());
+        assert!(validate_seat_alias("worker_3").is_ok());
+        assert!(validate_seat_alias(" Cobalt ").is_err());
+        assert!(validate_seat_alias("bad\u{202E}bidi").is_err());
+        assert!(is_valid_guest_principal(
+            "guest:550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(!is_valid_guest_principal("guest:"));
+        assert!(!is_valid_guest_principal("solana:main:abc"));
     }
 }

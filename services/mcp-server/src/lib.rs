@@ -276,12 +276,12 @@ pub async fn initialize_with_dependencies(
         inbox_seed_wallets: inbox_seed_wallets.clone(),
         jwt_secret: game_jwt_secret.clone(),
     });
-    let comms_http_state = Arc::new(comms_http::CommsHttpState {
-        comms: Arc::clone(&comms_state),
+    let comms_http_state = Arc::new(comms_http::CommsHttpState::new(
+        Arc::clone(&comms_state),
         inbox_session_binding,
-        mcp_session_binding: Arc::clone(&session_binding),
-        jwt_secret: game_jwt_secret.clone(),
-    });
+        Arc::clone(&session_binding),
+        game_jwt_secret.clone(),
+    ));
 
     let mut orchestrator =
         OrchestratorProxy::new(cfg.orchestrator_url.clone(), cfg.shorts_api_url.clone());
@@ -621,11 +621,13 @@ async fn load_per_network_rpcs(cfg: &StartupConfig) -> (String, String) {
     (mainnet, devnet)
 }
 
-/// Resolve the GCS staging bucket for 24h-TTL Universal Neuralese `.safetensors`
-/// blobs without requiring Terraform env mutations on coordinated-release API
-/// services. Mirrors `shillbot-api::resolve_lean_submissions_bucket` (39a30826):
-/// explicit `LATENT_PACKETS_BUCKET` wins (`"disabled"`/`"none"` opts out);
-/// otherwise derives `{GCP_PROJECT_ID}-lean-submissions` for non-isolated prod.
+/// Resolve the dedicated isolated GCS staging bucket for 24h-TTL Universal
+/// Neuralese `.safetensors` blobs without requiring Terraform env mutations on
+/// coordinated-release API services. Explicitly isolated from
+/// `{GCP_PROJECT_ID}-lean-submissions` so untrusted Lean sandbox jobs
+/// (`lean-job-runner`) hold ZERO read permissions on private swarm tensors.
+/// Explicit `LATENT_PACKETS_BUCKET` wins (`"disabled"`/`"none"` opts out);
+/// otherwise derives `{GCP_PROJECT_ID}-latent-packets` for non-isolated prod.
 pub(crate) fn resolve_latent_packets_bucket(
     explicit_env: Option<&str>,
     gcp_project_id: Option<&str>,
@@ -643,7 +645,7 @@ pub(crate) fn resolve_latent_packets_bucket(
     gcp_project_id
         .map(str::trim)
         .filter(|s| !s.is_empty() && !matches!(*s, "test-project" | "local-project"))
-        .map(|project_id| format!("{project_id}-lean-submissions"))
+        .map(|project_id| format!("{project_id}-latent-packets"))
 }
 
 // Router assembly wires many independent states/handles in one place; grouping
@@ -882,7 +884,8 @@ fn build_router(
     }
 
     let routed_services = mcp_services.clone();
-    let http_rate_limiters = rate_limit::HttpRateLimiters::default();
+    let http_rate_limiters =
+        rate_limit::HttpRateLimiters::with_jwt_secret(mcp_session_state.jwt_secret.clone());
     router
         .route(
             "/mcp",

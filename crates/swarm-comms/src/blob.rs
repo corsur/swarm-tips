@@ -37,6 +37,16 @@ pub struct BlobHeadMeta {
     pub content_type: Option<String>,
 }
 
+/// Result of a single streaming read over a staged `.safetensors` object:
+/// verifies full-object SHA-256 and exact byte length while retaining only the
+/// first `<= 64 KiB` header prefix in memory (`O(64 KiB)` RAM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobInspection {
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+    pub prefix: Vec<u8>,
+}
+
 pub type BlobStream = Pin<Box<dyn Stream<Item = Result<Bytes, BlobError>> + Send>>;
 
 pub trait LatentBlobStorage: Send + Sync {
@@ -69,6 +79,46 @@ pub trait LatentBlobStorage: Send + Sync {
         object_name: &'a str,
         max_bytes: u64,
     ) -> BoxFuture<'a, Result<(u64, BlobStream), BlobError>>;
+
+    /// Stream an uploaded object once (`<= max_bytes`) to compute its exact
+    /// byte length and lowercase hex SHA-256 while capturing only the first
+    /// `prefix_bytes` for `safetensors` header verification.
+    fn inspect_object<'a>(
+        &'a self,
+        object_name: &'a str,
+        max_bytes: u64,
+        prefix_bytes: usize,
+    ) -> BoxFuture<'a, Result<BlobInspection, BlobError>> {
+        Box::pin(async move {
+            use futures_util::TryStreamExt;
+            use sha2::{Digest, Sha256};
+
+            let (_declared_len, mut stream) = self.stream_object(object_name, max_bytes).await?;
+            let mut hasher = Sha256::new();
+            let mut prefix = Vec::with_capacity(prefix_bytes.min(65_536));
+            let mut total: u64 = 0;
+
+            while let Some(chunk) = stream.try_next().await? {
+                total = total.saturating_add(chunk.len() as u64);
+                if total > max_bytes {
+                    return Err(BlobError::Internal(format!(
+                        "streamed GCS object exceeded max_bytes ({max_bytes} B)"
+                    )));
+                }
+                hasher.update(&chunk);
+                if prefix.len() < prefix_bytes {
+                    let take = (prefix_bytes - prefix.len()).min(chunk.len());
+                    prefix.extend_from_slice(&chunk[..take]);
+                }
+            }
+
+            Ok(BlobInspection {
+                size_bytes: total,
+                sha256_hex: hex::encode(hasher.finalize()),
+                prefix,
+            })
+        })
+    }
 }
 
 /// Fail-closed fallback when `LATENT_PACKETS_BUCKET` is unset (`peer_direct`

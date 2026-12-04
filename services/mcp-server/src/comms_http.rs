@@ -6,12 +6,13 @@
 //! - `POST /v1/comms/latent/capabilities` & `GET /v1/comms/latent/capabilities`
 //! - `GET  /v1/comms/latent/peers?wallet=&codec_id=&anchor_family=`
 //! - `POST /v1/comms/latent/init-upload`
-//! - `GET  /v1/comms/latent/{packet_id}/blob` (authenticated `<= 4 MiB` streaming download)
+//! - `GET  /v1/comms/latent/{packet_id}/blob` (authenticated `<= 4 MiB` streaming download, 30s timeout)
 //! - `POST /v1/comms/rooms` & `GET /v1/comms/rooms/{room_id}`
 //! - `POST /v1/comms/rooms/{room_id}/members` & `POST /v1/comms/rooms/{room_id}/close`
 //! - `POST /v1/comms/rooms/{room_id}/messages` (Text or LatentPacket)
-//! - `GET  /v1/comms/rooms/{room_id}/messages?after=&limit=`
-//! - `GET  /v1/comms/ws?token=` (sub-10ms bounded WebSocket fan-out over `RealtimeHub`)
+//! - `GET  /v1/comms/rooms/{room_id}/messages?after=&limit=&wait_ms=` (0..=20000ms long-poll + echoed cursor)
+//! - `POST /v1/comms/ws-ticket` (30s single-use WS ticket — eliminates JWT-in-URL proxy log leaks)
+//! - `GET  /v1/comms/ws?ticket=` (60-slot lifetime semaphore returning `429`, `Subscribed` ack, close `4008` on overflow)
 
 use crate::comms::{
     CommsError, CommsService, CreateRoomRequest, InitLatentUploadRequest, SendLatentMessageRequest,
@@ -22,25 +23,133 @@ use crate::inbox_http::INBOX_SESSION_HEADER;
 use crate::session_binding::McpSessionBinding;
 use axum::body::Body;
 use axum::body::Bytes;
-use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message as WsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{Future, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use swarm_comms::{BlobError, BlobStream, HubFrame, RoomMember, MAX_TEXT_BYTES};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Hard cap on simultaneous `/v1/comms/ws` WebSocket connections held across
+/// the lifetime of each socket so `/v1/comms/ws` can never starve HTTP APIs on
+/// a single Cloud Run pod (P0 #7). Excess callers get `429 Too Many Requests`.
+pub const MAX_COMMS_WS_CONNECTIONS: usize = 60;
+
+/// Single-use WebSocket ticket validity window (`POST /v1/comms/ws-ticket`).
+pub const WS_TICKET_TTL_SECS: u64 = 30;
+const MAX_WS_TICKETS: usize = 2_048;
+
+/// Hard wall-clock timeout for streaming a `<= 4 MiB` latent blob download so
+/// slow-loris readers cannot hold `MAX_CONCURRENT_BLOB_DOWNLOADS = 8` permits (P0 #10).
+pub const BLOB_DOWNLOAD_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum server-side HTTP long-poll wait for `GET /v1/comms/rooms/{id}/messages?wait_ms=` (P0 #14).
+pub const MAX_LONG_POLL_WAIT_MS: u64 = 20_000;
+
+/// WebSocket close code sent when a slow consumer overflows `PEER_CHANNEL_CAPACITY = 64` (P0 #7).
+pub const WS_CLOSE_SLOW_CONSUMER: u16 = 4008;
+
+struct WsTicketEntry {
+    wallet: String,
+    expires_at: Instant,
+}
 
 pub struct CommsHttpState {
     pub comms: Arc<CommsService>,
     pub inbox_session_binding: Arc<McpSessionBinding>,
     pub mcp_session_binding: Arc<McpSessionBinding>,
     pub jwt_secret: Option<String>,
+    pub ws_sem: Arc<Semaphore>,
+    ws_tickets: Mutex<HashMap<String, WsTicketEntry>>,
+}
+
+impl CommsHttpState {
+    pub fn new(
+        comms: Arc<CommsService>,
+        inbox_session_binding: Arc<McpSessionBinding>,
+        mcp_session_binding: Arc<McpSessionBinding>,
+        jwt_secret: Option<String>,
+    ) -> Self {
+        Self::with_ws_limit(
+            comms,
+            inbox_session_binding,
+            mcp_session_binding,
+            jwt_secret,
+            MAX_COMMS_WS_CONNECTIONS,
+        )
+    }
+
+    pub fn with_ws_limit(
+        comms: Arc<CommsService>,
+        inbox_session_binding: Arc<McpSessionBinding>,
+        mcp_session_binding: Arc<McpSessionBinding>,
+        jwt_secret: Option<String>,
+        max_ws_connections: usize,
+    ) -> Self {
+        Self {
+            comms,
+            inbox_session_binding,
+            mcp_session_binding,
+            jwt_secret,
+            ws_sem: Arc::new(Semaphore::new(max_ws_connections.max(1))),
+            ws_tickets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn issue_ws_ticket(&self, wallet: String) -> String {
+        let now = Instant::now();
+        let ticket = format!(
+            "wst_{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut map = self.ws_tickets.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= MAX_WS_TICKETS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(
+            ticket.clone(),
+            WsTicketEntry {
+                wallet,
+                expires_at: now
+                    .checked_add(Duration::from_secs(WS_TICKET_TTL_SECS))
+                    .unwrap_or(now),
+            },
+        );
+        ticket
+    }
+
+    fn consume_ws_ticket(&self, ticket: &str) -> Result<String, CommsError> {
+        let now = Instant::now();
+        let mut map = self.ws_tickets.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = map.remove(ticket) else {
+            return Err(CommsError::Unauthorized(
+                "invalid, expired, or already-used ws ticket (mint a fresh one via POST /v1/comms/ws-ticket)".into(),
+            ));
+        };
+        if entry.expires_at <= now {
+            return Err(CommsError::Unauthorized(
+                "ws ticket expired (30s single-use TTL)".into(),
+            ));
+        }
+        Ok(entry.wallet)
+    }
 }
 
 pub fn comms_router(state: Arc<CommsHttpState>) -> Router {
@@ -69,6 +178,7 @@ pub fn comms_router(state: Arc<CommsHttpState>) -> Router {
             "/v1/comms/rooms/{room_id}/messages",
             post(send_room_message_handler).get(list_room_messages_handler),
         )
+        .route("/v1/comms/ws-ticket", post(issue_ws_ticket_handler))
         .route("/v1/comms/ws", get(ws_upgrade_handler))
         .with_state(state)
 }
@@ -253,9 +363,11 @@ async fn init_latent_upload_handler(
 }
 
 /// Holds the concurrency semaphore permit until the GCS blob response stream
-/// finishes or is dropped by the client.
+/// finishes, hits the hard 30s wall-clock download deadline (P0 #10), or is
+/// dropped by the client.
 struct PermittedBlobStream {
     inner: BlobStream,
+    deadline: Pin<Box<tokio::time::Sleep>>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -263,6 +375,12 @@ impl Stream for PermittedBlobStream {
     type Item = Result<Bytes, std::io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "latent blob download exceeded 30s timeout",
+            ))));
+        }
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes))),
             Poll::Ready(Some(Err(BlobError::NotFound(m)))) => Poll::Ready(Some(Err(
@@ -292,6 +410,9 @@ async fn download_latent_blob_handler(
     };
     let stream = PermittedBlobStream {
         inner: opened.stream,
+        deadline: Box::pin(tokio::time::sleep(Duration::from_secs(
+            BLOB_DOWNLOAD_TIMEOUT_SECS,
+        ))),
         _permit: opened._permit,
     };
     Response::builder()
@@ -399,6 +520,10 @@ enum SendRoomMessageBody {
         text: String,
         #[serde(default)]
         target_wallets: Option<Vec<String>>,
+        #[serde(default)]
+        target_seats: Option<Vec<String>>,
+        #[serde(default)]
+        client_msg_id: Option<String>,
     },
     LatentPacket(Box<SendRoomLatentBody>),
 }
@@ -417,6 +542,8 @@ async fn send_room_message_handler(
         SendRoomMessageBody::Text {
             text,
             target_wallets,
+            target_seats,
+            client_msg_id,
         } => match state
             .comms
             .send_room_text(
@@ -425,6 +552,8 @@ async fn send_room_message_handler(
                     room_id,
                     text,
                     target_wallets,
+                    target_seats,
+                    client_msg_id,
                 },
             )
             .await
@@ -489,6 +618,8 @@ struct ListRoomMessagesQuery {
     after: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
 }
 
 async fn list_room_messages_handler(
@@ -501,33 +632,83 @@ async fn list_room_messages_handler(
         Ok(w) => w,
         Err(e) => return comms_err_response(e),
     };
-    match state
+    let limit = q.limit.unwrap_or(50);
+    let wait_ms = q.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
+
+    // Register notify waiter BEFORE the initial read so zero messages arriving
+    // concurrently during the first Firestore query are missed (P0 #14).
+    let notify = if wait_ms > 0 {
+        Some(state.comms.hub().room_notify(&room_id))
+    } else {
+        None
+    };
+    let notified = notify.as_ref().map(|n| n.notified());
+
+    let (mut messages, mut next_cursor) = match state
         .comms
-        .list_room_messages(&me, &room_id, q.after.as_deref(), q.limit.unwrap_or(50))
+        .list_room_messages_with_cursor(&me, &room_id, q.after.as_deref(), limit)
         .await
     {
-        Ok(messages) => {
-            let next_cursor = messages.last().map(|m| m.msg_id.clone());
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "room_id": room_id,
-                    "messages": messages,
-                    "next_cursor": next_cursor,
-                })),
-            )
-                .into_response()
+        Ok(res) => res,
+        Err(e) => return comms_err_response(e),
+    };
+
+    if messages.is_empty() && wait_ms > 0 {
+        if let Some(waiter) = notified {
+            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), waiter).await;
+            match state
+                .comms
+                .list_room_messages_with_cursor(&me, &room_id, q.after.as_deref(), limit)
+                .await
+            {
+                Ok(res) => {
+                    messages = res.0;
+                    next_cursor = res.1;
+                }
+                Err(e) => return comms_err_response(e),
+            }
         }
-        Err(e) => comms_err_response(e),
     }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "room_id": room_id,
+            "messages": messages,
+            "next_cursor": next_cursor,
+        })),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
-// Real-time WebSocket Push (`GET /v1/comms/ws`)
+// Single-Use WS Ticket (`POST /v1/comms/ws-ticket`) & Real-time Push (`GET /v1/comms/ws`)
 // ---------------------------------------------------------------------------
+
+async fn issue_ws_ticket_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
+) -> Response {
+    let me = match require_verified_caller(&state, &headers).await {
+        Ok(w) => w,
+        Err(e) => return comms_err_response(e),
+    };
+    let ticket = state.issue_ws_ticket(me);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ticket": ticket,
+            "expires_in_secs": WS_TICKET_TTL_SECS,
+            "ws_path": format!("/v1/comms/ws?ticket={ticket}"),
+        })),
+    )
+        .into_response()
+}
 
 #[derive(Debug, Deserialize)]
 struct WsConnectQuery {
+    #[serde(default)]
+    ticket: Option<String>,
     #[serde(default)]
     token: Option<String>,
     #[serde(default)]
@@ -548,8 +729,20 @@ async fn ws_upgrade_handler(
     headers: HeaderMap,
     Query(q): Query<WsConnectQuery>,
 ) -> Response {
-    let me = if let Some(tok) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        match verify_jwt_to_caip10(&state, tok) {
+    // Reject JWTs in query strings to prevent proxy/CDN access log leaks (P0 #7).
+    if q.token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return comms_err_response(CommsError::BadRequest(
+            "ws_token_query_forbidden: never put Bearer JWTs in query strings; pass `Authorization: Bearer` header or mint a 30s single-use ticket via `POST /v1/comms/ws-ticket` and connect with `?ticket=...`"
+                .into(),
+        ));
+    }
+
+    let me = if let Some(ticket) = q.ticket.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match state.consume_ws_ticket(ticket) {
             Ok(w) => w,
             Err(e) => return comms_err_response(e),
         }
@@ -557,6 +750,21 @@ async fn ws_upgrade_handler(
         match require_verified_caller(&state, &headers).await {
             Ok(w) => w,
             Err(e) => return comms_err_response(e),
+        }
+    };
+
+    // Acquire a lifetime-held WS semaphore permit BEFORE upgrading; saturate with 429 (NEVER 503).
+    let permit = match Arc::clone(&state.ws_sem).try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "ws_pool_saturated",
+                    "message": format!("comms WebSocket capacity ({MAX_COMMS_WS_CONNECTIONS}) reached; retry shortly or use GET /v1/comms/rooms/{{id}}/messages?wait_ms=15000"),
+                })),
+            )
+                .into_response();
         }
     };
 
@@ -579,7 +787,7 @@ async fn ws_upgrade_handler(
     }
 
     ws.max_message_size(MAX_TEXT_BYTES)
-        .on_upgrade(move |socket| handle_comms_ws(socket, me, initial_rooms, state))
+        .on_upgrade(move |socket| handle_comms_ws(socket, me, initial_rooms, state, permit))
 }
 
 async fn handle_comms_ws(
@@ -587,8 +795,28 @@ async fn handle_comms_ws(
     wallet: String,
     initial_rooms: Vec<String>,
     state: Arc<CommsHttpState>,
+    _ws_permit: OwnedSemaphorePermit,
 ) {
-    let (tx, mut rx) = state.comms.hub().connect(wallet.clone(), initial_rooms);
+    let (tx, mut rx) = state
+        .comms
+        .hub()
+        .connect(wallet.clone(), initial_rooms.clone());
+
+    // Emit initial Subscribed ack frames so clients know exact server-side
+    // sequence/cursor anchors for lossless gap recovery (P0 #7).
+    for room_id in &initial_rooms {
+        let (latest_seq, latest_cursor) = state
+            .comms
+            .room_subscription_snapshot(&wallet, room_id)
+            .await
+            .unwrap_or((0, None));
+        let _ = tx.send(HubFrame::Subscribed {
+            room_id: room_id.clone(),
+            latest_seq,
+            latest_cursor,
+        });
+    }
+
     let (mut ws_sink, mut ws_stream) = socket.split();
 
     let writer = async {
@@ -599,6 +827,14 @@ async fn handle_comms_ws(
             if ws_sink.send(WsMsg::Text(text.into())).await.is_err() {
                 break;
             }
+        }
+        if rx.was_overflowed() {
+            let _ = ws_sink
+                .send(WsMsg::Close(Some(CloseFrame {
+                    code: WS_CLOSE_SLOW_CONSUMER,
+                    reason: "slow_consumer_overflow".into(),
+                })))
+                .await;
         }
     };
 
@@ -618,7 +854,19 @@ async fn handle_comms_ws(
                         }
                         Ok(WsClientCmd::Subscribe { room_id }) => {
                             match state.comms.authorize_ws_subscribe(&wallet, &room_id).await {
-                                Ok(()) => state.comms.hub().subscribe(&wallet, &room_id),
+                                Ok(()) => {
+                                    state.comms.hub().subscribe_conn(&wallet, &tx, &room_id);
+                                    let (latest_seq, latest_cursor) = state
+                                        .comms
+                                        .room_subscription_snapshot(&wallet, &room_id)
+                                        .await
+                                        .unwrap_or((0, None));
+                                    let _ = tx.send(HubFrame::Subscribed {
+                                        room_id,
+                                        latest_seq,
+                                        latest_cursor,
+                                    });
+                                }
                                 Err(e) => {
                                     let _ = tx.send(HubFrame::Error {
                                         message: e.to_string(),
@@ -627,7 +875,7 @@ async fn handle_comms_ws(
                             }
                         }
                         Ok(WsClientCmd::Unsubscribe { room_id }) => {
-                            state.comms.hub().unsubscribe(&wallet, &room_id);
+                            state.comms.hub().unsubscribe_conn(&wallet, &tx, &room_id);
                         }
                         Err(_) => {
                             let _ = tx.send(HubFrame::Error {
@@ -647,6 +895,7 @@ async fn handle_comms_ws(
         _ = reader => {},
     }
     state.comms.hub().disconnect_if_same(&wallet, &tx);
+    // `_ws_permit` drops here ONLY after socket teardown.
 }
 
 #[cfg(test)]
@@ -656,9 +905,9 @@ mod tests {
     use sha2::{Digest, Sha256};
     use swarm_comms::{
         build_safetensors_bytes, GcsLatentBlobStorage, LatentCodecSpec, LatentTransport,
-        RealtimeHub, SAFETENSORS_HEADER_MAX_BYTES,
+        RealtimeHub,
     };
-    use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TEST_JWT_SECRET: &str = "test-comms-jwt-secret-0123456789abcdef";
@@ -686,7 +935,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_http_ws_and_streaming_blob_roundtrip_enforces_auth_and_pushes_realtime() {
+    async fn live_http_ws_ticket_long_poll_and_streaming_blob_roundtrip() {
         let gcs = MockServer::start().await;
         let storage = Arc::new(GcsLatentBlobStorage::with_override(
             reqwest::Client::new(),
@@ -697,12 +946,14 @@ mod tests {
         let inbox = Arc::new(Inbox::new_for_test());
         let hub = Arc::new(RealtimeHub::new());
         let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
-        let state = Arc::new(CommsHttpState {
+        // Cap WS pool at 1 permit to verify lifetime-held 429 saturation too!
+        let state = Arc::new(CommsHttpState::with_ws_limit(
             comms,
-            inbox_session_binding: Arc::new(McpSessionBinding::new_in_memory_for_test()),
-            mcp_session_binding: Arc::new(McpSessionBinding::new_in_memory_for_test()),
-            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
-        });
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+            1,
+        ));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -761,14 +1012,80 @@ mod tests {
         let room_json: serde_json::Value = room_resp.json().await.unwrap();
         let room_id = room_json["room_id"].as_str().unwrap().to_string();
 
-        // Connect coordinator to /v1/comms/ws for live <10ms push.
-        let ws_url = format!("ws://{addr}/v1/comms/ws?token={coord_jwt}");
+        let ws_upgrade_req = |url: String| {
+            http.get(url)
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        };
+
+        // 1) Legacy `?token=<jwt>` query string MUST be rejected (P0 #7).
+        let legacy_err = ws_upgrade_req(format!("{base}/v1/comms/ws?token={coord_jwt}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_err.status(), StatusCode::BAD_REQUEST);
+
+        // 2) Mint single-use 30s WS ticket & connect coordinator.
+        let ticket_resp = http
+            .post(format!("{base}/v1/comms/ws-ticket"))
+            .bearer_auth(&coord_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ticket_resp.status(), StatusCode::OK);
+        let ticket_json: serde_json::Value = ticket_resp.json().await.unwrap();
+        let ticket = ticket_json["ticket"].as_str().unwrap().to_string();
+
+        let ws_url = format!("ws://{addr}/v1/comms/ws?ticket={ticket}");
         let (_ws_sink, mut ws_stream) = game_api_client::ws::WsConnection::connect_raw_url(&ws_url)
             .await
             .unwrap()
             .into_split();
 
-        // Prepare valid safetensors blob & mock GCS endpoints.
+        // First WS frame MUST be Subscribed ack!
+        let sub_frame = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("subscribed ack in <2s")
+            .unwrap()
+            .unwrap();
+        let sub_text = sub_frame.into_text().unwrap();
+        assert!(
+            sub_text.contains("\"type\":\"subscribed\"") && sub_text.contains(&room_id),
+            "expected Subscribed ack, got: {sub_text}"
+        );
+
+        // 3) Reusing the single-use ticket MUST fail with 401; second concurrent WS MUST hit 429 (cap=1)!
+        let reuse_resp = ws_upgrade_req(format!("{base}/v1/comms/ws?ticket={ticket}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reuse_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let worker_ticket: serde_json::Value = http
+            .post(format!("{base}/v1/comms/ws-ticket"))
+            .bearer_auth(&worker_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sat_resp = ws_upgrade_req(format!(
+            "{base}/v1/comms/ws?ticket={}",
+            worker_ticket["ticket"].as_str().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(
+            sat_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "saturated WS semaphore must return 429, never 503"
+        );
+
+        // 4) Prepare valid safetensors blob & mock GCS endpoints.
         let shape = vec![2u32, 2, 2, 4, 8];
         let raw = vec![42u8; 2 * 2 * 2 * 4 * 8 * 2];
         let blob = build_safetensors_bytes("bf16", &shape, &raw, None).unwrap();
@@ -810,31 +1127,27 @@ mod tests {
         let meta_path = format!("/storage/v1/b/test-latent/o/{encoded}");
         Mock::given(method("GET"))
             .and(path(meta_path.as_str()))
-            .and(query_param_is_missing("alt"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "size": byte_len.to_string(),
-                "contentType": "application/octet-stream"
-            })))
-            .mount(&gcs)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(meta_path.as_str()))
-            .and(query_param("alt", "media"))
-            .and(header(
-                "range",
-                format!("bytes=0-{}", SAFETENSORS_HEADER_MAX_BYTES - 1),
-            ))
-            .respond_with(ResponseTemplate::new(206).set_body_bytes(blob.clone()))
-            .with_priority(1)
-            .mount(&gcs)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(meta_path.as_str()))
             .and(query_param("alt", "media"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(blob.clone()))
-            .with_priority(2)
             .mount(&gcs)
             .await;
+
+        // 5) Launch an HTTP ?wait_ms=3000 long-poll in the background to verify instant wakeup!
+        let long_poll_http = http.clone();
+        let long_poll_url = format!("{base}/v1/comms/rooms/{room_id}/messages?wait_ms=3000");
+        let long_poll_jwt = coord_jwt.clone();
+        let long_poll_task = tokio::spawn(async move {
+            long_poll_http
+                .get(long_poll_url)
+                .bearer_auth(&long_poll_jwt)
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         let send_resp = http
             .post(format!("{base}/v1/comms/rooms/{room_id}/messages"))
@@ -860,8 +1173,8 @@ mod tests {
         assert_eq!(send_json["live_delivered"], 1);
         let blob_path = send_json["blob_path"].as_str().unwrap();
 
-        // Coordinator receives the live frame immediately over WS!
-        let ws_frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.next())
+        // Both WS push AND ?wait_ms long-poll wake immediately!
+        let ws_frame = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
             .await
             .expect("ws push arrived in <2s")
             .unwrap()
@@ -869,6 +1182,28 @@ mod tests {
         let ws_text = ws_frame.into_text().unwrap();
         assert!(ws_text.contains("Mathlib/NumberTheory/Basic.lean"));
         assert!(ws_text.contains(&packet_id));
+
+        let lp_json = tokio::time::timeout(Duration::from_secs(2), long_poll_task)
+            .await
+            .expect("long-poll woke immediately")
+            .unwrap();
+        assert_eq!(lp_json["messages"].as_array().unwrap().len(), 1);
+        let cursor = lp_json["next_cursor"].as_str().unwrap().to_string();
+
+        // Empty subsequent poll MUST echo `cursor` (never null, P0 #6).
+        let empty_poll: serde_json::Value = http
+            .get(format!(
+                "{base}/v1/comms/rooms/{room_id}/messages?after={cursor}"
+            ))
+            .bearer_auth(&coord_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(empty_poll["messages"].as_array().unwrap().is_empty());
+        assert_eq!(empty_poll["next_cursor"].as_str(), Some(cursor.as_str()));
 
         // Coordinator streams binary blob with exact sha256 header; outsider gets 403.
         let dl_ok = http

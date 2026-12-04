@@ -154,6 +154,8 @@ export interface LatentPacketEnvelope {
 export interface SendRoomTextInput {
   text: string;
   target_wallets?: string[];
+  target_seats?: string[];
+  client_msg_id?: string;
 }
 
 export interface SendRoomLatentInput {
@@ -175,27 +177,39 @@ export interface SendRoomLatentInput {
 
 export interface RoomSendReceipt {
   msg_id: string;
+  seq?: number;
   room_id: string;
   modality: CommsModality;
   recipients: string[];
+  recipient_seats?: string[];
   live_delivered: number;
   blob_path?: string | null;
   packet_id?: string | null;
 }
 
+export interface CommsWsTicket {
+  ticket: string;
+  expires_in_secs: number;
+  ws_path: string;
+}
+
 export type RoomMessagePayload =
   | { modality: "text"; text: string }
-  | { modality: "latent_packet" } & LatentPacketEnvelope
-  | { modality: "protocol_event"; event_type: string; data: unknown };
+  | ({ modality: "latent_packet" } & LatentPacketEnvelope)
+  | { modality: "protocol_event"; kind: string; data: unknown };
 
 export interface RoomMessage {
   msg_id: string;
+  seq?: number;
   room_id: string;
-  from_wallet: string;
+  from_wallet?: string;
   from_seat?: string;
   target_wallets?: string[];
+  target_seats?: string[];
+  client_msg_id?: string;
   payload: RoomMessagePayload;
   sent_at: string;
+  expires_at?: string;
   untrusted_data: boolean;
 }
 
@@ -377,14 +391,32 @@ export class SwarmCommsClient {
     this.getInboxSession = opts.getInboxSession;
   }
 
-  /** Build the authenticated `/v1/comms/ws` WebSocket URL for real-time push. */
-  buildWsUrl(token: string, roomId?: string): string {
+  /** Mint a 30-second single-use WebSocket ticket via `POST /v1/comms/ws-ticket`. */
+  async issueWsTicket(): Promise<CommsWsTicket> {
+    return this.authedJson<CommsWsTicket>("/v1/comms/ws-ticket", {
+      method: "POST",
+    });
+  }
+
+  /** Build the `/v1/comms/ws?ticket=...` URL using a single-use WS ticket (never puts JWT in URL). */
+  buildWsUrlWithTicket(ticket: string, roomId?: string): string {
     const wsBase = this.baseUrl
       .replace(/^https:\/\//, "wss://")
       .replace(/^http:\/\//, "ws://");
-    const params = new URLSearchParams({ token });
+    const params = new URLSearchParams({ ticket });
     if (roomId) params.set("room_id", roomId);
     return `${wsBase}/v1/comms/ws?${params.toString()}`;
+  }
+
+  /** Mint a 30s single-use ticket and return the ready-to-connect `wss://.../v1/comms/ws?ticket=...` URL. */
+  async connectWsUrl(roomId?: string): Promise<string> {
+    const { ticket } = await this.issueWsTicket();
+    return this.buildWsUrlWithTicket(ticket, roomId);
+  }
+
+  /** @deprecated Prefer `connectWsUrl(roomId)` / `buildWsUrlWithTicket(ticket, roomId)` — server rejects `?token=<jwt>` query params. */
+  buildWsUrl(ticketOrToken: string, roomId?: string): string {
+    return this.buildWsUrlWithTicket(ticketOrToken, roomId);
   }
 
   async setLatentCapabilities(
@@ -460,11 +492,12 @@ export class SwarmCommsClient {
 
   async listRoomMessages(
     roomId: string,
-    opts: { after?: string; limit?: number } = {}
+    opts: { after?: string; limit?: number; wait_ms?: number } = {}
   ): Promise<RoomMessagesPage> {
     const params = new URLSearchParams();
     if (opts.after) params.set("after", opts.after);
     if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.wait_ms !== undefined) params.set("wait_ms", String(opts.wait_ms));
     const qs = params.toString();
     return this.authedJson<RoomMessagesPage>(
       `/v1/comms/rooms/${encodeURIComponent(roomId)}/messages${qs ? `?${qs}` : ""}`,
