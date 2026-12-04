@@ -319,7 +319,22 @@
           "web_literature_checked": true,
           "notes": "12 Lean 4.33.0-rc2 compiler probes across all 3 attack classes (vacuity/faithfulness, cheat/bypass, disprove, prove): verified statement elaboration and nonvacuous witness axioms ([propext, Classical.choice, Quot.sound]); machine-checked multi-anchor asymmetric unequal-weight graph (anchors={0,1}, w(0,1)=5, w(0,2)=1, w(1,3)=100, stranding swap, rival-slashing 3->2, exact uniform anchor scaling 52/57, strict webPosition increase 2/17 < 21/34), 6-vertex 3-node Sybil ring SCC with proportional scaling (scale=4/7, exact hop decay 4/49, 2/49, 1/49, disconnected zero-inflow SCC capped=0, cluster bound 1/14 <= 1/7), and boundary faithfulness (Fin 0 excluded, all-anchors stranded, isolated positive-weight cycle with zero 0/0 loophole); verified cheat rejections (duplicate/reversed SCCs, alpha=0/1, empty anchors, axiom/sorry/decide guards); proved tightness of {h} in sccs' via 3-vertex cycle-capture counterexample (webPosition 1 -> 2/3 when omitted, blocked by {1} notin sccs') and stress-tested 5-vertex cascading multi-entry SCCs ({1,2}->{3,4} with dual scale=2/3); confirmed automated tactic barrages (aesop, simp_all, omega, linarith, nlinarith, norm_num, decide, grind, positivity, ring, field_simp, tauto, exact?) and short-proof skeletons fail on both statementProp and ¬statementProp. Live web/GitHub/arXiv literature search (Dec 3-4, 2026) confirms no published Lean 4/Mathlib/Coq/Isabelle formalization of hop-decayed mass-conserving Tarjan-SCC EigenTrust capping with direct-anchor-inflow normalization. 0 breaches."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-software-fv-eigentrust-scc-sybil-bound",
+        "status": "novel-unpublished",
+        "statement_sha256": "8097117892d968207c08fe2ec8d556019b5d767811c754d2e891539c69c65c6b",
+        "nonvacuous_sha256": "d321f5748a8c3c58404a9efcbaf9fcb65f1a147054c9e46fc1043b07887148c4",
+        "literature_checked": "2026-12-03",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-04T08:18:46.000Z",
+        "web_literature_checked": true,
+        "issued_at": 1796372741,
+        "expires_at": 1798964741,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "4qZBADbeKk4Hmep3BVevheyRFz755PaEQe2vgWGGH96KZ3yAme1WAAcYTQxgTfkQ7VgSTgXNBbm9ivsCfQt5iEz1"
+      }
     },
     "bidir-software-fv-lean-check-ndjson-dag-soundness": {
       "status": "novel-unpublished",
