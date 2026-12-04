@@ -3054,6 +3054,29 @@ async fn run_ws_read_loop(
                     ServerMessage::Chat { text } => {
                         push_bounded_chat(&mut s.chat_buffer, text, MAX_CHAT_BUFFER_MESSAGES);
                     }
+                    ServerMessage::LatentPacket { from, envelope } => {
+                        tracing::info!(
+                            wallet = %wallet,
+                            packet_id = %envelope.packet_id,
+                            codec_id = %envelope.codec_id,
+                            from = ?from,
+                            "ws: latent_packet"
+                        );
+                        let summary = serde_json::json!({
+                            "type": "latent_packet",
+                            "from": from,
+                            "packet_id": envelope.packet_id,
+                            "codec_id": envelope.codec_id,
+                            "source_family": envelope.source_family,
+                            "transport": envelope.transport,
+                            "tensor_sha256": envelope.tensor_sha256,
+                            "blob_path": envelope.blob_path,
+                            "peer_direct_uri": envelope.peer_direct_uri,
+                            "exact_refs": envelope.exact_refs,
+                        })
+                        .to_string();
+                        push_bounded_chat(&mut s.chat_buffer, summary, MAX_CHAT_BUFFER_MESSAGES);
+                    }
                     ServerMessage::Unknown => {
                         if is_game_resolved_event(&text) {
                             tracing::info!(wallet = %wallet, "ws: game_resolved — closing listener");

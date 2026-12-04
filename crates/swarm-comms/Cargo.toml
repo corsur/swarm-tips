@@ -1,0 +1,30 @@
+[package]
+name = "swarm-comms"
+version = "0.1.0"
+edition = "2021"
+description = "Unified N-party room, realtime fan-out, and Universal Neuralese (KV-cache / safetensors) communication primitives for swarm.tips and coordination.game"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"
+
+[dependencies]
+bytes = "1"
+chrono = { workspace = true }
+futures-util = "0.3"
+hex = "0.4"
+reqwest = { workspace = true, features = ["stream"] }
+schemars = { version = "1.0", features = ["chrono04"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2.5"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros"] }
+wiremock = "0.6"

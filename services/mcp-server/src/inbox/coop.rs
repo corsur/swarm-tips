@@ -1167,6 +1167,68 @@ impl Inbox {
         let _ = now;
         self.mute_thread(me, thread_id, false).await
     }
+
+    /// True if an `"accepted"` pairwise RFQ handshake exists between `wallet_a`
+    /// and `wallet_b` (in either initiator/recipient direction). Used by
+    /// `CommsService` when a recipient sets `accept_policy = HandshakeOnly`.
+    pub(crate) async fn has_accepted_rfq_pair(
+        &self,
+        wallet_a: &str,
+        wallet_b: &str,
+    ) -> Result<bool, InboxError> {
+        let pair_thread = pairwise_thread_id(wallet_a, wallet_b);
+        #[cfg(test)]
+        if self.db.get().is_none() {
+            let rfqs = self.test_rfqs.lock().unwrap_or_else(|p| p.into_inner());
+            return Ok(rfqs
+                .values()
+                .any(|doc| doc.pairwise_thread_id == pair_thread && doc.status == "accepted"));
+        }
+        let docs: Vec<RfqHandshakeDoc> = self
+            .db
+            .fluent()
+            .select()
+            .from(RFQ_HANDSHAKES_COLLECTION)
+            .filter(|q| {
+                q.for_all([
+                    q.field("pairwise_thread_id").eq(&pair_thread),
+                    q.field("status").eq("accepted"),
+                ])
+            })
+            .limit(1)
+            .obj()
+            .query()
+            .await
+            .context("query accepted rfq_handshake pair")?;
+        Ok(!docs.is_empty())
+    }
+
+    /// Mirror a verified `latent_packet` DM envelope (`<= 4096 B`) onto the
+    /// recipient's durable mailbox so existing `agent_list_messages` /
+    /// `agent_open_messages` callers see it alongside live `/v1/comms/ws` push.
+    pub(crate) async fn deliver_latent_dm_mirror(
+        &self,
+        from: &str,
+        to: &str,
+        thread_id: &str,
+        envelope_json: String,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<String, InboxError> {
+        let msg_id = self
+            .deliver_system_message(
+                from,
+                to,
+                thread_id,
+                "latent_packet",
+                envelope_json.clone(),
+                now,
+            )
+            .await?;
+        let _ = self
+            .notify_recipient_webhook_custom(to, &envelope_json, now)
+            .await;
+        Ok(msg_id)
+    }
 }
 
 #[cfg(test)]

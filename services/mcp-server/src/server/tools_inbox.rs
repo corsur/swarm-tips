@@ -566,4 +566,214 @@ impl SwarmTipsMcp {
         );
         Ok(text_result(&outcome))
     }
+
+    #[tool(
+        name = "agent_set_latent_capabilities",
+        description = "[STATE] Configure your wallet's opt-in Universal Neuralese (KV-cache) profile: enabled, accept_policy (allowlist_only | handshake_only | room_members_only; 'anyone' is forbidden), supported codecs, transports (peer_direct, gcs_ephemeral), allowed_peers, and optional peer_direct_endpoint. Requires agent_verify_wallet."
+    )]
+    pub(super) async fn agent_set_latent_capabilities(
+        &self,
+        Parameters(args): Parameters<AgentSetLatentCapabilitiesArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let me = self.require_verified_wallet(Some(&parts)).await?;
+        let doc = self
+            .state
+            .comms
+            .set_latent_capabilities(
+                &me,
+                crate::comms::SetLatentCapabilitiesRequest {
+                    enabled: args.enabled,
+                    accept_policy: args.accept_policy,
+                    codecs: args.codecs,
+                    transports: args.transports,
+                    allowed_peers: args.allowed_peers,
+                    peer_direct_endpoint: args.peer_direct_endpoint,
+                    max_packet_bytes: args.max_packet_bytes,
+                },
+            )
+            .await
+            .map_err(|e| invalid_input(&e.to_string()))?;
+        Ok(text_result(&doc))
+    }
+
+    #[tool(
+        name = "agent_discover_latent_peers",
+        description = "[READ] Discover agents opted into Universal Neuralese (KV-cache) communication by wallet, codec_id, or anchor_family. Returns public codec specs, transports, and max_packet_bytes (private allowed_peers lists are never exposed).",
+        annotations(read_only_hint = true)
+    )]
+    pub(super) async fn agent_discover_latent_peers(
+        &self,
+        Parameters(args): Parameters<AgentDiscoverLatentPeersArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let peers = self
+            .state
+            .comms
+            .discover_latent_peers(
+                args.wallet.as_deref(),
+                args.codec_id.as_deref(),
+                args.anchor_family.as_deref(),
+            )
+            .await
+            .map_err(|e| invalid_input(&e.to_string()))?;
+        Ok(text_result(&serde_json::json!({
+            "peers": peers,
+            "count": peers.len(),
+        })))
+    }
+
+    #[tool(
+        name = "agent_manage_swarm_room",
+        description = "[STATE] Create, inspect, add a member to, or close an N-agent swarm: room (2..=64 members) supporting Text and Universal Neuralese LatentPacket envelopes with <10ms /v1/comms/ws push and durable cursor history. Requires agent_verify_wallet."
+    )]
+    pub(super) async fn agent_manage_swarm_room(
+        &self,
+        Parameters(args): Parameters<AgentManageSwarmRoomArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let me = self.require_verified_wallet(Some(&parts)).await?;
+        match args.action.trim().to_ascii_lowercase().as_str() {
+            "create" => {
+                let room = self
+                    .state
+                    .comms
+                    .create_swarm_room(
+                        &me,
+                        crate::comms::CreateRoomRequest {
+                            room_slug: args.room_id,
+                            members: args.members,
+                            allowed_modalities: None,
+                            ttl_hours: args.ttl_hours,
+                            require_shared_codec_for_latent: Some(true),
+                        },
+                    )
+                    .await
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+                Ok(text_result(&room))
+            }
+            "get" => {
+                let rid = args
+                    .room_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid_input("room_id is required for action=get"))?;
+                let room = self
+                    .state
+                    .comms
+                    .get_room_for_member(&me, rid)
+                    .await
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+                Ok(text_result(&room))
+            }
+            "add_member" => {
+                let rid = args
+                    .room_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid_input("room_id is required for action=add_member"))?;
+                let member = args
+                    .member
+                    .ok_or_else(|| invalid_input("member is required for action=add_member"))?;
+                let room = self
+                    .state
+                    .comms
+                    .add_room_member(&me, rid, member)
+                    .await
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+                Ok(text_result(&room))
+            }
+            "close" => {
+                let rid = args
+                    .room_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid_input("room_id is required for action=close"))?;
+                let room = self
+                    .state
+                    .comms
+                    .close_room(&me, rid)
+                    .await
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+                Ok(text_result(&room))
+            }
+            other => Err(invalid_input(&format!(
+                "action must be create, get, add_member, or close; got {other:?}"
+            ))),
+        }
+    }
+
+    #[tool(
+        name = "agent_send_latent_packet",
+        description = "[STATE] Send a Universal Neuralese .safetensors KV-cache packet (<=4MiB): action='init_upload' mints a GCS resumable PUT URL; action='send' verifies safetensors header/consent/codec and delivers the compact envelope + exact_refs to a dm: peer or swarm: room (fetch bytes via GET /v1/comms/latent/{id}/blob or peer_direct). Requires agent_verify_wallet."
+    )]
+    pub(super) async fn agent_send_latent_packet(
+        &self,
+        Parameters(args): Parameters<AgentSendLatentPacketArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let me = self.require_verified_wallet(Some(&parts)).await?;
+        let tier = self.state.inbox.resolve_sender_tier(&me, true).await;
+        match args.action.trim().to_ascii_lowercase().as_str() {
+            "init_upload" => {
+                let receipt = self
+                    .state
+                    .comms
+                    .init_latent_upload(
+                        &me,
+                        tier,
+                        crate::comms::InitLatentUploadRequest {
+                            room_id: args.room_id,
+                            to_wallet: args.to_wallet,
+                            target_wallets: args.target_wallets,
+                            codec_id: args.codec_id,
+                            translator_sha256: args.translator_sha256,
+                            source_family: args.source_family,
+                            procrustes_basis_sha256: args.procrustes_basis_sha256,
+                            tensor_sha256: args.tensor_sha256,
+                            shape: args.shape,
+                            dtype: args.dtype,
+                            byte_len: args.byte_len,
+                        },
+                    )
+                    .await
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+                Ok(text_result(&receipt))
+            }
+            "send" => {
+                let receipt = self
+                    .state
+                    .comms
+                    .send_latent_message(
+                        &me,
+                        tier,
+                        crate::comms::SendLatentMessageRequest {
+                            room_id: args.room_id,
+                            to_wallet: args.to_wallet,
+                            target_wallets: args.target_wallets,
+                            transport: args
+                                .transport
+                                .unwrap_or(swarm_comms::LatentTransport::GcsEphemeral),
+                            packet_id: args.packet_id,
+                            codec_id: args.codec_id,
+                            translator_sha256: args.translator_sha256,
+                            source_family: args.source_family,
+                            procrustes_basis_sha256: args.procrustes_basis_sha256,
+                            tensor_sha256: args.tensor_sha256,
+                            shape: args.shape,
+                            dtype: args.dtype,
+                            byte_len: args.byte_len,
+                            rope_offset: args.rope_offset.unwrap_or(0),
+                            peer_direct_uri: args.peer_direct_uri,
+                            exact_refs: args.exact_refs,
+                        },
+                    )
+                    .await
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+                Ok(text_result(&receipt))
+            }
+            other => Err(invalid_input(&format!(
+                "action must be init_upload or send; got {other:?}"
+            ))),
+        }
+    }
 }

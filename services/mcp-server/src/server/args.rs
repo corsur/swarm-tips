@@ -874,3 +874,87 @@ pub struct DiscoverOpportunitiesArgs {
     #[schemars(range(min = 1, max = 200))]
     pub limit: Option<u32>,
 }
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct AgentSetLatentCapabilitiesArgs {
+    /// Enable/disable latent KV-cache packets.
+    pub enabled: bool,
+    /// Consent policy: allowlist_only | handshake_only | room_members_only.
+    pub accept_policy: swarm_comms::LatentAcceptPolicy,
+    /// Supported KV-cache codecs.
+    #[serde(default)]
+    pub codecs: Vec<swarm_comms::LatentCodecSpec>,
+    /// Supported transports: peer_direct | gcs_ephemeral.
+    #[serde(default)]
+    pub transports: Vec<swarm_comms::LatentTransport>,
+    /// Allowed peer wallets.
+    #[serde(default)]
+    pub allowed_peers: Vec<String>,
+    /// Optional peer_direct cluster/LAN URI hint.
+    pub peer_direct_endpoint: Option<String>,
+    /// Max packet bytes (64..=4194304).
+    pub max_packet_bytes: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema, Default)]
+pub struct AgentDiscoverLatentPeersArgs {
+    /// Target wallet filter.
+    pub wallet: Option<String>,
+    /// Exact codec_id filter.
+    pub codec_id: Option<String>,
+    /// Anchor model family filter.
+    pub anchor_family: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct AgentManageSwarmRoomArgs {
+    /// create | get | add_member | close.
+    pub action: String,
+    /// Existing room_id or slug for create.
+    pub room_id: Option<String>,
+    /// Initial members for create.
+    #[serde(default)]
+    pub members: Vec<swarm_comms::RoomMember>,
+    /// Member to add for add_member.
+    pub member: Option<swarm_comms::RoomMember>,
+    /// TTL hours (1..=168, default 24).
+    pub ttl_hours: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct AgentSendLatentPacketArgs {
+    /// init_upload | send.
+    pub action: String,
+    /// Room id (dm:* or swarm:*).
+    pub room_id: Option<String>,
+    /// 1:1 recipient wallet (resolves to dm:*).
+    pub to_wallet: Option<String>,
+    /// Subset of room member wallets.
+    pub target_wallets: Option<Vec<String>>,
+    /// gcs_ephemeral (default) | peer_direct.
+    pub transport: Option<swarm_comms::LatentTransport>,
+    /// Packet id from init_upload (for gcs_ephemeral send).
+    pub packet_id: Option<String>,
+    /// Shared codec_id.
+    pub codec_id: String,
+    /// Optional translator SHA-256 hex.
+    pub translator_sha256: Option<String>,
+    /// Optional sender model family.
+    pub source_family: Option<String>,
+    /// Optional Procrustes basis SHA-256 hex.
+    pub procrustes_basis_sha256: Option<String>,
+    /// 64-hex SHA-256 of .safetensors bytes.
+    pub tensor_sha256: String,
+    /// Tensor dimensions.
+    pub shape: Vec<u32>,
+    /// bf16 | fp16 | fp8_e4m3 | int8 | f32.
+    pub dtype: String,
+    /// Exact .safetensors byte size (64..=4194304).
+    pub byte_len: u64,
+    /// Optional RoPE token position offset.
+    pub rope_offset: Option<u32>,
+    /// Cluster/LAN URI for peer_direct.
+    pub peer_direct_uri: Option<String>,
+    /// Verbatim exact identifiers JSON (<=1024B).
+    pub exact_refs: Option<serde_json::Value>,
+}

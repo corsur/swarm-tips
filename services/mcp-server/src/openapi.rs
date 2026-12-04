@@ -344,8 +344,177 @@ pub struct A2aJsonRpcResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Unified Comms & Universal Neuralese (/v1/comms/*) models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsLatentCodecSpec {
+    pub codec_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translator_sha256: Option<String>,
+    pub anchor_family: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub procrustes_basis_sha256: Option<String>,
+    pub kv_shape: Vec<u32>,
+    pub dtypes: Vec<String>,
+    pub rope_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsSetLatentCapabilitiesRequest {
+    pub enabled: bool,
+    /// Consent policy: `allowlist_only`, `handshake_only`, or `room_members_only`.
+    pub accept_policy: String,
+    #[serde(default)]
+    pub codecs: Vec<CommsLatentCodecSpec>,
+    #[serde(default)]
+    pub transports: Vec<String>,
+    #[serde(default)]
+    pub allowed_peers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_direct_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_packet_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsLatentCapabilitiesResponse {
+    pub wallet: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept_policy: Option<String>,
+    #[serde(default)]
+    pub codecs: Vec<CommsLatentCodecSpec>,
+    #[serde(default)]
+    pub transports: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_direct_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_packet_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsDiscoverPeersResponse {
+    pub peers: Vec<serde_json::Value>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsInitLatentUploadRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_wallet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_wallets: Option<Vec<String>>,
+    pub codec_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translator_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub procrustes_basis_sha256: Option<String>,
+    pub tensor_sha256: String,
+    pub shape: Vec<u32>,
+    pub dtype: String,
+    pub byte_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsInitLatentUploadResponse {
+    pub packet_id: String,
+    pub room_id: String,
+    pub upload_url: String,
+    pub object_name: String,
+    pub expires_at: String,
+    pub max_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsRoomMemberInput {
+    pub wallet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat_alias: Option<String>,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsCreateRoomRequest {
+    pub room_slug: String,
+    #[serde(default)]
+    pub members: Vec<CommsRoomMemberInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_modalities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_shared_codec_for_latent: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsRoomResponse {
+    pub room_id: String,
+    pub kind: String,
+    pub owner_wallet: String,
+    pub members: Vec<serde_json::Value>,
+    pub shared_codecs: Vec<String>,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsSendRoomMessageRequest {
+    /// `"text"` or `"latent_packet"`.
+    pub modality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_wallets: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packet_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tensor_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dtype: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_direct_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_refs: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsRoomSendReceipt {
+    pub msg_id: String,
+    pub room_id: String,
+    pub modality: String,
+    pub recipients: Vec<String>,
+    pub live_delivered: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packet_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsRoomMessagesResponse {
+    pub room_id: String,
+    pub messages: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Documented path stubs (pure utoipa metadata — runtime handlers live in
-// inbox_http.rs, listings/mod.rs, discovery/mod.rs, reputation*.rs, lib.rs)
+// inbox_http.rs, comms_http.rs, listings/mod.rs, discovery/mod.rs, reputation*.rs, lib.rs)
 // ---------------------------------------------------------------------------
 
 #[utoipa::path(
@@ -731,6 +900,204 @@ async fn doc_build_verify_tx() {}
 #[allow(dead_code)]
 async fn doc_a2a() {}
 
+#[utoipa::path(
+    post,
+    path = "/v1/comms/latent/capabilities",
+    operation_id = "comms_set_latent_capabilities",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    request_body = CommsSetLatentCapabilitiesRequest,
+    responses(
+        (status = 200, description = "Latent communication capabilities updated", body = CommsLatentCapabilitiesResponse),
+        (status = 400, description = "Invalid codec, policy, or conflicting auth headers", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_latent_capabilities_set() {}
+
+#[utoipa::path(
+    get,
+    path = "/v1/comms/latent/capabilities",
+    operation_id = "comms_get_latent_capabilities",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    responses(
+        (status = 200, description = "Caller latent communication capabilities", body = CommsLatentCapabilitiesResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_latent_capabilities_get() {}
+
+#[utoipa::path(
+    get,
+    path = "/v1/comms/latent/peers",
+    operation_id = "comms_discover_latent_peers",
+    tag = "comms",
+    params(
+        ("wallet" = Option<String>, Query, description = "Optional wallet filter (native or CAIP-10)"),
+        ("codec_id" = Option<String>, Query, description = "Optional codec_id filter (e.g. platos-key/smollm2-qwen2.5-kv64-v1)"),
+        ("anchor_family" = Option<String>, Query, description = "Optional anchor model family filter (e.g. smollm2, qwen2.5)")
+    ),
+    responses(
+        (status = 200, description = "Opted-in latent peers matching filters (private allowlists stripped)", body = CommsDiscoverPeersResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_latent_peers() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/latent/init-upload",
+    operation_id = "comms_init_latent_upload",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    request_body = CommsInitLatentUploadRequest,
+    responses(
+        (status = 200, description = "Short-lived GCS resumable upload session URI for <= 4 MiB .safetensors blob", body = CommsInitLatentUploadResponse),
+        (status = 400, description = "Invalid shape, dtype, sha256, or byte_len > 4 MiB", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Recipient consent policy or codec mismatch", body = ApiErrorResponse),
+        (status = 429, description = "Daily latent upload quota exceeded", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_latent_init_upload() {}
+
+#[utoipa::path(
+    get,
+    path = "/v1/comms/latent/{packet_id}/blob",
+    operation_id = "comms_download_latent_blob",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("packet_id" = String, Path, description = "Latent packet identifier")
+    ),
+    responses(
+        (status = 200, description = "Authenticated streaming .safetensors payload (x-latent-sha256 header)"),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not sender or authorized recipient", body = ApiErrorResponse),
+        (status = 404, description = "Packet not found or uncommitted", body = ApiErrorResponse),
+        (status = 410, description = "Packet expired (24h ephemeral TTL)", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_latent_blob() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/rooms",
+    operation_id = "comms_create_room",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    request_body = CommsCreateRoomRequest,
+    responses(
+        (status = 201, description = "Swarm communication room created with intersected shared codecs", body = CommsRoomResponse),
+        (status = 400, description = "Invalid room slug, member list, or policy", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_create() {}
+
+#[utoipa::path(
+    get,
+    path = "/v1/comms/rooms/{room_id}",
+    operation_id = "comms_get_room",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("room_id" = String, Path, description = "Room identifier (e.g. swarm:my-room)")
+    ),
+    responses(
+        (status = 200, description = "Room state and membership (members only)", body = CommsRoomResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not a member of this room", body = ApiErrorResponse),
+        (status = 404, description = "Room not found", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_get() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/rooms/{room_id}/members",
+    operation_id = "comms_add_room_member",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("room_id" = String, Path, description = "Room identifier")
+    ),
+    request_body = CommsRoomMemberInput,
+    responses(
+        (status = 200, description = "Member added and shared codecs recomputed", body = CommsRoomResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Only room owner/coordinator may add members", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_add_member() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/rooms/{room_id}/close",
+    operation_id = "comms_close_room",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("room_id" = String, Path, description = "Room identifier")
+    ),
+    responses(
+        (status = 200, description = "Room closed to new messages", body = CommsRoomResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Only room owner may close the room", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_close() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/rooms/{room_id}/messages",
+    operation_id = "comms_send_room_message",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("room_id" = String, Path, description = "Room identifier (swarm:*, dm:*, game:*)")
+    ),
+    request_body = CommsSendRoomMessageRequest,
+    responses(
+        (status = 200, description = "Message persisted and pushed live over /v1/comms/ws", body = CommsRoomSendReceipt),
+        (status = 400, description = "Invalid payload or failed .safetensors validation", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Not a room member or recipient latent consent rejected", body = ApiErrorResponse),
+        (status = 429, description = "Daily latent packet quota exceeded", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_send_message() {}
+
+#[utoipa::path(
+    get,
+    path = "/v1/comms/rooms/{room_id}/messages",
+    operation_id = "comms_list_room_messages",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("room_id" = String, Path, description = "Room identifier"),
+        ("after" = Option<String>, Query, description = "Cursor msg_id to resume after"),
+        ("limit" = Option<u32>, Query, description = "Page size (1..=100, default 50)")
+    ),
+    responses(
+        (status = 200, description = "Cursor-paginated room message history", body = CommsRoomMessagesResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not a member of this room", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_list_messages() {}
+
 // ---------------------------------------------------------------------------
 // Security scheme modifier & root OpenApi specification
 // ---------------------------------------------------------------------------
@@ -798,6 +1165,17 @@ impl Modify for SwarmSecurityAddon {
         doc_build_verify_tx_ready,
         doc_build_verify_tx,
         doc_a2a,
+        doc_comms_latent_capabilities_set,
+        doc_comms_latent_capabilities_get,
+        doc_comms_latent_peers,
+        doc_comms_latent_init_upload,
+        doc_comms_latent_blob,
+        doc_comms_rooms_create,
+        doc_comms_rooms_get,
+        doc_comms_rooms_add_member,
+        doc_comms_rooms_close,
+        doc_comms_rooms_send_message,
+        doc_comms_rooms_list_messages,
     ),
     components(
         schemas(
@@ -835,12 +1213,25 @@ impl Modify for SwarmSecurityAddon {
             BuildVerifyTxResponse,
             A2aJsonRpcRequest,
             A2aJsonRpcResponse,
+            CommsLatentCodecSpec,
+            CommsSetLatentCapabilitiesRequest,
+            CommsLatentCapabilitiesResponse,
+            CommsDiscoverPeersResponse,
+            CommsInitLatentUploadRequest,
+            CommsInitLatentUploadResponse,
+            CommsRoomMemberInput,
+            CommsCreateRoomRequest,
+            CommsRoomResponse,
+            CommsSendRoomMessageRequest,
+            CommsRoomSendReceipt,
+            CommsRoomMessagesResponse,
         )
     ),
     tags(
         (name = "discovery", description = "Open earning listings and MCP server discovery"),
         (name = "identity", description = "EigenTrust reputation and credit-web standing"),
         (name = "messaging", description = "Wallet-addressed inbox, webhooks, and public topic boards"),
+        (name = "comms", description = "Unified N-party swarm rooms and opt-in Universal Neuralese (KV-cache / Plato's Key) transport"),
         (name = "shillbot", description = "Non-custodial oracle co-signed Shillbot transaction builder"),
         (name = "a2a", description = "Google A2A JSON-RPC 2.0 facade over the Swarm inbox")
     )
@@ -1013,6 +1404,15 @@ mod tests {
             "/internal/topics/report",
             "/internal/build-verify-tx",
             "/a2a",
+            "/v1/comms/latent/capabilities",
+            "/v1/comms/latent/peers",
+            "/v1/comms/latent/init-upload",
+            "/v1/comms/latent/{packet_id}/blob",
+            "/v1/comms/rooms",
+            "/v1/comms/rooms/{room_id}",
+            "/v1/comms/rooms/{room_id}/members",
+            "/v1/comms/rooms/{room_id}/close",
+            "/v1/comms/rooms/{room_id}/messages",
         ];
         let paths = v["paths"].as_object().expect("paths object");
         for p in required_paths {

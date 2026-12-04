@@ -165,7 +165,7 @@ const RESPONDER_SIGNATURE_HEADER: &str = "X-Swarm-Responder-Signature";
 /// intents reference existing unsigned-tx flows by id — the message carries a
 /// pointer, never a transaction. `bug_report` is quarantined to 1:1 support
 /// mailbox sends from `WalletVerified`+ senders (never valid on public boards).
-const VALID_INTENTS: [&str; 8] = [
+const VALID_INTENTS: [&str; 9] = [
     "game_invite",
     "task_offer",
     "task_clarification",
@@ -174,6 +174,7 @@ const VALID_INTENTS: [&str; 8] = [
     "rfq_offer",
     "rfq_response",
     "sublemma_settled",
+    "latent_packet",
 ];
 
 /// Board-post intents: the message trio plus the two board-native ones. A
@@ -2591,6 +2592,13 @@ impl Inbox {
         }
         assert!(limit > 0, "a zero cap must have short-circuited above");
         let intent = parse_intent(req.intent.as_deref()).map_err(InboxRejection::InvalidIntent)?;
+        if intent.as_deref() == Some("latent_packet") {
+            return Err(InboxRejection::InvalidIntent(
+                "latent_packet must be sent via agent_send_latent_packet or POST /v1/comms/rooms/{room_id}/messages so consent, codec, and safetensors checks are enforced"
+                    .to_string(),
+            )
+            .into());
+        }
         validate_bug_report_send(intent.as_deref(), is_support_mailbox(&to), req.tier)?;
         let thread_id = match req.thread_id.as_deref() {
             Some(t) => {

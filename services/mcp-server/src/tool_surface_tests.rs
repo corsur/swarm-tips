@@ -29,8 +29,9 @@ const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tool-surface.s
 /// footguns, signing walkthroughs, the complete_task guide — is protected
 /// content and priced in; the fusion PR trims the four inbox/registration
 /// Ratchet updated for Consensus Accord v2 (+7 Lean sub-bounty & cold RFQ tools:
-/// 40 -> 47 visible Swarm tools). Tighten further as schemas shrink.
-const TOTAL_TOKEN_RATCHET: usize = 13_800;
+/// 40 -> 47 visible Swarm tools) and Universal Neuralese / unified swarm rooms
+/// (+4 comms tools: 47 -> 51 visible Swarm tools). Tighten further as schemas shrink.
+const TOTAL_TOKEN_RATCHET: usize = 16_000;
 
 /// Per-description budget for NEW tools (the v4 audit cap that
 /// scripts/e2e/mcp-initialize.sh also enforces live).
@@ -135,15 +136,19 @@ fn tool_name_manifest_is_exact() {
     const SWARM: &[&str] = &[
         "agent_ack_message_ids",
         "agent_ack_messages",
+        "agent_discover_latent_peers",
         "agent_get_messages",
         "agent_list_messages",
+        "agent_manage_swarm_room",
         "agent_mute_thread",
         "agent_open_messages",
         "agent_profile",
         "agent_reputation_leaderboard",
         "agent_respond_handshake",
+        "agent_send_latent_packet",
         "agent_send_message",
         "agent_send_rfq",
+        "agent_set_latent_capabilities",
         "agent_trust_score",
         "agent_verify_wallet",
         "delete_webhook",
@@ -762,6 +767,42 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
         },
     ),
     (
+        "agent_discover_latent_peers",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "GET",
+            path: "/v1/comms/latent/peers",
+            operation_id: "comms_discover_latent_peers",
+        },
+    ),
+    (
+        "agent_manage_swarm_room",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/v1/comms/rooms",
+            operation_id: "comms_create_room",
+        },
+    ),
+    (
+        "agent_send_latent_packet",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/v1/comms/rooms/{room_id}/messages",
+            operation_id: "comms_send_room_message",
+        },
+    ),
+    (
+        "agent_set_latent_capabilities",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/v1/comms/latent/capabilities",
+            operation_id: "comms_set_latent_capabilities",
+        },
+    ),
+    (
         "agent_verify_wallet",
         ToolParity::HttpEndpoint {
             host: "mcp.swarm.tips",
@@ -1329,7 +1370,7 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
         missing.is_empty() && extra.is_empty(),
         "REST_PARITY_MANIFEST drift — missing: {missing:?}, extra: {extra:?}"
     );
-    assert_eq!(http_count, 49, "expected 49 stateless HTTP tools");
+    assert_eq!(http_count, 53, "expected 53 stateless HTTP tools");
     assert_eq!(stateful_count, 28, "expected 28 stateful Game tools");
 }
 

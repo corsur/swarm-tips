@@ -1,0 +1,401 @@
+use crate::types::{MAX_LATENT_PACKET_BYTES, MIN_LATENT_PACKET_BYTES};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Maximum prefix read from GCS (`Range: bytes=0-65535`) for server-side
+/// `safetensors` header verification without buffering full tensor blobs.
+pub const SAFETENSORS_HEADER_MAX_BYTES: usize = 65_536;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SafetensorsError {
+    #[error("safetensors blob truncated: {0}")]
+    Truncated(String),
+    #[error("safetensors header invalid: {0}")]
+    InvalidHeader(String),
+    #[error("safetensors dtype mismatch: expected `{expected}`, header has `{actual}`")]
+    DtypeMismatch { expected: String, actual: String },
+    #[error("safetensors shape mismatch: expected {expected:?}, header has {actual:?}")]
+    ShapeMismatch {
+        expected: Vec<u32>,
+        actual: Vec<u32>,
+    },
+    #[error("safetensors byte size mismatch: {0}")]
+    SizeMismatch(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetensorsHeaderInfo {
+    pub header_len: usize,
+    pub tensor_names: Vec<String>,
+    pub total_data_bytes: u64,
+}
+
+/// Map our canonical API dtype names to Hugging Face `safetensors` dtype tokens
+/// and per-element byte width.
+pub fn safetensors_dtype_spec(api_dtype: &str) -> Option<(&'static str, u64)> {
+    match api_dtype {
+        "bf16" => Some(("BF16", 2)),
+        "fp16" | "f16" => Some(("F16", 2)),
+        "fp8_e4m3" => Some(("F8_E4M3", 1)),
+        "int8" => Some(("I8", 1)),
+        "f32" => Some(("F32", 4)),
+        _ => None,
+    }
+}
+
+/// Validate the first `<= 64 KiB` of a `safetensors` binary file against the
+/// sender's declared `declared_byte_len`, `expected_shape`, and `expected_dtype`.
+///
+/// Supports either:
+/// - Single packed KV tensor named `"kv"` with exact shape `expected_shape`, OR
+/// - Split `"keys"` + `"values"` tensors when `expected_shape` has `expected_shape[1] == 2`,
+///   each carrying shape `[layers, kv_heads, tokens, head_dim]`, OR
+/// - Per-layer `"k_0".."k_{L-1}"` + `"v_0".."v_{L-1}"` tensors matching `[kv_heads, tokens, head_dim]`
+///   when `expected_shape = [L, 2, kv_heads, tokens, head_dim]`.
+///
+/// Rejects smuggled HTML/JS/ZIP/pickle blobs, overlapping or out-of-bounds
+/// `data_offsets`, mismatched dtypes/shapes, and trailing garbage bytes.
+pub fn validate_safetensors_prefix(
+    prefix: &[u8],
+    declared_byte_len: u64,
+    expected_shape: &[u32],
+    expected_dtype: &str,
+) -> Result<SafetensorsHeaderInfo, SafetensorsError> {
+    if !(MIN_LATENT_PACKET_BYTES..=MAX_LATENT_PACKET_BYTES).contains(&declared_byte_len) {
+        return Err(SafetensorsError::SizeMismatch(format!(
+            "declared_byte_len {declared_byte_len} outside {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
+        )));
+    }
+    let (expected_st_dtype, elem_bytes) =
+        safetensors_dtype_spec(expected_dtype).ok_or_else(|| {
+            SafetensorsError::InvalidHeader(format!("unsupported api dtype `{expected_dtype}`"))
+        })?;
+    if prefix.len() < 8 {
+        return Err(SafetensorsError::Truncated(
+            "need at least 8 bytes for safetensors header length".into(),
+        ));
+    }
+    let header_len_u64 = u64::from_le_bytes(prefix[0..8].try_into().expect("8 bytes"));
+    let max_header = (SAFETENSORS_HEADER_MAX_BYTES - 8) as u64;
+    if header_len_u64 < 2 || header_len_u64 > max_header {
+        return Err(SafetensorsError::InvalidHeader(format!(
+            "header_len {header_len_u64} outside 2..={max_header}"
+        )));
+    }
+    let header_len = usize::try_from(header_len_u64)
+        .map_err(|_| SafetensorsError::InvalidHeader("header_len overflows usize".into()))?;
+    let header_end = 8usize
+        .checked_add(header_len)
+        .ok_or_else(|| SafetensorsError::InvalidHeader("header_end overflow".into()))?;
+    if prefix.len() < header_end {
+        return Err(SafetensorsError::Truncated(format!(
+            "prefix has {} bytes, need {header_end} bytes to parse header",
+            prefix.len()
+        )));
+    }
+    if (header_end as u64) >= declared_byte_len {
+        return Err(SafetensorsError::SizeMismatch(format!(
+            "header_end ({header_end}) >= declared_byte_len ({declared_byte_len})"
+        )));
+    }
+
+    let header_str = std::str::from_utf8(&prefix[8..header_end])
+        .map_err(|e| SafetensorsError::InvalidHeader(format!("non-UTF8 header: {e}")))?;
+    let header_val: Value = serde_json::from_str(header_str)
+        .map_err(|e| SafetensorsError::InvalidHeader(format!("invalid header JSON: {e}")))?;
+    let map = header_val
+        .as_object()
+        .ok_or_else(|| SafetensorsError::InvalidHeader("header JSON must be an object".into()))?;
+
+    let expected_data_bytes = declared_byte_len - (header_end as u64);
+    let mut tensors: BTreeMap<String, (String, Vec<u32>, u64, u64)> = BTreeMap::new();
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+
+    for (name, entry) in map {
+        if name == "__metadata__" {
+            if !entry.is_object() {
+                return Err(SafetensorsError::InvalidHeader(
+                    "__metadata__ must be a JSON object".into(),
+                ));
+            }
+            continue;
+        }
+        let obj = entry.as_object().ok_or_else(|| {
+            SafetensorsError::InvalidHeader(format!("tensor `{name}` must be a JSON object"))
+        })?;
+        let dtype = obj.get("dtype").and_then(Value::as_str).ok_or_else(|| {
+            SafetensorsError::InvalidHeader(format!("tensor `{name}` missing dtype"))
+        })?;
+        if dtype != expected_st_dtype {
+            return Err(SafetensorsError::DtypeMismatch {
+                expected: expected_st_dtype.to_string(),
+                actual: dtype.to_string(),
+            });
+        }
+        let shape_arr = obj.get("shape").and_then(Value::as_array).ok_or_else(|| {
+            SafetensorsError::InvalidHeader(format!("tensor `{name}` missing shape"))
+        })?;
+        let mut shape = Vec::with_capacity(shape_arr.len());
+        let mut elems: u64 = 1;
+        for dim_val in shape_arr {
+            let d = dim_val
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| {
+                    SafetensorsError::InvalidHeader(format!(
+                        "tensor `{name}` has invalid dimension `{dim_val}`"
+                    ))
+                })?;
+            elems = elems.checked_mul(u64::from(d)).ok_or_else(|| {
+                SafetensorsError::InvalidHeader(format!("tensor `{name}` element count overflow"))
+            })?;
+            shape.push(d);
+        }
+        let offsets = obj
+            .get("data_offsets")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| {
+                SafetensorsError::InvalidHeader(format!(
+                    "tensor `{name}` must have 2-element data_offsets"
+                ))
+            })?;
+        let start = offsets[0].as_u64().ok_or_else(|| {
+            SafetensorsError::InvalidHeader(format!("tensor `{name}` invalid start offset"))
+        })?;
+        let end = offsets[1].as_u64().ok_or_else(|| {
+            SafetensorsError::InvalidHeader(format!("tensor `{name}` invalid end offset"))
+        })?;
+        let expected_span = elems.checked_mul(elem_bytes).ok_or_else(|| {
+            SafetensorsError::InvalidHeader(format!("tensor `{name}` byte length overflow"))
+        })?;
+        if end <= start || (end - start) != expected_span || end > expected_data_bytes {
+            return Err(SafetensorsError::SizeMismatch(format!(
+                "tensor `{name}` offsets [{start}, {end}) do not match {expected_span} B within {expected_data_bytes} B"
+            )));
+        }
+        spans.push((start, end));
+        tensors.insert(name.clone(), (dtype.to_string(), shape, start, end));
+    }
+
+    if tensors.is_empty() {
+        return Err(SafetensorsError::InvalidHeader(
+            "safetensors header contains zero tensors".into(),
+        ));
+    }
+
+    // Verify spans cover [0, expected_data_bytes) contiguously with zero overlaps or trailing garbage.
+    spans.sort_unstable_by_key(|&(s, _)| s);
+    let mut cursor: u64 = 0;
+    for (s, e) in spans {
+        if s != cursor {
+            return Err(SafetensorsError::SizeMismatch(format!(
+                "non-contiguous or overlapping data_offsets at {s} (expected {cursor})"
+            )));
+        }
+        cursor = e;
+    }
+    if cursor != expected_data_bytes {
+        return Err(SafetensorsError::SizeMismatch(format!(
+            "tensor payload covers {cursor} B but declared data section is {expected_data_bytes} B"
+        )));
+    }
+
+    // Verify logical KV layout matches expected_shape.
+    validate_kv_tensor_layout(&tensors, expected_shape)?;
+
+    Ok(SafetensorsHeaderInfo {
+        header_len,
+        tensor_names: tensors.into_keys().collect(),
+        total_data_bytes: expected_data_bytes,
+    })
+}
+
+fn validate_kv_tensor_layout(
+    tensors: &BTreeMap<String, (String, Vec<u32>, u64, u64)>,
+    expected_shape: &[u32],
+) -> Result<(), SafetensorsError> {
+    // Layout 1: single packed tensor `"kv"` with exact shape.
+    if tensors.len() == 1 {
+        if let Some((_, shape, _, _)) = tensors.get("kv") {
+            if shape.as_slice() == expected_shape {
+                return Ok(());
+            }
+            return Err(SafetensorsError::ShapeMismatch {
+                expected: expected_shape.to_vec(),
+                actual: shape.clone(),
+            });
+        }
+    }
+
+    // Layout 2: `"keys"` + `"values"` split when expected_shape = [L, 2, ...].
+    if tensors.len() == 2 && expected_shape.len() >= 2 && expected_shape[1] == 2 {
+        let mut half_shape = Vec::with_capacity(expected_shape.len() - 1);
+        half_shape.push(expected_shape[0]);
+        half_shape.extend_from_slice(&expected_shape[2..]);
+        if let (Some((_, ks, _, _)), Some((_, vs, _, _))) =
+            (tensors.get("keys"), tensors.get("values"))
+        {
+            if ks.as_slice() == half_shape.as_slice() && vs.as_slice() == half_shape.as_slice() {
+                return Ok(());
+            }
+            return Err(SafetensorsError::ShapeMismatch {
+                expected: half_shape,
+                actual: ks.clone(),
+            });
+        }
+    }
+
+    // Layout 3: per-layer `"k_0".."k_{L-1}"` + `"v_0".."v_{L-1}"` when expected_shape = [L, 2, ...].
+    if expected_shape.len() >= 3 && expected_shape[1] == 2 {
+        let layers = expected_shape[0] as usize;
+        if tensors.len() == layers.saturating_mul(2) {
+            let per_layer_shape = &expected_shape[2..];
+            for idx in 0..layers {
+                let k_key = format!("k_{idx}");
+                let v_key = format!("v_{idx}");
+                let Some((_, ks, _, _)) = tensors.get(&k_key) else {
+                    return Err(SafetensorsError::InvalidHeader(format!(
+                        "missing per-layer key tensor `{k_key}`"
+                    )));
+                };
+                let Some((_, vs, _, _)) = tensors.get(&v_key) else {
+                    return Err(SafetensorsError::InvalidHeader(format!(
+                        "missing per-layer value tensor `{v_key}`"
+                    )));
+                };
+                if ks.as_slice() != per_layer_shape {
+                    return Err(SafetensorsError::ShapeMismatch {
+                        expected: per_layer_shape.to_vec(),
+                        actual: ks.clone(),
+                    });
+                }
+                if vs.as_slice() != per_layer_shape {
+                    return Err(SafetensorsError::ShapeMismatch {
+                        expected: per_layer_shape.to_vec(),
+                        actual: vs.clone(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    Err(SafetensorsError::InvalidHeader(
+        "tensor names must be packed `kv`, split `keys`+`values`, or per-layer `k_i`+`v_i` matching declared shape"
+            .into(),
+    ))
+}
+
+/// Build a valid packed `"kv"` `safetensors` binary payload from raw bytes.
+/// Useful for SDK helpers, synthetic E2E fixtures, and unit tests.
+pub fn build_safetensors_bytes(
+    api_dtype: &str,
+    shape: &[u32],
+    raw_data: &[u8],
+    metadata: Option<BTreeMap<String, String>>,
+) -> Result<Vec<u8>, SafetensorsError> {
+    let (st_dtype, elem_bytes) = safetensors_dtype_spec(api_dtype).ok_or_else(|| {
+        SafetensorsError::InvalidHeader(format!("unsupported api dtype `{api_dtype}`"))
+    })?;
+    let expected_len: u64 = shape
+        .iter()
+        .try_fold(elem_bytes, |acc, &d| acc.checked_mul(u64::from(d)))
+        .ok_or_else(|| SafetensorsError::InvalidHeader("shape overflow".into()))?;
+    if raw_data.len() as u64 != expected_len {
+        return Err(SafetensorsError::SizeMismatch(format!(
+            "raw_data has {} B, expected {expected_len} B for shape {shape:?} dtype {api_dtype}",
+            raw_data.len()
+        )));
+    }
+    let mut header_obj = serde_json::Map::new();
+    if let Some(meta) = metadata {
+        let meta_obj: serde_json::Map<String, Value> = meta
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        header_obj.insert("__metadata__".into(), Value::Object(meta_obj));
+    }
+    header_obj.insert(
+        "kv".into(),
+        serde_json::json!({
+            "dtype": st_dtype,
+            "shape": shape,
+            "data_offsets": [0u64, expected_len],
+        }),
+    );
+    let header_bytes = serde_json::to_vec(&Value::Object(header_obj))
+        .map_err(|e| SafetensorsError::InvalidHeader(e.to_string()))?;
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + raw_data.len());
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(raw_data);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_platos_key_1_8mb_bf16_safetensors_prefix() {
+        // Exact Plato's Key Qwen2.5 shape: [28 layers, 2 (K/V), 4 kv_heads, 64 tokens, 128 head_dim]
+        // = 1,835,008 elements * 2 bytes (bf16) = 3,670,016 bytes (~3.5 MiB <= 4 MiB);
+        // half-width (2 kv_heads, e.g. Qwen2.5-1.5B) = 1,835,008 bytes (~1.75 MiB).
+        let shape = [28u32, 2, 2, 64, 128];
+        let data = vec![0u8; 28 * 2 * 2 * 64 * 128 * 2];
+        let blob = build_safetensors_bytes("bf16", &shape, &data, None).unwrap();
+        let total = blob.len() as u64;
+        // Validate using ONLY the first 64 KiB prefix (simulating GCS Range read).
+        let prefix = &blob[..SAFETENSORS_HEADER_MAX_BYTES.min(blob.len())];
+        let info = validate_safetensors_prefix(prefix, total, &shape, "bf16").unwrap();
+        assert_eq!(info.tensor_names, vec!["kv".to_string()]);
+        assert_eq!(info.total_data_bytes, data.len() as u64);
+    }
+
+    #[test]
+    fn validates_per_layer_k_v_safetensors_layout() {
+        let shape = [2u32, 2, 2, 4, 8]; // 2 layers, K/V, 2 heads, 4 tokens, 8 dim = 128 elems/tensor
+        let bytes_per = 2 * 4 * 8 * 2; // 128 B per tensor (bf16)
+        let header = serde_json::json!({
+            "k_0": { "dtype": "BF16", "shape": [2, 4, 8], "data_offsets": [0, bytes_per] },
+            "v_0": { "dtype": "BF16", "shape": [2, 4, 8], "data_offsets": [bytes_per, bytes_per * 2] },
+            "k_1": { "dtype": "BF16", "shape": [2, 4, 8], "data_offsets": [bytes_per * 2, bytes_per * 3] },
+            "v_1": { "dtype": "BF16", "shape": [2, 4, 8], "data_offsets": [bytes_per * 3, bytes_per * 4] }
+        });
+        let hbytes = serde_json::to_vec(&header).unwrap();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&hbytes);
+        blob.resize(blob.len() + (bytes_per * 4) as usize, 0);
+        let info = validate_safetensors_prefix(&blob, blob.len() as u64, &shape, "bf16").unwrap();
+        assert_eq!(info.tensor_names.len(), 4);
+    }
+
+    #[test]
+    fn rejects_smuggled_html_zip_and_shape_or_dtype_tampering() {
+        let html = b"<!DOCTYPE html><html><script>alert(1)</script></html>_____________________";
+        assert!(validate_safetensors_prefix(html, html.len() as u64, &[4, 8], "bf16").is_err());
+
+        let shape = [2u32, 2, 4, 8];
+        let data = vec![0u8; 2 * 2 * 4 * 8 * 2];
+        let blob = build_safetensors_bytes("bf16", &shape, &data, None).unwrap();
+        // Wrong dtype
+        assert!(matches!(
+            validate_safetensors_prefix(&blob, blob.len() as u64, &shape, "fp16"),
+            Err(SafetensorsError::DtypeMismatch { .. })
+        ));
+        // Wrong shape
+        assert!(matches!(
+            validate_safetensors_prefix(&blob, blob.len() as u64, &[2, 2, 4, 9], "bf16"),
+            Err(SafetensorsError::ShapeMismatch { .. })
+        ));
+        // Trailing garbage byte
+        assert!(matches!(
+            validate_safetensors_prefix(&blob, (blob.len() + 1) as u64, &shape, "bf16"),
+            Err(SafetensorsError::SizeMismatch(_))
+        ));
+    }
+}

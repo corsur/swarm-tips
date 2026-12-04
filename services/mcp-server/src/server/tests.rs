@@ -399,7 +399,7 @@ fn composed_tool_router_merges_four_disjoint_domain_routers() {
     assert_eq!(shillbot.len(), 21, "shillbot router tool count");
     assert_eq!(reputation.len(), 11, "reputation router tool count");
     assert_eq!(game.len(), 29, "game router tool count");
-    assert_eq!(inbox.len(), 16, "inbox router tool count");
+    assert_eq!(inbox.len(), 20, "inbox router tool count");
 
     let combined = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
@@ -418,7 +418,7 @@ fn composed_tool_router_merges_four_disjoint_domain_routers() {
 #[test]
 fn list_tools_filter_selects_each_product_surface() {
     let all = SwarmTipsMcp::tool_router().list_all();
-    assert_eq!(all.len(), 77, "declared tool count");
+    assert_eq!(all.len(), 81, "declared tool count");
     assert!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .iter()
@@ -433,7 +433,7 @@ fn list_tools_filter_selects_each_product_surface() {
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false).len(),
-        47
+        51
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false).len(),
@@ -451,7 +451,7 @@ fn testnet_flag_only_restores_the_gated_game_inventory() {
     let all = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, true).len(),
-        47
+        51
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, true).len(),
@@ -2087,6 +2087,12 @@ fn build_test_mcp_instance(
         game_api_url.clone(),
         rpc_url.clone(),
     ));
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
     let shared = Arc::new(SharedState {
         orchestrator: OrchestratorProxy::new(orchestrator_url, "http://127.0.0.1:9".into()),
         game_api: GameApiProxy::new(game_api_url).expect("valid test game_api url"),
@@ -2098,7 +2104,8 @@ fn build_test_mcp_instance(
         session_binding: Arc::new(McpSessionBinding::new_in_memory_for_test()),
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox: Arc::new(crate::inbox::Inbox::new_for_test()),
+        inbox,
+        comms,
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,

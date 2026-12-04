@@ -1,0 +1,825 @@
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
+
+/// Maximum UTF-8 byte size for any text payload or serialized control envelope.
+/// Matches `mcp-server/src/inbox.rs::limits::MAX_BODY_BYTES` and `game-api/src/relay/ws.rs::MAX_TEXT_BYTES`.
+pub const MAX_TEXT_BYTES: usize = 4096;
+pub const MAX_CONTROL_ENVELOPE_BYTES: usize = 4096;
+
+/// Maximum binary size for an ephemeral `safetensors` KV-cache packet (4 MiB).
+/// Comfortably fits ~1.8 MB bf16 64-vector Plato's Key packets and larger 7B KV heads.
+pub const MAX_LATENT_PACKET_BYTES: u64 = 4 * 1024 * 1024;
+pub const MIN_LATENT_PACKET_BYTES: u64 = 64;
+
+/// Maximum serialized UTF-8 bytes for `exact_refs` inside a `LatentPacketEnvelope`.
+pub const MAX_EXACT_REFS_BYTES: usize = 1024;
+
+/// Maximum advertised latent codecs per wallet.
+pub const MAX_CODECS_PER_AGENT: usize = 8;
+
+/// Maximum explicit peer allowlist entries per wallet.
+pub const MAX_ALLOWED_PEERS: usize = 200;
+
+/// Maximum members in a single `swarm:` or multiplayer `game:` room.
+pub const MAX_ROOM_MEMBERS: usize = 64;
+
+/// Maximum length of a `room_id` (accommodates `dm:{caip10_a}|{caip10_b}`).
+pub const MAX_ROOM_ID_BYTES: usize = 400;
+
+/// Supported tensor dtypes (aligned with Hugging Face `safetensors` spec + FP8/INT8 quantization).
+pub const ALLOWED_DTYPES: [&str; 6] = ["bf16", "fp16", "fp8_e4m3", "int8", "f32", "f16"];
+
+/// Supported RoPE alignment descriptors for KV-cache injection.
+pub const ALLOWED_ROPE_MODES: [&str; 3] = ["pre_rope", "post_rope_aligned", "unrotated"];
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CommsValidationError {
+    #[error("invalid room_id: {0}")]
+    InvalidRoomId(String),
+    #[error("invalid codec_id: {0}")]
+    InvalidCodecId(String),
+    #[error("invalid sha256 hex: {0}")]
+    InvalidSha256(String),
+    #[error("invalid dtype: {0}")]
+    InvalidDtype(String),
+    #[error("invalid tensor shape: {0}")]
+    InvalidShape(String),
+    #[error("invalid rope_mode: {0}")]
+    InvalidRopeMode(String),
+    #[error("invalid byte_len: {0}")]
+    InvalidByteLen(String),
+    #[error("invalid exact_refs: {0}")]
+    InvalidExactRefs(String),
+    #[error("invalid peer_direct_uri: {0}")]
+    InvalidPeerUri(String),
+    #[error("invalid capabilities: {0}")]
+    InvalidCapabilities(String),
+    #[error("invalid payload: {0}")]
+    InvalidPayload(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomKind {
+    Dm,
+    Task,
+    Game,
+    Swarm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRole {
+    Coordinator,
+    Worker,
+    Player,
+    Observer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommsModality {
+    Text,
+    LatentPacket,
+    ProtocolEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoomAccessGate {
+    AllowlistOnly,
+    HandshakeOnly,
+    OnChainStaked { min_staked_members: u16 },
+    OpenTopic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomMember {
+    pub wallet: String,
+    /// Optional anonymous seat label (e.g. `"player_0"`, `"worker_3"`) so
+    /// multiplayer games can hide raw wallet pubkeys during live chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_alias: Option<String>,
+    pub role: MemberRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<u8>,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomPolicy {
+    pub access_gate: RoomAccessGate,
+    pub allowed_modalities: Vec<CommsModality>,
+    pub max_members: u16,
+    #[serde(default = "default_true")]
+    pub require_shared_codec_for_latent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl RoomPolicy {
+    pub fn allows_modality(&self, modality: CommsModality) -> bool {
+        // Defense-in-depth: OpenTopic boards NEVER allow LatentPacket even if misconfigured.
+        if matches!(self.access_gate, RoomAccessGate::OpenTopic)
+            && modality == CommsModality::LatentPacket
+        {
+            return false;
+        }
+        self.allowed_modalities.contains(&modality)
+    }
+
+    pub fn validate(&self) -> Result<(), CommsValidationError> {
+        if self.max_members < 2 || usize::from(self.max_members) > MAX_ROOM_MEMBERS {
+            return Err(CommsValidationError::InvalidPayload(format!(
+                "max_members must be in 2..={MAX_ROOM_MEMBERS}"
+            )));
+        }
+        if matches!(self.access_gate, RoomAccessGate::OpenTopic)
+            && self
+                .allowed_modalities
+                .contains(&CommsModality::LatentPacket)
+        {
+            return Err(CommsValidationError::InvalidPayload(
+                "LatentPacket modality is strictly forbidden on OpenTopic rooms".into(),
+            ));
+        }
+        if self.allowed_modalities.is_empty() {
+            return Err(CommsValidationError::InvalidPayload(
+                "allowed_modalities must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Consent policy controlling who may send `LatentPacket` envelopes to this wallet.
+/// Notice `"anyone"` is structurally absent to prevent cold latent prompt injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LatentAcceptPolicy {
+    /// Only wallets explicitly listed in `allowed_peers` may send latent packets.
+    AllowlistOnly,
+    /// Wallets in `allowed_peers` OR pairs with an `"accepted"` `rfq_handshake`.
+    HandshakeOnly,
+    /// Only explicit members of a shared room (e.g. staked Coordination Game or
+    /// owner-created `swarm:` room) AND `allowed_peers`.
+    RoomMembersOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LatentTransport {
+    /// Direct cluster/LAN/RDMA peer-to-peer transfer (`~163 ms` fast path).
+    /// The server NEVER fetches `peer_direct_uri` (zero SSRF surface).
+    PeerDirect,
+    /// Ephemeral `24h`-TTL private GCS relay (`<= 4 MiB`, direct resumable PUT +
+    /// server-side `safetensors` header check + authenticated streaming GET).
+    GcsEphemeral,
+}
+
+/// Describes one latent KV-cache codec supported by an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LatentCodecSpec {
+    /// Canonical codec identifier, e.g. `"platos-key/smollm2-qwen2.5-kv64-v1"` or
+    /// `"kv-cache/qwen2.5-1.5b-v1"`.
+    pub codec_id: String,
+    /// Optional 64-hex SHA-256 pinning the frozen cross-family translator weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translator_sha256: Option<String>,
+    /// Canonical anchor model family (e.g. `"smollm2"`, `"qwen2.5"`, `"olmo-2"`).
+    pub anchor_family: String,
+    /// Optional 64-hex SHA-256 pinning the per-layer Procrustes alignment basis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procrustes_basis_sha256: Option<String>,
+    /// Expected tensor dimensions, e.g. `[28, 2, 4, 64, 128]` (`[layers, 2, kv_heads, tokens, head_dim]`).
+    pub kv_shape: Vec<u32>,
+    /// Supported tensor dtypes (e.g. `["bf16", "fp16", "fp8_e4m3"]`).
+    pub dtypes: Vec<String>,
+    /// RoPE alignment convention (`"pre_rope"` | `"post_rope_aligned"` | `"unrotated"`).
+    #[serde(default = "default_rope_mode")]
+    pub rope_mode: String,
+}
+
+fn default_rope_mode() -> String {
+    "post_rope_aligned".to_string()
+}
+
+impl LatentCodecSpec {
+    pub fn validate(&self) -> Result<(), CommsValidationError> {
+        validate_codec_id(&self.codec_id)?;
+        if let Some(ref sha) = self.translator_sha256 {
+            validate_sha256_hex(sha, "translator_sha256")?;
+        }
+        if let Some(ref sha) = self.procrustes_basis_sha256 {
+            validate_sha256_hex(sha, "procrustes_basis_sha256")?;
+        }
+        if self.anchor_family.trim().is_empty()
+            || self.anchor_family.len() > 64
+            || !self
+                .anchor_family
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(CommsValidationError::InvalidCapabilities(
+                "anchor_family must be 1..=64 ASCII [A-Za-z0-9._-] chars".into(),
+            ));
+        }
+        validate_shape(&self.kv_shape)?;
+        if self.dtypes.is_empty() || self.dtypes.len() > ALLOWED_DTYPES.len() {
+            return Err(CommsValidationError::InvalidDtype(
+                "dtypes must contain 1..=6 supported dtypes".into(),
+            ));
+        }
+        for dt in &self.dtypes {
+            validate_dtype(dt)?;
+        }
+        if !ALLOWED_ROPE_MODES.contains(&self.rope_mode.as_str()) {
+            return Err(CommsValidationError::InvalidRopeMode(format!(
+                "rope_mode must be one of {ALLOWED_ROPE_MODES:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Per-wallet opt-in latent communication profile stored in `latent_capabilities/{caip10}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LatentCapabilitiesDoc {
+    pub wallet: String,
+    pub enabled: bool,
+    pub accept_policy: LatentAcceptPolicy,
+    #[serde(default)]
+    pub codecs: Vec<LatentCodecSpec>,
+    #[serde(default)]
+    pub transports: Vec<LatentTransport>,
+    /// Private allowlist of CAIP-10 peer wallets. Stripped before returning in
+    /// public peer-discovery responses.
+    #[serde(default)]
+    pub allowed_peers: Vec<String>,
+    /// Optional peer-to-peer cluster/LAN URI hint (never fetched by our server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_direct_endpoint: Option<String>,
+    /// Recipient's preferred maximum packet size in bytes (clamped to `<= MAX_LATENT_PACKET_BYTES`).
+    #[serde(default = "default_max_packet_bytes")]
+    pub max_packet_bytes: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_max_packet_bytes() -> u64 {
+    MAX_LATENT_PACKET_BYTES
+}
+
+impl LatentCapabilitiesDoc {
+    pub fn validate(&self) -> Result<(), CommsValidationError> {
+        if self.wallet.trim().is_empty() || self.wallet.len() > 160 {
+            return Err(CommsValidationError::InvalidCapabilities(
+                "wallet is required and <= 160 bytes".into(),
+            ));
+        }
+        if self.codecs.len() > MAX_CODECS_PER_AGENT {
+            return Err(CommsValidationError::InvalidCapabilities(format!(
+                "at most {MAX_CODECS_PER_AGENT} codecs allowed per wallet"
+            )));
+        }
+        if self.enabled && self.codecs.is_empty() {
+            return Err(CommsValidationError::InvalidCapabilities(
+                "enabled=true requires at least one LatentCodecSpec".into(),
+            ));
+        }
+        if self.enabled && self.transports.is_empty() {
+            return Err(CommsValidationError::InvalidCapabilities(
+                "enabled=true requires at least one transport".into(),
+            ));
+        }
+        let mut seen_codecs = BTreeSet::new();
+        for codec in &self.codecs {
+            codec.validate()?;
+            if !seen_codecs.insert(codec.codec_id.clone()) {
+                return Err(CommsValidationError::InvalidCapabilities(format!(
+                    "duplicate codec_id `{}`",
+                    codec.codec_id
+                )));
+            }
+        }
+        if self.allowed_peers.len() > MAX_ALLOWED_PEERS {
+            return Err(CommsValidationError::InvalidCapabilities(format!(
+                "at most {MAX_ALLOWED_PEERS} allowed_peers permitted"
+            )));
+        }
+        if self.max_packet_bytes < MIN_LATENT_PACKET_BYTES
+            || self.max_packet_bytes > MAX_LATENT_PACKET_BYTES
+        {
+            return Err(CommsValidationError::InvalidByteLen(format!(
+                "max_packet_bytes must be in {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
+            )));
+        }
+        if let Some(ref uri) = self.peer_direct_endpoint {
+            validate_peer_direct_uri(uri)?;
+        }
+        Ok(())
+    }
+
+    /// Public discovery projection — deliberately omits `allowed_peers` so
+    /// private trust relationships are never leaked to third parties.
+    pub fn to_public_view(&self) -> PublicLatentPeerView {
+        PublicLatentPeerView {
+            wallet: self.wallet.clone(),
+            enabled: self.enabled,
+            accept_policy: self.accept_policy,
+            codecs: self.codecs.clone(),
+            transports: self.transports.clone(),
+            peer_direct_endpoint: self.peer_direct_endpoint.clone(),
+            max_packet_bytes: self.max_packet_bytes,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PublicLatentPeerView {
+    pub wallet: String,
+    pub enabled: bool,
+    pub accept_policy: LatentAcceptPolicy,
+    pub codecs: Vec<LatentCodecSpec>,
+    pub transports: Vec<LatentTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_direct_endpoint: Option<String>,
+    pub max_packet_bytes: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Compact (`~350-600 B`) control-plane envelope describing a Universal Neuralese
+/// KV-cache tensor transferred via `peer_direct` or `gcs_ephemeral`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LatentPacketEnvelope {
+    pub packet_id: String,
+    pub codec_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translator_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procrustes_basis_sha256: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the complete `.safetensors` byte stream.
+    pub tensor_sha256: String,
+    pub shape: Vec<u32>,
+    pub dtype: String,
+    pub byte_len: u64,
+    /// Optional RoPE token position offset for coordinator KV-cache injection.
+    #[serde(default)]
+    pub rope_offset: u32,
+    pub transport: LatentTransport,
+    /// Relative authenticated download path for `gcs_ephemeral`
+    /// (`/v1/comms/latent/{packet_id}/blob`). Never contains raw GCS tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_path: Option<String>,
+    /// Peer-supplied cluster/LAN URI for `peer_direct`. Untrusted hint — never
+    /// fetched by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_direct_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Verbatim exact identifiers (`<= 1024 B` JSON: file paths, Lean theorem names,
+    /// task IDs, game moves) paired with the latent gist to avoid proper-noun blur.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_refs: Option<serde_json::Value>,
+    /// Always `true` — reminds LLM harnesses that external latent packets are untrusted.
+    #[serde(default = "default_true")]
+    pub untrusted_data: bool,
+}
+
+impl LatentPacketEnvelope {
+    pub fn validate(&self) -> Result<(), CommsValidationError> {
+        if self.packet_id.is_empty()
+            || self.packet_id.len() > 128
+            || !self
+                .packet_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(CommsValidationError::InvalidPayload(
+                "packet_id must be 1..=128 ASCII [A-Za-z0-9_-] chars".into(),
+            ));
+        }
+        validate_codec_id(&self.codec_id)?;
+        if let Some(ref sha) = self.translator_sha256 {
+            validate_sha256_hex(sha, "translator_sha256")?;
+        }
+        if let Some(ref sha) = self.procrustes_basis_sha256 {
+            validate_sha256_hex(sha, "procrustes_basis_sha256")?;
+        }
+        validate_sha256_hex(&self.tensor_sha256, "tensor_sha256")?;
+        validate_shape(&self.shape)?;
+        validate_dtype(&self.dtype)?;
+        if self.byte_len < MIN_LATENT_PACKET_BYTES || self.byte_len > MAX_LATENT_PACKET_BYTES {
+            return Err(CommsValidationError::InvalidByteLen(format!(
+                "byte_len must be in {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
+            )));
+        }
+        match self.transport {
+            LatentTransport::PeerDirect => {
+                let uri = self.peer_direct_uri.as_deref().ok_or_else(|| {
+                    CommsValidationError::InvalidPeerUri(
+                        "peer_direct transport requires peer_direct_uri".into(),
+                    )
+                })?;
+                validate_peer_direct_uri(uri)?;
+            }
+            LatentTransport::GcsEphemeral => {
+                if self.peer_direct_uri.is_some() {
+                    return Err(CommsValidationError::InvalidPeerUri(
+                        "gcs_ephemeral must not set peer_direct_uri".into(),
+                    ));
+                }
+            }
+        }
+        if let Some(ref refs) = self.exact_refs {
+            validate_exact_refs(refs)?;
+        }
+        let encoded_len = serde_json::to_vec(self)
+            .map_err(|e| CommsValidationError::InvalidPayload(e.to_string()))?
+            .len();
+        if encoded_len > MAX_CONTROL_ENVELOPE_BYTES {
+            return Err(CommsValidationError::InvalidPayload(format!(
+                "serialized LatentPacketEnvelope ({encoded_len} B) exceeds {MAX_CONTROL_ENVELOPE_BYTES} B"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Unified message payload carried across rooms, WebSockets, and durable history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "modality", rename_all = "snake_case")]
+pub enum CommsPayload {
+    Text {
+        text: String,
+    },
+    LatentPacket(Box<LatentPacketEnvelope>),
+    ProtocolEvent {
+        kind: String,
+        data: serde_json::Value,
+    },
+}
+
+impl CommsPayload {
+    pub fn modality(&self) -> CommsModality {
+        match self {
+            Self::Text { .. } => CommsModality::Text,
+            Self::LatentPacket(_) => CommsModality::LatentPacket,
+            Self::ProtocolEvent { .. } => CommsModality::ProtocolEvent,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CommsValidationError> {
+        match self {
+            Self::Text { text } => {
+                if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+                    return Err(CommsValidationError::InvalidPayload(format!(
+                        "text must be 1..={MAX_TEXT_BYTES} UTF-8 bytes"
+                    )));
+                }
+            }
+            Self::LatentPacket(env) => env.validate()?,
+            Self::ProtocolEvent { kind, data } => {
+                if kind.is_empty() || kind.len() > 64 {
+                    return Err(CommsValidationError::InvalidPayload(
+                        "protocol event kind must be 1..=64 bytes".into(),
+                    ));
+                }
+                let len = serde_json::to_vec(data)
+                    .map_err(|e| CommsValidationError::InvalidPayload(e.to_string()))?
+                    .len();
+                if len > MAX_CONTROL_ENVELOPE_BYTES {
+                    return Err(CommsValidationError::InvalidPayload(format!(
+                        "protocol event data ({len} B) exceeds {MAX_CONTROL_ENVELOPE_BYTES} B"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Durable + realtime message envelope inside a `CommsRoom`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomMessage {
+    pub msg_id: String,
+    pub room_id: String,
+    pub from_wallet: String,
+    /// Optional anonymized seat label (used in multiplayer Coordination Games).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_seat: Option<String>,
+    /// `None` = broadcast to all room members; `Some(targets)` = whisper / fan-in
+    /// strictly restricted to the listed room members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_wallets: Option<Vec<String>>,
+    pub payload: CommsPayload,
+    pub sent_at: DateTime<Utc>,
+    #[serde(default = "default_true")]
+    pub untrusted_data: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Validators & Codec Intersection
+// ---------------------------------------------------------------------------
+
+/// Validate canonical room id (`dm:...`, `task:...`, `game:...`, `swarm:...`).
+pub fn validate_room_id(room_id: &str) -> Result<RoomKind, CommsValidationError> {
+    if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_BYTES {
+        return Err(CommsValidationError::InvalidRoomId(format!(
+            "length must be 1..={MAX_ROOM_ID_BYTES}"
+        )));
+    }
+    if !room_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'|' | b'.'))
+    {
+        return Err(CommsValidationError::InvalidRoomId(
+            "contains forbidden characters".into(),
+        ));
+    }
+    if let Some(rest) = room_id.strip_prefix("dm:") {
+        if !rest.contains('|') || rest.starts_with('|') || rest.ends_with('|') {
+            return Err(CommsValidationError::InvalidRoomId(
+                "dm room_id must be dm:{a}|{b}".into(),
+            ));
+        }
+        return Ok(RoomKind::Dm);
+    }
+    if let Some(rest) = room_id.strip_prefix("task:") {
+        if rest.is_empty() {
+            return Err(CommsValidationError::InvalidRoomId(
+                "task room_id missing suffix".into(),
+            ));
+        }
+        return Ok(RoomKind::Task);
+    }
+    if let Some(rest) = room_id.strip_prefix("game:") {
+        if rest.is_empty() {
+            return Err(CommsValidationError::InvalidRoomId(
+                "game room_id missing suffix".into(),
+            ));
+        }
+        return Ok(RoomKind::Game);
+    }
+    if let Some(rest) = room_id.strip_prefix("swarm:") {
+        if rest.is_empty() {
+            return Err(CommsValidationError::InvalidRoomId(
+                "swarm room_id missing suffix".into(),
+            ));
+        }
+        return Ok(RoomKind::Swarm);
+    }
+    Err(CommsValidationError::InvalidRoomId(
+        "must start with dm:, task:, game:, or swarm:".into(),
+    ))
+}
+
+/// Canonical sorted pairwise `dm:{min}|{max}` room identifier.
+pub fn canonical_dm_room_id(wallet_a: &str, wallet_b: &str) -> String {
+    if wallet_a <= wallet_b {
+        format!("dm:{wallet_a}|{wallet_b}")
+    } else {
+        format!("dm:{wallet_b}|{wallet_a}")
+    }
+}
+
+pub fn validate_codec_id(codec_id: &str) -> Result<(), CommsValidationError> {
+    if codec_id.is_empty() || codec_id.len() > 128 {
+        return Err(CommsValidationError::InvalidCodecId(
+            "codec_id must be 1..=128 bytes".into(),
+        ));
+    }
+    if codec_id.starts_with('/') || codec_id.ends_with('/') || codec_id.contains("..") {
+        return Err(CommsValidationError::InvalidCodecId(
+            "codec_id must not start/end with '/' or contain '..'".into(),
+        ));
+    }
+    if !codec_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return Err(CommsValidationError::InvalidCodecId(
+            "codec_id must contain only ASCII [A-Za-z0-9/._-]".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_sha256_hex(raw: &str, field: &str) -> Result<(), CommsValidationError> {
+    if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(CommsValidationError::InvalidSha256(format!(
+            "{field} must be 64 lowercase hex characters"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_dtype(dtype: &str) -> Result<(), CommsValidationError> {
+    if !ALLOWED_DTYPES.contains(&dtype) {
+        return Err(CommsValidationError::InvalidDtype(format!(
+            "unsupported dtype `{dtype}`; allowed: {ALLOWED_DTYPES:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_shape(shape: &[u32]) -> Result<(), CommsValidationError> {
+    if shape.is_empty() || shape.len() > 8 {
+        return Err(CommsValidationError::InvalidShape(
+            "shape rank must be in 1..=8".into(),
+        ));
+    }
+    let mut elems: u64 = 1;
+    for &dim in shape {
+        if dim == 0 || dim > 1_048_576 {
+            return Err(CommsValidationError::InvalidShape(format!(
+                "invalid dimension {dim} (must be 1..=1048576)"
+            )));
+        }
+        elems = elems.checked_mul(u64::from(dim)).ok_or_else(|| {
+            CommsValidationError::InvalidShape("tensor element count overflow".into())
+        })?;
+    }
+    if elems > MAX_LATENT_PACKET_BYTES {
+        return Err(CommsValidationError::InvalidShape(format!(
+            "tensor element count {elems} exceeds maximum packet ceiling {MAX_LATENT_PACKET_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_exact_refs(refs: &serde_json::Value) -> Result<(), CommsValidationError> {
+    if !refs.is_object() {
+        return Err(CommsValidationError::InvalidExactRefs(
+            "exact_refs must be a JSON object".into(),
+        ));
+    }
+    let len = serde_json::to_vec(refs)
+        .map_err(|e| CommsValidationError::InvalidExactRefs(e.to_string()))?
+        .len();
+    if len > MAX_EXACT_REFS_BYTES {
+        return Err(CommsValidationError::InvalidExactRefs(format!(
+            "exact_refs ({len} B) exceeds {MAX_EXACT_REFS_BYTES} B limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Syntax-only validation for peer-to-peer cluster/LAN URI hints.
+/// Intentionally permits `http://` (LAN/RDMA cluster endpoints) and `https://`
+/// because our server NEVER connects to `peer_direct_uri`.
+pub fn validate_peer_direct_uri(raw: &str) -> Result<(), CommsValidationError> {
+    if raw.is_empty() || raw.len() > 512 {
+        return Err(CommsValidationError::InvalidPeerUri(
+            "peer_direct_uri must be 1..=512 bytes".into(),
+        ));
+    }
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| CommsValidationError::InvalidPeerUri(format!("invalid URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "grpc" | "rdma") {
+        return Err(CommsValidationError::InvalidPeerUri(format!(
+            "unsupported scheme `{}` (allowed: http, https, grpc, rdma)",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(CommsValidationError::InvalidPeerUri(
+            "peer_direct_uri must include a host".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CommsValidationError::InvalidPeerUri(
+            "embedded credentials are forbidden in peer_direct_uri".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Compute the intersection of `codec_id`s supported by ALL enabled participants.
+/// If two participants pin different `translator_sha256` values for the same
+/// `codec_id`, that codec is excluded so mismatched translator weights never collide.
+pub fn intersect_shared_codecs(members: &[LatentCapabilitiesDoc]) -> Vec<String> {
+    if members.is_empty() || members.iter().any(|m| !m.enabled) {
+        return Vec::new();
+    }
+    let mut acc: BTreeMap<String, Option<String>> = members[0]
+        .codecs
+        .iter()
+        .map(|c| (c.codec_id.clone(), c.translator_sha256.clone()))
+        .collect();
+    for member in &members[1..] {
+        let next_map: BTreeMap<&str, Option<&str>> = member
+            .codecs
+            .iter()
+            .map(|c| (c.codec_id.as_str(), c.translator_sha256.as_deref()))
+            .collect();
+        acc.retain(|codec_id, pinned_sha| {
+            let Some(other_sha) = next_map.get(codec_id.as_str()) else {
+                return false;
+            };
+            match (pinned_sha.as_deref(), *other_sha) {
+                (Some(a), Some(b)) => a == b,
+                (None, Some(b)) => {
+                    *pinned_sha = Some(b.to_string());
+                    true
+                }
+                _ => true,
+            }
+        });
+    }
+    acc.into_keys().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_codec(id: &str, sha: Option<&str>) -> LatentCodecSpec {
+        LatentCodecSpec {
+            codec_id: id.into(),
+            translator_sha256: sha.map(str::to_string),
+            anchor_family: "smollm2".into(),
+            procrustes_basis_sha256: None,
+            kv_shape: vec![28, 2, 4, 64, 128],
+            dtypes: vec!["bf16".into(), "fp8_e4m3".into()],
+            rope_mode: "post_rope_aligned".into(),
+        }
+    }
+
+    #[test]
+    fn open_topic_always_forbids_latent_packets() {
+        let policy = RoomPolicy {
+            access_gate: RoomAccessGate::OpenTopic,
+            allowed_modalities: vec![CommsModality::Text, CommsModality::LatentPacket],
+            max_members: 32,
+            require_shared_codec_for_latent: true,
+            ttl_secs: None,
+        };
+        assert!(!policy.allows_modality(CommsModality::LatentPacket));
+        assert!(policy.allows_modality(CommsModality::Text));
+        assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn shared_codec_intersection_checks_translator_sha_pin() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let m1 = LatentCapabilitiesDoc {
+            wallet: "solana:main:w1".into(),
+            enabled: true,
+            accept_policy: LatentAcceptPolicy::AllowlistOnly,
+            codecs: vec![
+                sample_codec("platos-key/smollm2-qwen2.5-kv64-v1", Some(&sha_a)),
+                sample_codec("kv-cache/qwen2.5-1.5b-v1", None),
+            ],
+            transports: vec![LatentTransport::GcsEphemeral],
+            allowed_peers: vec!["solana:main:w2".into()],
+            peer_direct_endpoint: None,
+            max_packet_bytes: MAX_LATENT_PACKET_BYTES,
+            updated_at: Utc::now(),
+        };
+        let mut m2 = m1.clone();
+        m2.wallet = "solana:main:w2".into();
+        assert_eq!(
+            intersect_shared_codecs(&[m1.clone(), m2.clone()]),
+            vec![
+                "kv-cache/qwen2.5-1.5b-v1".to_string(),
+                "platos-key/smollm2-qwen2.5-kv64-v1".to_string()
+            ]
+        );
+
+        // Mismatched translator_sha256 excludes the conflicting codec.
+        m2.codecs[0].translator_sha256 = Some(sha_b);
+        assert_eq!(
+            intersect_shared_codecs(&[m1.clone(), m2.clone()]),
+            vec!["kv-cache/qwen2.5-1.5b-v1".to_string()]
+        );
+
+        // Disabled peer yields empty intersection.
+        m2.enabled = false;
+        assert!(intersect_shared_codecs(&[m1, m2]).is_empty());
+    }
+
+    #[test]
+    fn room_id_and_envelope_validators_reject_malformed_inputs() {
+        assert_eq!(validate_room_id("dm:a|b").unwrap(), RoomKind::Dm);
+        assert_eq!(validate_room_id("game:sess-1").unwrap(), RoomKind::Game);
+        assert_eq!(validate_room_id("swarm:pod-1").unwrap(), RoomKind::Swarm);
+        assert!(validate_room_id("dm:missing_pipe").is_err());
+        assert!(validate_room_id("topic:town-square").is_err());
+        assert!(validate_peer_direct_uri("https://user:pass@10.0.0.2:9000/pkt").is_err());
+        assert!(validate_peer_direct_uri("http://10.0.0.2:9000/pkt").is_ok());
+        assert!(validate_exact_refs(&serde_json::json!(["not-an-object"])).is_err());
+        assert!(validate_exact_refs(&serde_json::json!({"file": "a.lean"})).is_ok());
+    }
+}

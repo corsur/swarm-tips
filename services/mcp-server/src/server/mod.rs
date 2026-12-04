@@ -60,6 +60,9 @@ pub struct SharedState {
     /// Option because its init is best-effort), the inbox shares the game
     /// Firestore handle whose init is already startup-fatal.
     pub inbox: Arc<crate::inbox::Inbox>,
+    /// Unified N-party room & Universal Neuralese (KV-cache / safetensors)
+    /// comms service backed by `swarm-comms::RealtimeHub` and optional GCS blob plane.
+    pub comms: Arc<crate::comms::CommsService>,
     /// Org-owned seed wallets (shillbot-worker, grok) as normalized CAIP-10
     /// mailbox addresses, from `INBOX_SEED_WALLETS`. Their messages carry
     /// `seed: true` and are excluded from the day-30 organic kill-gate

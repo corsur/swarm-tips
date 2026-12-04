@@ -253,8 +253,9 @@ console.log(
   `wrote ${mcpOutPath} (${Object.keys(sortedPaths).length} paths, ${seenOperationIds.size} operations, ${Object.keys(sortedSchemas).length} schemas)`
 );
 
-const coordOutDir = resolve(defaultCoordRoot, "frontend/swarm-tips/public/.well-known");
-if (existsSync(resolve(defaultCoordRoot, "frontend/swarm-tips"))) {
+const coordRoot = args["coord-root"] ? resolve(args["coord-root"]) : defaultCoordRoot;
+const coordOutDir = resolve(coordRoot, "frontend/swarm-tips/public/.well-known");
+if (existsSync(resolve(coordRoot, "frontend/swarm-tips"))) {
   mkdirSync(coordOutDir, { recursive: true });
   const coordOutPath = resolve(coordOutDir, "openapi.json");
   writeFileSync(coordOutPath, formatted);

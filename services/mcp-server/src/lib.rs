@@ -5,6 +5,8 @@
 
 mod a2a;
 mod capabilities;
+mod comms;
+mod comms_http;
 mod composite_trust;
 mod config;
 mod discovery;
@@ -97,6 +99,7 @@ pub struct McpDependencies {
     pub game: Option<Arc<dyn api_transport::RequestTransport>>,
     pub shillbot: Option<Arc<dyn api_transport::RequestTransport>>,
     pub realtime: Option<Arc<dyn game_api_client::ws::RealtimeConnector>>,
+    pub realtime_hub: Option<Arc<swarm_comms::RealtimeHub>>,
 }
 
 fn game_proxy(
@@ -211,7 +214,7 @@ pub async fn initialize_with_dependencies(
         config::load_optional_secret(&cfg.gcp_project_id, "inbox-responder-secret").await;
     let inbox_state = Arc::new(
         inbox::Inbox::new(
-            game_db,
+            Arc::clone(&game_db),
             workflows,
             self_url,
             responder_url,
@@ -220,6 +223,27 @@ pub async fn initialize_with_dependencies(
         .with_board_webhook_url(board_webhook_url)
         .with_webhook_pepper(game_jwt_secret.clone()),
     );
+    let realtime_hub = dependencies
+        .realtime_hub
+        .clone()
+        .unwrap_or_else(|| Arc::new(swarm_comms::RealtimeHub::new()));
+    let latent_blob_storage: Arc<dyn swarm_comms::LatentBlobStorage> = {
+        let bucket = load_env_or("LATENT_PACKETS_BUCKET", "");
+        if bucket.trim().is_empty() {
+            Arc::new(swarm_comms::DisabledLatentBlobStorage)
+        } else {
+            Arc::new(swarm_comms::GcsLatentBlobStorage::new(
+                rpc_client.clone(),
+                bucket,
+            ))
+        }
+    };
+    let comms_state = Arc::new(comms::CommsService::new(
+        game_db,
+        Arc::clone(&inbox_state),
+        realtime_hub,
+        latent_blob_storage,
+    ));
     let inbox_seed_wallets = parse_inbox_seed_wallets(&load_env_or("INBOX_SEED_WALLETS", ""));
     // Default false: prod hides the 19 testnet-gated tools from tools/list
     // (they stay callable). Set true for local dev / testnet work.
@@ -235,9 +259,15 @@ pub async fn initialize_with_dependencies(
     // cross-hijack Mcp-Session-Id bindings or vice versa) + shared inbox store.
     let inbox_http_state = Arc::new(inbox_http::InboxHttpState {
         game_api: game_proxy(&cfg.game_api_url, &dependencies, game_jwt_secret.clone())?,
-        session_binding: inbox_session_binding,
+        session_binding: Arc::clone(&inbox_session_binding),
         inbox: Arc::clone(&inbox_state),
         inbox_seed_wallets: inbox_seed_wallets.clone(),
+        jwt_secret: game_jwt_secret.clone(),
+    });
+    let comms_http_state = Arc::new(comms_http::CommsHttpState {
+        comms: Arc::clone(&comms_state),
+        inbox_session_binding,
+        mcp_session_binding: Arc::clone(&session_binding),
         jwt_secret: game_jwt_secret.clone(),
     });
 
@@ -260,6 +290,7 @@ pub async fn initialize_with_dependencies(
         listings: Arc::clone(&listings_state),
         discovery: discovery_state.clone(),
         inbox: inbox_state,
+        comms: comms_state,
         inbox_seed_wallets,
         show_testnet_tools,
         oracle_keypair: oracle_keypair.clone(),
@@ -307,6 +338,7 @@ pub async fn initialize_with_dependencies(
         rpc_url_devnet,
         verify_state,
         inbox_http_state,
+        comms_http_state,
         mcp_session_binding,
         services,
         ct.clone(),
@@ -590,6 +622,7 @@ fn build_router(
     rpc_url_devnet: String,
     verify_state: BuildVerifyState,
     inbox_http_state: Arc<inbox_http::InboxHttpState>,
+    comms_http_state: Arc<comms_http::CommsHttpState>,
     session_binding: Arc<McpSessionBinding>,
     mcp_services: McpServices,
     shutdown: tokio_util::sync::CancellationToken,
@@ -717,6 +750,8 @@ fn build_router(
             // tasks/get, tasks/pushNotificationConfig/set). Translation only —
             // same session guard + inbox chokepoint as the twins (src/a2a.rs).
             .route("/a2a", inbox_http::a2a_handler(inbox_http_state))
+            // Unified N-party room & Universal Neuralese (/v1/comms/* + /v1/comms/ws).
+            .merge(comms_http::comms_router(comms_http_state))
             .route(
                 "/internal/build-verify-tx",
                 axum::routing::get(move || {

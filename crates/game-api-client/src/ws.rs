@@ -101,6 +101,10 @@ pub enum ServerMessage {
     Chat {
         text: String,
     },
+    LatentPacket {
+        from: Option<String>,
+        envelope: Box<swarm_comms::LatentPacketEnvelope>,
+    },
     Unknown,
 }
 
@@ -182,6 +186,11 @@ pub fn parse_server_message(text: &str) -> ServerMessage {
         Chat {
             text: String,
         },
+        LatentPacket {
+            #[serde(default)]
+            from: Option<String>,
+            envelope: Box<swarm_comms::LatentPacketEnvelope>,
+        },
         #[serde(other)]
         Other,
     }
@@ -201,6 +210,9 @@ pub fn parse_server_message(text: &str) -> ServerMessage {
         Ok(RawMsg::GameReady { game_id }) => ServerMessage::GameReady { game_id },
         Ok(RawMsg::RevealData { r_matchup }) => ServerMessage::RevealData { r_matchup },
         Ok(RawMsg::Chat { text }) => ServerMessage::Chat { text },
+        Ok(RawMsg::LatentPacket { from, envelope }) => {
+            ServerMessage::LatentPacket { from, envelope }
+        }
         Ok(RawMsg::Other) | Err(_) => ServerMessage::Unknown,
     }
 }
@@ -231,7 +243,12 @@ impl WsConnection {
         session: Option<&str>,
     ) -> Result<Self> {
         let url = build_ws_url(base_url, jwt, network, session);
-        let (ws_stream, _) = connect_async(&url)
+        Self::connect_raw_url(&url).await
+    }
+
+    /// Connect directly to a fully-formed `ws://` or `wss://` URL (e.g. `/v1/comms/ws`).
+    pub async fn connect_raw_url(url: &str) -> Result<Self> {
+        let (ws_stream, _) = connect_async(url)
             .await
             .context("WebSocket connect failed")?;
         let (sink, stream) = ws_stream.split();
@@ -413,6 +430,38 @@ impl WsConnection {
         }
         let json =
             serde_json::to_string(&ChatMsg { kind: "chat", text }).context("serialize chat")?;
+        self.sink
+            .send(Message::Text(json))
+            .await
+            .context("WebSocket send failed")?;
+        Ok(())
+    }
+
+    /// Send an opt-in Universal Neuralese latent packet envelope over the game WS.
+    ///
+    /// `target_seats` is optional: an empty slice broadcasts to opted-in room members.
+    pub async fn send_latent_packet(
+        &mut self,
+        envelope: &swarm_comms::LatentPacketEnvelope,
+        target_seats: &[String],
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct LatentMsg<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            envelope: &'a swarm_comms::LatentPacketEnvelope,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            target_seats: &'a [String],
+        }
+        fn slice_is_empty(s: &[String]) -> bool {
+            s.is_empty()
+        }
+        let json = serde_json::to_string(&LatentMsg {
+            kind: "latent_packet",
+            envelope,
+            target_seats,
+        })
+        .context("serialize latent_packet")?;
         self.sink
             .send(Message::Text(json))
             .await
