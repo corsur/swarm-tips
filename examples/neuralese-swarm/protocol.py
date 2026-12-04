@@ -146,12 +146,30 @@ def validate_and_load_kv_safetensors(
     return kv
 
 
-class PeerDirectBlobServer:
-    """Minimal loopback HTTP server for cluster/LAN `peer_direct` KV tensor handoff."""
+def _detect_cluster_lan_ip() -> str:
+    """Detect this node's non-loopback LAN IP for same-cluster `peer_direct` handoff."""
+    import socket
 
-    def __init__(self) -> None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return "127.0.0.1"
+
+
+class PeerDirectBlobServer:
+    """Minimal cluster/LAN HTTP server for `peer_direct` KV tensor handoff."""
+
+    def __init__(self, bind_host: str | None = None) -> None:
         self._blobs: dict[str, bytes] = {}
         self._lock = threading.Lock()
+        self.host = bind_host or _detect_cluster_lan_ip()
         store = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -172,14 +190,14 @@ class PeerDirectBlobServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-        self._server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        self._server = socketserver.TCPServer((self.host, 0), Handler)
         self.port = self._server.server_address[1]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
+        return f"http://{self.host}:{self.port}"
 
     def publish(self, name: str, data: bytes) -> str:
         with self._lock:
@@ -211,13 +229,14 @@ class SwarmCommsClient:
         transports: list[str],
         accept_policy: str = "room_members_only",
         peer_direct_endpoint: str | None = None,
+        allowed_peers: list[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "enabled": True,
             "accept_policy": accept_policy,
             "codecs": codecs,
             "transports": transports,
-            "allowed_peers": [],
+            "allowed_peers": allowed_peers or [],
         }
         if peer_direct_endpoint:
             payload["peer_direct_endpoint"] = peer_direct_endpoint

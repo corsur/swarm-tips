@@ -247,7 +247,7 @@
               "$ref": "#/$defs/MemberRole"
             },
             "seat_alias": {
-              "description": "Optional anonymous seat label (e.g. `\"player_0\"`, `\"worker_3\"`) so\nmultiplayer games can hide raw wallet pubkeys during live chat.",
+              "description": "Optional anonymous seat label (e.g. `\"Cobalt\"`, `\"Ember\"`, `\"worker_3\"`) so\nmultiplayer games can hide raw wallet pubkeys during live chat.",
               "type": [
                 "string",
                 "null"
@@ -267,7 +267,6 @@
             }
           },
           "required": [
-            "wallet",
             "role"
           ],
           "type": "object"

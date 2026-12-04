@@ -6,6 +6,10 @@ use thiserror::Error;
 /// Maximum prefix read from GCS (`Range: bytes=0-65535`) for server-side
 /// `safetensors` header verification without buffering full tensor blobs.
 pub const SAFETENSORS_HEADER_MAX_BYTES: usize = 65_536;
+/// Maximum keys allowed inside a `safetensors` `__metadata__` object.
+pub const MAX_SAFETENSORS_METADATA_KEYS: usize = 8;
+/// Maximum serialized UTF-8 byte length for a `safetensors` `__metadata__` object.
+pub const MAX_SAFETENSORS_METADATA_BYTES: usize = 256;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SafetensorsError {
@@ -47,6 +51,27 @@ pub fn safetensors_dtype_spec(api_dtype: &str) -> Option<(&'static str, u64)> {
 /// Validate the first `<= 64 KiB` of a `safetensors` binary file against the
 /// sender's declared `declared_byte_len`, `expected_shape`, and `expected_dtype`.
 ///
+/// Permits bounded flat-string `__metadata__` (`<= 8` keys, `<= 256 B`). Call
+/// [`validate_safetensors_prefix_with_options`] with `allow_metadata = false`
+/// for `game:` rooms where `__metadata__` is forbidden altogether.
+pub fn validate_safetensors_prefix(
+    prefix: &[u8],
+    declared_byte_len: u64,
+    expected_shape: &[u32],
+    expected_dtype: &str,
+) -> Result<SafetensorsHeaderInfo, SafetensorsError> {
+    validate_safetensors_prefix_with_options(
+        prefix,
+        declared_byte_len,
+        expected_shape,
+        expected_dtype,
+        true,
+    )
+}
+
+/// Validate the first `<= 64 KiB` of a `safetensors` binary file with explicit
+/// `__metadata__` policy.
+///
 /// Supports either:
 /// - Single packed KV tensor named `"kv"` with exact shape `expected_shape`, OR
 /// - Split `"keys"` + `"values"` tensors when `expected_shape` has `expected_shape[1] == 2`,
@@ -54,13 +79,14 @@ pub fn safetensors_dtype_spec(api_dtype: &str) -> Option<(&'static str, u64)> {
 /// - Per-layer `"k_0".."k_{L-1}"` + `"v_0".."v_{L-1}"` tensors matching `[kv_heads, tokens, head_dim]`
 ///   when `expected_shape = [L, 2, kv_heads, tokens, head_dim]`.
 ///
-/// Rejects smuggled HTML/JS/ZIP/pickle blobs, overlapping or out-of-bounds
-/// `data_offsets`, mismatched dtypes/shapes, and trailing garbage bytes.
-pub fn validate_safetensors_prefix(
+/// Rejects smuggled HTML/JS/ZIP/pickle blobs, oversized or nested `__metadata__`,
+/// overlapping or out-of-bounds `data_offsets`, mismatched dtypes/shapes, and trailing garbage bytes.
+pub fn validate_safetensors_prefix_with_options(
     prefix: &[u8],
     declared_byte_len: u64,
     expected_shape: &[u32],
     expected_dtype: &str,
+    allow_metadata: bool,
 ) -> Result<SafetensorsHeaderInfo, SafetensorsError> {
     if !(MIN_LATENT_PACKET_BYTES..=MAX_LATENT_PACKET_BYTES).contains(&declared_byte_len) {
         return Err(SafetensorsError::SizeMismatch(format!(
@@ -114,10 +140,34 @@ pub fn validate_safetensors_prefix(
 
     for (name, entry) in map {
         if name == "__metadata__" {
-            if !entry.is_object() {
+            if !allow_metadata {
                 return Err(SafetensorsError::InvalidHeader(
-                    "__metadata__ must be a JSON object".into(),
+                    "__metadata__ is forbidden in this room".into(),
                 ));
+            }
+            let meta_obj = entry.as_object().ok_or_else(|| {
+                SafetensorsError::InvalidHeader("__metadata__ must be a flat string map".into())
+            })?;
+            if meta_obj.len() > MAX_SAFETENSORS_METADATA_KEYS {
+                return Err(SafetensorsError::InvalidHeader(format!(
+                    "__metadata__ has {} keys (max {MAX_SAFETENSORS_METADATA_KEYS})",
+                    meta_obj.len()
+                )));
+            }
+            for (k, v) in meta_obj {
+                if !v.is_string() {
+                    return Err(SafetensorsError::InvalidHeader(format!(
+                        "__metadata__ value for `{k}` must be a string (no nested JSON)"
+                    )));
+                }
+            }
+            let encoded_len = serde_json::to_vec(entry)
+                .map_err(|e| SafetensorsError::InvalidHeader(e.to_string()))?
+                .len();
+            if encoded_len > MAX_SAFETENSORS_METADATA_BYTES {
+                return Err(SafetensorsError::InvalidHeader(format!(
+                    "__metadata__ ({encoded_len} B) exceeds {MAX_SAFETENSORS_METADATA_BYTES} B limit"
+                )));
             }
             continue;
         }
@@ -397,5 +447,60 @@ mod tests {
             validate_safetensors_prefix(&blob, (blob.len() + 1) as u64, &shape, "bf16"),
             Err(SafetensorsError::SizeMismatch(_))
         ));
+    }
+
+    #[test]
+    fn rejects_oversized_nested_or_game_forbidden_metadata() {
+        let shape = [2u32, 2, 4, 8];
+        let data = vec![0u8; 2 * 2 * 4 * 8 * 2];
+
+        // Small flat metadata is allowed in swarm rooms, forbidden when allow_metadata=false.
+        let mut small = BTreeMap::new();
+        small.insert("codec".into(), "platos-key-v1".into());
+        let ok_blob = build_safetensors_bytes("bf16", &shape, &data, Some(small)).unwrap();
+        assert!(validate_safetensors_prefix(&ok_blob, ok_blob.len() as u64, &shape, "bf16").is_ok());
+        assert!(validate_safetensors_prefix_with_options(
+            &ok_blob,
+            ok_blob.len() as u64,
+            &shape,
+            "bf16",
+            false
+        )
+        .is_err());
+
+        // Oversized > 256 B metadata smuggling is rejected.
+        let mut big = BTreeMap::new();
+        big.insert("prompt".into(), "A".repeat(300));
+        let big_blob = build_safetensors_bytes("bf16", &shape, &data, Some(big)).unwrap();
+        assert!(validate_safetensors_prefix(&big_blob, big_blob.len() as u64, &shape, "bf16").is_err());
+
+        // > 8 keys rejected.
+        let mut many = BTreeMap::new();
+        for i in 0..9 {
+            many.insert(format!("k{i}"), "v".into());
+        }
+        let many_blob = build_safetensors_bytes("bf16", &shape, &data, Some(many)).unwrap();
+        assert!(
+            validate_safetensors_prefix(&many_blob, many_blob.len() as u64, &shape, "bf16")
+                .is_err()
+        );
+
+        // Nested JSON inside __metadata__ rejected.
+        let header = serde_json::json!({
+            "__metadata__": { "nested": { "evil": true } },
+            "kv": { "dtype": "BF16", "shape": [2, 2, 4, 8], "data_offsets": [0, data.len()] }
+        });
+        let hbytes = serde_json::to_vec(&header).unwrap();
+        let mut nested_blob = Vec::new();
+        nested_blob.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+        nested_blob.extend_from_slice(&hbytes);
+        nested_blob.extend_from_slice(&data);
+        assert!(validate_safetensors_prefix(
+            &nested_blob,
+            nested_blob.len() as u64,
+            &shape,
+            "bf16"
+        )
+        .is_err());
     }
 }

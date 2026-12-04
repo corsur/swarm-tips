@@ -206,14 +206,26 @@ pub fn caller_rate_key(headers: &HeaderMap) -> String {
 pub struct HttpRateLimiters {
     pub read: Arc<RateLimiter>,
     pub write: Arc<RateLimiter>,
+    /// Optional HS256 JWT secret used strictly to key authenticated
+    /// `POST /v1/comms/rooms/*/messages` write limits by verified wallet
+    /// (preventing multi-agent NAT fleets from sharing one IP write bucket
+    /// while preserving `CRIT-05` spoof resistance on unauthenticated calls).
+    pub jwt_secret: Option<String>,
 }
 
 impl Default for HttpRateLimiters {
     fn default() -> Self {
+        Self::with_jwt_secret(None)
+    }
+}
+
+impl HttpRateLimiters {
+    pub fn with_jwt_secret(jwt_secret: Option<String>) -> Self {
         let window = Duration::from_secs(WINDOW_SECS);
         Self {
             read: Arc::new(RateLimiter::new(PUBLIC_GET_PER_MINUTE, window)),
             write: Arc::new(RateLimiter::new(PUBLIC_WRITE_PER_MINUTE, window)),
+            jwt_secret,
         }
     }
 }
@@ -223,6 +235,24 @@ fn is_exempt_probe_or_preflight(method: &Method, path: &str) -> bool {
         return true;
     }
     matches!(path, "/health" | "/ready" | "/internal/scaling-metric")
+}
+
+fn is_comms_room_message_write(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && path.starts_with("/v1/comms/rooms/")
+        && path.ends_with("/messages")
+}
+
+fn verified_wallet_rate_key(headers: &HeaderMap, jwt_secret: Option<&str>) -> Option<String> {
+    let secret = jwt_secret?;
+    let raw_auth = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let token = raw_auth
+        .strip_prefix("Bearer ")
+        .or_else(|| raw_auth.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let wallet = crate::jwt::verify_user_jwt(token, secret, "mcp").ok()?;
+    Some(format!("wallet:{wallet}"))
 }
 
 pub fn too_many_requests_response(retry_after_secs: u64) -> Response {
@@ -259,7 +289,12 @@ pub async fn enforce_http_rate_limit(
         return next.run(req).await;
     }
 
-    let key = caller_rate_key(req.headers());
+    let key = if is_comms_room_message_write(method, path) {
+        verified_wallet_rate_key(req.headers(), limiters.jwt_secret.as_deref())
+            .unwrap_or_else(|| caller_rate_key(req.headers()))
+    } else {
+        caller_rate_key(req.headers())
+    };
     let limiter = if uses_read_or_rpc_bucket(method, path) {
         &limiters.read
     } else {
@@ -397,6 +432,7 @@ mod tests {
                 Duration::from_secs(60),
                 16,
             )),
+            jwt_secret: None,
         };
 
         let app = axum::Router::new()
@@ -487,6 +523,7 @@ mod tests {
                 Duration::from_secs(60),
                 16,
             )),
+            jwt_secret: None,
         };
 
         let app = axum::Router::new()

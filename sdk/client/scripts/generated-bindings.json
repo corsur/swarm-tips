@@ -3,6 +3,6 @@
   "src/contracts/idl/shillbot.json": "0a7e6f39df265c77253b4dede426cf976c2dbb8f948f36ff3646dc9696650670",
   "src/contracts/generated/coordination_game.ts": "bb0d86b4dd3f3c536e0438268f82311c79902f8aa74767e7186400caf3515901",
   "src/contracts/generated/shillbot.ts": "7bae4ca23fbd391ac1c4f8aa99b690e19f6adac61077d19eef899f6fba484fbe",
-  "src/version.ts": "3e5bf1ff5827f58c1768cc6fdaee1a4d41c26165953855e8726a373bd66e7080",
-  "src/generated/openapi.ts": "426ca864ea0fd6663b33f7e20c9940df16e2839eda441b72da1611e9fc09792b"
+  "src/version.ts": "5a1ec85d5502132edabad7adafb653064213e51927b562a86a636583672aa10e",
+  "src/generated/openapi.ts": "d468e73c77fd9f2c7ddbc7cc4e8109c6f412dc7773b12cb3e935d9cf33282c07"
 }

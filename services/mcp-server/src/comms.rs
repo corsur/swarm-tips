@@ -15,17 +15,19 @@ use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
 use firestore::{FirestoreDb, FirestoreQueryDirection, FirestoreTimestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 use swarm_comms::{
-    canonical_dm_room_id, intersect_shared_codecs, validate_codec_id, validate_dtype,
-    validate_exact_refs, validate_peer_direct_uri, validate_room_id, validate_safetensors_prefix,
-    validate_sha256_hex, validate_shape, BlobError, BlobStream, CommsModality, CommsPayload,
-    HubDeliveryStats, HubFrame, LatentAcceptPolicy, LatentBlobStorage, LatentCapabilitiesDoc,
-    LatentCodecSpec, LatentPacketEnvelope, LatentTransport, MemberRole, PublicLatentPeerView,
-    RealtimeHub, RoomAccessGate, RoomKind, RoomMember, RoomMessage, RoomPolicy,
-    MAX_LATENT_PACKET_BYTES, MAX_ROOM_MEMBERS, MIN_LATENT_PACKET_BYTES,
-    SAFETENSORS_HEADER_MAX_BYTES,
+    canonical_dm_room_id, intersect_shared_codecs, is_valid_guest_principal,
+    validate_client_msg_id, validate_codec_id, validate_dtype, validate_exact_refs,
+    validate_peer_direct_uri_with_options, validate_room_id, validate_seat_alias,
+    validate_safetensors_prefix_with_options, validate_sha256_hex, validate_shape, BlobError,
+    BlobStream, CommsModality, CommsPayload, HubDeliveryStats, HubFrame, LatentAcceptPolicy,
+    LatentBlobStorage, LatentCapabilitiesDoc, LatentCodecSpec, LatentPacketEnvelope,
+    LatentTransport, MemberRole, PublicLatentPeerView, RealtimeHub, RoomAccessGate, RoomKind,
+    RoomMember, RoomMessage, RoomPolicy, MAX_LATENT_PACKET_BYTES, MAX_ROOM_MEMBERS,
+    MIN_LATENT_PACKET_BYTES, SAFETENSORS_HEADER_MAX_BYTES,
 };
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -38,18 +40,29 @@ pub const LATENT_QUOTAS_COLLECTION: &str = "latent_quotas";
 
 pub const LATENT_PACKET_TTL_HOURS: i64 = 24;
 pub const LATENT_QUOTA_TTL_DAYS: i64 = 3;
+pub const DM_MESSAGE_TTL_DAYS: i64 = 30;
 pub const MAX_CONCURRENT_BLOB_DOWNLOADS: usize = 8;
 pub const DEFAULT_ROOM_TTL_HOURS: u64 = 24;
 pub const MAX_ROOM_TTL_HOURS: u64 = 168;
 pub const MAX_DISCOVER_PEERS: usize = 20;
 pub const MAX_HISTORY_PAGE: u32 = 100;
+pub const MAX_ACTIVE_ROOMS_PER_WALLET: usize = 3;
+pub const MAX_WALLET_DAILY_EGRESS_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB/wallet/day
+pub const MAX_GLOBAL_DAILY_EGRESS_BYTES: u64 = 25 * 1024 * 1024 * 1024; // 25 GiB/day global breaker
+const GLOBAL_EGRESS_WALLET_KEY: &str = "__global__";
+const MAX_WHISPER_SCAN_PAGES: usize = 5;
+const MAX_ROOM_RATE_BUCKETS: usize = 4_096;
 
-/// Daily per-tier latent packet & byte limits (`0` for Unproven).
+/// Daily per-tier latent packet & upload byte limits (`0` for Unproven).
+///
+/// Tightened for `WalletVerified` (`5 pkts / 16 MiB/day`) to neutralize
+/// automated fresh-wallet verification churn while keeping `Reputable`
+/// wallets at full `500 pkts / 1 GiB/day` swarm throughput.
 pub fn latent_tier_limits(tier: SenderTier) -> (u32, u64) {
     match tier {
         SenderTier::Unproven => (0, 0),
-        SenderTier::SessionVerified => (20, 64 * 1024 * 1024),
-        SenderTier::WalletVerified => (100, 256 * 1024 * 1024),
+        SenderTier::SessionVerified => (5, 16 * 1024 * 1024),
+        SenderTier::WalletVerified => (5, 16 * 1024 * 1024),
         SenderTier::Reputable => (500, 1024 * 1024 * 1024),
     }
 }
@@ -124,17 +137,33 @@ impl From<InboxError> for CommsError {
 pub struct CommsRoomDoc {
     pub room_id: String,
     pub kind: RoomKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner_wallet: String,
     pub members: Vec<RoomMember>,
+    /// Denormalized array of member principals indexed by Firestore
+    /// `(member_wallets CONTAINS, closed ASC, updated_at DESC)` so WS connect
+    /// scales past 200 rooms with zero full-collection scans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_wallets: Vec<String>,
     pub policy: RoomPolicy,
     #[serde(default)]
     pub shared_codecs: Vec<String>,
     #[serde(default)]
     pub closed: bool,
+    /// Strictly monotonic broadcast sequence counter for lossless WS reconnect.
+    #[serde(default)]
+    pub next_seq: u64,
+    /// Total messages persisted in this room (used to enforce `max_total_messages`).
+    #[serde(default)]
+    pub message_count: u64,
     pub created_at: FirestoreTimestamp,
     pub updated_at: FirestoreTimestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<FirestoreTimestamp>,
+}
+
+fn default_downloads_remaining() -> u32 {
+    8
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +185,10 @@ pub struct LatentPacketRecord {
     pub dtype: String,
     pub byte_len: u64,
     pub committed: bool,
+    /// Bounded remaining download count across authorized recipients so a
+    /// compromised recipient cannot amplify GCS egress in a tight loop.
+    #[serde(default = "default_downloads_remaining")]
+    pub downloads_remaining: u32,
     pub created_at: FirestoreTimestamp,
     pub expires_at: FirestoreTimestamp,
 }
@@ -164,8 +197,12 @@ pub struct LatentPacketRecord {
 struct LatentQuotaDoc {
     wallet: String,
     date: String,
+    #[serde(default)]
     packets_today: u32,
+    #[serde(default)]
     bytes_today: u64,
+    #[serde(default)]
+    egress_bytes_today: u64,
     expires_at: FirestoreTimestamp,
 }
 
@@ -270,14 +307,22 @@ pub struct SendRoomTextRequest {
     pub text: String,
     #[serde(default)]
     pub target_wallets: Option<Vec<String>>,
+    #[serde(default)]
+    pub target_seats: Option<Vec<String>>,
+    #[serde(default)]
+    pub client_msg_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomSendReceipt {
     pub msg_id: String,
+    pub seq: u64,
     pub room_id: String,
     pub modality: CommsModality,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipient_seats: Vec<String>,
     pub live_delivered: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_path: Option<String>,
@@ -301,6 +346,7 @@ struct TestCommsStore {
     messages: HashMap<String, Vec<RoomMessage>>,
     packets: HashMap<String, LatentPacketRecord>,
     quotas: HashMap<String, LatentQuotaDoc>,
+    capability_reads: usize,
 }
 
 pub struct CommsService {
@@ -309,8 +355,9 @@ pub struct CommsService {
     hub: Arc<RealtimeHub>,
     blob: Arc<dyn LatentBlobStorage>,
     download_sem: Arc<Semaphore>,
+    room_msg_limiter: Mutex<HashMap<(String, String), VecDeque<Instant>>>,
     #[cfg(test)]
-    test_store: std::sync::Mutex<TestCommsStore>,
+    test_store: Mutex<TestCommsStore>,
 }
 
 impl CommsService {
@@ -326,8 +373,9 @@ impl CommsService {
             hub,
             blob,
             download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_DOWNLOADS)),
+            room_msg_limiter: Mutex::new(HashMap::new()),
             #[cfg(test)]
-            test_store: std::sync::Mutex::new(TestCommsStore::default()),
+            test_store: Mutex::new(TestCommsStore::default()),
         }
     }
 
@@ -343,7 +391,8 @@ impl CommsService {
             hub,
             blob,
             download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_DOWNLOADS)),
-            test_store: std::sync::Mutex::new(TestCommsStore::default()),
+            room_msg_limiter: Mutex::new(HashMap::new()),
+            test_store: Mutex::new(TestCommsStore::default()),
         }
     }
 
@@ -364,6 +413,11 @@ impl CommsService {
         wallet_caip10: &str,
         req: SetLatentCapabilitiesRequest,
     ) -> Result<LatentCapabilitiesDoc, CommsError> {
+        if is_valid_guest_principal(wallet_caip10) {
+            return Err(CommsError::Forbidden(
+                "ephemeral guest principals cannot configure latent capabilities".into(),
+            ));
+        }
         let normalized_peers: Vec<String> = req
             .allowed_peers
             .into_iter()
@@ -376,6 +430,11 @@ impl CommsService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+
+        if let Some(ref uri) = req.peer_direct_endpoint {
+            let allow_lan = req.accept_policy == LatentAcceptPolicy::AllowlistOnly;
+            validate_peer_direct_uri_with_options(uri, allow_lan)?;
+        }
 
         let doc = LatentCapabilitiesDoc {
             wallet: wallet_caip10.to_string(),
@@ -451,6 +510,11 @@ impl CommsService {
         owner_caip10: &str,
         req: CreateRoomRequest,
     ) -> Result<CommsRoomDoc, CommsError> {
+        if is_valid_guest_principal(owner_caip10) {
+            return Err(CommsError::Forbidden(
+                "ephemeral guest principals cannot create swarm rooms".into(),
+            ));
+        }
         let room_id = match req
             .room_slug
             .as_deref()
@@ -473,12 +537,29 @@ impl CommsService {
             ));
         }
 
+        // Enforce per-wallet cap on simultaneously active owned swarm rooms (P0 #14).
+        let now = Utc::now();
+        let active_owned = self
+            .list_active_rooms_for_wallet(owner_caip10)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                !r.closed
+                    && r.owner_wallet == owner_caip10
+                    && r.expires_at.as_ref().is_none_or(|e| e.0 > now)
+            })
+            .count();
+        if active_owned >= MAX_ACTIVE_ROOMS_PER_WALLET {
+            return Err(CommsError::QuotaExceeded(format!(
+                "wallet already owns {active_owned} active rooms (max {MAX_ACTIVE_ROOMS_PER_WALLET}); close an existing room first"
+            )));
+        }
+
         let mut by_wallet: HashMap<String, RoomMember> = HashMap::new();
         for mut m in req.members {
-            let caip = inbox::mailbox_address(&m.wallet).map_err(|e| {
-                CommsError::BadRequest(format!("invalid member wallet `{}`: {e}", m.wallet))
-            })?;
+            let caip = normalize_member_principal(&m.wallet, RoomKind::Swarm)?;
             m.wallet = caip.clone();
+            m.validate()?;
             by_wallet.insert(caip, m);
         }
         by_wallet
@@ -498,6 +579,7 @@ impl CommsService {
         }
         let mut members: Vec<RoomMember> = by_wallet.into_values().collect();
         members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+        let member_wallets: Vec<String> = members.iter().map(|m| m.wallet.clone()).collect();
 
         let ttl_hours = req
             .ttl_hours
@@ -515,11 +597,17 @@ impl CommsService {
             max_members: MAX_ROOM_MEMBERS as u16,
             require_shared_codec_for_latent: req.require_shared_codec_for_latent.unwrap_or(true),
             ttl_secs: Some(ttl_hours.saturating_mul(3600)),
+            anonymize_wallets: false,
+            allow_peer_direct_transport: true,
+            max_text_bytes: None,
+            max_messages_per_min: None,
+            max_total_messages: None,
         };
         policy.validate()?;
 
-        let shared_codecs = self.compute_room_shared_codecs(&members).await?;
-        let now = Utc::now();
+        let shared_codecs = self
+            .compute_room_shared_codecs(&policy, &members)
+            .await?;
         let expires_at = now
             .checked_add_signed(Duration::hours(ttl_hours as i64))
             .unwrap_or(now);
@@ -528,9 +616,12 @@ impl CommsService {
             kind: RoomKind::Swarm,
             owner_wallet: owner_caip10.to_string(),
             members,
+            member_wallets,
             policy,
             shared_codecs,
             closed: false,
+            next_seq: 0,
+            message_count: 0,
             created_at: FirestoreTimestamp(now),
             updated_at: FirestoreTimestamp(now),
             expires_at: Some(FirestoreTimestamp(expires_at)),
@@ -543,11 +634,25 @@ impl CommsService {
         self.save_room(&doc).await?;
         for m in &doc.members {
             self.hub.subscribe(&m.wallet, &doc.room_id);
+            if let Some(ref alias) = m.seat_alias {
+                self.hub.register_seat(&doc.room_id, alias, &m.wallet);
+            }
         }
         Ok(doc)
     }
 
+    /// Return room metadata projected safely for `caller_caip10` (redacting peer
+    /// wallets and non-teammate `team_id`s whenever `policy.anonymize_wallets == true`).
     pub async fn get_room_for_member(
+        &self,
+        caller_caip10: &str,
+        room_id: &str,
+    ) -> Result<CommsRoomDoc, CommsError> {
+        let room = self.get_room_for_member_raw(caller_caip10, room_id).await?;
+        Ok(project_room_for_caller(&room, caller_caip10))
+    }
+
+    async fn get_room_for_member_raw(
         &self,
         caller_caip10: &str,
         room_id: &str,
@@ -584,29 +689,41 @@ impl CommsService {
         if room.closed {
             return Err(CommsError::BadRequest("room is closed".into()));
         }
-        member.wallet = inbox::mailbox_address(&member.wallet)
-            .map_err(|e| CommsError::BadRequest(format!("invalid member wallet: {e}")))?;
+        member.wallet = normalize_member_principal(&member.wallet, room.kind)?;
+        member.validate()?;
         if !room.members.iter().any(|m| m.wallet == member.wallet) {
             if room.members.len() >= usize::from(room.policy.max_members) {
                 return Err(CommsError::BadRequest("room is at max_members".into()));
             }
             room.members.push(member.clone());
             room.members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+            room.member_wallets = room.members.iter().map(|m| m.wallet.clone()).collect();
         }
-        room.shared_codecs = self.compute_room_shared_codecs(&room.members).await?;
+        // Early-returns empty Vec with zero Firestore reads on non-latent rooms (P0 #8).
+        room.shared_codecs = self
+            .compute_room_shared_codecs(&room.policy, &room.members)
+            .await?;
         room.updated_at = FirestoreTimestamp(Utc::now());
         self.save_room(&room).await?;
         self.hub.subscribe(&member.wallet, &room.room_id);
+        if let Some(ref alias) = member.seat_alias {
+            self.hub.register_seat(&room.room_id, alias, &member.wallet);
+        }
+        let wire_wallet = if room.policy.anonymize_wallets {
+            None
+        } else {
+            Some(member.wallet)
+        };
         let _ = self.hub.broadcast_room(
             &room.room_id,
             None,
             HubFrame::MemberJoined {
                 room_id: room.room_id.clone(),
-                wallet: member.wallet,
+                wallet: wire_wallet,
                 seat_alias: member.seat_alias,
             },
         );
-        Ok(room)
+        Ok(project_room_for_caller(&room, caller_caip10))
     }
 
     pub async fn close_room(
@@ -627,22 +744,19 @@ impl CommsService {
         room.closed = true;
         room.updated_at = FirestoreTimestamp(Utc::now());
         self.save_room(&room).await?;
-        Ok(room)
+        self.hub.clear_room_seats(&room.room_id);
+        Ok(project_room_for_caller(&room, caller_caip10))
     }
 
     pub async fn list_active_room_ids_for_wallet(
         &self,
         wallet_caip10: &str,
     ) -> Result<Vec<String>, CommsError> {
-        let rooms = self.list_all_rooms().await?;
+        let rooms = self.list_active_rooms_for_wallet(wallet_caip10).await?;
         let now = Utc::now();
         Ok(rooms
             .into_iter()
-            .filter(|r| {
-                !r.closed
-                    && r.expires_at.as_ref().is_none_or(|e| e.0 > now)
-                    && r.members.iter().any(|m| m.wallet == wallet_caip10)
-            })
+            .filter(|r| !r.closed && r.expires_at.as_ref().is_none_or(|e| e.0 > now))
             .map(|r| r.room_id)
             .collect())
     }
@@ -664,10 +778,33 @@ impl CommsService {
                 Ok(())
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
-                let _ = self.get_room_for_member(wallet_caip10, room_id).await?;
+                let _ = self.get_room_for_member_raw(wallet_caip10, room_id).await?;
                 Ok(())
             }
         }
+    }
+
+    /// Snapshot `(latest_seq, latest_cursor)` for `HubFrame::Subscribed` so clients
+    /// can detect and recover any gap between REST catch-up and WS subscribe (P0 #7).
+    pub async fn room_subscription_snapshot(
+        &self,
+        caller_caip10: &str,
+        room_id: &str,
+    ) -> Result<(u64, Option<String>), CommsError> {
+        let kind = validate_room_id(room_id)?;
+        let latest_seq = match kind {
+            RoomKind::Dm => 0,
+            RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
+                self.load_room(room_id)
+                    .await?
+                    .map(|r| r.next_seq)
+                    .unwrap_or(0)
+            }
+        };
+        let latest_cursor = self
+            .load_latest_visible_cursor(caller_caip10, room_id)
+            .await?;
+        Ok((latest_seq, latest_cursor))
     }
 
     // -----------------------------------------------------------------------
@@ -701,7 +838,7 @@ impl CommsService {
             )));
         }
 
-        let (room_id, room_kind, recipients) = self
+        let auth = self
             .resolve_and_authorize_latent_targets(
                 from_caip10,
                 req.room_id.as_deref(),
@@ -714,7 +851,6 @@ impl CommsService {
                 LatentTransport::GcsEphemeral,
             )
             .await?;
-        let _ = room_kind;
 
         let now = Utc::now();
         self.check_and_increment_latent_quota(from_caip10, tier, req.byte_len, now)
@@ -730,12 +866,13 @@ impl CommsService {
             .checked_add_signed(Duration::hours(LATENT_PACKET_TTL_HOURS))
             .unwrap_or(now);
 
+        let downloads_remaining = compute_downloads_remaining(auth.recipients.len());
         let record = LatentPacketRecord {
             packet_id: packet_id.clone(),
             object_name: object_name.clone(),
             from_wallet: from_caip10.to_string(),
-            room_id: room_id.clone(),
-            authorized_recipients: recipients,
+            room_id: auth.room_id.clone(),
+            authorized_recipients: auth.recipients,
             codec_id: req.codec_id,
             translator_sha256: req.translator_sha256,
             source_family: req.source_family,
@@ -745,6 +882,7 @@ impl CommsService {
             dtype: req.dtype,
             byte_len: req.byte_len,
             committed: false,
+            downloads_remaining,
             created_at: FirestoreTimestamp(now),
             expires_at: FirestoreTimestamp(expires_at),
         };
@@ -752,7 +890,7 @@ impl CommsService {
 
         Ok(InitLatentUploadReceipt {
             packet_id,
-            room_id,
+            room_id: auth.room_id,
             object_name,
             upload_url,
             required_content_length: req.byte_len,
@@ -786,7 +924,7 @@ impl CommsService {
             validate_exact_refs(refs)?;
         }
 
-        let (room_id, room_kind, recipients) = self
+        let auth = self
             .resolve_and_authorize_latent_targets(
                 from_caip10,
                 req.room_id.as_deref(),
@@ -817,7 +955,7 @@ impl CommsService {
                         "packet_id belongs to a different sender".into(),
                     ));
                 }
-                if record.room_id != room_id {
+                if record.room_id != auth.room_id {
                     return Err(CommsError::BadRequest(
                         "packet_id was initialized for a different room".into(),
                     ));
@@ -838,35 +976,49 @@ impl CommsService {
                         "send metadata does not match init_upload record".into(),
                     ));
                 }
-                // Verify object uploaded to GCS with exact byte_len and valid safetensors prefix.
-                let head = self
+                // Single streaming GCS GET verifies exact byte length, full-blob
+                // SHA-256 digest, AND <= 64 KiB safetensors header (P0 #11).
+                let inspected = match self
                     .blob
-                    .head_object(&record.object_name)
-                    .await?
-                    .ok_or_else(|| {
-                        CommsError::BadRequest(
+                    .inspect_object(
+                        &record.object_name,
+                        MAX_LATENT_PACKET_BYTES,
+                        SAFETENSORS_HEADER_MAX_BYTES,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(BlobError::NotFound(_)) => {
+                        return Err(CommsError::BadRequest(
                             "latent blob not uploaded to GCS yet (PUT to upload_url first)".into(),
-                        )
-                    })?;
-                if head.size_bytes != record.byte_len {
+                        ));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if inspected.size_bytes != record.byte_len {
                     return Err(CommsError::BadRequest(format!(
                         "uploaded GCS object is {} B, expected {} B",
-                        head.size_bytes, record.byte_len
+                        inspected.size_bytes, record.byte_len
                     )));
                 }
-                let prefix = self
-                    .blob
-                    .read_prefix_range(&record.object_name, SAFETENSORS_HEADER_MAX_BYTES)
-                    .await?;
-                let _header_info = validate_safetensors_prefix(
-                    &prefix,
+                if inspected.sha256_hex != record.tensor_sha256 {
+                    return Err(CommsError::BadRequest(format!(
+                        "uploaded GCS object SHA-256 ({}) does not match declared tensor_sha256 ({})",
+                        inspected.sha256_hex, record.tensor_sha256
+                    )));
+                }
+                let allow_metadata = auth.room_kind != RoomKind::Game;
+                let _header_info = validate_safetensors_prefix_with_options(
+                    &inspected.prefix,
                     record.byte_len,
                     &record.shape,
                     &record.dtype,
+                    allow_metadata,
                 )?;
 
                 record.committed = true;
-                record.authorized_recipients = recipients.clone();
+                record.authorized_recipients = auth.recipients.clone();
+                record.downloads_remaining = compute_downloads_remaining(auth.recipients.len());
                 self.save_packet_record(&record).await?;
                 let path = format!("/v1/comms/latent/{pid}/blob");
                 (pid.to_string(), Some(path), None, Some(record.expires_at.0))
@@ -875,8 +1027,8 @@ impl CommsService {
                 let uri = req.peer_direct_uri.as_deref().ok_or_else(|| {
                     CommsError::BadRequest("peer_direct send requires peer_direct_uri".into())
                 })?;
-                validate_peer_direct_uri(uri)?;
-                // Charge packet-count quota (0 cloud bytes for peer_direct).
+                validate_peer_direct_uri_with_options(uri, auth.allow_private_lan)?;
+                // Charge packet-count quota atomically (0 cloud bytes for peer_direct).
                 self.check_and_increment_latent_quota(from_caip10, tier, 0, now)
                     .await?;
                 let pid = req
@@ -906,37 +1058,81 @@ impl CommsService {
         };
         envelope.validate()?;
 
+        let is_whisper = req.target_wallets.is_some();
+        let (seq, msg_expires_at, anonymize, from_seat, target_seats) = self
+            .prepare_room_write_meta(
+                &auth.room_id,
+                auth.room_kind,
+                from_caip10,
+                &auth.recipients,
+                is_whisper,
+                now,
+            )
+            .await?;
+
         let msg_id = make_msg_id(now);
-        let msg = RoomMessage {
+        let stored_msg = RoomMessage {
             msg_id: msg_id.clone(),
-            room_id: room_id.clone(),
+            seq,
+            room_id: auth.room_id.clone(),
             from_wallet: from_caip10.to_string(),
-            from_seat: self.member_seat_alias(&room_id, from_caip10).await?,
-            target_wallets: req.target_wallets.map(|_| recipients.clone()),
+            from_seat,
+            target_wallets: if is_whisper {
+                Some(auth.recipients.clone())
+            } else {
+                None
+            },
+            target_seats: if is_whisper && !target_seats.is_empty() {
+                Some(target_seats.clone())
+            } else {
+                None
+            },
+            client_msg_id: None,
             payload: CommsPayload::LatentPacket(Box::new(envelope.clone())),
             sent_at: now,
+            expires_at: Some(msg_expires_at),
             untrusted_data: true,
         };
-        self.save_room_message(&msg).await?;
+        self.save_room_message(&stored_msg).await?;
 
-        if room_kind == RoomKind::Dm {
-            if let Some(recipient) = recipients.first() {
+        if auth.room_kind == RoomKind::Dm {
+            if let Some(recipient) = auth.recipients.first() {
                 let envelope_json = serde_json::to_string(&envelope)
                     .context("serialize latent envelope for DM mirror")?;
                 let _ = self
                     .inbox
-                    .deliver_latent_dm_mirror(from_caip10, recipient, &room_id, envelope_json, now)
+                    .deliver_latent_dm_mirror(
+                        from_caip10,
+                        recipient,
+                        &auth.room_id,
+                        envelope_json,
+                        now,
+                    )
                     .await?;
             }
         }
 
-        let stats =
-            self.deliver_live_frame(&room_id, &recipients, HubFrame::RoomMessage(Box::new(msg)));
+        let wire_msg = if anonymize {
+            stored_msg.redacted_for_anonymized_wire()
+        } else {
+            stored_msg
+        };
+        let stats = self.deliver_live_frame(
+            &auth.room_id,
+            &auth.recipients,
+            HubFrame::RoomMessage(Box::new(wire_msg)),
+        );
         Ok(RoomSendReceipt {
             msg_id,
-            room_id,
+            seq,
+            room_id: auth.room_id,
             modality: CommsModality::LatentPacket,
-            recipients,
+            recipients: if anonymize {
+                Vec::new()
+            } else {
+                auth.recipients
+            },
+            recipient_seats: target_seats,
             live_delivered: stats.delivered,
             blob_path,
             packet_id: Some(packet_id),
@@ -949,13 +1145,16 @@ impl CommsService {
         req: SendRoomTextRequest,
     ) -> Result<RoomSendReceipt, CommsError> {
         let kind = validate_room_id(&req.room_id)?;
+        if let Some(ref cid) = req.client_msg_id {
+            validate_client_msg_id(cid)?;
+        }
         let payload = CommsPayload::Text { text: req.text };
-        payload.validate()?;
 
-        let recipients = match kind {
+        let (recipients, max_text_bytes, room_rpm, is_whisper) = match kind {
             RoomKind::Dm => {
+                payload.validate()?;
                 let (a, b) = parse_dm_room_members(&req.room_id)?;
-                if from_caip10 == a {
+                let rec = if from_caip10 == a {
                     vec![b]
                 } else if from_caip10 == b {
                     vec![a]
@@ -963,10 +1162,13 @@ impl CommsService {
                     return Err(CommsError::Forbidden(
                         "sender is not a member of this dm room".into(),
                     ));
-                }
+                };
+                (rec, swarm_comms::MAX_TEXT_BYTES, None, false)
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
-                let room = self.get_room_for_member(from_caip10, &req.room_id).await?;
+                let room = self
+                    .get_room_for_member_raw(from_caip10, &req.room_id)
+                    .await?;
                 if room.closed {
                     return Err(CommsError::BadRequest("room is closed".into()));
                 }
@@ -975,39 +1177,85 @@ impl CommsService {
                         "room policy does not allow text modality".into(),
                     ));
                 }
-                resolve_room_targets(&room, from_caip10, req.target_wallets.as_deref())?
+                let text_cap = room.policy.effective_max_text_bytes();
+                payload.validate_with_text_limit(text_cap)?;
+                if let Some(max_total) = room.policy.max_total_messages {
+                    if room.message_count >= max_total {
+                        return Err(CommsError::QuotaExceeded(format!(
+                            "room reached max_total_messages ({max_total})"
+                        )));
+                    }
+                }
+                let is_whisper = req.target_wallets.is_some() || req.target_seats.is_some();
+                let rec = resolve_room_targets(
+                    &room,
+                    from_caip10,
+                    req.target_wallets.as_deref(),
+                    req.target_seats.as_deref(),
+                )?;
+                (rec, text_cap, room.policy.max_messages_per_min, is_whisper)
             }
         };
+        let _ = max_text_bytes;
+
+        if let Some(rpm) = room_rpm {
+            self.check_room_member_rate(&req.room_id, from_caip10, rpm)?;
+        }
 
         let now = Utc::now();
+        let (seq, msg_expires_at, anonymize, from_seat, target_seats) = self
+            .prepare_room_write_meta(&req.room_id, kind, from_caip10, &recipients, is_whisper, now)
+            .await?;
+
         let msg_id = make_msg_id(now);
-        let msg = RoomMessage {
+        let stored_msg = RoomMessage {
             msg_id: msg_id.clone(),
+            seq,
             room_id: req.room_id.clone(),
             from_wallet: from_caip10.to_string(),
-            from_seat: self.member_seat_alias(&req.room_id, from_caip10).await?,
-            target_wallets: req.target_wallets.map(|_| recipients.clone()),
+            from_seat,
+            target_wallets: if is_whisper {
+                Some(recipients.clone())
+            } else {
+                None
+            },
+            target_seats: if is_whisper && !target_seats.is_empty() {
+                Some(target_seats.clone())
+            } else {
+                None
+            },
+            client_msg_id: req.client_msg_id,
             payload,
             sent_at: now,
+            expires_at: Some(msg_expires_at),
             untrusted_data: true,
         };
-        self.save_room_message(&msg).await?;
+        self.save_room_message(&stored_msg).await?;
+
+        let wire_msg = if anonymize {
+            stored_msg.redacted_for_anonymized_wire()
+        } else {
+            stored_msg
+        };
         let stats = self.deliver_live_frame(
             &req.room_id,
             &recipients,
-            HubFrame::RoomMessage(Box::new(msg)),
+            HubFrame::RoomMessage(Box::new(wire_msg)),
         );
         Ok(RoomSendReceipt {
             msg_id,
+            seq,
             room_id: req.room_id,
             modality: CommsModality::Text,
-            recipients,
+            recipients: if anonymize { Vec::new() } else { recipients },
+            recipient_seats: target_seats,
             live_delivered: stats.delivered,
             blob_path: None,
             packet_id: None,
         })
     }
 
+    #[cfg(test)]
     pub async fn list_room_messages(
         &self,
         caller_caip10: &str,
@@ -1015,21 +1263,77 @@ impl CommsService {
         after_cursor: Option<&str>,
         limit: u32,
     ) -> Result<Vec<RoomMessage>, CommsError> {
-        self.authorize_ws_subscribe(caller_caip10, room_id).await?;
-        let limit = limit.clamp(1, MAX_HISTORY_PAGE);
-        let all = self
-            .load_room_messages(room_id, after_cursor, limit)
+        let (messages, _cursor) = self
+            .list_room_messages_with_cursor(caller_caip10, room_id, after_cursor, limit)
             .await?;
-        // Filter targeted whispers so a member only reads broadcasts or messages addressed to them / sent by them.
-        Ok(all
-            .into_iter()
-            .filter(|m| {
-                m.from_wallet == caller_caip10
-                    || m.target_wallets
-                        .as_ref()
-                        .is_none_or(|targets| targets.iter().any(|w| w == caller_caip10))
-            })
-            .collect())
+        Ok(messages)
+    }
+
+    /// Cursor-paginated room history that:
+    /// 1. Pushes `msg_id > after` into Firestore (eliminating the msg #201 dead-end, P0 #4).
+    /// 2. Scans past hidden private whispers without returning empty pages or exposing
+    ///    whisper timestamps/cursor IDs to non-recipients (P0 #9).
+    /// 3. Echoes `after_cursor` when zero new visible messages exist (P0 #6).
+    /// 4. Strips raw wallets when `policy.anonymize_wallets == true` (P0 #1).
+    pub async fn list_room_messages_with_cursor(
+        &self,
+        caller_caip10: &str,
+        room_id: &str,
+        after_cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<RoomMessage>, Option<String>), CommsError> {
+        self.authorize_ws_subscribe(caller_caip10, room_id).await?;
+        let anonymize = self.room_is_anonymized(room_id).await?;
+        let want = limit.clamp(1, MAX_HISTORY_PAGE) as usize;
+        let page_size = want.saturating_mul(2).clamp(20, (MAX_HISTORY_PAGE as usize).saturating_mul(2)) as u32;
+
+        let mut visible: Vec<RoomMessage> = Vec::with_capacity(want);
+        let mut scan_cursor: Option<String> = after_cursor
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        for _ in 0..MAX_WHISPER_SCAN_PAGES {
+            let batch = self
+                .load_room_messages_page(room_id, scan_cursor.as_deref(), page_size)
+                .await?;
+            let batch_len = batch.len();
+            let last_id = batch.last().map(|m| m.msg_id.clone());
+
+            for m in batch {
+                if is_message_visible_to(&m, caller_caip10) {
+                    let projected = if anonymize {
+                        m.redacted_for_anonymized_wire()
+                    } else {
+                        m
+                    };
+                    visible.push(projected);
+                    if visible.len() >= want {
+                        break;
+                    }
+                }
+            }
+
+            if visible.len() >= want || batch_len < page_size as usize {
+                break;
+            }
+            match last_id {
+                Some(id) => scan_cursor = Some(id),
+                None => break,
+            }
+        }
+
+        // Echo prior cursor when empty; never expose an invisible whisper's msg_id.
+        let next_cursor = visible
+            .last()
+            .map(|m| m.msg_id.clone())
+            .or_else(|| {
+                after_cursor
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        Ok((visible, next_cursor))
     }
 
     pub async fn open_latent_blob(
@@ -1037,26 +1341,11 @@ impl CommsService {
         caller_caip10: &str,
         packet_id: &str,
     ) -> Result<OpenedLatentBlob, CommsError> {
+        let now = Utc::now();
         let record = self
-            .load_packet_record(packet_id)
-            .await?
-            .ok_or_else(|| CommsError::NotFound(format!("packet `{packet_id}` not found")))?;
-        if !record.committed {
-            return Err(CommsError::NotFound("packet has not been committed".into()));
-        }
-        if record.expires_at.0 <= Utc::now() {
-            return Err(CommsError::Gone("latent packet has expired".into()));
-        }
-        let authorized = record.from_wallet == caller_caip10
-            || record
-                .authorized_recipients
-                .iter()
-                .any(|w| w == caller_caip10);
-        if !authorized {
-            return Err(CommsError::Forbidden(
-                "caller is not an authorized recipient of this latent packet".into(),
-            ));
-        }
+            .authorize_and_debit_blob_download(caller_caip10, packet_id, now)
+            .await?;
+
         let permit = Arc::clone(&self.download_sem)
             .try_acquire_owned()
             .map_err(|_| {
@@ -1078,7 +1367,7 @@ impl CommsService {
     }
 
     // -----------------------------------------------------------------------
-    // Internal authorization & persistence helpers
+    // Internal authorization, quota & persistence helpers
     // -----------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -1093,7 +1382,7 @@ impl CommsService {
         dtype: &str,
         byte_len: u64,
         transport: LatentTransport,
-    ) -> Result<(String, RoomKind, Vec<String>), CommsError> {
+    ) -> Result<AuthorizedLatentTargets, CommsError> {
         let room_id = match (
             room_id_arg.filter(|s| !s.is_empty()),
             to_wallet_arg.filter(|s| !s.is_empty()),
@@ -1130,7 +1419,9 @@ impl CommsService {
                 }
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
-                let room = self.get_room_for_member(from_caip10, &room_id).await?;
+                let room = self
+                    .get_room_for_member_raw(from_caip10, &room_id)
+                    .await?;
                 if room.closed {
                     return Err(CommsError::BadRequest("room is closed".into()));
                 }
@@ -1139,7 +1430,14 @@ impl CommsService {
                         "room policy forbids LatentPacket modality".into(),
                     ));
                 }
-                resolve_room_targets(&room, from_caip10, target_wallets_arg)?
+                if transport == LatentTransport::PeerDirect
+                    && !room.policy.allow_peer_direct_transport
+                {
+                    return Err(CommsError::Forbidden(
+                        "room policy disables peer_direct transport".into(),
+                    ));
+                }
+                resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?
             }
         };
 
@@ -1150,6 +1448,9 @@ impl CommsService {
         }
 
         // Fail-closed consent + codec check on EVERY recipient.
+        // Private RFC1918 peer_direct LAN IPs are permitted ONLY when EVERY
+        // recipient uses explicit `AllowlistOnly` consent (same-operator cluster).
+        let mut allow_private_lan = true;
         for recipient in &recipients {
             let caps = self.load_capabilities(recipient).await?.ok_or_else(|| {
                 CommsError::Forbidden(format!(
@@ -1189,6 +1490,9 @@ impl CommsService {
                     "recipient `{recipient}` does not accept dtype `{dtype}` for codec `{codec_id}`"
                 )));
             }
+            if caps.accept_policy != LatentAcceptPolicy::AllowlistOnly {
+                allow_private_lan = false;
+            }
             let allowed = match caps.accept_policy {
                 LatentAcceptPolicy::AllowlistOnly => {
                     caps.allowed_peers.iter().any(|w| w == from_caip10)
@@ -1213,9 +1517,175 @@ impl CommsService {
             }
         }
 
-        Ok((room_id, room_kind, recipients))
+        Ok(AuthorizedLatentTargets {
+            room_id,
+            room_kind,
+            recipients,
+            allow_private_lan,
+        })
     }
 
+    async fn prepare_room_write_meta(
+        &self,
+        room_id: &str,
+        kind: RoomKind,
+        from_caip10: &str,
+        recipients: &[String],
+        is_whisper: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, DateTime<Utc>, bool, Option<String>, Vec<String>), CommsError> {
+        let default_exp = now
+            .checked_add_signed(Duration::days(DM_MESSAGE_TTL_DAYS))
+            .unwrap_or(now);
+        if kind == RoomKind::Dm {
+            return Ok((0, default_exp, false, None, Vec::new()));
+        }
+
+        #[cfg(test)]
+        if self.db.is_none() {
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(room) = store.rooms.get_mut(room_id) else {
+                return Ok((0, default_exp, false, None, Vec::new()));
+            };
+            let anonymize = room.policy.anonymize_wallets;
+            let seq = if anonymize && is_whisper {
+                // Keep seq = 0 on private whispers in anonymized rooms so non-recipients
+                // cannot infer whisper counts/timing from broadcast sequence gaps (P0 #9).
+                0
+            } else {
+                room.next_seq = room.next_seq.saturating_add(1);
+                room.next_seq
+            };
+            room.message_count = room.message_count.saturating_add(1);
+            room.updated_at = FirestoreTimestamp(now);
+            let from_seat = room
+                .members
+                .iter()
+                .find(|m| m.wallet == from_caip10)
+                .and_then(|m| m.seat_alias.clone());
+            let target_seats: Vec<String> = recipients
+                .iter()
+                .filter_map(|w| {
+                    room.members
+                        .iter()
+                        .find(|m| m.wallet == *w)
+                        .and_then(|m| m.seat_alias.clone())
+                })
+                .collect();
+            let exp = room
+                .expires_at
+                .as_ref()
+                .map(|t| t.0)
+                .unwrap_or(default_exp);
+            return Ok((seq, exp, anonymize, from_seat, target_seats));
+        }
+
+        let db = self.db.as_ref().expect("db configured");
+        let rid = room_id.to_string();
+        let from_w = from_caip10.to_string();
+        let recs = recipients.to_vec();
+        let out = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    let from_w = from_w.clone();
+                    let recs = recs.clone();
+                    Box::pin(async move {
+                        let doc: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut room) = doc else {
+                            return Ok((0, default_exp, false, None, Vec::new()));
+                        };
+                        let anonymize = room.policy.anonymize_wallets;
+                        let seq = if anonymize && is_whisper {
+                            0
+                        } else {
+                            room.next_seq = room.next_seq.saturating_add(1);
+                            room.next_seq
+                        };
+                        room.message_count = room.message_count.saturating_add(1);
+                        room.updated_at = FirestoreTimestamp(now);
+                        let from_seat = room
+                            .members
+                            .iter()
+                            .find(|m| m.wallet == from_w)
+                            .and_then(|m| m.seat_alias.clone());
+                        let target_seats: Vec<String> = recs
+                            .iter()
+                            .filter_map(|w| {
+                                room.members
+                                    .iter()
+                                    .find(|m| m.wallet == *w)
+                                    .and_then(|m| m.seat_alias.clone())
+                            })
+                            .collect();
+                        let exp = room
+                            .expires_at
+                            .as_ref()
+                            .map(|t| t.0)
+                            .unwrap_or(default_exp);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&room)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok((seq, exp, anonymize, from_seat, target_seats))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("update room seq transaction")?;
+        Ok(out)
+    }
+
+    fn check_room_member_rate(
+        &self,
+        room_id: &str,
+        wallet: &str,
+        max_per_min: u32,
+    ) -> Result<(), CommsError> {
+        let now = Instant::now();
+        let window = StdDuration::from_secs(60);
+        let mut map = self
+            .room_msg_limiter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_ROOM_RATE_BUCKETS {
+            map.retain(|_, q| {
+                while q.front().is_some_and(|t| now.saturating_duration_since(*t) >= window) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
+        let q = map
+            .entry((room_id.to_string(), wallet.to_string()))
+            .or_default();
+        while q.front().is_some_and(|t| now.saturating_duration_since(*t) >= window) {
+            q.pop_front();
+        }
+        if q.len() >= max_per_min as usize {
+            return Err(CommsError::QuotaExceeded(format!(
+                "room message rate limit exceeded ({max_per_min}/min per member)"
+            )));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    /// Atomically check and increment daily upload packet/byte quota inside a
+    /// Firestore transaction (P0 #10).
     async fn check_and_increment_latent_quota(
         &self,
         wallet: &str,
@@ -1231,39 +1701,311 @@ impl CommsService {
         }
         let day = now.format("%Y%m%d").to_string();
         let key = format!("{wallet}:{day}");
-        let mut quota = self.load_quota(&key).await?.unwrap_or(LatentQuotaDoc {
-            wallet: wallet.to_string(),
-            date: day,
-            packets_today: 0,
-            bytes_today: 0,
-            expires_at: FirestoreTimestamp(
-                now.checked_add_signed(Duration::days(LATENT_QUOTA_TTL_DAYS))
-                    .unwrap_or(now),
-            ),
-        });
-        let next_packets = quota.packets_today.saturating_add(1);
-        let next_bytes = quota.bytes_today.saturating_add(bytes_delta);
-        if next_packets > max_packets {
-            return Err(CommsError::QuotaExceeded(format!(
-                "daily latent packet quota exceeded ({max_packets}/day for tier)"
-            )));
+        let quota_exp = FirestoreTimestamp(
+            now.checked_add_signed(Duration::days(LATENT_QUOTA_TTL_DAYS))
+                .unwrap_or(now),
+        );
+
+        #[cfg(test)]
+        if self.db.is_none() {
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            let quota = store.quotas.entry(key).or_insert_with(|| LatentQuotaDoc {
+                wallet: wallet.to_string(),
+                date: day,
+                packets_today: 0,
+                bytes_today: 0,
+                egress_bytes_today: 0,
+                expires_at: quota_exp,
+            });
+            let next_packets = quota.packets_today.saturating_add(1);
+            let next_bytes = quota.bytes_today.saturating_add(bytes_delta);
+            if next_packets > max_packets {
+                return Err(CommsError::QuotaExceeded(format!(
+                    "daily latent packet quota exceeded ({max_packets}/day for tier)"
+                )));
+            }
+            if next_bytes > max_bytes {
+                return Err(CommsError::QuotaExceeded(format!(
+                    "daily latent byte quota exceeded ({max_bytes} B/day for tier)"
+                )));
+            }
+            quota.packets_today = next_packets;
+            quota.bytes_today = next_bytes;
+            return Ok(());
         }
-        if next_bytes > max_bytes {
-            return Err(CommsError::QuotaExceeded(format!(
-                "daily latent byte quota exceeded ({max_bytes} B/day for tier)"
-            )));
+
+        let db = self.db.as_ref().expect("db configured");
+        let wallet_owned = wallet.to_string();
+        let outcome: Result<(), String> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let key = key.clone();
+                    let wallet_owned = wallet_owned.clone();
+                    let day = day.clone();
+                    let quota_exp = quota_exp.clone();
+                    Box::pin(async move {
+                        let existing: Option<LatentQuotaDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(LATENT_QUOTAS_COLLECTION)
+                            .obj()
+                            .one(&key)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let mut quota = existing.unwrap_or(LatentQuotaDoc {
+                            wallet: wallet_owned,
+                            date: day,
+                            packets_today: 0,
+                            bytes_today: 0,
+                            egress_bytes_today: 0,
+                            expires_at: quota_exp,
+                        });
+                        let next_packets = quota.packets_today.saturating_add(1);
+                        let next_bytes = quota.bytes_today.saturating_add(bytes_delta);
+                        if next_packets > max_packets {
+                            return Ok(Err(format!(
+                                "daily latent packet quota exceeded ({max_packets}/day for tier)"
+                            )));
+                        }
+                        if next_bytes > max_bytes {
+                            return Ok(Err(format!(
+                                "daily latent byte quota exceeded ({max_bytes} B/day for tier)"
+                            )));
+                        }
+                        quota.packets_today = next_packets;
+                        quota.bytes_today = next_bytes;
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(LATENT_QUOTAS_COLLECTION)
+                            .document_id(&key)
+                            .object(&quota)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok(()))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("latent quota transaction")?;
+        outcome.map_err(CommsError::QuotaExceeded)
+    }
+
+    /// Atomically authorize a blob fetch, decrement `downloads_remaining`, and
+    /// debit BOTH per-wallet (`512 MiB/day`) AND global (`25 GiB/day`) daily
+    /// egress circuit breakers inside a single Firestore transaction (P0 #10).
+    async fn authorize_and_debit_blob_download(
+        &self,
+        caller_caip10: &str,
+        packet_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<LatentPacketRecord, CommsError> {
+        let day = now.format("%Y%m%d").to_string();
+        let wallet_key = format!("{caller_caip10}:{day}");
+        let global_key = format!("{GLOBAL_EGRESS_WALLET_KEY}:{day}");
+        let quota_exp = FirestoreTimestamp(
+            now.checked_add_signed(Duration::days(LATENT_QUOTA_TTL_DAYS))
+                .unwrap_or(now),
+        );
+
+        #[cfg(test)]
+        if self.db.is_none() {
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            let record = store
+                .packets
+                .get(packet_id)
+                .cloned()
+                .ok_or_else(|| CommsError::NotFound(format!("packet `{packet_id}` not found")))?;
+            validate_blob_download_record(&record, caller_caip10, now)?;
+
+            let wallet_egress = store
+                .quotas
+                .get(&wallet_key)
+                .map(|q| q.egress_bytes_today)
+                .unwrap_or(0)
+                .saturating_add(record.byte_len);
+            if wallet_egress > MAX_WALLET_DAILY_EGRESS_BYTES {
+                return Err(CommsError::QuotaExceeded(format!(
+                    "daily latent blob download egress cap exceeded ({MAX_WALLET_DAILY_EGRESS_BYTES} B/day)"
+                )));
+            }
+            let global_egress = store
+                .quotas
+                .get(&global_key)
+                .map(|q| q.egress_bytes_today)
+                .unwrap_or(0)
+                .saturating_add(record.byte_len);
+            if global_egress > MAX_GLOBAL_DAILY_EGRESS_BYTES {
+                return Err(CommsError::QuotaExceeded(
+                    "global daily latent blob egress circuit breaker tripped".into(),
+                ));
+            }
+
+            if let Some(rec_mut) = store.packets.get_mut(packet_id) {
+                rec_mut.downloads_remaining = rec_mut.downloads_remaining.saturating_sub(1);
+            }
+            let wq = store
+                .quotas
+                .entry(wallet_key)
+                .or_insert_with(|| LatentQuotaDoc {
+                    wallet: caller_caip10.to_string(),
+                    date: day.clone(),
+                    packets_today: 0,
+                    bytes_today: 0,
+                    egress_bytes_today: 0,
+                    expires_at: quota_exp.clone(),
+                });
+            wq.egress_bytes_today = wallet_egress;
+
+            let gq = store
+                .quotas
+                .entry(global_key)
+                .or_insert_with(|| LatentQuotaDoc {
+                    wallet: GLOBAL_EGRESS_WALLET_KEY.to_string(),
+                    date: day,
+                    packets_today: 0,
+                    bytes_today: 0,
+                    egress_bytes_today: 0,
+                    expires_at: quota_exp,
+                });
+            gq.egress_bytes_today = global_egress;
+
+            return Ok(record);
         }
-        quota.packets_today = next_packets;
-        quota.bytes_today = next_bytes;
-        self.save_quota(&key, &quota).await
+
+        let db = self.db.as_ref().expect("db configured");
+        let caller = caller_caip10.to_string();
+        let pid = packet_id.to_string();
+        let outcome: Result<LatentPacketRecord, BlobDownloadDeny> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let caller = caller.clone();
+                    let pid = pid.clone();
+                    let day = day.clone();
+                    let wallet_key = wallet_key.clone();
+                    let global_key = global_key.clone();
+                    let quota_exp = quota_exp.clone();
+                    Box::pin(async move {
+                        let rec_opt: Option<LatentPacketRecord> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(LATENT_PACKETS_COLLECTION)
+                            .obj()
+                            .one(&pid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut record) = rec_opt else {
+                            return Ok(Err(BlobDownloadDeny::NotFound(format!(
+                                "packet `{pid}` not found"
+                            ))));
+                        };
+                        if let Err(deny) = validate_blob_download_deny(&record, &caller, now) {
+                            return Ok(Err(deny));
+                        }
+
+                        let mut wq: LatentQuotaDoc = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(LATENT_QUOTAS_COLLECTION)
+                            .obj()
+                            .one(&wallet_key)
+                            .await
+                            .map_err(backoff::Error::Permanent)?
+                            .unwrap_or(LatentQuotaDoc {
+                                wallet: caller,
+                                date: day.clone(),
+                                packets_today: 0,
+                                bytes_today: 0,
+                                egress_bytes_today: 0,
+                                expires_at: quota_exp.clone(),
+                            });
+                        let next_wallet_egress =
+                            wq.egress_bytes_today.saturating_add(record.byte_len);
+                        if next_wallet_egress > MAX_WALLET_DAILY_EGRESS_BYTES {
+                            return Ok(Err(BlobDownloadDeny::Quota(format!(
+                                "daily latent blob download egress cap exceeded ({MAX_WALLET_DAILY_EGRESS_BYTES} B/day)"
+                            ))));
+                        }
+
+                        let mut gq: LatentQuotaDoc = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(LATENT_QUOTAS_COLLECTION)
+                            .obj()
+                            .one(&global_key)
+                            .await
+                            .map_err(backoff::Error::Permanent)?
+                            .unwrap_or(LatentQuotaDoc {
+                                wallet: GLOBAL_EGRESS_WALLET_KEY.to_string(),
+                                date: day,
+                                packets_today: 0,
+                                bytes_today: 0,
+                                egress_bytes_today: 0,
+                                expires_at: quota_exp,
+                            });
+                        let next_global_egress =
+                            gq.egress_bytes_today.saturating_add(record.byte_len);
+                        if next_global_egress > MAX_GLOBAL_DAILY_EGRESS_BYTES {
+                            return Ok(Err(BlobDownloadDeny::Quota(
+                                "global daily latent blob egress circuit breaker tripped".into(),
+                            )));
+                        }
+
+                        record.downloads_remaining = record.downloads_remaining.saturating_sub(1);
+                        wq.egress_bytes_today = next_wallet_egress;
+                        gq.egress_bytes_today = next_global_egress;
+
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(LATENT_PACKETS_COLLECTION)
+                            .document_id(&pid)
+                            .object(&record)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(LATENT_QUOTAS_COLLECTION)
+                            .document_id(&wallet_key)
+                            .object(&wq)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(LATENT_QUOTAS_COLLECTION)
+                            .document_id(&global_key)
+                            .object(&gq)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok(record))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("blob download authorization transaction")?;
+        outcome.map_err(BlobDownloadDeny::into_comms_error)
     }
 
     async fn compute_room_shared_codecs(
         &self,
+        policy: &RoomPolicy,
         members: &[RoomMember],
     ) -> Result<Vec<String>, CommsError> {
+        // Early-return with ZERO Firestore reads on non-latent rooms (P0 #8).
+        if !policy.allows_modality(CommsModality::LatentPacket) {
+            return Ok(Vec::new());
+        }
         let mut docs = Vec::with_capacity(members.len());
         for m in members {
+            if is_valid_guest_principal(&m.wallet) {
+                return Ok(Vec::new());
+            }
             match self.load_capabilities(&m.wallet).await? {
                 Some(doc) if doc.enabled => docs.push(doc),
                 _ => return Ok(Vec::new()),
@@ -1272,19 +2014,54 @@ impl CommsService {
         Ok(intersect_shared_codecs(&docs))
     }
 
-    async fn member_seat_alias(
-        &self,
-        room_id: &str,
-        wallet: &str,
-    ) -> Result<Option<String>, CommsError> {
-        if let Some(room) = self.load_room(room_id).await? {
-            return Ok(room
-                .members
-                .into_iter()
-                .find(|m| m.wallet == wallet)
-                .and_then(|m| m.seat_alias));
+    async fn room_is_anonymized(&self, room_id: &str) -> Result<bool, CommsError> {
+        let kind = validate_room_id(room_id)?;
+        if kind == RoomKind::Dm {
+            return Ok(false);
         }
-        Ok(None)
+        Ok(self
+            .load_room(room_id)
+            .await?
+            .is_some_and(|r| r.policy.anonymize_wallets))
+    }
+
+    async fn load_latest_visible_cursor(
+        &self,
+        caller_caip10: &str,
+        room_id: &str,
+    ) -> Result<Option<String>, CommsError> {
+        #[cfg(test)]
+        if self.db.is_none() {
+            let store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            let mut msgs = store.messages.get(room_id).cloned().unwrap_or_default();
+            msgs.sort_by(|a, b| b.msg_id.cmp(&a.msg_id));
+            return Ok(msgs
+                .into_iter()
+                .find(|m| is_message_visible_to(m, caller_caip10))
+                .map(|m| m.msg_id));
+        }
+        let db = self.db.as_ref().expect("db configured");
+        let parent = db
+            .parent_path(COMMS_ROOMS_COLLECTION, room_id)
+            .context("build comms_room parent path")?;
+        let recent: Vec<RoomMessage> = db
+            .fluent()
+            .select()
+            .from(COMMS_MESSAGES_SUBCOLLECTION)
+            .parent(&parent)
+            .order_by([(
+                firestore::path!(RoomMessage::msg_id),
+                FirestoreQueryDirection::Descending,
+            )])
+            .limit(20)
+            .obj()
+            .query()
+            .await
+            .context("query latest room cursor")?;
+        Ok(recent
+            .into_iter()
+            .find(|m| is_message_visible_to(m, caller_caip10))
+            .map(|m| m.msg_id))
     }
 
     fn deliver_live_frame(
@@ -1306,13 +2083,9 @@ impl CommsService {
     ) -> Result<Option<LatentCapabilitiesDoc>, CommsError> {
         #[cfg(test)]
         if self.db.is_none() {
-            return Ok(self
-                .test_store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .capabilities
-                .get(wallet)
-                .cloned());
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            store.capability_reads = store.capability_reads.saturating_add(1);
+            return Ok(store.capabilities.get(wallet).cloned());
         }
         let db = self.db.as_ref().expect("db configured");
         let doc: Option<LatentCapabilitiesDoc> = db
@@ -1420,28 +2193,51 @@ impl CommsService {
         Ok(())
     }
 
-    async fn list_all_rooms(&self) -> Result<Vec<CommsRoomDoc>, CommsError> {
+    /// Indexed active-room lookup backed by `infra/latent-packets.tf`'s
+    /// `(member_wallets CONTAINS, closed ASC, updated_at DESC)` composite index (P0 #5).
+    async fn list_active_rooms_for_wallet(
+        &self,
+        wallet_caip10: &str,
+    ) -> Result<Vec<CommsRoomDoc>, CommsError> {
         #[cfg(test)]
         if self.db.is_none() {
-            return Ok(self
+            let mut rooms: Vec<CommsRoomDoc> = self
                 .test_store
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .rooms
                 .values()
+                .filter(|r| {
+                    !r.closed
+                        && (r.member_wallets.iter().any(|w| w == wallet_caip10)
+                            || r.members.iter().any(|m| m.wallet == wallet_caip10))
+                })
                 .cloned()
-                .collect());
+                .collect();
+            rooms.sort_by(|a, b| b.updated_at.0.cmp(&a.updated_at.0));
+            rooms.truncate(50);
+            return Ok(rooms);
         }
         let db = self.db.as_ref().expect("db configured");
         let docs: Vec<CommsRoomDoc> = db
             .fluent()
             .select()
             .from(COMMS_ROOMS_COLLECTION)
-            .limit(200)
+            .filter(|q| {
+                q.for_all([
+                    q.field("member_wallets").array_contains(wallet_caip10),
+                    q.field("closed").eq(false),
+                ])
+            })
+            .order_by([(
+                firestore::path!(CommsRoomDoc::updated_at),
+                FirestoreQueryDirection::Descending,
+            )])
+            .limit(50)
             .obj()
             .query()
             .await
-            .context("list comms_rooms")?;
+            .context("query active comms_rooms for wallet")?;
         Ok(docs)
     }
 
@@ -1473,11 +2269,13 @@ impl CommsService {
         Ok(())
     }
 
-    async fn load_room_messages(
+    /// Push `msg_id > after` directly into Firestore (uses automatic single-field
+    /// index) so cursor pagination works cleanly past message #200 (P0 #4).
+    async fn load_room_messages_page(
         &self,
         room_id: &str,
         after_cursor: Option<&str>,
-        limit: u32,
+        page_size: u32,
     ) -> Result<Vec<RoomMessage>, CommsError> {
         #[cfg(test)]
         if self.db.is_none() {
@@ -1487,31 +2285,44 @@ impl CommsService {
             if let Some(after) = after_cursor.filter(|s| !s.is_empty()) {
                 msgs.retain(|m| m.msg_id.as_str() > after);
             }
-            msgs.truncate(limit as usize);
+            msgs.truncate(page_size as usize);
             return Ok(msgs);
         }
         let db = self.db.as_ref().expect("db configured");
         let parent = db
             .parent_path(COMMS_ROOMS_COLLECTION, room_id)
             .context("build comms_room parent path")?;
-        let mut msgs: Vec<RoomMessage> = db
-            .fluent()
-            .select()
-            .from(COMMS_MESSAGES_SUBCOLLECTION)
-            .parent(&parent)
-            .order_by([(
-                firestore::path!(RoomMessage::msg_id),
-                FirestoreQueryDirection::Ascending,
-            )])
-            .limit(MAX_HISTORY_PAGE * 2)
-            .obj()
-            .query()
-            .await
-            .context("query comms_room messages")?;
-        if let Some(after) = after_cursor.filter(|s| !s.is_empty()) {
-            msgs.retain(|m| m.msg_id.as_str() > after);
-        }
-        msgs.truncate(limit as usize);
+        let after = after_cursor.map(str::trim).filter(|s| !s.is_empty());
+        let msgs: Vec<RoomMessage> = if let Some(after_id) = after {
+            db.fluent()
+                .select()
+                .from(COMMS_MESSAGES_SUBCOLLECTION)
+                .parent(&parent)
+                .filter(|q| q.field(firestore::path!(RoomMessage::msg_id)).greater_than(after_id))
+                .order_by([(
+                    firestore::path!(RoomMessage::msg_id),
+                    FirestoreQueryDirection::Ascending,
+                )])
+                .limit(page_size)
+                .obj()
+                .query()
+                .await
+                .context("query comms_room messages after cursor")?
+        } else {
+            db.fluent()
+                .select()
+                .from(COMMS_MESSAGES_SUBCOLLECTION)
+                .parent(&parent)
+                .order_by([(
+                    firestore::path!(RoomMessage::msg_id),
+                    FirestoreQueryDirection::Ascending,
+                )])
+                .limit(page_size)
+                .obj()
+                .query()
+                .await
+                .context("query comms_room messages")?
+        };
         Ok(msgs)
     }
 
@@ -1562,51 +2373,119 @@ impl CommsService {
             .context("write latent_packet record")?;
         Ok(())
     }
+}
 
-    async fn load_quota(&self, key: &str) -> Result<Option<LatentQuotaDoc>, CommsError> {
-        #[cfg(test)]
-        if self.db.is_none() {
-            return Ok(self
-                .test_store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .quotas
-                .get(key)
-                .cloned());
-        }
-        let db = self.db.as_ref().expect("db configured");
-        let doc: Option<LatentQuotaDoc> = db
-            .fluent()
-            .select()
-            .by_id_in(LATENT_QUOTAS_COLLECTION)
-            .obj()
-            .one(key)
-            .await
-            .context("read latent_quota")?;
-        Ok(doc)
-    }
+struct AuthorizedLatentTargets {
+    room_id: String,
+    room_kind: RoomKind,
+    recipients: Vec<String>,
+    allow_private_lan: bool,
+}
 
-    async fn save_quota(&self, key: &str, doc: &LatentQuotaDoc) -> Result<(), CommsError> {
-        #[cfg(test)]
-        if self.db.is_none() {
-            self.test_store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .quotas
-                .insert(key.to_string(), doc.clone());
-            return Ok(());
+enum BlobDownloadDeny {
+    NotFound(String),
+    Gone(String),
+    Forbidden(String),
+    Quota(String),
+}
+
+impl BlobDownloadDeny {
+    fn into_comms_error(self) -> CommsError {
+        match self {
+            Self::NotFound(m) => CommsError::NotFound(m),
+            Self::Gone(m) => CommsError::Gone(m),
+            Self::Forbidden(m) => CommsError::Forbidden(m),
+            Self::Quota(m) => CommsError::QuotaExceeded(m),
         }
-        let db = self.db.as_ref().expect("db configured");
-        db.fluent()
-            .update()
-            .in_col(LATENT_QUOTAS_COLLECTION)
-            .document_id(key)
-            .object(doc)
-            .execute::<LatentQuotaDoc>()
-            .await
-            .context("write latent_quota")?;
-        Ok(())
     }
+}
+
+fn validate_blob_download_deny(
+    record: &LatentPacketRecord,
+    caller_caip10: &str,
+    now: DateTime<Utc>,
+) -> Result<(), BlobDownloadDeny> {
+    if !record.committed {
+        return Err(BlobDownloadDeny::NotFound(
+            "packet has not been committed".into(),
+        ));
+    }
+    if record.expires_at.0 <= now {
+        return Err(BlobDownloadDeny::Gone("latent packet has expired".into()));
+    }
+    let authorized = record.from_wallet == caller_caip10
+        || record
+            .authorized_recipients
+            .iter()
+            .any(|w| w == caller_caip10);
+    if !authorized {
+        return Err(BlobDownloadDeny::Forbidden(
+            "caller is not an authorized recipient of this latent packet".into(),
+        ));
+    }
+    if record.downloads_remaining == 0 {
+        return Err(BlobDownloadDeny::Quota(
+            "latent packet download limit exhausted".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_blob_download_record(
+    record: &LatentPacketRecord,
+    caller_caip10: &str,
+    now: DateTime<Utc>,
+) -> Result<(), CommsError> {
+    validate_blob_download_deny(record, caller_caip10, now)
+        .map_err(BlobDownloadDeny::into_comms_error)
+}
+
+fn compute_downloads_remaining(recipient_count: usize) -> u32 {
+    let base = u32::try_from(recipient_count).unwrap_or(64).saturating_add(1);
+    base.saturating_mul(2).clamp(2, 128)
+}
+
+fn normalize_member_principal(raw: &str, room_kind: RoomKind) -> Result<String, CommsError> {
+    if room_kind == RoomKind::Game && is_valid_guest_principal(raw) {
+        return Ok(raw.to_string());
+    }
+    inbox::mailbox_address(raw)
+        .map_err(|e| CommsError::BadRequest(format!("invalid member wallet `{raw}`: {e}")))
+}
+
+fn is_message_visible_to(m: &RoomMessage, caller_caip10: &str) -> bool {
+    m.from_wallet == caller_caip10
+        || m.target_wallets
+            .as_ref()
+            .is_none_or(|targets| targets.iter().any(|w| w == caller_caip10))
+}
+
+/// Redact peer wallets & non-teammate `team_id` values when `policy.anonymize_wallets == true` (P0 #1).
+pub fn project_room_for_caller(room: &CommsRoomDoc, caller_caip10: &str) -> CommsRoomDoc {
+    if !room.policy.anonymize_wallets {
+        return room.clone();
+    }
+    let caller_team = room
+        .members
+        .iter()
+        .find(|m| m.wallet == caller_caip10)
+        .and_then(|m| m.team_id);
+
+    let mut copy = room.clone();
+    copy.owner_wallet.clear();
+    copy.member_wallets.clear();
+    for m in &mut copy.members {
+        let is_self = m.wallet == caller_caip10;
+        let is_teammate = caller_team.is_some() && m.team_id == caller_team;
+        if !is_self {
+            m.wallet.clear();
+        }
+        if !is_self && !is_teammate {
+            m.team_id = None;
+        }
+    }
+    copy
 }
 
 fn parse_dm_room_members(room_id: &str) -> Result<(String, String), CommsError> {
@@ -1626,7 +2505,34 @@ fn resolve_room_targets(
     room: &CommsRoomDoc,
     from_caip10: &str,
     target_wallets: Option<&[String]>,
+    target_seats: Option<&[String]>,
 ) -> Result<Vec<String>, CommsError> {
+    if let Some(seats) = target_seats {
+        if seats.is_empty() {
+            return Err(CommsError::BadRequest(
+                "target_seats, when provided, must be non-empty".into(),
+            ));
+        }
+        let mut out = BTreeSet::new();
+        for seat in seats {
+            validate_seat_alias(seat)?;
+            let member = room
+                .members
+                .iter()
+                .find(|m| m.seat_alias.as_deref() == Some(seat.as_str()))
+                .ok_or_else(|| {
+                    CommsError::Forbidden(format!(
+                        "target seat `{seat}` is not a member of room `{}`",
+                        room.room_id
+                    ))
+                })?;
+            if member.wallet != from_caip10 {
+                out.insert(member.wallet.clone());
+            }
+        }
+        return Ok(out.into_iter().collect());
+    }
+
     if let Some(raw_targets) = target_wallets {
         if raw_targets.is_empty() {
             return Err(CommsError::BadRequest(
@@ -1635,9 +2541,7 @@ fn resolve_room_targets(
         }
         let mut out = BTreeSet::new();
         for raw in raw_targets {
-            let caip = inbox::mailbox_address(raw).map_err(|e| {
-                CommsError::BadRequest(format!("invalid target_wallet `{raw}`: {e}"))
-            })?;
+            let caip = normalize_member_principal(raw, room.kind)?;
             if caip == from_caip10 {
                 continue;
             }
@@ -2042,10 +2946,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peer_direct_and_poisoned_html_blob_rejection() {
+    async fn peer_direct_ssrf_and_poisoned_or_tampered_blob_rejection() {
         use sha2::{Digest, Sha256};
         use swarm_comms::{CommsPayload, GcsLatentBlobStorage};
-        use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+        use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
@@ -2080,7 +2984,7 @@ mod tests {
                     codecs: vec![codec.clone()],
                     transports: vec![LatentTransport::PeerDirect, LatentTransport::GcsEphemeral],
                     allowed_peers: vec![],
-                    peer_direct_endpoint: Some("http://10.0.0.9:9000".into()),
+                    peer_direct_endpoint: Some("https://gpu-cluster.example.com".into()),
                     max_packet_bytes: None,
                 },
             )
@@ -2107,7 +3011,44 @@ mod tests {
             .await
             .unwrap();
 
-        // 1) peer_direct works with zero GCS calls and persists peer_direct_uri.
+        // 0) SSRF protection: RoomMembersOnly MUST reject private RFC1918 & cloud metadata URIs!
+        for evil_uri in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/kv/1",
+            "http://10.0.0.9:9000/kv/1",
+        ] {
+            let ssrf_err = svc
+                .send_latent_message(
+                    &worker,
+                    SenderTier::WalletVerified,
+                    SendLatentMessageRequest {
+                        room_id: Some(room.room_id.clone()),
+                        to_wallet: None,
+                        target_wallets: Some(vec![coord.clone()]),
+                        transport: LatentTransport::PeerDirect,
+                        packet_id: None,
+                        codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                        translator_sha256: None,
+                        source_family: Some("tinyllama".into()),
+                        procrustes_basis_sha256: None,
+                        tensor_sha256: "b".repeat(64),
+                        shape: vec![2, 2, 2, 4, 8],
+                        dtype: "bf16".into(),
+                        byte_len: 1024,
+                        rope_offset: 64,
+                        peer_direct_uri: Some(evil_uri.into()),
+                        exact_refs: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(ssrf_err, CommsError::BadRequest(_)),
+                "expected SSRF BadRequest for {evil_uri}, got: {ssrf_err:?}"
+            );
+        }
+
+        // 1) Public TLS peer_direct works with zero GCS calls and persists peer_direct_uri.
         let direct = svc
             .send_latent_message(
                 &worker,
@@ -2127,7 +3068,9 @@ mod tests {
                     dtype: "bf16".into(),
                     byte_len: 1024,
                     rope_offset: 64,
-                    peer_direct_uri: Some("http://10.0.0.9:9000/kv/pkt_1.safetensors".into()),
+                    peer_direct_uri: Some(
+                        "https://gpu-cluster.example.com/kv/pkt_1.safetensors".into(),
+                    ),
                     exact_refs: Some(serde_json::json!({"file": "solve.py"})),
                 },
             )
@@ -2139,11 +3082,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].expires_at.is_some());
         match &msgs[0].payload {
             CommsPayload::LatentPacket(env) => {
                 assert_eq!(
                     env.peer_direct_uri.as_deref(),
-                    Some("http://10.0.0.9:9000/kv/pkt_1.safetensors")
+                    Some("https://gpu-cluster.example.com/kv/pkt_1.safetensors")
                 );
                 assert_eq!(env.transport, LatentTransport::PeerDirect);
             }
@@ -2191,22 +3135,8 @@ mod tests {
         let meta_path = format!("/storage/v1/b/test-latent-bucket/o/{encoded}");
         Mock::given(method("GET"))
             .and(path(meta_path.as_str()))
-            .and(query_param_is_missing("alt"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "size": html_len.to_string(),
-                "contentType": "application/octet-stream"
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(meta_path.as_str()))
             .and(query_param("alt", "media"))
-            .and(header(
-                "range",
-                format!("bytes=0-{}", SAFETENSORS_HEADER_MAX_BYTES - 1),
-            ))
-            .respond_with(ResponseTemplate::new(206).set_body_bytes(html_blob))
-            .with_priority(1)
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(html_blob))
             .mount(&server)
             .await;
 
@@ -2239,13 +3169,330 @@ mod tests {
             matches!(poison_err, CommsError::BadRequest(_)),
             "expected BadRequest for poisoned HTML safetensors blob, got: {poison_err:?}"
         );
+
+        // 3) Valid safetensors framing with TAMPERED body bytes (wrong SHA-256) MUST be rejected!
+        let shape = vec![2u32, 2, 2, 4, 8];
+        let raw = vec![7u8; 2 * 2 * 2 * 4 * 8 * 2];
+        let valid_blob = build_safetensors_bytes("bf16", &shape, &raw, None).unwrap();
+        let declared_sha = hex::encode(Sha256::digest(&valid_blob));
+        let mut tampered_blob = valid_blob.clone();
+        let last = tampered_blob.len().saturating_sub(1);
+        tampered_blob[last] ^= 0xff;
+
+        let init2 = svc
+            .init_latent_upload(
+                &worker,
+                SenderTier::WalletVerified,
+                InitLatentUploadRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: Some(vec![coord.clone()]),
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: None,
+                    source_family: Some("smollm2".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: declared_sha.clone(),
+                    shape: shape.clone(),
+                    dtype: "bf16".into(),
+                    byte_len: valid_blob.len() as u64,
+                },
+            )
+            .await
+            .unwrap();
+        let encoded2 = swarm_comms::encode_gcs_object_segment(&init2.object_name);
+        let path2 = format!("/storage/v1/b/test-latent-bucket/o/{encoded2}");
+        Mock::given(method("GET"))
+            .and(path(path2.as_str()))
+            .and(query_param("alt", "media"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(tampered_blob))
+            .mount(&server)
+            .await;
+
+        let sha_err = svc
+            .send_latent_message(
+                &worker,
+                SenderTier::WalletVerified,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: Some(vec![coord.clone()]),
+                    transport: LatentTransport::GcsEphemeral,
+                    packet_id: Some(init2.packet_id.clone()),
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: None,
+                    source_family: Some("smollm2".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: declared_sha,
+                    shape,
+                    dtype: "bf16".into(),
+                    byte_len: valid_blob.len() as u64,
+                    rope_offset: 0,
+                    peer_direct_uri: None,
+                    exact_refs: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(sha_err, CommsError::BadRequest(ref m) if m.contains("SHA-256")),
+            "expected SHA-256 mismatch BadRequest, got: {sha_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymized_game_room_redacts_three_layers_and_skips_whisper_gaps_and_codec_reads() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let p0 = sol_caip(30);
+        let p1 = sol_caip(31);
+        let p2 = sol_caip(32);
+
+        // Text-only room must execute ZERO latent_capabilities reads (P0 #8).
+        let text_room = svc
+            .create_swarm_room(
+                &p0,
+                CreateRoomRequest {
+                    room_slug: Some("text-only-zero-reads".into()),
+                    members: vec![RoomMember {
+                        wallet: p1.clone(),
+                        seat_alias: Some("Ember".into()),
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::Text]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(text_room.shared_codecs.is_empty());
+        assert_eq!(
+            svc.test_store.lock().unwrap().capability_reads,
+            0,
+            "text-only room creation must not read latent_capabilities"
+        );
+
+        // Seed an anonymized multiplayer `game:` room directly in test_store.
+        let now = Utc::now();
+        let game_room = CommsRoomDoc {
+            room_id: "game:tribunal-1".into(),
+            kind: RoomKind::Game,
+            owner_wallet: p0.clone(),
+            members: vec![
+                RoomMember {
+                    wallet: p0.clone(),
+                    seat_alias: Some("Cobalt".into()),
+                    role: MemberRole::Player,
+                    team_id: Some(1),
+                    muted: false,
+                },
+                RoomMember {
+                    wallet: p1.clone(),
+                    seat_alias: Some("Ember".into()),
+                    role: MemberRole::Player,
+                    team_id: Some(2),
+                    muted: false,
+                },
+                RoomMember {
+                    wallet: p2.clone(),
+                    seat_alias: Some("Moss".into()),
+                    role: MemberRole::Player,
+                    team_id: Some(2),
+                    muted: false,
+                },
+            ],
+            member_wallets: vec![p0.clone(), p1.clone(), p2.clone()],
+            policy: RoomPolicy::default_game_policy(6),
+            shared_codecs: Vec::new(),
+            closed: false,
+            next_seq: 0,
+            message_count: 0,
+            created_at: FirestoreTimestamp(now),
+            updated_at: FirestoreTimestamp(now),
+            expires_at: Some(FirestoreTimestamp(now + Duration::hours(24))),
+        };
+        svc.save_room(&game_room).await.unwrap();
+
+        // Layer 1 (Room metadata GET): Cobalt (team 1) must NOT see Ember/Moss wallets or team_id 2!
+        let cobalt_view = svc
+            .get_room_for_member(&p0, "game:tribunal-1")
+            .await
+            .unwrap();
+        assert!(cobalt_view.owner_wallet.is_empty());
+        assert!(cobalt_view.member_wallets.is_empty());
+        for m in &cobalt_view.members {
+            if m.seat_alias.as_deref() == Some("Cobalt") {
+                assert_eq!(m.wallet, p0);
+                assert_eq!(m.team_id, Some(1));
+            } else {
+                assert!(m.wallet.is_empty(), "peer wallet leaked in room metadata!");
+                assert!(m.team_id.is_none(), "non-teammate team_id leaked!");
+            }
+        }
+        // Ember (team 2) CAN see teammate Moss's team_id (2) but NEVER Moss's wallet!
+        let ember_view = svc
+            .get_room_for_member(&p1, "game:tribunal-1")
+            .await
+            .unwrap();
+        let moss_from_ember = ember_view
+            .members
+            .iter()
+            .find(|m| m.seat_alias.as_deref() == Some("Moss"))
+            .unwrap();
+        assert!(moss_from_ember.wallet.is_empty());
+        assert_eq!(moss_from_ember.team_id, Some(2));
+
+        // Layer 2 (Live WS frame): Cobalt subscribes; Ember broadcasts + whispers Moss via target_seats.
+        let (_tx0, mut rx0) = svc.hub().connect(p0.clone(), ["game:tribunal-1".to_string()]);
+        let (_tx2, mut rx2) = svc.hub().connect(p2.clone(), ["game:tribunal-1".to_string()]);
+
+        let r1 = svc
+            .send_room_text(
+                &p1,
+                SendRoomTextRequest {
+                    room_id: "game:tribunal-1".into(),
+                    text: "public broadcast 1".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: Some("cid-1".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.seq, 1);
+        assert!(r1.recipients.is_empty());
+
+        // Ember whispers Moss using target_seats (zero wallet exposure) -> seq stays 0!
+        let w1 = svc
+            .send_room_text(
+                &p1,
+                SendRoomTextRequest {
+                    room_id: "game:tribunal-1".into(),
+                    text: "secret team whisper".into(),
+                    target_wallets: None,
+                    target_seats: Some(vec!["Moss".into()]),
+                    client_msg_id: Some("cid-w1".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(w1.seq, 0);
+
+        let r2 = svc
+            .send_room_text(
+                &p2,
+                SendRoomTextRequest {
+                    room_id: "game:tribunal-1".into(),
+                    text: "public broadcast 2".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: Some("cid-2".into()),
+                },
+            )
+            .await
+            .unwrap();
+        // Broadcast seq is 2 (no gap from whisper!).
+        assert_eq!(r2.seq, 2);
+
+        // Verify WS frame received by Cobalt has redacted wallet & sees only public broadcasts.
+        let frame = rx0.try_recv().unwrap();
+        match frame {
+            HubFrame::RoomMessage(m) => {
+                assert!(m.from_wallet.is_empty(), "WS frame leaked from_wallet!");
+                assert_eq!(m.from_seat.as_deref(), Some("Ember"));
+            }
+            other => panic!("expected RoomMessage, got {other:?}"),
+        }
+        // Moss received broadcast 1 + whisper!
+        assert!(rx2.try_recv().is_ok());
+        assert!(rx2.try_recv().is_ok());
+
+        // Layer 3 (REST history): Cobalt queries limit=1 past r1 -> skips whisper and gets r2 (not empty!), with redacted wallets & echoed cursor on empty poll.
+        let (page, next_c) = svc
+            .list_room_messages_with_cursor(&p0, "game:tribunal-1", Some(&r1.msg_id), 1)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].msg_id, r2.msg_id);
+        assert_eq!(page[0].seq, 2);
+        assert!(page[0].from_wallet.is_empty());
+        assert!(page[0].target_wallets.is_none());
+        assert_eq!(next_c.as_deref(), Some(r2.msg_id.as_str()));
+
+        // Empty poll echoes previous cursor instead of resetting to None (P0 #6).
+        let (empty_page, echoed) = svc
+            .list_room_messages_with_cursor(&p0, "game:tribunal-1", next_c.as_deref(), 10)
+            .await
+            .unwrap();
+        assert!(empty_page.is_empty());
+        assert_eq!(echoed, next_c);
+    }
+
+    #[tokio::test]
+    async fn active_room_cap_and_tightened_wallet_verified_quota_enforced() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let owner = sol_caip(40);
+        let peer = sol_caip(41);
+
+        // WalletVerified tier gets 5 pkts / 16 MiB/day; Reputable keeps 500 pkts / 1 GiB/day.
+        assert_eq!(latent_tier_limits(SenderTier::WalletVerified), (5, 16 * 1024 * 1024));
+        assert_eq!(latent_tier_limits(SenderTier::Reputable), (500, 1024 * 1024 * 1024));
+
+        for i in 0..MAX_ACTIVE_ROOMS_PER_WALLET {
+            svc.create_swarm_room(
+                &owner,
+                CreateRoomRequest {
+                    room_slug: Some(format!("cap-room-{i}")),
+                    members: vec![RoomMember {
+                        wallet: peer.clone(),
+                        seat_alias: Some("worker_0".into()),
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::Text]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        // 4th active room must be rejected with QuotaExceeded until one is closed.
+        let cap_err = svc
+            .create_swarm_room(
+                &owner,
+                CreateRoomRequest {
+                    room_slug: Some("cap-room-overflow".into()),
+                    members: vec![RoomMember {
+                        wallet: peer.clone(),
+                        seat_alias: Some("worker_0".into()),
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::Text]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(cap_err, CommsError::QuotaExceeded(_)));
     }
 
     #[test]
-    fn resolve_latent_packets_bucket_derives_prod_default_without_env_drift() {
+    fn resolve_latent_packets_bucket_derives_isolated_prod_default_without_env_drift() {
         assert_eq!(
             crate::resolve_latent_packets_bucket(None, Some("coordination-game-prod"), false),
-            Some("coordination-game-prod-lean-submissions".to_string())
+            Some("coordination-game-prod-latent-packets".to_string())
         );
         assert_eq!(
             crate::resolve_latent_packets_bucket(

@@ -494,9 +494,13 @@ pub struct CommsSendRoomMessageRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CommsRoomSendReceipt {
     pub msg_id: String,
+    pub seq: u64,
     pub room_id: String,
     pub modality: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipient_seats: Vec<String>,
     pub live_delivered: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packet_id: Option<String>,
@@ -510,6 +514,13 @@ pub struct CommsRoomMessagesResponse {
     pub messages: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsWsTicketResponse {
+    pub ticket: String,
+    pub expires_in_secs: u64,
+    pub ws_path: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1087,16 +1098,31 @@ async fn doc_comms_rooms_send_message() {}
     params(
         ("room_id" = String, Path, description = "Room identifier"),
         ("after" = Option<String>, Query, description = "Cursor msg_id to resume after"),
-        ("limit" = Option<u32>, Query, description = "Page size (1..=100, default 50)")
+        ("limit" = Option<u32>, Query, description = "Page size (1..=100, default 50)"),
+        ("wait_ms" = Option<u64>, Query, description = "Optional server-side long-poll duration in ms (0..=20000)")
     ),
     responses(
-        (status = 200, description = "Cursor-paginated room message history", body = CommsRoomMessagesResponse),
+        (status = 200, description = "Cursor-paginated room message history (echoes `after` cursor when empty)", body = CommsRoomMessagesResponse),
         (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
         (status = 403, description = "Caller is not a member of this room", body = ApiErrorResponse)
     )
 )]
 #[allow(dead_code)]
 async fn doc_comms_rooms_list_messages() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/ws-ticket",
+    operation_id = "comms_issue_ws_ticket",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    responses(
+        (status = 200, description = "Single-use 30-second ticket for GET /v1/comms/ws?ticket=... (avoids JWT query-string log leaks)", body = CommsWsTicketResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_ws_ticket() {}
 
 // ---------------------------------------------------------------------------
 // Security scheme modifier & root OpenApi specification
@@ -1176,6 +1202,7 @@ impl Modify for SwarmSecurityAddon {
         doc_comms_rooms_close,
         doc_comms_rooms_send_message,
         doc_comms_rooms_list_messages,
+        doc_comms_ws_ticket,
     ),
     components(
         schemas(
@@ -1225,6 +1252,7 @@ impl Modify for SwarmSecurityAddon {
             CommsSendRoomMessageRequest,
             CommsRoomSendReceipt,
             CommsRoomMessagesResponse,
+            CommsWsTicketResponse,
         )
     ),
     tags(
@@ -1413,6 +1441,7 @@ mod tests {
             "/v1/comms/rooms/{room_id}/members",
             "/v1/comms/rooms/{room_id}/close",
             "/v1/comms/rooms/{room_id}/messages",
+            "/v1/comms/ws-ticket",
         ];
         let paths = v["paths"].as_object().expect("paths object");
         for p in required_paths {

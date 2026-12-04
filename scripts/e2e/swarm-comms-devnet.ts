@@ -124,7 +124,7 @@ async function main() {
       codecs: [codec],
       transports: ["gcs_ephemeral", "peer_direct"],
       allowed_peers: [coordinator.wallet],
-      peer_direct_endpoint: "http://127.0.0.1:19999",
+      peer_direct_endpoint: "https://gpu-cluster.example.com",
     });
     assert(doc.enabled === true, `${agent.label} capabilities enabled`);
   }
@@ -178,9 +178,21 @@ async function main() {
     } (shared_codecs=${room.shared_codecs.join(",")})`
   );
 
-  // 4. Open real-time WebSocket on /v1/comms/ws for coordinator
-  const wsUrl = coordinator.comms.buildWsUrl(coordinator.jwt, room.room_id);
+  // 4. Verify legacy ?token=<jwt> query string is rejected, then mint single-use WS ticket & connect
+  const legacyRes = await fetch(
+    `${COMMS_BASE_URL}/v1/comms/ws?token=${encodeURIComponent(coordinator.jwt)}`
+  );
+  assert(
+    legacyRes.status === 400,
+    `expected 400 rejecting ?token=<jwt>, got ${legacyRes.status}`
+  );
+
+  const wsUrl = await coordinator.comms.connectWsUrl(room.room_id);
   const ws = new WebSocket(wsUrl);
+  const subscribedPromise = waitForWsFrame(
+    ws,
+    (m) => m.type === "subscribed" && m.room_id === room.room_id
+  );
   await new Promise<void>((resolve, reject) => {
     ws.addEventListener("open", () => resolve(), { once: true });
     ws.addEventListener(
@@ -191,6 +203,7 @@ async function main() {
       }
     );
   });
+  await subscribedPromise;
 
   // Send text message & measure live push latency
   const tText0 = performance.now();
@@ -306,7 +319,34 @@ async function main() {
     `[5/9] 1.8 MiB (.safetensors ${safetensorsBlob.byteLength} B) GCS roundtrip PASSED (upload=${uploadMs}ms, validate+WS=${latentPushMs}ms, download+verify=${dlMs}ms)`
   );
 
-  // 6. peer_direct fast path (zero GCS roundtrip)
+  // 6. peer_direct fast path (zero GCS roundtrip) + SSRF guard check
+  for (const evilUri of [
+    "http://169.254.169.254/latest/meta-data/",
+    "http://127.0.0.1:19999/kv/evil.safetensors",
+  ]) {
+    let ssrfStatus = 0;
+    try {
+      await worker1.comms.sendLatentPacket(room.room_id, {
+        transport: "peer_direct",
+        target_wallets: [coordinator.wallet],
+        codec_id: codec.codec_id,
+        source_family: "olmo-2",
+        tensor_sha256: blobSha256,
+        shape: kvShape,
+        dtype: "bf16",
+        byte_len: safetensorsBlob.byteLength,
+        rope_offset: 64,
+        peer_direct_uri: evilUri,
+      });
+    } catch (err) {
+      ssrfStatus = (err as { status?: number }).status ?? -1;
+    }
+    assert(
+      ssrfStatus === 400,
+      `expected 400 SSRF rejection for ${evilUri}, got ${ssrfStatus}`
+    );
+  }
+
   const peerFramePromise = waitForWsFrame(
     ws,
     (m) =>
@@ -323,13 +363,13 @@ async function main() {
     dtype: "bf16",
     byte_len: safetensorsBlob.byteLength,
     rope_offset: 64,
-    peer_direct_uri: "http://127.0.0.1:19999/kv/worker1.safetensors",
+    peer_direct_uri: "https://gpu-cluster.example.com/kv/worker1.safetensors",
     exact_refs: { file: "src/alt.py" },
   });
   await peerFramePromise;
   assert(!peerReceipt.blob_path, "peer_direct must not allocate GCS blob_path");
   console.log(
-    "[6/9] peer_direct fast path delivered cleanly over /v1/comms/ws"
+    "[6/9] peer_direct fast path delivered over /v1/comms/ws (SSRF metadata/loopback blocked 400)"
   );
 
   // 7. Negative security gate: Outsider blocked from blob & room with 403
@@ -368,7 +408,7 @@ async function main() {
       shape: kvShape,
       dtype: "bf16",
       byte_len: safetensorsBlob.byteLength,
-      peer_direct_uri: "http://127.0.0.1:19999/evil.safetensors",
+      peer_direct_uri: "https://evil.example.com/evil.safetensors",
     });
   } catch (err) {
     coldDmStatus = (err as { status?: number }).status ?? -1;
@@ -395,7 +435,7 @@ async function main() {
     dtype: "bf16",
     byte_len: htmlBytes.byteLength,
   });
-  // Bypass client validation intentionally to test server-side GCS Range safetensors check!
+  // Bypass client validation intentionally to test server-side streaming SHA-256 + safetensors check!
   const rawPut = await fetch(poisonInit.upload_url, {
     method: "PUT",
     headers: {
@@ -429,7 +469,7 @@ async function main() {
     "[8/9] Poisoned HTML smuggling rejected fail-closed by server safetensors validator (400)"
   );
 
-  // 9. History cursor & room close
+  // 9. History cursor, empty-poll cursor echo, and room close
   const history = await coordinator.comms.listRoomMessages(room.room_id, {
     limit: 10,
   });
@@ -437,11 +477,21 @@ async function main() {
     history.messages.length === 3,
     `expected 3 persisted messages, got ${history.messages.length}`
   );
+  assert(Boolean(history.next_cursor), "expected non-null next_cursor");
+  const emptyFollowUp = await coordinator.comms.listRoomMessages(room.room_id, {
+    after: history.next_cursor!,
+    limit: 10,
+  });
+  assert(emptyFollowUp.messages.length === 0, "expected 0 new messages");
+  assert(
+    emptyFollowUp.next_cursor === history.next_cursor,
+    `expected empty poll to echo cursor ${history.next_cursor}, got ${emptyFollowUp.next_cursor}`
+  );
   const closed = await coordinator.comms.closeRoom(room.room_id);
   assert(closed.closed === true, "expected room.closed === true");
   ws.close();
   console.log(
-    "[9/9] Persisted history verified (3 msgs) and room closed cleanly"
+    "[9/9] Persisted history (3 msgs), echoed empty-poll cursor, and room close verified"
   );
   console.log("=== ALL LAYER 1 LIVE E2E CHECKS PASSED ===");
 }

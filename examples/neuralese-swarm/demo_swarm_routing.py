@@ -336,12 +336,15 @@ def run_same_family_swarm(
             "dtypes": ["bf16"],
             "rope_mode": "post_rope_aligned",
         }
+        all_wallets = [coord_id.wallet, *[w.wallet for w in worker_ids]]
+        policy = "allowlist_only" if transport == "peer_direct" else "room_members_only"
         for c in [coord_client, *worker_clients]:
             c.set_latent_capabilities(
                 codecs=[codec_spec],
                 transports=["gcs_ephemeral", "peer_direct"],
-                accept_policy="room_members_only",
+                accept_policy=policy,
                 peer_direct_endpoint=peer_server.base_url if peer_server else None,
+                allowed_peers=all_wallets if policy == "allowlist_only" else [],
             )
 
         room_slug = f"neuralese-m4-{int(time.time())}"
