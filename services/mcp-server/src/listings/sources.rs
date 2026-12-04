@@ -226,6 +226,7 @@ fn shillbot_platform_label(platform: i64) -> &'static str {
         5 => "game-play",
         9 => "website",
         10 => "lean-proof",
+        11 => "onchain-action",
         _ => "other",
     }
 }
@@ -240,6 +241,7 @@ fn shillbot_platform_action(platform: i64) -> &'static str {
         5 => "Play a round of coordination.game.",
         9 => "Place a swarm.tips footer backlink on a site you control.",
         10 => "Submit a Lean 4 proof or counterexample.",
+        11 => "Complete a verifiable on-chain action.",
         _ => "Complete a shillbot task.",
     }
 }
@@ -275,21 +277,24 @@ fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    // Description: combine voice + cta + platform so the swarm.tips card has
-    // enough context for an agent to decide whether to pursue. The gasless note
-    // sits right after the action verb (never past the 500-char truncation
-    // below) so a $0 wallet knows it can take this task — onboard vouches it and
-    // fronts rent, then claim/submit are sponsor-paid.
+    // Description: combine action + accurate M2 Open-Competition vs claim-first
+    // guidance + voice/CTA so agents never bounce off upfront /claim or /onboard
+    // 400s. Full compound task_id is preserved in `source_id`.
     let action = shillbot_platform_action(platform_int);
-    let description = format!(
-        "{action} No SOL needed — start gaslessly via shillbot_onboard. {voice} CTA: {cta} [task:{short_id}]"
-    )
-    .chars()
-    .take(500)
-    .collect::<String>();
+    let flow_note = if matches!(platform_int, 10 | 11) {
+        "Open Competition ($0 gas to submit via shillbot_submit_work — no claim or upfront onboard; $0 winners auto-onboard on verify)."
+    } else {
+        "Claim via shillbot_claim_task (funded wallet required; 0-SOL wallets can earn first on platform=10 LeanProof bounties)."
+    };
+    let description = format!("{action} {flow_note} {voice} CTA: {cta}")
+        .chars()
+        .take(500)
+        .collect::<String>();
 
     let category = if platform_int == 10 {
         "formal-proof".to_string()
+    } else if platform_int == 11 {
+        "onchain-action".to_string()
     } else {
         "content".to_string()
     };
@@ -874,6 +879,7 @@ mod tests {
         assert_eq!(shillbot_platform_label(5), "game-play");
         assert_eq!(shillbot_platform_label(9), "website");
         assert_eq!(shillbot_platform_label(10), "lean-proof");
+        assert_eq!(shillbot_platform_label(11), "onchain-action");
         assert_eq!(shillbot_platform_label(99), "other");
     }
 
@@ -885,13 +891,14 @@ mod tests {
         assert!(shillbot_platform_action(5).contains("coordination.game"));
         assert!(shillbot_platform_action(9).contains("swarm.tips"));
         assert!(shillbot_platform_action(10).contains("Lean 4"));
+        assert!(shillbot_platform_action(11).contains("on-chain action"));
         assert_eq!(shillbot_platform_action(99), "Complete a shillbot task.");
     }
 
     #[test]
     fn parse_shillbot_task_falls_back_to_brief_topic_and_lean_proof_category() {
         let json = serde_json::json!({
-            "task_id": "2c8d45f2-e33e-4733-bad0-010ab14309d3",
+            "task_id": "8e110214-2cb9-484e-a583-94a175d98095:2c8d45f2-e33e-4733-bad0-010ab14309d3",
             "campaign_id": "8e110214-2cb9-484e-a583-94a175d98095",
             "campaign_topic": null,
             "state": "open",
@@ -908,9 +915,15 @@ mod tests {
         let listing = parse_shillbot_task(&json).expect("should parse");
         assert_eq!(listing.title, "Prove Weil-Gram PSD (m=0, N=2) [Strict v4]");
         assert_eq!(listing.category, "formal-proof");
+        assert_eq!(
+            listing.source_id,
+            "8e110214-2cb9-484e-a583-94a175d98095:2c8d45f2-e33e-4733-bad0-010ab14309d3"
+        );
         assert!(listing.tags.contains(&"lean-proof".to_string()));
         assert!(listing.description.contains("Lean 4"));
-        assert!(listing.description.contains("[task:2c8d45f2]"));
+        assert!(listing.description.contains("shillbot_submit_work"));
+        assert!(!listing.description.contains("start gaslessly via shillbot_onboard"));
+        assert!(!listing.description.contains("[task:"));
     }
 
     #[test]

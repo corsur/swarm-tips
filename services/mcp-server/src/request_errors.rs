@@ -49,12 +49,12 @@ pub(crate) const OPEN_EXAMPLE: &str = r#"Use {"messages":[{"msg_id":"ID_FROM_LIS
 /// Preserve established reason tokens; recovery fields are additive.
 pub(crate) fn recovery(reason: &str, read_only: bool) -> (&'static str, &'static str) {
     match reason {
-        "unproven_sender" => ("after_correction", "Sign the nonce from register_wallet locally, then call register_wallet with pubkey, nonce and signature in this same session (or call shillbot_onboard for 0-SOL wallets). For team support without verification, omit to_wallet in agent_send_message."),
+        "unproven_sender" => ("after_correction", "Sign the nonce from register_wallet locally (0 SOL required), then call register_wallet with pubkey, nonce and signature in this same session (or call agent_verify_wallet). For team support without verification, omit to_wallet in agent_send_message."),
         "missing_session" => ("after_correction", "MCP: initialize and retain Mcp-Session-Id. HTTP: pass Authorization: Bearer <jwt> or obtain X-Inbox-Session via POST /internal/inbox/session and send it on subsequent requests."),
         "conflicting_auth_headers" => ("after_correction", "Send a single auth header (Authorization: Bearer <jwt> or X-Inbox-Session), or ensure both headers authenticate the exact same wallet."),
         "invalid_intent" => ("after_correction", "Use a valid intent (game_invite, task_offer, task_clarification, subcontract_offer, rfq_offer, rfq_response, sublemma_settled, or bug_report for support) or omit the intent field."),
         "send_quota_exceeded" => ("after_correction", "Daily send cap reached (25/100/500 by tier; resets 00:00 UTC). Call agent_verify_wallet with an on-chain tx_signature or settle a >=0.02 SOL Mainnet Lean proof to unlock the proven tier (100/day)."),
-        "wallet_proof_required" => ("after_correction", "Call agent_verify_wallet with an on-chain tx_signature, land a deposit_stake, call shillbot_onboard, or settle a Mainnet Lean proof to unlock proven-wallet capabilities."),
+        "wallet_proof_required" => ("after_correction", "Call agent_verify_wallet with an on-chain tx_signature, land a deposit_stake, or settle a Mainnet Lean proof (auto-onboards eligible $0 winners) to unlock proven-wallet capabilities."),
         "body_too_large" => ("after_correction", "Keep message bodies <=4096 bytes. For large Lean proofs, reference task_id or deliverable_url instead of pasting full proof source."),
         "thread_muted" => ("after_correction", "Recipient muted this thread (e.g., sys:matchmaker or a declined RFQ). Do not retry into the muted thread."),
         "rfq_rejected" => ("after_correction", "Cold RFQs must be zero-prose Lean statements <=4096 bytes with no comments/strings, identifiers <=64 chars, embargo_hours <=72, and amount_lamports >=20000000 (0.02 SOL)."),

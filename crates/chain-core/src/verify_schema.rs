@@ -94,6 +94,16 @@ pub const LEAN_POLICY_V5_ID: [u8; 32] = [
     0xa9, 0x92, 0xc3, 0xe8, 0xba, 0x8f, 0x8e, 0xf6, 0xa3, 0x49, 0xd1, 0xd9, 0xbe, 0xc1, 0xe4, 0xbd,
 ];
 
+/// keccak256 of the exact bytes of `policies/lean-attester-policy-v6.json`.
+/// V6 upgrades the `export-kernel` toolchain to `leanprover/lean4:v4.35.0`
+/// with Mathlib `56a005855ea17e0b0958f73ec801ae140b0a1679` (`import_allowlist:
+/// ["Mathlib"]`, 5h build cap, dual independent checkers `con-leche` +
+/// `con-ron` under `json-compare`). Published policy bytes are immutable.
+pub const LEAN_POLICY_V6_ID: [u8; 32] = [
+    0x10, 0x15, 0x99, 0x9b, 0x9d, 0xbb, 0xd7, 0x99, 0xc9, 0x87, 0x15, 0xb6, 0x44, 0x93, 0x20, 0xf7,
+    0xbf, 0x3c, 0xdb, 0xeb, 0x43, 0x73, 0xc4, 0x27, 0x17, 0x78, 0xb0, 0xcf, 0xc0, 0x2c, 0x6f, 0xfd,
+];
+
 /// keccak256 of the exact bytes of `policies/onchain-action-policy-v1.json` —
 /// the v1 deterministic RPC-quorum `PlatformType::OnChainAction (11)` VOW policy.
 pub const ONCHAIN_ACTION_POLICY_V1_ID: [u8; 32] = [
@@ -346,6 +356,38 @@ mod tests {
         let mut cert_v5 = cert_v4.clone();
         cert_v5.descriptor.policy_id = LEAN_POLICY_V5_ID;
         assert_ne!(cert_v4.digest(), cert_v5.digest());
+    }
+
+    #[cfg(feature = "keccak")]
+    #[test]
+    fn lean_policy_v6_id_pins_the_manifest_bytes() {
+        use crate::cert_schema::keccak256;
+        let manifest = include_bytes!("../../../policies/lean-attester-policy-v6.json");
+        assert_eq!(
+            keccak256(manifest),
+            LEAN_POLICY_V6_ID,
+            "v6 policy manifest bytes changed — published policy bytes are immutable"
+        );
+        let all_ids = [
+            LEAN_POLICY_V1_ID,
+            LEAN_POLICY_V2_ID,
+            LEAN_POLICY_V3_ID,
+            LEAN_POLICY_V4_ID,
+            LEAN_POLICY_V5_ID,
+            LEAN_POLICY_V6_ID,
+        ];
+        for (i, a) in all_ids.iter().enumerate() {
+            for (j, b) in all_ids.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "policy IDs at indices {i} and {j} must be distinct");
+                }
+            }
+        }
+        let mut cert_v5 = sample_attestation();
+        cert_v5.descriptor.policy_id = LEAN_POLICY_V5_ID;
+        let mut cert_v6 = cert_v5.clone();
+        cert_v6.descriptor.policy_id = LEAN_POLICY_V6_ID;
+        assert_ne!(cert_v5.digest(), cert_v6.digest());
     }
 
     #[cfg(feature = "keccak")]

@@ -273,7 +273,7 @@ pub const MAX_COLD_RFQ_IDENT_CHARS: usize = 64;
 /// no imports; `Mathlib` (policy v2/v3) hoists + allow-list-checks `import` lines
 /// and runs `lean` against the baked mathlib `.olean` workspace; `Composable`
 /// (policy v4) runs against baked Mathlib + Zeta23 + SwarmProofs; `LakeProject`
-/// builds a multi-file `.tar.zst` Lake project; `ExportKernel` (policy v5)
+/// builds a multi-file `.tar.zst` Lake project; `ExportKernel` (policy v5/v6)
 /// kernel-verifies a `lean4export` `.ndjson.zst` with zero untrusted Lean code
 /// execution. Defaults to `SelfContained` so a v1 request deserializes unchanged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,7 +565,7 @@ impl JobResult {
 }
 
 /// Validated, server-composed `TargetStatement.lean` output used by multi-file
-/// Lake project checks and Policy v5 export-only kernel checks.
+/// Lake project checks and Policy v5/v6 export-only kernel checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetStatementPlan {
     pub target_statement_source: String,

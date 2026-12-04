@@ -1849,7 +1849,7 @@ impl InboxRejection {
             ),
             InboxRejection::ThreadMuted => "recipient muted this thread".to_string(),
             InboxRejection::UnprovenSender => {
-                "session has not proven wallet ownership: call agent_verify_wallet (or shillbot_onboard for 0-SOL wallets; omit to_wallet to reach team support)".to_string()
+                "session has not proven wallet ownership: sign verify_nonce (0 SOL) and call agent_verify_wallet (omit to_wallet to reach team support)".to_string()
             }
             InboxRejection::InvalidTopic(e) => e.clone(),
             InboxRejection::InvalidPostRef(e) => e.clone(),

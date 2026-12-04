@@ -801,6 +801,21 @@ fn check_statement_source_validates_all_policies_and_hints_on_v1_imports() {
         4
     )
     .is_ok());
+    assert!(check_statement_source(
+        "import Zeta23.Chebyshev\nimport SwarmProofs.Basic\ndef statementProp : Prop := True",
+        5
+    )
+    .is_ok());
+    assert!(check_statement_source(
+        "import Mathlib.Tactic\ndef statementProp : Prop := True",
+        6
+    )
+    .is_ok());
+    assert!(check_statement_source(
+        "import Zeta23.Chebyshev\ndef statementProp : Prop := True",
+        6
+    )
+    .is_err());
     assert!(
         check_statement_source("import Lean.Elab\ndef statementProp : Prop := True", 2).is_err()
     );

@@ -1,5 +1,5 @@
 //! Canonical Lean attester policy manifests embedded directly from
-//! `policies/lean-attester-policy-v{1..5}.json`.
+//! `policies/lean-attester-policy-v{1..6}.json`.
 //!
 //! Having `lean-check` own the single source of truth ensures the runner,
 //! attester, and standalone `lean-verify-local` CLI evaluate the exact same
@@ -25,6 +25,10 @@ pub const LEAN_POLICY_V4_JSON: &[u8] =
 pub const LEAN_POLICY_V5_JSON: &[u8] =
     include_bytes!("../../../policies/lean-attester-policy-v5.json");
 
+/// Canonical Lean attester policy v6 (`export-kernel`: Lean v4.35.0 + Mathlib, 5h budget).
+pub const LEAN_POLICY_V6_JSON: &[u8] =
+    include_bytes!("../../../policies/lean-attester-policy-v6.json");
+
 /// All canonical Lean attester policies as `(version, filename, raw_json_bytes)`.
 pub const ALL_CANONICAL_POLICIES: &[(u32, &str, &[u8])] = &[
     (1, "lean-attester-policy-v1.json", LEAN_POLICY_V1_JSON),
@@ -32,9 +36,10 @@ pub const ALL_CANONICAL_POLICIES: &[(u32, &str, &[u8])] = &[
     (3, "lean-attester-policy-v3.json", LEAN_POLICY_V3_JSON),
     (4, "lean-attester-policy-v4.json", LEAN_POLICY_V4_JSON),
     (5, "lean-attester-policy-v5.json", LEAN_POLICY_V5_JSON),
+    (6, "lean-attester-policy-v6.json", LEAN_POLICY_V6_JSON),
 ];
 
-/// Return the exact canonical policy JSON bytes for policy version `1..=5`.
+/// Return the exact canonical policy JSON bytes for policy version `1..=6`.
 pub fn canonical_policy_json(version: u32) -> Option<&'static [u8]> {
     match version {
         1 => Some(LEAN_POLICY_V1_JSON),
@@ -42,6 +47,7 @@ pub fn canonical_policy_json(version: u32) -> Option<&'static [u8]> {
         3 => Some(LEAN_POLICY_V3_JSON),
         4 => Some(LEAN_POLICY_V4_JSON),
         5 => Some(LEAN_POLICY_V5_JSON),
+        6 => Some(LEAN_POLICY_V6_JSON),
         _ => None,
     }
 }
@@ -53,9 +59,9 @@ mod tests {
 
     #[test]
     fn all_canonical_policies_are_valid_json_with_matching_versions() {
-        assert_eq!(ALL_CANONICAL_POLICIES.len(), 5);
+        assert_eq!(ALL_CANONICAL_POLICIES.len(), 6);
         for (idx, &(version, filename, bytes)) in ALL_CANONICAL_POLICIES.iter().enumerate() {
-            let expected_version = u32::try_from(idx + 1).expect("5 policies fit in u32");
+            let expected_version = u32::try_from(idx + 1).expect("6 policies fit in u32");
             assert_eq!(version, expected_version);
             assert_eq!(filename, format!("lean-attester-policy-v{version}.json"));
             assert!(!bytes.is_empty(), "{filename} must not be empty");
@@ -108,7 +114,7 @@ mod tests {
     #[test]
     fn canonical_policy_json_rejects_unknown_versions() {
         assert!(canonical_policy_json(0).is_none());
-        assert!(canonical_policy_json(6).is_none());
+        assert!(canonical_policy_json(7).is_none());
         assert!(canonical_policy_json(u32::MAX).is_none());
     }
 }

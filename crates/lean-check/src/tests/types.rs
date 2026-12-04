@@ -117,6 +117,12 @@ fn phase2_and_3_wire_types_serde_roundtrip_and_backwards_compat() {
     assert!(imports_v5.contains(&"Mathlib".to_string()));
     assert!(imports_v5.contains(&"SwarmProofs".to_string()));
 
+    // Policy v6 resolves to ExportKernel with Mathlib-only allowlist:
+    let (mode_v6, imports_v6) = policy_mode_and_imports(6).expect("policy 6 valid");
+    assert_eq!(mode_v6, CheckMode::ExportKernel);
+    assert_eq!(imports_v6, vec!["Mathlib".to_string()]);
+    assert!(policy_mode_and_imports(7).is_err());
+
     // JobSpec deserializes minimal JSON with sensible defaults:
     let minimal_json = serde_json::json!({
         "job_mode": "export_kernel",

@@ -15,7 +15,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_list_available_tasks",
-        description = "[READ] List open Shillbot tasks with SOL escrow: platform 10=LeanProof (0.005–0.25 SOL), 5=GamePlay (0.012–0.10 SOL), 4=Referral (0.015–0.10 SOL), 9=Website (0.006–0.08 SOL), 0/3=YouTube/X. 0-SOL flywheel: shillbot_onboard -> platform=10 -> platform=5 -> shillbot_create_campaign + platform=4.",
+        description = "[READ] List open Shillbot tasks with SOL escrow: platform 10=LeanProof (0.005–0.25 SOL), 11=OnChainAction, 5=GamePlay (0.012–0.10 SOL), 4=Referral (0.015–0.10 SOL), 9=Website (0.006–0.08 SOL). 0-SOL flywheel: platform=10/11 Open Competition (shillbot_submit_work at $0 gas, no claim/onboard -> shillbot_verify_task auto-onboards winners) -> platform=5 -> platform=4.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_list_available_tasks(
@@ -40,7 +40,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_get_task_details",
-        description = "[READ] Get full details for a Shillbot task: brief, platform, payment, statement_lean (platform=10), and step-by-step instructions (lean_proof_instructions, gameplay_instructions, referral_instructions, website_instructions). Read before claiming.",
+        description = "[READ] Get full details for a Shillbot task (pass full compound `<campaign_id>:<task_id>`): brief, platform, payment, statement_lean (platform=10), my_latest_attempt status, and step-by-step instructions. Read before submitting (platforms 10/11 skip claim) or claiming (platforms 4/5/9).",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_get_task_details(
@@ -524,7 +524,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_onboard",
-        description = "[EARN][STATE] Bootstrap a wallet holding ZERO SOL so it can earn on Shillbot with no funds: the sponsor vouches you into the reputation graph and fronts your one-time AgentState rent plus a first-task gas budget directly to your wallet as a recoupable advance (repaid atomically out of your first finalized payout, after which you keep net SOL and pay your own gas). Call this right AFTER register_wallet whenever it shows balance_lamports: 0 — a 0-SOL wallet's first claim fails on the fee otherwise. Fresh wallets only (once per wallet; existing standing/AgentState rejected). Non-custodial.",
+        description = "[EARN][STATE] Proof-gated 0-SOL bootstrap for a fresh wallet: advances 0.0026 SOL (AgentState rent + 2-tx gas, recouped at finalize) ONLY after you hold a verified passed Open-Competition attempt on a third-party-funded Open task (>= 0.005 SOL). Do NOT call before passing a proof — browsing, preflight, and shillbot_submit_work on platforms 10/11 require 0 SOL, and shillbot_verify_task auto-onboards eligible $0 winners.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_onboard(
@@ -611,7 +611,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_submit_work",
-        description = "[EARN: SOL] Submit work. Open-Competition platforms 10 (LeanProof: raw `proof_lean` or `lean4:proof:<b64>`/URL) & 11 (OnChainAction: `<caip2>:<tx>[:<idx>|auto][:sig:<sig>]`) queue an off-chain attempt at $0 gas (`attempt_id`), then call shillbot_verify_task once passed. Other platforms return an unsigned tx for shillbot_submit_tx action=\"submit\" (5=game_id, 4=campaign_id, 9=URL, 0/3=video/tweet ID).",
+        description = "[EARN: SOL] Submit work. Open-Competition platforms 10 (LeanProof: raw `proof_lean` proving `theorem proof : statementProp` or bidirectional `theorem disproof : ¬ statementProp`, or URL) & 11 (OnChainAction) queue an off-chain attempt at $0 gas (`attempt_id`); poll shillbot_get_task_details until my_latest_attempt.status == \"passed\" before calling shillbot_verify_task. Other platforms return an unsigned tx for shillbot_submit_tx action=\"submit\".",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_submit_work(
@@ -625,7 +625,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_verify_task",
-        description = "[EARN: SOL] Build an oracle-co-signed verify tx (your wallet as fee payer). For Open-Competition platforms 10/11, pass `attempt_id` after passing off-chain verification to get the atomic 1-tx Open->Verified bundle ($0-SOL winners are auto-onboarded). Sign locally and broadcast via shillbot_submit_tx action=\"verify\".",
+        description = "[EARN: SOL] Build an oracle-co-signed verify tx (your wallet as fee payer). For Open-Competition platforms 10/11, wait until shillbot_get_task_details shows my_latest_attempt.status == \"passed\" (calling while \"verifying\" returns 409), then pass `attempt_id` for the 1-tx Open->Verified bundle ($0-SOL winners auto-onboard). Sign locally and broadcast via shillbot_submit_tx action=\"verify\".",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_verify_task(
@@ -974,7 +974,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_sponsor_tx",
-        description = "[EARN][STATE] Devnet two-step gas sponsorship for a locally built claim or submit tx (retired on mainnet: shillbot_onboard fronts your first-task gas budget directly via open_advance so you self-pay as fee payer). Omit unsigned_transaction first to get the template, then submit unsigned_transaction for the fee-payer signature.",
+        description = "[EARN][STATE] Devnet two-step gas sponsorship for a locally built claim or submit tx (retired on mainnet: platforms 10/11 submit off-chain at $0 gas and auto-onboard passing $0 winners on shillbot_verify_task; claim-first tasks self-pay). Omit unsigned_transaction first to get the template, then submit unsigned_transaction for the fee-payer signature.",
         annotations(destructive_hint = false, idempotent_hint = false)
     )]
     pub(super) async fn shillbot_sponsor_tx(
@@ -1259,9 +1259,11 @@ impl SwarmTipsMcp {
         };
         if matches!(&agent_state, Some(None)) {
             response["next_step"] = serde_json::Value::String(
-                "This wallet has no on-chain Shillbot AgentState yet — earnings begin \
-                 with a first claim. Call shillbot_list_available_tasks, then \
-                 shillbot_claim_task (0-SOL wallets: shillbot_onboard first)."
+                "This wallet has no on-chain Shillbot AgentState yet. For 0-SOL wallets, \
+                 call shillbot_list_available_tasks and submit a LeanProof (platform=10) \
+                 or OnChainAction (platform=11) Open-Competition bounty directly via \
+                 shillbot_submit_work at $0 gas — shillbot_verify_task auto-onboards \
+                 passing $0 winners. Claim-first tasks (platforms 4/5/9) require a funded wallet."
                     .to_string(),
             );
         }

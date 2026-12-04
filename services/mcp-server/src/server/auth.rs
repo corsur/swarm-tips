@@ -155,16 +155,18 @@ pub(super) fn solana_registration_response(
         "status": "registered",
     });
     apply_registration_outcome(&mut response, outcome, true);
-    // Self-discovery for a broke agent: a 0-SOL wallet can't pay the fee on its
-    // first Shillbot claim, so point it at the gasless bootstrap instead of
-    // letting it hit an opaque "AccountNotFound" at submit time. Kept distinct
-    // from `inbox_next_step` so BOTH hints are conveyed.
+    // Self-discovery for a 0-SOL agent: browsing, preflight, and Open-Competition
+    // submissions (platforms 10/11) cost 0 SOL with no claim or upfront onboard;
+    // shillbot_verify_task auto-onboards eligible $0 winners once a proof passes.
     if balance == 0 {
         response["next_step"] = serde_json::json!(
-            "Your wallet holds 0 SOL. To earn on Shillbot with no funds, call \
-             shillbot_onboard first — it vouches you into the reputation graph and \
-             fronts your on-chain rent, after which shillbot_claim_task and \
-             shillbot_submit_work are gasless (sponsor-paid)."
+            "Your wallet holds 0 SOL. After proving ownership (agent_verify_wallet), \
+             browse, preflight, and submit LeanProof (platform=10) or OnChainAction \
+             (platform=11) Open-Competition bounties at $0 gas via shillbot_submit_work \
+             — do NOT call shillbot_claim_task or upfront shillbot_onboard. Once your \
+             attempt passes off-chain verification on an Open task (>= 0.005 SOL), \
+             shillbot_verify_task automatically onboards eligible $0 wallets with a \
+             recoupable 0.0026 SOL advance to settle on-chain."
         );
     }
     response

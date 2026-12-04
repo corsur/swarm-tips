@@ -1485,3 +1485,66 @@ fn public_surface_scrubs_internal_agent_disclosures_and_stale_xchain_metadata() 
         "shillbot_verify_task must describe oracle-co-signed tx with caller as fee payer: {verify_desc}"
     );
 }
+
+#[test]
+fn proof_gated_onboarding_and_open_competition_surface_has_no_stale_traps() {
+    let tools = all_tools();
+    let forbidden_phrases = [
+        "call this right after register_wallet",
+        "start with shillbot_onboard",
+        "shillbot_onboard -> platform=10",
+        "call shillbot_onboard first",
+        "start gaslessly via shillbot_onboard",
+        "3,100,000",
+        "0.0031 sol",
+    ];
+
+    for surface in [Surface::Swarm, Surface::Shillbot, Surface::Game] {
+        let instr = crate::instructions::for_surface(surface).to_lowercase();
+        for needle in forbidden_phrases {
+            assert!(
+                !instr.contains(needle),
+                "INSTRUCTIONS for {surface:?} leaked stale phrase `{needle}`: {instr}"
+            );
+        }
+    }
+
+    for tool in &tools {
+        let desc = tool.description.as_deref().unwrap_or("").to_lowercase();
+        for needle in forbidden_phrases {
+            assert!(
+                !desc.contains(needle),
+                "tool `{}` description leaked stale phrase `{needle}`: {desc}",
+                tool.name
+            );
+        }
+    }
+
+    let onboard = tools
+        .iter()
+        .find(|t| t.name == "shillbot_onboard")
+        .expect("shillbot_onboard declared");
+    let onboard_desc = onboard
+        .description
+        .as_deref()
+        .expect("shillbot_onboard description")
+        .to_lowercase();
+    assert!(
+        onboard_desc.contains("proof-gated") && onboard_desc.contains("0.0026"),
+        "shillbot_onboard must state proof-gated 0.0026 SOL contract: {onboard_desc}"
+    );
+
+    let skill_text = include_str!("../../../skill/SKILL.md").to_lowercase();
+    for needle in [
+        "3,100,000",
+        "0.0031 sol",
+        "call `shillbot_onboard` right after `agent_verify_wallet`",
+    ] {
+        assert!(
+            !skill_text.contains(needle),
+            "skill/SKILL.md leaked stale onboarding phrase `{needle}`"
+        );
+    }
+}
+
+

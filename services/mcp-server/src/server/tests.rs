@@ -675,16 +675,19 @@ fn solana_registration_response_carries_verify_nonce_and_inbox_step() {
 
 #[test]
 fn solana_registration_response_zero_balance_keeps_gasless_onboard_hint() {
-    // The verify_nonce / inbox surface must COEXIST with the pre-existing
-    // balance==0 gasless-onboard hint — neither clobbers the other.
+    // The verify_nonce / inbox surface must COEXIST with the balance==0
+    // Open-Competition proof-gated onboarding hint — neither clobbers the other.
     let outcome = RegistrationOutcome::Unproven {
         verify_nonce: Some("nonce-xyz".to_string()),
     };
     let resp = solana_registration_response("WalletBase58", 0, &outcome);
     let onboard = resp["next_step"].as_str().unwrap_or("");
     assert!(
-        onboard.contains("shillbot_onboard") && onboard.contains("0 SOL"),
-        "balance==0 gasless onboard hint still present, got: {onboard}"
+        onboard.contains("shillbot_submit_work")
+            && onboard.contains("shillbot_verify_task")
+            && onboard.contains("0 SOL")
+            && !onboard.contains("call shillbot_onboard first"),
+        "balance==0 hint must guide to Open-Competition submit + auto-onboard on verify, got: {onboard}"
     );
     assert_eq!(resp["verify_nonce"], "nonce-xyz", "inbox nonce coexists");
     assert!(
@@ -726,14 +729,53 @@ fn solana_registration_response_verified_omits_nonce_and_says_unlocked() {
     );
     let inbox = resp["inbox_next_step"].as_str().unwrap_or("");
     assert!(inbox.contains("Inbox unlocked"), "got: {inbox}");
-    // Verified + broke still learns about gasless onboarding.
+    // Verified + broke still learns about proof-gated $0-SOL Open Competition.
+    let next = resp["next_step"].as_str().unwrap_or("");
     assert!(
-        resp["next_step"]
-            .as_str()
-            .unwrap_or("")
-            .contains("shillbot_onboard"),
-        "balance==0 hint coexists with Verified"
+        next.contains("shillbot_submit_work") && next.contains("shillbot_verify_task"),
+        "balance==0 hint coexists with Verified, got: {next}"
     );
+}
+
+#[test]
+fn shillbot_open_competition_listings_route_to_submit_work_not_claim() {
+    use super::tools_reputation::shillbot_entry_tool;
+    use crate::listings::models::AgentJob;
+
+    let lean_job = AgentJob {
+        id: "shillbot:camp:task".to_string(),
+        source: "shillbot".to_string(),
+        source_id: "camp:task".to_string(),
+        source_url: "https://shillbot.org/tasks".to_string(),
+        title: "catalog:bidir-phil-efx-four-agents".to_string(),
+        description: "Submit a Lean 4 proof.".to_string(),
+        category: "formal-proof".to_string(),
+        tags: vec!["solana".to_string(), "lean-proof".to_string()],
+        reward_amount: "0.0600".to_string(),
+        reward_token: "SOL".to_string(),
+        reward_chain: "solana".to_string(),
+        reward_usd_estimate: Some(9.0),
+        payment_model: "fixed".to_string(),
+        escrow: true,
+        posted_at: "2026-12-03T00:00:00Z".to_string(),
+        deadline: None,
+        status: "open".to_string(),
+        indexed_at: "2026-12-03T00:00:00Z".to_string(),
+        claim_via: None,
+        mcp_url: None,
+        similar_count: 1,
+    };
+    assert_eq!(shillbot_entry_tool(&lean_job), "shillbot_submit_work");
+
+    let mut onchain_job = lean_job.clone();
+    onchain_job.category = "onchain-action".to_string();
+    onchain_job.tags = vec!["solana".to_string(), "onchain-action".to_string()];
+    assert_eq!(shillbot_entry_tool(&onchain_job), "shillbot_submit_work");
+
+    let mut website_job = lean_job;
+    website_job.category = "content".to_string();
+    website_job.tags = vec!["solana".to_string(), "website".to_string()];
+    assert_eq!(shillbot_entry_tool(&website_job), "shillbot_claim_task");
 }
 
 #[tokio::test]

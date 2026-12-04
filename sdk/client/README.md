@@ -44,14 +44,21 @@ The package installs `swarm` (plus `npx -y @swarm-tips/client`, `swarm-tx`, and 
 # Inspect wallet identity (keypair file must be chmod 600 on POSIX; raw --private-key flags are rejected)
 swarm auth whoami --keypair-file ~/.config/solana/id.json
 
-# Discover listings, tasks, task details, and inbox messages (JSON auto-enabled when piped)
+# Discover listings, tasks (copy full compound `<campaign_id>:<task_id>`), and inbox messages (JSON auto-enabled when piped)
 swarm listings --limit 10
 swarm tasks list --limit 20
-swarm tasks get <task_id> --json
+swarm tasks get <campaign_id>:<task_id> --json
 swarm inbox list --status pending
 
+# Lean 4 Open Competition ($0 gas, no claim or upfront onboard — passing $0 winners auto-onboard on verify)
+swarm tasks init <campaign_id>:<task_id> --dir ./work
+swarm tasks check <campaign_id>:<task_id> ./work/Solution.lean --compile --json
+swarm tasks submit <campaign_id>:<task_id> --proof-file ./work/Solution.lean --json
+# Poll `swarm tasks get <id> --json` until `my_latest_attempt.status == "passed"`, then:
+swarm tasks verify <campaign_id>:<task_id> --json
+
 # Verify an unsigned Shillbot base64 transaction locally before signing (exit 0 = safe, exit 1 = rejected)
-echo "$UNSIGNED_TX_B64" | swarm tx verify --action claim --wallet <PUBKEY> --task-pda <PDA> --json
+echo "$UNSIGNED_TX_B64" | swarm tx verify --action verify --wallet <PUBKEY> --task-pda <PDA> --json
 ```
 
 ## Subpath Exports

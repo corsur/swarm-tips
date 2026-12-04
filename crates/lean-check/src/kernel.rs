@@ -322,12 +322,79 @@ fn resolve_name_idx(
 
 const SWARM_PROOFS_GENERATED_PREFIX: &str = "SwarmProofs.Generated.";
 
+/// Upper bound (exclusive) for the dense bitset backing [`CompactIdSet`]:
+/// `2^30` IDs = 128 MiB max bitset (~64 MiB for 500M expression IDs vs ~16 GiB
+/// for `HashSet<u64>`). IDs at or above this limit fall back to `overflow`.
+const COMPACT_ID_DENSE_LIMIT: u64 = 1u64 << 30;
+
+/// Maximum per-insert dense bitset growth (16,384 `u64` words = 1,048,576 IDs
+/// = 128 KiB). Prevents a small adversarial NDJSON input with a huge sparse
+/// `"ie"` / `"il"` jump (e.g. `{"ie": 1000000000}` on line 1) from triggering a
+/// 128 MiB allocation; such sparse IDs spill cleanly to `overflow`.
+const COMPACT_ID_MAX_GROW_WORDS: usize = 16_384;
+
+/// Hybrid dense bitset + sparse overflow set for tracking seen `lean4export`
+/// `"ie"` / `"il"` indices. Covers `0..COMPACT_ID_DENSE_LIMIT` in `N / 8` bytes
+/// while guarding against sparse-jump allocation DoS.
+pub(crate) struct CompactIdSet {
+    words: Vec<u64>,
+    overflow: std::collections::HashSet<u64>,
+}
+
+impl CompactIdSet {
+    pub(crate) fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            overflow: std::collections::HashSet::new(),
+        }
+    }
+
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        if id < COMPACT_ID_DENSE_LIMIT {
+            let word_idx = (id / 64) as usize;
+            if let Some(&word) = self.words.get(word_idx) {
+                if (word & (1u64 << (id % 64))) != 0 {
+                    return true;
+                }
+            }
+        }
+        !self.overflow.is_empty() && self.overflow.contains(&id)
+    }
+
+    pub(crate) fn insert(&mut self, id: u64) -> bool {
+        if self.contains(id) {
+            return false;
+        }
+        if id < COMPACT_ID_DENSE_LIMIT {
+            let word_idx = (id / 64) as usize;
+            if word_idx <= self.words.len().saturating_add(COMPACT_ID_MAX_GROW_WORDS) {
+                if word_idx >= self.words.len() {
+                    self.words.resize(word_idx + 1, 0);
+                }
+                self.words[word_idx] |= 1u64 << (id % 64);
+                return true;
+            }
+        }
+        self.overflow.insert(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dense_word_count(&self) -> usize {
+        self.words.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflow_len(&self) -> usize {
+        self.overflow.len()
+    }
+}
+
 struct ExportAccumulator {
     names: std::collections::HashMap<u64, String>,
     /// All `"il"` universe-level indices seen so far (pre-seeded with implicit `0 = Level.zero`).
-    seen_level_ids: std::collections::HashSet<u64>,
+    seen_level_ids: CompactIdSet,
     /// All `"ie"` expression indices seen so far (every `"ie"` must be globally unique).
-    seen_expr_ids: std::collections::HashSet<u64>,
+    seen_expr_ids: CompactIdSet,
     /// All declaration names seen across `axiom`/`def`/`thm`/`opaque`/`quot`/`inductive`.
     seen_decl_names: std::collections::HashSet<String>,
     /// `"ie"` expr indices matching `const(SwarmVerifyTarget.statementProp, [])`.
@@ -349,12 +416,12 @@ impl ExportAccumulator {
     fn new() -> Self {
         let mut names = std::collections::HashMap::new();
         names.insert(0, String::new());
-        let mut seen_level_ids = std::collections::HashSet::new();
+        let mut seen_level_ids = CompactIdSet::new();
         seen_level_ids.insert(0);
         Self {
             names,
             seen_level_ids,
-            seen_expr_ids: std::collections::HashSet::new(),
+            seen_expr_ids: CompactIdSet::new(),
             seen_decl_names: std::collections::HashSet::new(),
             target_prop_expr_ids: std::collections::HashSet::new(),
             not_const_expr_ids: std::collections::HashSet::new(),

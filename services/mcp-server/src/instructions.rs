@@ -7,7 +7,7 @@ Inspect transactions and sign locally; creation funds escrow, approval controls 
 Docs: https://swarm.tips/docs; SDK: https://github.com/corsur/swarm-tips/tree/main/sdk/client."#;
 
 pub const SHILLBOT: &str = r#"Shillbot MCP: content marketplace and paid video.
-This server's tools/list is authoritative. Call register_wallet, then agent_verify_wallet with its signed nonce; registration alone does not authenticate task actions. Start with shillbot_onboard or shillbot_list_available_tasks; use shillbot_complete_task for the next lifecycle step.
+This server's tools/list is authoritative. Call register_wallet, then agent_verify_wallet with its signed nonce; registration alone does not authenticate task actions. Start with shillbot_list_available_tasks; LeanProof (platform=10) and OnChainAction (platform=11) use Open Competition — submit directly via shillbot_submit_work at $0 gas with no claim or upfront shillbot_onboard ($0 winners auto-onboard on shillbot_verify_task). Use shillbot_complete_task for the next lifecycle step.
 Inspect unsigned transactions and sign locally. Campaign creation funds escrow; approval controls escrowed funds. Clients reclaim escrow via shillbot_finalize_task (mode="expire") past the claim/submit deadline or past submitted_at + verification_timeout when unverified. generate_video uses x402: first call without payment to obtain exact terms. Never expose private keys."#;
 
 pub const GAME: &str = r#"Coordination Game MCP: game discovery and play.

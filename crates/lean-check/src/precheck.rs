@@ -430,7 +430,7 @@ pub fn extract_statement_preamble(statement_lean: &str) -> Result<String, String
     let preamble = raw_lines[..idx].join("\n");
     Ok(preamble.trim_end().to_string())
 }
-/// Resolve `(CheckMode, import_allowlist)` for a numeric `lean_policy` version (`1..=5`).
+/// Resolve `(CheckMode, import_allowlist)` for a numeric `lean_policy` version (`1..=6`).
 pub fn policy_mode_and_imports(lean_policy: u32) -> Result<(CheckMode, Vec<String>), String> {
     match lean_policy {
         1 => Ok((CheckMode::SelfContained, Vec::new())),
@@ -451,11 +451,12 @@ pub fn policy_mode_and_imports(lean_policy: u32) -> Result<(CheckMode, Vec<Strin
                 "SwarmProofs".to_string(),
             ],
         )),
+        6 => Ok((CheckMode::ExportKernel, vec!["Mathlib".to_string()])),
         other => Err(format!("unknown lean_policy version {other}")),
     }
 }
 
-/// Validate a campaign `statement_lean` source against `lean_policy` (`1..=5`).
+/// Validate a campaign `statement_lean` source against `lean_policy` (`1..=6`).
 /// Runs synchronously during `create_campaign` before any funds are locked on-chain.
 pub fn check_statement_source(statement: &str, lean_policy: u32) -> Result<(), String> {
     let (mode, import_allowlist) = policy_mode_and_imports(lean_policy)?;
@@ -496,7 +497,7 @@ pub fn check_statement_source(statement: &str, lean_policy: u32) -> Result<(), S
     }
 }
 
-/// Validate a solver `proof_src` against `statement` and `lean_policy` (`1..=5`).
+/// Validate a solver `proof_src` against `statement` and `lean_policy` (`1..=6`).
 /// Pure, deterministic, zero-process check used by `preflight` and `submit`.
 pub fn check_proof_source(
     statement: &str,
@@ -539,7 +540,7 @@ pub fn check_proof_source(
 
 /// Validate a campaign statement standalone (without a proof body) and produce
 /// the server-trusted `TargetStatement.lean` source + metadata for multi-file
-/// Lake project builds and Policy v5 export-only kernel checks.
+/// Lake project builds and Policy v5/v6 export-only kernel checks.
 pub fn validate_and_compose_target_statement(
     statement: &str,
     statement_def: &str,
@@ -945,7 +946,7 @@ pub fn compose_check_file(
 }
 
 /// Produce the trusted server-side `Challenge.lean` module (`:= sorry`) used by
-/// `con-leche --compare` and `con-ron --compare` in Policy v5 export-only kernel
+/// `con-leche --compare` and `con-ron --compare` in Policy v5/v6 export-only kernel
 /// verification. `TargetStatement.lean` binds `_root_.SwarmVerifyTarget.statementProp`
 /// to `_root_.{statement_def}`, so `Challenge.lean` imports `TargetStatement` and
 /// states `swarm_verify_guard` with exact positive or negated polarity.

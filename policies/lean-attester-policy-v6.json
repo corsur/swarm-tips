@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "lean-attester-policy",
+  "version": 6,
+  "toolchain": "leanprover/lean4:v4.35.0",
+  "mode": "export-kernel",
+  "mathlib_rev": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+  "import_allowlist": ["Mathlib"],
+  "statement_def": "statementProp",
+  "entry_theorem": "proof",
+  "axiom_allowlist": ["propext", "Classical.choice", "Quot.sound"],
+  "reuse_license": "Apache-2.0",
+  "reject_sorry": true,
+  "network": "disabled",
+  "kernel_checkers": ["con-leche", "con-ron"],
+  "compare_mode": "json-compare",
+  "max_artifact_bytes": 26843545600,
+  "max_uncompressed_export_bytes": 107374182400,
+  "max_source_archive_bytes": 2147483648,
+  "max_build_secs": 18000,
+  "max_build_mem_mb": 131072,
+  "min_challenge_window_secs": 604800
+}

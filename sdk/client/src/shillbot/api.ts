@@ -227,9 +227,29 @@ export type LeanArtifactBody =
   | ReadableStream<Uint8Array>
   | string;
 
+/** Default GCS resumable upload chunk size (64 MiB — exact multiple of GCS's 256 KiB granularity). */
+export const DEFAULT_RESUMABLE_UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
+/** Default maximum retry attempts for transient chunked upload failures. */
+export const DEFAULT_RESUMABLE_UPLOAD_MAX_RETRIES = 5;
+/** Default base backoff delay in milliseconds (`1s, 2s, 4s, 8s, 16s`). */
+export const DEFAULT_RESUMABLE_UPLOAD_BASE_DELAY_MS = 1_000;
+
+export type ReadArtifactChunk = (offset: number, length: number) => Promise<Uint8Array>;
+
 export interface UploadLeanArtifactOptions {
   fetch?: FetchLike;
   signal?: AbortSignal;
+}
+
+export interface UploadLeanArtifactChunkedOptions extends UploadLeanArtifactOptions {
+  /** Chunk size in bytes (default: 64 MiB). */
+  chunkBytes?: number;
+  /** Maximum consecutive retry attempts on transient network / 408 / 429 / 5xx errors (default: 5). */
+  maxRetries?: number;
+  /** Base exponential backoff delay in ms (default: 1000ms -> 1s, 2s, 4s, 8s, 16s). */
+  baseDelayMs?: number;
+  /** Optional custom sleep function for testing retry backoff without wall-clock delays. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface UploadLeanArtifactResult {
@@ -272,17 +292,11 @@ function isReadableStreamBody(body: LeanArtifactBody): body is ReadableStream<Ui
   return typeof ReadableStream !== "undefined" && body instanceof ReadableStream;
 }
 
-/**
- * Browser-safe helper to PUT a Lean proof, Lake project `.tar.zst`, or Policy v5
- * `lean4export` `.ndjson.zst` payload directly to a GCS signed upload URL returned
- * by `POST /tasks/:id/uploads`. Never attaches Swarm Bearer auth headers to GCS.
- */
-export async function uploadLeanArtifactToSignedUrl(
+function validateUploadSessionAndFetch(
   session: LeanUploadSessionResponse,
-  bytesOrStream: LeanArtifactBody,
-  opts?: UploadLeanArtifactOptions,
-): Promise<UploadLeanArtifactResult> {
-  const operation = "shillbot.uploadLeanArtifactToSignedUrl";
+  opts: UploadLeanArtifactOptions | undefined,
+  operation: string,
+): { method: "PUT"; fetchImpl: FetchLike; headers: Record<string, string> } {
   if (!session || typeof session.upload_url !== "string" || !session.upload_url.trim()) {
     throw new SwarmClientError({
       code: "INVALID_ARGUMENT",
@@ -316,24 +330,6 @@ export async function uploadLeanArtifactToSignedUrl(
     });
   }
 
-  const knownBytes = getKnownBodyByteLength(bytesOrStream);
-  if (knownBytes !== undefined) {
-    if (knownBytes <= 0) {
-      throw new SwarmClientError({
-        code: "INVALID_ARGUMENT",
-        operation,
-        message: "Upload payload must not be empty",
-      });
-    }
-    if (typeof session.max_bytes === "number" && session.max_bytes > 0 && knownBytes > session.max_bytes) {
-      throw new SwarmClientError({
-        code: "INVALID_ARGUMENT",
-        operation,
-        message: `Upload payload (${knownBytes} bytes) exceeds session max_bytes (${session.max_bytes})`,
-      });
-    }
-  }
-
   const rawFetch = opts?.fetch ?? globalThis.fetch;
   if (!rawFetch) {
     throw new SwarmClientError({
@@ -352,6 +348,107 @@ export async function uploadLeanArtifactToSignedUrl(
       if (typeof value === "string") {
         headers[key] = value;
       }
+    }
+  }
+
+  return { method, fetchImpl, headers };
+}
+
+function stripRangeAndLengthHeaders(headers: Record<string, string>): Record<string, string> {
+  const cleaned: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    if (lower === "content-length" || lower === "content-range") {
+      continue;
+    }
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
+function isRetryableUploadStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function parseGcsRangeNextOffset(rangeHeader: string | null, totalSize: number): number | undefined {
+  if (!rangeHeader) return undefined;
+  const match = /^bytes=0-(\d+)$/i.exec(rangeHeader.trim());
+  if (!match) return undefined;
+  const lastByte = Number(match[1]);
+  if (!Number.isSafeInteger(lastByte) || lastByte < 0 || lastByte >= totalSize) {
+    return undefined;
+  }
+  return lastByte + 1;
+}
+
+function defaultUploadSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error("Upload aborted"),
+    );
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolveSleep, rejectSleep) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectSleep(signal?.reason instanceof Error ? signal.reason : new Error("Upload aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolveSleep();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function buildHttpUploadError(
+  response: Response,
+  operation: string,
+  prefix = "Signed URL upload failed",
+): Promise<SwarmClientError> {
+  const raw = await response.text().catch(() => "");
+  const message = raw.trim()
+    ? `${prefix} (HTTP ${response.status}): ${raw.trim().slice(0, 500)}`
+    : `${prefix} (HTTP ${response.status})`;
+  return new SwarmClientError({
+    code: "HTTP_ERROR",
+    operation,
+    message,
+    status: response.status,
+    retryable: isRetryableUploadStatus(response.status),
+  });
+}
+
+/**
+ * Browser-safe helper to PUT a Lean proof, Lake project `.tar.zst`, or Policy v5/v6
+ * `lean4export` `.ndjson.zst` payload directly to a GCS signed upload URL returned
+ * by `POST /tasks/:id/uploads`. Never attaches Swarm Bearer auth headers to GCS.
+ */
+export async function uploadLeanArtifactToSignedUrl(
+  session: LeanUploadSessionResponse,
+  bytesOrStream: LeanArtifactBody,
+  opts?: UploadLeanArtifactOptions,
+): Promise<UploadLeanArtifactResult> {
+  const operation = "shillbot.uploadLeanArtifactToSignedUrl";
+  const { method, fetchImpl, headers } = validateUploadSessionAndFetch(session, opts, operation);
+
+  const knownBytes = getKnownBodyByteLength(bytesOrStream);
+  if (knownBytes !== undefined) {
+    if (knownBytes <= 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation,
+        message: "Upload payload must not be empty",
+      });
+    }
+    if (typeof session.max_bytes === "number" && session.max_bytes > 0 && knownBytes > session.max_bytes) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation,
+        message: `Upload payload (${knownBytes} bytes) exceeds session max_bytes (${session.max_bytes})`,
+      });
     }
   }
 
@@ -377,17 +474,7 @@ export async function uploadLeanArtifactToSignedUrl(
   }
 
   if (!response.ok) {
-    const raw = await response.text().catch(() => "");
-    const message = raw.trim()
-      ? `Signed URL upload failed (HTTP ${response.status}): ${raw.trim().slice(0, 500)}`
-      : `Signed URL upload failed (HTTP ${response.status})`;
-    throw new SwarmClientError({
-      code: "HTTP_ERROR",
-      operation,
-      message,
-      status: response.status,
-      retryable: response.status === 408 || response.status === 429 || response.status >= 500,
-    });
+    throw await buildHttpUploadError(response, operation);
   }
 
   const etag = response.headers.get("etag") ?? undefined;
@@ -397,6 +484,270 @@ export async function uploadLeanArtifactToSignedUrl(
     status: response.status,
     ...(etag ? { etag } : {}),
   };
+}
+
+/**
+ * Browser-safe chunked GCS resumable upload helper for multi-gigabyte Lean artifacts.
+ * Sends `Content-Range: bytes <offset>-<end>/<totalSize>` chunks (`64 MiB` default),
+ * accepts `308 Resume Incomplete` (honoring GCS `Range: bytes=0-<lastByte>` partial commits),
+ * and retries transient network / `408` / `429` / `5xx` errors with exponential backoff
+ * (`1s, 2s, 4s, 8s, 16s`) after querying GCS committed offset via `Content-Range: bytes *\/<totalSize>`.
+ */
+export async function uploadLeanArtifactChunkedToSignedUrl(
+  session: LeanUploadSessionResponse,
+  totalSize: number,
+  readChunk: ReadArtifactChunk,
+  opts?: UploadLeanArtifactChunkedOptions,
+): Promise<UploadLeanArtifactResult> {
+  const operation = "shillbot.uploadLeanArtifactChunkedToSignedUrl";
+  const { method, fetchImpl, headers: rawHeaders } = validateUploadSessionAndFetch(
+    session,
+    opts,
+    operation,
+  );
+
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "Upload totalSize must be a positive safe integer",
+    });
+  }
+  if (typeof session.max_bytes === "number" && session.max_bytes > 0 && totalSize > session.max_bytes) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `Upload payload (${totalSize} bytes) exceeds session max_bytes (${session.max_bytes})`,
+    });
+  }
+
+  const chunkBytes = opts?.chunkBytes ?? DEFAULT_RESUMABLE_UPLOAD_CHUNK_BYTES;
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "chunkBytes must be a positive safe integer",
+    });
+  }
+  const maxRetries = opts?.maxRetries ?? DEFAULT_RESUMABLE_UPLOAD_MAX_RETRIES;
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "maxRetries must be a non-negative safe integer",
+    });
+  }
+  const baseDelayMs = opts?.baseDelayMs ?? DEFAULT_RESUMABLE_UPLOAD_BASE_DELAY_MS;
+  if (typeof baseDelayMs !== "number" || !Number.isFinite(baseDelayMs) || baseDelayMs < 0) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "baseDelayMs must be a non-negative finite number",
+    });
+  }
+  const sleepFn = opts?.sleep ?? defaultUploadSleep;
+  const baseHeaders = stripRangeAndLengthHeaders(rawHeaders);
+
+  let offset = 0;
+  let consecutiveFailures = 0;
+  let needsOffsetQuery = false;
+  let failedOffset = 0;
+
+  const scheduleRetry = async (err: SwarmClientError): Promise<void> => {
+    if (opts?.signal?.aborted) {
+      throw err;
+    }
+    consecutiveFailures += 1;
+    if (consecutiveFailures > maxRetries) {
+      throw err;
+    }
+    const delayMs = baseDelayMs * 2 ** (consecutiveFailures - 1);
+    await sleepFn(delayMs, opts?.signal);
+    needsOffsetQuery = true;
+  };
+
+  while (offset < totalSize) {
+    if (needsOffsetQuery) {
+      let probeRes: Response;
+      try {
+        probeRes = await fetchImpl(session.upload_url, {
+          method,
+          headers: {
+            ...baseHeaders,
+            "Content-Length": "0",
+            "Content-Range": `bytes */${totalSize}`,
+          },
+          body: new Uint8Array(0),
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        });
+      } catch (cause) {
+        const netErr = new SwarmClientError({
+          code: "NETWORK_ERROR",
+          operation,
+          message: errorMessage(cause, "Resumable upload offset query failed"),
+          retryable: true,
+          cause,
+        });
+        await scheduleRetry(netErr);
+        continue;
+      }
+
+      if (probeRes.status === 200 || probeRes.status === 201) {
+        const etag = probeRes.headers.get("etag") ?? undefined;
+        await probeRes.body?.cancel().catch(() => undefined);
+        return {
+          upload_id: session.upload_id,
+          gcs_uri: session.gcs_uri,
+          status: probeRes.status,
+          ...(etag ? { etag } : {}),
+        };
+      }
+
+      if (probeRes.status === 308) {
+        const committedNext = parseGcsRangeNextOffset(probeRes.headers.get("range"), totalSize);
+        await probeRes.body?.cancel().catch(() => undefined);
+        if (committedNext !== undefined && committedNext >= totalSize) {
+          const incompleteErr = new SwarmClientError({
+            code: "HTTP_ERROR",
+            operation,
+            message: `Resumable upload offset query returned HTTP 308 after full byte range (${totalSize} bytes)`,
+            status: 308,
+            retryable: true,
+          });
+          await scheduleRetry(incompleteErr);
+          continue;
+        }
+        const nextOffset = committedNext ?? 0;
+        if (nextOffset > failedOffset) {
+          consecutiveFailures = 0;
+        }
+        offset = nextOffset;
+        needsOffsetQuery = false;
+        continue;
+      }
+
+      const probeErr = await buildHttpUploadError(
+        probeRes,
+        operation,
+        "Resumable upload offset query failed",
+      );
+      if (probeErr.retryable) {
+        await scheduleRetry(probeErr);
+        continue;
+      }
+      throw probeErr;
+    }
+
+    const chunkLen = Math.min(chunkBytes, totalSize - offset);
+    const end = offset + chunkLen - 1;
+    const chunk = await readChunk(offset, chunkLen);
+    if (chunk.byteLength !== chunkLen) {
+      throw new SwarmClientError({
+        code: "STORAGE_ERROR",
+        operation,
+        message: `Expected ${chunkLen} bytes for upload chunk [${offset}-${end}/${totalSize}], got ${chunk.byteLength}`,
+      });
+    }
+
+    let response: Response;
+    try {
+      response = await fetchImpl(session.upload_url, {
+        method,
+        headers: {
+          ...baseHeaders,
+          "Content-Length": String(chunkLen),
+          "Content-Range": `bytes ${offset}-${end}/${totalSize}`,
+        },
+        body: chunk as unknown as BodyInit,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      });
+    } catch (cause) {
+      failedOffset = offset;
+      const netErr = new SwarmClientError({
+        code: "NETWORK_ERROR",
+        operation,
+        message: errorMessage(cause, `Signed URL chunk upload failed at bytes ${offset}-${end}/${totalSize}`),
+        retryable: true,
+        cause,
+      });
+      await scheduleRetry(netErr);
+      continue;
+    }
+
+    if (response.status === 200 || response.status === 201) {
+      const etag = response.headers.get("etag") ?? undefined;
+      await response.body?.cancel().catch(() => undefined);
+      return {
+        upload_id: session.upload_id,
+        gcs_uri: session.gcs_uri,
+        status: response.status,
+        ...(etag ? { etag } : {}),
+      };
+    }
+
+    if (response.status === 308) {
+      const rangeNext = parseGcsRangeNextOffset(response.headers.get("range"), totalSize);
+      await response.body?.cancel().catch(() => undefined);
+      if (rangeNext !== undefined) {
+        if (rangeNext >= totalSize) {
+          failedOffset = offset;
+          const err = new SwarmClientError({
+            code: "HTTP_ERROR",
+            operation,
+            message: `Signed URL chunk upload returned HTTP 308 after final byte (${totalSize} bytes)`,
+            status: 308,
+            retryable: true,
+          });
+          await scheduleRetry(err);
+          continue;
+        }
+        if (rangeNext > offset) {
+          offset = rangeNext;
+          consecutiveFailures = 0;
+          continue;
+        }
+        failedOffset = offset;
+        const noProgressErr = new SwarmClientError({
+          code: "HTTP_ERROR",
+          operation,
+          message: `Signed URL chunk upload made no progress at offset ${offset} (Range committed up to ${rangeNext - 1})`,
+          status: 308,
+          retryable: true,
+        });
+        await scheduleRetry(noProgressErr);
+        continue;
+      }
+      if (end < totalSize - 1) {
+        offset = end + 1;
+        consecutiveFailures = 0;
+        continue;
+      }
+      failedOffset = offset;
+      const trailingErr = new SwarmClientError({
+        code: "HTTP_ERROR",
+        operation,
+        message: `Signed URL final chunk upload returned HTTP 308 without completion`,
+        status: 308,
+        retryable: true,
+      });
+      await scheduleRetry(trailingErr);
+      continue;
+    }
+
+    const httpErr = await buildHttpUploadError(response, operation);
+    if (httpErr.retryable) {
+      failedOffset = offset;
+      await scheduleRetry(httpErr);
+      continue;
+    }
+    throw httpErr;
+  }
+
+  throw new SwarmClientError({
+    code: "INVALID_RESPONSE",
+    operation,
+    message: "Resumable upload ended without receiving HTTP 200 or 201 completion response",
+  });
 }
 
 export interface VerifiedProofRecord {
@@ -703,6 +1054,17 @@ export class ShillbotApiClient {
     return uploadLeanArtifactToSignedUrl(session, bytesOrStream, {
       fetch: opts?.fetch ?? this.http.fetchImpl,
       signal: opts?.signal,
+    });
+  }
+  uploadLeanArtifactChunkedToSignedUrl(
+    session: LeanUploadSessionResponse,
+    totalSize: number,
+    readChunk: ReadArtifactChunk,
+    opts?: UploadLeanArtifactChunkedOptions,
+  ): Promise<UploadLeanArtifactResult> {
+    return uploadLeanArtifactChunkedToSignedUrl(session, totalSize, readChunk, {
+      ...opts,
+      fetch: opts?.fetch ?? this.http.fetchImpl,
     });
   }
   preflightTask<TResponse = PreflightTaskResponse>(

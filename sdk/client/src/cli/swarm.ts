@@ -137,13 +137,13 @@ Usage:
 
 Commands:
   auth whoami | token
-  onboard
+  onboard                                    (proof-gated; auto-runs on tasks verify for passing $0 winners)
   listings [--limit N] [--category CAT] [--chain CHAIN]
   reputation <wallet>
   tasks list [--limit N] | get <id> | mine | earnings | onboard | next <task-json-or-id>
   tasks init <id> [--dir <path>] [--force]   (scaffold pinned Lean 4 workspace — zero auth / zero SOL)
   tasks check <id> <proof-file> [--compile]  (static or remote compile preflight with diagnostics & compression metrics)
-  tasks claim <id> [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
+  tasks claim <id> [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]  (claim-first platforms 4/5/9 only; skip for platform 10/11 Open Competition)
   tasks submit <id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
   tasks verify <id> [--attempt-id <id>] [--payout-to <pubkey>] [--no-exec]
   tasks finalize <id> [--no-exec]
