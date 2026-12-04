@@ -2240,4 +2240,36 @@ mod tests {
             "expected BadRequest for poisoned HTML safetensors blob, got: {poison_err:?}"
         );
     }
+
+    #[test]
+    fn resolve_latent_packets_bucket_derives_prod_default_without_env_drift() {
+        assert_eq!(
+            crate::resolve_latent_packets_bucket(None, Some("coordination-game-prod"), false),
+            Some("coordination-game-prod-lean-submissions".to_string())
+        );
+        assert_eq!(
+            crate::resolve_latent_packets_bucket(
+                Some("custom-latent-bucket"),
+                Some("coordination-game-prod"),
+                true
+            ),
+            Some("custom-latent-bucket".to_string())
+        );
+        assert_eq!(
+            crate::resolve_latent_packets_bucket(
+                Some("disabled"),
+                Some("coordination-game-prod"),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            crate::resolve_latent_packets_bucket(None, Some("coordination-game-prod"), true),
+            None
+        );
+        assert_eq!(
+            crate::resolve_latent_packets_bucket(None, Some("test-project"), false),
+            None
+        );
+    }
 }

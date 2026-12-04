@@ -228,14 +228,26 @@ pub async fn initialize_with_dependencies(
         .clone()
         .unwrap_or_else(|| Arc::new(swarm_comms::RealtimeHub::new()));
     let latent_blob_storage: Arc<dyn swarm_comms::LatentBlobStorage> = {
-        let bucket = load_env_or("LATENT_PACKETS_BUCKET", "");
-        if bucket.trim().is_empty() {
-            Arc::new(swarm_comms::DisabledLatentBlobStorage)
-        } else {
-            Arc::new(swarm_comms::GcsLatentBlobStorage::new(
-                rpc_client.clone(),
-                bucket,
-            ))
+        let combined_isolated = std::env::var("COMBINED_ISOLATED")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        match resolve_latent_packets_bucket(
+            std::env::var("LATENT_PACKETS_BUCKET").ok().as_deref(),
+            Some(cfg.gcp_project_id.as_str()),
+            combined_isolated,
+        ) {
+            Some(bucket) => {
+                tracing::info!(
+                    service = "mcp-server",
+                    bucket = %bucket,
+                    "enabled GCS ephemeral Universal Neuralese latent packet staging"
+                );
+                Arc::new(swarm_comms::GcsLatentBlobStorage::new(
+                    rpc_client.clone(),
+                    bucket,
+                ))
+            }
+            None => Arc::new(swarm_comms::DisabledLatentBlobStorage),
         }
     };
     let comms_state = Arc::new(comms::CommsService::new(
@@ -607,6 +619,31 @@ async fn load_per_network_rpcs(cfg: &StartupConfig) -> (String, String) {
             .unwrap_or_else(|| "https://api.devnet.solana.com".to_string())
     };
     (mainnet, devnet)
+}
+
+/// Resolve the GCS staging bucket for 24h-TTL Universal Neuralese `.safetensors`
+/// blobs without requiring Terraform env mutations on coordinated-release API
+/// services. Mirrors `shillbot-api::resolve_lean_submissions_bucket` (39a30826):
+/// explicit `LATENT_PACKETS_BUCKET` wins (`"disabled"`/`"none"` opts out);
+/// otherwise derives `{GCP_PROJECT_ID}-lean-submissions` for non-isolated prod.
+pub(crate) fn resolve_latent_packets_bucket(
+    explicit_env: Option<&str>,
+    gcp_project_id: Option<&str>,
+    combined_isolated: bool,
+) -> Option<String> {
+    if let Some(raw) = explicit_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("disabled") || raw.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(raw.to_string());
+    }
+    if combined_isolated {
+        return None;
+    }
+    gcp_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(*s, "test-project" | "local-project"))
+        .map(|project_id| format!("{project_id}-lean-submissions"))
 }
 
 // Router assembly wires many independent states/handles in one place; grouping
