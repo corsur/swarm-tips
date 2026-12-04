@@ -458,7 +458,9 @@ mod tests {
         let mut small = BTreeMap::new();
         small.insert("codec".into(), "platos-key-v1".into());
         let ok_blob = build_safetensors_bytes("bf16", &shape, &data, Some(small)).unwrap();
-        assert!(validate_safetensors_prefix(&ok_blob, ok_blob.len() as u64, &shape, "bf16").is_ok());
+        assert!(
+            validate_safetensors_prefix(&ok_blob, ok_blob.len() as u64, &shape, "bf16").is_ok()
+        );
         assert!(validate_safetensors_prefix_with_options(
             &ok_blob,
             ok_blob.len() as u64,
@@ -472,7 +474,9 @@ mod tests {
         let mut big = BTreeMap::new();
         big.insert("prompt".into(), "A".repeat(300));
         let big_blob = build_safetensors_bytes("bf16", &shape, &data, Some(big)).unwrap();
-        assert!(validate_safetensors_prefix(&big_blob, big_blob.len() as u64, &shape, "bf16").is_err());
+        assert!(
+            validate_safetensors_prefix(&big_blob, big_blob.len() as u64, &shape, "bf16").is_err()
+        );
 
         // > 8 keys rejected.
         let mut many = BTreeMap::new();

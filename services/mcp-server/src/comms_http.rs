@@ -741,12 +741,7 @@ async fn ws_upgrade_handler(
         ));
     }
 
-    let me = if let Some(ticket) = q
-        .ticket
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let me = if let Some(ticket) = q.ticket.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         match state.consume_ws_ticket(ticket) {
             Ok(w) => w,
             Err(e) => return comms_err_response(e),

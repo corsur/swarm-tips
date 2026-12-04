@@ -238,14 +238,15 @@ fn is_exempt_probe_or_preflight(method: &Method, path: &str) -> bool {
 }
 
 fn is_comms_room_message_write(method: &Method, path: &str) -> bool {
-    *method == Method::POST
-        && path.starts_with("/v1/comms/rooms/")
-        && path.ends_with("/messages")
+    *method == Method::POST && path.starts_with("/v1/comms/rooms/") && path.ends_with("/messages")
 }
 
 fn verified_wallet_rate_key(headers: &HeaderMap, jwt_secret: Option<&str>) -> Option<String> {
     let secret = jwt_secret?;
-    let raw_auth = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let raw_auth = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
     let token = raw_auth
         .strip_prefix("Bearer ")
         .or_else(|| raw_auth.strip_prefix("bearer "))

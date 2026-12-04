@@ -579,7 +579,10 @@ impl CommsPayload {
         self.validate_with_text_limit(MAX_TEXT_BYTES)
     }
 
-    pub fn validate_with_text_limit(&self, max_text_bytes: usize) -> Result<(), CommsValidationError> {
+    pub fn validate_with_text_limit(
+        &self,
+        max_text_bytes: usize,
+    ) -> Result<(), CommsValidationError> {
         let cap = max_text_bytes.clamp(1, MAX_TEXT_BYTES);
         match self {
             Self::Text { text } => {
@@ -916,9 +919,7 @@ pub fn validate_peer_direct_uri_with_options(
                     "loopback or cloud metadata host `{domain}` is forbidden in peer_direct_uri"
                 )));
             }
-            if !allow_private_lan
-                && (lower.ends_with(".local") || lower.ends_with(".internal"))
-            {
+            if !allow_private_lan && (lower.ends_with(".local") || lower.ends_with(".internal")) {
                 return Err(CommsValidationError::InvalidPeerUri(format!(
                     "private LAN domain `{domain}` requires AllowlistOnly peer consent"
                 )));
@@ -1108,7 +1109,9 @@ mod tests {
         assert!(validate_peer_direct_uri("https://user:pass@10.0.0.2:9000/pkt").is_err());
         // Cloud metadata & loopback are unconditionally forbidden.
         assert!(validate_peer_direct_uri("http://169.254.169.254/latest/meta-data/").is_err());
-        assert!(validate_peer_direct_uri("http://metadata.google.internal/computeMetadata").is_err());
+        assert!(
+            validate_peer_direct_uri("http://metadata.google.internal/computeMetadata").is_err()
+        );
         assert!(validate_peer_direct_uri("http://127.0.0.1:8080/kv").is_err());
         assert!(validate_peer_direct_uri("http://localhost:8080/kv").is_err());
         assert!(validate_peer_direct_uri("http://[::1]:8080/kv").is_err());
@@ -1116,7 +1119,9 @@ mod tests {
         // Private RFC1918 allowed ONLY when allow_private_lan=true (AllowlistOnly cluster).
         assert!(validate_peer_direct_uri_with_options("http://10.0.0.2:9000/pkt", true).is_ok());
         assert!(validate_peer_direct_uri_with_options("http://10.0.0.2:9000/pkt", false).is_err());
-        assert!(validate_peer_direct_uri_with_options("https://gpu.example.com/pkt", false).is_ok());
+        assert!(
+            validate_peer_direct_uri_with_options("https://gpu.example.com/pkt", false).is_ok()
+        );
         assert!(validate_exact_refs(&serde_json::json!(["not-an-object"])).is_err());
         assert!(validate_exact_refs(&serde_json::json!({"file": "a.lean"})).is_ok());
 
@@ -1125,7 +1130,9 @@ mod tests {
         assert!(validate_seat_alias("worker_3").is_ok());
         assert!(validate_seat_alias(" Cobalt ").is_err());
         assert!(validate_seat_alias("bad\u{202E}bidi").is_err());
-        assert!(is_valid_guest_principal("guest:550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_valid_guest_principal(
+            "guest:550e8400-e29b-41d4-a716-446655440000"
+        ));
         assert!(!is_valid_guest_principal("guest:"));
         assert!(!is_valid_guest_principal("solana:main:abc"));
     }

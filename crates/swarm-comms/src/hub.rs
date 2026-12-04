@@ -746,7 +746,10 @@ mod tests {
         let (tx5, _rx5) = hub.connect("agent1", ["swarm:4".to_string()]);
         assert!(tx_swarm.is_closed());
         assert!(!tx_game.is_closed());
-        assert_eq!(hub.connection_count("agent1"), MAX_CONNECTIONS_PER_PRINCIPAL);
+        assert_eq!(
+            hub.connection_count("agent1"),
+            MAX_CONNECTIONS_PER_PRINCIPAL
+        );
 
         // Disconnecting tx_game leaves tx3..tx5 alive.
         hub.disconnect_if_same("agent1", &tx_game);

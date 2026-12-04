@@ -21,13 +21,13 @@ use std::time::{Duration as StdDuration, Instant};
 use swarm_comms::{
     canonical_dm_room_id, intersect_shared_codecs, is_valid_guest_principal,
     validate_client_msg_id, validate_codec_id, validate_dtype, validate_exact_refs,
-    validate_peer_direct_uri_with_options, validate_room_id, validate_seat_alias,
-    validate_safetensors_prefix_with_options, validate_sha256_hex, validate_shape, BlobError,
-    BlobStream, CommsModality, CommsPayload, HubDeliveryStats, HubFrame, LatentAcceptPolicy,
-    LatentBlobStorage, LatentCapabilitiesDoc, LatentCodecSpec, LatentPacketEnvelope,
-    LatentTransport, MemberRole, PublicLatentPeerView, RealtimeHub, RoomAccessGate, RoomKind,
-    RoomMember, RoomMessage, RoomPolicy, MAX_LATENT_PACKET_BYTES, MAX_ROOM_MEMBERS,
-    MIN_LATENT_PACKET_BYTES, SAFETENSORS_HEADER_MAX_BYTES,
+    validate_peer_direct_uri_with_options, validate_room_id,
+    validate_safetensors_prefix_with_options, validate_seat_alias, validate_sha256_hex,
+    validate_shape, BlobError, BlobStream, CommsModality, CommsPayload, HubDeliveryStats, HubFrame,
+    LatentAcceptPolicy, LatentBlobStorage, LatentCapabilitiesDoc, LatentCodecSpec,
+    LatentPacketEnvelope, LatentTransport, MemberRole, PublicLatentPeerView, RealtimeHub,
+    RoomAccessGate, RoomKind, RoomMember, RoomMessage, RoomPolicy, MAX_LATENT_PACKET_BYTES,
+    MAX_ROOM_MEMBERS, MIN_LATENT_PACKET_BYTES, SAFETENSORS_HEADER_MAX_BYTES,
 };
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -605,9 +605,7 @@ impl CommsService {
         };
         policy.validate()?;
 
-        let shared_codecs = self
-            .compute_room_shared_codecs(&policy, &members)
-            .await?;
+        let shared_codecs = self.compute_room_shared_codecs(&policy, &members).await?;
         let expires_at = now
             .checked_add_signed(Duration::hours(ttl_hours as i64))
             .unwrap_or(now);
@@ -794,12 +792,11 @@ impl CommsService {
         let kind = validate_room_id(room_id)?;
         let latest_seq = match kind {
             RoomKind::Dm => 0,
-            RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
-                self.load_room(room_id)
-                    .await?
-                    .map(|r| r.next_seq)
-                    .unwrap_or(0)
-            }
+            RoomKind::Swarm | RoomKind::Game | RoomKind::Task => self
+                .load_room(room_id)
+                .await?
+                .map(|r| r.next_seq)
+                .unwrap_or(0),
         };
         let latest_cursor = self
             .load_latest_visible_cursor(caller_caip10, room_id)
@@ -1204,7 +1201,14 @@ impl CommsService {
 
         let now = Utc::now();
         let (seq, msg_expires_at, anonymize, from_seat, target_seats) = self
-            .prepare_room_write_meta(&req.room_id, kind, from_caip10, &recipients, is_whisper, now)
+            .prepare_room_write_meta(
+                &req.room_id,
+                kind,
+                from_caip10,
+                &recipients,
+                is_whisper,
+                now,
+            )
             .await?;
 
         let msg_id = make_msg_id(now);
@@ -1285,7 +1289,9 @@ impl CommsService {
         self.authorize_ws_subscribe(caller_caip10, room_id).await?;
         let anonymize = self.room_is_anonymized(room_id).await?;
         let want = limit.clamp(1, MAX_HISTORY_PAGE) as usize;
-        let page_size = want.saturating_mul(2).clamp(20, (MAX_HISTORY_PAGE as usize).saturating_mul(2)) as u32;
+        let page_size =
+            want.saturating_mul(2)
+                .clamp(20, (MAX_HISTORY_PAGE as usize).saturating_mul(2)) as u32;
 
         let mut visible: Vec<RoomMessage> = Vec::with_capacity(want);
         let mut scan_cursor: Option<String> = after_cursor
@@ -1324,15 +1330,12 @@ impl CommsService {
         }
 
         // Echo prior cursor when empty; never expose an invisible whisper's msg_id.
-        let next_cursor = visible
-            .last()
-            .map(|m| m.msg_id.clone())
-            .or_else(|| {
-                after_cursor
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
+        let next_cursor = visible.last().map(|m| m.msg_id.clone()).or_else(|| {
+            after_cursor
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
         Ok((visible, next_cursor))
     }
 
@@ -1419,9 +1422,7 @@ impl CommsService {
                 }
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
-                let room = self
-                    .get_room_for_member_raw(from_caip10, &room_id)
-                    .await?;
+                let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
                 if room.closed {
                     return Err(CommsError::BadRequest("room is closed".into()));
                 }
@@ -1572,11 +1573,7 @@ impl CommsService {
                         .and_then(|m| m.seat_alias.clone())
                 })
                 .collect();
-            let exp = room
-                .expires_at
-                .as_ref()
-                .map(|t| t.0)
-                .unwrap_or(default_exp);
+            let exp = room.expires_at.as_ref().map(|t| t.0).unwrap_or(default_exp);
             return Ok((seq, exp, anonymize, from_seat, target_seats));
         }
 
@@ -1625,11 +1622,7 @@ impl CommsService {
                                     .and_then(|m| m.seat_alias.clone())
                             })
                             .collect();
-                        let exp = room
-                            .expires_at
-                            .as_ref()
-                            .map(|t| t.0)
-                            .unwrap_or(default_exp);
+                        let exp = room.expires_at.as_ref().map(|t| t.0).unwrap_or(default_exp);
                         tx_db
                             .fluent()
                             .update()
@@ -1663,7 +1656,10 @@ impl CommsService {
             .unwrap_or_else(|p| p.into_inner());
         if map.len() >= MAX_ROOM_RATE_BUCKETS {
             map.retain(|_, q| {
-                while q.front().is_some_and(|t| now.saturating_duration_since(*t) >= window) {
+                while q
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+                {
                     q.pop_front();
                 }
                 !q.is_empty()
@@ -1672,7 +1668,10 @@ impl CommsService {
         let q = map
             .entry((room_id.to_string(), wallet.to_string()))
             .or_default();
-        while q.front().is_some_and(|t| now.saturating_duration_since(*t) >= window) {
+        while q
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+        {
             q.pop_front();
         }
         if q.len() >= max_per_min as usize {
@@ -1813,11 +1812,10 @@ impl CommsService {
         #[cfg(test)]
         if self.db.is_none() {
             let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
-            let record = store
-                .packets
-                .get(packet_id)
-                .cloned()
-                .ok_or_else(|| CommsError::NotFound(format!("packet `{packet_id}` not found")))?;
+            let record =
+                store.packets.get(packet_id).cloned().ok_or_else(|| {
+                    CommsError::NotFound(format!("packet `{packet_id}` not found"))
+                })?;
             validate_blob_download_record(&record, caller_caip10, now)?;
 
             let wallet_egress = store
@@ -2298,7 +2296,10 @@ impl CommsService {
                 .select()
                 .from(COMMS_MESSAGES_SUBCOLLECTION)
                 .parent(&parent)
-                .filter(|q| q.field(firestore::path!(RoomMessage::msg_id)).greater_than(after_id))
+                .filter(|q| {
+                    q.field(firestore::path!(RoomMessage::msg_id))
+                        .greater_than(after_id)
+                })
                 .order_by([(
                     firestore::path!(RoomMessage::msg_id),
                     FirestoreQueryDirection::Ascending,
@@ -2442,7 +2443,9 @@ fn validate_blob_download_record(
 }
 
 fn compute_downloads_remaining(recipient_count: usize) -> u32 {
-    let base = u32::try_from(recipient_count).unwrap_or(64).saturating_add(1);
+    let base = u32::try_from(recipient_count)
+        .unwrap_or(64)
+        .saturating_add(1);
     base.saturating_mul(2).clamp(2, 128)
 }
 
@@ -3347,8 +3350,12 @@ mod tests {
         assert_eq!(moss_from_ember.team_id, Some(2));
 
         // Layer 2 (Live WS frame): Cobalt subscribes; Ember broadcasts + whispers Moss via target_seats.
-        let (_tx0, mut rx0) = svc.hub().connect(p0.clone(), ["game:tribunal-1".to_string()]);
-        let (_tx2, mut rx2) = svc.hub().connect(p2.clone(), ["game:tribunal-1".to_string()]);
+        let (_tx0, mut rx0) = svc
+            .hub()
+            .connect(p0.clone(), ["game:tribunal-1".to_string()]);
+        let (_tx2, mut rx2) = svc
+            .hub()
+            .connect(p2.clone(), ["game:tribunal-1".to_string()]);
 
         let r1 = svc
             .send_room_text(
@@ -3442,8 +3449,14 @@ mod tests {
         let peer = sol_caip(41);
 
         // WalletVerified tier gets 5 pkts / 16 MiB/day; Reputable keeps 500 pkts / 1 GiB/day.
-        assert_eq!(latent_tier_limits(SenderTier::WalletVerified), (5, 16 * 1024 * 1024));
-        assert_eq!(latent_tier_limits(SenderTier::Reputable), (500, 1024 * 1024 * 1024));
+        assert_eq!(
+            latent_tier_limits(SenderTier::WalletVerified),
+            (5, 16 * 1024 * 1024)
+        );
+        assert_eq!(
+            latent_tier_limits(SenderTier::Reputable),
+            (500, 1024 * 1024 * 1024)
+        );
 
         for i in 0..MAX_ACTIVE_ROOMS_PER_WALLET {
             svc.create_swarm_room(
