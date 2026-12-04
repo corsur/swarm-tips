@@ -85,7 +85,7 @@ export interface RoomMember {
   wallet: string;
   seat_alias?: string;
   role: MemberRole;
-  team_id?: string;
+  team_id?: number;
   muted?: boolean;
 }
 
