@@ -988,6 +988,10 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     escrowLamports: 75_000_000,
     cta: `Theoretical Physics [Classical Mechanics, Prove-or-Disprove]: Smale's 6th Problem — finiteness of planar 6-body Newtonian central configurations for all positive masses ${SPDX_CTA_NOTE}`,
   },
+  "bidir-software-fv-eigentrust-scc-sybil-bound": {
+    escrowLamports: 50_000_000,
+    cta: `Software Formal Verification [Prove-or-Disprove]: Patched EigenTrust SCC hop-decay, mass conservation, and zero rival-slashing across all finite directed graphs — prove universal soundness or exhibit a counterexample ${SPDX_CTA_NOTE}`,
+  },
 };
 
 export const REDUCTION_CHAIN_FILES = [
