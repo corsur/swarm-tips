@@ -23,7 +23,22 @@
           "web_literature_checked": true,
           "notes": "Policy v6 export-kernel frontier benchmark targeting Mathlib's canonical RiemannHypothesis (Lean v4.35.0 + Mathlib 56a00585). Audited statement + non-vacuity witness (riemannZeta 0 != 0 and riemannZeta (-2) = 0, 0 sorry/axioms), confirmed non-triviality against automated Mathlib probes, and explicitly classified as verified-frontier-benchmark (capped <= 0.05 SOL, requires --allow-verified-frontier-benchmark opt-in + Policy v6 dual-kernel verification via con-leche and con-ron/nanoda_bin) to stress-test external solver submission of the Nov 2026 Alpoge / Sernau compact RH proof without weakening published-theorem guards."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "benchmark-rh-alpoge-v6",
+        "status": "verified-frontier-benchmark",
+        "statement_sha256": "d3a7ebf2cd456571276cf9da3cffbb7839d66dee75562cd7a314cae34589ad00",
+        "nonvacuous_sha256": "7ca2cf1ef2b2fa2e18cee99397cf037e0ecf93424fcffa05b81d788a8c87a3c4",
+        "literature_checked": "2026-12-04",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-04T20:16:00Z",
+        "web_literature_checked": true,
+        "issued_at": 1796444883,
+        "expires_at": 1799036883,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "3iovcfKeMyVgkPPkuLP9Nd8XMfD3ibYAGuXz6BwiYFiUSK9DfHDcpcY2FmfdL4VwnuK4ELBNYcQ2P2d19GffHKAF"
+      }
     },
     "bidir-brocard-factorial-squares": {
       "status": "open-problem",
