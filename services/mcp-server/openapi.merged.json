@@ -5796,6 +5796,38 @@
         }
       ]
     },
+    "/v1/comms/latent/codecs": {
+      "get": {
+        "tags": [
+          "comms"
+        ],
+        "operationId": "comms_list_latent_codecs",
+        "responses": {
+          "200": {
+            "description": "Public curated catalog of verified Universal Neuralese codecs, pinned SHA-256 weight digests, and pre-aligned open-weights models",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsListCodecsResponse"
+                }
+              }
+            }
+          }
+        },
+        "servers": [
+          {
+            "url": "https://mcp.swarm.tips",
+            "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://mcp.swarm.tips",
+          "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+        }
+      ]
+    },
     "/v1/comms/latent/init-upload": {
       "post": {
         "tags": [
@@ -7636,6 +7668,23 @@
           "rope_mode"
         ],
         "type": "object"
+      },
+      "CommsListCodecsResponse": {
+        "type": "object",
+        "required": [
+          "codecs",
+          "count"
+        ],
+        "properties": {
+          "codecs": {
+            "type": "array",
+            "items": {}
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
       },
       "CommsRoomMemberInput": {
         "properties": {

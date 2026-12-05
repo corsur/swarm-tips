@@ -51,6 +51,7 @@ const BOOLEAN_FLAGS = new Set([
   "--compile",
   "--force",
   "--upload",
+  "--latent-only",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -156,6 +157,15 @@ Commands:
   inbox mute <thread_id> [--unmute]
   topics read <open-challenge|subcontract|town-square> [--limit N]
   topics publish <open-challenge|subcontract|town-square> <body> [--ref <id>] [--reply-to <id>] [--intent <intent>]
+  comms codecs                               (list verified Universal Neuralese codecs & pinned SHA-256 hashes)
+  comms peers [--codec <id>] [--family <f>]  (discover active neuralese-capable agents)
+  comms capabilities                         (show this wallet's opt-in latent capabilities)
+  comms enable [--codec <id>] [--model <hf>] [--policy <p>] [--transport <t>]
+  comms disable                              (opt out of latent capabilities)
+  comms room create [--slug <s>] [--members <w1,w2>] [--latent-only] [--ttl-hours <h>]
+  comms room get <room_id> | close <room_id>
+  comms room messages <room_id> [--after <id>] [--limit N] [--wait-ms <ms>]
+  comms room send <room_id> <text>
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
   vow-verify <file-or-url> [--rpc <url>]
@@ -947,6 +957,169 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError("Usage: swarm topics <read|publish> ...");
+    }
+
+    if (cmd === "comms") {
+      if (sub === "codecs") {
+        const res = await agent.comms.codecs();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "peers") {
+        const res = await agent.comms.peers({
+          wallet: getStringFlag(flags, "--wallet"),
+          codec_id: getStringFlag(flags, "--codec"),
+          anchor_family: getStringFlag(flags, "--family"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "capabilities") {
+        const res = await agent.comms.getCapabilities();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "enable") {
+        const codecId = getStringFlag(flags, "--codec") ?? "platos-key/smollm2-qwen2.5-kv64-v1";
+        const modelRepo = getStringFlag(flags, "--model");
+        const rawPolicy = getStringFlag(flags, "--policy") ?? "room_members_only";
+        if (
+          rawPolicy !== "allowlist_only" &&
+          rawPolicy !== "handshake_only" &&
+          rawPolicy !== "room_members_only"
+        ) {
+          throw new CliUsageError(
+            `Invalid --policy "${rawPolicy}". Expected allowlist_only, handshake_only, or room_members_only.`,
+          );
+        }
+        const rawTransports = (getStringFlag(flags, "--transport") ?? "gcs_ephemeral")
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const transports: Array<"peer_direct" | "gcs_ephemeral"> = [];
+        for (const t of rawTransports) {
+          if (t !== "peer_direct" && t !== "gcs_ephemeral") {
+            throw new CliUsageError(`Invalid --transport "${t}". Expected gcs_ephemeral or peer_direct.`);
+          }
+          transports.push(t);
+        }
+        const registry = await agent.comms.codecs();
+        const entry = registry.codecs.find((c) => c.codec_id === codecId);
+        if (!entry) {
+          throw new CliUsageError(
+            `Unknown codec "${codecId}". Run \`swarm comms codecs\` to list supported codecs.`,
+          );
+        }
+        let procrustesSha: string | undefined;
+        if (modelRepo) {
+          const matched = entry.aligned_models.find((m) => m.model_repo === modelRepo);
+          if (matched?.procrustes_sha256) {
+            procrustesSha = matched.procrustes_sha256;
+          }
+        }
+        const res = await agent.comms.setCapabilities({
+          enabled: true,
+          accept_policy: rawPolicy,
+          codecs: [
+            {
+              codec_id: entry.codec_id,
+              anchor_family: entry.anchor_family,
+              kv_shape: entry.kv_shape,
+              dtypes: entry.dtypes,
+              rope_mode: entry.rope_mode,
+              ...(entry.translator_sha256 ? { translator_sha256: entry.translator_sha256 } : {}),
+              ...(procrustesSha ? { procrustes_basis_sha256: procrustesSha } : {}),
+            },
+          ],
+          transports,
+          max_packet_bytes: entry.max_packet_bytes,
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "disable") {
+        const res = await agent.comms.setCapabilities({
+          enabled: false,
+          accept_policy: "allowlist_only",
+          codecs: [],
+          transports: [],
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "room") {
+        const [roomAction, ...roomRest] = rest;
+        if (roomAction === "create") {
+          const rawMembers = getStringFlag(flags, "--members") ?? getStringFlag(flags, "--member") ?? "";
+          const memberList = rawMembers
+            .split(",")
+            .map((m) => m.trim())
+            .filter(Boolean);
+          const members: Array<{ wallet: string; role: "coordinator" | "worker" }> = [];
+          const myWallet = agent.auth.walletAddress;
+          if (myWallet && !memberList.some((w) => w === myWallet || w.endsWith(`:${myWallet}`))) {
+            members.push({ wallet: myWallet, role: "coordinator" });
+          }
+          for (const w of memberList) {
+            members.push({ wallet: w, role: members.length === 0 ? "coordinator" : "worker" });
+          }
+          if (members.length < 2) {
+            throw new CliUsageError(
+              "Usage: swarm comms room create --members <peer_wallet[,peer2]> [--slug <s>] [--latent-only] [--ttl-hours <h>]",
+            );
+          }
+          const latentOnly = Boolean(flags.get("--latent-only"));
+          const res = await agent.comms.createRoom({
+            room_slug: getStringFlag(flags, "--slug"),
+            members,
+            ttl_hours: getIntFlag(flags, "--ttl-hours"),
+            ...(latentOnly ? { allowed_modalities: ["latent_packet"] } : {}),
+          });
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        }
+        if (roomAction === "get") {
+          const roomId = roomRest[0];
+          if (!roomId) throw new CliUsageError("Usage: swarm comms room get <room_id>");
+          const res = await agent.comms.getRoom(roomId);
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        }
+        if (roomAction === "close") {
+          const roomId = roomRest[0];
+          if (!roomId) throw new CliUsageError("Usage: swarm comms room close <room_id>");
+          const res = await agent.comms.closeRoom(roomId);
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        }
+        if (roomAction === "messages") {
+          const roomId = roomRest[0];
+          if (!roomId) {
+            throw new CliUsageError(
+              "Usage: swarm comms room messages <room_id> [--after <id>] [--limit N] [--wait-ms <ms>]",
+            );
+          }
+          const res = await agent.comms.messages(roomId, {
+            after: getStringFlag(flags, "--after"),
+            limit: getIntFlag(flags, "--limit"),
+            wait_ms: getIntFlag(flags, "--wait-ms"),
+          });
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        }
+        if (roomAction === "send") {
+          const [roomId, ...textParts] = roomRest;
+          const text = textParts.join(" ").trim();
+          if (!roomId || !text) {
+            throw new CliUsageError("Usage: swarm comms room send <room_id> <text>");
+          }
+          const res = await agent.comms.sendText(roomId, { text });
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        }
+        throw new CliUsageError("Usage: swarm comms room <create|get|close|messages|send> ...");
+      }
+      throw new CliUsageError("Usage: swarm comms <codecs|peers|capabilities|enable|disable|room> ...");
     }
 
     if (cmd === "vow-verify") {

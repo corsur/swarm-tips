@@ -158,6 +158,7 @@ pub fn comms_router(state: Arc<CommsHttpState>) -> Router {
             "/v1/comms/latent/capabilities",
             post(set_capabilities_handler).get(get_capabilities_handler),
         )
+        .route("/v1/comms/latent/codecs", get(list_codecs_handler))
         .route("/v1/comms/latent/peers", get(discover_peers_handler))
         .route(
             "/v1/comms/latent/init-upload",
@@ -312,6 +313,21 @@ async fn get_capabilities_handler(
             .into_response(),
         Err(e) => comms_err_response(e),
     }
+}
+
+async fn list_codecs_handler() -> Response {
+    let codecs = swarm_comms::builtin_codec_registry();
+    let count = codecs.len();
+    let body = serde_json::json!({
+        "codecs": codecs,
+        "count": count,
+    });
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(body),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1232,5 +1248,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dl_forbid.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn codecs_endpoint_is_public_and_latent_only_room_blocks_english_text() {
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // Public GET /v1/comms/latent/codecs works without auth and sets Cache-Control.
+        let resp = http
+            .get(format!("{base}/v1/comms/latent/codecs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=300")
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let codecs = body["codecs"].as_array().unwrap();
+        assert!(codecs.len() >= 2);
+        assert_eq!(
+            codecs[0]["codec_id"].as_str(),
+            Some("platos-key/smollm2-qwen2.5-kv64-v1")
+        );
+        assert_eq!(
+            codecs[0]["translator_sha256"].as_str(),
+            Some(swarm_comms::PLATOS_KEY_V1_TRANSLATOR_SHA256)
+        );
+
+        // Create a zero-English room (`allowed_modalities: ["latent_packet"]`) and verify text is rejected.
+        let w1 = solana_sdk::pubkey::Pubkey::new_from_array([31; 32]).to_string();
+        let w2 = solana_sdk::pubkey::Pubkey::new_from_array([32; 32]).to_string();
+        let jwt1 = mint_user_jwt(&w1);
+        let room_resp = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&jwt1)
+            .json(&serde_json::json!({
+                "room_slug": "zero-english-test",
+                "allowed_modalities": ["latent_packet"],
+                "members": [
+                    { "wallet": w1, "role": "coordinator" },
+                    { "wallet": w2, "role": "worker" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(room_resp.status(), StatusCode::CREATED);
+        let room_json: serde_json::Value = room_resp.json().await.unwrap();
+        let room_id = room_json["room_id"].as_str().unwrap();
+
+        let text_resp = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/messages"))
+            .bearer_auth(&jwt1)
+            .json(&serde_json::json!({
+                "modality": "text",
+                "text": "no english allowed"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            text_resp.status() == StatusCode::BAD_REQUEST
+                || text_resp.status() == StatusCode::FORBIDDEN,
+            "expected 400/403 rejecting text in latent-only room, got {}",
+            text_resp.status()
+        );
     }
 }

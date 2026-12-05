@@ -523,6 +523,12 @@ pub struct CommsWsTicketResponse {
     pub ws_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsListCodecsResponse {
+    pub codecs: Vec<serde_json::Value>,
+    pub count: usize,
+}
+
 // ---------------------------------------------------------------------------
 // Documented path stubs (pure utoipa metadata — runtime handlers live in
 // inbox_http.rs, comms_http.rs, listings/mod.rs, discovery/mod.rs, reputation*.rs, lib.rs)
@@ -943,6 +949,18 @@ async fn doc_comms_latent_capabilities_get() {}
 
 #[utoipa::path(
     get,
+    path = "/v1/comms/latent/codecs",
+    operation_id = "comms_list_latent_codecs",
+    tag = "comms",
+    responses(
+        (status = 200, description = "Public curated catalog of verified Universal Neuralese codecs, pinned SHA-256 weight digests, and pre-aligned open-weights models", body = CommsListCodecsResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_latent_codecs() {}
+
+#[utoipa::path(
+    get,
     path = "/v1/comms/latent/peers",
     operation_id = "comms_discover_latent_peers",
     tag = "comms",
@@ -1193,6 +1211,7 @@ impl Modify for SwarmSecurityAddon {
         doc_a2a,
         doc_comms_latent_capabilities_set,
         doc_comms_latent_capabilities_get,
+        doc_comms_latent_codecs,
         doc_comms_latent_peers,
         doc_comms_latent_init_upload,
         doc_comms_latent_blob,
@@ -1243,6 +1262,7 @@ impl Modify for SwarmSecurityAddon {
             CommsLatentCodecSpec,
             CommsSetLatentCapabilitiesRequest,
             CommsLatentCapabilitiesResponse,
+            CommsListCodecsResponse,
             CommsDiscoverPeersResponse,
             CommsInitLatentUploadRequest,
             CommsInitLatentUploadResponse,
@@ -1433,6 +1453,7 @@ mod tests {
             "/internal/build-verify-tx",
             "/a2a",
             "/v1/comms/latent/capabilities",
+            "/v1/comms/latent/codecs",
             "/v1/comms/latent/peers",
             "/v1/comms/latent/init-upload",
             "/v1/comms/latent/{packet_id}/blob",

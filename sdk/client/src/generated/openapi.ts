@@ -199,6 +199,7 @@ export interface OpenApiSchemas {
     rope_mode: string;
     translator_sha256?: string | null;
   };
+  CommsListCodecsResponse: { codecs: Array<unknown>; count: number };
   CommsRoomMemberInput: {
     role: string;
     seat_alias?: string | null;
@@ -1293,6 +1294,9 @@ export interface OpenApiPaths {
     get: OpenApiOperations["comms_get_latent_capabilities"];
     post: OpenApiOperations["comms_set_latent_capabilities"];
   };
+  "/v1/comms/latent/codecs": {
+    get: OpenApiOperations["comms_list_latent_codecs"];
+  };
   "/v1/comms/latent/init-upload": {
     post: OpenApiOperations["comms_init_latent_upload"];
   };
@@ -1422,6 +1426,14 @@ export interface OpenApiOperations {
     params: { path: never; query: never };
     requestBody: never;
     response: OpenApiSchemas["CommsWsTicketResponse"];
+  };
+  comms_list_latent_codecs: {
+    method: "GET";
+    path: "/v1/comms/latent/codecs";
+    server: "https://mcp.swarm.tips";
+    params: { path: never; query: never };
+    requestBody: never;
+    response: OpenApiSchemas["CommsListCodecsResponse"];
   };
   comms_list_room_messages: {
     method: "GET";

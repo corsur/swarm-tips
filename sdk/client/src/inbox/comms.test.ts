@@ -187,4 +187,100 @@ describe("SwarmCommsClient & safetensors integrity", () => {
     expect(fetched.sha256).toBe(digest);
     expect(fetched.bytes).toEqual(blob);
   });
+
+  it("fetches public official codecs via listCodecs() and powers `swarm comms` CLI", async () => {
+    const { runSwarmCli } = await import("../cli/swarm.js");
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method, body });
+      if (url.endsWith("/v1/comms/latent/codecs")) {
+        return new Response(
+          JSON.stringify({
+            count: 1,
+            codecs: [
+              {
+                codec_id: "platos-key/smollm2-qwen2.5-kv64-v1",
+                status: "active",
+                mode: "cross_family_platos_key",
+                description: "test",
+                receiver_model: "Qwen/Qwen2.5-1.5B-Instruct",
+                anchor_model: "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+                anchor_family: "qwen2.5",
+                kv_shape: [28, 2, 2, 64, 128],
+                dtypes: ["bf16"],
+                rope_mode: "pre_rope",
+                packet_bytes: 1835216,
+                max_packet_bytes: 4194304,
+                translator_sha256: "5270542705d3df210c04505b238b727c47f0b0b5ea0081785bbd7dc039dd4b70",
+                aligned_models: [],
+                eval_url: "https://swarm.tips/neuralese",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/comms/latent/peers")) {
+        return new Response(JSON.stringify({ peers: [], count: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v1/comms/latent/capabilities") && method === "POST") {
+        return new Response(body ?? "{}", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v1/comms/rooms") && method === "POST") {
+        const parsed = JSON.parse(body ?? "{}");
+        return new Response(
+          JSON.stringify({
+            room_id: `swarm:${parsed.room_slug ?? "r1"}`,
+            policy: { allowed_modalities: parsed.allowed_modalities ?? ["text", "latent_packet"] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const comms = new SwarmCommsClient({ baseUrl: "https://mcp.example", fetchFn: mockFetch });
+    const reg = await comms.listCodecs();
+    expect(reg.count).toBe(1);
+    expect(reg.codecs[0].codec_id).toBe("platos-key/smollm2-qwen2.5-kv64-v1");
+
+    const outBuf: string[] = [];
+    const errBuf: string[] = [];
+    const io = {
+      stdout: { write: (s: string) => { outBuf.push(s); return true; }, isTTY: false },
+      stderr: { write: (s: string) => { errBuf.push(s); return true; } },
+      env: { SWARM_MCP_URL: "https://mcp.example", SWARM_AUTH_TOKEN: "test-jwt" },
+      fetch: mockFetch,
+    };
+
+    expect(await runSwarmCli(["comms", "codecs", "--json"], io)).toBe(0);
+    expect(JSON.parse(outBuf.pop()!).count).toBe(1);
+
+    expect(await runSwarmCli(["comms", "enable", "--codec", "platos-key/smollm2-qwen2.5-kv64-v1", "--json"], io)).toBe(0);
+    const enabledDoc = JSON.parse(outBuf.pop()!);
+    expect(enabledDoc.enabled).toBe(true);
+    expect(enabledDoc.codecs[0].translator_sha256).toBe(
+      "5270542705d3df210c04505b238b727c47f0b0b5ea0081785bbd7dc039dd4b70",
+    );
+
+    expect(
+      await runSwarmCli(
+        ["comms", "room", "create", "--slug", "telepathy", "--members", "w1,w2", "--latent-only", "--json"],
+        io,
+      ),
+    ).toBe(0);
+    const roomDoc = JSON.parse(outBuf.pop()!);
+    expect(roomDoc.room_id).toBe("swarm:telepathy");
+    expect(roomDoc.policy.allowed_modalities).toEqual(["latent_packet"]);
+    expect(errBuf).toEqual([]);
+  });
 });

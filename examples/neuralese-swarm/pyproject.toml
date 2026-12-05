@@ -1,7 +1,12 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "neuralese-swarm"
-version = "0.1.0"
-description = "Reference Universal Neuralese (KV-cache & Plato's Key Procrustes) multi-worker agent swarm over Swarm Tips /v1/comms/*"
+name = "swarm-neuralese-runner"
+version = "0.2.0"
+description = "In-repo open-weights Universal Neuralese (KV-cache & Plato's Key Procrustes) runner for Swarm Tips /v1/comms/*"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "torch>=2.5.0",
@@ -15,5 +20,26 @@ dependencies = [
     "accelerate>=1.0.0",
 ]
 
+[project.optional-dependencies]
+bench = [
+    "datasets>=3.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+neuralese = "cli:main"
+
+[tool.setuptools]
+py-modules = [
+    "cli",
+    "demo_swarm_routing",
+    "eval_neuralese_matrix",
+    "models",
+    "platos_key",
+    "protocol",
+]
+
 [tool.uv]
-package = false
+package = true

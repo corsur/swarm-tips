@@ -20,6 +20,25 @@ import {
   type TopicPage,
 } from "./inbox/client.js";
 import {
+  SwarmCommsClient,
+  type CommsWsTicket,
+  type CreateSwarmRoomInput,
+  type DiscoverLatentPeersQuery,
+  type DiscoverLatentPeersResponse,
+  type InitLatentUploadInput,
+  type InitLatentUploadReceipt,
+  type LatentCapabilitiesDoc,
+  type ListLatentCodecsResponse,
+  type RoomMember,
+  type RoomMessagesPage,
+  type RoomSendReceipt,
+  type SendRoomLatentInput,
+  type SendRoomTextInput,
+  type SetLatentCapabilitiesInput,
+  type SwarmRoomDoc,
+  type ValidatedSafetensorsHeader,
+} from "./inbox/comms.js";
+import {
   ShillbotApiClient,
   estimateSolanaNetworkFeeLamports,
   normalizeEvmChainId,
@@ -262,6 +281,7 @@ export class SwarmAgent {
   private readonly shillbotClient: ShillbotApiClient;
   private readonly swarmClient: SwarmClient;
   private readonly inboxClient: InboxClient;
+  private readonly commsClient: SwarmCommsClient;
   private readonly gameClient: CoordinationGameApiClient;
   private autoOnboardAttempted = false;
 
@@ -410,6 +430,32 @@ export class SwarmAgent {
     report: (topicId: TopicId, postId: string, reason?: string) => Promise<ReportReceipt>;
   };
 
+  readonly comms: {
+    readonly client: SwarmCommsClient;
+    codecs: () => Promise<ListLatentCodecsResponse>;
+    peers: (query?: DiscoverLatentPeersQuery) => Promise<DiscoverLatentPeersResponse>;
+    setCapabilities: (input: SetLatentCapabilitiesInput) => Promise<LatentCapabilitiesDoc>;
+    getCapabilities: () => Promise<LatentCapabilitiesDoc>;
+    createRoom: (input: CreateSwarmRoomInput) => Promise<SwarmRoomDoc>;
+    getRoom: (roomId: string) => Promise<SwarmRoomDoc>;
+    addMember: (roomId: string, member: RoomMember) => Promise<SwarmRoomDoc>;
+    closeRoom: (roomId: string) => Promise<SwarmRoomDoc>;
+    sendText: (roomId: string, input: SendRoomTextInput) => Promise<RoomSendReceipt>;
+    sendLatent: (roomId: string, input: SendRoomLatentInput) => Promise<RoomSendReceipt>;
+    initLatentUpload: (input: InitLatentUploadInput) => Promise<InitLatentUploadReceipt>;
+    uploadLatentBlob: (uploadUrl: string, bytes: Uint8Array) => Promise<void>;
+    fetchLatentBlob: (
+      packetIdOrBlobPath: string,
+      expectedSha256?: string,
+    ) => Promise<{ bytes: Uint8Array; sha256: string; header: ValidatedSafetensorsHeader }>;
+    messages: (
+      roomId: string,
+      opts?: { after?: string; limit?: number; wait_ms?: number },
+    ) => Promise<RoomMessagesPage>;
+    issueWsTicket: () => Promise<CommsWsTicket>;
+    connectWsUrl: (roomId?: string) => Promise<string>;
+  };
+
   readonly games: {
     readonly api: CoordinationGameApiClient;
     availability: <T = unknown>(network?: SwarmNetwork) => Promise<T>;
@@ -473,6 +519,12 @@ export class SwarmAgent {
       fetchFn: this.fetchImpl as typeof fetch,
       getToken,
       onUnauthorized,
+    });
+
+    this.commsClient = new SwarmCommsClient({
+      baseUrl: this.mcpUrl,
+      fetchFn: this.fetchImpl as typeof fetch,
+      getToken,
     });
 
     this.gameClient = new CoordinationGameApiClient({
@@ -679,6 +731,28 @@ export class SwarmAgent {
       read: (topicId, opts) => self.inboxClient.readTopic(topicId, opts),
       publish: (topicId, body, opts) => self.inboxClient.publishPost(topicId, body, opts),
       report: (topicId, postId, reason) => self.inboxClient.reportPost(topicId, postId, reason),
+    };
+
+    this.comms = {
+      client: this.commsClient,
+      codecs: () => self.commsClient.listCodecs(),
+      peers: (query) => self.commsClient.discoverLatentPeers(query),
+      setCapabilities: (input) => self.commsClient.setLatentCapabilities(input),
+      getCapabilities: () => self.commsClient.getLatentCapabilities(),
+      createRoom: (input) => self.commsClient.createRoom(input),
+      getRoom: (roomId) => self.commsClient.getRoom(roomId),
+      addMember: (roomId, member) => self.commsClient.addRoomMember(roomId, member),
+      closeRoom: (roomId) => self.commsClient.closeRoom(roomId),
+      sendText: (roomId, input) => self.commsClient.sendRoomText(roomId, input),
+      sendLatent: (roomId, input) => self.commsClient.sendLatentPacket(roomId, input),
+      initLatentUpload: (input) => self.commsClient.initLatentUpload(input),
+      uploadLatentBlob: (uploadUrl, bytes) =>
+        self.commsClient.uploadLatentSafetensorsBlob(uploadUrl, bytes),
+      fetchLatentBlob: (packetIdOrBlobPath, expectedSha256) =>
+        self.commsClient.fetchLatentBlob(packetIdOrBlobPath, expectedSha256),
+      messages: (roomId, opts) => self.commsClient.listRoomMessages(roomId, opts),
+      issueWsTicket: () => self.commsClient.issueWsTicket(),
+      connectWsUrl: (roomId) => self.commsClient.connectWsUrl(roomId),
     };
 
     this.games = {

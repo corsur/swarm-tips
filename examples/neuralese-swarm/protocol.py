@@ -13,9 +13,11 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import os
 import socketserver
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import base58
@@ -27,6 +29,8 @@ from safetensors.torch import save as safetensors_save
 
 MAX_LATENT_PACKET_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_LAYER_L2_NORM = 25_000.0
+DEFAULT_COMMS_URL = "https://mcp.swarm.tips"
+DEFAULT_AUTH_URL = "https://api.coordination.game"
 
 
 class LatentSecurityError(ValueError):
@@ -41,12 +45,11 @@ class SwarmAgentIdentity:
     jwt: str
 
 
-def mint_ephemeral_agent(
+def _authenticate_signing_key(
+    sk: SigningKey,
     label: str,
-    auth_base_url: str = "https://api.coordination.game",
+    auth_base_url: str = DEFAULT_AUTH_URL,
 ) -> SwarmAgentIdentity:
-    """Generate a fresh Solana Ed25519 keypair and mint a stateless user JWT."""
-    sk = SigningKey.generate()
     pk_bytes = bytes(sk.verify_key)
     wallet = base58.b58encode(pk_bytes).decode("ascii")
     caip10 = f"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wallet}"
@@ -70,6 +73,71 @@ def mint_ephemeral_agent(
         token = ver.json()["token"]
 
     return SwarmAgentIdentity(label=label, wallet=wallet, caip10=caip10, jwt=token)
+
+
+def mint_ephemeral_agent(
+    label: str,
+    auth_base_url: str = DEFAULT_AUTH_URL,
+) -> SwarmAgentIdentity:
+    """Generate a fresh Solana Ed25519 keypair and mint a stateless user JWT."""
+    return _authenticate_signing_key(SigningKey.generate(), label=label, auth_base_url=auth_base_url)
+
+
+def load_agent_from_keyfile(
+    keypair_path: str | Path,
+    label: str = "agent",
+    auth_base_url: str = DEFAULT_AUTH_URL,
+) -> SwarmAgentIdentity:
+    """Load the exact same Solana CLI JSON `[u8; 64]` or base58 keypair used by `swarm` CLI."""
+    raw = Path(keypair_path).expanduser().read_text(encoding="utf-8").strip()
+    if raw.startswith("["):
+        arr = json.loads(raw)
+        if not isinstance(arr, list) or len(arr) not in (32, 64):
+            raise ValueError(f"Solana JSON keypair must have 32 or 64 bytes, got {len(arr)}")
+        seed = bytes(arr[:32])
+    else:
+        decoded = base58.b58decode(raw)
+        if len(decoded) not in (32, 64):
+            raise ValueError(f"Base58 Solana keypair must decode to 32 or 64 bytes, got {len(decoded)}")
+        seed = decoded[:32]
+    return _authenticate_signing_key(SigningKey(seed), label=label, auth_base_url=auth_base_url)
+
+
+def resolve_agent_identity(
+    label: str = "agent",
+    keypair_file: str | None = None,
+    auth_base_url: str = DEFAULT_AUTH_URL,
+) -> SwarmAgentIdentity:
+    """Use `--keypair-file` / `SOLANA_KEYPAIR_FILE` if provided, otherwise mint an ephemeral agent."""
+    kp = keypair_file or os.environ.get("SOLANA_KEYPAIR_FILE") or os.environ.get("SWARM_KEYPAIR_FILE")
+    if kp:
+        return load_agent_from_keyfile(kp, label=label, auth_base_url=auth_base_url)
+    return mint_ephemeral_agent(label=label, auth_base_url=auth_base_url)
+
+
+def list_official_codecs(base_url: str = DEFAULT_COMMS_URL) -> dict[str, Any]:
+    """Fetch public verified neuralese codecs (`GET /v1/comms/latent/codecs`)."""
+    with httpx.Client(timeout=20.0) as client:
+        r = client.get(f"{base_url.rstrip('/')}/v1/comms/latent/codecs")
+        r.raise_for_status()
+        return r.json()
+
+
+def discover_public_peers(
+    base_url: str = DEFAULT_COMMS_URL,
+    codec_id: str | None = None,
+    anchor_family: str | None = None,
+) -> dict[str, Any]:
+    """Fetch currently registered neuralese peers (`GET /v1/comms/latent/peers`)."""
+    params: dict[str, str] = {}
+    if codec_id:
+        params["codec_id"] = codec_id
+    if anchor_family:
+        params["anchor_family"] = anchor_family
+    with httpx.Client(timeout=20.0) as client:
+        r = client.get(f"{base_url.rstrip('/')}/v1/comms/latent/peers", params=params)
+        r.raise_for_status()
+        return r.json()
 
 
 def sha256_hex(data: bytes) -> str:
@@ -130,7 +198,6 @@ def validate_and_load_kv_safetensors(
     if not torch.isfinite(kv).all():
         raise LatentSecurityError("rejected latent tensor containing NaN or Inf values")
 
-    # Per-layer L2 norm guard against adversarial activation-spike injection
     kv_f32 = kv.float()
     if kv_f32.ndim >= 2:
         layer_norms = kv_f32.flatten(start_dim=1).norm(p=2, dim=1)
@@ -230,9 +297,10 @@ class SwarmCommsClient:
         accept_policy: str = "room_members_only",
         peer_direct_endpoint: str | None = None,
         allowed_peers: list[str] | None = None,
+        enabled: bool = True,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "enabled": True,
+            "enabled": enabled,
             "accept_policy": accept_policy,
             "codecs": codecs,
             "transports": transports,
@@ -249,11 +317,21 @@ class SwarmCommsClient:
         room_slug: str,
         members: list[dict[str, Any]],
         ttl_hours: int = 1,
+        allowed_modalities: list[str] | None = None,
     ) -> dict[str, Any]:
-        r = self._http.post(
-            f"{self.base_url}/v1/comms/rooms",
-            json={"room_slug": room_slug, "members": members, "ttl_hours": ttl_hours},
-        )
+        body: dict[str, Any] = {
+            "room_slug": room_slug,
+            "members": members,
+            "ttl_hours": ttl_hours,
+        }
+        if allowed_modalities is not None:
+            body["allowed_modalities"] = allowed_modalities
+        r = self._http.post(f"{self.base_url}/v1/comms/rooms", json=body)
+        r.raise_for_status()
+        return r.json()
+
+    def get_room(self, room_id: str) -> dict[str, Any]:
+        r = self._http.get(f"{self.base_url}/v1/comms/rooms/{room_id}")
         r.raise_for_status()
         return r.json()
 
@@ -261,6 +339,17 @@ class SwarmCommsClient:
         r = self._http.post(f"{self.base_url}/v1/comms/rooms/{room_id}/close")
         r.raise_for_status()
         return r.json()
+
+    def send_room_text(
+        self,
+        room_id: str,
+        text: str,
+        target_wallets: list[str] | None = None,
+    ) -> httpx.Response:
+        body: dict[str, Any] = {"modality": "text", "text": text}
+        if target_wallets:
+            body["target_wallets"] = target_wallets
+        return self._http.post(f"{self.base_url}/v1/comms/rooms/{room_id}/messages", json=body)
 
     def init_latent_upload(
         self,
@@ -272,25 +361,28 @@ class SwarmCommsClient:
         shape: list[int],
         dtype: str,
         byte_len: int,
+        translator_sha256: str | None = None,
+        procrustes_basis_sha256: str | None = None,
     ) -> dict[str, Any]:
-        r = self._http.post(
-            f"{self.base_url}/v1/comms/latent/init-upload",
-            json={
-                "room_id": room_id,
-                "target_wallets": target_wallets,
-                "codec_id": codec_id,
-                "source_family": source_family,
-                "tensor_sha256": tensor_sha256,
-                "shape": shape,
-                "dtype": dtype,
-                "byte_len": byte_len,
-            },
-        )
+        payload: dict[str, Any] = {
+            "room_id": room_id,
+            "target_wallets": target_wallets,
+            "codec_id": codec_id,
+            "source_family": source_family,
+            "tensor_sha256": tensor_sha256,
+            "shape": shape,
+            "dtype": dtype,
+            "byte_len": byte_len,
+        }
+        if translator_sha256:
+            payload["translator_sha256"] = translator_sha256
+        if procrustes_basis_sha256:
+            payload["procrustes_basis_sha256"] = procrustes_basis_sha256
+        r = self._http.post(f"{self.base_url}/v1/comms/latent/init-upload", json=payload)
         r.raise_for_status()
         return r.json()
 
     def put_gcs_resumable(self, upload_url: str, raw_bytes: bytes) -> None:
-        # Never leak Swarm Bearer auth to the GCS upload session URI.
         with httpx.Client(timeout=60.0) as gcs:
             r = gcs.put(
                 upload_url,
@@ -317,6 +409,8 @@ class SwarmCommsClient:
         peer_direct_uri: str | None = None,
         exact_refs: dict[str, Any] | None = None,
         rope_offset: int = 0,
+        translator_sha256: str | None = None,
+        procrustes_basis_sha256: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "modality": "latent_packet",
@@ -336,6 +430,10 @@ class SwarmCommsClient:
             body["peer_direct_uri"] = peer_direct_uri
         if exact_refs:
             body["exact_refs"] = exact_refs
+        if translator_sha256:
+            body["translator_sha256"] = translator_sha256
+        if procrustes_basis_sha256:
+            body["procrustes_basis_sha256"] = procrustes_basis_sha256
         r = self._http.post(
             f"{self.base_url}/v1/comms/rooms/{room_id}/messages",
             json=body,
@@ -343,10 +441,21 @@ class SwarmCommsClient:
         r.raise_for_status()
         return r.json()
 
-    def list_room_messages(self, room_id: str, limit: int = 50) -> dict[str, Any]:
+    def list_room_messages(
+        self,
+        room_id: str,
+        limit: int = 50,
+        after: str | None = None,
+        wait_ms: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit}
+        if after:
+            params["after"] = after
+        if wait_ms is not None:
+            params["wait_ms"] = wait_ms
         r = self._http.get(
             f"{self.base_url}/v1/comms/rooms/{room_id}/messages",
-            params={"limit": limit},
+            params=params,
         )
         r.raise_for_status()
         return r.json()

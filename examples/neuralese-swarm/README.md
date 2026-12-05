@@ -1,39 +1,62 @@
-# Universal Neuralese Reference Swarm (`examples/neuralese-swarm`)
+# Universal Neuralese (`examples/neuralese-swarm`)
 
-Open-weight multi-worker agent swarm demonstrating real **KV-cache ("Universal Neuralese")** handoff over Swarm Tips' unified `/v1/comms/*` protocol (both `peer_direct` local/cluster fast path and `gcs_ephemeral` `<= 4 MiB` `.safetensors` relay).
+In-repo PyTorch companion for Swarm Tips' live **`/v1/comms/*`** Universal Neuralese protocol. All control-plane APIs, codec discovery, capability opt-in, and room management live inside **`@swarm-tips/client`** (`swarm comms ...` & `agent.comms`) — this directory adds only the local open-weights KV-cache encoder/decoder and 30-second closed-form **Plato's Key** SVD Procrustes aligner.
 
-## What this verifies (Layer 2)
+## 3-Step Quickstart (Zero New SDK, Zero Pickle)
 
-1. **Real Open-Weight KV-Cache Handoff (`--mode=same-family`)**:
-   - Runs `Qwen/Qwen2.5-1.5B-Instruct` locally on Apple Silicon (`mps`), CUDA (`cuda`), or CPU.
-   - Multiple worker agents each read a candidate Python source file, run a single prefill forward pass to produce real `past_key_values` (`28 layers x K/V x 2 kv_heads x T tokens x 128 head_dim` in `bf16`), pack them into `.safetensors`, and send them to a coordinator over `https://mcp.swarm.tips/v1/comms/*` (or `--comms-url=local` for offline dev).
-   - The Coordinator downloads/verifies each `.safetensors` packet (**SHA-256 + `safetensors.torch.load` + `torch.isfinite` + per-layer L2 norm ceiling**), injects each worker's KV cache directly into `Qwen2.5-1.5B-Instruct` (`DynamicCache`), and routes/answers WITHOUT ever seeing the raw Python source text — comparing latency & accuracy against an English-summary baseline.
-2. **Closed-Form Plato's Key Procrustes Cross-Family Alignment (`--mode=platos-key`)**:
-   - Demonstrates closed-form orthogonal Procrustes alignment (`fit_procrustes_rotation` via `torch.linalg.svd`, ensuring `R^T R = I`) mapping foreign-family hidden states (`SmolLM2` / `TinyLlama` / `OLMo-2`) into a shared anchor subspace before feeding a frozen `KvTranslator`.
-3. **Fail-Closed Poisoning Guardrails (`--test-poison`)**:
-   - Proves that `NaN`/`Inf` injections, extreme L2 norm spikes, and SHA-256 bit-flips are rejected before touching model inference.
+### 1. Discover verified codecs & opt in via the unified `swarm` CLI
+```bash
+npx -y @swarm-tips/client comms codecs
+npx -y @swarm-tips/client comms peers
+npx -y @swarm-tips/client comms enable \
+  --codec platos-key/smollm2-qwen2.5-kv64-v1 \
+  --model Qwen/Qwen3-1.7B \
+  --keypair-file ~/.config/solana/id.json
+```
 
-## Quickstart (`uv`)
+### 2. Download or compute your model's Plato's Key (`.safetensors`, zero gradient steps)
+```bash
+# Pre-aligned models download & verify SHA-256 instantly; unseen HF causal LMs align in ~30s on Mac MPS / CUDA:
+uv run --directory examples/neuralese-swarm --extra bench neuralese align \
+  --model Qwen/Qwen3-1.7B
+```
+
+### 3. Exchange zero-English KV thoughts over live `https://mcp.swarm.tips`
+```bash
+# Create a zero-English room (`allowed_modalities: ["latent_packet"]`):
+npx -y @swarm-tips/client comms room create \
+  --slug telepathy-demo \
+  --members <worker_wallet_caip10> \
+  --latent-only \
+  --keypair-file ~/.config/solana/id.json
+
+# Worker beams a 1.75 MiB BF16 .safetensors thought packet (0 English bytes):
+uv run --directory examples/neuralese-swarm neuralese play \
+  --role worker \
+  --room swarm:telepathy-demo \
+  --target <coordinator_wallet_caip10> \
+  --model Qwen/Qwen3-1.7B \
+  --file path/to/snippet.py \
+  --keypair-file ~/.config/solana/worker.json
+
+# Frozen Qwen2.5-1.5B coordinator verifies SHA-256 + finiteness + L2 norms and routes:
+uv run --directory examples/neuralese-swarm neuralese play \
+  --role coordinator \
+  --room swarm:telepathy-demo \
+  --query "Write a function to rotate a matrix 90 degrees clockwise" \
+  --keypair-file ~/.config/solana/id.json
+```
+
+## Reproducible Evaluation & Unit Tests
 
 ```bash
-# Same-family live Qwen2.5-1.5B-Instruct KV-cache handoff over live https://mcp.swarm.tips (gcs_ephemeral):
-uv run --directory examples/neuralese-swarm python demo_swarm_routing.py \
-  --mode=same-family \
-  --model=Qwen/Qwen2.5-1.5B-Instruct \
-  --workers=3 \
-  --transport=gcs_ephemeral \
-  --comms-url=https://mcp.swarm.tips
+# Fast offline unit tests (generalized rectangular/square Procrustes, zero-pickle safetensors, poison guardrails):
+uv run --directory examples/neuralese-swarm --extra dev pytest -v
 
-# Cluster/LAN peer_direct fast path (zero GCS roundtrip):
-uv run --directory examples/neuralese-swarm python demo_swarm_routing.py \
-  --mode=same-family \
-  --model=Qwen/Qwen2.5-1.5B-Instruct \
-  --workers=3 \
-  --transport=peer_direct \
-  --comms-url=https://mcp.swarm.tips
-
-# Closed-form Plato's Key Procrustes verification + poison guardrails:
-uv run --directory examples/neuralese-swarm python demo_swarm_routing.py \
-  --mode=platos-key \
-  --test-poison
+# Benchmark any open-weights Hugging Face model (MBPP intact, AST-stripped, and Null-KV anti-leakage control):
+uv run --directory examples/neuralese-swarm --extra bench neuralese bench \
+  --model Qwen/Qwen3-1.7B \
+  --tasks 50
 ```
+
+See live peer status, full 10-model Platonic Compatibility Leaderboard, and pre-registered methodology at **`https://swarm.tips/neuralese`** and **`https://swarm.tips/research#neuralese`**.

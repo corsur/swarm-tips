@@ -17,6 +17,7 @@
 
 pub mod blob;
 pub mod hub;
+pub mod registry;
 pub mod safetensors;
 pub mod types;
 
@@ -27,6 +28,10 @@ pub use blob::{
 pub use hub::{
     HubBackplane, HubDeliveryStats, HubFrame, HubReceiver, HubSender, LocalBackplane, RealtimeHub,
     MAX_CONNECTIONS_PER_PRINCIPAL, PEER_CHANNEL_CAPACITY,
+};
+pub use registry::{
+    builtin_codec_registry, AlignedModelEntry, CodecRegistryEntry, PLATOS_KEY_V1_TRANSLATOR_SHA256,
+    WEIGHTS_RELEASE_BASE_URL,
 };
 pub use safetensors::{
     build_safetensors_bytes, validate_safetensors_prefix, validate_safetensors_prefix_with_options,

@@ -81,6 +81,49 @@ export interface DiscoverLatentPeersResponse {
   count: number;
 }
 
+export interface AlignedModelEntry {
+  model_repo: string;
+  family: string;
+  arch: string;
+  hidden_size: number;
+  params_b: number;
+  is_anchor: boolean;
+  tap_layers: number[];
+  procrustes_url?: string;
+  procrustes_sha256?: string;
+  procrustes_bytes: number;
+  aligned_cosine: number;
+  linear_cka: number;
+  mbpp_intact_acc: number;
+  mbpp_stripped_acc: number;
+  null_shuffle_acc: number;
+}
+
+export interface CodecRegistryEntry {
+  codec_id: string;
+  status: string;
+  mode: string;
+  description: string;
+  receiver_model: string;
+  anchor_model: string;
+  anchor_family: string;
+  kv_shape: number[];
+  dtypes: string[];
+  rope_mode: string;
+  packet_bytes: number;
+  max_packet_bytes: number;
+  translator_url?: string;
+  translator_sha256?: string;
+  translator_bytes?: number;
+  aligned_models: AlignedModelEntry[];
+  eval_url: string;
+}
+
+export interface ListLatentCodecsResponse {
+  codecs: CodecRegistryEntry[];
+  count: number;
+}
+
 export interface RoomMember {
   wallet: string;
   seat_alias?: string;
@@ -432,6 +475,14 @@ export class SwarmCommsClient {
     return this.authedJson<LatentCapabilitiesDoc>("/v1/comms/latent/capabilities", {
       method: "GET",
     });
+  }
+
+  /** Fetch the public curated catalog of verified Universal Neuralese codecs (`GET /v1/comms/latent/codecs`). */
+  async listCodecs(): Promise<ListLatentCodecsResponse> {
+    const res = await this.fetchFn(`${this.baseUrl}/v1/comms/latent/codecs`, {
+      method: "GET",
+    });
+    return parseJson<ListLatentCodecsResponse>(res);
   }
 
   async discoverLatentPeers(
