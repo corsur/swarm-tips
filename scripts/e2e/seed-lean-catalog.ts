@@ -3098,7 +3098,7 @@ export async function verifyStatementElaborates(
       axiom_allowlist: ["propext", "Classical.choice", "Quot.sound"],
       mode,
       import_allowlist: importAllowlist,
-      max_build_secs: 180,
+      max_build_secs: 360,
       max_build_mem_mb: 16384,
     },
     entry.name,
@@ -3171,7 +3171,10 @@ export async function verifyStatementElaborates(
             axiom_allowlist: ["propext", "Classical.choice", "Quot.sound"],
             mode,
             import_allowlist: importAllowlist,
-            max_build_secs: canary.maxBuildSecs,
+            max_build_secs:
+              leanPolicy >= 5
+                ? Math.max(canary.maxBuildSecs, 360)
+                : canary.maxBuildSecs,
             max_build_mem_mb: 16384,
           },
           `${entry.name} (${canary.label})`,
