@@ -28,10 +28,15 @@ export const MAX_ATTESTATION_TTL_SECS = 31 * 86_400; // 2_678_400
 export const MAX_REDTEAM_AGE_SECS = 90 * 86_400; // 7_776_000
 export const MAX_ATTESTATION_CLOCK_SKEW_SECS = 300;
 
+export type AttestableMainnetPolicyStatus =
+  | "open-problem"
+  | "novel-unpublished"
+  | "verified-frontier-benchmark";
+
 export interface SignedPolicyAttestation {
   schema: "swarm.mainnet-lean-policy-attestation/v1";
   slug: string;
-  status: "open-problem" | "novel-unpublished";
+  status: AttestableMainnetPolicyStatus;
   statement_sha256: string;
   nonvacuous_sha256: string;
   literature_checked: string;
@@ -186,7 +191,7 @@ export function verifySignedPolicyAttestation(
   att: SignedPolicyAttestation,
   expected: {
     slug: string;
-    status: "open-problem" | "novel-unpublished";
+    status: AttestableMainnetPolicyStatus;
     statementSha256: string;
     nonvacuousSha256: string;
     now?: Date;
@@ -216,7 +221,11 @@ export function verifySignedPolicyAttestation(
       `[POLICY ATTESTATION GUARD] slug mismatch: attestation has '${att.slug}', expected '${expected.slug}'`
     );
   }
-  if (att.status !== "open-problem" && att.status !== "novel-unpublished") {
+  if (
+    att.status !== "open-problem" &&
+    att.status !== "novel-unpublished" &&
+    att.status !== "verified-frontier-benchmark"
+  ) {
     throw new Error(
       `[POLICY ATTESTATION GUARD] status '${String(
         att.status

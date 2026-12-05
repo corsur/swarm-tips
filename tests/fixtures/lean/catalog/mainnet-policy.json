@@ -3,6 +3,28 @@
   "max_literature_age_days": 30,
   "max_redteam_age_days": 90,
   "entries": {
+    "benchmark-rh-alpoge-v6": {
+      "status": "verified-frontier-benchmark",
+      "lean_policy": 6,
+      "statement_sha256": "d3a7ebf2cd456571276cf9da3cffbb7839d66dee75562cd7a314cae34589ad00",
+      "benchmark_source_ref": "Levent Alpoge with Claude (Nov 20, 2026, https://alpo.ge/remark.pdf); Luke Sernau / Anthropic compact Lean 4 edition (https://github.com/lsernau/grh-lean, grh-compact, Apache-2.0, Lean v4.35.0 + Mathlib 56a00585)",
+      "literature_checked": "2026-12-04",
+      "nonvacuous_witness": "nonvacuous/benchmark-rh-alpoge-v6.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "d3a7ebf2cd456571276cf9da3cffbb7839d66dee75562cd7a314cae34589ad00",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 3,
+          "duration_secs": 120,
+          "tested_at": "2026-12-04T20:16:00Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "Policy v6 export-kernel frontier benchmark targeting Mathlib's canonical RiemannHypothesis (Lean v4.35.0 + Mathlib 56a00585). Audited statement + non-vacuity witness (riemannZeta 0 != 0 and riemannZeta (-2) = 0, 0 sorry/axioms), confirmed non-triviality against automated Mathlib probes, and explicitly classified as verified-frontier-benchmark (capped <= 0.05 SOL, requires --allow-verified-frontier-benchmark opt-in + Policy v6 dual-kernel verification via con-leche and con-ron/nanoda_bin) to stress-test external solver submission of the Nov 2026 Alpoge / Sernau compact RH proof without weakening published-theorem guards."
+        }
+      ]
+    },
     "bidir-brocard-factorial-squares": {
       "status": "open-problem",
       "statement_sha256": "6a5665b430e08fb24efc055aa471ee337a5b2928dcdc330d92111eda5dff7000",

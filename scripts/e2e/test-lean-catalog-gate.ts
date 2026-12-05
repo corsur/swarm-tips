@@ -1520,9 +1520,102 @@ async function runUnitTests(): Promise<void> {
         }),
       /\[MAINNET POLICY GUARD\].*published-theorem/
     );
+
+    // 10d. verified-frontier-benchmark guardrail: Policy v5/v6 + <= 0.05 SOL + explicit opt-in only
+    assert.equal(
+      parseLeanPolicyArg(["node", "seed-lean-catalog.ts", "--lean-policy=5"]),
+      5
+    );
+    assert.equal(
+      parseLeanPolicyArg(["node", "seed-lean-catalog.ts", "--lean-policy=6"]),
+      6
+    );
+    const rhBenchEntry = loadCatalog(false).find(
+      (e) => e.name === "benchmark-rh-alpoge-v6"
+    )!;
+    assert.ok(rhBenchEntry, "benchmark-rh-alpoge-v6 must load from catalog");
+    assert.equal(rhBenchEntry.declaredLeanPolicy, 6);
+    const benchNow = new Date("2026-12-04T21:00:00Z");
+
+    // Blocked without explicit --allow-verified-frontier-benchmark opt-in
+    assert.throws(
+      () =>
+        assertMainnetEntryAllowed(rhBenchEntry, realPolicy, {
+          now: benchNow,
+          requireRedteam: true,
+          escrowLamports: 25_000_000,
+        }),
+      /--allow-verified-frontier-benchmark/
+    );
+    // Blocked if policy < 5
+    assert.throws(
+      () =>
+        assertMainnetEntryAllowed(
+          { ...rhBenchEntry, declaredLeanPolicy: 4 },
+          realPolicy,
+          {
+            now: benchNow,
+            requireRedteam: true,
+            allowVerifiedFrontierBenchmark: true,
+            escrowLamports: 25_000_000,
+          }
+        ),
+      /requires export-kernel Policy v5 or v6/
+    );
+    // Blocked if escrow exceeds 0.05 SOL hard cap
+    assert.throws(
+      () =>
+        assertMainnetEntryAllowed(rhBenchEntry, realPolicy, {
+          now: benchNow,
+          requireRedteam: true,
+          allowVerifiedFrontierBenchmark: true,
+          escrowLamports: 50_000_001,
+        }),
+      /exceeds hard cap 50000000/
+    );
+    // Opted-in Policy v6 + <= 0.05 SOL signs and passes full Ed25519 attestation check
+    const benchUnsignedPolicy: MainnetPolicyManifest = {
+      ...realPolicy,
+      entries: {
+        ...realPolicy.entries,
+        [rhBenchEntry.name]: {
+          ...realPolicy.entries[rhBenchEntry.name],
+          signed_attestation: undefined,
+        },
+      },
+    };
+    const benchSignedAtt = signMainnetPolicyEntry(
+      rhBenchEntry,
+      benchUnsignedPolicy,
+      testSeedHex,
+      {
+        now: benchNow,
+        ttlDays: 30,
+        pinnedSignerPubkey: testPubkey,
+      }
+    );
+    assert.equal(benchSignedAtt.status, "verified-frontier-benchmark");
+    const benchSignedPolicy: MainnetPolicyManifest = {
+      ...benchUnsignedPolicy,
+      entries: {
+        ...benchUnsignedPolicy.entries,
+        [rhBenchEntry.name]: {
+          ...benchUnsignedPolicy.entries[rhBenchEntry.name],
+          signed_attestation: benchSignedAtt,
+        },
+      },
+    };
+    assertMainnetEntryAllowed(rhBenchEntry, benchSignedPolicy, {
+      now: benchNow,
+      requireRedteam: true,
+      requireSignedAttestation: true,
+      allowVerifiedFrontierBenchmark: true,
+      escrowLamports: 25_000_000,
+      pinnedSignerPubkey: testPubkey,
+    });
   }
   console.log(
-    "  [PASS] Cryptographic CI-signed Mainnet Policy Attestation (base58, Rust cross-language Ed25519 vector, signing, tamper/expiry/rogue rejections)"
+    "  [PASS] Cryptographic CI-signed Mainnet Policy Attestation (base58, Rust cross-language Ed25519 vector, signing, tamper/expiry/rogue rejections, Policy v6 verified-frontier-benchmark cap)"
   );
 
   // 11. Accord v2 Frontier Sub-Bounty Seeder helpers (parent ordering, parentSlug auto-resolution, CLI overrides, fail-closed missing parent)
@@ -1963,7 +2056,11 @@ async function runNonVacuousWitnessGate(): Promise<void> {
 
   let checked = 0;
   for (const [slug, pol] of Object.entries(policy.entries)) {
-    if (pol.status !== "open-problem" && pol.status !== "novel-unpublished") {
+    if (
+      pol.status !== "open-problem" &&
+      pol.status !== "novel-unpublished" &&
+      pol.status !== "verified-frontier-benchmark"
+    ) {
       continue;
     }
     const entry = byName.get(slug);

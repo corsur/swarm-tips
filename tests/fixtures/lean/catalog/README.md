@@ -75,3 +75,5 @@ elaborates under the cap; otherwise it stays here as deferred).
 | open/bidir-phys-zauner-sic-povm.lean                           | Physics [Quantum Foundations / QBism]  | Bidirectional: Zauner's Conjecture (1999) universal SIC-POVM existence in `ℂ^d` for all `d ≥ 2`   |
 | open/bidir-phys-kochen-specker-3d-lt31.lean                    | Physics [Quantum Contextuality]        | Bidirectional: minimum 3D Kochen–Specker system `≤ 30` rays (Conway–Kochen 31 optimality)         |
 | open/bidir-phys-smale-6th-planar-6body.lean                    | Physics [Classical Mechanics]          | Bidirectional: Smale's 6th Problem finiteness of planar 6-body central configurations (`m_i > 0`) |
+| open/benchmark-rh-alpoge-v6.lean                               | Frontier Benchmark [Policy v6]         | Canonical Mathlib `RiemannHypothesis` (`lean4:v4.35.0`, `export-kernel` benchmark for Alpöge/Sernau proof; capped `<= 0.05 SOL`) |
+

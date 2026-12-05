@@ -138,10 +138,16 @@ export function signMainnetPolicyEntry(
     now,
     requireRedteam: true,
     requireSignedAttestation: false,
+    allowVerifiedFrontierBenchmark:
+      existing?.status === "verified-frontier-benchmark",
     catalogDir,
   });
 
-  if (pol.status !== "open-problem" && pol.status !== "novel-unpublished") {
+  if (
+    pol.status !== "open-problem" &&
+    pol.status !== "novel-unpublished" &&
+    pol.status !== "verified-frontier-benchmark"
+  ) {
     throw new Error(
       `[SIGNER GUARD] Refusing to sign status '${pol.status}' for '${entry.name}'`
     );

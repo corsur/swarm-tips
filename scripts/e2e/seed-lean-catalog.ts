@@ -992,7 +992,15 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     escrowLamports: 50_000_000,
     cta: `Software Formal Verification [Prove-or-Disprove]: Patched EigenTrust SCC hop-decay, mass conservation, and zero rival-slashing across all finite directed graphs — prove universal soundness or exhibit a counterexample ${SPDX_CTA_NOTE}`,
   },
+  "benchmark-rh-alpoge-v6": {
+    escrowLamports: 25_000_000,
+    cta: `Verified Frontier Benchmark [Policy v6 export-kernel, Lean v4.35.0 + Mathlib 56a00585]: Submit a con-leche + con-ron verified lean4export (.ndjson.zst) proof of Mathlib's RiemannHypothesis (e.g. Levent Alpöge / Luke Sernau grh-compact) via chunked GCS upload`,
+  },
 };
+
+export type LeanPolicyVersion = 1 | 2 | 3 | 4 | 5 | 6;
+
+export const MAX_VERIFIED_FRONTIER_BENCHMARK_ESCROW_LAMPORTS = 50_000_000;
 
 export const REDUCTION_CHAIN_FILES = [
   "rh_lagarias_chain.lean",
@@ -1020,7 +1028,7 @@ export interface CatalogEntry {
   defaultEscrowLamports?: number;
   customCta?: string;
   dependsOn?: string;
-  declaredLeanPolicy?: 1 | 2 | 3 | 4;
+  declaredLeanPolicy?: LeanPolicyVersion;
   parentSlug?: string;
   parentSubgoalIndex?: number;
   embargoHours?: number;
@@ -1055,10 +1063,10 @@ export interface RunnerHealthInfo {
 }
 
 export function parseStatementHeaderMeta(statement: string): {
-  leanPolicy?: 1 | 2 | 3 | 4;
+  leanPolicy?: LeanPolicyVersion;
   dependsOn?: string;
 } {
-  let leanPolicy: 1 | 2 | 3 | 4 | undefined;
+  let leanPolicy: LeanPolicyVersion | undefined;
   let dependsOn: string | undefined;
   for (const line of statement.split("\n")) {
     const trimmed = line.trim();
@@ -1069,10 +1077,10 @@ export function parseStatementHeaderMeta(statement: string): {
     const meta = trimmed.slice(2).trim();
     if (meta.startsWith("@lean-policy:")) {
       const raw = Number(meta.slice("@lean-policy:".length).trim());
-      if (![1, 2, 3, 4].includes(raw)) {
+      if (![1, 2, 3, 4, 5, 6].includes(raw)) {
         throw new Error(`Invalid @lean-policy header value '${raw}'`);
       }
-      leanPolicy = raw as 1 | 2 | 3 | 4;
+      leanPolicy = raw as LeanPolicyVersion;
     } else if (meta.startsWith("@depends-on:")) {
       const dep = meta.slice("@depends-on:".length).trim();
       if (dep.length > 0) dependsOn = dep;
@@ -1118,7 +1126,7 @@ export function resolveRungDependency(
 
 export function assertSeedingAllowedForEntry(
   entry: CatalogEntry,
-  leanPolicy: 1 | 2 | 3 | 4,
+  leanPolicy: LeanPolicyVersion,
   registry: ProofRegistryManifest,
   runnerHealth: RunnerHealthInfo
 ): ResolvedRungDependency | undefined {
@@ -1146,6 +1154,7 @@ export function assertSeedingAllowedForEntry(
 export type MainnetPolicyStatus =
   | "open-problem"
   | "novel-unpublished"
+  | "verified-frontier-benchmark"
   | "published-theorem";
 
 export type RedTeamProvider = "xai" | "antigravity" | "gemini" | "openai";
@@ -1178,6 +1187,8 @@ export interface MainnetPolicyEntry {
   world_record?: string;
   target_frontier?: string;
   novelty_rationale?: string;
+  benchmark_source_ref?: string;
+  lean_policy?: LeanPolicyVersion;
   literature_checked?: string;
   nonvacuous_witness?: string;
   redteam?: RedTeamAttestation | RedTeamAttestation[];
@@ -1305,6 +1316,43 @@ export function assertMainnetPolicyCoverage(
           ignoreExpiry: true,
         });
       }
+    } else if (pol.status === "verified-frontier-benchmark") {
+      if (!pol.benchmark_source_ref?.trim()) {
+        throw new Error(
+          `[MAINNET POLICY GUARD] verified-frontier-benchmark '${entry.name}' must specify benchmark_source_ref`
+        );
+      }
+      const effectivePol = entry.declaredLeanPolicy ?? pol.lean_policy;
+      if (effectivePol !== 5 && effectivePol !== 6) {
+        throw new Error(
+          `[MAINNET POLICY GUARD] verified-frontier-benchmark '${
+            entry.name
+          }' requires export-kernel lean_policy 5 or 6 (got ${String(
+            effectivePol
+          )})`
+        );
+      }
+      if (!pol.literature_checked?.trim() || !pol.nonvacuous_witness?.trim()) {
+        throw new Error(
+          `[MAINNET POLICY GUARD] verified-frontier-benchmark '${entry.name}' must specify literature_checked and nonvacuous_witness`
+        );
+      }
+      const witnessAbs = path.join(catalogDir, pol.nonvacuous_witness);
+      if (!fs.existsSync(witnessAbs)) {
+        throw new Error(
+          `[MAINNET POLICY GUARD] verified-frontier-benchmark '${entry.name}' nonvacuous_witness missing on disk: ${witnessAbs}`
+        );
+      }
+      if (pol.signed_attestation) {
+        const witnessSha = sha256Hex(fs.readFileSync(witnessAbs, "utf8"));
+        verifySignedPolicyAttestation(pol.signed_attestation, {
+          slug: entry.name,
+          status: pol.status,
+          statementSha256: actualSha,
+          nonvacuousSha256: witnessSha,
+          ignoreExpiry: true,
+        });
+      }
     } else if (pol.status === "published-theorem") {
       if (!pol.reason?.trim()) {
         throw new Error(
@@ -1354,6 +1402,8 @@ export function assertMainnetEntryAllowed(
     now?: Date;
     requireRedteam?: boolean;
     requireSignedAttestation?: boolean;
+    allowVerifiedFrontierBenchmark?: boolean;
+    escrowLamports?: number;
     pinnedSignerPubkey?: string;
     catalogDir?: string;
   } = {}
@@ -1361,12 +1411,13 @@ export function assertMainnetEntryAllowed(
   const now = opts.now ?? new Date();
   const requireRedteam = opts.requireRedteam ?? true;
   const requireSignedAttestation = opts.requireSignedAttestation ?? false;
+  const allowBenchmark = opts.allowVerifiedFrontierBenchmark ?? false;
   const catalogDir = opts.catalogDir ?? CATALOG_DIR;
 
   const pol = policy.entries[entry.name];
   if (!pol) {
     throw new Error(
-      `[MAINNET POLICY GUARD] Refusing to seed '${entry.name}' on mainnet: slug is not classified in mainnet-policy.json (only 'open-problem' and 'novel-unpublished' are permitted on mainnet).`
+      `[MAINNET POLICY GUARD] Refusing to seed '${entry.name}' on mainnet: slug is not classified in mainnet-policy.json (only 'open-problem', 'novel-unpublished', or opted-in Policy v5/v6 'verified-frontier-benchmark' are permitted on mainnet).`
     );
   }
   if (pol.status === "published-theorem") {
@@ -1378,7 +1429,33 @@ export function assertMainnetEntryAllowed(
       }). Mainnet only funds 'open-problem' or 'novel-unpublished' statements.`
     );
   }
-  if (pol.status !== "open-problem" && pol.status !== "novel-unpublished") {
+  if (pol.status === "verified-frontier-benchmark") {
+    if (!allowBenchmark) {
+      throw new Error(
+        `[MAINNET POLICY GUARD] Refusing to seed verified-frontier-benchmark '${entry.name}' on mainnet without explicit --allow-verified-frontier-benchmark opt-in.`
+      );
+    }
+    const effectivePol = entry.declaredLeanPolicy ?? pol.lean_policy;
+    if (effectivePol !== 5 && effectivePol !== 6) {
+      throw new Error(
+        `[MAINNET POLICY GUARD] Refusing to seed verified-frontier-benchmark '${
+          entry.name
+        }': requires export-kernel Policy v5 or v6 (got ${String(
+          effectivePol
+        )}).`
+      );
+    }
+    const effectiveEscrow =
+      opts.escrowLamports ?? entry.defaultEscrowLamports ?? 0;
+    if (effectiveEscrow > MAX_VERIFIED_FRONTIER_BENCHMARK_ESCROW_LAMPORTS) {
+      throw new Error(
+        `[MAINNET POLICY GUARD] Refusing to seed verified-frontier-benchmark '${entry.name}': escrow ${effectiveEscrow} lamports exceeds hard cap ${MAX_VERIFIED_FRONTIER_BENCHMARK_ESCROW_LAMPORTS} (0.05 SOL).`
+      );
+    }
+  } else if (
+    pol.status !== "open-problem" &&
+    pol.status !== "novel-unpublished"
+  ) {
     throw new Error(
       `[MAINNET POLICY GUARD] Refusing to seed '${
         entry.name
@@ -1406,6 +1483,12 @@ export function assertMainnetEntryAllowed(
     if (!pol.open_problem_ref?.trim() || !pol.world_record?.trim()) {
       throw new Error(
         `[MAINNET POLICY GUARD] Refusing to seed open-problem '${entry.name}' on mainnet: missing open_problem_ref or world_record.`
+      );
+    }
+  } else if (pol.status === "verified-frontier-benchmark") {
+    if (!pol.benchmark_source_ref?.trim()) {
+      throw new Error(
+        `[MAINNET POLICY GUARD] Refusing to seed verified-frontier-benchmark '${entry.name}' on mainnet: missing benchmark_source_ref.`
       );
     }
   } else {
@@ -2360,7 +2443,7 @@ export function buildMathlibProbeSpecsForEntry(
       targetExpr: "statementProp",
       maxHeartbeats: 0,
       tacticBody:
-        `  unfold statementProp\n` + `  intros\n` + normPos + `  hint`,
+        `  unfold statementProp\n` + `  repeat intro\n` + normPos + `  hint`,
     },
     {
       label: "negative-hint",
@@ -2856,7 +2939,7 @@ export interface VerifyStatementOptions {
   runnerUrl?: string;
   runnerToken?: string;
   checkOnly?: boolean;
-  leanPolicy?: 1 | 2 | 3 | 4;
+  leanPolicy?: LeanPolicyVersion;
   registry?: ProofRegistryManifest;
   catalogByName?: Map<string, CatalogEntry>;
   runnerHealth?: RunnerHealthInfo;
@@ -3287,7 +3370,7 @@ export function parseNetworkArg(
 
 export function parseLeanPolicyArg(
   argv: string[] = process.argv
-): 1 | 2 | 3 | 4 {
+): LeanPolicyVersion {
   const eqArg = argv.find((a) => a.startsWith("--lean-policy="));
   const idx = argv.indexOf("--lean-policy");
   const raw = eqArg
@@ -3297,12 +3380,12 @@ export function parseLeanPolicyArg(
     : undefined;
   if (!raw) return 4;
   const parsed = Number(raw);
-  if (![1, 2, 3, 4].includes(parsed)) {
+  if (![1, 2, 3, 4, 5, 6].includes(parsed)) {
     throw new Error(
-      `Invalid --lean-policy value '${raw}'; expected 1, 2, 3, or 4`
+      `Invalid --lean-policy value '${raw}'; expected 1, 2, 3, 4, 5, or 6`
     );
   }
-  return parsed as 1 | 2 | 3 | 4;
+  return parsed as LeanPolicyVersion;
 }
 
 export function parseDeadlineDaysArg(argv: string[]): number {
@@ -3333,11 +3416,23 @@ async function main(): Promise<void> {
   const isMainnet = parsedNetwork === "mainnet";
   const checkOnly = process.argv.includes("--check-only");
   const requireSigned = process.argv.includes("--require-signed");
+  const allowVerifiedFrontierBenchmark = process.argv.includes(
+    "--allow-verified-frontier-benchmark"
+  );
   const mathlibOnly = process.argv.includes("--mathlib-only");
   const runnerOnly = process.argv.includes("--runner-only");
   const isLadder = process.argv.includes("--ladder");
   const isChains = process.argv.includes("--chains");
   const taskArg = process.argv.find((a) => a.startsWith("--tasks="));
+  const challengeWindowOverrideRaw = process.argv
+    .find((a) => a.startsWith("--challenge-window-override="))
+    ?.replace("--challenge-window-override=", "")
+    .trim();
+  const challengeWindowOverrideArg =
+    challengeWindowOverrideRaw !== undefined &&
+    challengeWindowOverrideRaw !== ""
+      ? Number(challengeWindowOverrideRaw)
+      : undefined;
   const reservedForWalletArg = process.argv
     .find((a) => a.startsWith("--reserved-for-wallet="))
     ?.replace("--reserved-for-wallet=", "")
@@ -3372,6 +3467,9 @@ async function main(): Promise<void> {
       ? parentLinkVisibilityRaw
       : undefined;
   const network = parsedNetwork;
+  const hasExplicitLeanPolicyArg =
+    process.argv.some((a) => a.startsWith("--lean-policy=")) ||
+    process.argv.includes("--lean-policy");
   const leanPolicy = parseLeanPolicyArg(process.argv);
   const deadlineDays = parseDeadlineDaysArg(process.argv);
 
@@ -3416,6 +3514,9 @@ async function main(): Promise<void> {
     catalog = catalog.filter((e) => e.program === "millennium-rh-weil-gram");
   }
 
+  const registry = loadProofRegistry();
+  const mainnetPolicy = loadMainnetPolicy();
+
   if (isMainnet && !taskArg) {
     const skippedRh = catalog
       .filter((e) => RETIRED_RH_SLUGS.has(e.name))
@@ -3430,6 +3531,27 @@ async function main(): Promise<void> {
       );
       catalog = catalog.filter((e) => !RETIRED_RH_SLUGS.has(e.name));
     }
+    const skippedBench = catalog
+      .filter(
+        (e) =>
+          mainnetPolicy.entries[e.name]?.status ===
+          "verified-frontier-benchmark"
+      )
+      .map((e) => e.name);
+    if (skippedBench.length > 0) {
+      console.log(
+        `excluding ${
+          skippedBench.length
+        } verified-frontier-benchmark slug(s) from default mainnet seeding (pass --tasks=... --allow-verified-frontier-benchmark to opt in): ${skippedBench.join(
+          ", "
+        )}`
+      );
+      catalog = catalog.filter(
+        (e) =>
+          mainnetPolicy.entries[e.name]?.status !==
+          "verified-frontier-benchmark"
+      );
+    }
   }
 
   console.log(
@@ -3438,8 +3560,17 @@ async function main(): Promise<void> {
       .join(", ")})`
   );
 
-  const registry = loadProofRegistry();
-  const mainnetPolicy = loadMainnetPolicy();
+  const resolveEntryLeanPolicy = (entry: CatalogEntry): LeanPolicyVersion =>
+    hasExplicitLeanPolicyArg
+      ? leanPolicy
+      : entry.declaredLeanPolicy ?? leanPolicy;
+
+  const escrowArg = process.argv.find((a) =>
+    a.startsWith("--escrow-lamports=")
+  );
+  const escrowLamports = escrowArg
+    ? Number(escrowArg.replace("--escrow-lamports=", "").trim())
+    : Number(ESCROW.toString());
 
   if (checkOnly && mathlibOnly) {
     for (const entry of catalog) {
@@ -3449,7 +3580,7 @@ async function main(): Promise<void> {
       }
       await verifyStatementElaborates(entry, {
         checkOnly: true,
-        leanPolicy,
+        leanPolicy: resolveEntryLeanPolicy(entry),
         registry,
         catalogByName,
         runLocalMathlibSearch: true,
@@ -3465,9 +3596,14 @@ async function main(): Promise<void> {
   if (isMainnet) {
     const settledIndex = await fetchSettledMainnetIndex(network);
     for (const entry of catalog) {
+      const entryEscrow = escrowArg
+        ? escrowLamports
+        : entry.defaultEscrowLamports ?? escrowLamports;
       const policyEntry = assertMainnetEntryAllowed(entry, mainnetPolicy, {
         requireRedteam: true,
         requireSignedAttestation: !checkOnly || requireSigned,
+        allowVerifiedFrontierBenchmark,
+        escrowLamports: entryEscrow,
       });
       assertNotPreviouslySettled(entry, settledIndex, registry);
       if (!runnerOnly) {
@@ -3499,7 +3635,7 @@ async function main(): Promise<void> {
       }
       await verifyStatementElaborates(entry, {
         checkOnly: true,
-        leanPolicy,
+        leanPolicy: resolveEntryLeanPolicy(entry),
         registry,
         catalogByName,
         runnerHealth,
@@ -3515,18 +3651,16 @@ async function main(): Promise<void> {
   }
 
   for (const entry of catalog) {
-    assertSeedingAllowedForEntry(entry, leanPolicy, registry, runnerHealth);
+    assertSeedingAllowedForEntry(
+      entry,
+      resolveEntryLeanPolicy(entry),
+      registry,
+      runnerHealth
+    );
   }
 
   const rpcUrl = getRpcUrl(isMainnet);
   const conn = new Connection(rpcUrl, "confirmed");
-
-  const escrowArg = process.argv.find((a) =>
-    a.startsWith("--escrow-lamports=")
-  );
-  const escrowLamports = escrowArg
-    ? Number(escrowArg.replace("--escrow-lamports=", "").trim())
-    : Number(ESCROW.toString());
 
   const authority = loadKeypair("id.json");
   const clientPk = authority.publicKey.toBase58();
@@ -3582,6 +3716,7 @@ async function main(): Promise<void> {
   let skipped = 0;
 
   for (const entry of orderedCatalog) {
+    const entryLeanPolicy = resolveEntryLeanPolicy(entry);
     const entryEscrow = escrowArg
       ? escrowLamports
       : isMainnet
@@ -3595,13 +3730,13 @@ async function main(): Promise<void> {
     }
     const resolvedDep = assertSeedingAllowedForEntry(
       entry,
-      leanPolicy,
+      entryLeanPolicy,
       registry,
       runnerHealth
     );
     await verifyStatementElaborates(entry, {
       checkOnly: false,
-      leanPolicy,
+      leanPolicy: entryLeanPolicy,
       registry,
       catalogByName,
       runnerHealth,
@@ -3628,10 +3763,17 @@ async function main(): Promise<void> {
       budget_lamports: entryEscrow,
       platform: LEAN_PROOF_PLATFORM,
       statement_lean: entry.statement,
-      lean_policy: leanPolicy,
+      lean_policy: entryLeanPolicy,
       deadline_days: deadlineDays,
       ...subBountyFields,
     };
+    if (
+      challengeWindowOverrideArg !== undefined &&
+      Number.isInteger(challengeWindowOverrideArg) &&
+      challengeWindowOverrideArg >= 0
+    ) {
+      campPayload.challenge_window_override = challengeWindowOverrideArg;
+    }
     if (resolvedDep?.moduleId) {
       campPayload.lean_dependencies = [resolvedDep.moduleId];
     }
