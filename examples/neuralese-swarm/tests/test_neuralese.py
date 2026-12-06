@@ -166,6 +166,46 @@ def test_translator_safetensors_roundtrip_and_oom_metadata_rejection(tmp_path: P
     with pytest.raises(ValueError, match="outside safe bounds"):
         UniversalNeuraleseTranslator.from_safetensors(bomb_path, device="cpu")
 
+    # Issue #36 (hpower2 Break-v1): maxed individually-bounded dims (~6.5 GiB product) must fail BEFORE allocation!
+    combo_bomb = tmp_path / "combo_oom_bomb.safetensors"
+    st_save_file(
+        {"dummy": torch.zeros(1)},
+        str(combo_bomb),
+        metadata={
+            "n_tap_layers": "8",
+            "d_in": "8192",
+            "d_lat": "2048",
+            "n_heads": "32",
+            "n_blocks": "8",
+            "n_slots": "128",
+            "qwen_layers": "64",
+            "qwen_kv_heads": "16",
+            "qwen_head_dim": "256",
+        },
+    )
+    with pytest.raises(ValueError, match="MAX_TRANSLATOR_PARAMS"):
+        UniversalNeuraleseTranslator.from_safetensors(combo_bomb, device="cpu")
+
+    # Valid-budget metadata paired with a tiny 1-tensor dummy file must fail on header inspection BEFORE cls() allocates!
+    mismatch_bomb = tmp_path / "mismatch_bomb.safetensors"
+    st_save_file(
+        {"dummy": torch.zeros(1)},
+        str(mismatch_bomb),
+        metadata={
+            "n_tap_layers": "4",
+            "d_in": "2048",
+            "d_lat": "768",
+            "n_heads": "12",
+            "n_blocks": "3",
+            "n_slots": "64",
+            "qwen_layers": "28",
+            "qwen_kv_heads": "2",
+            "qwen_head_dim": "128",
+        },
+    )
+    with pytest.raises(ValueError, match="header mismatch before allocation"):
+        UniversalNeuraleseTranslator.from_safetensors(mismatch_bomb, device="cpu")
+
 
 def test_kv_safetensors_and_scoring_numerical_guardrails() -> None:
     from models import validate_kv_tensor_values
