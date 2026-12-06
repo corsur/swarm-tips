@@ -44,9 +44,9 @@ pub use types::{
     validate_peer_direct_uri, validate_peer_direct_uri_with_options, validate_room_id,
     validate_seat_alias, validate_sha256_hex, validate_shape, CommsModality, CommsPayload,
     CommsValidationError, LatentAcceptPolicy, LatentCapabilitiesDoc, LatentCodecSpec,
-    LatentPacketEnvelope, LatentTransport, MemberRole, PublicLatentPeerView, RoomAccessGate,
-    RoomKind, RoomMember, RoomMessage, RoomPolicy, DEFAULT_GAME_MAX_TEXT_BYTES, MAX_ALLOWED_PEERS,
-    MAX_CLIENT_MSG_ID_BYTES, MAX_CODECS_PER_AGENT, MAX_CONTROL_ENVELOPE_BYTES,
+    LatentPacketEnvelope, LatentProvenance, LatentTransport, MemberRole, PublicLatentPeerView,
+    RoomAccessGate, RoomKind, RoomMember, RoomMessage, RoomPolicy, DEFAULT_GAME_MAX_TEXT_BYTES,
+    MAX_ALLOWED_PEERS, MAX_CLIENT_MSG_ID_BYTES, MAX_CODECS_PER_AGENT, MAX_CONTROL_ENVELOPE_BYTES,
     MAX_EXACT_REFS_BYTES, MAX_LATENT_PACKET_BYTES, MAX_ROOM_MEMBERS, MAX_SEAT_ALIAS_BYTES,
     MAX_TEXT_BYTES, MIN_LATENT_PACKET_BYTES,
 };

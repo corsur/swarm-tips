@@ -129,7 +129,24 @@ fn phase2_and_3_wire_types_serde_roundtrip_and_backwards_compat() {
         imports_v7,
         vec!["Aeneas".to_string(), "Mathlib".to_string()]
     );
-    assert!(policy_mode_and_imports(8).is_err());
+
+    // Policy v8 resolves to ExportKernel with Verity pure-model + Mathlib allowlist:
+    let (mode_v8, imports_v8) = policy_mode_and_imports(8).expect("policy 8 valid");
+    assert_eq!(mode_v8, CheckMode::ExportKernel);
+    assert_eq!(
+        imports_v8,
+        vec![
+            "Verity".to_string(),
+            "Compiler.CompilationModel".to_string(),
+            "Compiler.SolidityImport.EntryPointInvariants".to_string(),
+            "Compiler.SolidityImport.Transactions".to_string(),
+            "Compiler.SolidityImport.Access".to_string(),
+            "Compiler.SolidityImport.Coverage".to_string(),
+            "Compiler.SolidityImport.Report".to_string(),
+            "Mathlib".to_string(),
+        ]
+    );
+    assert!(policy_mode_and_imports(9).is_err());
 
     // JobSpec deserializes minimal JSON with sensible defaults:
     let minimal_json = serde_json::json!({

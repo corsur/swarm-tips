@@ -50,13 +50,24 @@ uv run --directory examples/neuralese-swarm neuralese play \
 ## Reproducible Evaluation & Unit Tests
 
 ```bash
-# Fast offline unit tests (generalized rectangular/square Procrustes, zero-pickle safetensors, poison guardrails):
+# Fast offline unit tests (generalized rectangular/square Procrustes, zero-pickle safetensors, poison guardrails, MinHash dedup):
 uv run --directory examples/neuralese-swarm --extra dev pytest -v
 
 # Benchmark any open-weights Hugging Face model (MBPP intact, AST-stripped, and Null-KV anti-leakage control):
 uv run --directory examples/neuralese-swarm --extra bench neuralese bench \
   --model Qwen/Qwen3-1.7B \
   --tasks 50
+
+# Reproducible Track 1A 4-baseline Live-Archive + Non-Code Harvest (writes sealed holdout outside git):
+uv run --directory examples/neuralese-swarm python3 harvest_live_archive.py \
+  --out-dir /tmp/neuralese-benchmark-v1 \
+  --sealed-out /tmp/sealed_holdout_v1.jsonl
 ```
 
-See live peer status, full 10-model Platonic Compatibility Leaderboard, and pre-registered methodology at **`https://swarm.tips/neuralese`** and **`https://swarm.tips/research#neuralese`**.
+## Zero-Wallet Colab, Delegated Auth & Red-Team Bounties
+
+- **Zero-Wallet 1-Click Colab:** Open [`notebooks/test_your_model.ipynb`](./notebooks/test_your_model.ipynb) on a free T4 GPU — test any Hugging Face causal LM with zero Solana wallet or API keys.
+- **Delegated Rented-GPU Auth:** Mint a short-lived JWT locally (`npx -y @swarm-tips/client auth token`) and export `SWARM_AUTH_TOKEN` on rented GPU containers instead of copying raw keyfiles (keyfiles must be `chmod 600` via `SWARM_SOLANA_KEYPAIR_PATH`).
+- **Break-v1 Red-Team & Hard-Eval Micro-Bounties (`<= 0.75 SOL` cap):** See [`NEURALESE_REDTEAM_BOUNTY.md`](./NEURALESE_REDTEAM_BOUNTY.md) for SHA-256 commit-reveal rules and the Day-14 (`2026-12-20`) Wave 2 Pass Gate.
+- **Provenance Notice:** Live peer-to-peer relay packets over `/v1/comms/*` carry `provenance: "self_reported_unverified"` and are strictly quarantined from verifier-executed benchmarks (`https://swarm.tips/neuralese` and `https://swarm.tips/research#neuralese`).
+

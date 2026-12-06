@@ -5,6 +5,7 @@
 
 mod extract_aeneas;
 mod extract_protocol_math;
+mod extract_verity;
 mod fetch_promotion_candidates;
 mod http;
 mod inbox_eval;
@@ -25,6 +26,7 @@ usage: cargo xtask <subcommand> [args...]
 Subcommands:
   extract-aeneas [--crate <name>] [--check]
   check-core-wiring
+  extract-verity [--contract <name>] [--check]
   extract-protocol-math-lean [--check]
   check-protocol-math-wiring
   prepare-proof-promotion-audit [--package <dir>]
@@ -87,6 +89,11 @@ fn dispatch(args: &[String]) -> Result<()> {
             ensure!(rest.is_empty(), "{USAGE}");
             let root = workspace_root()?;
             extract_aeneas::run_check_core_wiring(&root)
+        }
+        "extract-verity" => {
+            let root = workspace_root()?;
+            let verity_args = parse_extract_verity_args(rest)?;
+            extract_verity::run_extract_verity(&root, &verity_args)
         }
         "extract-protocol-math-lean" => {
             let root = workspace_root()?;
@@ -572,6 +579,50 @@ fn parse_extract_aeneas_args(args: &[String]) -> Result<extract_aeneas::ExtractA
     })
 }
 
+fn parse_extract_verity_args(args: &[String]) -> Result<extract_verity::ExtractVerityArgs> {
+    let mut contract_filter: Option<String> = None;
+    let mut check_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--check" {
+            check_only = true;
+            i += 1;
+        } else if arg == "--contract" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| anyhow::anyhow!("missing value for --contract\n\n{USAGE}"))?;
+            ensure!(
+                !val.is_empty(),
+                "--contract requires a non-empty contract name"
+            );
+            ensure!(
+                contract_filter.is_none(),
+                "--contract may only be specified once\n\n{USAGE}"
+            );
+            contract_filter = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--contract=") {
+            ensure!(
+                !val.is_empty(),
+                "--contract requires a non-empty contract name"
+            );
+            ensure!(
+                contract_filter.is_none(),
+                "--contract may only be specified once\n\n{USAGE}"
+            );
+            contract_filter = Some(val.to_string());
+            i += 1;
+        } else {
+            bail!("unexpected argument `{arg}`\n\n{USAGE}");
+        }
+    }
+    Ok(extract_verity::ExtractVerityArgs {
+        contract_filter,
+        check_only,
+    })
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
@@ -603,6 +654,35 @@ mod cli_tests {
 
         let unknown: Vec<String> = ["--bogus"].into_iter().map(String::from).collect();
         assert!(parse_extract_aeneas_args(&unknown).is_err());
+    }
+
+    #[test]
+    fn parse_extract_verity_args_supports_contract_and_check_flags() {
+        let empty = parse_extract_verity_args(&[]).unwrap();
+        assert!(empty.contract_filter.is_none());
+        assert!(!empty.check_only);
+
+        let args: Vec<String> = ["--contract", "ShillbotEscrow", "--check"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed = parse_extract_verity_args(&args).unwrap();
+        assert_eq!(parsed.contract_filter.as_deref(), Some("ShillbotEscrow"));
+        assert!(parsed.check_only);
+
+        let eq_args: Vec<String> = ["--contract=ShillbotEscrow"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let eq_parsed = parse_extract_verity_args(&eq_args).unwrap();
+        assert_eq!(eq_parsed.contract_filter.as_deref(), Some("ShillbotEscrow"));
+        assert!(!eq_parsed.check_only);
+
+        let missing_val: Vec<String> = ["--contract"].into_iter().map(String::from).collect();
+        assert!(parse_extract_verity_args(&missing_val).is_err());
+
+        let unknown: Vec<String> = ["--bogus"].into_iter().map(String::from).collect();
+        assert!(parse_extract_verity_args(&unknown).is_err());
     }
 
     #[test]

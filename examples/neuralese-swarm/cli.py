@@ -356,7 +356,6 @@ def cmd_play(args: argparse.Namespace) -> None:
                 packet_id=init["packet_id"],
                 translator_sha256=t_sha,
                 procrustes_basis_sha256=p_sha,
-                exact_refs={"model": args.model},
             )
         else:
             raise SystemExit("Standalone CLI worker currently uses --transport gcs_ephemeral (peer_direct requires an active listener).")

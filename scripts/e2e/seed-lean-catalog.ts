@@ -998,7 +998,7 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
   },
 };
 
-export type LeanPolicyVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type LeanPolicyVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
 export const MAX_VERIFIED_FRONTIER_BENCHMARK_ESCROW_LAMPORTS = 50_000_000;
 
@@ -1077,7 +1077,7 @@ export function parseStatementHeaderMeta(statement: string): {
     const meta = trimmed.slice(2).trim();
     if (meta.startsWith("@lean-policy:")) {
       const raw = Number(meta.slice("@lean-policy:".length).trim());
-      if (![1, 2, 3, 4, 5, 6, 7].includes(raw)) {
+      if (![1, 2, 3, 4, 5, 6, 7, 8].includes(raw)) {
         throw new Error(`Invalid @lean-policy header value '${raw}'`);
       }
       leanPolicy = raw as LeanPolicyVersion;
@@ -1417,7 +1417,7 @@ export function assertMainnetEntryAllowed(
   const pol = policy.entries[entry.name];
   if (!pol) {
     throw new Error(
-      `[MAINNET POLICY GUARD] Refusing to seed '${entry.name}' on mainnet: slug is not classified in mainnet-policy.json (only 'open-problem', 'novel-unpublished', or opted-in Policy v5/v6/v7 'verified-frontier-benchmark' are permitted on mainnet).`
+      `[MAINNET POLICY GUARD] Refusing to seed '${entry.name}' on mainnet: slug is not classified in mainnet-policy.json (only 'open-problem', 'novel-unpublished', or opted-in Policy v5/v6/v7/v8 'verified-frontier-benchmark' are permitted on mainnet).`
     );
   }
   if (pol.status === "published-theorem") {
@@ -1440,7 +1440,7 @@ export function assertMainnetEntryAllowed(
       throw new Error(
         `[MAINNET POLICY GUARD] Refusing to seed verified-frontier-benchmark '${
           entry.name
-        }': requires export-kernel Policy v5 or v6/v7 (got ${String(
+        }': requires export-kernel Policy v5/v6/v7/v8 (got ${String(
           effectivePol
         )}).`
       );
@@ -3383,9 +3383,9 @@ export function parseLeanPolicyArg(
     : undefined;
   if (!raw) return 4;
   const parsed = Number(raw);
-  if (![1, 2, 3, 4, 5, 6, 7].includes(parsed)) {
+  if (![1, 2, 3, 4, 5, 6, 7, 8].includes(parsed)) {
     throw new Error(
-      `Invalid --lean-policy value '${raw}'; expected 1, 2, 3, 4, 5, 6, or 7`
+      `Invalid --lean-policy value '${raw}'; expected 1, 2, 3, 4, 5, 6, 7, or 8`
     );
   }
   return parsed as LeanPolicyVersion;
