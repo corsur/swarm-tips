@@ -7948,6 +7948,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "lean-check",
  "proof-registry",
  "serde",
  "serde_json",
