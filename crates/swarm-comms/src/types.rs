@@ -442,6 +442,19 @@ pub struct PublicLatentPeerView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Provenance class for Universal Neuralese latent packets.
+///
+/// Explicitly segregates live peer-uploaded relay packets (`self_reported_unverified`)
+/// from deterministic verifier-executed benchmark artifacts (`verifier_executed`) so
+/// white-box native-receiver spoofing cannot silently poison scientific corpora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LatentProvenance {
+    #[default]
+    SelfReportedUnverified,
+    VerifierExecuted,
+}
+
 /// Compact (`~350-600 B`) control-plane envelope describing a Universal Neuralese
 /// KV-cache tensor transferred via `peer_direct` or `gcs_ephemeral`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -475,8 +488,12 @@ pub struct LatentPacketEnvelope {
     pub expires_at: Option<DateTime<Utc>>,
     /// Verbatim exact identifiers (`<= 1024 B` JSON: file paths, Lean theorem names,
     /// task IDs, game moves) paired with the latent gist to avoid proper-noun blur.
+    /// Forbidden in `game:` and `--latent-only` rooms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_refs: Option<serde_json::Value>,
+    /// Provenance tag distinguishing unverified peer uploads from verifier-executed runs.
+    #[serde(default)]
+    pub provenance: LatentProvenance,
     /// Always `true` — reminds LLM harnesses that external latent packets are untrusted.
     #[serde(default = "default_true")]
     pub untrusted_data: bool,
