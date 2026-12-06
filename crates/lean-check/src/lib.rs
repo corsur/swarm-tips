@@ -40,7 +40,8 @@ mod tests;
 pub use kernel::{
     evaluate_con_checker_output, evaluate_lean_output, evaluate_nanoda_output, evaluate_stage_b,
     evaluate_stage_b_reader, evaluate_stage_b_reader_with_polarity, evaluate_stage_b_with_polarity,
-    inspect_lean4export, inspect_lean4export_reader, inspect_lean4export_reader_with_polarity,
+    inspect_lean4export, inspect_lean4export_auto_polarity, inspect_lean4export_reader,
+    inspect_lean4export_reader_auto_polarity, inspect_lean4export_reader_with_polarity,
     inspect_lean4export_with_polarity, parse_axioms, parse_lean_diagnostics, ExportInspection,
     LeanEvaluation, LeanRun, NanodaConfig,
 };
