@@ -69,9 +69,22 @@ jobs:
       - name: Verify published npm integrity & manifest alignment
         run: |
           package_version="$(node --input-type=module -e "import pkg from './sdk/client/package.json' with { type: 'json' }; process.stdout.write(pkg.version)")"
-          integrity="$(npm view "@swarm-tips/client@${package_version}" dist.integrity)"
-          shasum="$(npm view "@swarm-tips/client@${package_version}" dist.shasum)"
-          tarball_url="$(npm view "@swarm-tips/client@${package_version}" dist.tarball)"
+          integrity=""
+          shasum=""
+          tarball_url=""
+          for attempt in $(seq 1 18); do
+            if integrity="$(npm view "@swarm-tips/client@${package_version}" dist.integrity 2>/dev/null)" && [ -n "$integrity" ]; then
+              shasum="$(npm view "@swarm-tips/client@${package_version}" dist.shasum)"
+              tarball_url="$(npm view "@swarm-tips/client@${package_version}" dist.tarball)"
+              break
+            fi
+            echo "Waiting for npm registry propagation for @swarm-tips/client@${package_version} (attempt ${attempt}/18)..."
+            sleep 10
+          done
+          if [ -z "$integrity" ]; then
+            echo "::warning::npm registry is still asynchronously processing @swarm-tips/client@${package_version}; verify dist.integrity/dist.shasum once visible."
+            exit 0
+          fi
           echo "Published @swarm-tips/client@${package_version}"
           echo "  tarball:   ${tarball_url}"
           echo "  integrity: ${integrity}"

@@ -212,8 +212,9 @@ fn lean_policies_and_tasks_init_stay_synced_with_lean_check() {
         "sdk/client/src/cli/lean-init.ts TargetStatement.lean alias drifted from lean-check Stage A"
     );
     assert!(
-        lean_init_ts
-            .contains("theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof"),
+        lean_init_ts.contains(
+            "theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof"
+        ),
         "sdk/client/src/cli/lean-init.ts Check.lean positive guard theorem drifted from lean-check"
     );
     assert!(
@@ -255,4 +256,3 @@ fn mcp_server_json_version_matches_client_package_json() {
         "services/mcp-server/server.json description must not hardcode prose tool counts: {desc}"
     );
 }
-
