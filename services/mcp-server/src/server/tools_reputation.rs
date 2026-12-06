@@ -70,7 +70,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "agent_trust_score",
-        description = "[READ] Composite 0..1 trust score over six optional signals (EigenTrust settlement graph, Shillbot reputation, game win rate, curator tier, credit-web position, AgentRank); weights renormalize over present signals and `confidence` counts them. Returns a per-signal `breakdown` plus `signal_as_of` freshness — the score is auditable, not a black box.",
+        description = "[READ] Composite 0..1 economic trust score (v1) over EigenTrust settlements (0.50), Shillbot completions (0.35), and credit-web position (0.15); weights renormalize over present signals and `confidence` counts them. Legacy self-reported args and gameplay are ignored. Returns `breakdown` and `signal_as_of` freshness.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn agent_trust_score(
@@ -85,72 +85,54 @@ impl SwarmTipsMcp {
             .tournament_id
             .unwrap_or_else(|| default_tournament_id(None));
 
-        let (agent_state, player_profile) = self
-            .read_agent_and_player_profile(&target_wallet, tournament_id)
-            .await?;
-
-        use crate::composite_trust::{compute_trust, TrustInputs};
+        let agent_state = crate::solana_reads::read_agent_state(
+            &self.state.rpc_client,
+            &self.state.solana_rpc_url,
+            &target_wallet,
+        )
+        .await
+        .map_err(|e| to_mcp_error(&e))?;
 
         let shillbot_input = build_shillbot_trust_input(agent_state.as_ref());
-        let game_input = build_game_trust_input(player_profile.as_ref());
-        let curator = parse_curator_tier(args.curator_tier.as_deref())?;
 
-        // credit_web (B2): on-demand extension-credit web-position, read from
-        // the same cluster as the other on-chain reads (empty/None on clusters
-        // where extension-registry isn't deployed).
+        // credit_web (B2): delegate-aware on-demand extension-credit web-position,
+        // cached for 60s per RPC URL.
         let credit_web = self.read_credit_web_input(&target_wallet).await;
 
         // eigentrust (WS2): settlement-graph record from Firestore
         // agent_reputation/{wallet}, recomputed event-driven on settlement.
-        // Absent (None) until the wallet enters the graph. The composite
-        // consumes rank_normalized; the full record ships in the response.
         let eigentrust_record = match self.state.discovery.as_ref() {
             Some(d) => crate::reputation::get_agent_reputation(&d.db, &target_wallet).await,
             None => None,
         };
 
-        let unanchored_settlement_only = shillbot_input
+        let credit_web_present = credit_web
             .as_ref()
-            .is_some_and(|s| s.total_completed >= 1)
-            && curator.is_none()
-            && game_input.as_ref().is_none_or(|g| g.total_games < 5)
-            && credit_web
-                .as_ref()
-                .is_none_or(|cw| cw.extensions_count == 0)
-            && eigentrust_record.as_ref().is_none_or(|r| {
-                !crate::inbox::reputation_qualifies_for_reputable_tier(
-                    r.eigentrust_score,
-                    r.bug_bounties_received,
-                )
-            });
-
-        let inputs = TrustInputs {
-            shillbot: shillbot_input,
-            eigentrust: eigentrust_record.as_ref().map(|r| r.rank_normalized),
-            game: game_input,
-            curator,
-            agent_rank: args.agent_rank,
+            .is_some_and(|cw| cw.extensions_count >= 1 && cw.position.is_some());
+        let evaluated = evaluate_economic_trust_score(
+            shillbot_input,
+            eigentrust_record.as_ref(),
             credit_web,
-            unanchored_settlement_only,
-        };
-        let trust = compute_trust(&inputs);
+            args.curator_tier.as_deref(),
+            args.agent_rank,
+        );
 
         let result = build_trust_score_response(
             &target_wallet,
             tournament_id,
-            &trust,
+            &evaluated.trust,
             agent_state.is_some(),
-            player_profile.is_some(),
-            curator.is_some(),
-            args.agent_rank.is_some(),
+            credit_web_present,
             eigentrust_record.as_ref(),
+            &evaluated.deprecated_inputs_ignored,
         );
 
         tracing::info!(
             wallet = %target_wallet,
             tournament_id,
-            trust_score = trust.score,
-            confidence = trust.confidence,
+            trust_score = evaluated.trust.score,
+            confidence = evaluated.trust.confidence,
+            deprecated_ignored = evaluated.deprecated_inputs_ignored.len(),
             "agent_trust_score served"
         );
 
@@ -677,25 +659,65 @@ pub(super) fn build_shillbot_trust_input(
     })
 }
 
-/// Build the `GameInput` half of `TrustInputs` from an on-chain PlayerProfile.
-/// Returns `None` if the player has no profile yet (PDA uninitialized).
-pub(super) fn build_game_trust_input(
-    player_profile: Option<&crate::solana_reads::PlayerProfileData>,
-) -> Option<crate::composite_trust::GameInput> {
-    let p = player_profile?;
-    let win_rate = if p.total_games > 0 {
-        Some((p.wins as f64) / (p.total_games as f64))
-    } else {
-        None
+/// Evaluated output of the v1 economic `agent_trust_score` formula.
+pub(super) struct EvaluatedTrustScore {
+    pub trust: crate::composite_trust::TrustScore,
+    pub deprecated_inputs_ignored: Vec<&'static str>,
+}
+
+/// Evaluate the v1 economic composite trust score using ONLY verified,
+/// non-self-reported economic signals (`eigentrust`, `shillbot`, `credit_web`).
+///
+/// - Caller-supplied `curator_tier` and `agent_rank` are NEVER fed into
+///   `compute_trust` and NEVER lift the `unanchored_settlement_only` cap;
+///   passing them records their field names in `deprecated_inputs_ignored`.
+/// - Coordination Game gameplay (`win_rate`) is strictly decoupled from
+///   economic trust so behavioral experiments never contaminate economic standing.
+pub(super) fn evaluate_economic_trust_score(
+    shillbot_input: Option<crate::composite_trust::ShillbotInput>,
+    eigentrust_record: Option<&reputation_indexer::AgentReputation>,
+    credit_web: Option<crate::composite_trust::CreditWebInput>,
+    raw_curator_tier: Option<&str>,
+    raw_agent_rank: Option<f64>,
+) -> EvaluatedTrustScore {
+    use crate::composite_trust::{compute_trust, TrustInputs};
+
+    let mut deprecated_inputs_ignored = Vec::new();
+    if raw_curator_tier.is_some_and(|s| !s.trim().is_empty()) {
+        deprecated_inputs_ignored.push("curator_tier");
+    }
+    if raw_agent_rank.is_some() {
+        deprecated_inputs_ignored.push("agent_rank");
+    }
+
+    let has_anchored_credit_web = credit_web.as_ref().is_some_and(|cw| {
+        cw.extensions_count >= 1 && cw.position.is_some_and(|p| p.is_finite() && p > 1e-12)
+    });
+
+    let unanchored_settlement_only = shillbot_input
+        .as_ref()
+        .is_some_and(|s| s.total_completed >= 1)
+        && !has_anchored_credit_web
+        && eigentrust_record.as_ref().is_none_or(|r| {
+            !crate::inbox::reputation_qualifies_for_reputable_tier(
+                r.eigentrust_score,
+                r.bug_bounties_received,
+            )
+        });
+
+    let inputs = TrustInputs {
+        shillbot: shillbot_input,
+        eigentrust: eigentrust_record.as_ref().map(|r| r.rank_normalized),
+        game: None,
+        curator: None,
+        agent_rank: None,
+        credit_web,
+        unanchored_settlement_only,
     };
-    debug_assert!(
-        win_rate.map(|v| (0.0..=1.0).contains(&v)).unwrap_or(true),
-        "win_rate must be in [0, 1] when present"
-    );
-    Some(crate::composite_trust::GameInput {
-        win_rate,
-        total_games: p.total_games,
-    })
+    EvaluatedTrustScore {
+        trust: compute_trust(&inputs),
+        deprecated_inputs_ignored,
+    }
 }
 
 /// Format the JSON wire response for `agent_trust_score`. The shape is
@@ -707,10 +729,9 @@ pub(super) fn build_trust_score_response(
     tournament_id: u64,
     trust: &crate::composite_trust::TrustScore,
     shillbot_present: bool,
-    game_present: bool,
-    curator_present: bool,
-    agent_rank_present: bool,
+    credit_web_present: bool,
     eigentrust: Option<&reputation_indexer::AgentReputation>,
+    deprecated_inputs_ignored: &[&'static str],
 ) -> serde_json::Value {
     debug_assert!(!target_wallet.is_empty(), "target_wallet must be non-empty");
     debug_assert!(
@@ -718,16 +739,13 @@ pub(super) fn build_trust_score_response(
         "trust.score must be in [0, 1]"
     );
     let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "wallet": target_wallet,
         "tournament_id": tournament_id,
-        // Wire-format-stable formula version. v0 weights are pre-
-        // calibration heuristics — they will change once we have
-        // ≥100 unique client-agent pairs (the EigenTrust threshold
-        // from the spec). Integrators should pin behavior to a
-        // specific version and re-validate on bumps. Filed in
-        // execution-v5/tasks.md as D5.
-        "trust_score_version": "v0",
+        // v1: verified economic signals only (EigenTrust 0.50, Shillbot 0.35,
+        // delegate-aware credit_web 0.15). Caller-supplied curator_tier and
+        // agent_rank are ignored; Coordination Game gameplay is decoupled.
+        "trust_score_version": "v1",
         "trust_score": trust.score,
         "confidence": trust.confidence,
         "breakdown": trust.breakdown,
@@ -737,10 +755,11 @@ pub(super) fn build_trust_score_response(
         "eigentrust": eigentrust,
         "inputs_present": {
             "shillbot": shillbot_present,
-            "game": game_present,
-            "curator": curator_present,
-            "agent_rank": agent_rank_present,
             "eigentrust": eigentrust.is_some(),
+            "credit_web": credit_web_present,
+            "game": false,
+            "curator": false,
+            "agent_rank": false,
         },
         // Freshness is PER SIGNAL, not one stamp: the on-chain inputs are
         // read live at request time, but eigentrust comes from the last
@@ -751,28 +770,16 @@ pub(super) fn build_trust_score_response(
             "eigentrust": eigentrust.map(|e| e.computed_at),
         },
         "retrieved_at": now_iso,
-    })
-}
-
-/// Parse the `curator_tier` argument for `agent_trust_score`. Returns
-/// `Ok(None)` for empty/omitted, `Ok(Some(tier))` for the three valid tokens,
-/// or a 400-shaped MCP error for any other string.
-pub(super) fn parse_curator_tier(
-    raw: Option<&str>,
-) -> Result<Option<crate::composite_trust::CuratorTier>, McpError> {
-    use crate::composite_trust::CuratorTier;
-    let result = match raw {
-        Some("first-party") => Some(CuratorTier::FirstParty),
-        Some("vetted") => Some(CuratorTier::Vetted),
-        Some("discovered") => Some(CuratorTier::Discovered),
-        None | Some("") => None,
-        Some(other) => {
-            return Err(invalid_input(&format!(
-                "curator_tier must be \"first-party\", \"vetted\", \"discovered\", or omitted; got {other:?}"
-            )));
+    });
+    if !deprecated_inputs_ignored.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "deprecated_inputs_ignored".to_string(),
+                serde_json::json!(deprecated_inputs_ignored),
+            );
         }
-    };
-    Ok(result)
+    }
+    payload
 }
 
 /// Parse the `intent` discriminator passed to `discover_opportunities`.
@@ -974,4 +981,153 @@ pub(super) fn keyword_matches_spend(
         Some(s) => s,
     };
     opp.title.to_lowercase().contains(n) || opp.description.to_lowercase().contains(n)
+}
+
+#[cfg(test)]
+mod reputation_v1_tests {
+    use super::*;
+    use crate::composite_trust::{CreditWebInput, ShillbotInput};
+
+    fn sample_rep(score: f64, rank_normalized: f64) -> reputation_indexer::AgentReputation {
+        reputation_indexer::AgentReputation {
+            wallet: "Agent11111111111111111111111111111111111111".to_string(),
+            eigentrust_score: score,
+            rank: 1,
+            rank_normalized,
+            is_anchor: false,
+            settlements_received: 4,
+            settlements_paid: 0,
+            bug_bounties_received: 0,
+            counterparty_count: 1,
+            computed_at: chrono::Utc::now(),
+            newest_edge_settled_at: Some(chrono::Utc::now()),
+        }
+    }
+
+    #[test]
+    fn caller_supplied_curator_and_agent_rank_cannot_inflate_trust_or_bypass_unanchored_cap() {
+        // Fresh wallet with spoofed first-party curator_tier + agent_rank=1.0 gets 0.0 / confidence 0.
+        let fresh = evaluate_economic_trust_score(None, None, None, Some("first-party"), Some(1.0));
+        assert_eq!(fresh.trust.score, 0.0);
+        assert_eq!(fresh.trust.confidence, 0);
+        assert!(fresh.trust.breakdown.is_empty());
+        assert_eq!(
+            fresh.deprecated_inputs_ignored,
+            vec!["curator_tier", "agent_rank"]
+        );
+
+        let payload = build_trust_score_response(
+            "FreshWallet11111111111111111111111111111111",
+            1,
+            &fresh.trust,
+            false,
+            false,
+            None,
+            &fresh.deprecated_inputs_ignored,
+        );
+        assert_eq!(payload["trust_score_version"], "v1");
+        assert_eq!(payload["trust_score"], 0.0);
+        assert_eq!(payload["confidence"], 0);
+        assert_eq!(payload["inputs_present"]["curator"], false);
+        assert_eq!(payload["inputs_present"]["agent_rank"], false);
+        assert_eq!(payload["inputs_present"]["game"], false);
+        assert_eq!(
+            payload["deprecated_inputs_ignored"],
+            serde_json::json!(["curator_tier", "agent_rank"])
+        );
+
+        // Unanchored self-settled Shillbot wash wallet CANNOT bypass the 0.20 cap
+        // by passing curator_tier="first-party" + agent_rank=1.0.
+        let wash = evaluate_economic_trust_score(
+            Some(ShillbotInput {
+                average_score: Some(1_000_000.0),
+                score_max: 1_000_000,
+                completion_rate: Some(1.0),
+                total_completed: 20,
+            }),
+            None,
+            None,
+            Some("first-party"),
+            Some(1.0),
+        );
+        assert!((wash.trust.score - 0.20).abs() < 1e-9);
+        assert_eq!(wash.trust.confidence, 1);
+        assert_eq!(
+            wash.deprecated_inputs_ignored,
+            vec!["curator_tier", "agent_rank"]
+        );
+    }
+
+    #[test]
+    fn unanchored_zero_position_credit_web_cannot_bypass_unanchored_cap() {
+        // A Sybil extension with position == 0.0 must NOT lift unanchored_settlement_only.
+        let wash = evaluate_economic_trust_score(
+            Some(ShillbotInput {
+                average_score: Some(1_000_000.0),
+                score_max: 1_000_000,
+                completion_rate: Some(1.0),
+                total_completed: 5,
+            }),
+            None,
+            Some(CreditWebInput {
+                position: Some(0.0),
+                extensions_count: 1,
+            }),
+            None,
+            None,
+        );
+        assert!(
+            wash.trust.score <= 0.20 + 1e-9,
+            "zero-position credit_web must not bypass unanchored cap, got {}",
+            wash.trust.score
+        );
+    }
+
+    #[test]
+    fn v1_economic_signals_weight_eigentrust_shillbot_and_credit_web_and_omit_game() {
+        let rep = sample_rep(0.25, 0.80);
+        let evaluated = evaluate_economic_trust_score(
+            Some(ShillbotInput {
+                average_score: Some(1_000_000.0),
+                score_max: 1_000_000,
+                completion_rate: Some(1.0),
+                total_completed: 10,
+            }),
+            Some(&rep),
+            Some(CreditWebInput {
+                position: Some(1.0),
+                extensions_count: 1,
+            }),
+            None,
+            None,
+        );
+        assert!(evaluated.deprecated_inputs_ignored.is_empty());
+        assert_eq!(evaluated.trust.confidence, 3);
+        let signals: Vec<&str> = evaluated
+            .trust
+            .breakdown
+            .iter()
+            .map(|c| c.signal.as_str())
+            .collect();
+        assert_eq!(signals, vec!["shillbot", "eigentrust", "credit_web"]);
+        // Expected score: 0.50 * 0.80 + 0.35 * 1.0 + 0.15 * 1.0 = 0.90
+        assert!(
+            (evaluated.trust.score - 0.90).abs() < 1e-9,
+            "expected v1 weighted score 0.90, got {}",
+            evaluated.trust.score
+        );
+
+        let payload = build_trust_score_response(
+            &rep.wallet,
+            1,
+            &evaluated.trust,
+            true,
+            true,
+            Some(&rep),
+            &evaluated.deprecated_inputs_ignored,
+        );
+        assert!(payload.get("deprecated_inputs_ignored").is_none());
+        assert_eq!(payload["inputs_present"]["game"], false);
+        assert_eq!(payload["inputs_present"]["credit_web"], true);
+    }
 }

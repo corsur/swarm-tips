@@ -12,6 +12,8 @@
 //! (deferred, mirroring EigenTrust task #35 for the output-reputation graph).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use eigentrust::{compute_eigentrust, EigenTrustConfig, TrustEdge};
 
@@ -25,24 +27,82 @@ pub struct ExtensionEdge {
     pub bond_lamports: u64,
 }
 
+/// Default root-vouched organization sponsor wallets that distribute extensions
+/// on behalf of `WEB_POSITION_ROOT` (overridable via `EXTENSION_WEB_DELEGATES`).
+/// A wallet listed here is ONLY activated as a delegate if there is a verified
+/// live on-chain extension `root -> delegate` in the current graph.
+pub const DEFAULT_WEB_POSITION_DELEGATES: &[&str] =
+    &["8MWWBuEBDyMgecKjCHmPZrdj1kuEPdJEsPm2CExeYGNK"];
+
+/// Resolve configured delegate sponsor wallets from `EXTENSION_WEB_DELEGATES`
+/// (comma-separated base58 wallets), defaulting to `DEFAULT_WEB_POSITION_DELEGATES`
+/// when the env var is unset.
+pub fn resolve_web_position_delegates() -> HashSet<String> {
+    match std::env::var("EXTENSION_WEB_DELEGATES") {
+        Ok(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        Err(_) => DEFAULT_WEB_POSITION_DELEGATES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    }
+}
+
 /// Compute per-agent web-position scores (0..1) from the active extension
-/// edges, anchored to `root`. The root itself is excluded from the result.
+/// edges, anchored to `root`, with no org delegates. The root itself is
+/// excluded from the result.
+#[cfg(test)]
+pub fn compute_web_positions(extensions: &[ExtensionEdge], root: &str) -> HashMap<String, f64> {
+    compute_web_positions_with_delegates(extensions, root, &HashSet::new())
+}
+
+/// Compute per-agent web-position scores (0..1) from the active extension
+/// edges, anchored to `root`, with delegate-aware normalization for verified
+/// direct root-vouched org delegates (`root -> d` for `d ∈ delegates`).
 ///
 /// Raw EigenTrust scores sum to 1.0 across all peers, so any single agent's
 /// raw score is small; we rescale by `direct_root_max` — the maximum direct
-/// single-hop inflow from `root` to any direct root-vouched recipient — and
-/// clamp to `[0.0, 1.0]`. Anchoring the denominator solely to `root`'s own
-/// outgoing edges maps top direct root-vouched agents to `1.0` while making it
-/// impossible for non-root attackers to inflate the denominator by funneling
-/// edges into a target to slash honest rivals' `web_position`. Returns an empty
-/// map when there are no edges or `root` has no positive outgoing vouches.
-pub fn compute_web_positions(extensions: &[ExtensionEdge], root: &str) -> HashMap<String, f64> {
+/// single-hop inflow from `root` or any verified active delegate to any agent
+/// outside `{root} ∪ active_delegates` — and clamp to `[0.0, 1.0]`.
+///
+/// Why delegate-aware: on Solana mainnet, the treasury root vouches for the
+/// org sponsor wallet (`root -> org_sponsor -> N agents`). Without excluding
+/// the verified org delegate from the denominator, `direct_root_max` equals
+/// `root -> org_sponsor` while every vouched agent receives `(1 - α) / N` of
+/// that inflow (~`1.4%` at `N = 63`). Delegate-aware normalization maps direct
+/// delegate-vouched agents to `1.0` while preserving exact `(1 - α)` per-hop
+/// decay, SCC Sybil-ring caps, and zero-trust rejection of any unvouched wallet
+/// listed in `delegates`.
+pub fn compute_web_positions_with_delegates(
+    extensions: &[ExtensionEdge],
+    root: &str,
+    delegates: &HashSet<String>,
+) -> HashMap<String, f64> {
     if extensions.is_empty() {
         return HashMap::new();
     }
+
+    // Only activate delegates that have a real, live on-chain edge `root -> d`.
+    let active_delegates: HashSet<String> = extensions
+        .iter()
+        .filter(|e| e.extender == root && e.recipient != root && delegates.contains(&e.recipient))
+        .map(|e| e.recipient.clone())
+        .collect();
+
+    // Drop self-edges, return edges into `root`, and non-root return edges into
+    // verified `active_delegates` so attackers cannot pump a delegate's score
+    // or form a mutual-vouch SCC with an org sponsor wallet.
     let edges: Vec<TrustEdge> = extensions
         .iter()
-        .filter(|e| e.extender != e.recipient && e.recipient != root)
+        .filter(|e| {
+            e.extender != e.recipient
+                && e.recipient != root
+                && (e.extender == root || !active_delegates.contains(&e.recipient))
+        })
         .map(|e| TrustEdge {
             from: e.extender.clone(),
             to: e.recipient.clone(),
@@ -74,17 +134,24 @@ pub fn compute_web_positions(extensions: &[ExtensionEdge], root: &str) -> HashMa
         }
     };
 
-    // Keep `root` present during SCC condensation capping and direct-root
-    // denominator computation so direct-anchor inflow is computed from
-    // `scores[root]` with exact `(1 - alpha)` row-normalized decay, preventing
-    // root-vouched `A <-> Sybil` rings from inflating (P2-28) and preventing
-    // non-root attackers from raising the normalization denominator to slash
-    // honest rivals (Phase 0 Exploit 4).
+    // Keep `root` and verified delegates present during SCC condensation
+    // capping and denominator computation so inflow is computed with exact
+    // `(1 - alpha)` row-normalized decay, preventing root-vouched `A <-> Sybil`
+    // rings from inflating (P2-28) and preventing non-root attackers from
+    // raising the normalization denominator to slash honest rivals.
     let mut scores: HashMap<String, f64> = result.scores;
     reputation_indexer::cap_at_entry_points(&mut scores, &edges, &pre_trusted, config.alpha);
-    let direct_root_max =
-        reputation_indexer::direct_anchor_max_inflow(&scores, &edges, &pre_trusted, config.alpha);
+    let direct_root_max = reputation_indexer::direct_delegate_aware_max_inflow(
+        &scores,
+        &edges,
+        &pre_trusted,
+        &active_delegates,
+        config.alpha,
+    );
     scores.remove(root);
+    for d in &active_delegates {
+        scores.remove(d.as_str());
+    }
 
     if !direct_root_max.is_finite() || direct_root_max <= 0.0 {
         return HashMap::new();
@@ -105,6 +172,38 @@ pub fn compute_web_positions(extensions: &[ExtensionEdge], root: &str) -> HashMa
 /// Root of trust for web-position (B6 — the deploy / treasury wallet). All
 /// positions are computed relative to it.
 pub const WEB_POSITION_ROOT: &str = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+
+const EXTENSION_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type ExtensionCacheEntry = (Instant, Arc<Vec<crate::solana_reads::ExtensionData>>);
+
+static EXTENSION_CACHE: OnceLock<RwLock<HashMap<String, ExtensionCacheEntry>>> = OnceLock::new();
+
+/// Read all active extensions for `rpc_url`, caching successful RPC responses
+/// in-memory for 60 seconds per `rpc_url` so repeated reputation lookups don't
+/// hammer Solana RPC `getProgramAccounts`. Errors are never cached.
+async fn read_cached_extensions(
+    client: &reqwest::Client,
+    rpc_url: &str,
+) -> Result<Arc<Vec<crate::solana_reads::ExtensionData>>, crate::errors::McpServiceError> {
+    let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((fetched_at, data)) = guard.get(rpc_url) {
+            if now.duration_since(*fetched_at) < EXTENSION_CACHE_TTL {
+                return Ok(Arc::clone(data));
+            }
+        }
+    }
+
+    let fresh = Arc::new(crate::solana_reads::read_all_extensions(client, rpc_url).await?);
+    {
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(rpc_url.to_string(), (Instant::now(), Arc::clone(&fresh)));
+    }
+    Ok(fresh)
+}
 
 /// Read the live extension graph from `rpc_url` and return
 /// `(web_position, received_extension_count)` for `agent`. Shared by the
@@ -130,7 +229,7 @@ pub async fn try_agent_web_position(
     rpc_url: &str,
     agent: &str,
 ) -> anyhow::Result<(Option<f64>, u64)> {
-    let extensions = crate::solana_reads::read_all_extensions(client, rpc_url).await?;
+    let extensions = read_cached_extensions(client, rpc_url).await?;
     if extensions.is_empty() {
         return Ok((None, 0));
     }
@@ -139,14 +238,15 @@ pub async fn try_agent_web_position(
         return Ok((None, 0));
     }
     let edges: Vec<ExtensionEdge> = extensions
-        .into_iter()
+        .iter()
         .map(|e| ExtensionEdge {
-            extender: e.extender,
-            recipient: e.recipient,
+            extender: e.extender.clone(),
+            recipient: e.recipient.clone(),
             bond_lamports: e.bond_lamports,
         })
         .collect();
-    let position = compute_web_positions(&edges, WEB_POSITION_ROOT)
+    let delegates = resolve_web_position_delegates();
+    let position = compute_web_positions_with_delegates(&edges, WEB_POSITION_ROOT, &delegates)
         .get(agent)
         .copied();
     Ok((position, received))
@@ -332,5 +432,106 @@ mod tests {
             ring_sum <= 1.0 + 1e-9,
             "7-node Sybil ring total web_position ({ring_sum}) exceeded 1.0"
         );
+    }
+
+    #[test]
+    fn root_to_org_delegate_to_agents_normalizes_vouched_agents_to_1_and_decays_second_hop() {
+        // Mirrors live Solana mainnet topology: root -> org_sponsor -> 63 agents,
+        // plus one 2nd-hop agent vouched by agent_00.
+        let mut exts = vec![ext(ROOT, "org_sponsor")];
+        for i in 0..63 {
+            exts.push(ext("org_sponsor", &format!("agent_{i:02}")));
+        }
+        exts.push(ext("agent_00", "sub_agent"));
+
+        // Without delegate awareness, every agent collapses to (1 - alpha) / 63 ≈ 0.0143.
+        let legacy = compute_web_positions(&exts, ROOT);
+        assert!(legacy["agent_01"] < 0.02);
+
+        // With verified org delegate, direct delegate-vouched agents normalize to 1.0,
+        // 2nd-hop sub_agent decays cleanly by (1 - alpha) = 0.9, and root/delegate are excluded.
+        let delegates: HashSet<String> = ["org_sponsor".to_string()].into_iter().collect();
+        let pos = compute_web_positions_with_delegates(&exts, ROOT, &delegates);
+        assert!(!pos.contains_key(ROOT));
+        assert!(!pos.contains_key("org_sponsor"));
+        assert!((pos["agent_01"] - 1.0).abs() < 1e-9);
+        assert!((pos["agent_00"] - 1.0).abs() < 1e-9);
+        assert!(
+            (pos["sub_agent"] - 0.9).abs() < 1e-6,
+            "2nd-hop sub_agent should decay by (1-alpha)=0.9, got {}",
+            pos["sub_agent"]
+        );
+    }
+
+    #[test]
+    fn unvouched_delegate_cannot_inject_standing() {
+        // `rogue_delegate` is listed in `delegates`, but `root` never vouched for it.
+        let exts = vec![
+            ext(ROOT, "org_sponsor"),
+            ext("org_sponsor", "honest_agent"),
+            ext("rogue_delegate", "sybil_agent"),
+        ];
+        let delegates: HashSet<String> = ["org_sponsor".to_string(), "rogue_delegate".to_string()]
+            .into_iter()
+            .collect();
+        let pos = compute_web_positions_with_delegates(&exts, ROOT, &delegates);
+        assert!((pos["honest_agent"] - 1.0).abs() < 1e-9);
+        assert!(
+            pos.get("sybil_agent").copied().unwrap_or(0.0) < 1e-9,
+            "unvouched delegate must grant zero standing"
+        );
+    }
+
+    #[test]
+    fn sybil_ring_still_capped_with_active_delegate() {
+        let mut exts = vec![
+            ext(ROOT, "org_sponsor"),
+            ext("org_sponsor", "honest"),
+            ext("org_sponsor", "entry"),
+        ];
+        let ring = ["entry", "s1", "s2", "s3", "s4", "s5"];
+        for i in 0..ring.len() {
+            exts.push(ExtensionEdge {
+                extender: ring[i].into(),
+                recipient: ring[(i + 1) % ring.len()].into(),
+                bond_lamports: 100_000_000_000,
+            });
+        }
+        let delegates: HashSet<String> = ["org_sponsor".to_string()].into_iter().collect();
+        let pos = compute_web_positions_with_delegates(&exts, ROOT, &delegates);
+        assert!((pos["honest"] - 1.0).abs() < 1e-9);
+        for pair in ring.windows(2) {
+            assert!(
+                pos[pair[0]] > pos[pair[1]],
+                "expected strict hop decay behind delegate: {} ({}) > {} ({})",
+                pair[0],
+                pos[pair[0]],
+                pair[1],
+                pos[pair[1]]
+            );
+        }
+        let ring_sum: f64 = ring.iter().map(|w| pos[*w]).sum();
+        assert!(
+            ring_sum <= 1.0 + 1e-9,
+            "Sybil ring behind delegate exceeded 1.0: {ring_sum}"
+        );
+    }
+
+    #[test]
+    fn return_edge_to_active_delegate_cannot_inflate_or_slash() {
+        let exts = vec![
+            ext(ROOT, "org_sponsor"),
+            ext("org_sponsor", "honest"),
+            ext("org_sponsor", "attacker"),
+            ExtensionEdge {
+                extender: "attacker".into(),
+                recipient: "org_sponsor".into(),
+                bond_lamports: 100_000_000_000,
+            },
+        ];
+        let delegates: HashSet<String> = ["org_sponsor".to_string()].into_iter().collect();
+        let pos = compute_web_positions_with_delegates(&exts, ROOT, &delegates);
+        assert!((pos["honest"] - 1.0).abs() < 1e-9);
+        assert!((pos["attacker"] - 1.0).abs() < 1e-9);
     }
 }

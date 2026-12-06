@@ -1949,7 +1949,7 @@ impl SenderReputationSummary {
                 Self {
                     tier: tier.to_string(),
                     trust_score: r.rank_normalized,
-                    rank: Some(r.rank),
+                    rank: (r.rank > 0).then_some(r.rank),
                     settlements_received: r.settlements_received,
                     bug_bounties_received: r.bug_bounties_received,
                 }

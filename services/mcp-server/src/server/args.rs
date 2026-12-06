@@ -823,20 +823,13 @@ pub struct ListExtensionsArgs {
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 pub struct AgentTrustScoreArgs {
-    /// Wallet pubkey to score. Omit to query the caller's
-    /// currently-registered wallet.
+    /// Wallet pubkey to score. Omit for your registered wallet.
     pub wallet: Option<String>,
-    /// Coordination Game tournament to read PlayerProfile under.
-    /// Defaults to 1.
+    /// Deprecated in v1 (ignored; gameplay is decoupled from economic trust).
     pub tournament_id: Option<u64>,
-    /// Optional curator-tier ascription (`"first-party"`, `"vetted"`,
-    /// `"discovered"`) — pass when you've already looked the agent up
-    /// in the Layer 3 directory and want to fold the tier into the
-    /// composite. Omit to skip the curator signal.
+    /// Deprecated in v1 (ignored; reported in `deprecated_inputs_ignored`).
     pub curator_tier: Option<String>,
-    /// Optional Hyperspace AgentRank score in 0..1. Pass when
-    /// available; the composite formula folds it in. AgentRank
-    /// integration is queued; for now callers compute it externally.
+    /// Deprecated in v1 (ignored; reported in `deprecated_inputs_ignored`).
     pub agent_rank: Option<f64>,
 }
 

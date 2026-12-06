@@ -27,38 +27,30 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Per-signal weights when ALL six signals are present. Renormalized
-/// when any are missing (the absolute values are relative — only their
-/// ratios matter). Tuning rationale:
+/// Per-signal weights. Renormalized when any signal is missing (the absolute
+/// values are relative — only their ratios matter).
 ///
-/// - Shillbot 0.45 — biggest single weight because it's the only
-///   signal grounded in oracle-attested verified work.
-/// - AgentRank 0.25 — strong code-quality signal but indirect:
-///   measures the MCP server's maintenance state, not the agent's
-///   work quality.
-/// - Game 0.15 — direct skill signal but narrow domain (1v1 social
-///   deduction); doesn't generalize to content-creation work.
-/// - Curator 0.15 — DAO-side ascription. Smaller weight because it's
-///   a categorical bin (first-party / vetted / discovered) rather
-///   than a fine-grained metric.
-/// - Credit-web 0.20 — non-financial reputation: the agent's position
-///   in the extension-credit web (who vouched for it, weighted by the
-///   voucher's own standing). The novel positive-reputation signal
-///   (mund-creanc-witer); B4.
-const WEIGHT_SHILLBOT: f64 = 0.45;
-/// EigenTrust 0.35 — relational trust over on-chain settled work (who
-/// transacted with whom, anchored at first-party wallets). Second-highest
-/// weight: settlement-grounded like Shillbot but global/relational rather
-/// than local work quality — the two are deliberately orthogonal (the
-/// same settlement feeds the composite ONCE as quality, and the graph as
-/// an edge).
-const WEIGHT_EIGENTRUST: f64 = 0.35;
+/// v1 economic trust surface (`agent_trust_score`) consumes ONLY the three
+/// non-self-reported economic signals:
+/// - **EigenTrust 0.50** — global anchor-rooted settlement & bug-bounty graph
+///   standing (`crates/reputation-indexer`). Highest weight because it is
+///   Sybil-resistant and anchor-rooted.
+/// - **Shillbot 0.35** — oracle-attested verified work quality + completion
+///   rate (`AgentState` on-chain PDA), capped at `0.20` when unanchored.
+/// - **Credit-web 0.15** — delegate-aware extension-credit web-position
+///   (bonded SOL vouching anchored to `WEB_POSITION_ROOT`).
+///
+/// Legacy `game`, `curator`, and `agent_rank` weights remain on the pure
+/// `compute_trust` function for library callers and lattice tests, but are
+/// decoupled from the `agent_trust_score` v1 economic endpoint.
+const WEIGHT_SHILLBOT: f64 = 0.35;
+const WEIGHT_EIGENTRUST: f64 = 0.50;
 const WEIGHT_AGENT_RANK: f64 = 0.25;
 const WEIGHT_GAME: f64 = 0.15;
 const WEIGHT_CURATOR: f64 = 0.15;
-const WEIGHT_CREDIT_WEB: f64 = 0.20;
+const WEIGHT_CREDIT_WEB: f64 = 0.15;
 /// Maximum composite trust score when an agent's only standing comes from
-/// un-anchored Shillbot settlements (`eigentrust <= 0` and no game/curator/credit-web
+/// un-anchored Shillbot settlements (`eigentrust <= 0` and no anchored credit-web
 /// standing), blocking permissionless self-settlement wash-farming (`BH-04b`).
 const UNANCHORED_SETTLEMENT_SCORE_CAP: f64 = 0.20;
 
@@ -351,7 +343,7 @@ mod tests {
 
     #[test]
     fn credit_web_renormalizes_alongside_shillbot() {
-        // shillbot (0.45) + credit_web (0.20) → weights renormalize over 0.65.
+        // shillbot (0.35) + credit_web (0.15) → weights renormalize over 0.50.
         let result = compute_trust(&TrustInputs {
             eigentrust: None,
             shillbot: Some(ShillbotInput {
@@ -367,7 +359,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(result.confidence, 2);
-        let total = 0.45 + 0.20;
+        let total = WEIGHT_SHILLBOT + WEIGHT_CREDIT_WEB;
         let sb = result
             .breakdown
             .iter()
@@ -378,8 +370,8 @@ mod tests {
             .iter()
             .find(|c| c.signal == "credit_web")
             .unwrap();
-        assert!(approx_eq(sb.weight, 0.45 / total));
-        assert!(approx_eq(cw.weight, 0.20 / total));
+        assert!(approx_eq(sb.weight, WEIGHT_SHILLBOT / total));
+        assert!(approx_eq(cw.weight, WEIGHT_CREDIT_WEB / total));
     }
 
     #[test]
@@ -526,8 +518,8 @@ mod tests {
     #[test]
     fn weights_sum_to_one_after_renormalization_with_two_signals() {
         // Only shillbot + game contribute; curator + agent_rank absent.
-        // Pre-renorm weights: 0.45 + 0.15 = 0.6. After renorm: each
-        // scales by 1/0.6.
+        // Pre-renorm weights: 0.35 + 0.15 = 0.50. After renorm: each
+        // scales by 1/0.50.
         let result = compute_trust(&TrustInputs {
             eigentrust: None,
             shillbot: Some(ShillbotInput {
@@ -545,14 +537,17 @@ mod tests {
         assert_eq!(result.confidence, 2);
         let weight_sum: f64 = result.breakdown.iter().map(|c| c.weight).sum();
         assert!(approx_eq(weight_sum, 1.0));
-        // Shillbot's weight after renorm: 0.45 / 0.6 = 0.75.
+        // Shillbot's weight after renorm: 0.35 / 0.50 = 0.70.
         let shillbot_w = result
             .breakdown
             .iter()
             .find(|c| c.signal == "shillbot")
             .unwrap()
             .weight;
-        assert!(approx_eq(shillbot_w, 0.75));
+        assert!(approx_eq(
+            shillbot_w,
+            WEIGHT_SHILLBOT / (WEIGHT_SHILLBOT + WEIGHT_GAME)
+        ));
     }
 
     #[test]
