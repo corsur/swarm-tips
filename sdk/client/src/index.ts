@@ -173,3 +173,10 @@ export {
   type OpenApiSchemas,
   type OpenApiServerUrl,
 } from "./generated/openapi.js";
+
+export {
+  CANONICAL_LEAN_POLICIES,
+  LATEST_LEAN_POLICY_VERSION,
+  type CanonicalLeanPolicy,
+  type CanonicalLeanPolicyVersion,
+} from "./generated/lean-policies.js";

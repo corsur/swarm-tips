@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SwarmAgent, type ExecuteTaskOptions, type SwarmNetwork } from "../agent.js";
 import { SwarmClientError } from "../errors.js";
@@ -15,6 +16,11 @@ import {
   type SubmitTaskRequest,
 } from "../shillbot/api.js";
 import { inspectTransaction } from "../shillbot/index.js";
+import {
+  CANONICAL_LEAN_POLICIES,
+  LATEST_LEAN_POLICY_VERSION,
+  type CanonicalLeanPolicy,
+} from "../generated/lean-policies.js";
 import { CLIENT_VERSION } from "../version.js";
 import {
   CliUsageError,
@@ -30,6 +36,8 @@ export interface CliIo {
   stdin?: () => string | Promise<string>;
   env?: Record<string, string | undefined>;
   fetch?: typeof fetch;
+  cwd?: string;
+  spawn?: typeof spawnSync;
 }
 
 export interface ParsedCliArgs {
@@ -52,6 +60,7 @@ const BOOLEAN_FLAGS = new Set([
   "--force",
   "--upload",
   "--latent-only",
+  "--check",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -150,6 +159,9 @@ Commands:
   tasks finalize <id> [--no-exec]
   tasks expire <id> [--no-exec]              (client escrow refund past claim/submit deadline or past submitted_at + verification_timeout)
   proofs list [--limit N] [--policy N]       (public verified Lean 4 proofs & prover leaderboard)
+  fv policies                                (list canonical Lean 4 verification policies v1..=v${LATEST_LEAN_POLICY_VERSION}, incl. Aeneas v7 & Verity v8)
+  fv extract-rust [--crate <name>] [--check] (run workspace \`xtask extract-aeneas\` Rust MIR -> Lean 4 extractor)
+  fv extract-solidity [--contract <name>] [--check] (run workspace \`xtask extract-verity\` Solidity -> Lean 4 extractor)
   inbox list [--status pending|all] [--limit N]
   inbox open <msg_id...>
   inbox send <to_wallet> <body> [--thread <id>] [--intent <intent>]
@@ -190,6 +202,97 @@ Environment Variables:
   SWARM_EVM_RPC_URL          EVM JSON-RPC URL for EVM transaction broadcast
   SWARM_AUTH_TOKEN           Pre-minted Bearer JWT
 `;
+
+const FV_HELP_TEXT = `swarm fv v${CLIENT_VERSION} — Lean 4 formal-verification policy & extractor helpers
+
+Usage:
+  swarm fv policies [--json]
+      List all canonical Lean 4 verification policies (v1..=v${LATEST_LEAN_POLICY_VERSION}),
+      highlighting Policy v7 (Aeneas Rust MIR -> Lean 4.36) and
+      Policy v8 (Verity Solidity -> Lean 4.31, zero solc at verify).
+
+  swarm fv extract-rust [--crate <name>] [--check]
+      Delegate to \`cargo run --locked -p xtask -- extract-aeneas ...\` inside a
+      Swarm Tips Rust workspace checkout (requires \`crates/xtask\`).
+
+  swarm fv extract-solidity [--contract <name>] [--check]
+      Delegate to \`cargo run --locked -p xtask -- extract-verity ...\` inside a
+      Swarm Tips Rust workspace checkout (requires \`crates/xtask\`).
+
+Options:
+  --json             Output structured JSON (auto-enabled when stdout is non-TTY)
+  --crate <name>     Restrict Rust MIR extraction to a single crate (extract-rust)
+  --contract <name>  Restrict Solidity extraction to a single contract (extract-solidity)
+  --check            Verify checked-in Lean extractions have zero drift without overwriting
+  --help, -h         Show this help text
+`;
+
+function formatLeanPolicyHighlight(policy: CanonicalLeanPolicy): string {
+  switch (policy.version) {
+    case 1:
+      return "Lean 4 core (self-contained)";
+    case 2:
+      return "Mathlib standard (240s build)";
+    case 3:
+      return "Mathlib extended (600s build)";
+    case 4:
+      return "Composable (Mathlib + Zeta23 + SwarmProofs)";
+    case 5:
+      return "Export-kernel (Mathlib + Zeta23 + SwarmProofs)";
+    case 6:
+      return "Export-kernel Lean 4.35 + Mathlib";
+    case 7:
+      return "Aeneas Rust MIR -> Lean 4.36 (export-kernel)";
+    case 8:
+      return "Verity Solidity -> Lean 4.31 (export-kernel, zero solc at verify)";
+    default:
+      return `${policy.mode} (${policy.toolchain})`;
+  }
+}
+
+function formatLeanPoliciesTable(policies: readonly CanonicalLeanPolicy[]): string {
+  const header =
+    "Ver  Mode            Toolchain                      Build(s)  Mem(MB)  Highlights";
+  const divider = "-".repeat(108);
+  const rows = policies.map((p) => {
+    const ver = `v${p.version}`.padEnd(4);
+    const mode = p.mode.padEnd(15);
+    const tc = p.toolchain.padEnd(30);
+    const secs = String(p.max_build_secs).padStart(8);
+    const mem = String(p.max_build_mem_mb).padStart(8);
+    const highlight = formatLeanPolicyHighlight(p);
+    return `${ver} ${mode} ${tc} ${secs} ${mem}  ${highlight}`;
+  });
+  return [
+    `Swarm Tips Canonical Lean 4 Verification Policies (v1..=v${LATEST_LEAN_POLICY_VERSION})`,
+    "",
+    header,
+    divider,
+    ...rows,
+    "",
+    "Key FV Policies:",
+    `  • Policy v7 (Aeneas): Rust MIR -> Lean 4.36 (${CANONICAL_LEAN_POLICIES[7].toolchain}, aeneas=${CANONICAL_LEAN_POLICIES[7].aeneas_rev.slice(0, 12)}, charon=${CANONICAL_LEAN_POLICIES[7].charon_rev.slice(0, 12)})`,
+    `  • Policy v8 (Verity): Solidity -> Lean 4.31 (${CANONICAL_LEAN_POLICIES[8].toolchain}, verity=${CANONICAL_LEAN_POLICIES[8].verity_rev.slice(0, 12)}, solc=${CANONICAL_LEAN_POLICIES[8].solc_version})`,
+    "",
+  ].join("\n");
+}
+
+function findXtaskWorkspaceRoot(startDir: string): string | undefined {
+  let current = resolve(startDir);
+  for (;;) {
+    if (
+      existsSync(resolve(current, "Cargo.toml")) &&
+      existsSync(resolve(current, "crates", "xtask", "Cargo.toml"))
+    ) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return undefined;
+    }
+    current = parent;
+  }
+}
 
 const VALID_ACTIONS = new Set<Action>([
   "create",
@@ -308,6 +411,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     return 0;
   }
 
+  if (positionals[0] === "fv" && (flags.get("--help") || flags.get("-h"))) {
+    stdout.write(FV_HELP_TEXT);
+    return 0;
+  }
+
   if (positionals.length === 0 || flags.get("--help") || flags.get("-h")) {
     stdout.write(HELP_TEXT);
     return 0;
@@ -325,7 +433,99 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
 
     const [cmd, sub, ...rest] = positionals;
 
-    // Pure offline transaction inspection & C10 verification need no keypair file unless omitted --wallet
+    // Pure offline formal-verification policy listing & local workspace extractors (zero wallet / zero RPC)
+    if (cmd === "fv") {
+      if (!sub || sub === "help") {
+        stdout.write(FV_HELP_TEXT);
+        return 0;
+      }
+      if (sub === "policies") {
+        if (rest.length > 0) {
+          throw new CliUsageError("Usage: swarm fv policies [--json]");
+        }
+        const policies = Object.values(CANONICAL_LEAN_POLICIES);
+        if (jsonMode) {
+          writeOutput(stdout, true, {
+            latest_version: LATEST_LEAN_POLICY_VERSION,
+            count: policies.length,
+            policies: policies.map((policy) => ({
+              ...policy,
+              highlight: formatLeanPolicyHighlight(policy),
+            })),
+          });
+        } else {
+          stdout.write(formatLeanPoliciesTable(policies));
+        }
+        return 0;
+      }
+      if (sub === "extract-rust" || sub === "extract-solidity") {
+        const isRust = sub === "extract-rust";
+        const xtaskCmd = isRust ? "extract-aeneas" : "extract-verity";
+        const filterFlagName = isRust ? "--crate" : "--contract";
+        const forbiddenFlagName = isRust ? "--contract" : "--crate";
+        const usage = isRust
+          ? "Usage: swarm fv extract-rust [--crate <name>] [--check]"
+          : "Usage: swarm fv extract-solidity [--contract <name>] [--check]";
+        if (rest.length > 0 || flags.has(forbiddenFlagName)) {
+          throw new CliUsageError(usage);
+        }
+        const filterValue = getStringFlag(flags, filterFlagName)?.trim();
+        if (flags.has(filterFlagName) && !filterValue) {
+          throw new CliUsageError(`Flag ${filterFlagName} requires a non-empty value.\n${usage}`);
+        }
+        const checkOnly = Boolean(flags.get("--check"));
+        const startDir = resolve(io.cwd ?? process.cwd());
+        const workspaceRoot = findXtaskWorkspaceRoot(startDir);
+        if (!workspaceRoot) {
+          const msg =
+            `Cannot run \`swarm fv ${sub}\` outside a Swarm Tips Rust workspace checkout ` +
+            `(no \`crates/xtask/Cargo.toml\` found at or above ${startDir}). ` +
+            `Clone https://github.com/corsur/swarm-tips and run from inside the workspace, ` +
+            `or invoke \`cargo run --locked -p xtask -- ${xtaskCmd}\` directly.`;
+          writeError(stdout, stderr, jsonMode, msg, "WORKSPACE_NOT_FOUND");
+          return 1;
+        }
+        const cargoArgs = ["run", "--locked", "-p", "xtask", "--", xtaskCmd];
+        if (filterValue) {
+          cargoArgs.push(filterFlagName, filterValue);
+        }
+        if (checkOnly) {
+          cargoArgs.push("--check");
+        }
+        const runSpawn = io.spawn ?? spawnSync;
+        const captureOutput = Boolean(io.stdout || io.stderr);
+        const child = runSpawn("cargo", cargoArgs, {
+          cwd: workspaceRoot,
+          env,
+          encoding: "utf8",
+          stdio: captureOutput ? "pipe" : "inherit",
+        });
+        if (captureOutput) {
+          if (typeof child.stdout === "string" && child.stdout.length > 0) {
+            stdout.write(child.stdout);
+          }
+          if (typeof child.stderr === "string" && child.stderr.length > 0) {
+            stderr.write(child.stderr);
+          }
+        }
+        if (child.error) {
+          writeError(
+            stdout,
+            stderr,
+            jsonMode,
+            `Failed to execute \`cargo ${cargoArgs.join(" ")}\`: ${child.error.message}. Install Rust/Cargo and ensure \`cargo\` is on PATH.`,
+            "SPAWN_FAILED",
+          );
+          return 1;
+        }
+        return child.status ?? 1;
+      }
+      throw new CliUsageError(
+        "Usage: swarm fv <policies|extract-rust|extract-solidity> [options] (run `swarm fv --help` for details)",
+      );
+    }
+
+        // Pure offline transaction inspection & C10 verification need no keypair file unless omitted --wallet
     if (cmd === "tx") {
       if (sub === "inspect") {
         const txB64 = getStringFlag(flags, "--tx") ?? rest[0] ?? (await readStdinText(io));
