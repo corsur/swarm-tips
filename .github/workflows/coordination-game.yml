@@ -130,19 +130,19 @@ jobs:
       - name: Build programs
         run: |
           mkdir -p target/idl target/types
-          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v0
           anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts
           mkdir -p target/idl target/types
-          cargo build-sbf --manifest-path programs/shillbot/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          cargo build-sbf --manifest-path programs/shillbot/Cargo.toml --sbf-out-dir target/deploy --arch v0
           anchor idl build -p shillbot -o target/idl/shillbot.json -t target/types/shillbot.ts
           # startAnchor(".") in the bankrun step loads EVERY program declared in
           # Anchor.toml [programs.localnet]; a missing .so panics
           # solana-program-test on a background thread and hangs the test hook.
           mkdir -p target/idl target/types
-          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
           anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
           mkdir -p target/idl target/types
-          cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v0
           anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Check committed public contract bindings
