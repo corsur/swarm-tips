@@ -61,7 +61,22 @@
           "web_literature_checked": true,
           "notes": "13 real Lean v4.36.0 + Aeneas compiler and lean-verify-local Policy v7 precheck probes (13/13 PASS, 0 breaches): confirmed prove/disprove tactic blasts fail; verified precheck rejects sorry, axiom, disallowed import Lean, and native_decide while accepting bidirectional disproof polarity; machine-checked 13-step cross-program ProtocolTrace (openAdvance -> createTask #0 -> claim -> setPayoutTo -> submit -> verifyAttested -> finalize routed to Active advance -> recoup -> closeAdvance -> createTask #1 -> atomicM2Verify -> finalize routed to Closed advance -> sweepClosedAdvance) with standard axioms only ([propext, Classical.choice, Quot.sound]); verified both challenge resolution branches (challengerWon=false/true), reopen/expire/emergency-return/default-resolve transitions, terminal task immutability, u64::MAX recoup overflow safety, and adversarial edge bounds. Live web literature check (2026-12-05) confirmed zero published Lean 4/Aeneas proofs of Swarm's shillbot_core + extension_credit_core."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-aeneas-shillbot-extension-credit-multitx-solvency",
+        "status": "novel-unpublished",
+        "statement_sha256": "ecd3c839edff38090f3871d235457bded32479e283c2441bff8e2d9db0a7f3e7",
+        "nonvacuous_sha256": "3bfe1aada632d13f3b076ff431af31d1c5122bf717daf6e7181ef54b2eef7e33",
+        "literature_checked": "2026-12-05",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-05T22:05:00.000Z",
+        "web_literature_checked": true,
+        "issued_at": 1796538160,
+        "expires_at": 1799130160,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "51BLdfFe8FoDQD649GyQdGRcSG7wbszasaBENAYVTKyYB8TMLVRayaf3GyC2vWUPucXcJrD7GVuvyM7UkwfnYdt7"
+      }
     },
     "bidir-aeneas-xchain-byzantine-pool-solvency": {
       "status": "novel-unpublished",
