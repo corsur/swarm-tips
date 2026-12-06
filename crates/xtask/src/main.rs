@@ -3,6 +3,7 @@
 #![deny(clippy::all)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod extract_aeneas;
 mod extract_protocol_math;
 mod fetch_promotion_candidates;
 mod http;
@@ -22,6 +23,7 @@ const USAGE: &str = "\
 usage: cargo xtask <subcommand> [args...]
 
 Subcommands:
+  extract-aeneas [--crate <name>] [--check]
   extract-protocol-math-lean [--check]
   check-protocol-math-wiring
   prepare-proof-promotion-audit [--package <dir>]
@@ -74,6 +76,11 @@ fn dispatch(args: &[String]) -> Result<()> {
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             Ok(())
+        }
+        "extract-aeneas" => {
+            let root = workspace_root()?;
+            let aeneas_args = parse_extract_aeneas_args(rest)?;
+            extract_aeneas::run_extract_aeneas(&root, &aeneas_args)
         }
         "extract-protocol-math-lean" => {
             let root = workspace_root()?;
@@ -521,9 +528,76 @@ fn parse_promote_pipeline_args(args: &[String]) -> Result<promote_pipeline::Prom
     Ok(promote_pipeline::PromotePipelineArgs { fetch, skip_nanoda })
 }
 
+fn parse_extract_aeneas_args(args: &[String]) -> Result<extract_aeneas::ExtractAeneasArgs> {
+    let mut crate_filter: Option<String> = None;
+    let mut check_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--check" {
+            check_only = true;
+            i += 1;
+        } else if arg == "--crate" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| anyhow::anyhow!("missing value for --crate\n\n{USAGE}"))?;
+            ensure!(!val.is_empty(), "--crate requires a non-empty crate name");
+            ensure!(
+                crate_filter.is_none(),
+                "--crate may only be specified once\n\n{USAGE}"
+            );
+            crate_filter = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--crate=") {
+            ensure!(!val.is_empty(), "--crate requires a non-empty crate name");
+            ensure!(
+                crate_filter.is_none(),
+                "--crate may only be specified once\n\n{USAGE}"
+            );
+            crate_filter = Some(val.to_string());
+            i += 1;
+        } else {
+            bail!("unexpected argument `{arg}`\n\n{USAGE}");
+        }
+    }
+    Ok(extract_aeneas::ExtractAeneasArgs {
+        crate_filter,
+        check_only,
+    })
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn parse_extract_aeneas_args_supports_crate_and_check_flags() {
+        let empty = parse_extract_aeneas_args(&[]).unwrap();
+        assert!(empty.crate_filter.is_none());
+        assert!(!empty.check_only);
+
+        let args: Vec<String> = ["--crate", "protocol-math", "--check"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed = parse_extract_aeneas_args(&args).unwrap();
+        assert_eq!(parsed.crate_filter.as_deref(), Some("protocol-math"));
+        assert!(parsed.check_only);
+
+        let eq_args: Vec<String> = ["--crate=chain-core"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let eq_parsed = parse_extract_aeneas_args(&eq_args).unwrap();
+        assert_eq!(eq_parsed.crate_filter.as_deref(), Some("chain-core"));
+        assert!(!eq_parsed.check_only);
+
+        let missing_val: Vec<String> = ["--crate"].into_iter().map(String::from).collect();
+        assert!(parse_extract_aeneas_args(&missing_val).is_err());
+
+        let unknown: Vec<String> = ["--bogus"].into_iter().map(String::from).collect();
+        assert!(parse_extract_aeneas_args(&unknown).is_err());
+    }
 
     #[test]
     fn sf4_parse_audit_staged_args_rejects_devnet_against_default_or_public_package() {

@@ -1,15 +1,16 @@
 //! Deterministic Rust AST (`syn`) -> Lean 4 (`v4.33.0-rc2`) extractor for
-//! `crates/protocol-math/src/lib.rs` -> `SwarmProofs.Chains.ProtocolMath.Defs.V2`.
+//! `crates/protocol-math/src/lib.rs` -> `SwarmProofs.Chains.ProtocolMath.Defs.V3`.
 //!
 //! Eliminates the hand-transcription gap between live Rust settlement arithmetic
 //! and Lean 4 specifications by translating the parsed Rust AST directly into
 //! self-contained `UInt64`/`Option` Lean 4 definitions preserving exact `u64`
 //! (`2^64 - 1`) and `u128` (`2^128 - 1`) overflow, underflow, and division-by-zero
 //! semantics, using explicit static type tracking over parameters, constants,
-//! `let` bindings, widening casts, and parenthesized expressions.
+//! `let` bindings, widening casts, range-guarded narrowing casts, and
+//! parenthesized expressions.
 //!
-//! Frozen `SwarmProofs.Chains.ProtocolMath.Defs.V1` is NEVER overwritten; its
-//! SHA-256 immutability is verified on every extraction/check run.
+//! Frozen `SwarmProofs.Chains.ProtocolMath.Defs.V1` and `Defs.V2` are NEVER
+//! overwritten; their SHA-256 immutability is verified on every extraction/check run.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -28,8 +29,12 @@ pub const PROTOCOL_MATH_V1_REL_LEAN: &str =
     "proofs/SwarmProofs/SwarmProofs/Chains/ProtocolMath/Defs/V1.lean";
 pub const PROTOCOL_MATH_V1_FROZEN_SHA256: &str =
     "b262371196d872e244cd60b44dabfd3654f10a247ad75226e85bc9d55bb40e5c";
-pub const PROTOCOL_MATH_REL_LEAN: &str =
+pub const PROTOCOL_MATH_V2_REL_LEAN: &str =
     "proofs/SwarmProofs/SwarmProofs/Chains/ProtocolMath/Defs/V2.lean";
+pub const PROTOCOL_MATH_V2_FROZEN_SHA256: &str =
+    "c2ed0edefe871ee8ab937cc96b09b5605f74163c8fcdd0f26ba1a899f724fdf2";
+pub const PROTOCOL_MATH_REL_LEAN: &str =
+    "proofs/SwarmProofs/SwarmProofs/Chains/ProtocolMath/Defs/V3.lean";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RustType {
@@ -47,12 +52,20 @@ struct TypeEnv {
     fn_returns: BTreeMap<String, RustType>,
     struct_fields: BTreeMap<String, BTreeMap<String, RustType>>,
     locals: BTreeMap<String, RustType>,
+    u64_bounded_u128s: BTreeSet<String>,
 }
 
 impl TypeEnv {
     fn with_local(&self, name: String, ty: RustType) -> Self {
         let mut next = self.clone();
+        next.u64_bounded_u128s.remove(&name);
         next.locals.insert(name, ty);
+        next
+    }
+
+    fn with_u64_bounded_u128(&self, name: String) -> Self {
+        let mut next = self.clone();
+        next.u64_bounded_u128s.insert(name);
         next
     }
 
@@ -173,6 +186,89 @@ fn translate_int_lit(lit_int: &syn::LitInt) -> Result<(String, RustType)> {
     }
 }
 
+fn strip_parens(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(ExprParen { expr: inner, .. }) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn extract_single_ident(expr: &Expr) -> Option<String> {
+    let Expr::Path(ExprPath { path, qself, .. }) = strip_parens(expr) else {
+        return None;
+    };
+    if qself.is_some() || path.segments.len() != 1 {
+        return None;
+    }
+    path.segments.first().map(|s| s.ident.to_string())
+}
+
+fn is_u64_max_path(expr: &Expr) -> bool {
+    let Expr::Path(ExprPath { path, qself, .. }) = strip_parens(expr) else {
+        return false;
+    };
+    if qself.is_some() || path.segments.len() != 2 {
+        return false;
+    }
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    matches!(segs.as_slice(), [ty, name] if ty == "u64" && name == "MAX")
+}
+
+fn is_u64_max_as_u128(expr: &Expr) -> bool {
+    let Expr::Cast(ExprCast {
+        expr: inner, ty, ..
+    }) = strip_parens(expr)
+    else {
+        return false;
+    };
+    matches!(parse_rust_type(ty), Ok(RustType::U128)) && is_u64_max_path(inner)
+}
+
+fn is_return_none_block(block: &Block) -> bool {
+    if block.stmts.len() != 1 {
+        return false;
+    }
+    let Some(Stmt::Expr(
+        Expr::Return(ExprReturn {
+            expr: Some(ret), ..
+        }),
+        _,
+    )) = block.stmts.first()
+    else {
+        return false;
+    };
+    extract_single_ident(ret).as_deref() == Some("None")
+}
+
+/// Recognizes an explicit upper-bound guard `if <ident> > u64::MAX as u128 { return None; }`
+/// on a `u128` local so the continuation may soundly narrow `<ident> as u64`.
+fn extract_u64_max_upper_bound_guard(
+    cond: &Expr,
+    then_branch: &Block,
+    env: &TypeEnv,
+) -> Option<String> {
+    if !is_return_none_block(then_branch) {
+        return None;
+    }
+    let Expr::Binary(ExprBinary {
+        left,
+        op: BinOp::Gt(_),
+        right,
+        ..
+    }) = strip_parens(cond)
+    else {
+        return None;
+    };
+    let ident = extract_single_ident(left)?;
+    if env.lookup_value(&ident) != Some(&RustType::U128) {
+        return None;
+    }
+    if !is_u64_max_as_u128(right) {
+        return None;
+    }
+    Some(ident)
+}
+
 fn infer_expr_type(expr: &Expr, env: &TypeEnv) -> Result<RustType> {
     match expr {
         Expr::Paren(ExprParen { expr, .. }) => infer_expr_type(expr, env),
@@ -190,6 +286,7 @@ fn infer_expr_type(expr: &Expr, env: &TypeEnv) -> Result<RustType> {
                     .lookup_value(single)
                     .cloned()
                     .ok_or_else(|| anyhow!("unknown identifier `{single}` during type inference")),
+                [ty, name] if ty == "u64" && name == "MAX" => Ok(RustType::U64),
                 [enum_ty, _variant] => Ok(RustType::Named(enum_ty.clone())),
                 other => bail!("unsupported path expression: {:?}", other),
             }
@@ -231,18 +328,27 @@ fn infer_expr_type(expr: &Expr, env: &TypeEnv) -> Result<RustType> {
         },
         Expr::Cast(ExprCast { expr, ty, .. }) => {
             let target = parse_rust_type(ty)?;
-            ensure!(
-                target == RustType::U128,
-                "only lossless widening casts `as u128` are supported, got `as {}`",
-                render_lean_type(&target)
-            );
             let src_ty = infer_expr_type(expr, env)?;
-            ensure!(
-                src_ty == RustType::U64,
-                "widening cast `as u128` requires a `u64` operand, got {:?}",
-                src_ty
-            );
-            Ok(RustType::U128)
+            match (&src_ty, &target) {
+                (RustType::U64, RustType::U128) => Ok(RustType::U128),
+                (RustType::U128, RustType::U64) => {
+                    let Some(ident) = extract_single_ident(expr) else {
+                        bail!(
+                            "narrowing cast `as u64` is only permitted on a local guarded by `if x > u64::MAX as u128 {{ return None; }}`"
+                        );
+                    };
+                    ensure!(
+                        env.u64_bounded_u128s.contains(&ident),
+                        "unguarded narrowing cast `{ident} as u64` is forbidden; guard with `if {ident} > u64::MAX as u128 {{ return None; }}`"
+                    );
+                    Ok(RustType::U64)
+                }
+                _ => bail!(
+                    "unsupported cast from {:?} to `as {}` (only `u64 as u128` and range-guarded `u128 as u64` are supported)",
+                    src_ty,
+                    render_lean_type(&target)
+                ),
+            }
         }
         Expr::Try(ExprTry { expr, .. }) => match infer_expr_type(expr, env)? {
             RustType::Option(inner) => Ok(*inner),
@@ -389,10 +495,20 @@ fn infer_stmts_type(stmts: &[Stmt], env: &TypeEnv) -> Result<RustType> {
         }
         Stmt::Expr(
             Expr::If(ExprIf {
-                else_branch: None, ..
+                cond,
+                then_branch,
+                else_branch: None,
+                ..
             }),
             _,
-        ) => infer_stmts_type(rest, env),
+        ) => {
+            if let Some(bounded) = extract_u64_max_upper_bound_guard(cond, then_branch, env) {
+                let next_env = env.with_u64_bounded_u128(bounded);
+                infer_stmts_type(rest, &next_env)
+            } else {
+                infer_stmts_type(rest, env)
+            }
+        }
         Stmt::Expr(expr, _) => infer_expr_type(expr, env),
         _ => bail!("unsupported statement in protocol-math"),
     }
@@ -414,6 +530,9 @@ fn translate_expr(expr: &Expr, in_option_do: bool, env: &TypeEnv) -> Result<Stri
             match segs.as_slice() {
                 [single] if single == "None" => Ok("none".to_owned()),
                 [single] => Ok(single.clone()),
+                [ty, name] if ty == "u64" && name == "MAX" => {
+                    Ok("(18446744073709551615 : UInt64)".to_owned())
+                }
                 [enum_ty, variant] => Ok(format!("{enum_ty}.{variant}")),
                 other => bail!("unsupported path expression: {:?}", other),
             }
@@ -451,21 +570,35 @@ fn translate_expr(expr: &Expr, in_option_do: bool, env: &TypeEnv) -> Result<Stri
             Ok(format!("({l} {lean_op} {r})"))
         }
         Expr::Cast(ExprCast { expr, ty, .. }) => {
-            // Only lossless widening `x as u128` (modeled as `UInt64.toNat x`) is permitted.
+            // Permit lossless widening `u64 as u128` (`UInt64.toNat`) and explicitly
+            // range-guarded narrowing `u128 as u64` (`UInt64.ofNat`) after
+            // `if x > u64::MAX as u128 { return None; }`.
             let target = parse_rust_type(ty)?;
-            ensure!(
-                target == RustType::U128,
-                "only lossless widening casts `as u128` are supported, got `as {}`",
-                render_lean_type(&target)
-            );
             let src_ty = infer_expr_type(expr, env)?;
-            ensure!(
-                src_ty == RustType::U64,
-                "widening cast `as u128` requires a `u64` operand, got {:?}",
-                src_ty
-            );
-            let inner = translate_expr(expr, false, env)?;
-            Ok(format!("({inner}).toNat"))
+            match (&src_ty, &target) {
+                (RustType::U64, RustType::U128) => {
+                    let inner = translate_expr(expr, false, env)?;
+                    Ok(format!("({inner}).toNat"))
+                }
+                (RustType::U128, RustType::U64) => {
+                    let Some(ident) = extract_single_ident(expr) else {
+                        bail!(
+                            "narrowing cast `as u64` is only permitted on a local guarded by `if x > u64::MAX as u128 {{ return None; }}`"
+                        );
+                    };
+                    ensure!(
+                        env.u64_bounded_u128s.contains(&ident),
+                        "unguarded narrowing cast `{ident} as u64` is forbidden; guard with `if {ident} > u64::MAX as u128 {{ return None; }}`"
+                    );
+                    let inner = translate_expr(expr, false, env)?;
+                    Ok(format!("UInt64.ofNat ({inner})"))
+                }
+                _ => bail!(
+                    "unsupported cast from {:?} to `as {}` (only `u64 as u128` and range-guarded `u128 as u64` are supported)",
+                    src_ty,
+                    render_lean_type(&target)
+                ),
+            }
         }
         Expr::MethodCall(ExprMethodCall {
             receiver,
@@ -735,7 +868,14 @@ fn translate_stmts(
             );
             let c = translate_expr(cond, false, env)?;
             let then_body = translate_block(then_branch, in_option_do, indent + 2, env)?;
-            let else_body = translate_stmts(rest, in_option_do, indent + 2, env)?;
+            let else_env = extract_u64_max_upper_bound_guard(cond, then_branch, env)
+                .map(|bounded| env.with_u64_bounded_u128(bounded));
+            let else_body = translate_stmts(
+                rest,
+                in_option_do,
+                indent + 2,
+                else_env.as_ref().unwrap_or(env),
+            )?;
             Ok(format!(
                 "{pad}if {c} then\n{then_body}\n{pad}else\n{else_body}"
             ))
@@ -897,7 +1037,7 @@ SPDX-License-Identifier: Apache-2.0
 -/
 
 /-!
-# Mechanically Extracted Rust Settlement Core (`crates/protocol-math/src/lib.rs`, V2)
+# Mechanically Extracted Rust Settlement Core (`crates/protocol-math/src/lib.rs`, V3)
 
 DO NOT EDIT BY HAND.
 Generated deterministically by `cargo xtask extract-protocol-math-lean` directly
@@ -910,12 +1050,14 @@ Source SHA-256: `",
 
 Models exact Rust `u64` (`0 .. 2^64 - 1`) and `u128` (`0 .. 2^128 - 1`) checked/saturating
 arithmetic semantics (`Option UInt64` for overflow/underflow/div-by-zero rejection),
-including live-contract-aligned V2 payout (`compute_task_payout_v2`) and 9-outcome
-cross-chain leg settlement (`compute_xleg_split_v2`), inside `namespace ProtocolMathV2`
-so frozen `Defs.V1` remains immutable and collision-free.
+including live-contract-aligned V2 payout (`compute_task_payout_v2`), 9-outcome
+cross-chain leg settlement (`compute_xleg_split_v2`), and explicit `u64::MAX`-guarded
+`mul_div_u64` (aligned with zero-axiom Charon + Aeneas extraction), inside
+`namespace ProtocolMathV3` so frozen `Defs.V1` and `Defs.V2` remain immutable and
+collision-free.
 -/
 
-namespace ProtocolMathV2
+namespace ProtocolMathV3
 
 /-- Exact `2^64` modulus matching Rust `u64::MAX + 1`. -/
 def U64_MOD : Nat := 18446744073709551616
@@ -1052,6 +1194,9 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
         // Emit differential `#guard` assertions mirroring `crates/protocol-math`'s Rust unit tests.
         out.push_str(
             "-- Differential #guard sanity checks mirroring `crates/protocol-math` Rust unit tests.\n\
+#guard mul_div_u64 1 1 0 = none\n\
+#guard mul_div_u64 18446744073709551615 2 2 = some 18446744073709551615\n\
+#guard mul_div_u64 18446744073709551615 2 1 = none\n\
 #guard compute_route_and_recoup 6624280 1224280 2600000 0 =\n\
   some { to_backer := 2600000, to_recipient := 2800000, new_recouped := 2600000, remaining_balance := 1224280 }\n\
 #guard compute_route_and_recoup 2000000 1224280 100 101 = none\n\
@@ -1087,29 +1232,43 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
         );
     }
 
-    out.push_str("\nend ProtocolMathV2\n");
+    out.push_str("\nend ProtocolMathV3\n");
     Ok(out)
 }
 
 /// Mechanically extract `crates/protocol-math/src/lib.rs` source bytes into a
-/// self-contained Lean 4 (`v4.33.0-rc2`) `Defs/V2.lean` module.
+/// self-contained Lean 4 (`v4.33.0-rc2`) `Defs/V3.lean` module.
 pub fn extract_rust_source_to_lean(rust_source: &str) -> Result<String> {
     extract_rust_source_to_lean_internal(rust_source, true)
 }
 
 pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Result<()> {
-    // Always verify frozen V1.lean remains untouched.
-    let v1_path = repo_root.join(PROTOCOL_MATH_V1_REL_LEAN);
-    let v1_bytes = fs::read(&v1_path)
-        .with_context(|| format!("missing frozen V1 Lean file {}", v1_path.display()))?;
-    let v1_sha = sha256_hex(&v1_bytes);
-    ensure!(
-        v1_sha == PROTOCOL_MATH_V1_FROZEN_SHA256,
-        "frozen {} was mutated! expected sha256:{}, got sha256:{}",
-        PROTOCOL_MATH_V1_REL_LEAN,
-        PROTOCOL_MATH_V1_FROZEN_SHA256,
-        v1_sha
-    );
+    // Always verify frozen V1.lean and V2.lean remain untouched.
+    for (label, rel_path, expected_sha) in [
+        (
+            "V1",
+            PROTOCOL_MATH_V1_REL_LEAN,
+            PROTOCOL_MATH_V1_FROZEN_SHA256,
+        ),
+        (
+            "V2",
+            PROTOCOL_MATH_V2_REL_LEAN,
+            PROTOCOL_MATH_V2_FROZEN_SHA256,
+        ),
+    ] {
+        let frozen_path = repo_root.join(rel_path);
+        let frozen_bytes = fs::read(&frozen_path).with_context(|| {
+            format!("missing frozen {label} Lean file {}", frozen_path.display())
+        })?;
+        let actual_sha = sha256_hex(&frozen_bytes);
+        ensure!(
+            actual_sha == expected_sha,
+            "frozen {} was mutated! expected sha256:{}, got sha256:{}",
+            rel_path,
+            expected_sha,
+            actual_sha
+        );
+    }
 
     let rs_path = repo_root.join(PROTOCOL_MATH_REL_RS);
     let lean_path = repo_root.join(PROTOCOL_MATH_REL_LEAN);
@@ -1131,7 +1290,7 @@ pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Res
             rs_path.display()
         );
         println!(
-            "OK: {} matches Rust AST extraction of {} byte-for-byte (frozen V1 verified)",
+            "OK: {} matches Rust AST extraction of {} byte-for-byte (frozen V1 & V2 verified)",
             PROTOCOL_MATH_REL_LEAN, PROTOCOL_MATH_REL_RS
         );
         return Ok(());
@@ -1144,7 +1303,7 @@ pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Res
     fs::write(&lean_path, &generated)
         .with_context(|| format!("failed writing {}", lean_path.display()))?;
     println!(
-        "Extracted {} -> {} ({} bytes; frozen V1 untouched)",
+        "Extracted {} -> {} ({} bytes; frozen V1 & V2 untouched)",
         PROTOCOL_MATH_REL_RS,
         PROTOCOL_MATH_REL_LEAN,
         generated.len()
@@ -1322,6 +1481,31 @@ pub fn bad_mix(a: u64, b: u64) -> Option<u128> {
 }
 "#;
         assert!(extract_rust_source_to_lean_internal(mismatched, false).is_err());
+    }
+
+    #[test]
+    fn guarded_narrowing_cast_requires_explicit_u64_max_guard() {
+        let guarded = r#"
+pub fn safe_narrow(a: u64, b: u64) -> Option<u64> {
+    let quot = (a as u128).checked_mul(b as u128)?;
+    if quot > u64::MAX as u128 {
+        return None;
+    }
+    Some(quot as u64)
+}
+"#;
+        let lean = extract_rust_source_to_lean_internal(guarded, false).unwrap();
+        assert!(lean.contains("(quot > ((18446744073709551615 : UInt64)).toNat)"));
+        assert!(lean.contains("some (UInt64.ofNat (quot))"));
+
+        // Unguarded narrowing cast MUST fail extraction closed.
+        let unguarded = r#"
+pub fn bad_narrow(a: u64, b: u64) -> Option<u64> {
+    let quot = (a as u128).checked_mul(b as u128)?;
+    Some(quot as u64)
+}
+"#;
+        assert!(extract_rust_source_to_lean_internal(unguarded, false).is_err());
     }
 
     #[test]

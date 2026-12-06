@@ -3,11 +3,15 @@ use std::path::{Path, PathBuf};
 const ALLOWED_PY_PREFIXES: &[&str] = &[
     "sdk/vow-verifier-py/",
     "examples/python-safe-recipe/",
+    "examples/neuralese-swarm/",
     "research/wide-but-shallow/",
 ];
 
-const ALLOWED_INVOCATION_CONTEXTS: &[&str] =
-    &["sdk/vow-verifier-py", "examples/python-safe-recipe"];
+const ALLOWED_INVOCATION_CONTEXTS: &[&str] = &[
+    "sdk/vow-verifier-py",
+    "examples/python-safe-recipe",
+    "examples/neuralese-swarm",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

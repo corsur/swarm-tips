@@ -430,7 +430,7 @@ pub fn extract_statement_preamble(statement_lean: &str) -> Result<String, String
     let preamble = raw_lines[..idx].join("\n");
     Ok(preamble.trim_end().to_string())
 }
-/// Resolve `(CheckMode, import_allowlist)` for a numeric `lean_policy` version (`1..=6`).
+/// Resolve `(CheckMode, import_allowlist)` for a numeric `lean_policy` version (`1..=7`).
 pub fn policy_mode_and_imports(lean_policy: u32) -> Result<(CheckMode, Vec<String>), String> {
     match lean_policy {
         1 => Ok((CheckMode::SelfContained, Vec::new())),
@@ -452,11 +452,15 @@ pub fn policy_mode_and_imports(lean_policy: u32) -> Result<(CheckMode, Vec<Strin
             ],
         )),
         6 => Ok((CheckMode::ExportKernel, vec!["Mathlib".to_string()])),
+        7 => Ok((
+            CheckMode::ExportKernel,
+            vec!["Aeneas".to_string(), "Mathlib".to_string()],
+        )),
         other => Err(format!("unknown lean_policy version {other}")),
     }
 }
 
-/// Validate a campaign `statement_lean` source against `lean_policy` (`1..=6`).
+/// Validate a campaign `statement_lean` source against `lean_policy` (`1..=7`).
 /// Runs synchronously during `create_campaign` before any funds are locked on-chain.
 pub fn check_statement_source(statement: &str, lean_policy: u32) -> Result<(), String> {
     let (mode, import_allowlist) = policy_mode_and_imports(lean_policy)?;

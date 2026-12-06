@@ -507,7 +507,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           writeOutput(stdout, true, result);
         } else {
           const nextHint =
-            result.lean_policy === 5 || result.lean_policy === 6
+            result.lean_policy >= 5
               ? `Next: cd ${result.dir} && lake exe cache get && lake build # then export & submit via: npx @swarm-tips/client tasks submit ${result.task_id} --export proof.ndjson.zst`
               : `Next: cd ${result.dir} && npx @swarm-tips/client tasks check ${result.task_id} Solution.lean --compile`;
           stdout.write(

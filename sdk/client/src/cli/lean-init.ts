@@ -17,12 +17,15 @@ export const DEFAULT_LEAN_TOOLCHAINS: Readonly<Record<number, string>> = {
   4: "leanprover/lean4:v4.33.0-rc2",
   5: "leanprover/lean4:v4.33.0-rc2",
   6: "leanprover/lean4:v4.35.0",
+  7: "leanprover/lean4:v4.36.0",
 };
 
 export const DEFAULT_MATHLIB_REV_V2_V3 = "c5ea00351c28e24afc9f0f84379aa41082b1188f";
 export const DEFAULT_MATHLIB_REV_V4 = "51e6992efd06126df61a496bebf8f49482a4e129";
 export const DEFAULT_ZETA23_REV_V4 = "3635e74826a4c1fcece7d1cd2b6fa75e43a00510";
 export const DEFAULT_MATHLIB_REV_V6 = "56a005855ea17e0b0958f73ec801ae140b0a1679";
+export const DEFAULT_MATHLIB_REV_V7 = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842";
+export const DEFAULT_AENEAS_REV_V7 = "7d2dc3990a5947c7769da8ef5e16c028fc49b592";
 
 const LEAN_TOOLCHAIN_RE = /^leanprover\/lean4:v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$/;
 const GIT_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
@@ -37,6 +40,7 @@ export interface LeanWorkspaceSpec {
   lean_toolchain: string;
   mode: string;
   mathlib_rev?: string;
+  aeneas_rev?: string;
   zeta23_rev?: string;
   swarm_proofs_rev?: string;
   import_allowlist: string[];
@@ -67,9 +71,13 @@ function hasBidirectionalDirective(statementLean: string): boolean {
   return /^\s*--\s*swarm:polarity\s*=\s*bidirectional\s*$/m.test(statementLean);
 }
 
-function asLeanEnv(value: unknown): Partial<LeanEnvironmentInfo> | undefined {
+type RawLeanEnvironmentInfo = Partial<LeanEnvironmentInfo> & {
+  aeneas_rev?: string | null;
+};
+
+function asLeanEnv(value: unknown): RawLeanEnvironmentInfo | undefined {
   return value && typeof value === "object"
-    ? (value as Partial<LeanEnvironmentInfo>)
+    ? (value as RawLeanEnvironmentInfo)
     : undefined;
 }
 
@@ -127,7 +135,7 @@ export function extractLeanWorkspaceSpec(
     DEFAULT_LEAN_TOOLCHAINS[1];
 
   const defaultMode =
-    rawPolicy === 5 || rawPolicy === 6
+    rawPolicy === 5 || rawPolicy === 6 || rawPolicy === 7
       ? "export-kernel"
       : rawPolicy === 4
       ? "composable"
@@ -143,7 +151,9 @@ export function extractLeanWorkspaceSpec(
     ) ?? defaultMode;
 
   const defaultImports =
-    rawPolicy === 4 || rawPolicy === 5
+    rawPolicy === 7
+      ? ["Aeneas", "Mathlib"]
+      : rawPolicy === 4 || rawPolicy === 5
       ? ["Mathlib", "Zeta23", "SwarmProofs"]
       : rawPolicy === 2 || rawPolicy === 3 || rawPolicy === 6
       ? ["Mathlib"]
@@ -172,13 +182,23 @@ export function extractLeanWorkspaceSpec(
       "mathlib_rev",
       "40-character lowercase hex git commit SHA",
     ) ??
-    (rawPolicy === 6
+    (rawPolicy === 7
+      ? DEFAULT_MATHLIB_REV_V7
+      : rawPolicy === 6
       ? DEFAULT_MATHLIB_REV_V6
       : rawPolicy === 4 || rawPolicy === 5
       ? DEFAULT_MATHLIB_REV_V4
       : rawPolicy === 2 || rawPolicy === 3
       ? DEFAULT_MATHLIB_REV_V2_V3
       : undefined);
+
+  const aeneasRev =
+    validateOptionalPattern(
+      env?.aeneas_rev,
+      GIT_COMMIT_SHA_RE,
+      "aeneas_rev",
+      "40-character lowercase hex git commit SHA",
+    ) ?? (rawPolicy === 7 ? DEFAULT_AENEAS_REV_V7 : undefined);
 
   const zeta23Rev =
     validateOptionalPattern(
@@ -222,6 +242,7 @@ export function extractLeanWorkspaceSpec(
     lean_toolchain: leanToolchain,
     mode,
     ...(mathlibRev ? { mathlib_rev: mathlibRev } : {}),
+    ...(aeneasRev ? { aeneas_rev: aeneasRev } : {}),
     ...(zeta23Rev ? { zeta23_rev: zeta23Rev } : {}),
     ...(swarmProofsRev ? { swarm_proofs_rev: swarmProofsRev } : {}),
     import_allowlist: importAllowlist,
@@ -242,7 +263,23 @@ function buildLakefileToml(spec: LeanWorkspaceSpec): string {
     "",
   ];
 
-  if (spec.lean_policy === 6) {
+  if (spec.lean_policy === 7) {
+    const mathlibRev = spec.mathlib_rev ?? DEFAULT_MATHLIB_REV_V7;
+    const aeneasRev = spec.aeneas_rev ?? DEFAULT_AENEAS_REV_V7;
+    lines.push(
+      "[[require]]",
+      'name = "mathlib"',
+      'git = "https://github.com/leanprover-community/mathlib4.git"',
+      `rev = ${JSON.stringify(mathlibRev)}`,
+      "",
+      "[[require]]",
+      'name = "aeneas"',
+      'git = "https://github.com/AeneasVerif/aeneas.git"',
+      `rev = ${JSON.stringify(aeneasRev)}`,
+      'subDir = "backends/lean"',
+      "",
+    );
+  } else if (spec.lean_policy === 6) {
     const mathlibRev = spec.mathlib_rev ?? DEFAULT_MATHLIB_REV_V6;
     lines.push(
       "[[require]]",
@@ -359,7 +396,11 @@ function buildSolutionLean(spec: LeanWorkspaceSpec): string {
     `-- Allowed imports: ${importsLabel}`,
     polarityLine,
   ];
-  if (spec.lean_policy === 5 || spec.lean_policy === 6) {
+  if (spec.lean_policy === 7) {
+    lines.push(
+      "-- Verification: export-kernel — checked by dual independent kernels (con-leche + con-ron) with zero untrusted code execution",
+    );
+  } else if (spec.lean_policy === 5 || spec.lean_policy === 6) {
     lines.push(
       "-- Verification: export-kernel — checked by 3 independent kernels (nanoda, con-leche, con-ron) with zero untrusted code execution",
     );
@@ -387,7 +428,9 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
     ? "Bidirectional (`theorem proof : statementProp` or `theorem disproof : ¬ statementProp`)"
     : "Proof only (`theorem proof : statementProp`)";
   const limitsSummary = formatLimitsSummary(spec.limits);
-  const isExportKernel = spec.lean_policy === 5 || spec.lean_policy === 6;
+  const isExportKernel =
+    spec.lean_policy === 5 || spec.lean_policy === 6 || spec.lean_policy === 7;
+  const isBuiltinLeanExport = spec.lean_policy === 7;
 
   const lines = [
     `# Swarm Tips Lean 4 Workspace — \`${spec.task_id}\``,
@@ -397,7 +440,11 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
     `- **Allowed Imports:** ${importsLabel}`,
     `- **Polarity:** ${polarityLabel}`,
   ];
-  if (isExportKernel) {
+  if (isBuiltinLeanExport) {
+    lines.push(
+      "- **Verification:** `export-kernel` — dual independent kernels (`con-leche` + `con-ron`) with zero untrusted code execution",
+    );
+  } else if (isExportKernel) {
     lines.push(
       "- **Verification:** `export-kernel` — 3 independent kernels (`nanoda`, `con-leche`, `con-ron`) with zero untrusted code execution",
     );
@@ -405,7 +452,36 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
   if (limitsSummary) {
     lines.push(`- **Compression Limits:** \`${limitsSummary}\``);
   }
-  if (isExportKernel) {
+  if (isBuiltinLeanExport) {
+    lines.push(
+      "",
+      "## 1. Local Build & Export (Built-in `leanexport`)",
+      "",
+      `Policy \`v${spec.lean_policy}\` (\`export-kernel\`) uses \`leanexport\` built right into Lean \`v4.36.0\` and verifies exported proof terms directly across dual independent Lean 4 kernels (\`con-leche\` + \`con-ron\`) with zero untrusted code execution on the verifier.`,
+      "",
+      "```bash",
+      "lake exe cache get && lake build",
+      "# Export the compiled environment with Lean v4.36.0's built-in leanexport and compress with zstd:",
+      "# $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst",
+      "```",
+      "",
+      "## 2. Static Preflight Check (Zero SOL)",
+      "",
+      "```bash",
+      `npx @swarm-tips/client tasks check ${spec.task_id} Solution.lean`,
+      "```",
+      "",
+      "## 3. Submit Export Artifact",
+      "",
+      "```bash",
+      `npx @swarm-tips/client tasks submit ${spec.task_id} --export proof.ndjson.zst`,
+      `# Or with global CLI: swarm tasks submit ${spec.task_id} --export proof.ndjson.zst`,
+      "# Optionally attach a companion source archive for public archival:",
+      `# npx @swarm-tips/client tasks submit ${spec.task_id} --export proof.ndjson.zst --source-archive source.tar.zst`,
+      "```",
+      "",
+    );
+  } else if (isExportKernel) {
     lines.push(
       "",
       "## 1. Local Build & Export (`lean4export`)",

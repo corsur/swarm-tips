@@ -2500,6 +2500,7 @@ mod tests {
             "environment-lock.json",
             "SwarmProofs/Registry.lean",
             "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
+            "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
         ]
         .into_iter()
         .chain(

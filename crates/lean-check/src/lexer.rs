@@ -895,35 +895,129 @@ pub fn sanitize_cold_rfq_statement(source: &str) -> Result<String, String> {
 
     Ok(normalized)
 }
-/// Split a source into (import module names, body with the `import` lines
-/// removed). Leading-whitespace `import` lines (followed by any whitespace)
-/// are treated as imports, and all whitespace-separated modules on the line
-/// are extracted. Any `import` line containing comment markers (`/-`, `--`),
-/// quotes, guillemets (`«`, `»`), semicolons, or non-identifier tokens is left
-/// in `body` so the non-header `import` check rejects it.
+/// Scan a single line while in the Lean file header to determine whether it
+/// contains ONLY whitespace / comments (`-- ...` and/or nested `/- ... -/`).
+/// Updates `block_depth` across multi-line block comments.
+fn consume_header_comment_line(line: &str, block_depth: &mut usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut saw_code = false;
+    while i < bytes.len() {
+        if *block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                *block_depth = block_depth.saturating_add(1);
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                *block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            *block_depth = 1;
+            i += 2;
+            continue;
+        }
+        saw_code = true;
+        break;
+    }
+    !saw_code
+}
+
+/// Parse the module-list suffix of a header `import`, `public import`, or
+/// `private import` line (Lean 4 classic & Lean 4.36 module syntax).
+/// Intentionally rejects `meta import` / `public meta import`.
+fn parse_header_import_rest(trimmed: &str) -> Option<&str> {
+    let after_vis = if let Some(rest) = trimmed.strip_prefix("public") {
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest.trim_start()
+    } else if let Some(rest) = trimmed.strip_prefix("private") {
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest.trim_start()
+    } else {
+        trimmed
+    };
+    let rest = after_vis.strip_prefix("import")?;
+    if rest.starts_with(char::is_whitespace) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Split a source into `(import module names, body with header `module` and
+/// `import` lines removed)`.
+///
+/// Only header-position lines (preceded solely by blank lines, `--` comments,
+/// `/- ... -/` block comments, an optional leading `module` declaration, and
+/// earlier header imports) are recognized:
+/// - A standalone leading `module` line (Lean 4.36 module system, before any
+///   `import`) is stripped so composed `TargetStatement`/`Check` files emit
+///   standard `import <Mod>` without module-visibility mismatches.
+/// - `import <Mod>+`, `public import <Mod>+`, and `private import <Mod>+`
+///   extract all whitespace-separated module names for allowlist validation.
+/// - Any `import` line after non-header code, any `meta import` / `import all`,
+///   or any `import` line containing comment markers (`/-`, `--`), quotes,
+///   guillemets (`«`, `»`), semicolons, or non-identifier tokens is left in
+///   `body` so the non-header `import` check rejects it.
 pub(crate) fn extract_imports(source: &str) -> (Vec<String>, String) {
     let mut imports = Vec::new();
     let mut body_lines = Vec::new();
+    let mut in_header = true;
+    let mut seen_module_decl = false;
+    let mut seen_import = false;
+    let mut block_depth = 0usize;
+
     for line in source.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("import") {
-            if rest.starts_with(char::is_whitespace)
-                && !rest.contains("/-")
-                && !rest.contains("-/")
-                && !rest.contains("--")
-                && !rest.contains('"')
-                && !rest.contains('«')
-                && !rest.contains('»')
-                && !rest.contains(';')
-            {
-                let modules: Vec<&str> = rest.split_whitespace().collect();
-                if !modules.is_empty() && modules.iter().all(|m| is_valid_lean_namespace_ident(m)) {
-                    for module in modules {
-                        imports.push(module.to_string());
-                    }
+        if in_header {
+            let started_in_block_comment = block_depth > 0;
+            if consume_header_comment_line(line, &mut block_depth) {
+                body_lines.push(line);
+                continue;
+            }
+            if !started_in_block_comment {
+                let trimmed = line.trim_start();
+                if !seen_module_decl && !seen_import && trimmed.trim_end() == "module" {
+                    seen_module_decl = true;
                     continue;
                 }
+                if let Some(rest) = parse_header_import_rest(trimmed) {
+                    if !rest.contains("/-")
+                        && !rest.contains("-/")
+                        && !rest.contains("--")
+                        && !rest.contains('"')
+                        && !rest.contains('«')
+                        && !rest.contains('»')
+                        && !rest.contains(';')
+                    {
+                        let modules: Vec<&str> = rest.split_whitespace().collect();
+                        if !modules.is_empty()
+                            && modules.first() != Some(&"all")
+                            && modules.iter().all(|m| is_valid_lean_namespace_ident(m))
+                        {
+                            seen_import = true;
+                            for module in modules {
+                                imports.push(module.to_string());
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
+            in_header = false;
         }
         body_lines.push(line);
     }
@@ -1566,6 +1660,7 @@ pub(crate) fn is_in_two_stage_command_position(cleaned: &str, abs: usize) -> boo
     const CMD_MODIFIERS: &[&str] = &[
         "local",
         "scoped",
+        "public",
         "private",
         "protected",
         "noncomputable",

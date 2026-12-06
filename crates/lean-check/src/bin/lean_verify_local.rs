@@ -28,22 +28,22 @@ const USAGE: &str = "\
 usage: lean-verify-local <subcommand> [options]
 
 Subcommands:
-  precheck --statement <Statement.lean> --proof <Proof.lean> [--policy <1..6>]
+  precheck --statement <Statement.lean> --proof <Proof.lean> [--policy <1..7>]
       Run exact two-stage static precheck (policy allowlist, compression limits,
       and bidirectional polarity) and print a JSON verdict.
 
-  inspect-export --export <export.ndjson> [--policy <1..6>] [--disproof]
+  inspect-export --export <export.ndjson> [--policy <1..7>] [--disproof]
       Inspect a lean4export v3 NDJSON file (axioms, declaration safety, guard
       theorem polarity, and SwarmProofs citations) and print JSON metrics.
 
-  verify-export --export <export.ndjson> [--policy <1..6>] [--disproof]
+  verify-export --export <export.ndjson> [--policy <1..7>] [--disproof]
                 [--challenge <challenge.ndjson>]
                 [--nanoda <path>] [--con-leche <path>] [--con-ron <path>]
       Run lean4export inspection AND invoke any provided independent kernel
       verifier binaries (nanoda_bin, con-leche, con-ron), printing a JSON verdict.
 
-  policy <1..6>
-      Print the exact canonical lean-attester-policy JSON bytes for version 1..=6.
+  policy <1..7>
+      Print the exact canonical lean-attester-policy JSON bytes for version 1..=7.
 
 Exit codes:
   0  Check passed / command succeeded
@@ -124,7 +124,7 @@ impl Drop for TempFileGuard {
 
 fn load_policy_fields(version: u32) -> Result<PolicyFields, String> {
     let raw = canonical_policy_json(version)
-        .ok_or_else(|| format!("unknown lean policy version `{version}` (expected 1..=6)"))?;
+        .ok_or_else(|| format!("unknown lean policy version `{version}` (expected 1..=7)"))?;
     let (mode, import_allowlist) = policy_mode_and_imports(version)?;
     let parsed: Value = serde_json::from_slice(raw)
         .map_err(|e| format!("invalid canonical policy v{version} JSON: {e}"))?;
@@ -178,10 +178,10 @@ fn load_policy_fields(version: u32) -> Result<PolicyFields, String> {
 fn parse_policy_version(raw: &str) -> Result<u32, String> {
     let version = raw
         .parse::<u32>()
-        .map_err(|_| format!("invalid policy version `{raw}` (expected integer 1..=6)"))?;
+        .map_err(|_| format!("invalid policy version `{raw}` (expected integer 1..=7)"))?;
     if canonical_policy_json(version).is_none() {
         return Err(format!(
-            "unsupported policy version `{version}` (expected 1..=6)"
+            "unsupported policy version `{version}` (expected 1..=7)"
         ));
     }
     Ok(version)
@@ -216,7 +216,7 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         "--help" | "-h" | "help" => Ok(CliCommand::Help),
         "policy" => {
             if rest.len() != 1 {
-                return Err("usage: lean-verify-local policy <1..6>".to_string());
+                return Err("usage: lean-verify-local policy <1..7>".to_string());
             }
             let version = parse_policy_version(&rest[0])?;
             Ok(CliCommand::Policy { version })
@@ -769,8 +769,12 @@ mod tests {
             parse_args(&args(&["policy", "6"])).unwrap(),
             CliCommand::Policy { version: 6 }
         );
+        assert_eq!(
+            parse_args(&args(&["policy", "7"])).unwrap(),
+            CliCommand::Policy { version: 7 }
+        );
         assert!(parse_args(&args(&["policy", "0"])).is_err());
-        assert!(parse_args(&args(&["policy", "7"])).is_err());
+        assert!(parse_args(&args(&["policy", "8"])).is_err());
         assert!(parse_args(&args(&["policy"])).is_err());
 
         assert_eq!(
@@ -875,6 +879,15 @@ mod tests {
             "56a005855ea17e0b0958f73ec801ae140b0a1679"
         );
         assert_eq!(parsed_v6["max_source_archive_bytes"], 2_147_483_648u64);
+
+        let out_v7 = execute(CliCommand::Policy { version: 7 }).unwrap();
+        assert!(out_v7.passed);
+        assert_eq!(out_v7.stdout_bytes, lean_check::LEAN_POLICY_V7_JSON);
+        let parsed_v7: Value = serde_json::from_slice(&out_v7.stdout_bytes).unwrap();
+        assert_eq!(parsed_v7["version"], 7);
+        assert_eq!(parsed_v7["mode"], "export-kernel");
+        assert_eq!(parsed_v7["toolchain"], "leanprover/lean4:v4.36.0");
+        assert_eq!(parsed_v7["import_allowlist"], json!(["Aeneas", "Mathlib"]));
     }
 
     #[test]

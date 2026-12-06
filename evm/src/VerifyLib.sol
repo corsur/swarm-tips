@@ -54,6 +54,12 @@ library VerifyLib {
     /// keccak256 of the exact bytes of `policies/lean-attester-policy-v5.json`.
     bytes32 internal constant LEAN_POLICY_V5_ID = 0x96d939b8f9abc93e629c57649e313e65a992c3e8ba8f8ef6a349d1d9bec1e4bd;
 
+    /// keccak256 of the exact bytes of `policies/lean-attester-policy-v6.json`.
+    bytes32 internal constant LEAN_POLICY_V6_ID = 0x1015999b9dbbd799c98715b6449320f7bf3cdbeb4373c4271778b0cfc02c6ffd;
+
+    /// keccak256 of the exact bytes of `policies/lean-attester-policy-v7.json`.
+    bytes32 internal constant LEAN_POLICY_V7_ID = 0x2a7dc080e639d3210f47a40635194e15e678072bdbc539a929d183b34c984c25;
+
     /// keccak256 of the exact bytes of `policies/onchain-action-policy-v1.json` —
     /// the v1 deterministic RPC-quorum `PlatformType::OnChainAction (11)` VOW policy.
     bytes32 internal constant ONCHAIN_ACTION_POLICY_V1_ID =

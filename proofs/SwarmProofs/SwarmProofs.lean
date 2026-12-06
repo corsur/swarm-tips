@@ -13,6 +13,7 @@ import SwarmProofs.Chains.Circuits.Defs.V1
 import SwarmProofs.Chains.NavierStokes.Defs.V1
 import SwarmProofs.Chains.ProtocolMath.Defs.V1
 import SwarmProofs.Chains.ProtocolMath.Defs.V2
+import SwarmProofs.Chains.ProtocolMath.Defs.V3
 import SwarmProofs.Chains.QuantumInfo.Defs.V1
 import SwarmProofs.Chains.RHAnalytic.Defs.V1
 import SwarmProofs.Chains.RHLagarias.Defs.V1
