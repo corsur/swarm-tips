@@ -74,7 +74,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -99,7 +99,7 @@ jobs:
       - name: Build program
         run: |
           mkdir -p target/idl target/types
-          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v3
           anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
 
       - name: Start local validator
@@ -144,7 +144,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -164,7 +164,7 @@ jobs:
       - name: Build program
         run: |
           mkdir -p target/idl target/types
-          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v3
           anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
 
       - name: Close orphaned buffer accounts
@@ -234,7 +234,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -263,7 +263,7 @@ jobs:
       - name: Build program
         run: |
           mkdir -p target/idl target/types
-          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v3
           anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
 
       - name: Read premium mainnet RPC
