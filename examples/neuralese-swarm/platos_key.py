@@ -591,11 +591,35 @@ def save_procrustes_safetensors(
     return file_sha256(out_path)
 
 
+MAX_PROCRUSTES_ORTH_ERR = 1e-2
+MAX_PROCRUSTES_D_SRC = 8192
+MAX_PROCRUSTES_D_TGT = 4096
+MAX_PROCRUSTES_LAYERS = 8
+
+
+def compute_orthogonality_error(R: torch.Tensor) -> float:
+    """Deterministically recompute max semi-orthogonal error in float64 (never trust serialized orth_err)."""
+    if R.ndim != 2:
+        raise ValueError(f"Procrustes matrix R must be 2D, got shape {tuple(R.shape)}")
+    r64 = R.detach().to("cpu", torch.float64)
+    if not torch.isfinite(r64).all():
+        raise ValueError("Procrustes matrix R contains non-finite (NaN/Inf) entries")
+    d_src, d_tgt = r64.shape
+    if d_src >= d_tgt:
+        gram = r64.T @ r64
+        eye = torch.eye(d_tgt, dtype=torch.float64)
+    else:
+        gram = r64 @ r64.T
+        eye = torch.eye(d_src, dtype=torch.float64)
+    return float((gram - eye).abs().max().item())
+
+
 def load_procrustes_safetensors(
     path: str | Path,
     expected_sha256: str | None = None,
+    max_orth_err: float = MAX_PROCRUSTES_ORTH_ERR,
 ) -> tuple[list[int], list[dict[str, torch.Tensor]], dict[str, Any]]:
-    """Load a `.safetensors` Plato's Key file with optional fail-closed SHA-256 verification."""
+    """Load a `.safetensors` Plato's Key file with fail-closed SHA-256 and recomputed orthogonality verification."""
     path = Path(path)
     if expected_sha256 is not None:
         actual = file_sha256(path)
@@ -606,28 +630,56 @@ def load_procrustes_safetensors(
     with safe_open(str(path), framework="pt", device="cpu") as f:
         raw_meta = dict(f.metadata() or {})
     tap_layers: list[int] = json.loads(raw_meta["tap_layers"])
+    if not (1 <= len(tap_layers) <= MAX_PROCRUSTES_LAYERS):
+        raise ValueError(
+            f"Procrustes tap_layers length ({len(tap_layers)}) outside safe bounds [1, {MAX_PROCRUSTES_LAYERS}]"
+        )
     tensors = safetensors_load_file(str(path), device="cpu")
     maps: list[dict[str, torch.Tensor]] = []
+    recomputed_orth_errs: list[float] = []
     for i in range(len(tap_layers)):
+        mu_src = tensors[f"layer_{i}.mu_src"].float()
+        mu_tgt = tensors[f"layer_{i}.mu_tgt"].float()
+        R = tensors[f"layer_{i}.R"].float()
+        scale = tensors[f"layer_{i}.scale"].float()
+        for tname, tval in (("mu_src", mu_src), ("mu_tgt", mu_tgt), ("R", R), ("scale", scale)):
+            if not torch.isfinite(tval).all():
+                raise ValueError(f"Procrustes layer_{i}.{tname} contains non-finite values")
+        if R.ndim != 2 or not (1 <= R.shape[0] <= MAX_PROCRUSTES_D_SRC) or not (1 <= R.shape[1] <= MAX_PROCRUSTES_D_TGT):
+            raise ValueError(
+                f"Procrustes layer_{i}.R shape {tuple(R.shape)} exceeds bounds ({MAX_PROCRUSTES_D_SRC}, {MAX_PROCRUSTES_D_TGT})"
+            )
+        if mu_src.shape != (R.shape[0],) or mu_tgt.shape != (R.shape[1],):
+            raise ValueError(
+                f"Procrustes layer_{i} mean shape mismatch: mu_src={tuple(mu_src.shape)}, mu_tgt={tuple(mu_tgt.shape)}, R={tuple(R.shape)}"
+            )
+        orth_err_val = compute_orthogonality_error(R)
+        if orth_err_val > max_orth_err:
+            raise ValueError(
+                f"Procrustes layer_{i}.R failed orthogonality check: recomputed ||gram - I||_max = {orth_err_val:.6f} > {max_orth_err}"
+            )
+        recomputed_orth_errs.append(orth_err_val)
         maps.append(
             {
-                "mu_src": tensors[f"layer_{i}.mu_src"].float(),
-                "mu_tgt": tensors[f"layer_{i}.mu_tgt"].float(),
-                "R": tensors[f"layer_{i}.R"].float(),
-                "scale": tensors[f"layer_{i}.scale"].float(),
-                "orth_err": tensors[f"layer_{i}.orth_err"].float(),
+                "mu_src": mu_src,
+                "mu_tgt": mu_tgt,
+                "R": R,
+                "scale": scale,
+                # Always return the loader-recomputed orthogonality error, never the serialized claim.
+                "orth_err": torch.tensor(orth_err_val, dtype=torch.float32),
             }
         )
     meta: dict[str, Any] = {
         "source_model": raw_meta.get("source_model", ""),
         "anchor_model": raw_meta.get("anchor_model", SMOL_ANCHOR_REPO),
-        "d_src": int(raw_meta.get("d_src", maps[0]["R"].shape[0])),
-        "d_tgt": int(raw_meta.get("d_tgt", maps[0]["R"].shape[1])),
+        "d_src": int(maps[0]["R"].shape[0]),
+        "d_tgt": int(maps[0]["R"].shape[1]),
         "tap_layers": tap_layers,
         "anchor_layers": json.loads(raw_meta.get("anchor_layers", json.dumps(SMOL_ANCHOR_LAYERS))),
         "n_fit_pairs": int(raw_meta.get("n_fit_pairs", "0")),
         "n_val_pairs": int(raw_meta.get("n_val_pairs", "0")),
         "geometry": json.loads(raw_meta.get("geometry", "[]")),
+        "recomputed_orth_errs": recomputed_orth_errs,
         "sha256": file_sha256(path),
     }
     return tap_layers, maps, meta

@@ -1003,7 +1003,6 @@ def run_eval_matrix(args: argparse.Namespace) -> dict[str, Any]:
                         packet_id=init["packet_id"],
                         translator_sha256=translator_sha,
                         procrustes_basis_sha256=p_sha,
-                        exact_refs={"model": repo},
                     )
                 else:
                     assert blob_srv is not None
@@ -1021,10 +1020,10 @@ def run_eval_matrix(args: argparse.Namespace) -> dict[str, Any]:
                         peer_direct_uri=uri,
                         translator_sha256=translator_sha,
                         procrustes_basis_sha256=p_sha,
-                        exact_refs={"model": repo},
                     )
                 packet_meta.append({"model": repo, "family": fam, "sha256": sha, "bytes": len(raw), "is_gold": doc_idx == gold_idx})
 
+            sha_to_repo = {pm["sha256"]: pm["model"] for pm in packet_meta}
             msgs = coord_client.list_room_messages(room_id)["messages"]
             rx_k, rx_v, rx_models = [], [], []
             for m in msgs:
@@ -1038,7 +1037,7 @@ def run_eval_matrix(args: argparse.Namespace) -> dict[str, Any]:
                 tensor_rx = validate_and_load_kv_safetensors(raw_rx, env["tensor_sha256"], expected_shape=kv_shape)
                 rx_k.append(tensor_rx[:, 0].unsqueeze(0))
                 rx_v.append(tensor_rx[:, 1].unsqueeze(0))
-                rx_models.append(env["exact_refs"]["model"])
+                rx_models.append(sha_to_repo.get(env["tensor_sha256"], env.get("source_family", "unknown")))
 
             transfer_ms = round((time.perf_counter() - t_tx) * 1000.0, 1)
             wire_scores = score_kv_candidates(

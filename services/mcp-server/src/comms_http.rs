@@ -31,7 +31,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{Future, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -58,9 +59,35 @@ pub const MAX_LONG_POLL_WAIT_MS: u64 = 20_000;
 /// WebSocket close code sent when a slow consumer overflows `PEER_CHANNEL_CAPACITY = 64` (P0 #7).
 pub const WS_CLOSE_SLOW_CONSUMER: u16 = 4008;
 
+/// Sliding-window IP-cluster guard on `POST /v1/comms/latent/init-upload` so
+/// rotating `$0` `WalletVerified` keypairs behind one `/24` IPv4 or `/48` IPv6
+/// prefix cannot burn the `25 GiB/day` global egress breaker or starve `combined-api`.
+/// `Reputable` wallets bypass this cluster limit to avoid throttling shared lab/university NATs.
+pub const LATENT_IP_CLUSTER_WINDOW_SECS: u64 = 600;
+pub const MAX_INIT_UPLOADS_PER_IP_CLUSTER: usize = 20;
+const MAX_LATENT_IP_BUCKETS: usize = 4_096;
+
 struct WsTicketEntry {
     wallet: String,
     expires_at: Instant,
+}
+
+fn ip_cluster_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("v4:{a}.{b}.{c}.0/24")
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let [a, b, c, _] = v4.octets();
+                format!("v4:{a}.{b}.{c}.0/24")
+            } else {
+                let s = v6.segments();
+                format!("v6:{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+            }
+        }
+    }
 }
 
 pub struct CommsHttpState {
@@ -70,6 +97,8 @@ pub struct CommsHttpState {
     pub jwt_secret: Option<String>,
     pub ws_sem: Arc<Semaphore>,
     ws_tickets: Mutex<HashMap<String, WsTicketEntry>>,
+    latent_ip_uploads: Mutex<HashMap<String, VecDeque<Instant>>>,
+    max_init_uploads_per_ip_cluster: usize,
 }
 
 impl CommsHttpState {
@@ -102,7 +131,66 @@ impl CommsHttpState {
             jwt_secret,
             ws_sem: Arc::new(Semaphore::new(max_ws_connections.max(1))),
             ws_tickets: Mutex::new(HashMap::new()),
+            latent_ip_uploads: Mutex::new(HashMap::new()),
+            max_init_uploads_per_ip_cluster: MAX_INIT_UPLOADS_PER_IP_CLUSTER,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_latent_ip_limit(mut self, max_uploads_per_cluster: usize) -> Self {
+        self.max_init_uploads_per_ip_cluster = max_uploads_per_cluster.max(1);
+        self
+    }
+
+    fn check_latent_upload_ip_cluster(
+        &self,
+        headers: &HeaderMap,
+        tier: inbox::SenderTier,
+    ) -> Result<(), CommsError> {
+        if tier == inbox::SenderTier::Reputable {
+            return Ok(());
+        }
+        let Some(client_ip) = crate::rate_limit::extract_gcp_lb_client_ip(headers) else {
+            return Ok(());
+        };
+        let cluster = ip_cluster_key(client_ip);
+        let now = Instant::now();
+        let cutoff = now
+            .checked_sub(Duration::from_secs(LATENT_IP_CLUSTER_WINDOW_SECS))
+            .unwrap_or(now);
+        let mut buckets = self
+            .latent_ip_uploads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if buckets.len() >= MAX_LATENT_IP_BUCKETS && !buckets.contains_key(&cluster) {
+            buckets.retain(|_, q| {
+                while q.front().is_some_and(|t| *t < cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if buckets.len() >= MAX_LATENT_IP_BUCKETS {
+                if let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(cutoff))
+                    .map(|(k, _)| k.clone())
+                {
+                    buckets.remove(&oldest_key);
+                }
+            }
+        }
+        let q = buckets.entry(cluster.clone()).or_default();
+        while q.front().is_some_and(|t| *t < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= self.max_init_uploads_per_ip_cluster {
+            return Err(CommsError::QuotaExceeded(format!(
+                "IP cluster `{cluster}` exceeded {} latent init-uploads per {}s (upgrade to Reputable tier to lift cluster throttling)",
+                self.max_init_uploads_per_ip_cluster, LATENT_IP_CLUSTER_WINDOW_SECS
+            )));
+        }
+        q.push_back(now);
+        Ok(())
     }
 
     fn issue_ws_ticket(&self, wallet: String) -> String {
@@ -185,21 +273,66 @@ pub fn comms_router(state: Arc<CommsHttpState>) -> Router {
 }
 
 fn comms_err_response(err: CommsError) -> Response {
-    let status = match &err {
-        CommsError::BadRequest(_) => StatusCode::BAD_REQUEST,
-        CommsError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-        CommsError::Forbidden(_) => StatusCode::FORBIDDEN,
-        CommsError::NotFound(_) => StatusCode::NOT_FOUND,
-        CommsError::Gone(_) => StatusCode::GONE,
-        CommsError::QuotaExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
-        CommsError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-        CommsError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    let (status, retryable, recovery, retry_after_secs): (
+        StatusCode,
+        bool,
+        Option<&'static str>,
+        Option<u64>,
+    ) = match &err {
+        CommsError::BadRequest(_) => (
+            StatusCode::BAD_REQUEST,
+            false,
+            Some("Check request parameters, envelope bounds, and room modality policy before retrying."),
+            None,
+        ),
+        CommsError::Unauthorized(_) => (
+            StatusCode::UNAUTHORIZED,
+            false,
+            Some("Re-authenticate via /auth/challenge + /auth/verify and pass Authorization: Bearer <token>."),
+            None,
+        ),
+        CommsError::Forbidden(_) => (
+            StatusCode::FORBIDDEN,
+            false,
+            Some("Verify room membership, allowed_modalities, recipient consent policy, and pinned translator_sha256."),
+            None,
+        ),
+        CommsError::NotFound(_) => (StatusCode::NOT_FOUND, false, None, None),
+        CommsError::Gone(_) => (
+            StatusCode::GONE,
+            false,
+            Some("The upload session or room expired; initialize a fresh upload or room."),
+            None,
+        ),
+        CommsError::QuotaExceeded(_) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            true,
+            Some("Respect Retry-After and wait for the quota window reset, or upgrade wallet reputation tier before retrying."),
+            Some(60),
+        ),
+        CommsError::Unavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            Some("Transient comms backend capacity limit; retry with exponential backoff."),
+            Some(15),
+        ),
+        CommsError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, true, None, None),
     };
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "error": err.reason(),
         "message": err.to_string(),
+        "retryable": retryable,
     });
-    (status, Json(body)).into_response()
+    if let Some(hint) = recovery {
+        body["recovery"] = serde_json::Value::String(hint.to_string());
+    }
+    let mut resp = (status, Json(body)).into_response();
+    if let Some(secs) = retry_after_secs {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+    }
+    resp
 }
 
 /// Authenticate a verified CAIP-10 wallet via `Authorization: Bearer <user_jwt>`,
@@ -372,6 +505,9 @@ async fn init_latent_upload_handler(
         Err(e) => return comms_err_response(e),
     };
     let tier = state.comms.inbox().resolve_sender_tier(&me, true).await;
+    if let Err(e) = state.check_latent_upload_ip_cluster(&headers, tier) {
+        return comms_err_response(e);
+    }
     match state.comms.init_latent_upload(&me, tier, req).await {
         Ok(receipt) => (StatusCode::OK, Json(receipt)).into_response(),
         Err(e) => comms_err_response(e),
@@ -773,14 +909,21 @@ async fn ws_upgrade_handler(
     let permit = match Arc::clone(&state.ws_sem).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            return (
+            let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({
                     "error": "ws_pool_saturated",
                     "message": format!("comms WebSocket capacity ({MAX_COMMS_WS_CONNECTIONS}) reached; retry shortly or use GET /v1/comms/rooms/{{id}}/messages?wait_ms=15000"),
+                    "retryable": true,
+                    "recovery": "Respect Retry-After or fall back to HTTP long-poll (`GET /v1/comms/rooms/{id}/messages?wait_ms=15000`).",
                 })),
             )
                 .into_response();
+            resp.headers_mut().insert(
+                header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("15"),
+            );
+            return resp;
         }
     };
 
@@ -1333,5 +1476,131 @@ mod tests {
             "expected 400/403 rejecting text in latent-only room, got {}",
             text_resp.status()
         );
+    }
+
+    #[tokio::test]
+    async fn latent_init_upload_throttles_rotating_wallets_per_ip_cluster_with_canonical_429() {
+        let gcs = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/test-latent/o"))
+            .and(query_param("uploadType", "resumable"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Location", format!("{}/upload-session/ip", gcs.uri())),
+            )
+            .mount(&gcs)
+            .await;
+
+        let storage = Arc::new(GcsLatentBlobStorage::with_override(
+            reqwest::Client::new(),
+            "test-latent".into(),
+            gcs.uri(),
+            "tok".into(),
+        ));
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(
+            CommsHttpState::new(
+                comms.clone(),
+                Arc::new(McpSessionBinding::new_in_memory_for_test()),
+                Arc::new(McpSessionBinding::new_in_memory_for_test()),
+                Some(TEST_JWT_SECRET.to_string()),
+            )
+            .with_latent_ip_limit(2),
+        );
+
+        let coord_pk = solana_sdk::pubkey::Pubkey::new_from_array([50; 32]).to_string();
+        let coord_caip = crate::inbox::mailbox_address(&coord_pk).unwrap();
+        let codec = LatentCodecSpec {
+            codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+            translator_sha256: Some("a".repeat(64)),
+            anchor_family: "smollm2".into(),
+            procrustes_basis_sha256: None,
+            kv_shape: vec![2, 2, 2, 4, 8],
+            dtypes: vec!["bf16".into()],
+            rope_mode: "pre_rope".into(),
+        };
+        comms
+            .set_latent_capabilities(
+                &coord_caip,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: swarm_comms::LatentAcceptPolicy::RoomMembersOnly,
+                    codecs: vec![codec],
+                    transports: vec![LatentTransport::GcsEphemeral],
+                    allowed_peers: vec![],
+                    peer_direct_endpoint: None,
+                    max_packet_bytes: Some(swarm_comms::MAX_LATENT_PACKET_BYTES),
+                },
+            )
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_for_unit = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // Three distinct fresh WalletVerified wallets behind the same /24 IP cluster:
+        // first 2 pass IP gate (may reach consent/room checks or succeed), 3rd hits 429 before comms.
+        let mut third_status = StatusCode::OK;
+        let mut third_retry_after = None;
+        let mut third_body = serde_json::Value::Null;
+        for idx in 0..3u8 {
+            let w_pk = solana_sdk::pubkey::Pubkey::new_from_array([51 + idx; 32]).to_string();
+            let jwt = mint_user_jwt(&w_pk);
+            let resp = http
+                .post(format!("{base}/v1/comms/latent/init-upload"))
+                .bearer_auth(&jwt)
+                .header(
+                    "x-forwarded-for",
+                    format!("203.0.113.{}, 35.191.0.1", 10 + idx),
+                )
+                .json(&serde_json::json!({
+                    "to_wallet": coord_pk,
+                    "codec_id": "platos-key/smollm2-qwen2.5-kv64-v1",
+                    "translator_sha256": "a".repeat(64),
+                    "tensor_sha256": "b".repeat(64),
+                    "shape": [2, 2, 2, 4, 8],
+                    "dtype": "bf16",
+                    "byte_len": 1200
+                }))
+                .send()
+                .await
+                .unwrap();
+            if idx == 2 {
+                third_status = resp.status();
+                third_retry_after = resp
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                third_body = resp.json().await.unwrap();
+            } else {
+                assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        assert_eq!(third_status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(third_retry_after.as_deref(), Some("60"));
+        assert_eq!(third_body["error"].as_str(), Some("quota_exceeded"));
+        assert_eq!(third_body["retryable"].as_bool(), Some(true));
+        assert!(third_body["recovery"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        // Reputable wallets behind the same saturated /24 bypass cluster throttling.
+        let mut rep_headers = HeaderMap::new();
+        rep_headers.insert(
+            "x-forwarded-for",
+            "203.0.113.99, 35.191.0.1".parse().unwrap(),
+        );
+        assert!(state_for_unit
+            .check_latent_upload_ip_cluster(&rep_headers, crate::inbox::SenderTier::Reputable)
+            .is_ok());
     }
 }
