@@ -908,6 +908,7 @@ export interface FrontierTaskMeta {
   parentSlug?: string;
   parentSubgoalIndex?: number;
   embargoHours?: number;
+  disproofEmbargoHours?: number;
   parentLinkVisibility?: "public" | "private";
 }
 
@@ -988,6 +989,21 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     escrowLamports: 75_000_000,
     cta: `Theoretical Physics [Classical Mechanics, Prove-or-Disprove]: Smale's 6th Problem — finiteness of planar 6-body Newtonian central configurations for all positive masses ${SPDX_CTA_NOTE}`,
   },
+  "bidir-aeneas-shillbot-extension-credit-multitx-solvency": {
+    escrowLamports: 150_000_000,
+    disproofEmbargoHours: 336,
+    cta: `Software Formal Verification [Policy v7 Aeneas, Prove-or-Disprove, 336h disproof disclosure embargo]: Multi-tx cross-program lamport conservation, recoup bounds, single-disbursement, and terminal immutability over verbatim Aeneas-extracted shillbot_core + extension_credit_core (45 Rust MIR functions) ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-aeneas-xchain-byzantine-pool-solvency": {
+    escrowLamports: 150_000_000,
+    disproofEmbargoHours: 336,
+    cta: `Software Formal Verification [Policy v7 Aeneas, Prove-or-Disprove, 336h disproof disclosure embargo]: Multi-match cross-chain pool solvency, late-mirror WinAll prevention, and Byzantine equivocation order-independence over verbatim Aeneas-extracted xchain_core (47 Rust MIR functions) ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-verity-shillbot-escrow-multitask-solvency": {
+    escrowLamports: 150_000_000,
+    disproofEmbargoHours: 336,
+    cta: `Software Formal Verification [Policy v8 Verity, Prove-or-Disprove, 336h disproof disclosure embargo]: Multi-task EVM solvency, finite-depth adversarial reentrancy safety, owner/signer key separation, and terminal immutability over verbatim Verity-lowered ShillbotEscrow (37 Solidity functions) ${SPDX_CTA_NOTE}`,
+  },
   "bidir-software-fv-eigentrust-scc-sybil-bound": {
     escrowLamports: 50_000_000,
     cta: `Software Formal Verification [Prove-or-Disprove]: Patched EigenTrust SCC hop-decay, mass conservation, and zero rival-slashing across all finite directed graphs — prove universal soundness or exhibit a counterexample ${SPDX_CTA_NOTE}`,
@@ -998,7 +1014,7 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
   },
 };
 
-export type LeanPolicyVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type LeanPolicyVersion = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
 export const MAX_VERIFIED_FRONTIER_BENCHMARK_ESCROW_LAMPORTS = 50_000_000;
 
@@ -1032,6 +1048,7 @@ export interface CatalogEntry {
   parentSlug?: string;
   parentSubgoalIndex?: number;
   embargoHours?: number;
+  disproofEmbargoHours?: number;
   parentLinkVisibility?: "public" | "private";
 }
 
@@ -1062,12 +1079,16 @@ export interface RunnerHealthInfo {
   environment_id?: string;
 }
 
+export const MAX_DISPROOF_EMBARGO_HOURS = 2160; // 90 days
+
 export function parseStatementHeaderMeta(statement: string): {
   leanPolicy?: LeanPolicyVersion;
   dependsOn?: string;
+  disproofEmbargoHours?: number;
 } {
   let leanPolicy: LeanPolicyVersion | undefined;
   let dependsOn: string | undefined;
+  let disproofEmbargoHours: number | undefined;
   for (const line of statement.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("--")) {
@@ -1077,16 +1098,30 @@ export function parseStatementHeaderMeta(statement: string): {
     const meta = trimmed.slice(2).trim();
     if (meta.startsWith("@lean-policy:")) {
       const raw = Number(meta.slice("@lean-policy:".length).trim());
-      if (![1, 2, 3, 4, 5, 6, 7].includes(raw)) {
+      if (![1, 2, 3, 4, 5, 6, 7, 8].includes(raw)) {
         throw new Error(`Invalid @lean-policy header value '${raw}'`);
       }
       leanPolicy = raw as LeanPolicyVersion;
     } else if (meta.startsWith("@depends-on:")) {
       const dep = meta.slice("@depends-on:".length).trim();
       if (dep.length > 0) dependsOn = dep;
+    } else if (meta.startsWith("@disproof-embargo-hours:")) {
+      const rawText = meta.slice("@disproof-embargo-hours:".length).trim();
+      const raw = Number(rawText);
+      if (
+        !rawText ||
+        !Number.isInteger(raw) ||
+        raw < 0 ||
+        raw > MAX_DISPROOF_EMBARGO_HOURS
+      ) {
+        throw new Error(
+          `Invalid @disproof-embargo-hours header value '${rawText}' (must be an integer in 0..=${MAX_DISPROOF_EMBARGO_HOURS})`
+        );
+      }
+      disproofEmbargoHours = raw;
     }
   }
-  return { leanPolicy, dependsOn };
+  return { leanPolicy, dependsOn, disproofEmbargoHours };
 }
 
 export function loadProofRegistry(
@@ -1417,7 +1452,7 @@ export function assertMainnetEntryAllowed(
   const pol = policy.entries[entry.name];
   if (!pol) {
     throw new Error(
-      `[MAINNET POLICY GUARD] Refusing to seed '${entry.name}' on mainnet: slug is not classified in mainnet-policy.json (only 'open-problem', 'novel-unpublished', or opted-in Policy v5/v6/v7 'verified-frontier-benchmark' are permitted on mainnet).`
+      `[MAINNET POLICY GUARD] Refusing to seed '${entry.name}' on mainnet: slug is not classified in mainnet-policy.json (only 'open-problem', 'novel-unpublished', or opted-in Policy v5/v6/v7/v8 'verified-frontier-benchmark' are permitted on mainnet).`
     );
   }
   if (pol.status === "published-theorem") {
@@ -1440,7 +1475,7 @@ export function assertMainnetEntryAllowed(
       throw new Error(
         `[MAINNET POLICY GUARD] Refusing to seed verified-frontier-benchmark '${
           entry.name
-        }': requires export-kernel Policy v5 or v6/v7 (got ${String(
+        }': requires export-kernel Policy v5/v6/v7/v8 (got ${String(
           effectivePol
         )}).`
       );
@@ -1594,12 +1629,135 @@ export function assertMainnetEntryAllowed(
   return pol;
 }
 
+export const MAX_EXTERNAL_POLICY_STATEMENT_BYTES = 512 * 1024;
+
+export const EXTERNAL_POLICY_IMPORT_ALLOWLIST: Record<
+  7 | 8,
+  readonly string[]
+> = {
+  7: ["Aeneas", "Mathlib"],
+  8: [
+    "Verity",
+    "Compiler.CompilationModel",
+    "Compiler.SolidityImport.EntryPointInvariants",
+    "Compiler.SolidityImport.Transactions",
+    "Compiler.SolidityImport.Access",
+    "Compiler.SolidityImport.Coverage",
+    "Compiler.SolidityImport.Report",
+    "Mathlib",
+  ],
+};
+
+function extractLeanImports(source: string): string[] {
+  const stripped = stripLeanComments(source);
+  const out: string[] = [];
+  for (const line of stripped.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("import ") && !trimmed.startsWith("import\t")) {
+      continue;
+    }
+    const mods = trimmed
+      .replace(/^import\s+/, "")
+      .split(/\s+/)
+      .filter(Boolean);
+    for (const m of mods) out.push(m);
+  }
+  return out;
+}
+
+function isAllowedExternalPolicyImport(
+  modName: string,
+  leanPolicy: 7 | 8
+): boolean {
+  return EXTERNAL_POLICY_IMPORT_ALLOWLIST[leanPolicy].some(
+    (allowed) => modName === allowed || modName.startsWith(`${allowed}.`)
+  );
+}
+
+export function assertExternalPolicyStatementValid(
+  entry: CatalogEntry,
+  leanPolicy: 7 | 8
+): void {
+  const byteLen = Buffer.byteLength(entry.statement, "utf8");
+  if (byteLen > MAX_EXTERNAL_POLICY_STATEMENT_BYTES) {
+    throw new Error(
+      `[EXTERNAL-POLICY GATE FAILED] ${entry.name} (Policy v${leanPolicy}): statement size ${byteLen} bytes exceeds ${MAX_EXTERNAL_POLICY_STATEMENT_BYTES}-byte limit`
+    );
+  }
+  if (
+    entry.declaredLeanPolicy !== undefined &&
+    entry.declaredLeanPolicy !== leanPolicy
+  ) {
+    throw new Error(
+      `[EXTERNAL-POLICY GATE FAILED] ${entry.name}: header @lean-policy=${entry.declaredLeanPolicy} disagrees with requested Policy v${leanPolicy}`
+    );
+  }
+  const stripped = stripLeanComments(entry.statement);
+  if (/\b(sorry|admit|axiom|unsafe|native_decide)\b/.test(stripped)) {
+    throw new Error(
+      `[EXTERNAL-POLICY GATE FAILED] ${entry.name} (Policy v${leanPolicy}): statement contains forbidden token (sorry/admit/axiom/unsafe/native_decide)`
+    );
+  }
+  if (/^\s*open\s+Classical\b/m.test(stripped)) {
+    throw new Error(
+      `[EXTERNAL-POLICY GATE FAILED] ${entry.name} (Policy v${leanPolicy}): statement contains top-level 'open Classical'`
+    );
+  }
+  if (!/\bdef\s+statementProp\b/.test(stripped)) {
+    throw new Error(
+      `[EXTERNAL-POLICY GATE FAILED] ${entry.name} (Policy v${leanPolicy}): missing 'def statementProp'`
+    );
+  }
+  const imports = extractLeanImports(entry.statement);
+  if (imports.length === 0) {
+    throw new Error(
+      `[EXTERNAL-POLICY GATE FAILED] ${entry.name} (Policy v${leanPolicy}): statement has no imports`
+    );
+  }
+  for (const modName of imports) {
+    if (!isAllowedExternalPolicyImport(modName, leanPolicy)) {
+      throw new Error(
+        `[EXTERNAL-POLICY GATE FAILED] ${
+          entry.name
+        } (Policy v${leanPolicy}): disallowed import '${modName}' (allowed prefixes: ${EXTERNAL_POLICY_IMPORT_ALLOWLIST[
+          leanPolicy
+        ].join(", ")})`
+      );
+    }
+  }
+}
+
+function withElanOnPath(
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const elanBin = path.join(os.homedir(), ".elan", "bin");
+  const curPath = baseEnv.PATH ?? "";
+  return {
+    ...baseEnv,
+    PATH: curPath.includes(elanBin) ? curPath : `${elanBin}:${curPath}`,
+  };
+}
+
+function resolveExternalPolicyLakeRoot(
+  leanPolicy: 7 | 8,
+  opts: { aeneasLakeRoot?: string; verityLakeRoot?: string } = {}
+): string | undefined {
+  const raw =
+    leanPolicy === 7
+      ? opts.aeneasLakeRoot ?? process.env.SWARM_AENEAS_LAKE_ROOT
+      : opts.verityLakeRoot ?? process.env.SWARM_VERITY_LAKE_ROOT;
+  const trimmed = raw?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function verifyNonVacuousWitness(
   entry: CatalogEntry,
   policyEntry: MainnetPolicyEntry,
   opts: {
     catalogDir?: string;
     swarmProofsRoot?: string;
+    aeneasLakeRoot?: string;
+    verityLakeRoot?: string;
     timeoutMs?: number;
   } = {}
 ): void {
@@ -1624,9 +1782,74 @@ export function verifyNonVacuousWitness(
       `[NON-VACUITY GUARD] ${entry.name}: witness ${policyEntry.nonvacuous_witness} contains forbidden token`
     );
   }
+  if (/^\s*open\s+Classical\b/m.test(stripped)) {
+    throw new Error(
+      `[NON-VACUITY GUARD] ${entry.name}: witness ${policyEntry.nonvacuous_witness} contains top-level 'open Classical'`
+    );
+  }
+
+  const effectivePolicy = entry.declaredLeanPolicy ?? policyEntry.lean_policy;
+  if (effectivePolicy === 7 || effectivePolicy === 8) {
+    if (!/\b(theorem|lemma|example)\b/.test(stripped)) {
+      throw new Error(
+        `[NON-VACUITY GUARD] ${entry.name}: external Policy v${effectivePolicy} witness ${policyEntry.nonvacuous_witness} must contain at least one theorem/lemma/example`
+      );
+    }
+    const witnessImports = extractLeanImports(src);
+    for (const modName of witnessImports) {
+      if (!isAllowedExternalPolicyImport(modName, effectivePolicy)) {
+        throw new Error(
+          `[NON-VACUITY GUARD] ${entry.name}: witness ${policyEntry.nonvacuous_witness} has disallowed Policy v${effectivePolicy} import '${modName}'`
+        );
+      }
+    }
+    const extLakeRoot = resolveExternalPolicyLakeRoot(effectivePolicy, opts);
+    if (!extLakeRoot) {
+      const envVar =
+        effectivePolicy === 7
+          ? "SWARM_AENEAS_LAKE_ROOT"
+          : "SWARM_VERITY_LAKE_ROOT";
+      console.log(
+        `  [nonvacuous PASS (static, Policy v${effectivePolicy})] ${entry.name}: ${policyEntry.nonvacuous_witness} passed static/import/token checks (set ${envVar} to compile under external Policy v${effectivePolicy} Lake toolchain)`
+      );
+      return;
+    }
+    const t0 = Date.now();
+    const res = spawnSync("lake", ["env", "lean", witnessAbs], {
+      cwd: extLakeRoot,
+      env: withElanOnPath(),
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
+    if (
+      res.status !== 0 ||
+      combined.includes("declaration uses 'sorry'") ||
+      combined.includes("sorryAx")
+    ) {
+      throw new Error(
+        `[NON-VACUITY GUARD FAILED] ${
+          entry.name
+        }: Policy v${effectivePolicy} witness ${
+          policyEntry.nonvacuous_witness
+        } failed Lean 4 compilation in ${extLakeRoot} (exit=${
+          res.status
+        }):\n${combined.slice(0, 1200)}`
+      );
+    }
+    console.log(
+      `  [nonvacuous PASS (Policy v${effectivePolicy})] ${entry.name}: ${
+        policyEntry.nonvacuous_witness
+      } verified cleanly in ${extLakeRoot} (${Date.now() - t0}ms)`
+    );
+    return;
+  }
+
   const t0 = Date.now();
   const res = spawnSync("lake", ["env", "lean", witnessAbs], {
     cwd: swarmProofsRoot,
+    env: withElanOnPath(),
     encoding: "utf8",
     timeout: timeoutMs,
     maxBuffer: 8 * 1024 * 1024,
@@ -1791,6 +2014,17 @@ export function loadCatalog(includeSolvable = false): CatalogEntry[] {
         );
       }
       const dependsOn = headerMeta.dependsOn ?? chainMeta?.dependsOn;
+      if (
+        headerMeta.disproofEmbargoHours !== undefined &&
+        frontierMeta?.disproofEmbargoHours !== undefined &&
+        headerMeta.disproofEmbargoHours !== frontierMeta.disproofEmbargoHours
+      ) {
+        throw new Error(
+          `Mismatched disproofEmbargoHours for ${name}: header='${headerMeta.disproofEmbargoHours}' vs FRONTIER_TASK_CONFIG='${frontierMeta.disproofEmbargoHours}'`
+        );
+      }
+      const disproofEmbargoHours =
+        headerMeta.disproofEmbargoHours ?? frontierMeta?.disproofEmbargoHours;
       const defaultEscrowLamports = chainMeta
         ? chainMeta.escrowLamports
         : frontierMeta
@@ -1824,6 +2058,7 @@ export function loadCatalog(includeSolvable = false): CatalogEntry[] {
         parentSlug: frontierMeta?.parentSlug,
         parentSubgoalIndex: frontierMeta?.parentSubgoalIndex,
         embargoHours: frontierMeta?.embargoHours,
+        disproofEmbargoHours,
         parentLinkVisibility: frontierMeta?.parentLinkVisibility,
       });
     }
@@ -2971,6 +3206,70 @@ export async function verifyStatementElaborates(
     assertRegistryComposableStatement(entry);
   }
 
+  if (leanPolicy === 7 || leanPolicy === 8) {
+    assertExternalPolicyStatementValid(entry, leanPolicy);
+    const extLakeRoot = resolveExternalPolicyLakeRoot(leanPolicy);
+    if (extLakeRoot) {
+      const t0 = Date.now();
+      const diskPath = path.join(CATALOG_DIR, entry.kind, `${entry.name}.lean`);
+      const useDisk =
+        fs.existsSync(diskPath) &&
+        fs.readFileSync(diskPath, "utf8") === entry.statement;
+      let tmpFile: string | undefined;
+      try {
+        const targetPath = useDisk
+          ? diskPath
+          : (() => {
+              tmpFile = path.join(
+                os.tmpdir(),
+                `swarm-ext-pol-${leanPolicy}-${Date.now()}-${Math.random()
+                  .toString(16)
+                  .slice(2)}.lean`
+              );
+              fs.writeFileSync(tmpFile, entry.statement, "utf8");
+              return tmpFile;
+            })();
+        const res = spawnSync("lake", ["env", "lean", targetPath], {
+          cwd: extLakeRoot,
+          env: withElanOnPath(),
+          encoding: "utf8",
+          timeout: 180_000,
+          maxBuffer: 8 * 1024 * 1024,
+        });
+        const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
+        if (
+          res.status !== 0 ||
+          combined.includes("declaration uses 'sorry'") ||
+          combined.includes("sorryAx")
+        ) {
+          throw new Error(
+            `[EXTERNAL-POLICY GATE FAILED] ${
+              entry.name
+            } (Policy v${leanPolicy}): failed Lean 4 compilation in ${extLakeRoot} (exit=${
+              res.status
+            }):\n${combined.slice(0, 1200)}`
+          );
+        }
+        console.log(
+          `  [external-policy v${leanPolicy} PASS] ${
+            entry.name
+          }: compiled cleanly in ${extLakeRoot} (${Date.now() - t0}ms)`
+        );
+      } finally {
+        if (tmpFile && fs.existsSync(tmpFile)) {
+          fs.unlinkSync(tmpFile);
+        }
+      }
+    } else {
+      const envVar =
+        leanPolicy === 7 ? "SWARM_AENEAS_LAKE_ROOT" : "SWARM_VERITY_LAKE_ROOT";
+      console.log(
+        `  [external-policy v${leanPolicy} PASS (static)] ${entry.name}: passed size/import/token checks (skipping incompatible v4.33 SwarmProofs/runner probes; set ${envVar} for local lake compile)`
+      );
+    }
+    return;
+  }
+
   if (entry.sanityScriptPath && !opts.skipSanityScript) {
     execSync(`npx tsx "${entry.sanityScriptPath}"`, { stdio: "inherit" });
   }
@@ -3383,9 +3682,9 @@ export function parseLeanPolicyArg(
     : undefined;
   if (!raw) return 4;
   const parsed = Number(raw);
-  if (![1, 2, 3, 4, 5, 6, 7].includes(parsed)) {
+  if (![1, 2, 3, 4, 5, 6, 7, 8].includes(parsed)) {
     throw new Error(
-      `Invalid --lean-policy value '${raw}'; expected 1, 2, 3, 4, 5, 6, or 7`
+      `Invalid --lean-policy value '${raw}'; expected 1, 2, 3, 4, 5, 6, 7, or 8`
     );
   }
   return parsed as LeanPolicyVersion;
@@ -3615,15 +3914,22 @@ async function main(): Promise<void> {
     }
   }
 
-  const runnerToken = getRunnerIdToken(DEFAULT_RUNNER_URL);
+  const needsV433Runner =
+    !checkOnly ||
+    catalog.some((e) => {
+      const pol = resolveEntryLeanPolicy(e);
+      return pol !== 7 && pol !== 8;
+    });
+  const runnerToken = needsV433Runner
+    ? getRunnerIdToken(DEFAULT_RUNNER_URL)
+    : undefined;
   const runnerHeaders: Record<string, string> = {
     "Content-Type": "application/json",
   };
   if (runnerToken) runnerHeaders.Authorization = `Bearer ${runnerToken}`;
-  const runnerHealth = await fetchRunnerHealth(
-    DEFAULT_RUNNER_URL,
-    runnerHeaders
-  );
+  const runnerHealth: RunnerHealthInfo = needsV433Runner
+    ? await fetchRunnerHealth(DEFAULT_RUNNER_URL, runnerHeaders)
+    : { status: "external-policy-only", composable: false };
 
   if (checkOnly) {
     if (isChains && !runnerOnly) {
@@ -3770,6 +4076,9 @@ async function main(): Promise<void> {
       deadline_days: deadlineDays,
       ...subBountyFields,
     };
+    if (entry.disproofEmbargoHours !== undefined) {
+      campPayload.disproof_embargo_hours = entry.disproofEmbargoHours;
+    }
     if (
       challengeWindowOverrideArg !== undefined &&
       Number.isInteger(challengeWindowOverrideArg) &&

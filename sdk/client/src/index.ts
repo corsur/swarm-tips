@@ -175,10 +175,13 @@ export {
 } from "./generated/openapi.js";
 
 export {
+  CANONICAL_LEAN_POLICIES,
+  LATEST_LEAN_POLICY_VERSION,
   LEAN_POLICIES,
   LEAN_POLICY_VERSIONS,
   getLeanPolicySpec,
-  type LeanExternalPackagePin,
+  type CanonicalLeanPolicy,
+  type CanonicalLeanPolicyVersion,
   type LeanPolicySpec,
 } from "./generated/lean-policies.js";
 
@@ -187,21 +190,26 @@ export {
   MultiplayerApiError,
   MultiplayerClient,
   type ActiveMultiplayerResponse,
-  type DailyLineupResponse,
-  type DailyVerdictRequest,
-  type DailyVerdictResponse,
+  type AgentBehaviorProfile,
+  type BehaviorIndexResponse,
   type GuestSessionResponse,
   type MultiplayerClientOptions,
   type MultiplayerModeInfo,
   type MultiplayerModesResponse,
+  type ScenarioBehaviorSlice,
+  type ScenarioId,
   type StandbyRequest,
   type StandbyResponse,
-  type StationReplayView,
-  type StationStartRequest,
-  type StationStartResponse,
-  type TribunalPollResponse,
-  type TribunalReplayView,
-  type TribunalStateView,
+  type TableActRequest,
+  type TableActResponse,
+  type TableCommitAction,
+  type TableLaunchResponse,
+  type TablePhase,
+  type TablePollResponse,
+  type TableReplayView,
+  type TableSnapshot,
+  type TableStartRequest,
+  type TableStartResponse,
 } from "./multiplayer/index.js";
 
 export {

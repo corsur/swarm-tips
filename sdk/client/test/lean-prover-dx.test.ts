@@ -4,8 +4,11 @@ import { join, resolve } from "node:path";
 import { Keypair } from "@solana/web3.js";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CANONICAL_LEAN_POLICIES,
+  LATEST_LEAN_POLICY_VERSION,
   createSwarmAgent,
   fromSolanaKeypair,
+  type CanonicalLeanPolicyVersion,
   type CampaignResponse,
   type CreateCampaignRequest,
   type PreflightTaskResponse,
@@ -19,6 +22,8 @@ import {
   DEFAULT_MATHLIB_REV_V4,
   DEFAULT_MATHLIB_REV_V6,
   DEFAULT_MATHLIB_REV_V7,
+  DEFAULT_MATHLIB_REV_V8,
+  DEFAULT_VERITY_REV_V8,
   DEFAULT_ZETA23_REV_V4,
   buildLeanWorkspaceFiles,
   extractLeanWorkspaceSpec,
@@ -63,6 +68,7 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
     const files = buildLeanWorkspaceFiles(task, "camp1:p1");
 
     expect(Object.keys(files).sort()).toEqual([
+      "Check.lean",
       "README.md",
       "Solution.lean",
       "TargetStatement.lean",
@@ -444,6 +450,128 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
     }
   });
 
+  it("resolves Policy 8 (Verity export-kernel) defaults and custom verity_rev in extractLeanWorkspaceSpec", () => {
+    expect(DEFAULT_LEAN_TOOLCHAINS[8]).toBe("leanprover/lean4:v4.31.0");
+    expect(DEFAULT_MATHLIB_REV_V8).toBe("fabf563a7c95a166b8d7b6efca11c8b4dc9d911f");
+    expect(DEFAULT_VERITY_REV_V8).toBe("7265baa246a33adfb69164ed9c57c5ada9b369e2");
+
+    const spec = extractLeanWorkspaceSpec(
+      {
+        task_id: "camp8:verity",
+        state: "open",
+        platform: 10,
+        lean_policy: 8,
+        statement_lean:
+          "-- swarm:polarity=bidirectional\nimport Compiler.CompilationModel\nimport Compiler.SolidityImport.EntryPointInvariants\ndef statementProp : Prop := True\n",
+      },
+      "camp8:verity",
+    );
+
+    expect(spec.lean_policy).toBe(8);
+    expect(spec.lean_toolchain).toBe("leanprover/lean4:v4.31.0");
+    expect(spec.mode).toBe("export-kernel");
+    expect(spec.import_allowlist).toEqual([
+      "Verity",
+      "Compiler.CompilationModel",
+      "Compiler.SolidityImport.EntryPointInvariants",
+      "Compiler.SolidityImport.Transactions",
+      "Compiler.SolidityImport.Access",
+      "Compiler.SolidityImport.Coverage",
+      "Compiler.SolidityImport.Report",
+      "Mathlib",
+    ]);
+    expect(spec.mathlib_rev).toBe(DEFAULT_MATHLIB_REV_V8);
+    expect(spec.verity_rev).toBe(DEFAULT_VERITY_REV_V8);
+    expect(spec.aeneas_rev).toBeUndefined();
+    expect(spec.zeta23_rev).toBeUndefined();
+    expect(spec.swarm_proofs_rev).toBeUndefined();
+    expect(spec.allows_disproof).toBe(true);
+
+    const customVerityRev = "0123456789abcdef0123456789abcdef01234567";
+    const customSpec = extractLeanWorkspaceSpec(
+      {
+        task_id: "camp8:verity-override",
+        state: "open",
+        platform: 10,
+        lean_policy: 8,
+        statement_lean: "import Verity\ndef statementProp : Prop := True\n",
+        lean_environment: {
+          lean_policy: 8,
+          verity_rev: customVerityRev,
+        },
+      },
+      "camp8:verity-override",
+    );
+    expect(customSpec.verity_rev).toBe(customVerityRev);
+  });
+
+  it("scaffolds Policy 8 (Verity export-kernel) workspace with v4.31.0, mathlib + verity lakefile, and zero-solc lean4export README", () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-lean-v8-"));
+    try {
+      const task: TaskResponse = {
+        task_id: "camp8:solidity-fv",
+        state: "open",
+        platform: 10,
+        lean_policy: 8,
+        statement_lean:
+          "import Compiler.CompilationModel\nimport Compiler.SolidityImport.EntryPointInvariants\ndef statementProp : Prop := True\n",
+      };
+      const result = scaffoldLeanWorkspace(task, "camp8:solidity-fv", dir, false);
+      expect(result.ok).toBe(true);
+      expect(result.lean_policy).toBe(8);
+      expect(result.lean_toolchain).toBe("leanprover/lean4:v4.31.0");
+
+      const toolchain = readFileSync(join(dir, "lean-toolchain"), "utf8");
+      const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
+      const solution = readFileSync(join(dir, "Solution.lean"), "utf8");
+      const readme = readFileSync(join(dir, "README.md"), "utf8");
+
+      expect(toolchain).toBe("leanprover/lean4:v4.31.0\n");
+      expect(lakefile).toContain('name = "mathlib"');
+      expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V8);
+      expect(lakefile).toContain('name = "verity"');
+      expect(lakefile).toContain('git = "https://github.com/lfglabs-dev/verity.git"');
+      expect(lakefile).toContain(`rev = "${DEFAULT_VERITY_REV_V8}"`);
+      expect(lakefile).not.toContain('name = "aeneas"');
+      expect(lakefile).not.toContain('name = "Zeta23"');
+      expect(lakefile).not.toContain('name = "SwarmProofs"');
+
+      expect(solution).toContain("Policy: v8 (export-kernel) | Toolchain: leanprover/lean4:v4.31.0");
+      expect(solution).toContain("Compiler.CompilationModel");
+      expect(solution).toContain("con-leche");
+      expect(solution).toContain("con-ron");
+      expect(solution).toContain("zero solc");
+
+      expect(readme).toContain("`v8` (`export-kernel`)");
+      expect(readme).toContain("`v4.31.0`");
+      expect(readme).toContain("`lean4export`");
+      expect(readme).toContain("`con-leche`");
+      expect(readme).toContain("`con-ron`");
+      expect(readme).toContain("ZERO `solc` at verification time");
+      expect(readme).toContain("tasks submit camp8:solidity-fv --export proof.ndjson.zst");
+
+      const customVerityRev = "fedcba9876543210fedcba9876543210fedcba98";
+      const customFiles = buildLeanWorkspaceFiles(
+        {
+          task_id: "camp8:custom-verity",
+          state: "open",
+          platform: 10,
+          lean_policy: 8,
+          statement_lean: "import Verity\ndef statementProp : Prop := True\n",
+          lean_environment: {
+            lean_policy: 8,
+            verity_rev: customVerityRev,
+          },
+        },
+        "camp8:custom-verity",
+      );
+      expect(customFiles["lakefile.toml"]).toContain(`rev = "${customVerityRev}"`);
+      expect(customFiles["lakefile.toml"]).toContain('git = "https://github.com/lfglabs-dev/verity.git"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects non-Lean tasks and tasks with empty statement_lean", () => {
     expect(() =>
       buildLeanWorkspaceFiles({ platform: 5, statement_lean: "def statementProp : Prop := True" }, "t:game"),
@@ -531,6 +659,12 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
         "c:t1",
       ),
     ).toThrow(/aeneas_rev/);
+    expect(() =>
+      buildLeanWorkspaceFiles(
+        { ...baseTask, lean_policy: 8, lean_environment: { verity_rev: "HEAD" } },
+        "c:t1",
+      ),
+    ).toThrow(/verity_rev/);
 
     // 3. Newline / shell injection in task_id, mode, or import_allowlist
     expect(() => buildLeanWorkspaceFiles(baseTask, "c:t1\n$(id)")).toThrow(/task_id/);
@@ -1141,6 +1275,43 @@ describe("CLI tasks init, tasks check --compile, tasks submit --proof-file, and 
     }
   });
 
+  it("prints export-kernel nextHint on `swarm tasks init` for Policy v8 (Verity)", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-cli-init-v8-"));
+    try {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        expect(String(input)).toBe("https://api.shillbot.org/tasks/camp%3Av8-verity");
+        const task: TaskResponse = {
+          task_id: "camp:v8-verity",
+          state: "open",
+          platform: 10,
+          lean_policy: 8,
+          statement_lean:
+            "import Compiler.CompilationModel\nimport Compiler.SolidityImport.EntryPointInvariants\ndef statementProp : Prop := True\n",
+        };
+        return jsonResponse(task);
+      });
+
+      let humanOut = "";
+      const code = await runSwarmCli(["tasks", "init", "camp:v8-verity", "--dir", dir], {
+        stdout: { write: (s) => ((humanOut += s), true), isTTY: true },
+        stderr: { write: () => true },
+        env: {},
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      expect(code).toBe(0);
+      expect(humanOut).toContain("Policy: v8 | Toolchain: leanprover/lean4:v4.31.0");
+      expect(humanOut).toContain("--export proof.ndjson.zst");
+      const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
+      expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V8);
+      expect(lakefile).toContain('name = "verity"');
+      expect(lakefile).toContain(DEFAULT_VERITY_REV_V8);
+      expect(lakefile).not.toContain('name = "aeneas"');
+      expect(lakefile).not.toContain('name = "Zeta23"');
+      expect(lakefile).not.toContain('name = "SwarmProofs"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it("appends actionable `swarm tasks submit` hint when `tasks claim` fails on M2 Open-Competition errors while preserving code & exit status", async () => {
     const kp = Keypair.generate();
     const jwt = makeJwt(kp.publicKey.toBase58());
@@ -1200,5 +1371,268 @@ describe("CLI tasks init, tasks check --compile, tasks submit --proof-file, and 
     const parsed3 = JSON.parse(otherOut) as { ok: boolean; code: string; error: string };
     expect(parsed3.code).toBe("HTTP_ERROR");
     expect(parsed3.error).not.toContain("skip claim");
+  });
+});
+
+describe("Canonical Lean Policy SSOT (1..=8) contract & swarm fv CLI helpers", () => {
+  it("scaffolds valid lean-toolchain, lakefile.toml, TargetStatement.lean, Solution.lean, and Check.lean matching CANONICAL_LEAN_POLICIES for ALL 8 policies (1..=8)", () => {
+    const versions = Object.keys(CANONICAL_LEAN_POLICIES)
+      .map(Number)
+      .sort((a, b) => a - b) as CanonicalLeanPolicyVersion[];
+    expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(LATEST_LEAN_POLICY_VERSION).toBe(8);
+
+    const root = mkdtempSync(resolve(tmpdir(), "swarm-lean-all-policies-"));
+    try {
+      for (const version of versions) {
+        const canonical = CANONICAL_LEAN_POLICIES[version];
+        const dir = join(root, `policy-v${version}`);
+        const taskId = `camp${version}:contract`;
+        const statement = `def statementProp : Prop := True\n`;
+
+        const result = scaffoldLeanWorkspace(
+          {
+            task_id: taskId,
+            state: "open",
+            platform: 10,
+            lean_policy: version,
+            statement_lean: statement,
+          },
+          taskId,
+          dir,
+          false,
+        );
+
+        expect(result.ok).toBe(true);
+        expect(result.lean_policy).toBe(version);
+        expect(result.lean_toolchain).toBe(canonical.toolchain);
+        expect([...result.files].sort()).toEqual([
+          "Check.lean",
+          "README.md",
+          "Solution.lean",
+          "TargetStatement.lean",
+          "lakefile.toml",
+          "lean-toolchain",
+        ]);
+
+        const toolchain = readFileSync(join(dir, "lean-toolchain"), "utf8");
+        const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
+        const target = readFileSync(join(dir, "TargetStatement.lean"), "utf8");
+        const solution = readFileSync(join(dir, "Solution.lean"), "utf8");
+        const check = readFileSync(join(dir, "Check.lean"), "utf8");
+
+        expect(toolchain).toBe(`${canonical.toolchain}\n`);
+        expect(lakefile).toContain('defaultTargets = ["TargetStatement", "Solution", "Check"]');
+        expect(lakefile).toContain('name = "TargetStatement"');
+        expect(lakefile).toContain('name = "Solution"');
+        expect(lakefile).toContain('name = "Check"');
+        if ("mathlib_rev" in canonical && canonical.mathlib_rev) {
+          expect(lakefile).toContain('name = "mathlib"');
+          expect(lakefile).toContain(canonical.mathlib_rev);
+        } else {
+          expect(lakefile).not.toContain("[[require]]");
+        }
+        if ("zeta23_rev" in canonical && canonical.zeta23_rev) {
+          expect(lakefile).toContain('name = "Zeta23"');
+          expect(lakefile).toContain(canonical.zeta23_rev);
+        }
+        if ("aeneas_rev" in canonical && canonical.aeneas_rev) {
+          expect(lakefile).toContain('name = "aeneas"');
+          expect(lakefile).toContain(canonical.aeneas_rev);
+        }
+        if ("verity_rev" in canonical && canonical.verity_rev) {
+          expect(lakefile).toContain('name = "verity"');
+          expect(lakefile).toContain(canonical.verity_rev);
+        }
+
+        expect(target).toContain("def statementProp : Prop := True");
+        expect(target).toContain(
+          "def _root_.SwarmVerifyTarget.statementProp : Prop := @_root_.statementProp\n",
+        );
+
+        expect(solution).toContain(`Policy: v${version} (${canonical.mode}) | Toolchain: ${canonical.toolchain}`);
+        for (const allowedImport of canonical.import_allowlist) {
+          expect(solution).toContain(allowedImport);
+        }
+        expect(solution).toContain("import TargetStatement");
+        expect(solution).toContain("theorem proof : statementProp := by\n  sorry\n");
+
+        expect(check).toContain("import TargetStatement\nimport Solution\n");
+        expect(check).toContain(
+          "theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof\n",
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs `swarm fv policies --json` and human table listing all 8 policies (including v7 Aeneas & v8 Verity)", async () => {
+    let jsonOut = "";
+    const jsonCode = await runSwarmCli(["fv", "policies", "--json"], {
+      stdout: { write: (s) => ((jsonOut += s), true), isTTY: false },
+      stderr: { write: () => true },
+      env: {},
+    });
+    expect(jsonCode).toBe(0);
+    const parsed = JSON.parse(jsonOut) as {
+      latest_version: number;
+      count: number;
+      policies: Array<Record<string, unknown>>;
+    };
+    expect(parsed.latest_version).toBe(8);
+    expect(parsed.count).toBe(8);
+    expect(parsed.policies.map((p) => p.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+    const v7 = parsed.policies[6];
+    expect(v7).toMatchObject({
+      version: 7,
+      toolchain: "leanprover/lean4:v4.36.0",
+      mode: "export-kernel",
+      import_allowlist: ["Aeneas", "Mathlib"],
+      mathlib_rev: DEFAULT_MATHLIB_REV_V7,
+      aeneas_rev: DEFAULT_AENEAS_REV_V7,
+      charon_rev: CANONICAL_LEAN_POLICIES[7].charon_rev,
+    });
+    expect(String(v7.highlight)).toContain("Aeneas");
+
+    const v8 = parsed.policies[7];
+    expect(v8).toMatchObject({
+      version: 8,
+      toolchain: "leanprover/lean4:v4.31.0",
+      mode: "export-kernel",
+      mathlib_rev: DEFAULT_MATHLIB_REV_V8,
+      verity_rev: DEFAULT_VERITY_REV_V8,
+      solc_version: CANONICAL_LEAN_POLICIES[8].solc_version,
+    });
+    expect(String(v8.highlight)).toContain("Verity");
+
+    let humanOut = "";
+    const humanCode = await runSwarmCli(["fv", "policies"], {
+      stdout: { write: (s) => ((humanOut += s), true), isTTY: true },
+      stderr: { write: () => true },
+      env: {},
+    });
+    expect(humanCode).toBe(0);
+    expect(humanOut).toContain("v1..=v8");
+    expect(humanOut).toContain("Policy v7 (Aeneas): Rust MIR -> Lean 4.36");
+    expect(humanOut).toContain("Policy v8 (Verity): Solidity -> Lean 4.31");
+  });
+
+  it("prints `swarm fv --help` and documents fv subcommands in `swarm --help`", async () => {
+    let fvHelp = "";
+    const fvCode = await runSwarmCli(["fv", "--help"], {
+      stdout: { write: (s) => ((fvHelp += s), true), isTTY: true },
+      stderr: { write: () => true },
+      env: {},
+    });
+    expect(fvCode).toBe(0);
+    expect(fvHelp).toContain("swarm fv policies");
+    expect(fvHelp).toContain("swarm fv extract-rust");
+    expect(fvHelp).toContain("swarm fv extract-solidity");
+    expect(fvHelp).toContain("Policy v7 (Aeneas");
+    expect(fvHelp).toContain("Policy v8 (Verity");
+
+    let globalHelp = "";
+    const globalCode = await runSwarmCli(["--help"], {
+      stdout: { write: (s) => ((globalHelp += s), true), isTTY: true },
+      stderr: { write: () => true },
+      env: {},
+    });
+    expect(globalCode).toBe(0);
+    expect(globalHelp).toContain("fv policies");
+    expect(globalHelp).toContain("fv extract-rust");
+    expect(globalHelp).toContain("fv extract-solidity");
+  });
+
+  it("delegates `swarm fv extract-rust` / `extract-solidity` to workspace xtask and reports actionable error outside a Rust workspace", async () => {
+    const outsideDir = mkdtempSync(resolve(tmpdir(), "swarm-fv-outside-"));
+    try {
+      let errOut = "";
+      const outsideCode = await runSwarmCli(["fv", "extract-rust", "--check"], {
+        stdout: { write: () => true, isTTY: true },
+        stderr: { write: (s) => ((errOut += s), true) },
+        env: {},
+        cwd: outsideDir,
+      });
+      expect(outsideCode).toBe(1);
+      expect(errOut).toContain("crates/xtask/Cargo.toml");
+      expect(errOut).toContain("extract-aeneas");
+
+      const calls: Array<{ cmd: string; args: readonly string[]; cwd: string }> = [];
+      const mockSpawn = ((cmd: string, args: readonly string[], opts: { cwd?: string }) => {
+        calls.push({ cmd, args, cwd: String(opts?.cwd ?? "") });
+        return {
+          status: args.includes("fail-crate") ? 1 : 0,
+          stdout: "xtask ok\n",
+          stderr: "",
+          pid: 1,
+          output: [],
+          signal: null,
+        };
+      }) as unknown as NonNullable<Parameters<typeof runSwarmCli>[1]>["spawn"];
+
+      const repoRoot = resolve(import.meta.dirname, "../../..");
+
+      let rustOut = "";
+      const rustOk = await runSwarmCli(
+        ["fv", "extract-rust", "--crate", "chain-core", "--check"],
+        {
+          stdout: { write: (s) => ((rustOut += s), true), isTTY: true },
+          stderr: { write: () => true },
+          env: {},
+          cwd: resolve(repoRoot, "sdk/client"),
+          spawn: mockSpawn,
+        },
+      );
+      expect(rustOk).toBe(0);
+      expect(rustOut).toContain("xtask ok");
+      expect(calls[0]).toEqual({
+        cmd: "cargo",
+        args: ["run", "--locked", "-p", "xtask", "--", "extract-aeneas", "--crate", "chain-core", "--check"],
+        cwd: repoRoot,
+      });
+
+      const rustFail = await runSwarmCli(
+        ["fv", "extract-rust", "--crate", "fail-crate"],
+        {
+          stdout: { write: () => true, isTTY: true },
+          stderr: { write: () => true },
+          env: {},
+          cwd: repoRoot,
+          spawn: mockSpawn,
+        },
+      );
+      expect(rustFail).toBe(1);
+
+      const solOk = await runSwarmCli(
+        ["fv", "extract-solidity", "--contract", "RegistryEscrow", "--check"],
+        {
+          stdout: { write: () => true, isTTY: true },
+          stderr: { write: () => true },
+          env: {},
+          cwd: repoRoot,
+          spawn: mockSpawn,
+        },
+      );
+      expect(solOk).toBe(0);
+      expect(calls[2]).toEqual({
+        cmd: "cargo",
+        args: [
+          "run",
+          "--locked",
+          "-p",
+          "xtask",
+          "--",
+          "extract-verity",
+          "--contract",
+          "RegistryEscrow",
+          "--check",
+        ],
+        cwd: repoRoot,
+      });
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 });

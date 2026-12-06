@@ -3,7 +3,6 @@ use anchor_lang::system_program;
 
 use crate::errors::ShillbotError;
 use crate::events::TaskChallenged;
-use crate::scoring::compute_challenge_bond;
 use crate::state::{Challenge, GlobalState, Task, TaskState};
 
 /// Anyone can challenge a verified task by posting a bond during the challenge window.
@@ -13,23 +12,27 @@ pub fn challenge_task(ctx: Context<ChallengeTask>) -> Result<()> {
     let challenger_key = ctx.accounts.challenger.key();
     let task = &ctx.accounts.task;
     let global = &ctx.accounts.global_state;
-    // Checks
-    validate_challenge_inputs(global, task, clock.unix_timestamp)?;
-    // Compute bond + classify caller
     let is_client_challenge = challenger_key == task.client;
-    let multiplier = u8::try_from(global.challenge_bond_multiplier_bps)
-        .map_err(|_| error!(ShillbotError::ArithmeticOverflow))?;
-    let bond_lamports = compute_challenge_bond(task.escrow_lamports, multiplier)?;
+
+    // Checks + bond computation + state transition plan via `shillbot-core`.
+    let plan = shillbot_core::plan_challenge(
+        task.to_core_state(),
+        global.to_core_params(),
+        is_client_challenge,
+        clock.unix_timestamp,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
+    let bond_lamports = plan.bond_inflow;
+
     // Effects
     init_challenge_state(
         &mut ctx.accounts.challenge,
         &mut ctx.accounts.task,
         challenger_key,
-        bond_lamports,
-        is_client_challenge,
-        clock.unix_timestamp,
+        plan,
         ctx.bumps.challenge,
-    );
+    )?;
+
     // Interactions: transfer bond from challenger to challenge PDA
     system_program::transfer(
         CpiContext::new(
@@ -50,43 +53,25 @@ pub fn challenge_task(ctx: Context<ChallengeTask>) -> Result<()> {
     Ok(())
 }
 
-/// Pure check phase. Protocol-not-paused, task is Verified, within
-/// challenge window.
-fn validate_challenge_inputs(global: &GlobalState, task: &Task, now: i64) -> Result<()> {
-    require!(!global.paused, ShillbotError::ProtocolPaused);
-    require!(
-        task.state == TaskState::Verified,
-        ShillbotError::InvalidTaskState
-    );
-    require!(
-        now < task.challenge_deadline,
-        ShillbotError::ChallengeWindowClosed
-    );
-    Ok(())
-}
-
-/// Pure effect phase. Init the Challenge PDA and transition the task to
-/// Disputed.
-#[allow(clippy::too_many_arguments)]
+/// Pure effect phase. Commit `shillbot-core` `ChallengePlan` to Challenge + Task PDAs.
 fn init_challenge_state(
     challenge: &mut Challenge,
     task: &mut Task,
     challenger_key: Pubkey,
-    bond_lamports: u64,
-    is_client_challenge: bool,
-    now: i64,
+    plan: shillbot_core::ChallengePlan,
     bump: u8,
-) {
+) -> Result<()> {
     challenge.task_id = task.task_id;
     challenge.challenger = challenger_key;
-    challenge.bond_lamports = bond_lamports;
-    challenge.is_client_challenge = is_client_challenge;
-    challenge.created_at = now;
-    challenge.resolved = false;
-    challenge.challenger_won = false;
+    challenge.bond_lamports = plan.challenge.bond_lamports;
+    challenge.is_client_challenge = plan.challenge.is_client_challenge;
+    challenge.created_at = plan.challenge.created_at;
+    challenge.resolved = plan.challenge.resolved;
+    challenge.challenger_won = plan.challenge.challenger_won;
     challenge._reserved = task.client.to_bytes();
     challenge.bump = bump;
-    task.state = TaskState::Disputed;
+    task.state = TaskState::from_core(plan.next_task.status)?;
+    Ok(())
 }
 
 #[derive(Accounts)]

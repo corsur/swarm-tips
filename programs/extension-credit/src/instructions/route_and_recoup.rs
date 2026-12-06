@@ -19,8 +19,14 @@ pub fn route_and_recoup(ctx: Context<RouteAndRecoup>) -> Result<()> {
     let advance_lamports = ctx.accounts.advance.advance_lamports;
     let recouped_lamports = ctx.accounts.advance.recouped_lamports;
 
-    // Delegate split arithmetic directly to the shared `no_std` protocol-math core
-    // (mechanically extracted into SwarmProofs.Chains.ProtocolMath.Defs.V1/V2).
+    // Delegate full state-transition + split planning to the Aeneas-extracted
+    // `extension-credit-core` crate, and cross-check against `protocol-math`.
+    let plan = extension_credit_core::plan_recoup(
+        ctx.accounts.advance.to_core_state(),
+        balance,
+        rent_floor,
+    )
+    .map_err(|err| error!(ExtensionCreditError::from(err)))?;
     let split = protocol_math::compute_route_and_recoup(
         balance,
         rent_floor,
@@ -28,13 +34,21 @@ pub fn route_and_recoup(ctx: Context<RouteAndRecoup>) -> Result<()> {
         recouped_lamports,
     )
     .ok_or(ExtensionCreditError::ArithmeticOverflow)?;
-    let to_backer = split.to_backer;
-    let to_recipient = split.to_recipient;
+    require!(
+        plan.to_backer == split.to_backer
+            && plan.to_recipient == split.to_recipient
+            && plan.new_recouped == split.new_recouped
+            && plan.remaining_balance == split.remaining_balance,
+        ExtensionCreditError::ArithmeticOverflow
+    );
+
+    let to_backer = plan.to_backer;
+    let to_recipient = plan.to_recipient;
 
     // Effects: record recoupment before moving lamports.
     let total_recouped = {
         let advance = &mut ctx.accounts.advance;
-        advance.recouped_lamports = split.new_recouped;
+        advance.recouped_lamports = plan.new_recouped;
         advance.recouped_lamports
     };
 

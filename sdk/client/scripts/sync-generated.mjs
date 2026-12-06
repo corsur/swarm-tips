@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -204,101 +210,134 @@ function generateOpenApiTs(mergedSpecPath) {
 }
 
 function generateLeanPoliciesTs(policiesDir) {
-  const entries = [];
-  if (existsSync(policiesDir)) {
-    const names = readdirSync(policiesDir)
-      .filter((name) => /^lean-attester-policy-v\d+\.json$/.test(name))
-      .sort((a, b) => {
-        const va = Number(a.match(/v(\d+)\.json$/)[1]);
-        const vb = Number(b.match(/v(\d+)\.json$/)[1]);
-        return va - vb;
-      });
-    for (const name of names) {
-      const raw = JSON.parse(readFileSync(resolve(policiesDir, name), "utf8"));
-      const version = Number(raw.version);
-      const externalPackages = Array.isArray(raw.external_packages)
-        ? raw.external_packages.map((p) => ({
-            name: String(p.name),
-            repository: String(p.repository),
-            revision: String(p.revision),
-            ...(p.subdirectory ? { subdirectory: String(p.subdirectory) } : {}),
-            ...(p.license ? { license: String(p.license) } : {}),
-          }))
-        : [];
-      entries.push({
-        version,
-        toolchain: String(raw.toolchain),
-        mode: String(raw.mode),
-        ...(raw.mathlib_rev ? { mathlib_rev: String(raw.mathlib_rev) } : {}),
-        ...(raw.aeneas_rev ? { aeneas_rev: String(raw.aeneas_rev) } : {}),
-        ...(raw.charon_rev ? { charon_rev: String(raw.charon_rev) } : {}),
-        ...(externalPackages.length > 0 ? { external_packages: externalPackages } : {}),
-        import_allowlist: Array.isArray(raw.import_allowlist)
-          ? raw.import_allowlist.map(String)
-          : [],
-        statement_def: String(raw.statement_def ?? "statementProp"),
-        entry_theorem: String(raw.entry_theorem ?? "proof"),
-        axiom_allowlist: Array.isArray(raw.axiom_allowlist)
-          ? raw.axiom_allowlist.map(String)
-          : ["propext", "Classical.choice", "Quot.sound"],
-        ...(Array.isArray(raw.kernel_checkers)
-          ? { kernel_checkers: raw.kernel_checkers.map(String) }
-          : {}),
-        ...(typeof raw.max_artifact_bytes === "number"
-          ? { max_artifact_bytes: raw.max_artifact_bytes }
-          : {}),
-        ...(typeof raw.min_challenge_window_secs === "number"
-          ? { min_challenge_window_secs: raw.min_challenge_window_secs }
-          : {}),
-      });
-    }
+  const entries = readdirSync(policiesDir)
+    .map((filename) => {
+      const match = /^lean-attester-policy-v(\d+)\.json$/.exec(filename);
+      if (!match) return null;
+      return { filename, version: Number(match[1]) };
+    })
+    .filter((entry) => entry !== null)
+    .sort((a, b) => a.version - b.version);
+
+  if (entries.length === 0) {
+    throw new Error(`No lean-attester-policy-v*.json files found in ${policiesDir}`);
   }
 
-  const recordEntries = entries.map(
-    (entry) => `  ${entry.version}: ${JSON.stringify(entry, null, 2).replace(/\n/g, "\n  ")},`,
-  );
-  const rawTs = [
+  const versions = entries.map((e) => e.version);
+  const latestVersion = versions[versions.length - 1];
+  const policyRecords = [];
+
+  for (const { filename, version } of entries) {
+    const absPath = resolve(policiesDir, filename);
+    const raw = JSON.parse(readFileSync(absPath, "utf8"));
+    if (raw.version !== version) {
+      throw new Error(
+        `Policy file ${filename} declares version ${String(raw.version)} (expected ${version})`
+      );
+    }
+    const zeta23Pkg = Array.isArray(raw.external_packages)
+      ? raw.external_packages.find(
+          (p) => p && typeof p === "object" && p.name === "Zeta23"
+        )
+      : undefined;
+    const zeta23Rev =
+      typeof raw.zeta23_rev === "string"
+        ? raw.zeta23_rev
+        : typeof zeta23Pkg?.revision === "string"
+        ? zeta23Pkg.revision
+        : undefined;
+
+    const record = {
+      version: raw.version,
+      toolchain: raw.toolchain,
+      mode: raw.mode,
+      import_allowlist: Array.isArray(raw.import_allowlist)
+        ? raw.import_allowlist
+        : [],
+    };
+    if (typeof raw.mathlib_rev === "string") {
+      record.mathlib_rev = raw.mathlib_rev;
+    }
+    if (typeof zeta23Rev === "string") {
+      record.zeta23_rev = zeta23Rev;
+    }
+    if (typeof raw.aeneas_rev === "string") {
+      record.aeneas_rev = raw.aeneas_rev;
+    }
+    if (typeof raw.charon_rev === "string") {
+      record.charon_rev = raw.charon_rev;
+    }
+    if (typeof raw.verity_rev === "string") {
+      record.verity_rev = raw.verity_rev;
+    }
+    if (typeof raw.solc_version === "string") {
+      record.solc_version = raw.solc_version;
+    }
+    if (Array.isArray(raw.kernel_checkers)) {
+      record.kernel_checkers = raw.kernel_checkers;
+    }
+    record.max_build_secs = raw.max_build_secs;
+    record.max_build_mem_mb = raw.max_build_mem_mb;
+    if (typeof raw.min_challenge_window_secs === "number") {
+      record.min_challenge_window_secs = raw.min_challenge_window_secs;
+    }
+    record.max_artifact_bytes = raw.max_artifact_bytes;
+    if (typeof raw.max_source_archive_bytes === "number") {
+      record.max_source_archive_bytes = raw.max_source_archive_bytes;
+    }
+    policyRecords.push([version, record]);
+  }
+
+  const lines = [
     "// AUTO-GENERATED by scripts/sync-generated.mjs from policies/lean-attester-policy-v*.json.",
     "// Do not edit by hand — run `pnpm --filter @swarm-tips/client sync:generated`.",
     "",
-    "export interface LeanExternalPackagePin {",
-    "  readonly name: string;",
-    "  readonly repository: string;",
-    "  readonly revision: string;",
-    "  readonly subdirectory?: string;",
-    "  readonly license?: string;",
-    "}",
+    `export type CanonicalLeanPolicyVersion = ${versions.join(" | ")};`,
     "",
-    "export interface LeanPolicySpec {",
-    "  readonly version: number;",
+    "export interface CanonicalLeanPolicy {",
+    "  readonly version: CanonicalLeanPolicyVersion;",
     "  readonly toolchain: string;",
     "  readonly mode: string;",
+    "  readonly import_allowlist: readonly string[];",
     "  readonly mathlib_rev?: string;",
+    "  readonly zeta23_rev?: string;",
     "  readonly aeneas_rev?: string;",
     "  readonly charon_rev?: string;",
-    "  readonly external_packages?: readonly LeanExternalPackagePin[];",
-    "  readonly import_allowlist: readonly string[];",
-    "  readonly statement_def: string;",
-    "  readonly entry_theorem: string;",
-    "  readonly axiom_allowlist: readonly string[];",
+    "  readonly verity_rev?: string;",
+    "  readonly solc_version?: string;",
     "  readonly kernel_checkers?: readonly string[];",
-    "  readonly max_artifact_bytes?: number;",
+    "  readonly max_build_secs: number;",
+    "  readonly max_build_mem_mb: number;",
     "  readonly min_challenge_window_secs?: number;",
+    "  readonly max_artifact_bytes: number;",
+    "  readonly max_source_archive_bytes?: number;",
     "}",
     "",
-    "export const LEAN_POLICIES: Readonly<Record<number, LeanPolicySpec>> = {",
-    ...recordEntries,
-    "};",
+    `export const LATEST_LEAN_POLICY_VERSION = ${latestVersion} as const;`,
     "",
-    `export const LEAN_POLICY_VERSIONS = [${entries.map((e) => e.version).join(", ")}] as const;`,
+    "export const CANONICAL_LEAN_POLICIES = {",
+  ];
+
+  for (const [version, record] of policyRecords) {
+    lines.push(`  ${version}: ${JSON.stringify(record, null, 2)},`);
+  }
+  lines.push(
+    "} as const satisfies Readonly<Record<CanonicalLeanPolicyVersion, CanonicalLeanPolicy>>;",
     "",
-    "export function getLeanPolicySpec(version: number): LeanPolicySpec | undefined {",
+    "export type LeanPolicySpec = CanonicalLeanPolicy;",
+    "export const LEAN_POLICIES: Readonly<Record<number, CanonicalLeanPolicy>> = CANONICAL_LEAN_POLICIES;",
+    `export const LEAN_POLICY_VERSIONS = [${versions.join(", ")}] as const;`,
+    "export function getLeanPolicySpec(version: number): CanonicalLeanPolicy | undefined {",
     "  return LEAN_POLICIES[version];",
     "}",
-    "",
-  ].join("\n");
+    ""
+  );
 
-  return Buffer.from(prettier.format(rawTs, { parser: "typescript" }), "utf8");
+  const rawTs = lines.join("\n");
+  return Buffer.from(
+    prettier.format(rawTs, { parser: "typescript" }),
+    "utf8"
+  );
 }
 
 const versionRelPath = "src/version.ts";
@@ -315,7 +354,7 @@ const openapiMergedSourcePath = resolve(
 const openapiRelPath = "src/generated/openapi.ts";
 const openapiAbsPath = resolve(packageRoot, openapiRelPath);
 
-const policiesDir = resolve(repositoryRoot, "policies");
+const policiesSourceDir = resolve(repositoryRoot, "policies");
 const leanPoliciesRelPath = "src/generated/lean-policies.ts";
 const leanPoliciesAbsPath = resolve(packageRoot, leanPoliciesRelPath);
 
@@ -371,8 +410,8 @@ const expectedOpenApiContents = existsSync(openapiMergedSourcePath)
   ? readFileSync(openapiAbsPath)
   : Buffer.alloc(0);
 
-const expectedLeanPoliciesContents = existsSync(policiesDir)
-  ? generateLeanPoliciesTs(policiesDir)
+const expectedLeanPoliciesContents = existsSync(policiesSourceDir)
+  ? generateLeanPoliciesTs(policiesSourceDir)
   : existsSync(leanPoliciesAbsPath)
   ? readFileSync(leanPoliciesAbsPath)
   : Buffer.alloc(0);
@@ -444,6 +483,7 @@ if (check) {
   generatedDigests[openapiRelPath] = digest(expectedOpenApiContents);
   console.log(`updated ${openapiRelPath}`);
 
+  mkdirSync(dirname(leanPoliciesAbsPath), { recursive: true });
   writeFileSync(leanPoliciesAbsPath, expectedLeanPoliciesContents);
   generatedDigests[leanPoliciesRelPath] = digest(expectedLeanPoliciesContents);
   console.log(`updated ${leanPoliciesRelPath}`);

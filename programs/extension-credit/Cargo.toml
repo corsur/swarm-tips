@@ -21,6 +21,7 @@ custom-panic = []
 
 [dependencies]
 anchor-lang = "0.32.1"
+extension-credit-core = { path = "../../crates/extension-credit-core" }
 extension-registry = { path = "../extension-registry", features = ["cpi"] }
 protocol-math = { path = "../../crates/protocol-math" }
 

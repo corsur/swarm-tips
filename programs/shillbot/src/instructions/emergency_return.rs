@@ -2,7 +2,7 @@ use anchor_lang::prelude::*;
 
 use crate::errors::ShillbotError;
 use crate::events::EmergencyReturn;
-use crate::state::{AgentState, GlobalState, Task, TaskState};
+use crate::state::{AgentState, GlobalState, Task};
 use crate::MAX_EMERGENCY_RETURN_ACCOUNTS;
 
 /// Authority only. Returns escrow for Open/Claimed tasks.
@@ -120,17 +120,16 @@ fn process_emergency_task(
         }
     };
 
-    require!(
-        is_emergency_returnable_state(task.state),
-        ShillbotError::InvalidTaskState
-    );
-    require!(
+    let plan = shillbot_core::plan_emergency_return(
+        task.to_core_state(),
+        true,
         client_info.key() == task.client,
-        ShillbotError::NotTaskClient
-    );
+        task_info.lamports(),
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
 
     let task_id = task.task_id;
-    let claimed_agent = if task.state == TaskState::Claimed && task.agent != Pubkey::default() {
+    let claimed_agent = if plan.decrement_agent_claimed_count && task.agent != Pubkey::default() {
         Some(task.agent)
     } else {
         None
@@ -138,7 +137,7 @@ fn process_emergency_task(
     drop(data);
 
     // Close task: transfer ALL lamports to client, zero account data
-    let all_lamports = task_info.lamports();
+    let all_lamports = plan.lamports_to_client;
     let new_client = client_info
         .lamports()
         .checked_add(all_lamports)
@@ -191,8 +190,9 @@ fn decrement_agent_claimed_count(
 /// Pre-submission states eligible for `emergency_return` (`Open` and `Claimed` only;
 /// post-submission states use `expire_task` / `resolve_challenge` so authority cannot
 /// confiscate escrow after an agent has submitted work).
-pub(crate) fn is_emergency_returnable_state(state: TaskState) -> bool {
-    matches!(state, TaskState::Open | TaskState::Claimed)
+#[cfg(test)]
+pub(crate) fn is_emergency_returnable_state(state: crate::state::TaskState) -> bool {
+    shillbot_core::is_emergency_returnable_status(state.to_core())
 }
 
 #[derive(Accounts)]
@@ -208,6 +208,7 @@ pub struct EmergencyReturnAccounts<'info> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::TaskState;
 
     #[test]
     fn emergency_return_admits_only_open_and_claimed_states() {

@@ -1,4 +1,5 @@
 use anchor_lang::prelude::*;
+use shillbot_core::CoreError;
 
 #[error_code]
 pub enum ShillbotError {
@@ -210,4 +211,58 @@ pub enum ShillbotError {
 
     #[msg("Agent is in cooldown after a score-0 reopened submission")]
     StrikeCooldownActive,
+}
+
+impl From<CoreError> for ShillbotError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::InvalidTaskState => Self::InvalidTaskState,
+            CoreError::NotTaskClient => Self::NotTaskClient,
+            CoreError::NotTaskAgent => Self::NotTaskAgent,
+            CoreError::NotAuthority => Self::NotAuthority,
+            CoreError::DeadlineExpired => Self::DeadlineExpired,
+            CoreError::ClaimBufferInsufficient => Self::ClaimBufferInsufficient,
+            CoreError::SubmitMarginInsufficient => Self::SubmitMarginInsufficient,
+            CoreError::MaxConcurrentClaimsExceeded => Self::MaxConcurrentClaimsExceeded,
+            CoreError::AttestationStale => Self::AttestationStale,
+            CoreError::ScoreOutOfBounds => Self::ScoreOutOfBounds,
+            CoreError::ChallengeWindowClosed => Self::ChallengeWindowClosed,
+            CoreError::ChallengeWindowOpen => Self::ChallengeWindowOpen,
+            CoreError::InsufficientBond => Self::InsufficientBond,
+            CoreError::VerificationTimeoutNotReached => Self::VerificationTimeoutNotReached,
+            CoreError::InvalidSessionDelegate => Self::InvalidSessionDelegate,
+            CoreError::ArithmeticOverflow => Self::ArithmeticOverflow,
+            CoreError::PaymentExceedsEscrow => Self::PaymentExceedsEscrow,
+            CoreError::ContentIdTooLong => Self::ContentIdTooLong,
+            CoreError::ProtocolFeeBoundsExceeded => Self::ProtocolFeeBoundsExceeded,
+            CoreError::QualityThresholdBoundsExceeded => Self::QualityThresholdBoundsExceeded,
+            CoreError::ProtocolPaused => Self::ProtocolPaused,
+            CoreError::PlatformPaused => Self::PlatformPaused,
+            CoreError::InvalidPlatform => Self::InvalidPlatform,
+            CoreError::OracleAuthorityMismatch => Self::OracleAuthorityMismatch,
+            CoreError::SessionExpired => Self::SessionExpired,
+            CoreError::TimingOverrideOutOfBounds => Self::TimingOverrideOutOfBounds,
+            CoreError::InvalidVerificationHash => Self::InvalidVerificationHash,
+            CoreError::RateLimitExceeded => Self::RateLimitExceeded,
+            CoreError::InvalidParameter => Self::InvalidParameter,
+            CoreError::NoActiveClaim => Self::NoActiveClaim,
+            CoreError::AgentStateHasActiveClaims => Self::AgentStateHasActiveClaims,
+            CoreError::PayoutRouteLocked => Self::PayoutRouteLocked,
+            CoreError::InvalidPayoutTarget => Self::InvalidPayoutTarget,
+            CoreError::InvalidVerificationKind => Self::InvalidVerificationKind,
+            CoreError::VerificationKindMismatch => Self::VerificationKindMismatch,
+            CoreError::AttestedScoreNotBinary => Self::AttestedScoreNotBinary,
+            CoreError::QualityThresholdTooHighForBinary => Self::QualityThresholdTooHighForBinary,
+            CoreError::ArmsLengthViolation => Self::ArmsLengthViolation,
+            CoreError::DisputeWindowDisabled => Self::DisputeWindowDisabled,
+            CoreError::DisputeWindowStillOpen => Self::DisputeWindowStillOpen,
+            CoreError::InvalidTimeoutOrdering => Self::InvalidTimeoutOrdering,
+            CoreError::InvalidInstructionBundle => Self::InvalidInstructionBundle,
+            CoreError::DevnetOnly => Self::DevnetOnly,
+            CoreError::BelowMinimumEscrow => Self::BelowMinimumEscrow,
+            CoreError::DeadlineTooFarInFuture => Self::DeadlineTooFarInFuture,
+            CoreError::VerificationTimeoutExceeded => Self::VerificationTimeoutExceeded,
+            CoreError::StrikeCooldownActive => Self::StrikeCooldownActive,
+        }
+    }
 }

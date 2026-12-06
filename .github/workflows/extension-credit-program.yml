@@ -6,6 +6,7 @@ on:
     paths:
       - 'programs/extension-credit/**'
       - 'crates/protocol-math/**'
+      - 'crates/extension-credit-core/**'
       - 'tests/extension-credit.ts'
       - 'tsconfig.json'
       - 'package.json'
@@ -15,6 +16,7 @@ on:
     paths:
       - 'programs/extension-credit/**'
       - 'crates/protocol-math/**'
+      - 'crates/extension-credit-core/**'
       - 'tests/extension-credit.ts'
       - 'tsconfig.json'
       - 'package.json'
@@ -63,6 +65,7 @@ jobs:
             program:
               - 'programs/extension-credit/**'
               - 'crates/protocol-math/**'
+              - 'crates/extension-credit-core/**'
 
   test:
     runs-on: ubuntu-latest
@@ -90,8 +93,8 @@ jobs:
           cache: 'pnpm'
 
       - run: pnpm install --frozen-lockfile
-      - run: cargo fmt -p extension-credit -- --check
-      - run: cargo clippy -p extension-credit --all-targets -- -D warnings
+      - run: cargo fmt -p extension-credit -p extension-credit-core -- --check
+      - run: cargo clippy -p extension-credit -p extension-credit-core --all-targets -- -D warnings
 
       - name: Generate throwaway keypair for local validator
         run: |
@@ -100,8 +103,12 @@ jobs:
 
       - name: Build programs
         run: |
-          anchor build -p extension-registry
-          anchor build -p extension-credit
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Start local validator
         run: |
@@ -164,7 +171,10 @@ jobs:
           chmod 600 ~/.config/solana/id.json target/deploy/extension_credit-keypair.json
 
       - name: Build program
-        run: anchor build -p extension-credit
+        run: |
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Extend programdata if the new build is larger
         run: bash scripts/ensure-programdata-len.sh Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh target/deploy/extension_credit.so https://api.devnet.solana.com
@@ -245,7 +255,10 @@ jobs:
           chmod 600 ~/.config/solana/id.json target/deploy/extension_credit-keypair.json
 
       - name: Build program
-        run: anchor build -p extension-credit
+        run: |
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Read premium mainnet RPC
         run: |

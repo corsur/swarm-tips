@@ -31,25 +31,13 @@ pub fn approve_task(ctx: Context<ApproveTask>) -> Result<()> {
     let task = &ctx.accounts.task;
     let client = &ctx.accounts.client;
 
-    // Checks: state must be Submitted
-    require!(
-        task.state == TaskState::Submitted,
-        ShillbotError::InvalidTaskState
-    );
-
-    // Checks (D1, 2026-05-07): only valid when this task requires
-    // approval. Tasks created with requires_approval=false proceed
-    // directly from Submitted to oracle verification (no client
-    // approval gate); calling approve_task on them is meaningless
-    // and we reject loudly to surface programming errors in callers.
-    require!(task.requires_approval == 1, ShillbotError::InvalidTaskState);
-
-    // Checks: caller must be the task's original client
-    require!(task.client == client.key(), ShillbotError::NotTaskClient);
+    // Checks + state transition plan via `shillbot-core`.
+    let next = shillbot_core::plan_approve(task.to_core_state(), task.client == client.key())
+        .map_err(|err| error!(ShillbotError::from(err)))?;
 
     // Effects: transition Submitted -> Approved
     let task = &mut ctx.accounts.task;
-    task.state = TaskState::Approved;
+    task.state = TaskState::from_core(next.status)?;
 
     // Interactions: emit event for off-chain consumers (orchestrator,
     // indexers, frontend dashboards)

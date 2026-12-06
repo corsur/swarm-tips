@@ -6,14 +6,28 @@ on:
     paths:
       - 'crates/protocol-math/**'
       - 'crates/chain-core/**'
+      - 'crates/shillbot-core/**'
+      - 'crates/extension-credit-core/**'
+      - 'crates/xchain-core/**'
+      - 'programs/shillbot/**'
+      - 'programs/extension-credit/**'
+      - 'programs/coordination-game/**'
       - 'crates/xtask/src/extract_aeneas.rs'
+      - 'crates/xtask/src/main.rs'
       - 'proofs/SoftwareFV/**'
       - '.github/workflows/rust-aeneas-extract.yml'
   pull_request:
     paths:
       - 'crates/protocol-math/**'
       - 'crates/chain-core/**'
+      - 'crates/shillbot-core/**'
+      - 'crates/extension-credit-core/**'
+      - 'crates/xchain-core/**'
+      - 'programs/shillbot/**'
+      - 'programs/extension-credit/**'
+      - 'programs/coordination-game/**'
       - 'crates/xtask/src/extract_aeneas.rs'
+      - 'crates/xtask/src/main.rs'
       - 'proofs/SoftwareFV/**'
       - '.github/workflows/rust-aeneas-extract.yml'
   workflow_dispatch:
@@ -60,9 +74,10 @@ jobs:
             ~/.cache/charon
           key: swarm-aeneas-${{ runner.os }}-${{ runner.arch }}-${{ env.AENEAS_RELEASE_TAG }}-${{ env.CHARON_RUST_TOOLCHAIN }}
 
-      - name: Verify deterministic zero-axiom Charon + Aeneas extraction
+      - name: Verify deterministic zero-axiom Charon + Aeneas extraction and core wiring
         run: |
           cargo run --locked -p xtask -- extract-aeneas --check
+          cargo run --locked -p xtask -- check-core-wiring
           cargo test --locked -p xtask -- extract_aeneas
 
       - name: Assert Cargo.lock and extracted Lean files remained clean

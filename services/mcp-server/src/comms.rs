@@ -25,9 +25,10 @@ use swarm_comms::{
     validate_safetensors_prefix_with_options, validate_seat_alias, validate_sha256_hex,
     validate_shape, BlobError, BlobStream, CommsModality, CommsPayload, HubDeliveryStats, HubFrame,
     LatentAcceptPolicy, LatentBlobStorage, LatentCapabilitiesDoc, LatentCodecSpec,
-    LatentPacketEnvelope, LatentTransport, MemberRole, PublicLatentPeerView, RealtimeHub,
-    RoomAccessGate, RoomKind, RoomMember, RoomMessage, RoomPolicy, MAX_LATENT_PACKET_BYTES,
-    MAX_ROOM_MEMBERS, MIN_LATENT_PACKET_BYTES, SAFETENSORS_HEADER_MAX_BYTES,
+    LatentPacketEnvelope, LatentProvenance, LatentTransport, MemberRole, PublicLatentPeerView,
+    RealtimeHub, RoomAccessGate, RoomKind, RoomMember, RoomMessage, RoomPolicy,
+    MAX_LATENT_PACKET_BYTES, MAX_ROOM_MEMBERS, MIN_LATENT_PACKET_BYTES,
+    SAFETENSORS_HEADER_MAX_BYTES,
 };
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -935,6 +936,13 @@ impl CommsService {
             )
             .await?;
 
+        let strict_latent_room = auth.room_kind == RoomKind::Game || auth.latent_only;
+        if strict_latent_room && req.exact_refs.is_some() {
+            return Err(CommsError::BadRequest(
+                "exact_refs is forbidden in game and latent-only rooms".into(),
+            ));
+        }
+
         let now = Utc::now();
         let (packet_id, blob_path, peer_direct_uri, expires_at) = match req.transport {
             LatentTransport::GcsEphemeral => {
@@ -1004,7 +1012,7 @@ impl CommsService {
                         inspected.sha256_hex, record.tensor_sha256
                     )));
                 }
-                let allow_metadata = auth.room_kind != RoomKind::Game;
+                let allow_metadata = !strict_latent_room;
                 let _header_info = validate_safetensors_prefix_with_options(
                     &inspected.prefix,
                     record.byte_len,
@@ -1051,6 +1059,7 @@ impl CommsService {
             peer_direct_uri,
             expires_at,
             exact_refs: req.exact_refs,
+            provenance: LatentProvenance::SelfReportedUnverified,
             untrusted_data: true,
         };
         envelope.validate()?;
@@ -1408,10 +1417,10 @@ impl CommsService {
             }
         };
         let room_kind = validate_room_id(&room_id)?;
-        let recipients = match room_kind {
+        let (recipients, latent_only) = match room_kind {
             RoomKind::Dm => {
                 let (a, b) = parse_dm_room_members(&room_id)?;
-                if from_caip10 == a {
+                let rec = if from_caip10 == a {
                     vec![b]
                 } else if from_caip10 == b {
                     vec![a]
@@ -1419,7 +1428,8 @@ impl CommsService {
                     return Err(CommsError::Forbidden(
                         "sender is not a member of this dm room".into(),
                     ));
-                }
+                };
+                (rec, false)
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
                 let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
@@ -1438,7 +1448,9 @@ impl CommsService {
                         "room policy disables peer_direct transport".into(),
                     ));
                 }
-                resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?
+                let is_latent_only = !room.policy.allows_modality(CommsModality::Text);
+                let rec = resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?;
+                (rec, is_latent_only)
             }
         };
 
@@ -1523,6 +1535,7 @@ impl CommsService {
             room_kind,
             recipients,
             allow_private_lan,
+            latent_only,
         })
     }
 
@@ -2381,6 +2394,7 @@ struct AuthorizedLatentTargets {
     room_kind: RoomKind,
     recipients: Vec<String>,
     allow_private_lan: bool,
+    latent_only: bool,
 }
 
 enum BlobDownloadDeny {
@@ -3531,5 +3545,234 @@ mod tests {
             crate::resolve_latent_packets_bucket(None, Some("test-project"), false),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn latent_only_room_forbids_exact_refs_and_metadata_and_stamps_provenance() {
+        let gcs = MockServer::start().await;
+        let storage = Arc::new(GcsLatentBlobStorage::with_override(
+            reqwest::Client::new(),
+            "test-latent".into(),
+            gcs.uri(),
+            "tok".into(),
+        ));
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, storage);
+
+        let coord = sol_caip(41);
+        let worker = sol_caip(42);
+        for w in [&coord, &worker] {
+            svc.set_latent_capabilities(
+                w,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                    codecs: vec![platos_codec()],
+                    transports: vec![LatentTransport::GcsEphemeral],
+                    allowed_peers: vec![],
+                    peer_direct_endpoint: None,
+                    max_packet_bytes: Some(MAX_LATENT_PACKET_BYTES),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let room = svc
+            .create_swarm_room(
+                &coord,
+                CreateRoomRequest {
+                    room_slug: Some("strict-latent-only".into()),
+                    members: vec![RoomMember {
+                        wallet: worker.clone(),
+                        seat_alias: Some("worker_0".into()),
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::LatentPacket]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+
+        // 1. Blob with safetensors __metadata__ must be rejected in a --latent-only room.
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("leak".to_string(), "secret".to_string());
+        let raw_payload = vec![0u8; 512];
+        let meta_blob =
+            build_safetensors_bytes("bf16", &[2, 2, 2, 4, 8], &raw_payload, Some(meta)).unwrap();
+        let meta_sha = hex::encode(Sha256::digest(&meta_blob));
+
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/test-latent/o"))
+            .and(query_param("uploadType", "resumable"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Location", format!("{}/upload-session/meta", gcs.uri())),
+            )
+            .mount(&gcs)
+            .await;
+
+        let init_meta = svc
+            .init_latent_upload(
+                &worker,
+                SenderTier::Reputable,
+                InitLatentUploadRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("phi3".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: meta_sha.clone(),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: meta_blob.len() as u64,
+                },
+            )
+            .await
+            .unwrap();
+
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/storage/v1/b/test-latent/o/{}",
+                urlencoding::encode(&init_meta.object_name)
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(meta_blob.clone()))
+            .mount(&gcs)
+            .await;
+
+        // First: non-empty exact_refs rejected before even inspecting GCS.
+        let refs_err = svc
+            .send_latent_message(
+                &worker,
+                SenderTier::Reputable,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    transport: LatentTransport::GcsEphemeral,
+                    packet_id: Some(init_meta.packet_id.clone()),
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("phi3".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: meta_sha.clone(),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: meta_blob.len() as u64,
+                    rope_offset: 0,
+                    peer_direct_uri: None,
+                    exact_refs: Some(serde_json::json!({"leak": "plaintext"})),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refs_err, CommsError::BadRequest(ref m) if m.contains("exact_refs")));
+
+        // Second: exact_refs=None, but safetensors __metadata__ present -> rejected.
+        let meta_err = svc
+            .send_latent_message(
+                &worker,
+                SenderTier::Reputable,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    transport: LatentTransport::GcsEphemeral,
+                    packet_id: Some(init_meta.packet_id.clone()),
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("phi3".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: meta_sha,
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: meta_blob.len() as u64,
+                    rope_offset: 0,
+                    peer_direct_uri: None,
+                    exact_refs: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(meta_err, CommsError::BadRequest(_)));
+
+        // Third: clean blob (no __metadata__, no exact_refs) succeeds and stamps SelfReportedUnverified.
+        let clean_blob =
+            build_safetensors_bytes("bf16", &[2, 2, 2, 4, 8], &raw_payload, None).unwrap();
+        let clean_sha = hex::encode(Sha256::digest(&clean_blob));
+        let init_clean = svc
+            .init_latent_upload(
+                &worker,
+                SenderTier::Reputable,
+                InitLatentUploadRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("phi3".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: clean_sha.clone(),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: clean_blob.len() as u64,
+                },
+            )
+            .await
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/storage/v1/b/test-latent/o/{}",
+                urlencoding::encode(&init_clean.object_name)
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(clean_blob.clone()))
+            .mount(&gcs)
+            .await;
+
+        let receipt = svc
+            .send_latent_message(
+                &worker,
+                SenderTier::Reputable,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    transport: LatentTransport::GcsEphemeral,
+                    packet_id: Some(init_clean.packet_id),
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("phi3".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: clean_sha,
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: clean_blob.len() as u64,
+                    rope_offset: 0,
+                    peer_direct_uri: None,
+                    exact_refs: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.modality, CommsModality::LatentPacket);
+
+        let msgs = svc
+            .list_room_messages(&coord, &room.room_id, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0].payload {
+            CommsPayload::LatentPacket(env) => {
+                assert_eq!(env.provenance, LatentProvenance::SelfReportedUnverified);
+                assert!(env.exact_refs.is_none());
+            }
+            other => panic!("expected LatentPacket, got {other:?}"),
+        }
     }
 }

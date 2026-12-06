@@ -2,7 +2,7 @@ use anchor_lang::prelude::*;
 
 use crate::errors::ShillbotError;
 use crate::events::TaskExpired;
-use crate::state::{AgentState, GlobalState, Task, TaskState};
+use crate::state::{AgentState, GlobalState, Task};
 
 /// Permissionless crank: anyone can call after deadline (Open/Claimed) or
 /// T+verification_timeout verification timeout (Submitted). Returns escrow to client.
@@ -16,15 +16,20 @@ pub fn expire_task(ctx: Context<ExpireTask>) -> Result<()> {
     let global = &ctx.accounts.global_state;
     let state_at_expiry = task.state;
 
-    // Checks
-    validate_expiry_eligibility(task, global, state_at_expiry, clock.unix_timestamp)?;
+    // Checks + refund plan via `shillbot-core`.
+    let plan = shillbot_core::plan_expire(
+        task.to_core_state(),
+        global.to_core_params(),
+        clock.unix_timestamp,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
 
     // Effects: if task was Claimed, decrement the agent's claim count.
-    if state_at_expiry == TaskState::Claimed {
+    if plan.decrement_agent_claimed_count {
         decrement_agent_claim_count(ctx.remaining_accounts, ctx.program_id, &task.agent)?;
     }
 
-    let escrow = task.escrow_lamports;
+    let escrow = plan.escrow_to_client;
     let task_id = task.task_id;
     let platform = task.platform;
     // No state change to commit — the account is about to be closed.
@@ -42,42 +47,6 @@ pub fn expire_task(ctx: Context<ExpireTask>) -> Result<()> {
         platform,
     });
 
-    Ok(())
-}
-
-/// Verify that the task is in a state that allows expiry, and that enough
-/// time has elapsed for the relevant deadline.
-fn validate_expiry_eligibility(
-    task: &Task,
-    global: &GlobalState,
-    state_at_expiry: TaskState,
-    now: i64,
-) -> Result<()> {
-    match state_at_expiry {
-        TaskState::Open | TaskState::Claimed => {
-            require!(now > task.deadline, ShillbotError::DeadlineExpired);
-        }
-        TaskState::Submitted | TaskState::Approved => {
-            // Phase 3 blocker #3a: Approved is a new state inserted between
-            // Submitted and Verified. The verification timeout is measured
-            // from `submitted_at` for both — client approval does not reset
-            // the clock.
-            let verification_timeout = if task.verification_timeout_override > 0 {
-                i64::from(task.verification_timeout_override)
-            } else {
-                global.verification_timeout_seconds
-            };
-            let verification_deadline = task
-                .submitted_at
-                .checked_add(verification_timeout)
-                .ok_or(ShillbotError::ArithmeticOverflow)?;
-            require!(
-                now > verification_deadline,
-                ShillbotError::VerificationTimeoutNotReached
-            );
-        }
-        _ => return Err(error!(ShillbotError::InvalidTaskState)),
-    }
     Ok(())
 }
 

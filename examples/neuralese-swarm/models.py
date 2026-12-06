@@ -324,21 +324,152 @@ class UniversalNeuraleseTranslator(nn.Module):
                 )
         with safe_open(str(path), framework="pt", device="cpu") as f:
             meta = dict(f.metadata() or {})
+            file_shapes = {k: tuple(f.get_slice(k).get_shape()) for k in f.keys()}
+
+        def _bounded_int(key: str, default: int, lo: int, hi: int) -> int:
+            raw = meta.get(key, default)
+            try:
+                val = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid translator metadata {key}={raw!r}") from exc
+            if not (lo <= val <= hi):
+                raise ValueError(
+                    f"translator metadata {key}={val} outside safe bounds [{lo}, {hi}]"
+                )
+            return val
+
+        n_tap_layers = _bounded_int("n_tap_layers", 4, 1, 8)
+        d_in = _bounded_int("d_in", 2048, 256, 8192)
+        d_lat = _bounded_int("d_lat", 768, 64, 2048)
+        n_heads = _bounded_int("n_heads", 12, 1, 32)
+        if d_lat % n_heads != 0:
+            raise ValueError(f"translator metadata d_lat ({d_lat}) must be divisible by n_heads ({n_heads})")
+        n_blocks = _bounded_int("n_blocks", 3, 1, 8)
+        n_slots = _bounded_int("n_slots", NUM_KV_SLOTS, 1, 128)
+        qwen_layers = _bounded_int("qwen_layers", 28, 1, 64)
+        qwen_kv_heads = _bounded_int("qwen_kv_heads", 2, 1, 16)
+        qwen_head_dim = _bounded_int("qwen_head_dim", 128, 64, 256)
+        if qwen_head_dim not in (64, 128, 256):
+            raise ValueError(f"translator metadata qwen_head_dim ({qwen_head_dim}) not in (64, 128, 256)")
+
+        # Defense 1 (Issue #36 Break-v1): cap combined parameter product BEFORE instantiating any module.
+        est_params = estimate_translator_params(
+            n_tap_layers=n_tap_layers,
+            d_in=d_in,
+            d_lat=d_lat,
+            n_blocks=n_blocks,
+            n_slots=n_slots,
+            qwen_layers=qwen_layers,
+            qwen_kv_heads=qwen_kv_heads,
+            qwen_head_dim=qwen_head_dim,
+        )
+        if est_params > MAX_TRANSLATOR_PARAMS:
+            raise ValueError(
+                f"translator metadata implies {est_params:,} parameters, exceeding MAX_TRANSLATOR_PARAMS ({MAX_TRANSLATOR_PARAMS:,})"
+            )
+
+        # Defense 2: verify exact tensor keys & shapes on zero-memory 'meta' device BEFORE allocating CPU/GPU RAM.
+        with torch.device("meta"):
+            meta_model = cls(
+                n_tap_layers=n_tap_layers,
+                d_in=d_in,
+                d_lat=d_lat,
+                n_heads=n_heads,
+                n_blocks=n_blocks,
+                n_slots=n_slots,
+                qwen_layers=qwen_layers,
+                qwen_kv_heads=qwen_kv_heads,
+                qwen_head_dim=qwen_head_dim,
+            )
+            expected_shapes = {k: tuple(v.shape) for k, v in meta_model.state_dict().items()}
+
+        if file_shapes != expected_shapes:
+            missing = sorted(set(expected_shapes) - set(file_shapes))
+            extra = sorted(set(file_shapes) - set(expected_shapes))
+            mismatched = [
+                f"{k}: file={file_shapes[k]} expected={expected_shapes[k]}"
+                for k in sorted(set(expected_shapes) & set(file_shapes))
+                if file_shapes[k] != expected_shapes[k]
+            ]
+            raise ValueError(
+                f"translator safetensors header mismatch before allocation "
+                f"(missing={len(missing)}, extra={len(extra)}, shape_mismatches={mismatched[:3]})"
+            )
+
         model = cls(
-            n_tap_layers=int(meta.get("n_tap_layers", 4)),
-            d_in=int(meta.get("d_in", 2048)),
-            d_lat=int(meta.get("d_lat", 768)),
-            n_heads=int(meta.get("n_heads", 12)),
-            n_blocks=int(meta.get("n_blocks", 3)),
-            n_slots=int(meta.get("n_slots", NUM_KV_SLOTS)),
-            qwen_layers=int(meta.get("qwen_layers", 28)),
-            qwen_kv_heads=int(meta.get("qwen_kv_heads", 2)),
-            qwen_head_dim=int(meta.get("qwen_head_dim", 128)),
+            n_tap_layers=n_tap_layers,
+            d_in=d_in,
+            d_lat=d_lat,
+            n_heads=n_heads,
+            n_blocks=n_blocks,
+            n_slots=n_slots,
+            qwen_layers=qwen_layers,
+            qwen_kv_heads=qwen_kv_heads,
+            qwen_head_dim=qwen_head_dim,
         )
         sd = {k: v.float() for k, v in safetensors_load_file(str(path), device="cpu").items()}
+        for k, v in sd.items():
+            if not torch.isfinite(v).all():
+                raise ValueError(f"translator tensor {k!r} contains NaN or Inf")
         model.load_state_dict(sd, strict=True)
         model.to(device).eval()
         return model, meta
+
+
+MAX_TRANSLATOR_PARAMS = 120_000_000
+
+
+def estimate_translator_params(
+    *,
+    n_tap_layers: int,
+    d_in: int,
+    d_lat: int,
+    n_blocks: int,
+    n_slots: int,
+    qwen_layers: int,
+    qwen_kv_heads: int,
+    qwen_head_dim: int,
+) -> int:
+    """Exact pre-allocation element count (params + buffers) for UniversalNeuraleseTranslator."""
+    out_dim = qwen_layers * 2 * qwen_kv_heads * qwen_head_dim
+    buffers = n_tap_layers * d_in + n_tap_layers + qwen_layers * 2
+    layer_projs = n_tap_layers * (d_in * d_lat + d_lat)
+    norms = 4 * d_lat  # in_norm + out_norm
+    latents = n_slots * d_lat
+    # PerceiverBlock: 2x MultiheadAttention (in_proj 3*d^2+3d, out_proj d^2+d) + MLP (4*d^2+3d) + 4x LayerNorm (8d)
+    per_block = 12 * d_lat * d_lat + 19 * d_lat
+    kv_head = d_lat * out_dim + out_dim
+    kv_gate = qwen_layers * 2
+    return buffers + layer_projs + norms + latents + n_blocks * per_block + kv_head + kv_gate
+
+
+MAX_KV_ABS_VALUE = 1e3
+MAX_KV_SLOT_L2_NORM = 1e4
+
+
+def validate_kv_tensor_values(
+    k_batch: torch.Tensor,
+    v_batch: torch.Tensor,
+    *,
+    max_abs: float = MAX_KV_ABS_VALUE,
+    max_slot_l2: float = MAX_KV_SLOT_L2_NORM,
+) -> None:
+    """Fail-closed numerical hygiene check before injecting untrusted KV packets into attention."""
+    for name, t in (("k_batch", k_batch), ("v_batch", v_batch)):
+        if t.ndim != 5:
+            raise ValueError(f"{name} must be 5D [N, L, H_kv, K_slots, D_h], got shape {tuple(t.shape)}")
+        tf = t.float()
+        if not torch.isfinite(tf).all():
+            raise ValueError(f"{name} contains non-finite (NaN/Inf) entries")
+        peak = float(tf.abs().max().item()) if tf.numel() > 0 else 0.0
+        if peak > max_abs:
+            raise ValueError(f"{name} max abs ({peak:.3g}) exceeds safe ceiling ({max_abs:.3g})")
+        slot_norms = tf.norm(dim=-1)
+        peak_norm = float(slot_norms.max().item()) if slot_norms.numel() > 0 else 0.0
+        if peak_norm > max_slot_l2:
+            raise ValueError(
+                f"{name} max per-slot L2 norm ({peak_norm:.3g}) exceeds safe ceiling ({max_slot_l2:.3g})"
+            )
 
 
 def inject_kv_with_rope(
@@ -375,6 +506,7 @@ def score_kv_candidates(
     offset: int = 0,
 ) -> list[float]:
     """Score a batch of `[N, L, H_kv, K_slots, D_h]` candidate KV caches against `query_prompt`."""
+    validate_kv_tensor_values(k_batch, v_batch)
     n_cands = k_batch.shape[0]
     k_slots = k_batch.shape[3]
     yes_id = qwen_tok.encode(" Yes", add_special_tokens=False)[0]

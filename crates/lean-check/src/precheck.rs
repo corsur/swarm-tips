@@ -446,7 +446,7 @@ pub fn extract_statement_preamble(statement_lean: &str) -> Result<String, String
     let preamble = raw_lines[..idx].join("\n");
     Ok(preamble.trim_end().to_string())
 }
-/// Resolve `(CheckMode, import_allowlist)` for a numeric `lean_policy` version (`1..=7`).
+/// Resolve `(CheckMode, import_allowlist)` for a numeric `lean_policy` version (`1..=8`).
 pub fn policy_mode_and_imports(lean_policy: u32) -> Result<(CheckMode, Vec<String>), String> {
     match lean_policy {
         1 => Ok((CheckMode::SelfContained, Vec::new())),
@@ -472,11 +472,24 @@ pub fn policy_mode_and_imports(lean_policy: u32) -> Result<(CheckMode, Vec<Strin
             CheckMode::ExportKernel,
             vec!["Aeneas".to_string(), "Mathlib".to_string()],
         )),
+        8 => Ok((
+            CheckMode::ExportKernel,
+            vec![
+                "Verity".to_string(),
+                "Compiler.CompilationModel".to_string(),
+                "Compiler.SolidityImport.EntryPointInvariants".to_string(),
+                "Compiler.SolidityImport.Transactions".to_string(),
+                "Compiler.SolidityImport.Access".to_string(),
+                "Compiler.SolidityImport.Coverage".to_string(),
+                "Compiler.SolidityImport.Report".to_string(),
+                "Mathlib".to_string(),
+            ],
+        )),
         other => Err(format!("unknown lean_policy version {other}")),
     }
 }
 
-/// Validate a campaign `statement_lean` source against `lean_policy` (`1..=7`).
+/// Validate a campaign `statement_lean` source against `lean_policy` (`1..=8`).
 /// Runs synchronously during `create_campaign` before any funds are locked on-chain.
 pub fn check_statement_source(statement: &str, lean_policy: u32) -> Result<(), String> {
     let (mode, import_allowlist) = policy_mode_and_imports(lean_policy)?;
@@ -517,7 +530,7 @@ pub fn check_statement_source(statement: &str, lean_policy: u32) -> Result<(), S
     }
 }
 
-/// Validate a solver `proof_src` against `statement` and `lean_policy` (`1..=6`).
+/// Validate a solver `proof_src` against `statement` and `lean_policy` (`1..=8`).
 /// Pure, deterministic, zero-process check used by `preflight` and `submit`.
 pub fn check_proof_source(
     statement: &str,

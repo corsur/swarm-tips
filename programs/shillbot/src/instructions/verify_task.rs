@@ -24,18 +24,21 @@ pub fn verify_task(
     let clock = Clock::get()?;
     let task = &ctx.accounts.task;
     let global = &ctx.accounts.global_state;
-    // Checks
-    require!(!global.paused, ShillbotError::ProtocolPaused);
-    validate_verify_inputs(task, composite_score, verification_hash)?;
-    validate_devnet_gate(task, global)?;
-    validate_attestation_staleness(task, global, clock.unix_timestamp)?;
-    require!(
+    // Checks + reopen/payout/state plan via `shillbot-core`.
+    let oracle_authorized_and_signed =
         is_authorized_oracle_account(global, &ctx.accounts.switchboard_feed)
-            && ctx.accounts.switchboard_feed.is_signer,
-        ShillbotError::OracleAuthorityMismatch
-    );
+            && ctx.accounts.switchboard_feed.is_signer;
+    let plan = shillbot_core::plan_verify_oracle(
+        task.to_core_state(),
+        global.to_core_params(),
+        composite_score,
+        verification_hash != [0u8; 32],
+        oracle_authorized_and_signed,
+        clock.unix_timestamp,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
 
-    if should_reopen_onchain_action(task, composite_score, clock.unix_timestamp) {
+    if plan.reopened {
         let prev_agent = ctx.accounts.task.agent;
         // Effects: reset per-submission state and reopen task in-place
         reopen_task_in_place(&mut ctx.accounts.task);
@@ -48,18 +51,13 @@ pub fn verify_task(
         return Ok(());
     }
 
-    // Effects: payment+fee pinned at verification time so finalize/resolve
-    // use the fee that was in effect now, not the current GlobalState fee.
+    // Cross-check payment + fee via `scoring::compute_payment` (`protocol-math` parity).
     let (payment_amount, fee_amount) = compute_payment_amounts(task, global, composite_score)?;
-    commit_verify_state(
-        &mut ctx.accounts.task,
-        global,
-        composite_score,
-        verification_hash,
-        payment_amount,
-        fee_amount,
-        clock.unix_timestamp,
-    )?;
+    require!(
+        payment_amount == plan.payment_amount && fee_amount == plan.fee_amount,
+        ShillbotError::ArithmeticOverflow
+    );
+    commit_verify_plan(&mut ctx.accounts.task, verification_hash, plan)?;
     // Interactions: none
     emit!(TaskVerified {
         task_id: ctx.accounts.task.task_id,
@@ -75,6 +73,7 @@ pub fn verify_task(
 /// devnet (`GlobalState.devnet_enabled`), matching `create_task.rs`. Standard
 /// `platform < 10` (`verification_kind == 0`) social/referral/website/gameplay
 /// tasks use oracle-co-signed `verify_task` on both devnet and mainnet.
+#[cfg(test)]
 pub(crate) fn validate_devnet_gate(task: &Task, global: &GlobalState) -> Result<()> {
     if task.platform == shared::PlatformType::OnChainAction.discriminant() {
         require!(global.devnet_enabled, ShillbotError::DevnetOnly);
@@ -83,6 +82,7 @@ pub(crate) fn validate_devnet_gate(task: &Task, global: &GlobalState) -> Result<
 }
 
 /// Pure check phase — required state, score bounds, non-zero hash.
+#[cfg(test)]
 fn validate_verify_inputs(
     task: &Task,
     composite_score: u64,
@@ -123,12 +123,9 @@ fn validate_verify_inputs(
 /// Returns `true` when an `OnChainAction` or unapproved (`requires_approval == 0`)
 /// `LeanProof` submission scored `0` and still has enough time before `deadline`
 /// (`now + claim_buffer < deadline`) for another agent to settle a valid proof.
+#[cfg(test)]
 pub(crate) fn should_reopen_onchain_action(task: &Task, composite_score: u64, now: i64) -> bool {
-    (task.platform == shared::PlatformType::OnChainAction.discriminant()
-        || (task.platform == shared::PlatformType::LeanProof.discriminant()
-            && task.requires_approval == 0))
-        && composite_score == 0
-        && now.saturating_add(task.claim_buffer) < task.deadline
+    shillbot_core::should_reopen_on_zero_score(task.to_core_state(), composite_score, now)
 }
 
 /// Reset all per-claimant/per-submission fields on `Task` back to `TaskState::Open`
@@ -152,29 +149,21 @@ pub(crate) fn reopen_task_in_place(task: &mut Task) {
 /// transition. Resolves the per-task `challenge_window` override.
 /// Shared with `verify_task_attested` so both verify entries pin
 /// payment/fee and arm the challenge window identically.
-pub(crate) fn commit_verify_state(
+/// Pure effect phase — commit `shillbot-core` `VerifyPlan` fields and the Verified
+/// transition. Shared with `verify_task_attested` so both verify entries pin
+/// payment/fee and arm the challenge window identically.
+pub(crate) fn commit_verify_plan(
     task: &mut Task,
-    global: &GlobalState,
-    composite_score: u64,
     verification_hash: [u8; 32],
-    payment_amount: u64,
-    fee_amount: u64,
-    now: i64,
+    plan: shillbot_core::VerifyPlan,
 ) -> Result<()> {
-    task.composite_score = composite_score;
-    task.payment_amount = payment_amount;
-    task.fee_amount = fee_amount;
-    task.verified_at = now;
+    task.composite_score = plan.next_task.composite_score;
+    task.payment_amount = plan.payment_amount;
+    task.fee_amount = plan.fee_amount;
+    task.verified_at = plan.next_task.verified_at;
     task.verification_hash = verification_hash;
-    let challenge_window = if task.challenge_window_override > 0 {
-        i64::from(task.challenge_window_override)
-    } else {
-        global.challenge_window_seconds
-    };
-    task.challenge_deadline = now
-        .checked_add(challenge_window)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    task.state = TaskState::Verified;
+    task.challenge_deadline = plan.next_task.challenge_deadline;
+    task.state = TaskState::from_core(plan.next_task.status)?;
     Ok(())
 }
 
@@ -202,37 +191,6 @@ fn compute_payment_amounts(
         task.escrow_lamports,
         global.protocol_fee_bps,
     )
-}
-
-/// Validate that the current timestamp falls within the acceptable staleness window
-/// starting at the expected attestation time (`submitted_at + attestation_delay`)
-/// through `expected_attestation_time + staleness_window_seconds`.
-///
-/// Uses per-task override if nonzero, else global default for attestation delay.
-fn validate_attestation_staleness(task: &Task, global: &GlobalState, now: i64) -> Result<()> {
-    let attestation_delay = if task.attestation_delay_override > 0 {
-        i64::from(task.attestation_delay_override)
-    } else {
-        global.attestation_delay_seconds
-    };
-    let expected_attestation_time = task
-        .submitted_at
-        .checked_add(attestation_delay)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let earliest = expected_attestation_time;
-    let latest = expected_attestation_time
-        .checked_add(global.staleness_window_seconds)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-
-    // Precondition: window bounds are coherent
-    require!(earliest <= latest, ShillbotError::ArithmeticOverflow);
-
-    require!(
-        now >= earliest && now <= latest,
-        ShillbotError::AttestationStale
-    );
-
-    Ok(())
 }
 
 #[derive(Accounts)]

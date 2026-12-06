@@ -286,6 +286,47 @@ fn p0_02_stage_b_enforces_exact_guard_kernel_type_thm_kind_empty_level_params_an
         "{err_disproof_on_pos}"
     );
 
+    // Auto-polarity mode accepts disproofs ONLY when `allows_disproof == true` (bidirectional)
+    // and accepts positive proofs regardless of `allows_disproof`:
+    let valid_pos = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let auto_bidir_disproof = inspect_lean4export_auto_polarity(valid_disproof, &allow, true)
+        .expect("bidirectional auto-polarity must accept disproof");
+    assert!(auto_bidir_disproof.guard_is_disproof);
+
+    let auto_bidir_pos = inspect_lean4export_auto_polarity(valid_pos, &allow, true)
+        .expect("bidirectional auto-polarity must accept positive proof");
+    assert!(!auto_bidir_pos.guard_is_disproof);
+
+    let auto_pos_only_pos = inspect_lean4export_auto_polarity(valid_pos, &allow, false)
+        .expect("prove-true auto-polarity must accept positive proof");
+    assert!(!auto_pos_only_pos.guard_is_disproof);
+
+    let auto_pos_only_disproof = inspect_lean4export_auto_polarity(valid_disproof, &allow, false)
+        .expect_err("prove-true auto-polarity MUST reject disproof");
+    assert!(
+        auto_pos_only_disproof.contains("polarity mismatch")
+            && auto_pos_only_disproof.contains("swarm:polarity=bidirectional"),
+        "{auto_pos_only_disproof}"
+    );
+
+    // JobResult.is_disproof defaults to false when omitted in legacy JSON and round-trips when true:
+    let legacy_json = r#"{"verdict":"pass","axioms":[],"detail":"ok"}"#;
+    let decoded: JobResult = serde_json::from_str(legacy_json).expect("decode legacy JobResult");
+    assert!(!decoded.is_disproof);
+    let mut disproof_res = JobResult::pass(vec![], 4, vec![], 12, "disproof ok");
+    disproof_res.is_disproof = true;
+    let encoded = serde_json::to_string(&disproof_res).expect("encode disproof JobResult");
+    assert!(encoded.contains("\"is_disproof\":true"), "{encoded}");
+    let roundtrip: JobResult = serde_json::from_str(&encoded).expect("decode disproof JobResult");
+    assert!(roundtrip.is_disproof);
+
     // 2. Forged tautology `thm swarm_verify_guard : statementProp → statementProp`
     //    (uses zero axioms AND references SwarmVerifyTarget.statementProp in DAG!) MUST FAIL:
     let forged_tautology = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}

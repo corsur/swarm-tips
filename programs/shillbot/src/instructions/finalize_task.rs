@@ -15,39 +15,24 @@ use crate::transfers::transfer_lamports;
 pub fn finalize_task(ctx: Context<FinalizeTask>) -> Result<()> {
     let clock = Clock::get()?;
     let task = &ctx.accounts.task;
-    // Checks
-    require!(
-        !ctx.accounts.global_state.paused,
-        ShillbotError::ProtocolPaused
-    );
-    require!(
-        task.state == TaskState::Verified,
-        ShillbotError::InvalidTaskState
-    );
-    require!(
-        clock.unix_timestamp > task.challenge_deadline,
-        ShillbotError::ChallengeWindowOpen
-    );
+    // Checks + settlement split plan via `shillbot-core`.
+    let plan = shillbot_core::plan_finalize(
+        task.to_core_state(),
+        ctx.accounts.global_state.to_core_params(),
+        clock.unix_timestamp,
+        true,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
     validate_payout_recipient(&ctx.accounts.agent, task, ctx.remaining_accounts)?;
-    let payment_amount = task.payment_amount;
-    let fee_amount = task.fee_amount;
-    let total_out = payment_amount
-        .checked_add(fee_amount)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    require!(
-        total_out <= task.escrow_lamports,
-        ShillbotError::PaymentExceedsEscrow
-    );
-    let remainder = task
-        .escrow_lamports
-        .checked_sub(total_out)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
+    let payment_amount = plan.to_agent;
+    let fee_amount = plan.to_treasury;
+    let remainder = plan.to_client;
     // Effects
     let task = &mut ctx.accounts.task;
-    task.state = TaskState::Finalized;
+    task.state = TaskState::from_core(plan.next_task.status)?;
     // Update reputation counters only when payment_amount > 0 — preserves
     // pre-#12 behavior. See `state/agent.rs` "Counter semantics".
-    if payment_amount > 0 {
+    if plan.should_update_agent_stats {
         update_agent_stats(
             ctx.remaining_accounts,
             ctx.program_id,
@@ -127,8 +112,11 @@ pub(crate) fn can_fallback_on_closed_payout_vault(
     payment_amount: u64,
     zero_byte_rent_floor: u64,
 ) -> bool {
-    payout_route_kind != crate::state::PAYOUT_ROUTE_SYSTEM_WALLET
-        || (payment_amount > 0 && payment_amount < zero_byte_rent_floor)
+    shillbot_core::can_fallback_on_closed_payout_vault(
+        payout_route_kind,
+        payment_amount,
+        zero_byte_rent_floor,
+    )
 }
 
 pub(crate) fn validate_payout_recipient(
@@ -219,18 +207,15 @@ pub(crate) fn update_agent_stats(
             continue;
         }
 
-        agent_state.total_completed = agent_state
-            .total_completed
-            .checked_add(1)
-            .ok_or(ShillbotError::ArithmeticOverflow)?;
-        agent_state.total_earned = agent_state
-            .total_earned
-            .checked_add(payment_amount)
-            .ok_or(ShillbotError::ArithmeticOverflow)?;
-        agent_state.total_score_sum = agent_state
-            .total_score_sum
-            .checked_add(composite_score)
-            .ok_or(ShillbotError::ArithmeticOverflow)?;
+        let next_agent = shillbot_core::apply_agent_completion_stats(
+            agent_state.to_core_state(),
+            payment_amount,
+            composite_score,
+        )
+        .map_err(|err| error!(ShillbotError::from(err)))?;
+        agent_state.total_completed = next_agent.total_completed;
+        agent_state.total_earned = next_agent.total_earned;
+        agent_state.total_score_sum = next_agent.total_score_sum;
 
         agent_state.try_serialize(&mut &mut data[..])?;
         return Ok(());

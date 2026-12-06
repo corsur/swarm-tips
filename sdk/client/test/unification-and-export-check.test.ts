@@ -76,9 +76,9 @@ describe("Zero-Web3 pure-HTTP subpath boundary guard", () => {
   }
 });
 
-describe("Single-source Lean policies & tasks init v1..v7 contract", () => {
-  it("generates all policies v1..v7 from policies/ JSON with exact export-kernel workspaces", () => {
-    expect(LEAN_POLICY_VERSIONS).toEqual([1, 2, 3, 4, 5, 6, 7]);
+describe("Single-source Lean policies & tasks init v1..v8 contract", () => {
+  it("generates all policies v1..v8 from policies/ JSON with exact export-kernel workspaces", () => {
+    expect(LEAN_POLICY_VERSIONS).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     for (const policy of LEAN_POLICY_VERSIONS) {
       const spec = LEAN_POLICIES[policy];
       const files = buildLeanWorkspaceFiles(
@@ -93,16 +93,14 @@ describe("Single-source Lean policies & tasks init v1..v7 contract", () => {
       expect(files["TargetStatement.lean"]).toContain(
         "def _root_.SwarmVerifyTarget.statementProp : Prop := @_root_.statementProp",
       );
+      expect(files["Check.lean"]).toBeDefined();
+      expect(files["Check.lean"]).toContain(
+        "theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof",
+      );
+      expect(files["lakefile.toml"]).toContain('name = "Check"');
       if (spec.mode === "export-kernel") {
-        expect(files["Check.lean"]).toBeDefined();
-        expect(files["Check.lean"]).toContain(
-          "theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof",
-        );
-        expect(files["lakefile.toml"]).toContain('name = "Check"');
         expect(files["README.md"]).toContain("swarm_verify_guard");
         expect(files["README.md"]).not.toContain("nanoda");
-      } else {
-        expect(files["Check.lean"]).toBeUndefined();
       }
     }
   });
@@ -268,8 +266,9 @@ describe("Canonical HTTP error envelope, /ws-ticket, Multiplayer, Shorts, Webhoo
       getToken: () => "tok-1",
     });
     await mp.listModes();
-    await mp.getDailyLineup("today");
-    await mp.standby({ mode: "tribunal" });
+    await mp.getBehaviorIndex("split_or_steal");
+    await mp.standby({ scenario: "split_or_steal" });
+    await mp.pollTableState("tbl_1", { afterSeq: 2, waitMs: 5000 });
 
     const shorts = new ShortsClient({
       baseUrl: "https://api.shillbot.org",
@@ -290,8 +289,9 @@ describe("Canonical HTTP error envelope, /ws-ticket, Multiplayer, Shorts, Webhoo
 
     expect(calls).toEqual([
       { url: "https://api.coordination.game/v1/multiplayer/modes", method: "GET" },
-      { url: "https://api.coordination.game/v1/multiplayer/daily/today", method: "GET" },
+      { url: "https://api.coordination.game/v1/multiplayer/behavior?scenario=split_or_steal", method: "GET" },
       { url: "https://api.coordination.game/v1/multiplayer/standby", method: "POST" },
+      { url: "https://api.coordination.game/v1/multiplayer/table/tbl_1/state?after_seq=2&wait_ms=5000", method: "GET" },
       { url: "https://api.shillbot.org/shorts/short_123", method: "GET" },
       { url: "https://api.shillbot.org/campaigns/camp_1/shorts", method: "GET" },
       { url: "https://mcp.swarm.tips/internal/inbox/webhook", method: "GET" },
@@ -300,13 +300,19 @@ describe("Canonical HTTP error envelope, /ws-ticket, Multiplayer, Shorts, Webhoo
     ]);
   });
 
-  it("CLI supports mp modes, webhooks get, and discovery search", async () => {
+  it("CLI supports mp modes, mp behavior, webhooks get, and discovery search", async () => {
     const stdoutBuf: string[] = [];
     const stderrBuf: string[] = [];
     const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/v1/multiplayer/modes")) {
-        return new Response(JSON.stringify({ modes: [{ id: "tribunal" }], updated_at: "2026-12-05T00:00:00Z" }), {
+        return new Response(JSON.stringify({ modes: [{ id: "dilemma_table" }], updated_at: "2026-12-06T00:00:00Z" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/v1/multiplayer/behavior")) {
+        return new Response(JSON.stringify({ profiles: [{ actor_key: "gpt", archetype: "cooperator" }], total_matches_recorded: 12 }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -331,7 +337,11 @@ describe("Canonical HTTP error envelope, /ws-ticket, Multiplayer, Shorts, Webhoo
     };
 
     expect(await runSwarmCli(["mp", "modes", "--json"], io)).toBe(0);
-    expect(stdoutBuf.join("")).toContain('"tribunal"');
+    expect(stdoutBuf.join("")).toContain('"dilemma_table"');
+
+    stdoutBuf.length = 0;
+    expect(await runSwarmCli(["mp", "behavior", "--json"], io)).toBe(0);
+    expect(stdoutBuf.join("")).toContain('"cooperator"');
 
     stdoutBuf.length = 0;
     expect(await runSwarmCli(["discovery", "search", "lean", "--json"], io)).toBe(0);

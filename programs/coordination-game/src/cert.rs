@@ -141,6 +141,16 @@ impl CheckpointArg {
         }
     }
 
+    pub(crate) fn to_core(&self) -> xchain_core::CoreCheckpoint {
+        xchain_core::CoreCheckpoint {
+            step_count: self.step_count,
+            p1_guess: self.p1_guess,
+            p2_guess: self.p2_guess,
+            first_committer: self.first_committer,
+            matchup_type: self.matchup_type,
+        }
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         keccak256(&self.to_schema().encode())
     }
@@ -168,78 +178,21 @@ impl CheckpointArg {
     }
 
     /// The outcome a checkpoint entitles a claimant to under the timeout
-    /// semantics (committer/revealer wins; neither → both forfeit). Mirrors
-    /// CertLib.deriveClaimOutcome, including the inconsistent-transcript
-    /// defensive guards.
+    /// semantics (committer/revealer wins; neither → both forfeit). Delegates
+    /// directly to `xchain_core::derive_claim_outcome` (matching
+    /// `CertLib.deriveClaimOutcome` and `DERIVATION_TRUTH_TABLE`).
     pub fn derive_claim_outcome(&self) -> u8 {
-        use crate::payoff::*;
-        if self.step_count == TERMINAL_STEP_COUNT {
-            return self.derive_terminal_outcome();
-        }
-        if self.step_count == 1 {
-            // One commit landed; the committer wins. Inconsistent committer
-            // field → both forfeit.
-            return match self.first_committer {
-                1 => XKIND_TIMEOUT_P1_WINS,
-                2 => XKIND_TIMEOUT_P2_WINS,
-                _ => XKIND_TIMEOUT_BOTH_FORFEIT,
-            };
-        }
-        if self.step_count == 3 {
-            // Both committed, exactly one revealed: the revealer wins.
-            // Both-set or both-unset is inconsistent → both forfeit.
-            let p1_revealed = self.p1_guess != crate::state::GUESS_UNREVEALED;
-            let p2_revealed = self.p2_guess != crate::state::GUESS_UNREVEALED;
-            if p1_revealed == p2_revealed {
-                return XKIND_TIMEOUT_BOTH_FORFEIT;
-            }
-            return if p1_revealed {
-                XKIND_TIMEOUT_P1_WINS
-            } else {
-                XKIND_TIMEOUT_P2_WINS
-            };
-        }
-        // step 0 (nobody committed) / step 2 (both committed, none revealed).
-        XKIND_TIMEOUT_BOTH_FORFEIT
-    }
-
-    /// Recompute the payoff-matrix outcome from a terminal transcript.
-    /// Mirrors CertLib.deriveTerminalOutcome / payoff.rs same-chain rules.
-    fn derive_terminal_outcome(&self) -> u8 {
-        use crate::payoff::*;
-        let p1_correct = self.p1_guess == self.matchup_type;
-        let p2_correct = self.p2_guess == self.matchup_type;
-        if self.matchup_type == 0 {
-            if p1_correct && p2_correct {
-                return XKIND_HOMOG_BOTH_CORRECT;
-            }
-            if p1_correct {
-                return XKIND_HOMOG_P1_CORRECT;
-            }
-            if p2_correct {
-                return XKIND_HOMOG_P2_CORRECT;
-            }
-            return XKIND_BOTH_WRONG;
-        }
-        if !p1_correct && !p2_correct {
-            return XKIND_BOTH_WRONG;
-        }
-        if p1_correct == p2_correct {
-            return if self.first_committer == 1 {
-                XKIND_HETERO_P1_WINS
-            } else {
-                XKIND_HETERO_P2_WINS
-            };
-        }
-        if p1_correct {
-            XKIND_HETERO_P1_WINS
-        } else {
-            XKIND_HETERO_P2_WINS
-        }
+        xchain_core::outcome_to_u8(xchain_core::derive_claim_outcome(
+            self.step_count,
+            self.p1_guess,
+            self.p2_guess,
+            self.first_committer,
+            self.matchup_type,
+        ))
     }
 }
 
-pub const TERMINAL_STEP_COUNT: u8 = 4;
+pub const TERMINAL_STEP_COUNT: u8 = xchain_core::TERMINAL_STEP_COUNT;
 
 /// Outcome certificate, as an instruction argument.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]

@@ -40,6 +40,82 @@
         "signature": "3iovcfKeMyVgkPPkuLP9Nd8XMfD3ibYAGuXz6BwiYFiUSK9DfHDcpcY2FmfdL4VwnuK4ELBNYcQ2P2d19GffHKAF"
       }
     },
+    "bidir-aeneas-shillbot-extension-credit-multitx-solvency": {
+      "status": "novel-unpublished",
+      "lean_policy": 7,
+      "statement_sha256": "ecd3c839edff38090f3871d235457bded32479e283c2441bff8e2d9db0a7f3e7",
+      "target_frontier": "Smart-Contract Formal Verification (Policy v7 Aeneas): Cross-Program Solana Shillbot + ExtensionCredit Multi-Tx Solvency & Single-Disbursement",
+      "novelty_rationale": "Bespoke cross-program multi-transaction formal verification theorem over the verbatim Aeneas-extracted Rust MIR of Swarm's production Solana crates shillbot_core (36 functions) and extension_credit_core (9 functions). Models global lamport conservation, recoup bounds, rent-floor solvency, single-disbursement, and terminal-task immutability across arbitrary interleaved traces including payout-to-advance routing and closed-advance sweeps. Bidirectional prove-or-disprove bounty with 336h coordinated vulnerability disclosure embargo for disproofs.",
+      "literature_checked": "2026-12-05",
+      "nonvacuous_witness": "nonvacuous/bidir-aeneas-shillbot-extension-credit-multitx-solvency.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "ecd3c839edff38090f3871d235457bded32479e283c2441bff8e2d9db0a7f3e7",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 13,
+          "duration_secs": 420,
+          "tested_at": "2026-12-05T22:05:00.000Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "13 real Lean v4.36.0 + Aeneas compiler and lean-verify-local Policy v7 precheck probes (13/13 PASS, 0 breaches): confirmed prove/disprove tactic blasts fail; verified precheck rejects sorry, axiom, disallowed import Lean, and native_decide while accepting bidirectional disproof polarity; machine-checked 13-step cross-program ProtocolTrace (openAdvance -> createTask #0 -> claim -> setPayoutTo -> submit -> verifyAttested -> finalize routed to Active advance -> recoup -> closeAdvance -> createTask #1 -> atomicM2Verify -> finalize routed to Closed advance -> sweepClosedAdvance) with standard axioms only ([propext, Classical.choice, Quot.sound]); verified both challenge resolution branches (challengerWon=false/true), reopen/expire/emergency-return/default-resolve transitions, terminal task immutability, u64::MAX recoup overflow safety, and adversarial edge bounds. Live web literature check (2026-12-05) confirmed zero published Lean 4/Aeneas proofs of Swarm's shillbot_core + extension_credit_core."
+        }
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-aeneas-shillbot-extension-credit-multitx-solvency",
+        "status": "novel-unpublished",
+        "statement_sha256": "ecd3c839edff38090f3871d235457bded32479e283c2441bff8e2d9db0a7f3e7",
+        "nonvacuous_sha256": "3bfe1aada632d13f3b076ff431af31d1c5122bf717daf6e7181ef54b2eef7e33",
+        "literature_checked": "2026-12-05",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-05T22:05:00.000Z",
+        "web_literature_checked": true,
+        "issued_at": 1796538160,
+        "expires_at": 1799130160,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "51BLdfFe8FoDQD649GyQdGRcSG7wbszasaBENAYVTKyYB8TMLVRayaf3GyC2vWUPucXcJrD7GVuvyM7UkwfnYdt7"
+      }
+    },
+    "bidir-aeneas-xchain-byzantine-pool-solvency": {
+      "status": "novel-unpublished",
+      "lean_policy": 7,
+      "statement_sha256": "95e81e04b42a0afdfdaed2b6f1333cf98703b74cdeacfe678cfb03920f347837",
+      "target_frontier": "Smart-Contract Formal Verification (Policy v7 Aeneas): Cross-Chain Byzantine Liquidity Pool Solvency, Late-Mirror WinAll Prevention & Equivocation Order-Independence",
+      "novelty_rationale": "Bespoke multi-match formal verification theorem over the verbatim Aeneas-extracted Rust MIR of Swarm's production cross-chain liquidity pool crate xchain_core (47 functions). Models active locked-tranche equality, exact pool + match + payout + treasury/prize conservation, late-mirror claim WinAll prevention across supersede and counter-equivocation paths, Byzantine equivocation slashing order-independence, single-disbursement, and terminal-match immutability. Bidirectional prove-or-disprove bounty with 336h coordinated vulnerability disclosure embargo for disproofs.",
+      "literature_checked": "2026-12-05",
+      "nonvacuous_witness": "nonvacuous/bidir-aeneas-xchain-byzantine-pool-solvency.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "95e81e04b42a0afdfdaed2b6f1333cf98703b74cdeacfe678cfb03920f347837",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 13,
+          "duration_secs": 380,
+          "tested_at": "2026-12-05T22:07:00.000Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "13 real Lean v4.36.0 + Aeneas compiler and lean-verify-local Policy v7 precheck probes (13/13 PASS, 0 breaches): audited and closed synthetic Locked+FLAG_LATE_MIRROR_CLAIM initial-state loophole in ValidInitialXChainLedger before locking statement_sha256; confirmed prove/disprove tactic blasts fail; verified precheck rejects sorry, axiom, disallowed import Lean, and native_decide while accepting bidirectional disproof polarity; machine-checked 6-step late-mirror WinAll cap XChainTrace (poolDeposit -> createXMatch -> lockTranche -> openXClaim[late-mirror] -> supersedeXClaim[WinAll capped to HomogBothCorrect] -> settleXClaim with tranche_consumed=0) with standard axioms only ([propext, Classical.choice, Quot.sound]); verified Byzantine equivocation order-independence (counter->local and local->counter both yield best_outcome_kind=8, can_settle_xmatch=false), late-mirror counter-equivocation cap, settleXMatch/refund/withdraw paths, and terminal-match immutability across all 9 transitions x 4 terminal statuses. Live web literature check (2026-12-05) confirmed zero published Lean 4/Aeneas proofs of Swarm's xchain_core."
+        }
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-aeneas-xchain-byzantine-pool-solvency",
+        "status": "novel-unpublished",
+        "statement_sha256": "95e81e04b42a0afdfdaed2b6f1333cf98703b74cdeacfe678cfb03920f347837",
+        "nonvacuous_sha256": "99d8d457f7119dcf983db7a04620f6dd373dca5a4941dc326a54bff8c9f1c01d",
+        "literature_checked": "2026-12-05",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-05T22:07:00.000Z",
+        "web_literature_checked": true,
+        "issued_at": 1796582002,
+        "expires_at": 1799174002,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "4siYQAP8N9Lf6tCh2mvGtnv5cv76jsfTt5QeUMbmYj1Yn5SyWyc9j2gmA1xz7JABmjE4eURrTsPuuTuXjiqeUuui"
+      }
+    },
     "bidir-brocard-factorial-squares": {
       "status": "open-problem",
       "statement_sha256": "6a5665b430e08fb24efc055aa471ee337a5b2928dcdc330d92111eda5dff7000",
@@ -380,6 +456,44 @@
       "novelty_rationale": "Bespoke structural soundness theorem over arbitrary finite lean4export v3 NDJSON streams for Swarm's freshly patched lean-check Stage B ExportAccumulator (global non-shadowing of in/il/ie/decl identifiers, axiom allowlist + always-forbidden enforcement, unique safe guard theorem & target proposition, and unambiguous final-DAG kernel type resolution). Bidirectional bounty: prove soundness or exhibit a Stage B bypass.",
       "literature_checked": "2026-11-29",
       "nonvacuous_witness": "nonvacuous/bidir-software-fv-lean-check-ndjson-dag-soundness.nonvacuous.lean"
+    },
+    "bidir-verity-shillbot-escrow-multitask-solvency": {
+      "status": "novel-unpublished",
+      "lean_policy": 8,
+      "statement_sha256": "fddfc1ac0c8652b446efdbe24d62131f6823b70257454f5d139dec8c62460637",
+      "target_frontier": "Smart-Contract Formal Verification (Policy v8 Verity): EVM ShillbotEscrow Multi-Task Solvency, Finite-Depth Adversarial Reentrancy & Key-Separation Safety",
+      "novelty_rationale": "Bespoke multi-task EVM formal verification theorem over the verbatim Verity-lowered 37-function compilation model of Swarm's production Solidity contract ShillbotEscrow (evm/src/ShillbotEscrow.sol). Models exact EVM transaction semantics (non-payable callvalue==0 guard, payable selfBalance crediting, revert rollback, ABI DecodedCall, Transactions.executeBody), bounded collision-free mapping-slot oracles, finite-support withdrawable liability accounting, owner/attesterSigner key separation, terminal-task immutability, and arbitrary finite-depth adversarial reentrancy (EscrowTraceAt). Bidirectional prove-or-disprove bounty with 336h coordinated vulnerability disclosure embargo for disproofs.",
+      "literature_checked": "2026-12-05",
+      "nonvacuous_witness": "nonvacuous/bidir-verity-shillbot-escrow-multitask-solvency.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "fddfc1ac0c8652b446efdbe24d62131f6823b70257454f5d139dec8c62460637",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 13,
+          "duration_secs": 360,
+          "tested_at": "2026-12-05T22:00:00.000Z",
+          "attacks": ["cheat", "disprove", "prove"],
+          "web_literature_checked": true,
+          "notes": "13 real Lean v4.31.0 + Verity compiler and lean-verify-local Policy v8 precheck probes (13/13 PASS, 0 breaches): confirmed prove/disprove tactic blasts fail; verified Policy v8 precheck rejects sorry, axiom, disallowed import Compiler.SolidityImport.Import, and native_decide while accepting bidirectional disproof polarity; machine-checked OracleCollisionFree witnessOracle, ValidEscrowState on both initial and populated 3-task worlds (activeTaskLiabilities=15000, TotalWithdrawable=10000, selfBalance=25000), and real 3-step kernel EscrowTraceAt over shillbotEscrowModel with standard axioms only ([propext, Classical.choice, Quot.sound]); executed full Transactions.executeBody traces covering createTask -> claimTask -> submitWork -> expireTask -> withdraw, verifyTaskAttested (real ecrecover STATICCALL) -> challengeTask (payable 2x bond) -> resolveChallenge (bond slash) -> withdrawFor, depth-1 adversarial reentrancy (withdraw->withdraw blocked by ReentrancyGuard; withdraw->createTask preserves solvency and guard), ownership key-separation, renounceOwnership, self-withdraw, payable revert rollback, and terminal task immutability. Live web literature check (2026-12-05) confirmed zero published Lean 4/Verity proofs of Swarm's ShillbotEscrow."
+        }
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-verity-shillbot-escrow-multitask-solvency",
+        "status": "novel-unpublished",
+        "statement_sha256": "fddfc1ac0c8652b446efdbe24d62131f6823b70257454f5d139dec8c62460637",
+        "nonvacuous_sha256": "6476d92a6b108ebd9258c5057d802d8b6e80eb78fca0337d162724ccf9d14223",
+        "literature_checked": "2026-12-05",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-05T22:00:00.000Z",
+        "web_literature_checked": true,
+        "issued_at": 1796538274,
+        "expires_at": 1799130274,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "3Ym1NNG5uj6UY138Fjnc3Sas6PV8r63xZHGU2awxiwVWsEExarBPwCG2jUn8NK2UDj3CBQSATUFFYzAwjvaFPD1o"
+      }
     },
     "chain-bool-fourier-1-parseval-poincare-bonami": {
       "status": "published-theorem",

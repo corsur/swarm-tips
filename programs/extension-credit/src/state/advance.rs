@@ -1,4 +1,7 @@
 use anchor_lang::prelude::*;
+use extension_credit_core::{advance_state_from_live, outstanding_lamports, CoreAdvanceState};
+
+use crate::errors::ExtensionCreditError;
 
 /// A backer's advance to a recipient agent. The account **doubles as the
 /// earnings-routing vault**: the recipient's Shillbot `payout_to` points at this
@@ -33,12 +36,19 @@ impl Advance {
     // 8 + 32 + 32 + 8 + 8 + 8 + 1 + 16 = 113
     pub const SPACE: usize = 8 + 32 + 32 + 8 + 8 + 8 + 1 + 16;
 
+    /// Project on-chain account state into the pure `extension-credit-core` state.
+    pub fn to_core_state(&self) -> CoreAdvanceState {
+        advance_state_from_live(
+            self.advance_lamports,
+            self.recouped_lamports,
+            self.created_at,
+        )
+    }
+
     /// Lamports still owed to the backer.
     pub fn outstanding(&self) -> Result<u64> {
-        Ok(self
-            .advance_lamports
-            .checked_sub(self.recouped_lamports)
-            .ok_or(crate::errors::ExtensionCreditError::ArithmeticOverflow)?)
+        outstanding_lamports(self.to_core_state())
+            .map_err(|err| error!(ExtensionCreditError::from(err)))
     }
 }
 

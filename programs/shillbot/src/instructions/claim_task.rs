@@ -35,59 +35,47 @@ pub fn claim_task(ctx: Context<ClaimTask>) -> Result<()> {
     let global = &ctx.accounts.global_state;
     let agent_key = ctx.accounts.agent.key();
 
-    // Checks: protocol not paused
+    // Checks: protocol not paused & Open state before sysvar bundle inspection
     require!(!global.paused, ShillbotError::ProtocolPaused);
-
-    // Checks: state
     require!(
         task.state == TaskState::Open,
         ShillbotError::InvalidTaskState
     );
 
-    // The kind-1 self-claim guard (agent != client) was removed: it only
-    // blocked the same-wallet wash of a portable "proved theorem X" credential,
-    // which a two-wallet poster/worker split bypasses trivially. A credential is
-    // only worth what its POSER is worth, so the real defense is off-chain
-    // reputation weighting of the poster — the on-chain check added friction and
-    // a kind-0/kind-1 inconsistency while protecting nothing a naive consumer
-    // wasn't already exposed to. `SelfClaimForbidden` is retained (unused) in the
-    // error enum to preserve Anchor error numbering.
-
-    if task.verification_kind == 1 && task.requires_approval == 0 {
-        enforce_atomic_verified_bundle(
-            ctx.program_id,
-            &task.key(),
-            &agent_key,
-            &global.oracle_authority,
-            ctx.remaining_accounts,
-        )?;
-    } else if task.platform == shared::PlatformType::OnChainAction.discriminant()
-        || task.platform == shared::PlatformType::LeanProof.discriminant()
-    {
-        enforce_atomic_submit_bundle(
-            ctx.program_id,
-            &task.key(),
-            &agent_key,
-            ctx.remaining_accounts,
-        )?;
+    match shillbot_core::required_claim_bundle_mode(
+        task.platform,
+        task.verification_kind,
+        task.requires_approval,
+    ) {
+        shillbot_core::ClaimBundleMode::AtomicVerifiedM2 => {
+            enforce_atomic_verified_bundle(
+                ctx.program_id,
+                &task.key(),
+                &agent_key,
+                &global.oracle_authority,
+                ctx.remaining_accounts,
+            )?;
+        }
+        shillbot_core::ClaimBundleMode::AtomicSubmitM1 => {
+            enforce_atomic_submit_bundle(
+                ctx.program_id,
+                &task.key(),
+                &agent_key,
+                ctx.remaining_accounts,
+            )?;
+        }
+        shillbot_core::ClaimBundleMode::Standalone => {}
     }
 
-    // Checks: minimum time buffer before deadline
-    let earliest_claim_deadline = clock
-        .unix_timestamp
-        .checked_add(task.claim_buffer)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    require!(
-        earliest_claim_deadline < task.deadline,
-        ShillbotError::ClaimBufferInsufficient
-    );
-
-    // Checks: concurrent claim limit via AgentState counter (read from GlobalState)
-    require!(
-        agent_state.claimed_count < global.max_concurrent_claims,
-        ShillbotError::MaxConcurrentClaimsExceeded
-    );
-    validate_strike_cooldown(agent_state, clock.unix_timestamp)?;
+    // Delegate claim checks + state transition directly to `shillbot-core`.
+    let plan = shillbot_core::plan_claim(
+        task.to_core_state(),
+        agent_state.to_core_state(),
+        global.to_core_params(),
+        clock.unix_timestamp,
+        true,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
 
     // Effects: update agent state and task
     commit_wallet_claim(
@@ -95,6 +83,7 @@ pub fn claim_task(ctx: Context<ClaimTask>) -> Result<()> {
         &mut ctx.accounts.task,
         agent_key,
         ctx.bumps.agent_state,
+        plan,
     )?;
 
     // Interactions: none
@@ -106,14 +95,10 @@ pub fn claim_task(ctx: Context<ClaimTask>) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_strike_cooldown(agent_state: &AgentState, now: i64) -> Result<()> {
-    if agent_state.last_strike_at > 0 {
-        let cooldown_until = agent_state
-            .last_strike_at
-            .saturating_add(crate::constants::SCORE_ZERO_COOLDOWN_SECONDS);
-        require!(now >= cooldown_until, ShillbotError::StrikeCooldownActive);
-    }
-    Ok(())
+    shillbot_core::validate_strike_cooldown(agent_state.last_strike_at, now)
+        .map_err(|err| error!(ShillbotError::from(err)))
 }
 
 fn commit_wallet_claim(
@@ -121,24 +106,19 @@ fn commit_wallet_claim(
     task: &mut Task,
     agent_key: Pubkey,
     agent_state_bump: u8,
+    plan: shillbot_core::ClaimPlan,
 ) -> Result<()> {
     // Only set agent and bump on first initialization (freshly zeroed account)
     if agent_state.agent == Pubkey::default() {
         agent_state.agent = agent_key;
         agent_state.bump = agent_state_bump;
     }
-    agent_state.claimed_count = agent_state
-        .claimed_count
-        .checked_add(1)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
+    agent_state.claimed_count = plan.next_agent.claimed_count;
     // Phase 1 reputation: lifetime claim counter for completion_rate.
-    agent_state.total_tasks_claimed = agent_state
-        .total_tasks_claimed
-        .checked_add(1)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
+    agent_state.total_tasks_claimed = plan.next_agent.total_tasks_claimed;
     // Effects: update task
     task.agent = agent_key;
-    task.state = TaskState::Claimed;
+    task.state = TaskState::from_core(plan.next_task.status)?;
     Ok(())
 }
 

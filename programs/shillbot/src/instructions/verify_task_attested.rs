@@ -2,9 +2,9 @@ use anchor_lang::prelude::*;
 
 use crate::errors::ShillbotError;
 use crate::events::{TaskReopened, TaskVerified};
-use crate::instructions::verify_task::{reopen_task_in_place, should_reopen_onchain_action};
+use crate::instructions::verify_task::{commit_verify_plan, reopen_task_in_place};
 use crate::scoring::compute_payment;
-use crate::state::{AgentState, GlobalState, Task, TaskState};
+use crate::state::{AgentState, GlobalState, Task};
 
 /// Attester-signed verification for `verification_kind = 1`
 /// (DeterministicAttested) tasks — the deterministic-check path where an
@@ -34,17 +34,19 @@ pub fn verify_task_attested(
     let clock = Clock::get()?;
     let task = &ctx.accounts.task;
     let global = &ctx.accounts.global_state;
-    // Checks
-    validate_attested_inputs(
-        task,
-        global,
-        &ctx.accounts.attester.key(),
+    // Checks + reopen/payout/state plan via `shillbot-core`.
+    let plan = shillbot_core::plan_verify_attested(
+        task.to_core_state(),
+        global.to_core_params(),
         score,
-        verification_hash,
+        verification_hash != [0u8; 32],
+        ctx.accounts.attester.key() == global.oracle_authority,
+        global.oracle_authority == task.agent,
         clock.unix_timestamp,
-    )?;
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
 
-    if should_reopen_onchain_action(task, score, clock.unix_timestamp) {
+    if plan.reopened {
         let prev_agent = task.agent;
         apply_reopen_agent_strike(
             ctx.remaining_accounts,
@@ -61,23 +63,18 @@ pub fn verify_task_attested(
         return Ok(());
     }
 
-    // Effects: payment+fee pinned at verification time (same rule as
-    // verify_task / S-03); Verified transition + challenge deadline.
+    // Cross-check payment + fee via `scoring::compute_payment` (`protocol-math` parity).
     let (payment_amount, fee_amount) = compute_payment(
         score,
         global.quality_threshold,
         task.escrow_lamports,
         global.protocol_fee_bps,
     )?;
-    crate::instructions::verify_task::commit_verify_state(
-        &mut ctx.accounts.task,
-        global,
-        score,
-        verification_hash,
-        payment_amount,
-        fee_amount,
-        clock.unix_timestamp,
-    )?;
+    require!(
+        payment_amount == plan.payment_amount && fee_amount == plan.fee_amount,
+        ShillbotError::ArithmeticOverflow
+    );
+    commit_verify_plan(&mut ctx.accounts.task, verification_hash, plan)?;
     // Interactions: none
     emit!(TaskVerified {
         task_id: ctx.accounts.task.task_id,
@@ -137,6 +134,7 @@ pub(crate) fn apply_strike_to_agent_state(agent_state: &mut AgentState, now: i64
 /// Pure check phase — kind gate, attester allow-list, arms-length,
 /// binary score, threshold sanity, required state, non-zero hash, and
 /// effective verification timeout upper bound (plus OnChainAction attestation delay).
+#[cfg(test)]
 pub(crate) fn validate_attested_inputs(
     task: &Task,
     global: &GlobalState,
@@ -145,62 +143,17 @@ pub(crate) fn validate_attested_inputs(
     verification_hash: [u8; 32],
     now: i64,
 ) -> Result<()> {
-    require!(!global.paused, ShillbotError::ProtocolPaused);
-    let required_state = if task.requires_approval == 1 {
-        TaskState::Approved
-    } else {
-        TaskState::Submitted
-    };
-    require!(
-        task.state == required_state,
-        ShillbotError::InvalidTaskState
-    );
-    require!(
-        task.verification_kind == 1,
-        ShillbotError::VerificationKindMismatch
-    );
-    require!(
-        *attester_key == global.oracle_authority,
-        ShillbotError::OracleAuthorityMismatch
-    );
-    // Arms-length: the attester key releasing payment must not be the
-    // worker being paid (wash-attestation guard).
-    require!(
-        global.oracle_authority != task.agent,
-        ShillbotError::ArmsLengthViolation
-    );
-    require!(
-        score == 0 || score == shared::MAX_SCORE,
-        ShillbotError::AttestedScoreNotBinary
-    );
-    // Fail loud on the pays-zero parameter edge: threshold == MAX_SCORE
-    // makes a passing binary score pay 0 silently (scoring.rs formula).
-    require!(
-        global.quality_threshold < shared::MAX_SCORE,
-        ShillbotError::QualityThresholdTooHighForBinary
-    );
-    require!(
+    shillbot_core::plan_verify_attested(
+        task.to_core_state(),
+        global.to_core_params(),
+        score,
         verification_hash != [0u8; 32],
-        ShillbotError::InvalidVerificationHash
-    );
-
-    // Note (`M2` Open Competition): `shillbot-attester` verifies full
-    // target-chain finality (Solana `finalized` / EVM `finalized`) before
-    // co-signing `verify_task_attested`, and in a 1-tx `Open -> Verified`
-    // bundle `task.submitted_at == now`, so no post-submit wall-clock delay
-    // is imposed inside `verify_task_attested`.
-
-    let eff_timeout = if task.verification_timeout_override > 0 {
-        i64::from(task.verification_timeout_override)
-    } else {
-        global.verification_timeout_seconds
-    };
-    require!(
-        now <= task.submitted_at.saturating_add(eff_timeout),
-        ShillbotError::VerificationTimeoutExceeded
-    );
-
-    Ok(())
+        *attester_key == global.oracle_authority,
+        global.oracle_authority == task.agent,
+        now,
+    )
+    .map(|_| ())
+    .map_err(|err| error!(ShillbotError::from(err)))
 }
 
 #[derive(Accounts)]
@@ -229,6 +182,7 @@ pub struct VerifyTaskAttested<'info> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::TaskState;
 
     fn sample_global(attester: Pubkey) -> GlobalState {
         GlobalState {

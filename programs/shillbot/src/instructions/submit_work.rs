@@ -3,7 +3,6 @@ use anchor_lang::prelude::*;
 use crate::errors::ShillbotError;
 use crate::events::WorkSubmitted;
 use crate::state::{AgentState, GlobalState, Task, TaskState};
-use crate::MAX_CONTENT_ID_LENGTH;
 
 /// Agent submits proof of work (content ID hash).
 /// Must be called before deadline minus submit_margin.
@@ -12,9 +11,8 @@ pub fn submit_work(ctx: Context<SubmitWork>, content_id: Vec<u8>) -> Result<()> 
     let clock = Clock::get()?;
     let agent_key = ctx.accounts.agent.key();
 
-    // Checks: protocol-pause + content-id bound + state + agent identity +
-    // deadline-minus-margin + agent_state agent match + claimed_count > 0.
-    validate_submit_common(
+    // Checks + state transition plan via `shillbot-core`.
+    let plan = validate_submit_common(
         &ctx.accounts.global_state,
         &ctx.accounts.task,
         &agent_key,
@@ -30,7 +28,7 @@ pub fn submit_work(ctx: Context<SubmitWork>, content_id: Vec<u8>) -> Result<()> 
         &mut ctx.accounts.agent_state,
         &mut ctx.accounts.task,
         content_id_hash,
-        clock.unix_timestamp,
+        plan,
     )?;
 
     // Interactions: none
@@ -53,52 +51,32 @@ pub(crate) fn validate_submit_common(
     content_id_len: usize,
     agent_state: &AgentState,
     now: i64,
-) -> Result<()> {
-    require!(!global.paused, ShillbotError::ProtocolPaused);
-    if task.platform == shared::PlatformType::OnChainAction.discriminant()
-        || task.platform == shared::PlatformType::LeanProof.discriminant()
-    {
-        require!(content_id_len > 0, ShillbotError::InvalidParameter);
-    }
-    require!(
-        content_id_len <= MAX_CONTENT_ID_LENGTH,
-        ShillbotError::ContentIdTooLong
-    );
-    require!(
-        task.state == TaskState::Claimed,
-        ShillbotError::InvalidTaskState
-    );
-    require!(*expected_agent == task.agent, ShillbotError::NotTaskAgent);
-    let submission_deadline = task
-        .deadline
-        .checked_sub(task.submit_margin)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    require!(
-        now < submission_deadline,
-        ShillbotError::SubmitMarginInsufficient
-    );
-    require!(
+) -> Result<shillbot_core::SubmitPlan> {
+    let content_id_len_u64 =
+        u64::try_from(content_id_len).map_err(|_| error!(ShillbotError::ContentIdTooLong))?;
+    shillbot_core::plan_submit(
+        task.to_core_state(),
+        agent_state.to_core_state(),
+        global.to_core_params(),
+        content_id_len_u64,
+        *expected_agent == task.agent,
         agent_state.agent == *expected_agent,
-        ShillbotError::NotTaskAgent
-    );
-    require!(agent_state.claimed_count > 0, ShillbotError::NoActiveClaim);
-    Ok(())
+        now,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))
 }
 
-/// Common effect phase — decrement claimed_count and write task fields.
+/// Common effect phase — commit `shillbot-core` `SubmitPlan` to accounts.
 pub(crate) fn commit_submit_state(
     agent_state: &mut AgentState,
     task: &mut Task,
     content_id_hash: [u8; 32],
-    now: i64,
+    plan: shillbot_core::SubmitPlan,
 ) -> Result<()> {
-    agent_state.claimed_count = agent_state
-        .claimed_count
-        .checked_sub(1)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
+    agent_state.claimed_count = plan.next_agent.claimed_count;
     task.content_id_hash = content_id_hash;
-    task.submitted_at = now;
-    task.state = TaskState::Submitted;
+    task.submitted_at = plan.next_task.submitted_at;
+    task.state = TaskState::from_core(plan.next_task.status)?;
     Ok(())
 }
 

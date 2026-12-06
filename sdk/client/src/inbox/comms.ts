@@ -175,6 +175,8 @@ export interface InitLatentUploadReceipt {
   max_bytes: number;
 }
 
+export type LatentProvenance = "self_reported_unverified" | "verifier_executed";
+
 export interface LatentPacketEnvelope {
   packet_id: string;
   codec_id: string;
@@ -191,6 +193,7 @@ export interface LatentPacketEnvelope {
   peer_direct_uri?: string;
   expires_at?: string;
   exact_refs?: Record<string, unknown>;
+  provenance?: LatentProvenance;
   untrusted_data: boolean;
 }
 

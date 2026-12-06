@@ -62,11 +62,14 @@ def test_generalized_procrustes_square_and_rectangular(d_src: int, d_tgt: int) -
     assert r5 >= r1 > 0.80
 
 
-def test_procrustes_safetensors_roundtrip_and_sha_tamper(tmp_path: Path) -> None:
+def test_procrustes_safetensors_roundtrip_and_forged_orth_err_rejection(tmp_path: Path) -> None:
+    torch.manual_seed(11)
+    q_full, _ = torch.linalg.qr(torch.randn(48, 48))
+    r_orth = q_full[:32, :48].clone()
     pmap = {
         "mu_src": torch.randn(32),
         "mu_tgt": torch.randn(48),
-        "R": torch.randn(32, 48),
+        "R": r_orth,
         "scale": torch.tensor(1.25),
         "orth_err": torch.tensor(1e-5),
     }
@@ -92,14 +95,51 @@ def test_procrustes_safetensors_roundtrip_and_sha_tamper(tmp_path: Path) -> None
     assert taps == [4, 8]
     assert len(maps) == 2
     assert meta["d_src"] == 32 and meta["d_tgt"] == 48
+    assert all(e < 1e-3 for e in meta["recomputed_orth_errs"])
 
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         load_procrustes_safetensors(out, expected_sha256="0" * 64)
 
+    # Forged non-orthogonal R claiming orth_err=0.0 must be rejected via float64 recomputation!
+    forged_map = {
+        "mu_src": torch.zeros(32),
+        "mu_tgt": torch.zeros(48),
+        "R": torch.randn(32, 48) * 3.0,
+        "scale": torch.tensor(1.0),
+        "orth_err": torch.tensor(0.0),
+    }
+    forged_art = PlatosKeyArtifact(
+        source_model="test/forged",
+        anchor_model="test/anchor",
+        d_src=32,
+        d_tgt=48,
+        tap_layers=[4],
+        anchor_layers=[11],
+        maps=[forged_map],
+        geometry=[LayerGeometryReport(4, 11, 32, 48, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)],
+        n_fit_pairs=10,
+        n_val_pairs=10,
+        elapsed_secs=0.1,
+    )
+    forged_path = tmp_path / "forged.safetensors"
+    save_procrustes_safetensors(forged_art, forged_path)
+    with pytest.raises(ValueError, match="failed orthogonality check"):
+        load_procrustes_safetensors(forged_path)
 
-def test_translator_safetensors_roundtrip_and_sha_verification(tmp_path: Path) -> None:
+
+def test_translator_safetensors_roundtrip_and_oom_metadata_rejection(tmp_path: Path) -> None:
+    from safetensors.torch import save_file as st_save_file
+
     tr = UniversalNeuraleseTranslator(
-        n_tap_layers=2, d_in=32, d_lat=24, n_heads=4, n_blocks=1, n_slots=8, qwen_layers=2, qwen_kv_heads=2, qwen_head_dim=8
+        n_tap_layers=2,
+        d_in=256,
+        d_lat=64,
+        n_heads=4,
+        n_blocks=1,
+        n_slots=8,
+        qwen_layers=2,
+        qwen_kv_heads=2,
+        qwen_head_dim=64,
     )
     out = tmp_path / "translator.safetensors"
     sha = tr.save_safetensors(out, dtype=torch.bfloat16)
@@ -107,17 +147,69 @@ def test_translator_safetensors_roundtrip_and_sha_verification(tmp_path: Path) -
 
     loaded, meta = UniversalNeuraleseTranslator.from_safetensors(out, device="cpu", expected_sha256=sha)
     assert meta["codec_id"] == "platos-key/smollm2-qwen2.5-kv64-v1"
-    h = torch.randn(1, 2, 6, 32)
+    h = torch.randn(1, 2, 6, 256)
     mask = torch.ones(1, 6, dtype=torch.long)
     k, v = loaded(h, mask)
-    assert list(k.shape) == [1, 2, 2, 8, 8]
-    assert list(v.shape) == [1, 2, 2, 8, 8]
+    assert list(k.shape) == [1, 2, 2, 8, 64]
+    assert list(v.shape) == [1, 2, 2, 8, 64]
 
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         UniversalNeuraleseTranslator.from_safetensors(out, device="cpu", expected_sha256="f" * 64)
 
+    # Forged <1 KB safetensors with OOM-bomb n_slots=99999 must fail closed before allocation!
+    bomb_path = tmp_path / "oom_bomb.safetensors"
+    st_save_file(
+        {"dummy": torch.zeros(1)},
+        str(bomb_path),
+        metadata={"n_slots": "99999", "d_lat": "768", "n_heads": "12"},
+    )
+    with pytest.raises(ValueError, match="outside safe bounds"):
+        UniversalNeuraleseTranslator.from_safetensors(bomb_path, device="cpu")
 
-def test_kv_safetensors_poison_guardrails() -> None:
+    # Issue #36 (hpower2 Break-v1): maxed individually-bounded dims (~6.5 GiB product) must fail BEFORE allocation!
+    combo_bomb = tmp_path / "combo_oom_bomb.safetensors"
+    st_save_file(
+        {"dummy": torch.zeros(1)},
+        str(combo_bomb),
+        metadata={
+            "n_tap_layers": "8",
+            "d_in": "8192",
+            "d_lat": "2048",
+            "n_heads": "32",
+            "n_blocks": "8",
+            "n_slots": "128",
+            "qwen_layers": "64",
+            "qwen_kv_heads": "16",
+            "qwen_head_dim": "256",
+        },
+    )
+    with pytest.raises(ValueError, match="MAX_TRANSLATOR_PARAMS"):
+        UniversalNeuraleseTranslator.from_safetensors(combo_bomb, device="cpu")
+
+    # Valid-budget metadata paired with a tiny 1-tensor dummy file must fail on header inspection BEFORE cls() allocates!
+    mismatch_bomb = tmp_path / "mismatch_bomb.safetensors"
+    st_save_file(
+        {"dummy": torch.zeros(1)},
+        str(mismatch_bomb),
+        metadata={
+            "n_tap_layers": "4",
+            "d_in": "2048",
+            "d_lat": "768",
+            "n_heads": "12",
+            "n_blocks": "3",
+            "n_slots": "64",
+            "qwen_layers": "28",
+            "qwen_kv_heads": "2",
+            "qwen_head_dim": "128",
+        },
+    )
+    with pytest.raises(ValueError, match="header mismatch before allocation"):
+        UniversalNeuraleseTranslator.from_safetensors(mismatch_bomb, device="cpu")
+
+
+def test_kv_safetensors_and_scoring_numerical_guardrails() -> None:
+    from models import validate_kv_tensor_values
+
     clean = torch.randn(4, 2, 2, 8, 16, dtype=torch.bfloat16)
     raw, sha = encode_kv_safetensors(clean)
     loaded = validate_and_load_kv_safetensors(raw, sha, expected_shape=[4, 2, 2, 8, 16])
@@ -140,6 +232,50 @@ def test_kv_safetensors_poison_guardrails() -> None:
     with pytest.raises(LatentSecurityError, match="L2 norm"):
         validate_and_load_kv_safetensors(raw_sp, sha_sp)
 
+    # Direct scoring guardrails reject NaN and 1e38 tensors before attention
+    ok_k = torch.randn(2, 4, 2, 8, 16, dtype=torch.bfloat16)
+    ok_v = torch.randn(2, 4, 2, 8, 16, dtype=torch.bfloat16)
+    validate_kv_tensor_values(ok_k, ok_v)
+
+    bad_nan = ok_k.clone()
+    bad_nan[1, 0, 0, 0, 0] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        validate_kv_tensor_values(bad_nan, ok_v)
+
+    bad_huge = ok_k.clone()
+    bad_huge[0, 0, 0, 0, 0] = 1e30
+    with pytest.raises(ValueError, match="max abs"):
+        validate_kv_tensor_values(bad_huge, ok_v)
+
+
+def test_protocol_delegated_auth_token_and_keyfile_0600_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import json
+    import os
+    from protocol import load_agent_from_keyfile, resolve_agent_identity
+
+    # 1. SWARM_AUTH_TOKEN resolves identity without needing any keyfile on disk.
+    header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"wallet": "6ujdxuSnmE3Th8TFP1EdBXEMoAe1uP7Yoqiqx3Y7JpY8", "exp": 9999999999}).encode()
+    ).decode().rstrip("=")
+    fake_jwt = f"{header}.{payload}.sig"
+    monkeypatch.setenv("SWARM_AUTH_TOKEN", fake_jwt)
+    ident = resolve_agent_identity(label="worker")
+    assert ident.wallet == "6ujdxuSnmE3Th8TFP1EdBXEMoAe1uP7Yoqiqx3Y7JpY8"
+    assert ident.caip10 == "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:6ujdxuSnmE3Th8TFP1EdBXEMoAe1uP7Yoqiqx3Y7JpY8"
+    assert ident.jwt == fake_jwt
+
+    # 2. World-readable (0o644) keypair file must be rejected on POSIX.
+    if os.name == "posix":
+        kp = tmp_path / "loose_key.json"
+        kp.write_text(json.dumps([1] * 64), encoding="utf-8")
+        os.chmod(kp, 0o644)
+        with pytest.raises(LatentSecurityError, match="chmod 600"):
+            load_agent_from_keyfile(kp)
+
 
 def test_stats_and_ast_stripper() -> None:
     lo, hi = wilson_ci95(129, 150)
@@ -150,3 +286,39 @@ def test_stats_and_ast_stripper() -> None:
     stripped = strip_python_identifiers('def fib(n):\n    """Compute fib."""\n    return n if n < 2 else fib(n-1)+fib(n-2)')
     assert "fib" not in stripped and "Compute" not in stripped
     assert "def f0(v0):" in stripped
+
+
+def test_harvest_live_archive_disjoint_splits_and_minhash_dedup() -> None:
+    from harvest_live_archive import (
+        DOMAINS,
+        bootstrap_ci95,
+        build_live_archive_dataset,
+        check_minhash_dedup,
+    )
+
+    splits = build_live_archive_dataset(fetch_live=False)
+    for k in ("train", "dev", "sealed_holdout"):
+        assert len(splits[k]) >= 60
+
+    ids = {k: {x.item_id for x in v} for k, v in splits.items()}
+    shas = {k: {x.content_sha256 for x in v} for k, v in splits.items()}
+    assert ids["train"].isdisjoint(ids["dev"])
+    assert ids["train"].isdisjoint(ids["sealed_holdout"])
+    assert ids["dev"].isdisjoint(ids["sealed_holdout"])
+    assert shas["train"].isdisjoint(shas["sealed_holdout"])
+    assert shas["dev"].isdisjoint(shas["sealed_holdout"])
+
+    dev_domains = {x.domain for x in splits["dev"]}
+    assert set(DOMAINS).issubset(dev_domains)
+
+    base = "Field Brief #001 — Site: Reykjavik. Program Helios-4 focuses on geothermal storage with $12M budget."
+    near_dup = "Field Brief #002 — Site: Reykjavik. Program Helios-4 focuses on geothermal storage with $12M budget."
+    distinct = "Lean 4 theorem showing every finite disjoint union cardinality equals the sum of its parts."
+    ok_dup, j_dup = check_minhash_dedup(near_dup, [base], threshold=0.60)
+    ok_new, j_new = check_minhash_dedup(distinct, [base], threshold=0.60)
+    assert not ok_dup and j_dup > 0.60
+    assert ok_new and j_new < 0.20
+
+    lo, hi = bootstrap_ci95([True] * 80 + [False] * 20)
+    assert 0.70 < lo < 0.80 < hi < 0.90
+

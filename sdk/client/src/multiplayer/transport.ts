@@ -1,6 +1,6 @@
 export const MP_TAB_CHANNEL = "coordination_mp_tab";
 
-export type MpTabKind = "tribunal" | "station";
+export type MpTabKind = "table";
 
 export interface MpTabMessage {
   type: "claim";
