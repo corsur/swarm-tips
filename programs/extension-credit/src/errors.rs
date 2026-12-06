@@ -1,4 +1,5 @@
 use anchor_lang::prelude::*;
+use extension_credit_core::ExtensionCreditCoreError;
 
 #[error_code]
 pub enum ExtensionCreditError {
@@ -43,4 +44,25 @@ pub enum ExtensionCreditError {
 
     #[msg("Advance PDA is already initialized")]
     AdvanceAlreadyActive,
+}
+
+impl From<ExtensionCreditCoreError> for ExtensionCreditError {
+    fn from(err: ExtensionCreditCoreError) -> Self {
+        match err {
+            ExtensionCreditCoreError::AdvanceTooLow => Self::AdvanceTooLow,
+            ExtensionCreditCoreError::SelfAdvance => Self::SelfAdvance,
+            ExtensionCreditCoreError::NotBacker => Self::NotBacker,
+            ExtensionCreditCoreError::InvalidBacker => Self::InvalidBacker,
+            ExtensionCreditCoreError::InvalidRecipient => Self::InvalidRecipient,
+            ExtensionCreditCoreError::NotFullyRecouped => Self::NotFullyRecouped,
+            ExtensionCreditCoreError::AlreadyFullyRecouped => Self::AlreadyFullyRecouped,
+            ExtensionCreditCoreError::VaultNotDrained => Self::VaultNotDrained,
+            ExtensionCreditCoreError::ArithmeticOverflow => Self::ArithmeticOverflow,
+            ExtensionCreditCoreError::InvalidLamportSource => Self::InvalidLamportSource,
+            ExtensionCreditCoreError::MissingActiveExtension => Self::MissingActiveExtension,
+            ExtensionCreditCoreError::ExtensionUnbonding => Self::ExtensionUnbonding,
+            ExtensionCreditCoreError::InsufficientExtensionBond => Self::InsufficientExtensionBond,
+            ExtensionCreditCoreError::AdvanceAlreadyActive => Self::AdvanceAlreadyActive,
+        }
+    }
 }

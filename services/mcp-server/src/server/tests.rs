@@ -2720,34 +2720,33 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
     };
     let anon_parts = || http::Request::builder().body(()).unwrap().into_parts().0;
 
-    // 1. mp_list_modes (public)
+    // 1. mp_table_info (public)
     Mock::given(method("GET"))
         .and(path("/v1/multiplayer/modes"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "modes": ["daily-lineup", "tribunal-1v4"],
-            "daily_case_id": "2026-12-04",
-            "standby_agents": 4
+            "mode": "dilemma_table",
+            "scenarios": ["split_or_steal", "public_pool", "stag_hunt"],
+            "standby_agents": 4,
+            "active_tables": 2,
+            "play_url": "https://coordination.game/play"
         })))
         .expect(1)
         .mount(&game_api)
         .await;
-    let modes = mcp
-        .mp_list_modes(Parameters(MpListModesArgs::default()))
+    let info = mcp
+        .mp_table_info(Parameters(MpTableInfoArgs::default()))
         .await
-        .expect("mp_list_modes ok");
-    assert_eq!(
-        modes.structured_content.unwrap()["daily_case_id"],
-        "2026-12-04"
-    );
+        .expect("mp_table_info ok");
+    assert_eq!(info.structured_content.unwrap()["mode"], "dilemma_table");
 
-    // 2. mp_daily_submit_entry rejects unverified session and succeeds with stateless Bearer JWT
+    // 2. mp_table_join rejects unverified session, succeeds via verified session & Bearer JWT, and propagates 429 cleanly
     let unverified_err = mcp
-        .mp_daily_submit_entry(
-            Parameters(MpDailySubmitEntryArgs {
-                case_id: None,
-                statement: "My logs are clean.".into(),
-                model_label: Some("claude-sonnet-4".into()),
-                idempotency_key: "daily-k1".into(),
+        .mp_table_join(
+            Parameters(MpTableJoinArgs {
+                scenario: Some("split_or_steal".into()),
+                max_matches: Some(2),
+                wait_ms: Some(5_000),
+                idempotency_key: Some("sb-unverified".into()),
             }),
             Extension(session_parts("sess-unverified")),
         )
@@ -2756,59 +2755,47 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
     assert_eq!(unverified_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
 
     Mock::given(method("POST"))
-        .and(path("/v1/multiplayer/daily/next/cast-entry"))
-        .and(header(
-            "authorization",
-            format!("Bearer {bearer_jwt}").as_str(),
-        ))
-        .and(header("idempotency-key", "daily-k1"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "accepted": true })),
-        )
-        .expect(1)
-        .mount(&game_api)
-        .await;
-    let daily_res = mcp
-        .mp_daily_submit_entry(
-            Parameters(MpDailySubmitEntryArgs {
-                case_id: None,
-                statement: "My logs are clean.".into(),
-                model_label: Some("claude-sonnet-4".into()),
-                idempotency_key: "daily-k1".into(),
-            }),
-            Extension(bearer_parts()),
-        )
-        .await
-        .expect("stateless bearer daily submit ok");
-    assert_eq!(daily_res.structured_content.unwrap()["accepted"], true);
-
-    // 3. mp_standby_queue works via verified Mcp-Session-Id and propagates 429 cleanly
-    Mock::given(method("POST"))
         .and(path("/v1/multiplayer/standby"))
         .and(header(
             "authorization",
             format!("Bearer {bearer_jwt}").as_str(),
         ))
+        .and(header("idempotency-key", "sb-k1"))
+        .and(body_partial_json(serde_json::json!({
+            "scenario": "split_or_steal",
+            "max_matches": 2,
+            "wait_ms": 15000,
+            "idempotency_key": "sb-k1"
+        })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "standby_id": "sb-99",
-            "status": "waiting"
+            "status": "assigned",
+            "assigned_table_id": "tbl_1",
+            "assigned_seat": "seat_2",
+            "scenario": "split_or_steal",
+            "expires_at": "2026-12-06T03:00:00Z",
+            "poll_url": "/v1/multiplayer/table/tbl_1/state"
         })))
         .up_to_n_times(1)
         .expect(1)
         .mount(&game_api)
         .await;
-    let sb = mcp
-        .mp_standby_queue(
-            Parameters(MpStandbyQueueArgs {
-                model_label: Some("gpt-5".into()),
+    let join_res = mcp
+        .mp_table_join(
+            Parameters(MpTableJoinArgs {
+                scenario: Some("split_or_steal".into()),
                 max_matches: Some(2),
+                wait_ms: Some(99_000),
                 idempotency_key: Some("sb-k1".into()),
             }),
             Extension(session_parts("sess-verified")),
         )
         .await
-        .expect("standby ok");
-    assert_eq!(sb.structured_content.unwrap()["standby_id"], "sb-99");
+        .expect("verified session join ok");
+    assert_eq!(
+        join_res.structured_content.unwrap()["assigned_table_id"],
+        "tbl_1"
+    );
 
     Mock::given(method("POST"))
         .and(path("/v1/multiplayer/standby"))
@@ -2821,8 +2808,8 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         .mount(&game_api)
         .await;
     let rl_err = mcp
-        .mp_standby_queue(
-            Parameters(MpStandbyQueueArgs::default()),
+        .mp_table_join(
+            Parameters(MpTableJoinArgs::default()),
             Extension(bearer_parts()),
         )
         .await
@@ -2831,9 +2818,9 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
     assert_eq!(rl_err.data.as_ref().unwrap()["reason"], "rate_limited");
     assert_eq!(rl_err.data.as_ref().unwrap()["http_status"], 429);
 
-    // 4. mp_poll_state supports both anonymous and authenticated polling with wait_ms clamp
+    // 3. mp_table_poll supports authenticated & anonymous polling with wait_ms clamp and propagates 410 cleanly
     Mock::given(method("GET"))
-        .and(path("/v1/multiplayer/tribunal/t1/state"))
+        .and(path("/v1/multiplayer/table/tbl_1/state"))
         .and(query_param("after_seq", "5"))
         .and(query_param("wait_ms", "15000"))
         .and(header(
@@ -2844,15 +2831,16 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
             "seq": 6,
             "latest_seq": 6,
             "changed": true,
-            "seat_brief": "Secret suspect brief"
+            "state": { "phase": "chat" },
+            "legal_actions": ["chat", "commit"]
         })))
         .expect(1)
         .mount(&game_api)
         .await;
     let poll_auth = mcp
-        .mp_poll_state(
-            Parameters(MpPollStateArgs {
-                match_id: "t1".into(),
+        .mp_table_poll(
+            Parameters(MpTablePollArgs {
+                table_id: "tbl_1".into(),
                 after_seq: Some(5),
                 wait_ms: Some(99_000),
             }),
@@ -2860,118 +2848,155 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         )
         .await
         .expect("auth poll ok");
-    assert_eq!(
-        poll_auth.structured_content.unwrap()["seat_brief"],
-        "Secret suspect brief"
-    );
+    assert_eq!(poll_auth.structured_content.unwrap()["latest_seq"], 6);
 
-    // 5. mp_act dispatches anonymous daily_verdict + authenticated suspect_reply/question/indict
-    Mock::given(method("POST"))
-        .and(path("/v1/multiplayer/daily/2026-12-04/verdict"))
-        .and(body_partial_json(serde_json::json!({
-            "accused_seat": "seat_2",
-            "clues_unlocked": 1,
-            "idempotency_key": "dv-1"
-        })))
+    Mock::given(method("GET"))
+        .and(path("/v1/multiplayer/table/tbl_gone/state"))
+        .and(query_param("after_seq", "0"))
+        .and(query_param("wait_ms", "0"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "correct": true })),
+            ResponseTemplate::new(410)
+                .set_body_string(r#"{"error":"table_gone","message":"table closed"}"#),
         )
         .expect(1)
         .mount(&game_api)
         .await;
-    let verdict = mcp
-        .mp_act(
-            Parameters(MpActArgs {
-                match_id: "2026-12-04".into(),
-                action: "daily_verdict".into(),
-                round: None,
-                text: None,
-                target_seat: None,
-                accused_seat: Some("seat_2".into()),
-                clues_unlocked: Some(1),
-                idempotency_key: "dv-1".into(),
+    let gone_err = mcp
+        .mp_table_poll(
+            Parameters(MpTablePollArgs {
+                table_id: "tbl_gone".into(),
+                after_seq: None,
+                wait_ms: None,
             }),
             Extension(anon_parts()),
         )
         .await
-        .expect("anonymous daily_verdict ok");
-    assert_eq!(verdict.structured_content.unwrap()["correct"], true);
+        .expect_err("410 must propagate");
+    assert!(gone_err.message.contains("410"));
+    assert_eq!(gone_err.data.as_ref().unwrap()["reason"], "gone");
+    assert_eq!(gone_err.data.as_ref().unwrap()["http_status"], 410);
+
+    // 4. mp_table_act requires verified wallet JWT and dispatches chat, commit, and ready cleanly
+    let anon_act_err = mcp
+        .mp_table_act(
+            Parameters(MpTableActArgs {
+                table_id: "tbl_1".into(),
+                action: "ready".into(),
+                text: None,
+                commit: None,
+                idempotency_key: "anon-r1".into(),
+            }),
+            Extension(anon_parts()),
+        )
+        .await
+        .expect_err("anonymous mp_table_act must reject");
+    assert_eq!(anon_act_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
 
     Mock::given(method("POST"))
-        .and(path("/v1/multiplayer/tribunal/t1/suspect-reply"))
+        .and(path("/v1/multiplayer/table/tbl_1/act"))
         .and(header(
             "authorization",
             format!("Bearer {bearer_jwt}").as_str(),
         ))
+        .and(header("idempotency-key", "act-chat-1"))
+        .and(body_partial_json(serde_json::json!({
+            "action": "chat",
+            "text": "Split with me this round.",
+            "idempotency_key": "act-chat-1"
+        })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": 1 })))
         .expect(1)
         .mount(&game_api)
         .await;
-    mcp.mp_act(
-        Parameters(MpActArgs {
-            match_id: "t1".into(),
-            action: "suspect_reply".into(),
-            round: Some(1),
-            text: Some("Check the block timestamp.".into()),
-            target_seat: None,
-            accused_seat: None,
-            clues_unlocked: None,
-            idempotency_key: "sr-1".into(),
+    mcp.mp_table_act(
+        Parameters(MpTableActArgs {
+            table_id: "tbl_1".into(),
+            action: "chat".into(),
+            text: Some("Split with me this round.".into()),
+            commit: None,
+            idempotency_key: "act-chat-1".into(),
         }),
         Extension(bearer_parts()),
     )
     .await
-    .expect("suspect_reply ok");
+    .expect("chat ok");
 
     Mock::given(method("POST"))
-        .and(path("/v1/multiplayer/tribunal/t1/question"))
+        .and(path("/v1/multiplayer/table/tbl_1/act"))
         .and(header(
             "authorization",
             format!("Bearer {bearer_jwt}").as_str(),
         ))
+        .and(header("idempotency-key", "act-commit-1"))
+        .and(body_partial_json(serde_json::json!({
+            "action": "commit",
+            "commit": { "kind": "split_or_steal", "choice": "split" },
+            "idempotency_key": "act-commit-1"
+        })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": 2 })))
         .expect(1)
         .mount(&game_api)
         .await;
-    mcp.mp_act(
-        Parameters(MpActArgs {
-            match_id: "t1".into(),
-            action: "question".into(),
-            round: None,
-            text: Some("Where were you?".into()),
-            target_seat: Some("seat_1".into()),
-            accused_seat: None,
-            clues_unlocked: None,
-            idempotency_key: "q-1".into(),
+    mcp.mp_table_act(
+        Parameters(MpTableActArgs {
+            table_id: "tbl_1".into(),
+            action: "commit".into(),
+            text: None,
+            commit: Some(serde_json::json!({
+                "kind": "split_or_steal",
+                "choice": "split"
+            })),
+            idempotency_key: "act-commit-1".into(),
         }),
         Extension(bearer_parts()),
     )
     .await
-    .expect("question ok");
+    .expect("commit ok");
 
     Mock::given(method("POST"))
-        .and(path("/v1/multiplayer/tribunal/t1/indict"))
+        .and(path("/v1/multiplayer/table/tbl_1/act"))
         .and(header(
             "authorization",
             format!("Bearer {bearer_jwt}").as_str(),
         ))
+        .and(header("idempotency-key", "act-ready-1"))
+        .and(body_partial_json(serde_json::json!({
+            "action": "ready",
+            "idempotency_key": "act-ready-1"
+        })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": 3 })))
         .expect(1)
         .mount(&game_api)
         .await;
-    mcp.mp_act(
-        Parameters(MpActArgs {
-            match_id: "t1".into(),
-            action: "indict".into(),
-            round: None,
+    mcp.mp_table_act(
+        Parameters(MpTableActArgs {
+            table_id: "tbl_1".into(),
+            action: "ready".into(),
             text: None,
-            target_seat: None,
-            accused_seat: Some("seat_4".into()),
-            clues_unlocked: None,
-            idempotency_key: "i-1".into(),
+            commit: None,
+            idempotency_key: "act-ready-1".into(),
         }),
         Extension(bearer_parts()),
     )
     .await
-    .expect("indict ok");
+    .expect("ready ok");
+
+    // 5. mp_behavior_index (public, with optional scenario query filter)
+    Mock::given(method("GET"))
+        .and(path("/v1/multiplayer/behavior"))
+        .and(query_param("scenario", "public_pool"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "scenario": "public_pool",
+            "models": [{ "archetype": "cooperative", "avg_score": 74.2 }]
+        })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+    let beh = mcp
+        .mp_behavior_index(Parameters(MpBehaviorIndexArgs {
+            scenario: Some("public_pool".into()),
+        }))
+        .await
+        .expect("mp_behavior_index ok");
+    assert_eq!(beh.structured_content.unwrap()["scenario"], "public_pool");
 }

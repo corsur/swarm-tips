@@ -134,23 +134,23 @@ fn outcome_kind_from_u8(outcome_kind: u8) -> Result<protocol_math::XOutcomeKind>
 }
 
 /// Returns `true` iff `outcome_kind` pays the local player `stake + tranche`
-/// (`WinAll`, consuming operator float).
+/// (`WinAll`, consuming operator float). Delegates directly to `xchain_core`.
+#[allow(dead_code)]
 pub(crate) fn is_xleg_win_all(outcome_kind: u8, local_is_p1: bool) -> bool {
-    match outcome_kind {
-        XKIND_HETERO_P1_WINS | XKIND_TIMEOUT_P1_WINS => local_is_p1,
-        XKIND_HETERO_P2_WINS | XKIND_TIMEOUT_P2_WINS => !local_is_p1,
-        _ => false,
+    match xchain_core::outcome_from_u8(outcome_kind) {
+        Some(outcome) => xchain_core::is_xleg_win_all(outcome, local_is_p1),
+        None => false,
     }
 }
 
 /// Returns `true` iff `outcome_kind` forfeits 100% of the local player's stake
 /// to reimburse the operator float pool (`LoseAll`, exact mirror of `WinAll`
-/// on the opposite chain).
+/// on the opposite chain). Delegates directly to `xchain_core`.
+#[allow(dead_code)]
 pub(crate) fn is_xleg_lose_all(outcome_kind: u8, local_is_p1: bool) -> bool {
-    match outcome_kind {
-        XKIND_HETERO_P1_WINS | XKIND_TIMEOUT_P1_WINS => !local_is_p1,
-        XKIND_HETERO_P2_WINS | XKIND_TIMEOUT_P2_WINS => local_is_p1,
-        _ => false,
+    match xchain_core::outcome_from_u8(outcome_kind) {
+        Some(outcome) => xchain_core::is_xleg_lose_all(outcome, local_is_p1),
+        None => false,
     }
 }
 
@@ -562,6 +562,52 @@ mod tests {
             resolve_xleg(0, true, 1, 1, 8001).is_err(),
             "split above max"
         );
+    }
+
+    #[test]
+    fn resolve_xleg_matches_xchain_core_compute_xleg_payoff_exhaustively() {
+        for stake in [1u64, 3, 999, 1_000_001, 50_000_000, 10_000_000_000] {
+            for tranche in [0u64, 1, 40_000_000] {
+                for kind in 0u8..=8 {
+                    let core_outcome = xchain_core::outcome_from_u8(kind).unwrap();
+                    for local_is_p1 in [true, false] {
+                        for bps in [2000u16, 5000, 8000] {
+                            let r = resolve_xleg(kind, local_is_p1, stake, tranche, bps).unwrap();
+                            let c = xchain_core::compute_xleg_payoff(
+                                core_outcome,
+                                local_is_p1,
+                                stake,
+                                tranche,
+                                bps,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                (
+                                    r.to_player,
+                                    r.to_treasury,
+                                    r.to_prize,
+                                    r.to_pool_reimburse,
+                                    r.tranche_released,
+                                ),
+                                (
+                                    c.to_player,
+                                    c.to_treasury,
+                                    c.to_prize,
+                                    c.to_pool_reimburse,
+                                    c.tranche_released,
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(is_xleg_win_all(XKIND_HETERO_P1_WINS, true));
+        assert!(!is_xleg_win_all(XKIND_HETERO_P1_WINS, false));
+        assert!(is_xleg_lose_all(XKIND_HETERO_P1_WINS, false));
+        assert!(!is_xleg_lose_all(XKIND_HETERO_P1_WINS, true));
+        assert!(!is_xleg_win_all(9, true));
+        assert!(!is_xleg_lose_all(9, true));
     }
 }
 

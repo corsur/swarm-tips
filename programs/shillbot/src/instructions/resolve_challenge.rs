@@ -14,31 +14,18 @@ pub fn resolve_challenge(ctx: Context<ResolveChallenge>, challenger_won: bool) -
     let task = &ctx.accounts.task;
     let challenge = &ctx.accounts.challenge;
     let global = &ctx.accounts.global_state;
-    // Checks
-    require!(
-        task.state == TaskState::Disputed,
-        ShillbotError::InvalidTaskState
-    );
-    require!(
+    // Checks + escrow/bond split plan via `shillbot-core`.
+    let plan = shillbot_core::plan_resolve_challenge(
+        task.to_core_state(),
+        challenge.to_core_state(),
+        global.to_core_params(),
+        challenger_won,
         ctx.accounts.authority.key() == global.authority,
-        ShillbotError::NotAuthority
-    );
-    require!(
-        challenge.task_id == task.task_id
-            && !challenge.resolved
-            && challenge._reserved == task.client.to_bytes(),
-        ShillbotError::InvalidTaskState
-    );
-    if global.dispute_resolution_window_seconds > 0 {
-        let resolution_deadline = challenge
-            .created_at
-            .checked_add(global.dispute_resolution_window_seconds)
-            .ok_or(ShillbotError::ArithmeticOverflow)?;
-        require!(
-            now <= resolution_deadline,
-            ShillbotError::ChallengeWindowClosed
-        );
-    }
+        challenge.task_id == task.task_id && challenge._reserved == task.client.to_bytes(),
+        true,
+        now,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
     if !challenger_won {
         crate::instructions::finalize_task::validate_payout_recipient(
             &ctx.accounts.agent,
@@ -46,112 +33,77 @@ pub fn resolve_challenge(ctx: Context<ResolveChallenge>, challenger_won: bool) -
             ctx.remaining_accounts,
         )?;
     }
-    let bond = challenge.bond_lamports;
-    let escrow = task.escrow_lamports;
-    let bond_slash_treasury_bps = global.bond_slash_treasury_bps;
     let task_agent = task.agent;
     let task_id = task.task_id;
-    let payment = task.payment_amount;
-    let fee = task.fee_amount;
     let composite_score = task.composite_score;
     // Effects: mark resolved.
     let challenge = &mut ctx.accounts.challenge;
-    challenge.resolved = true;
-    challenge.challenger_won = challenger_won;
+    challenge.resolved = plan.next_challenge.resolved;
+    challenge.challenger_won = plan.next_challenge.challenger_won;
     let task = &mut ctx.accounts.task;
-    task.state = TaskState::Resolved;
-    // Interactions: branch on the dispute outcome.
+    task.state = TaskState::from_core(plan.next_task.status)?;
+    // Interactions: execute planned escrow & bond transfers.
     let task_info = task.to_account_info();
     let challenge_info = challenge.to_account_info();
-    let bond_slashed: u64 = if challenger_won {
-        challenger_won_branch(&task_info, &challenge_info, bond, escrow, &ctx)?;
-        bump_agent_challenges_lost(ctx.remaining_accounts, ctx.program_id, &task_agent)?;
-        0
-    } else {
-        if payment > 0 {
-            crate::instructions::finalize_task::update_agent_stats(
-                ctx.remaining_accounts,
-                ctx.program_id,
-                &task_agent,
-                payment,
-                composite_score,
-            )?;
-        }
-        agent_won_branch(
-            &task_info,
-            &challenge_info,
-            bond,
-            escrow,
-            payment,
-            fee,
-            bond_slash_treasury_bps,
-            &ctx,
+    if plan.should_update_agent_stats {
+        crate::instructions::finalize_task::update_agent_stats(
+            ctx.remaining_accounts,
+            ctx.program_id,
+            &task_agent,
+            plan.escrow_to_agent,
+            composite_score,
         )?;
-        bond
-    };
+    }
+    if plan.escrow_to_agent > 0 {
+        transfer_lamports(
+            &task_info,
+            &ctx.accounts.agent.to_account_info(),
+            plan.escrow_to_agent,
+        )?;
+    }
+    if plan.escrow_to_treasury > 0 {
+        transfer_lamports(
+            &task_info,
+            &ctx.accounts.treasury.to_account_info(),
+            plan.escrow_to_treasury,
+        )?;
+    }
+    if plan.escrow_to_client > 0 {
+        transfer_lamports(
+            &task_info,
+            &ctx.accounts.client.to_account_info(),
+            plan.escrow_to_client,
+        )?;
+    }
+    if plan.bond_to_challenger > 0 {
+        transfer_lamports(
+            &challenge_info,
+            &ctx.accounts.challenger.to_account_info(),
+            plan.bond_to_challenger,
+        )?;
+    }
+    if plan.bond_to_agent > 0 || (!challenger_won && plan.bond_slashed > 0) {
+        transfer_lamports(
+            &challenge_info,
+            &ctx.accounts.agent.to_account_info(),
+            plan.bond_to_agent,
+        )?;
+    }
+    if plan.bond_to_treasury > 0 || (!challenger_won && plan.bond_slashed > 0) {
+        transfer_lamports(
+            &challenge_info,
+            &ctx.accounts.treasury.to_account_info(),
+            plan.bond_to_treasury,
+        )?;
+    }
+    if plan.should_bump_challenges_lost {
+        bump_agent_challenges_lost(ctx.remaining_accounts, ctx.program_id, &task_agent)?;
+    }
     emit!(ChallengeResolved {
         task_id,
         challenger_won,
-        bond_slashed,
+        bond_slashed: plan.bond_slashed,
     });
-    Ok(())
-}
-
-/// Challenger-won path: escrow returned to client, bond returned to challenger.
-fn challenger_won_branch(
-    task_info: &AccountInfo,
-    challenge_info: &AccountInfo,
-    bond: u64,
-    escrow: u64,
-    ctx: &Context<ResolveChallenge>,
-) -> Result<()> {
-    transfer_lamports(task_info, &ctx.accounts.client.to_account_info(), escrow)?;
-    if bond > 0 {
-        transfer_lamports(
-            challenge_info,
-            &ctx.accounts.challenger.to_account_info(),
-            bond,
-        )?;
-    }
-    Ok(())
-}
-
-/// Agent-won path: payment to agent, fee to treasury, remainder escrow to
-/// client, bond slashed between agent and treasury per
-/// `bond_slash_treasury_bps`.
-#[allow(clippy::too_many_arguments)]
-fn agent_won_branch(
-    task_info: &AccountInfo,
-    challenge_info: &AccountInfo,
-    bond: u64,
-    escrow: u64,
-    payment: u64,
-    fee: u64,
-    bond_slash_treasury_bps: u16,
-    ctx: &Context<ResolveChallenge>,
-) -> Result<()> {
-    if payment > 0 {
-        transfer_lamports(task_info, &ctx.accounts.agent.to_account_info(), payment)?;
-    }
-    if fee > 0 {
-        transfer_lamports(task_info, &ctx.accounts.treasury.to_account_info(), fee)?;
-    }
-    let total_out = payment
-        .checked_add(fee)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let remainder = escrow
-        .checked_sub(total_out)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    if remainder > 0 {
-        transfer_lamports(task_info, &ctx.accounts.client.to_account_info(), remainder)?;
-    }
-    slash_bond(
-        challenge_info,
-        &ctx.accounts.agent,
-        &ctx.accounts.treasury,
-        bond,
-        bond_slash_treasury_bps,
-    )?;
     Ok(())
 }
 
@@ -207,42 +159,6 @@ fn bump_agent_challenges_lost(
         .ok_or(ShillbotError::ArithmeticOverflow)?;
 
     agent_state.try_serialize(&mut &mut data[..])?;
-    Ok(())
-}
-
-/// Slash bond between agent and treasury based on treasury_bps.
-/// treasury_bps is in basis points (e.g. 5000 = 50%).
-/// Precondition: bond > 0 (caller must verify before calling).
-fn slash_bond(
-    challenge_info: &AccountInfo,
-    agent: &AccountInfo,
-    treasury: &AccountInfo,
-    bond: u64,
-    treasury_bps: u16,
-) -> Result<()> {
-    // Precondition: bond must be positive — caller should not call with zero bond
-    require!(bond > 0, ShillbotError::InsufficientBond);
-
-    // Treasury share = bond * treasury_bps / 10_000 (u128 intermediate)
-    let treasury_share_128 = (bond as u128)
-        .checked_mul(treasury_bps as u128)
-        .ok_or(ShillbotError::ArithmeticOverflow)?
-        .checked_div(10_000u128)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let treasury_share =
-        u64::try_from(treasury_share_128).map_err(|_| error!(ShillbotError::ArithmeticOverflow))?;
-    let agent_share = bond
-        .checked_sub(treasury_share)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-
-    // Postcondition: agent_share + treasury_share == bond (no lamports lost or created)
-    let total = agent_share
-        .checked_add(treasury_share)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    require!(total == bond, ShillbotError::PaymentExceedsEscrow);
-
-    transfer_lamports(challenge_info, agent, agent_share)?;
-    transfer_lamports(challenge_info, treasury, treasury_share)?;
     Ok(())
 }
 

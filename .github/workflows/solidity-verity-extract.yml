@@ -1,0 +1,112 @@
+name: Solidity Verity-to-Lean Extraction
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'evm/src/**'
+      - 'crates/xtask/src/extract_verity.rs'
+      - 'proofs/SoftwareFV/Verity/**'
+      - '.github/workflows/solidity-verity-extract.yml'
+  pull_request:
+    paths:
+      - 'evm/src/**'
+      - 'crates/xtask/src/extract_verity.rs'
+      - 'proofs/SoftwareFV/Verity/**'
+      - '.github/workflows/solidity-verity-extract.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: solidity-verity-extract-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERITY_REV: "7265baa246a33adfb69164ed9c57c5ada9b369e2"
+  VERITY_LEAN_TOOLCHAIN: "leanprover/lean4:v4.31.0"
+  SOLC_VERSION: "0.8.30"
+  SOLC_LONG_VERSION: "0.8.30+commit.73712a01"
+  SOLC_LINUX_AMD64_SHA256: "f3e987dc6ecebd4bd350c48edcbc320b46cf9e3109bd3fc3d88f1acaf4c428f7"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  extract-check:
+    name: Verity Solidity-to-Lean Zero-Axiom Extraction Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: solidity-verity-extract
+
+      - name: Install elan and pinned Lean 4.31.0 toolchain
+        run: |
+          set -euo pipefail
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain "${VERITY_LEAN_TOOLCHAIN}"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Cache pinned Verity checkout, .lake importer build, and solc-0.8.30
+        id: verity-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/swarm-verity
+          key: swarm-verity-${{ runner.os }}-${{ runner.arch }}-${{ env.VERITY_REV }}-${{ env.VERITY_LEAN_TOOLCHAIN }}-${{ env.SOLC_VERSION }}
+
+      - name: Prepare pinned Verity checkout and verity-importer-check .lake build
+        run: |
+          set -euo pipefail
+          VERITY_DIR="$HOME/.cache/swarm-verity/${VERITY_REV}"
+          if [ ! -d "${VERITY_DIR}/.git" ]; then
+            mkdir -p "$HOME/.cache/swarm-verity"
+            git clone --filter=blob:none https://github.com/lfglabs-dev/verity.git "${VERITY_DIR}"
+            git -C "${VERITY_DIR}" checkout --detach "${VERITY_REV}"
+          fi
+          ACTUAL_REV="$(git -C "${VERITY_DIR}" rev-parse HEAD)"
+          if [ "${ACTUAL_REV}" != "${VERITY_REV}" ]; then
+            echo "Verity rev mismatch: expected ${VERITY_REV}, got ${ACTUAL_REV}" >&2
+            exit 1
+          fi
+          if [ ! -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/SolidityImport/Import.olean" ] || \
+             [ ! -f "${VERITY_DIR}/.lake/build/bin/verity-import-check" ]; then
+            (
+              cd "${VERITY_DIR}"
+              lake exe cache get || true
+              lake build Compiler.SolidityImport.Import Compiler.SolidityImport.Coverage verity-importer-check
+            )
+          fi
+
+      - name: Install and SHA-256 verify pinned solc-0.8.30
+        run: |
+          set -euo pipefail
+          SOLC_DIR="$HOME/.cache/swarm-verity/${VERITY_REV}/.lake/solidity-import"
+          SOLC_BIN="${SOLC_DIR}/solc-${SOLC_VERSION}"
+          mkdir -p "${SOLC_DIR}"
+          if [ ! -f "${SOLC_BIN}" ] || \
+             [ "$(sha256sum "${SOLC_BIN}" | awk '{print $1}')" != "${SOLC_LINUX_AMD64_SHA256}" ]; then
+            curl -fsSL --retry 3 --max-time 180 \
+              -o "${SOLC_BIN}.tmp" \
+              "https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v${SOLC_LONG_VERSION}"
+            echo "${SOLC_LINUX_AMD64_SHA256}  ${SOLC_BIN}.tmp" | sha256sum -c -
+            chmod 0755 "${SOLC_BIN}.tmp"
+            mv "${SOLC_BIN}.tmp" "${SOLC_BIN}"
+          fi
+          "${SOLC_BIN}" --version
+
+      - name: Verify deterministic zero-axiom Verity Solidity-to-Lean extraction
+        run: |
+          cargo run --locked -p xtask -- extract-verity --check
+          cargo test --locked -p xtask -- extract_verity
+
+      - name: Assert Cargo.lock and extracted Lean files remained clean
+        run: git diff --exit-code Cargo.lock proofs/SoftwareFV

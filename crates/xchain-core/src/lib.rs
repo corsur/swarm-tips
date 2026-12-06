@@ -1,0 +1,2507 @@
+#![no_std]
+#![forbid(unsafe_code)]
+#![deny(warnings)]
+#![deny(clippy::all)]
+#![deny(clippy::arithmetic_side_effects)]
+
+//! Pure `no_std`, zero-dependency, Aeneas-clean cross-chain match state machine
+//! and settlement accounting core for `programs/coordination-game` (`xchain.rs`,
+//! `payoff.rs`, `cert.rs`, `state/xchain.rs`).
+//!
+//! Design invariants for zero-axiom Charon + Aeneas extraction to Lean 4:
+//! - `#![no_std]` with zero external dependencies and `#![forbid(unsafe_code)]`.
+//! - No `try_from().ok()`, `From`/`Into` trait conversions, `format!`, `panic!`,
+//!   `unwrap()`, or `expect()` in extracted functions.
+//! - Explicit range checks + checked arithmetic (`checked_add`, `checked_sub`,
+//!   `checked_mul`, `checked_div`) and explicit ADT `match` (no `PartialEq`
+//!   calls on enums inside extracted paths).
+
+/// Basis points denominator (`10_000 = 100%`).
+pub const BPS_DENOMINATOR: u64 = 10_000;
+/// Live-contract minimum treasury split in basis points (`GlobalConfig::MIN_TREASURY_SPLIT_BPS`).
+pub const MIN_TREASURY_SPLIT_BPS: u16 = 2_000;
+/// Live-contract maximum treasury split in basis points (`GlobalConfig::MAX_TREASURY_SPLIT_BPS`).
+pub const MAX_TREASURY_SPLIT_BPS: u16 = 8_000;
+
+/// Terminal transcript step count: both commits + both reveals.
+pub const TERMINAL_STEP_COUNT: u8 = 4;
+/// Sentinel `best_step_count` once an equivocation verdict is final.
+pub const EQUIVOCATION_FINAL_STEP: u8 = u8::MAX;
+/// Sentinel value for an unrevealed guess (`GUESS_UNREVEALED`).
+pub const GUESS_UNREVEALED: u8 = 255;
+
+/// Worst-case number of `claim_window_secs` intervals a contested leg can span:
+/// 1 initial window (`match_deadline + W`) + 1 `open_xclaim` (step 0)
+/// + 4 `supersede_xclaim` steps (`1..=TERMINAL_STEP_COUNT`)
+/// + 1 `submit_equivocation_proof` = 7.
+pub const MAX_CLAIM_WINDOW_MULTIPLIER: u32 = 7;
+
+/// Standard rolling 24-hour window (seconds) for aggregate daily tranche caps.
+pub const TRANCHE_WINDOW_SECS: i64 = 86_400;
+
+/// Bit 0 of `XChainMatch::player_is_p1`: local player is P1 in the payoff matrix.
+pub const PLAYER_IS_P1_MASK: u8 = 0x01;
+/// Bit 1 of `XChainMatch::player_is_p1`: claim window has been extended at least once.
+pub const CLAIM_EXTENDED_FLAG: u8 = 0x02;
+/// Bit 2 of `XChainMatch::player_is_p1`: match entered `Claiming` via the late-mirror window.
+pub const LATE_MIRROR_CLAIM_FLAG: u8 = 0x04;
+
+/// Cross-chain match lifecycle status mirroring `state::xchain::XChainStatus` byte-for-byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum XMatchStatusCore {
+    None = 0,
+    Funded = 1,
+    Locked = 2,
+    Claiming = 3,
+    Settled = 4,
+    ClaimSettled = 5,
+    RefundedNoCert = 6,
+    RefundedTimeout = 7,
+}
+
+/// Canonical 9-outcome wire enum mirroring `chain_core::game` (`0..=8`),
+/// `payoff::XKIND_*`, `protocol_math::XOutcomeKind`, and `evm/src/CertLib.sol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum XOutcomeCore {
+    HomogBothCorrect = 0,
+    HomogP1Correct = 1,
+    HomogP2Correct = 2,
+    BothWrong = 3,
+    HeteroP1Wins = 4,
+    HeteroP2Wins = 5,
+    TimeoutP1Wins = 6,
+    TimeoutP2Wins = 7,
+    TimeoutBothForfeit = 8,
+}
+
+/// Refund path selector for `plan_refund_xmatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RefundKindCore {
+    /// Funded match never locked before `fund_deadline`.
+    NoCert = 0,
+    /// Locked match abandoned past worst-case extended claim window + `2 * skew`.
+    Timeout = 1,
+}
+
+/// Pure, dependency-free error enum mapped onto `CoordinationError` at the Anchor boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum XChainCoreError {
+    InvalidStatus = 0,
+    CertMismatch = 1,
+    StaleQuote = 2,
+    DeadlineNotReached = 3,
+    DeadlinePassed = 4,
+    PoolInsufficient = 5,
+    TrancheTooLarge = 6,
+    DailyTrancheCapExceeded = 7,
+    BadConfig = 8,
+    BadOutcome = 9,
+    ArithmeticOverflow = 10,
+    InsufficientLamports = 11,
+    InvalidGameState = 12,
+}
+
+/// Per-leg settlement distribution mirroring `payoff::XLegResolution` and
+/// `protocol_math::XLegSplitV2`.
+///
+/// Conservation invariant:
+/// `to_player + to_treasury + to_prize + to_pool_reimburse + tranche_released == stake + tranche`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XLegSplitCore {
+    pub to_player: u64,
+    pub to_treasury: u64,
+    pub to_prize: u64,
+    pub to_pool_reimburse: u64,
+    pub tranche_released: u64,
+}
+
+/// Pure numeric/state-machine projection of `XChainMatch` (matching live layout semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreXMatch {
+    /// Bit-packed `player_is_p1` byte: bit 0 = `is_p1`, bit 1 = `claim_extended`,
+    /// bit 2 = `late_mirror_claim`.
+    pub flags: u8,
+    pub stake_lamports: u64,
+    pub tranche_lamports: u64,
+    pub fund_deadline: i64,
+    pub match_deadline: i64,
+    pub locked_at: i64,
+    pub claim_window_end: i64,
+    pub claim_window_secs: u32,
+    pub best_step_count: u8,
+    pub best_outcome_kind: u8,
+    pub local_equivocated: bool,
+    pub counter_equivocated: bool,
+    pub status: XMatchStatusCore,
+}
+
+/// Pure accounting projection of `XPayoutPool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreXPool {
+    pub free_lamports: u64,
+    pub locked_lamports: u64,
+    pub max_tranche_lamports: u64,
+    pub max_claim_window_secs: u32,
+    pub skew_margin_secs: u32,
+}
+
+/// Rolling aggregate tranche-lock window state (mirrors `CrossChainGame.sol` M6
+/// daily tranche cap + window rollover).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyTrancheWindow {
+    pub daily_tranche_cap: u64,
+    pub window_start: i64,
+    pub locked_in_window: u64,
+    pub window_secs: i64,
+}
+
+/// Pure transcript fields from `CheckpointArg` used to derive claim outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreCheckpoint {
+    pub step_count: u8,
+    pub p1_guess: u8,
+    pub p2_guess: u8,
+    pub first_committer: u8,
+    pub matchup_type: u8,
+}
+
+/// Output of `plan_lock_tranche`: updated match, updated pool, and optional updated daily window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockTranchePlan {
+    pub xmatch: CoreXMatch,
+    pub pool: CoreXPool,
+    pub daily_window: Option<DailyTrancheWindow>,
+}
+
+/// Output of `plan_settle_xmatch` and `plan_settle_xclaim`: updated match, updated pool,
+/// split breakdown, exact transfer legs, and whether the local player earned a win.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleXMatchPlan {
+    pub xmatch: CoreXMatch,
+    pub pool: CoreXPool,
+    pub outcome: XOutcomeCore,
+    pub split: XLegSplitCore,
+    pub effective_to_treasury: u64,
+    pub effective_to_prize: u64,
+    pub tranche_consumed: u64,
+    pub from_match_to_player: u64,
+    pub from_match_total: u64,
+    pub local_player_won: bool,
+}
+
+/// Output of `plan_refund_xmatch`: updated match, updated pool, exact stake returned
+/// to player, and tranche released back to `pool.free_lamports`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefundXMatchPlan {
+    pub xmatch: CoreXMatch,
+    pub pool: CoreXPool,
+    pub to_player: u64,
+    pub tranche_released: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Bit-packed flag helpers (matching `XChainMatch::player_is_p1` bitmasks)
+// ---------------------------------------------------------------------------
+
+/// Encodes the initial `player_is_p1` flag byte on `create_xmatch`.
+pub fn pack_initial_flags(player_is_p1: bool) -> u8 {
+    if player_is_p1 {
+        PLAYER_IS_P1_MASK
+    } else {
+        0
+    }
+}
+
+/// Returns `true` iff bit 0 (`PLAYER_IS_P1_MASK`) is set.
+pub fn flag_is_p1(flags: u8) -> bool {
+    (flags & PLAYER_IS_P1_MASK) != 0
+}
+
+/// Returns `true` iff bit 1 (`CLAIM_EXTENDED_FLAG`) is set.
+pub fn flag_claim_extended(flags: u8) -> bool {
+    (flags & CLAIM_EXTENDED_FLAG) != 0
+}
+
+/// Sets bit 1 (`CLAIM_EXTENDED_FLAG`) without disturbing any other flag bits.
+pub fn set_claim_extended_flag(flags: u8) -> u8 {
+    flags | CLAIM_EXTENDED_FLAG
+}
+
+/// Returns `true` iff bit 2 (`LATE_MIRROR_CLAIM_FLAG`) is set.
+pub fn flag_is_late_mirror_claim(flags: u8) -> bool {
+    (flags & LATE_MIRROR_CLAIM_FLAG) != 0
+}
+
+/// Sets bit 2 (`LATE_MIRROR_CLAIM_FLAG`) without disturbing any other flag bits.
+pub fn set_late_mirror_claim_flag(flags: u8) -> u8 {
+    flags | LATE_MIRROR_CLAIM_FLAG
+}
+
+// ---------------------------------------------------------------------------
+// Outcome wire conversion & classification
+// ---------------------------------------------------------------------------
+
+/// Decodes a wire `u8` outcome kind (`0..=8`) into `XOutcomeCore`.
+pub fn outcome_from_u8(value: u8) -> Option<XOutcomeCore> {
+    match value {
+        0 => Some(XOutcomeCore::HomogBothCorrect),
+        1 => Some(XOutcomeCore::HomogP1Correct),
+        2 => Some(XOutcomeCore::HomogP2Correct),
+        3 => Some(XOutcomeCore::BothWrong),
+        4 => Some(XOutcomeCore::HeteroP1Wins),
+        5 => Some(XOutcomeCore::HeteroP2Wins),
+        6 => Some(XOutcomeCore::TimeoutP1Wins),
+        7 => Some(XOutcomeCore::TimeoutP2Wins),
+        8 => Some(XOutcomeCore::TimeoutBothForfeit),
+        _ => None,
+    }
+}
+
+/// Encodes `XOutcomeCore` into its canonical wire `u8` (`0..=8`).
+pub fn outcome_to_u8(outcome: XOutcomeCore) -> u8 {
+    match outcome {
+        XOutcomeCore::HomogBothCorrect => 0,
+        XOutcomeCore::HomogP1Correct => 1,
+        XOutcomeCore::HomogP2Correct => 2,
+        XOutcomeCore::BothWrong => 3,
+        XOutcomeCore::HeteroP1Wins => 4,
+        XOutcomeCore::HeteroP2Wins => 5,
+        XOutcomeCore::TimeoutP1Wins => 6,
+        XOutcomeCore::TimeoutP2Wins => 7,
+        XOutcomeCore::TimeoutBothForfeit => 8,
+    }
+}
+
+/// Returns `true` iff `outcome` is one of the three timeout kinds (`6 | 7 | 8`).
+pub fn is_timeout_outcome(outcome: XOutcomeCore) -> bool {
+    matches!(
+        outcome,
+        XOutcomeCore::TimeoutP1Wins
+            | XOutcomeCore::TimeoutP2Wins
+            | XOutcomeCore::TimeoutBothForfeit
+    )
+}
+
+/// Returns `true` iff `outcome` pays the local player `stake + tranche` (`WinAll`,
+/// consuming operator float).
+pub fn is_xleg_win_all(outcome: XOutcomeCore, local_is_p1: bool) -> bool {
+    match outcome {
+        XOutcomeCore::HeteroP1Wins | XOutcomeCore::TimeoutP1Wins => local_is_p1,
+        XOutcomeCore::HeteroP2Wins | XOutcomeCore::TimeoutP2Wins => !local_is_p1,
+        XOutcomeCore::HomogBothCorrect
+        | XOutcomeCore::HomogP1Correct
+        | XOutcomeCore::HomogP2Correct
+        | XOutcomeCore::BothWrong
+        | XOutcomeCore::TimeoutBothForfeit => false,
+    }
+}
+
+/// Returns `true` iff `outcome` forfeits 100% of the local player's stake to reimburse
+/// the operator float pool (`LoseAll`, exact mirror of `WinAll` on the opposite chain).
+pub fn is_xleg_lose_all(outcome: XOutcomeCore, local_is_p1: bool) -> bool {
+    match outcome {
+        XOutcomeCore::HeteroP1Wins | XOutcomeCore::TimeoutP1Wins => !local_is_p1,
+        XOutcomeCore::HeteroP2Wins | XOutcomeCore::TimeoutP2Wins => local_is_p1,
+        XOutcomeCore::HomogBothCorrect
+        | XOutcomeCore::HomogP1Correct
+        | XOutcomeCore::HomogP2Correct
+        | XOutcomeCore::BothWrong
+        | XOutcomeCore::TimeoutBothForfeit => false,
+    }
+}
+
+/// Returns whether the local player earned a leaderboard win for `outcome`
+/// (mirrors `chain_core::game::outcome_to_wins`).
+pub fn outcome_local_won(outcome: XOutcomeCore, local_is_p1: bool) -> bool {
+    match outcome {
+        XOutcomeCore::HomogBothCorrect => true,
+        XOutcomeCore::HomogP1Correct | XOutcomeCore::HeteroP1Wins | XOutcomeCore::TimeoutP1Wins => {
+            local_is_p1
+        }
+        XOutcomeCore::HomogP2Correct | XOutcomeCore::HeteroP2Wins | XOutcomeCore::TimeoutP2Wins => {
+            !local_is_p1
+        }
+        XOutcomeCore::BothWrong | XOutcomeCore::TimeoutBothForfeit => false,
+    }
+}
+
+/// Recomputes the payoff-matrix outcome from a terminal transcript (`step_count == 4`).
+/// Mirrors `cert.rs::CheckpointArg::derive_terminal_outcome` and `CertLib.deriveTerminalOutcome`.
+pub fn derive_terminal_outcome(
+    p1_guess: u8,
+    p2_guess: u8,
+    first_committer: u8,
+    matchup_type: u8,
+) -> XOutcomeCore {
+    let p1_correct = p1_guess == matchup_type;
+    let p2_correct = p2_guess == matchup_type;
+    if matchup_type == 0 {
+        if p1_correct && p2_correct {
+            return XOutcomeCore::HomogBothCorrect;
+        }
+        if p1_correct {
+            return XOutcomeCore::HomogP1Correct;
+        }
+        if p2_correct {
+            return XOutcomeCore::HomogP2Correct;
+        }
+        return XOutcomeCore::BothWrong;
+    }
+    if !p1_correct && !p2_correct {
+        return XOutcomeCore::BothWrong;
+    }
+    if p1_correct == p2_correct {
+        return if first_committer == 1 {
+            XOutcomeCore::HeteroP1Wins
+        } else {
+            XOutcomeCore::HeteroP2Wins
+        };
+    }
+    if p1_correct {
+        XOutcomeCore::HeteroP1Wins
+    } else {
+        XOutcomeCore::HeteroP2Wins
+    }
+}
+
+/// Derives the outcome a checkpoint entitles a claimant to under the timeout
+/// semantics (committer/revealer wins; neither or inconsistent -> both forfeit).
+/// Mirrors `cert.rs::CheckpointArg::derive_claim_outcome` and `CertLib.deriveClaimOutcome`.
+pub fn derive_claim_outcome(
+    step_count: u8,
+    p1_guess: u8,
+    p2_guess: u8,
+    first_committer: u8,
+    matchup_type: u8,
+) -> XOutcomeCore {
+    if step_count == TERMINAL_STEP_COUNT {
+        return derive_terminal_outcome(p1_guess, p2_guess, first_committer, matchup_type);
+    }
+    if step_count == 1 {
+        return match first_committer {
+            1 => XOutcomeCore::TimeoutP1Wins,
+            2 => XOutcomeCore::TimeoutP2Wins,
+            _ => XOutcomeCore::TimeoutBothForfeit,
+        };
+    }
+    if step_count == 3 {
+        let p1_revealed = p1_guess != GUESS_UNREVEALED;
+        let p2_revealed = p2_guess != GUESS_UNREVEALED;
+        if p1_revealed == p2_revealed {
+            return XOutcomeCore::TimeoutBothForfeit;
+        }
+        return if p1_revealed {
+            XOutcomeCore::TimeoutP1Wins
+        } else {
+            XOutcomeCore::TimeoutP2Wins
+        };
+    }
+    XOutcomeCore::TimeoutBothForfeit
+}
+
+/// Caps a `WinAll` outcome to `HomogBothCorrect` (`KeepStake`) when a match entered
+/// `Claiming` via the post-`claim_window_end` cross-leg mirror window. Guarantees
+/// a late-mirrored leg can never draw from operator float while still allowing an
+/// honest player to recover 100% of their stake if challenged with a stale losing checkpoint.
+pub fn cap_late_mirror_outcome(
+    is_late_mirror: bool,
+    outcome: XOutcomeCore,
+    local_is_p1: bool,
+) -> XOutcomeCore {
+    if is_late_mirror && is_xleg_win_all(outcome, local_is_p1) {
+        XOutcomeCore::HomogBothCorrect
+    } else {
+        outcome
+    }
+}
+
+/// Order-independent equivocation slashing verdict:
+/// - both equivocated -> `TimeoutBothForfeit`
+/// - local-only -> local forfeits (counterparty wins this leg)
+/// - counter-only -> local wins this leg
+pub fn equivocation_outcome(local_is_p1: bool, local_eq: bool, counter_eq: bool) -> XOutcomeCore {
+    if local_eq && counter_eq {
+        return XOutcomeCore::TimeoutBothForfeit;
+    }
+    if local_eq {
+        return if local_is_p1 {
+            XOutcomeCore::TimeoutP2Wins
+        } else {
+            XOutcomeCore::TimeoutP1Wins
+        };
+    }
+    if local_is_p1 {
+        XOutcomeCore::TimeoutP1Wins
+    } else {
+        XOutcomeCore::TimeoutP2Wins
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic, 9-outcome payoff, and clock/window helpers
+// ---------------------------------------------------------------------------
+
+/// Checked `floor(a * b / denom)` computed in `u128` with an explicit `u64::MAX`
+/// range guard (Aeneas-clean, zero `try_from().ok()`).
+#[allow(clippy::cast_possible_truncation)]
+pub fn mul_div_u64(a: u64, b: u64, denom: u64) -> Option<u64> {
+    if denom == 0 {
+        return None;
+    }
+    let prod = (a as u128).checked_mul(b as u128)?;
+    let quot = prod.checked_div(denom as u128)?;
+    if quot > u64::MAX as u128 {
+        return None;
+    }
+    Some(quot as u64)
+}
+
+/// Validates that a certificate's `u128` tranche fits in `u64` (explicit range guard).
+#[allow(clippy::cast_possible_truncation)]
+pub fn checked_tranche_u64(tranche: u128) -> Result<u64, XChainCoreError> {
+    if tranche > u64::MAX as u128 {
+        return Err(XChainCoreError::TrancheTooLarge);
+    }
+    Ok(tranche as u64)
+}
+
+/// Enforces `quote_timestamp + quote_max_age_secs >= max(anchor_time, 0)` in `u128`.
+#[allow(clippy::cast_sign_loss)]
+pub fn check_quote_freshness(
+    quote_timestamp: u64,
+    quote_max_age_secs: u32,
+    anchor_time: i64,
+) -> Result<(), XChainCoreError> {
+    let valid_until = (quote_timestamp as u128)
+        .checked_add(quote_max_age_secs as u128)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let anchor = if anchor_time <= 0 {
+        0u128
+    } else {
+        anchor_time as u128
+    };
+    if valid_until >= anchor {
+        Ok(())
+    } else {
+        Err(XChainCoreError::StaleQuote)
+    }
+}
+
+/// Exact 9-outcome cross-chain per-leg payoff split matching
+/// `programs/coordination-game/src/payoff.rs::resolve_xleg` and
+/// `protocol_math::compute_xleg_split_v2` byte-for-byte.
+///
+/// Asserts exact lamport conservation on exit:
+/// `to_player + to_treasury + to_prize + to_pool_reimburse + tranche_released == stake + tranche`.
+pub fn compute_xleg_payoff(
+    outcome: XOutcomeCore,
+    local_is_p1: bool,
+    stake: u64,
+    tranche: u64,
+    treasury_split_bps: u16,
+) -> Result<XLegSplitCore, XChainCoreError> {
+    if stake == 0 {
+        return Err(XChainCoreError::ArithmeticOverflow);
+    }
+    if treasury_split_bps < MIN_TREASURY_SPLIT_BPS {
+        return Err(XChainCoreError::InvalidGameState);
+    }
+    if treasury_split_bps > MAX_TREASURY_SPLIT_BPS {
+        return Err(XChainCoreError::InvalidGameState);
+    }
+    let bps = treasury_split_bps as u64;
+    let total_win = stake
+        .checked_add(tranche)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let half = stake
+        .checked_div(2)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let half_forfeit = stake
+        .checked_sub(half)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let half_treasury = mul_div_u64(half_forfeit, bps, BPS_DENOMINATOR)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let half_prize = half_forfeit
+        .checked_sub(half_treasury)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let full_treasury =
+        mul_div_u64(stake, bps, BPS_DENOMINATOR).ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let full_prize = stake
+        .checked_sub(full_treasury)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+
+    let split = match outcome {
+        XOutcomeCore::HomogBothCorrect => XLegSplitCore {
+            to_player: stake,
+            to_treasury: 0,
+            to_prize: 0,
+            to_pool_reimburse: 0,
+            tranche_released: tranche,
+        },
+        XOutcomeCore::HomogP1Correct => {
+            if local_is_p1 {
+                XLegSplitCore {
+                    to_player: half,
+                    to_treasury: half_treasury,
+                    to_prize: half_prize,
+                    to_pool_reimburse: 0,
+                    tranche_released: tranche,
+                }
+            } else {
+                XLegSplitCore {
+                    to_player: 0,
+                    to_treasury: full_treasury,
+                    to_prize: full_prize,
+                    to_pool_reimburse: 0,
+                    tranche_released: tranche,
+                }
+            }
+        }
+        XOutcomeCore::HomogP2Correct => {
+            if local_is_p1 {
+                XLegSplitCore {
+                    to_player: 0,
+                    to_treasury: full_treasury,
+                    to_prize: full_prize,
+                    to_pool_reimburse: 0,
+                    tranche_released: tranche,
+                }
+            } else {
+                XLegSplitCore {
+                    to_player: half,
+                    to_treasury: half_treasury,
+                    to_prize: half_prize,
+                    to_pool_reimburse: 0,
+                    tranche_released: tranche,
+                }
+            }
+        }
+        XOutcomeCore::BothWrong | XOutcomeCore::TimeoutBothForfeit => XLegSplitCore {
+            to_player: 0,
+            to_treasury: full_treasury,
+            to_prize: full_prize,
+            to_pool_reimburse: 0,
+            tranche_released: tranche,
+        },
+        XOutcomeCore::HeteroP1Wins | XOutcomeCore::TimeoutP1Wins => {
+            if local_is_p1 {
+                XLegSplitCore {
+                    to_player: total_win,
+                    to_treasury: 0,
+                    to_prize: 0,
+                    to_pool_reimburse: 0,
+                    tranche_released: 0,
+                }
+            } else {
+                XLegSplitCore {
+                    to_player: 0,
+                    to_treasury: 0,
+                    to_prize: 0,
+                    to_pool_reimburse: stake,
+                    tranche_released: tranche,
+                }
+            }
+        }
+        XOutcomeCore::HeteroP2Wins | XOutcomeCore::TimeoutP2Wins => {
+            if local_is_p1 {
+                XLegSplitCore {
+                    to_player: 0,
+                    to_treasury: 0,
+                    to_prize: 0,
+                    to_pool_reimburse: stake,
+                    tranche_released: tranche,
+                }
+            } else {
+                XLegSplitCore {
+                    to_player: total_win,
+                    to_treasury: 0,
+                    to_prize: 0,
+                    to_pool_reimburse: 0,
+                    tranche_released: 0,
+                }
+            }
+        }
+    };
+
+    // Postcondition: every lamport of stake + locked tranche is routed exactly once.
+    let s1 = split
+        .to_player
+        .checked_add(split.to_treasury)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let s2 = s1
+        .checked_add(split.to_prize)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let s3 = s2
+        .checked_add(split.to_pool_reimburse)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let out = s3
+        .checked_add(split.tranche_released)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    if out != total_win {
+        return Err(XChainCoreError::ArithmeticOverflow);
+    }
+
+    Ok(split)
+}
+
+/// If the match's tournament was already finalized before cross-chain settlement,
+/// redirects `to_prize` into `treasury` so no lamports are stranded above the
+/// finalized `prize_snapshot` (P2-03).
+pub fn route_xleg_prize_for_tournament(
+    to_treasury: u64,
+    to_prize: u64,
+    tournament_finalized: bool,
+) -> Result<(u64, u64), XChainCoreError> {
+    if tournament_finalized {
+        let combined = to_treasury
+            .checked_add(to_prize)
+            .ok_or(XChainCoreError::ArithmeticOverflow)?;
+        Ok((combined, 0))
+    } else {
+        Ok((to_treasury, to_prize))
+    }
+}
+
+/// Computes `match_deadline + claim_window_secs`, bounded by `max_claim_window_secs`.
+pub fn claim_window_end(
+    match_deadline: i64,
+    claim_window_secs: u32,
+    max_claim_window_secs: u32,
+) -> Result<i64, XChainCoreError> {
+    if claim_window_secs > max_claim_window_secs {
+        return Err(XChainCoreError::BadConfig);
+    }
+    match_deadline
+        .checked_add(claim_window_secs as i64)
+        .ok_or(XChainCoreError::ArithmeticOverflow)
+}
+
+/// Computes the earliest unix timestamp (exclusive) when `refund_xmatch_timeout`
+/// may execute on a `Locked` match:
+/// `max(match_deadline + 7 * max_claim_window_secs + 2 * skew, claim_window_end + 2 * skew)`.
+pub fn compute_refund_timeout_opens_at(
+    match_deadline: i64,
+    max_claim_window_secs: u32,
+    skew_margin_secs: u32,
+    claim_window_end_ts: i64,
+) -> Result<i128, XChainCoreError> {
+    let skew_margin = 2i128
+        .checked_mul(skew_margin_secs as i128)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let worst_case_claim_span = (MAX_CLAIM_WINDOW_MULTIPLIER as i128)
+        .checked_mul(max_claim_window_secs as i128)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let pool_mid = (match_deadline as i128)
+        .checked_add(worst_case_claim_span)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let pool_opens_at = pool_mid
+        .checked_add(skew_margin)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let snapshotted_opens_at = (claim_window_end_ts as i128)
+        .checked_add(skew_margin)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    if pool_opens_at >= snapshotted_opens_at {
+        Ok(pool_opens_at)
+    } else {
+        Ok(snapshotted_opens_at)
+    }
+}
+
+/// Guarantees a full `m.claim_window_secs` response window from `now` whenever
+/// a claim is opened, superseded, or updated by counterparty equivocation (P0-01).
+pub fn maybe_extend_claim_window(m: CoreXMatch, now: i64) -> Result<CoreXMatch, XChainCoreError> {
+    let extended_end = now
+        .checked_add(m.claim_window_secs as i64)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let mut next = m;
+    if extended_end > next.claim_window_end {
+        next.flags = set_claim_extended_flag(next.flags);
+        next.claim_window_end = extended_end;
+    }
+    Ok(next)
+}
+
+// ---------------------------------------------------------------------------
+// Status & transition guards
+// ---------------------------------------------------------------------------
+
+/// Returns `true` iff a match is in `Funded` status and eligible for `lock_xtranche`.
+pub fn can_lock_xtranche(m: CoreXMatch) -> bool {
+    matches!(m.status, XMatchStatusCore::Funded)
+}
+
+/// Returns `true` iff terminal cert settlement (`settle_xmatch`) is permitted:
+/// `Locked`, or `Claiming` ONLY when no equivocation has been proven on either side.
+pub fn can_settle_xmatch(m: CoreXMatch) -> bool {
+    match m.status {
+        XMatchStatusCore::Locked => true,
+        XMatchStatusCore::Claiming => !m.local_equivocated && !m.counter_equivocated,
+        XMatchStatusCore::None
+        | XMatchStatusCore::Funded
+        | XMatchStatusCore::Settled
+        | XMatchStatusCore::ClaimSettled
+        | XMatchStatusCore::RefundedNoCert
+        | XMatchStatusCore::RefundedTimeout => false,
+    }
+}
+
+/// Returns `true` iff `status` is terminal and rent may be reclaimed via `close_xmatch`.
+pub fn can_close_xmatch(status: XMatchStatusCore) -> bool {
+    matches!(
+        status,
+        XMatchStatusCore::Settled
+            | XMatchStatusCore::ClaimSettled
+            | XMatchStatusCore::RefundedNoCert
+            | XMatchStatusCore::RefundedTimeout
+    )
+}
+
+/// Returns `true` iff `submit_equivocation_proof` may execute for `m`.
+/// Rejecting repeated counter-equivocation proofs (`!m.counter_equivocated`)
+/// ensures equivocation can extend the claim window at most once per match.
+pub fn can_submit_counter_equivocation(m: CoreXMatch) -> bool {
+    let active = matches!(
+        m.status,
+        XMatchStatusCore::Locked | XMatchStatusCore::Claiming
+    );
+    active && !m.counter_equivocated
+}
+
+/// Returns `true` iff `prove_local_equivocation` may execute for `m`.
+pub fn can_prove_local_equivocation(m: CoreXMatch) -> bool {
+    matches!(
+        m.status,
+        XMatchStatusCore::Locked | XMatchStatusCore::Claiming
+    )
+}
+
+/// Validates an outcome certificate's `(outcome_kind, step_count)` pair for `settle_xmatch`.
+pub fn validate_terminal_outcome(
+    outcome_kind: u8,
+    step_count: u8,
+) -> Result<XOutcomeCore, XChainCoreError> {
+    let outcome = outcome_from_u8(outcome_kind).ok_or(XChainCoreError::BadOutcome)?;
+    if step_count != TERMINAL_STEP_COUNT && !is_timeout_outcome(outcome) {
+        return Err(XChainCoreError::BadOutcome);
+    }
+    Ok(outcome)
+}
+
+/// Validates a checkpoint step count on `open_xclaim` (`0..=TERMINAL_STEP_COUNT`).
+pub fn validate_open_claim_step(step_count: u8) -> Result<(), XChainCoreError> {
+    if step_count > TERMINAL_STEP_COUNT {
+        return Err(XChainCoreError::BadOutcome);
+    }
+    Ok(())
+}
+
+/// Validates `open_xclaim` status and timing window, returning `is_late_mirror`.
+pub fn validate_open_xclaim_window(
+    m: CoreXMatch,
+    pool: CoreXPool,
+    now: i64,
+) -> Result<bool, XChainCoreError> {
+    let is_locked = matches!(m.status, XMatchStatusCore::Locked);
+    if !is_locked || m.local_equivocated {
+        return Err(XChainCoreError::InvalidStatus);
+    }
+    let is_late_mirror = now > m.claim_window_end;
+    if is_late_mirror {
+        let opens_at = compute_refund_timeout_opens_at(
+            m.match_deadline,
+            pool.max_claim_window_secs,
+            pool.skew_margin_secs,
+            m.claim_window_end,
+        )?;
+        if (now as i128) > opens_at {
+            return Err(XChainCoreError::DeadlinePassed);
+        }
+    }
+    Ok(is_late_mirror)
+}
+
+/// Validates `supersede_xclaim` status and claim window deadline.
+pub fn validate_supersede_window(m: CoreXMatch, now: i64) -> Result<(), XChainCoreError> {
+    if !matches!(m.status, XMatchStatusCore::Claiming) {
+        return Err(XChainCoreError::InvalidStatus);
+    }
+    if now > m.claim_window_end {
+        return Err(XChainCoreError::DeadlinePassed);
+    }
+    Ok(())
+}
+
+/// Validates a checkpoint step count on `supersede_xclaim`: equivocation verdicts are
+/// final, and `step_count` must strictly increase within `0..=TERMINAL_STEP_COUNT`.
+pub fn validate_supersede_step(m: CoreXMatch, step_count: u8) -> Result<(), XChainCoreError> {
+    if m.local_equivocated || m.best_step_count == EQUIVOCATION_FINAL_STEP {
+        return Err(XChainCoreError::BadOutcome);
+    }
+    if step_count <= m.best_step_count || step_count > TERMINAL_STEP_COUNT {
+        return Err(XChainCoreError::BadOutcome);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pool & match state-machine transitions
+// ---------------------------------------------------------------------------
+
+/// Initializes a clean `CoreXPool` with zero free/locked balance.
+pub fn plan_initialize_xpool(
+    max_tranche_lamports: u64,
+    max_claim_window_secs: u32,
+    skew_margin_secs: u32,
+) -> Result<CoreXPool, XChainCoreError> {
+    if skew_margin_secs == 0 {
+        return Err(XChainCoreError::BadConfig);
+    }
+    Ok(CoreXPool {
+        free_lamports: 0,
+        locked_lamports: 0,
+        max_tranche_lamports,
+        max_claim_window_secs,
+        skew_margin_secs,
+    })
+}
+
+/// Credits `amount` into `pool.free_lamports`.
+pub fn plan_pool_deposit(pool: CoreXPool, amount: u64) -> Result<CoreXPool, XChainCoreError> {
+    if amount == 0 {
+        return Err(XChainCoreError::BadConfig);
+    }
+    let next_free = pool
+        .free_lamports
+        .checked_add(amount)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    Ok(CoreXPool {
+        free_lamports: next_free,
+        locked_lamports: pool.locked_lamports,
+        max_tranche_lamports: pool.max_tranche_lamports,
+        max_claim_window_secs: pool.max_claim_window_secs,
+        skew_margin_secs: pool.skew_margin_secs,
+    })
+}
+
+/// Debits `amount` from `pool.free_lamports` (never touching `locked_lamports`),
+/// enforcing the pool account's rent floor.
+pub fn plan_pool_withdraw(
+    pool: CoreXPool,
+    amount: u64,
+    pool_lamports: u64,
+    pool_rent_floor: u64,
+) -> Result<CoreXPool, XChainCoreError> {
+    if amount > pool.free_lamports {
+        return Err(XChainCoreError::PoolInsufficient);
+    }
+    let after_lamports = pool_lamports.saturating_sub(amount);
+    if after_lamports < pool_rent_floor {
+        return Err(XChainCoreError::PoolInsufficient);
+    }
+    let next_free = pool
+        .free_lamports
+        .checked_sub(amount)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    Ok(CoreXPool {
+        free_lamports: next_free,
+        locked_lamports: pool.locked_lamports,
+        max_tranche_lamports: pool.max_tranche_lamports,
+        max_claim_window_secs: pool.max_claim_window_secs,
+        skew_margin_secs: pool.skew_margin_secs,
+    })
+}
+
+/// Validates deadlines and constructs the initial `Funded` match state.
+pub fn plan_create_xmatch(
+    player_is_p1: bool,
+    stake_lamports: u64,
+    fund_deadline: i64,
+    match_deadline: i64,
+    now: i64,
+) -> Result<CoreXMatch, XChainCoreError> {
+    if stake_lamports == 0 {
+        return Err(XChainCoreError::BadConfig);
+    }
+    if fund_deadline <= now || match_deadline <= fund_deadline {
+        return Err(XChainCoreError::DeadlinePassed);
+    }
+    Ok(CoreXMatch {
+        flags: pack_initial_flags(player_is_p1),
+        stake_lamports,
+        tranche_lamports: 0,
+        fund_deadline,
+        match_deadline,
+        locked_at: 0,
+        claim_window_end: 0,
+        claim_window_secs: 0,
+        best_step_count: 0,
+        best_outcome_kind: 0,
+        local_equivocated: false,
+        counter_equivocated: false,
+        status: XMatchStatusCore::Funded,
+    })
+}
+
+/// Evaluates the rolling aggregate daily tranche cap + window rollover (M6):
+/// resets `locked_in_window` to 0 and anchors `window_start = now` whenever
+/// `now >= window_start + window_secs`, then enforces `locked + tranche <= cap`.
+pub fn plan_daily_tranche_rollover(
+    window: DailyTrancheWindow,
+    tranche_lamports: u64,
+    now: i64,
+) -> Result<DailyTrancheWindow, XChainCoreError> {
+    if window.window_secs <= 0 {
+        return Err(XChainCoreError::BadConfig);
+    }
+    let window_end = window
+        .window_start
+        .checked_add(window.window_secs)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let new_window = now >= window_end;
+    let base_locked = if new_window {
+        0u64
+    } else {
+        window.locked_in_window
+    };
+    let next_locked = base_locked
+        .checked_add(tranche_lamports)
+        .ok_or(XChainCoreError::DailyTrancheCapExceeded)?;
+    if next_locked > window.daily_tranche_cap {
+        return Err(XChainCoreError::DailyTrancheCapExceeded);
+    }
+    let next_start = if new_window { now } else { window.window_start };
+    Ok(DailyTrancheWindow {
+        daily_tranche_cap: window.daily_tranche_cap,
+        window_start: next_start,
+        locked_in_window: next_locked,
+        window_secs: window.window_secs,
+    })
+}
+
+/// Transitions `Funded -> Locked`, moving `tranche_lamports` from `pool.free_lamports`
+/// to `pool.locked_lamports`, enforcing `max_tranche_lamports`, pool solvency, optional
+/// rolling daily tranche cap/window rollover, and `claim_window_secs <= max_claim_window_secs`.
+pub fn plan_lock_tranche(
+    m: CoreXMatch,
+    pool: CoreXPool,
+    daily_window: Option<DailyTrancheWindow>,
+    tranche_lamports: u64,
+    claim_window_secs: u32,
+    now: i64,
+) -> Result<LockTranchePlan, XChainCoreError> {
+    if !can_lock_xtranche(m) {
+        return Err(XChainCoreError::InvalidStatus);
+    }
+    if tranche_lamports > pool.max_tranche_lamports {
+        return Err(XChainCoreError::TrancheTooLarge);
+    }
+    if tranche_lamports > pool.free_lamports {
+        return Err(XChainCoreError::PoolInsufficient);
+    }
+    let next_daily_window = match daily_window {
+        Some(w) => Some(plan_daily_tranche_rollover(w, tranche_lamports, now)?),
+        None => None,
+    };
+    let window_end = claim_window_end(
+        m.match_deadline,
+        claim_window_secs,
+        pool.max_claim_window_secs,
+    )?;
+    let next_free = pool
+        .free_lamports
+        .checked_sub(tranche_lamports)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let next_locked = pool
+        .locked_lamports
+        .checked_add(tranche_lamports)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+
+    let mut next_match = m;
+    next_match.tranche_lamports = tranche_lamports;
+    next_match.locked_at = now;
+    next_match.claim_window_secs = claim_window_secs;
+    next_match.claim_window_end = window_end;
+    next_match.status = XMatchStatusCore::Locked;
+
+    let next_pool = CoreXPool {
+        free_lamports: next_free,
+        locked_lamports: next_locked,
+        max_tranche_lamports: pool.max_tranche_lamports,
+        max_claim_window_secs: pool.max_claim_window_secs,
+        skew_margin_secs: pool.skew_margin_secs,
+    };
+
+    Ok(LockTranchePlan {
+        xmatch: next_match,
+        pool: next_pool,
+        daily_window: next_daily_window,
+    })
+}
+
+/// Transitions `Locked -> Claiming` on a verified co-signed checkpoint, enforcing
+/// normal vs. late-mirror window rules, step bounds, and full response-window extension.
+pub fn plan_open_xclaim(
+    m: CoreXMatch,
+    pool: CoreXPool,
+    cp: CoreCheckpoint,
+    now: i64,
+) -> Result<CoreXMatch, XChainCoreError> {
+    let is_late_mirror = validate_open_xclaim_window(m, pool, now)?;
+    validate_open_claim_step(cp.step_count)?;
+    let claimed_outcome = derive_claim_outcome(
+        cp.step_count,
+        cp.p1_guess,
+        cp.p2_guess,
+        cp.first_committer,
+        cp.matchup_type,
+    );
+    let mut next = m;
+    if is_late_mirror {
+        if !is_xleg_lose_all(claimed_outcome, flag_is_p1(next.flags)) {
+            return Err(XChainCoreError::DeadlinePassed);
+        }
+        next.flags = set_late_mirror_claim_flag(next.flags);
+    }
+    let mut extended = maybe_extend_claim_window(next, now)?;
+    extended.status = XMatchStatusCore::Claiming;
+    extended.best_step_count = cp.step_count;
+    extended.best_outcome_kind = outcome_to_u8(claimed_outcome);
+    Ok(extended)
+}
+
+/// Advances an active `Claiming` match with a strictly higher verified checkpoint step
+/// (`best_step_count < step_count <= TERMINAL_STEP_COUNT`), extending the claim window
+/// and applying late-mirror `WinAll` capping when applicable.
+pub fn plan_supersede_xclaim(
+    m: CoreXMatch,
+    cp: CoreCheckpoint,
+    now: i64,
+) -> Result<CoreXMatch, XChainCoreError> {
+    validate_supersede_window(m, now)?;
+    validate_supersede_step(m, cp.step_count)?;
+    let mut next = maybe_extend_claim_window(m, now)?;
+    let raw_outcome = derive_claim_outcome(
+        cp.step_count,
+        cp.p1_guess,
+        cp.p2_guess,
+        cp.first_committer,
+        cp.matchup_type,
+    );
+    let capped = cap_late_mirror_outcome(
+        flag_is_late_mirror_claim(next.flags),
+        raw_outcome,
+        flag_is_p1(next.flags),
+    );
+    next.best_step_count = cp.step_count;
+    next.best_outcome_kind = outcome_to_u8(capped);
+    Ok(next)
+}
+
+/// Records a proven counterparty equivocation (`Locked | Claiming -> Claiming`, at most once),
+/// extends the claim window, sets the order-independent slashing outcome (respecting
+/// late-mirror capping), and finalizes `best_step_count = u8::MAX`.
+pub fn plan_counter_equivocation(
+    m: CoreXMatch,
+    step_a: u8,
+    step_b: u8,
+    digests_distinct: bool,
+    now: i64,
+) -> Result<CoreXMatch, XChainCoreError> {
+    if !can_submit_counter_equivocation(m) {
+        return Err(XChainCoreError::InvalidStatus);
+    }
+    if now > m.claim_window_end {
+        return Err(XChainCoreError::DeadlinePassed);
+    }
+    if step_a != step_b || !digests_distinct {
+        return Err(XChainCoreError::BadOutcome);
+    }
+    let mut next = maybe_extend_claim_window(m, now)?;
+    next.counter_equivocated = true;
+    next.status = XMatchStatusCore::Claiming;
+    let local_is_p1 = flag_is_p1(next.flags);
+    let raw = equivocation_outcome(local_is_p1, next.local_equivocated, true);
+    let capped = cap_late_mirror_outcome(flag_is_late_mirror_claim(next.flags), raw, local_is_p1);
+    next.best_outcome_kind = outcome_to_u8(capped);
+    next.best_step_count = EQUIVOCATION_FINAL_STEP;
+    Ok(next)
+}
+
+/// Records a proven local-player equivocation (`Locked | Claiming -> Claiming`),
+/// setting an un-supersedable forfeiture verdict (`best_step_count = u8::MAX`) that
+/// enables immediate settlement via `plan_settle_xclaim`.
+pub fn plan_local_equivocation(
+    m: CoreXMatch,
+    step_a: u8,
+    step_b: u8,
+    digests_distinct: bool,
+) -> Result<CoreXMatch, XChainCoreError> {
+    if !can_prove_local_equivocation(m) {
+        return Err(XChainCoreError::InvalidStatus);
+    }
+    if step_a != step_b || !digests_distinct {
+        return Err(XChainCoreError::BadOutcome);
+    }
+    let mut next = m;
+    next.local_equivocated = true;
+    next.status = XMatchStatusCore::Claiming;
+    let verdict = equivocation_outcome(flag_is_p1(next.flags), true, next.counter_equivocated);
+    next.best_outcome_kind = outcome_to_u8(verdict);
+    next.best_step_count = EQUIVOCATION_FINAL_STEP;
+    Ok(next)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_execute_settlement(
+    next_match: CoreXMatch,
+    pool: CoreXPool,
+    outcome: XOutcomeCore,
+    treasury_split_bps: u16,
+    tournament_finalized: bool,
+    pool_lamports: u64,
+    pool_rent_floor: u64,
+    xmatch_lamports: u64,
+    xmatch_rent_floor: u64,
+) -> Result<SettleXMatchPlan, XChainCoreError> {
+    let stake = next_match.stake_lamports;
+    let tranche = next_match.tranche_lamports;
+    let local_is_p1 = flag_is_p1(next_match.flags);
+
+    let split = compute_xleg_payoff(outcome, local_is_p1, stake, tranche, treasury_split_bps)?;
+
+    let next_locked = pool
+        .locked_lamports
+        .checked_sub(tranche)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let back_to_free = split
+        .tranche_released
+        .checked_add(split.to_pool_reimburse)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let next_free = pool
+        .free_lamports
+        .checked_add(back_to_free)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+
+    let (effective_to_treasury, effective_to_prize) =
+        route_xleg_prize_for_tournament(split.to_treasury, split.to_prize, tournament_finalized)?;
+
+    let tranche_consumed = tranche
+        .checked_sub(split.tranche_released)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let from_match_to_player = split
+        .to_player
+        .checked_sub(tranche_consumed)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let fm1 = effective_to_treasury
+        .checked_add(split.to_pool_reimburse)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let fm2 = fm1
+        .checked_add(effective_to_prize)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let from_match_total = fm2
+        .checked_add(from_match_to_player)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    if from_match_total != stake {
+        return Err(XChainCoreError::ArithmeticOverflow);
+    }
+
+    if pool_lamports.saturating_sub(tranche_consumed) < pool_rent_floor {
+        return Err(XChainCoreError::PoolInsufficient);
+    }
+    if xmatch_lamports.saturating_sub(from_match_total) < xmatch_rent_floor {
+        return Err(XChainCoreError::InsufficientLamports);
+    }
+
+    let next_pool = CoreXPool {
+        free_lamports: next_free,
+        locked_lamports: next_locked,
+        max_tranche_lamports: pool.max_tranche_lamports,
+        max_claim_window_secs: pool.max_claim_window_secs,
+        skew_margin_secs: pool.skew_margin_secs,
+    };
+
+    Ok(SettleXMatchPlan {
+        xmatch: next_match,
+        pool: next_pool,
+        outcome,
+        split,
+        effective_to_treasury,
+        effective_to_prize,
+        tranche_consumed,
+        from_match_to_player,
+        from_match_total,
+        local_player_won: outcome_local_won(outcome, local_is_p1),
+    })
+}
+
+/// Plans terminal-certificate settlement (`Locked | un-equivocated Claiming -> Settled`),
+/// computing exact pool `locked`/`free` deltas, transfer legs, rent-floor guards,
+/// tournament finalization routing, and lamport conservation.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_settle_xmatch(
+    m: CoreXMatch,
+    pool: CoreXPool,
+    outcome_kind: u8,
+    step_count: u8,
+    treasury_split_bps: u16,
+    tournament_finalized: bool,
+    pool_lamports: u64,
+    pool_rent_floor: u64,
+    xmatch_lamports: u64,
+    xmatch_rent_floor: u64,
+) -> Result<SettleXMatchPlan, XChainCoreError> {
+    if !can_settle_xmatch(m) {
+        return Err(XChainCoreError::InvalidStatus);
+    }
+    let outcome = validate_terminal_outcome(outcome_kind, step_count)?;
+    let mut next_match = m;
+    next_match.status = XMatchStatusCore::Settled;
+    plan_execute_settlement(
+        next_match,
+        pool,
+        outcome,
+        treasury_split_bps,
+        tournament_finalized,
+        pool_lamports,
+        pool_rent_floor,
+        xmatch_lamports,
+        xmatch_rent_floor,
+    )
+}
+
+/// Plans optimistic-claim settlement (`Claiming -> ClaimSettled`) once `now > claim_window_end`
+/// (or immediately when `local_equivocated` is proven), using the exact same pool accounting
+/// and conservation checks as `plan_settle_xmatch`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_settle_xclaim(
+    m: CoreXMatch,
+    pool: CoreXPool,
+    now: i64,
+    treasury_split_bps: u16,
+    tournament_finalized: bool,
+    pool_lamports: u64,
+    pool_rent_floor: u64,
+    xmatch_lamports: u64,
+    xmatch_rent_floor: u64,
+) -> Result<SettleXMatchPlan, XChainCoreError> {
+    if !matches!(m.status, XMatchStatusCore::Claiming) {
+        return Err(XChainCoreError::InvalidStatus);
+    }
+    if !m.local_equivocated && now <= m.claim_window_end {
+        return Err(XChainCoreError::DeadlineNotReached);
+    }
+    let outcome = outcome_from_u8(m.best_outcome_kind).ok_or(XChainCoreError::InvalidGameState)?;
+    let mut next_match = m;
+    next_match.status = XMatchStatusCore::ClaimSettled;
+    plan_execute_settlement(
+        next_match,
+        pool,
+        outcome,
+        treasury_split_bps,
+        tournament_finalized,
+        pool_lamports,
+        pool_rent_floor,
+        xmatch_lamports,
+        xmatch_rent_floor,
+    )
+}
+
+/// Plans a non-happy-path refund:
+/// - `RefundKindCore::NoCert`: `Funded -> RefundedNoCert` after `fund_deadline` (stake returned,
+///   pool untouched).
+/// - `RefundKindCore::Timeout`: `Locked -> RefundedTimeout` strictly after
+///   `compute_refund_timeout_opens_at(...)` (stake returned, locked tranche unlocked back to
+///   `pool.free_lamports`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_refund_xmatch(
+    m: CoreXMatch,
+    pool: CoreXPool,
+    kind: RefundKindCore,
+    now: i64,
+    pool_lamports: u64,
+    pool_rent_floor: u64,
+    xmatch_lamports: u64,
+    xmatch_rent_floor: u64,
+) -> Result<RefundXMatchPlan, XChainCoreError> {
+    match kind {
+        RefundKindCore::NoCert => {
+            if !matches!(m.status, XMatchStatusCore::Funded) {
+                return Err(XChainCoreError::InvalidStatus);
+            }
+            if now <= m.fund_deadline {
+                return Err(XChainCoreError::DeadlineNotReached);
+            }
+            let amount = m.stake_lamports;
+            if xmatch_lamports.saturating_sub(amount) < xmatch_rent_floor {
+                return Err(XChainCoreError::InsufficientLamports);
+            }
+            let mut next_match = m;
+            next_match.status = XMatchStatusCore::RefundedNoCert;
+            Ok(RefundXMatchPlan {
+                xmatch: next_match,
+                pool,
+                to_player: amount,
+                tranche_released: 0,
+            })
+        }
+        RefundKindCore::Timeout => {
+            if !matches!(m.status, XMatchStatusCore::Locked) {
+                return Err(XChainCoreError::InvalidStatus);
+            }
+            let opens_at = compute_refund_timeout_opens_at(
+                m.match_deadline,
+                pool.max_claim_window_secs,
+                pool.skew_margin_secs,
+                m.claim_window_end,
+            )?;
+            if (now as i128) <= opens_at {
+                return Err(XChainCoreError::DeadlineNotReached);
+            }
+            let tranche = m.tranche_lamports;
+            let amount = m.stake_lamports;
+            if pool_lamports < pool_rent_floor {
+                return Err(XChainCoreError::PoolInsufficient);
+            }
+            if xmatch_lamports.saturating_sub(amount) < xmatch_rent_floor {
+                return Err(XChainCoreError::InsufficientLamports);
+            }
+            let next_locked = pool
+                .locked_lamports
+                .checked_sub(tranche)
+                .ok_or(XChainCoreError::ArithmeticOverflow)?;
+            let next_free = pool
+                .free_lamports
+                .checked_add(tranche)
+                .ok_or(XChainCoreError::ArithmeticOverflow)?;
+            let mut next_match = m;
+            next_match.status = XMatchStatusCore::RefundedTimeout;
+            let next_pool = CoreXPool {
+                free_lamports: next_free,
+                locked_lamports: next_locked,
+                max_tranche_lamports: pool.max_tranche_lamports,
+                max_claim_window_secs: pool.max_claim_window_secs,
+                skew_margin_secs: pool.skew_margin_secs,
+            };
+            Ok(RefundXMatchPlan {
+                xmatch: next_match,
+                pool: next_pool,
+                to_player: amount,
+                tranche_released: tranche,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+
+    const ALL_OUTCOMES: [XOutcomeCore; 9] = [
+        XOutcomeCore::HomogBothCorrect,
+        XOutcomeCore::HomogP1Correct,
+        XOutcomeCore::HomogP2Correct,
+        XOutcomeCore::BothWrong,
+        XOutcomeCore::HeteroP1Wins,
+        XOutcomeCore::HeteroP2Wins,
+        XOutcomeCore::TimeoutP1Wins,
+        XOutcomeCore::TimeoutP2Wins,
+        XOutcomeCore::TimeoutBothForfeit,
+    ];
+
+    const RENT_FLOOR: u64 = 2_000_000;
+
+    fn sample_pool() -> CoreXPool {
+        let p = plan_initialize_xpool(100_000_000, 3_600, 900).unwrap();
+        plan_pool_deposit(p, 500_000_000).unwrap()
+    }
+
+    fn funded_match(player_is_p1: bool) -> CoreXMatch {
+        plan_create_xmatch(player_is_p1, 50_000_000, 1_000, 2_000, 500).unwrap()
+    }
+
+    fn locked_match_and_pool(player_is_p1: bool) -> (CoreXMatch, CoreXPool) {
+        let m = funded_match(player_is_p1);
+        let p = sample_pool();
+        let plan = plan_lock_tranche(m, p, None, 40_000_000, 3_600, 900).unwrap();
+        (plan.xmatch, plan.pool)
+    }
+
+    fn cp(step: u8, p1: u8, p2: u8, first: u8, matchup: u8) -> CoreCheckpoint {
+        CoreCheckpoint {
+            step_count: step,
+            p1_guess: p1,
+            p2_guess: p2,
+            first_committer: first,
+            matchup_type: matchup,
+        }
+    }
+
+    fn assert_split_conserved(s: XLegSplitCore, stake: u64, tranche: u64) {
+        let total_out = s
+            .to_player
+            .checked_add(s.to_treasury)
+            .unwrap()
+            .checked_add(s.to_prize)
+            .unwrap()
+            .checked_add(s.to_pool_reimburse)
+            .unwrap()
+            .checked_add(s.tranche_released)
+            .unwrap();
+        assert_eq!(total_out, stake.checked_add(tranche).unwrap());
+    }
+
+    #[test]
+    fn bit_packed_flags_preserve_independent_bits() {
+        for p1 in [false, true] {
+            let f0 = pack_initial_flags(p1);
+            assert_eq!(flag_is_p1(f0), p1);
+            assert!(!flag_claim_extended(f0));
+            assert!(!flag_is_late_mirror_claim(f0));
+
+            let f1 = set_claim_extended_flag(f0);
+            assert_eq!(flag_is_p1(f1), p1);
+            assert!(flag_claim_extended(f1));
+            assert!(!flag_is_late_mirror_claim(f1));
+
+            let f2 = set_late_mirror_claim_flag(f1);
+            assert_eq!(flag_is_p1(f2), p1);
+            assert!(flag_claim_extended(f2));
+            assert!(flag_is_late_mirror_claim(f2));
+
+            // Idempotency
+            assert_eq!(set_claim_extended_flag(f2), f2);
+            assert_eq!(set_late_mirror_claim_flag(f2), f2);
+        }
+    }
+
+    #[test]
+    fn outcome_u8_roundtrip_and_bounds() {
+        for (idx, outcome) in ALL_OUTCOMES.iter().enumerate() {
+            let code = outcome_to_u8(*outcome);
+            assert_eq!(code as usize, idx);
+            assert_eq!(outcome_from_u8(code), Some(*outcome));
+        }
+        assert_eq!(outcome_from_u8(9), None);
+        assert_eq!(outcome_from_u8(255), None);
+    }
+
+    #[test]
+    fn all_nine_outcomes_conserve_lamports_and_have_zero_net_float_drift() {
+        for stake in [1u64, 3, 999, 1_000_001, 50_000_000, 10_000_000_000] {
+            for tranche in [0u64, 1, 40_000_000] {
+                for bps in [MIN_TREASURY_SPLIT_BPS, 5_000, MAX_TREASURY_SPLIT_BPS] {
+                    for local_is_p1 in [true, false] {
+                        for outcome in ALL_OUTCOMES {
+                            let s = compute_xleg_payoff(outcome, local_is_p1, stake, tranche, bps)
+                                .unwrap();
+                            assert_split_conserved(s, stake, tranche);
+                        }
+                    }
+                }
+            }
+        }
+
+        // WinAll + LoseAll across opposite legs yields 0-net float drift across all bps.
+        let stake = 50_000_000u64;
+        let tranche = stake;
+        for outcome in [
+            XOutcomeCore::HeteroP1Wins,
+            XOutcomeCore::HeteroP2Wins,
+            XOutcomeCore::TimeoutP1Wins,
+            XOutcomeCore::TimeoutP2Wins,
+        ] {
+            for bps in [MIN_TREASURY_SPLIT_BPS, 5_000, MAX_TREASURY_SPLIT_BPS] {
+                let p1 = compute_xleg_payoff(outcome, true, stake, tranche, bps).unwrap();
+                let p2 = compute_xleg_payoff(outcome, false, stake, tranche, bps).unwrap();
+                let consumed = (tranche - p1.tranche_released) + (tranche - p2.tranche_released);
+                let reimbursed = p1.to_pool_reimburse + p2.to_pool_reimburse;
+                assert_eq!(reimbursed, consumed);
+                assert_eq!(p1.to_treasury, 0);
+                assert_eq!(p2.to_treasury, 0);
+            }
+        }
+
+        // Odd-stake HalfBack puts truncation dust into forfeit -> prize.
+        let hb = compute_xleg_payoff(
+            XOutcomeCore::HomogP1Correct,
+            true,
+            1_000_001,
+            7_000_000,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(hb.to_player, 500_000);
+        assert_eq!(hb.to_treasury, 250_000);
+        assert_eq!(hb.to_prize, 250_001);
+        assert_eq!(hb.to_pool_reimburse, 0);
+        assert_eq!(hb.tranche_released, 7_000_000);
+
+        // Invalid inputs fail closed with exact error codes.
+        assert_eq!(
+            compute_xleg_payoff(XOutcomeCore::HomogBothCorrect, true, 0, 1, 5_000),
+            Err(XChainCoreError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            compute_xleg_payoff(XOutcomeCore::HomogBothCorrect, true, 1, 1, 1_999),
+            Err(XChainCoreError::InvalidGameState)
+        );
+        assert_eq!(
+            compute_xleg_payoff(XOutcomeCore::HomogBothCorrect, true, 1, 1, 8_001),
+            Err(XChainCoreError::InvalidGameState)
+        );
+        assert_eq!(
+            compute_xleg_payoff(XOutcomeCore::HeteroP1Wins, true, u64::MAX, 1, 5_000),
+            Err(XChainCoreError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn pool_init_deposit_withdraw_and_solvency_guards() {
+        assert_eq!(
+            plan_initialize_xpool(100, 3_600, 0),
+            Err(XChainCoreError::BadConfig)
+        );
+        let p0 = plan_initialize_xpool(100_000_000, 3_600, 900).unwrap();
+        assert_eq!(p0.free_lamports, 0);
+        assert_eq!(p0.locked_lamports, 0);
+
+        assert_eq!(plan_pool_deposit(p0, 0), Err(XChainCoreError::BadConfig));
+        let p1 = plan_pool_deposit(p0, 100_000_000).unwrap();
+        assert_eq!(p1.free_lamports, 100_000_000);
+        assert_eq!(
+            plan_pool_deposit(p1, u64::MAX),
+            Err(XChainCoreError::ArithmeticOverflow)
+        );
+
+        // Lock 40M -> free = 60M, locked = 40M.
+        let m = funded_match(true);
+        let lock = plan_lock_tranche(m, p1, None, 40_000_000, 3_600, 900).unwrap();
+        assert_eq!(lock.pool.free_lamports, 60_000_000);
+        assert_eq!(lock.pool.locked_lamports, 40_000_000);
+
+        // Cannot withdraw more than free (locked collateral protected).
+        assert_eq!(
+            plan_pool_withdraw(lock.pool, 60_000_001, 100_000_000 + RENT_FLOOR, RENT_FLOOR),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        // Rent floor respected.
+        assert_eq!(
+            plan_pool_withdraw(lock.pool, 60_000_000, 60_000_000, RENT_FLOOR),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        // Valid withdrawal leaves locked untouched.
+        let p_after =
+            plan_pool_withdraw(lock.pool, 60_000_000, 100_000_000 + RENT_FLOOR, RENT_FLOOR)
+                .unwrap();
+        assert_eq!(p_after.free_lamports, 0);
+        assert_eq!(p_after.locked_lamports, 40_000_000);
+    }
+
+    #[test]
+    fn create_and_lock_tranche_with_daily_cap_and_window_rollover() {
+        // Invalid create configs
+        assert_eq!(
+            plan_create_xmatch(true, 0, 1_000, 2_000, 500),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_create_xmatch(true, 100, 500, 2_000, 500),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        assert_eq!(
+            plan_create_xmatch(true, 100, 1_000, 1_000, 500),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+
+        // Quote freshness & tranche u128 bounds
+        assert_eq!(check_quote_freshness(1_000, 300, 1_300), Ok(()));
+        assert_eq!(
+            check_quote_freshness(1_000, 300, 1_301),
+            Err(XChainCoreError::StaleQuote)
+        );
+        assert_eq!(check_quote_freshness(0, 0, -5), Ok(()));
+        assert_eq!(checked_tranche_u64(u64::MAX as u128), Ok(u64::MAX));
+        assert_eq!(
+            checked_tranche_u64((u64::MAX as u128) + 1),
+            Err(XChainCoreError::TrancheTooLarge)
+        );
+
+        let pool = sample_pool(); // free = 500M, max_tranche = 100M
+        let m1 = funded_match(true);
+        let m2 = funded_match(false);
+        let m3 = funded_match(true);
+
+        // Reject > max_tranche_lamports and > free_lamports and > max_claim_window_secs
+        assert_eq!(
+            plan_lock_tranche(m1, pool, None, 100_000_001, 3_600, 900),
+            Err(XChainCoreError::TrancheTooLarge)
+        );
+        let tiny_pool = CoreXPool {
+            free_lamports: 10_000_000,
+            ..pool
+        };
+        assert_eq!(
+            plan_lock_tranche(m1, tiny_pool, None, 20_000_000, 3_600, 900),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        assert_eq!(
+            plan_lock_tranche(m1, pool, None, 40_000_000, 3_601, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+
+        // Rolling 24h daily cap = 100M
+        let w0 = DailyTrancheWindow {
+            daily_tranche_cap: 100_000_000,
+            window_start: 100_000,
+            locked_in_window: 0,
+            window_secs: TRANCHE_WINDOW_SECS,
+        };
+        // Lock 1 (60M at t=100_500) -> window_locked = 60M
+        let l1 = plan_lock_tranche(m1, pool, Some(w0), 60_000_000, 3_600, 100_500).unwrap();
+        let w1 = l1.daily_window.unwrap();
+        assert_eq!(w1.window_start, 100_000);
+        assert_eq!(w1.locked_in_window, 60_000_000);
+        assert_eq!(l1.pool.locked_lamports, 60_000_000);
+        assert_eq!(l1.pool.free_lamports, 440_000_000);
+
+        // Lock 2 (50M at t=100_000 + 86_399) -> 60M + 50M > 100M -> rejected
+        assert_eq!(
+            plan_lock_tranche(
+                m2,
+                l1.pool,
+                Some(w1),
+                50_000_000,
+                3_600,
+                100_000 + TRANCHE_WINDOW_SECS - 1
+            ),
+            Err(XChainCoreError::DailyTrancheCapExceeded)
+        );
+
+        // Lock 2 (40M in same window) -> fills daily cap exactly to 100M
+        let l2 = plan_lock_tranche(
+            m2,
+            l1.pool,
+            Some(w1),
+            40_000_000,
+            3_600,
+            100_000 + TRANCHE_WINDOW_SECS - 1,
+        )
+        .unwrap();
+        let w2 = l2.daily_window.unwrap();
+        assert_eq!(w2.locked_in_window, 100_000_000);
+        assert_eq!(l2.pool.locked_lamports, 100_000_000);
+
+        // Lock 3 at rollover boundary t = 100_000 + 86_400 -> resets window!
+        let rollover_ts = 100_000 + TRANCHE_WINDOW_SECS;
+        let l3 = plan_lock_tranche(m3, l2.pool, Some(w2), 80_000_000, 3_600, rollover_ts).unwrap();
+        let w3 = l3.daily_window.unwrap();
+        assert_eq!(w3.window_start, rollover_ts);
+        assert_eq!(w3.locked_in_window, 80_000_000);
+        assert_eq!(l3.pool.locked_lamports, 180_000_000);
+        assert_eq!(l3.pool.free_lamports + l3.pool.locked_lamports, 500_000_000);
+
+        // Double-locking an already-Locked match is rejected.
+        assert_eq!(
+            plan_lock_tranche(l1.xmatch, l3.pool, None, 10_000_000, 3_600, rollover_ts),
+            Err(XChainCoreError::InvalidStatus)
+        );
+
+        // Zero or negative window_secs rejected.
+        let bad_w = DailyTrancheWindow {
+            window_secs: 0,
+            ..w0
+        };
+        assert_eq!(
+            plan_daily_tranche_rollover(bad_w, 1, 100_000),
+            Err(XChainCoreError::BadConfig)
+        );
+    }
+
+    #[test]
+    fn settle_xmatch_all_outcomes_and_finalized_tournament_redirect() {
+        for outcome in ALL_OUTCOMES {
+            for local_is_p1 in [true, false] {
+                for finalized in [false, true] {
+                    let (m, p) = locked_match_and_pool(local_is_p1);
+                    let step = if is_timeout_outcome(outcome) {
+                        1
+                    } else {
+                        TERMINAL_STEP_COUNT
+                    };
+                    let pool_bal = p.free_lamports + p.locked_lamports + RENT_FLOOR;
+                    let match_bal = m.stake_lamports + RENT_FLOOR;
+                    let plan = plan_settle_xmatch(
+                        m,
+                        p,
+                        outcome_to_u8(outcome),
+                        step,
+                        5_000,
+                        finalized,
+                        pool_bal,
+                        RENT_FLOOR,
+                        match_bal,
+                        RENT_FLOOR,
+                    )
+                    .unwrap();
+
+                    assert_eq!(plan.xmatch.status, XMatchStatusCore::Settled);
+                    assert!(can_close_xmatch(plan.xmatch.status));
+                    // Locked tranche fully released from pool.locked_lamports.
+                    assert_eq!(plan.pool.locked_lamports, 0);
+                    assert_eq!(plan.from_match_total, m.stake_lamports);
+                    if finalized {
+                        assert_eq!(plan.effective_to_prize, 0);
+                        assert_eq!(
+                            plan.effective_to_treasury,
+                            plan.split.to_treasury + plan.split.to_prize
+                        );
+                    } else {
+                        assert_eq!(plan.effective_to_treasury, plan.split.to_treasury);
+                        assert_eq!(plan.effective_to_prize, plan.split.to_prize);
+                    }
+                    // Exact pool balance delta matches transfers.
+                    let expected_pool_free = p.free_lamports
+                        + plan.split.tranche_released
+                        + plan.split.to_pool_reimburse;
+                    assert_eq!(plan.pool.free_lamports, expected_pool_free);
+                    // Total player payout = from_match_to_player + tranche_consumed.
+                    assert_eq!(
+                        plan.from_match_to_player + plan.tranche_consumed,
+                        plan.split.to_player
+                    );
+                }
+            }
+        }
+
+        // Non-timeout outcome with step_count != 4 is rejected.
+        let (m, p) = locked_match_and_pool(true);
+        assert_eq!(
+            plan_settle_xmatch(
+                m,
+                p,
+                outcome_to_u8(XOutcomeCore::HeteroP1Wins),
+                3,
+                5_000,
+                false,
+                600_000_000,
+                RENT_FLOOR,
+                60_000_000,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::BadOutcome)
+        );
+    }
+
+    #[test]
+    fn open_supersede_equivocation_and_worst_case_no_race_with_refund_timeout() {
+        let (leg_a, pool) = locked_match_and_pool(true);
+        // match_deadline = 2000, claim_window_secs = 3600 -> initial claim_window_end = 5600.
+        assert_eq!(leg_a.claim_window_end, 5_600);
+
+        // 1) open_xclaim(step 0) right at boundary t = 5600 -> extends to 5600 + 3600 = 9200.
+        let mut cur = plan_open_xclaim(leg_a, pool, cp(0, 255, 255, 255, 255), 5_600).unwrap();
+        assert_eq!(cur.status, XMatchStatusCore::Claiming);
+        assert_eq!(cur.claim_window_end, 9_200);
+        assert!(flag_claim_extended(cur.flags));
+        assert!(!flag_is_late_mirror_claim(cur.flags));
+        assert_eq!(cur.best_step_count, 0);
+        assert_eq!(
+            cur.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutBothForfeit)
+        );
+
+        // Cannot settle_xclaim before window closes.
+        assert_eq!(
+            plan_settle_xclaim(
+                cur,
+                pool,
+                cur.claim_window_end,
+                5_000,
+                false,
+                600_000_000,
+                RENT_FLOOR,
+                60_000_000,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::DeadlineNotReached)
+        );
+
+        // 2..5) supersede steps 1..=4 right at each boundary -> reaches 2000 + 6*3600 = 23600.
+        let steps = [
+            cp(1, 255, 255, 1, 255),
+            cp(2, 255, 255, 1, 255),
+            cp(3, 1, 255, 1, 255),
+            cp(4, 1, 0, 1, 1),
+        ];
+        for c in steps {
+            // Non-increasing step fails.
+            assert_eq!(
+                plan_supersede_xclaim(
+                    cur,
+                    cp(cur.best_step_count, 1, 0, 1, 1),
+                    cur.claim_window_end
+                ),
+                Err(XChainCoreError::BadOutcome)
+            );
+            cur = plan_supersede_xclaim(cur, c, cur.claim_window_end).unwrap();
+        }
+        assert_eq!(cur.best_step_count, 4);
+        assert_eq!(
+            cur.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::HeteroP1Wins)
+        );
+        assert_eq!(cur.claim_window_end, 2_000 + 6 * 3_600);
+
+        // Un-equivocated Claiming can still settle via terminal cert.
+        assert!(can_settle_xmatch(cur));
+
+        // 6) Counterparty equivocation right at boundary -> reaches 2000 + 7*3600 = 27200.
+        let after_eq = plan_counter_equivocation(cur, 2, 2, true, cur.claim_window_end).unwrap();
+        assert!(after_eq.counter_equivocated);
+        assert_eq!(after_eq.best_step_count, EQUIVOCATION_FINAL_STEP);
+        assert_eq!(
+            after_eq.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutP1Wins)
+        );
+        assert_eq!(after_eq.claim_window_end, 2_000 + 7 * 3_600);
+        assert!(!can_settle_xmatch(after_eq));
+        // Repeated counter-equivocation or further supersede rejected.
+        assert_eq!(
+            plan_counter_equivocation(after_eq, 2, 2, true, after_eq.claim_window_end),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        assert_eq!(
+            plan_supersede_xclaim(after_eq, cp(4, 1, 0, 1, 1), after_eq.claim_window_end),
+            Err(XChainCoreError::BadOutcome)
+        );
+
+        // Untouched Locked Leg B's timeout refund opens strictly AFTER Leg A's worst-case + 2*skew.
+        let opens_at = compute_refund_timeout_opens_at(
+            leg_a.match_deadline,
+            pool.max_claim_window_secs,
+            pool.skew_margin_secs,
+            leg_a.claim_window_end,
+        )
+        .unwrap();
+        assert_eq!(opens_at, (after_eq.claim_window_end as i128) + 2 * 900);
+
+        // Settle claim succeeds strictly after claim_window_end.
+        let settled = plan_settle_xclaim(
+            after_eq,
+            pool,
+            after_eq.claim_window_end + 1,
+            5_000,
+            false,
+            600_000_000,
+            RENT_FLOOR,
+            60_000_000,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        assert_eq!(settled.xmatch.status, XMatchStatusCore::ClaimSettled);
+        assert_eq!(settled.pool.locked_lamports, 0);
+        assert_eq!(settled.split.to_player, 90_000_000);
+        assert!(settled.local_player_won);
+    }
+
+    #[test]
+    fn late_mirror_claim_restricts_open_to_lose_all_and_caps_supersede_and_equivocation() {
+        let (m, pool) = locked_match_and_pool(true); // local is P1, claim_window_end = 5600
+        let late_ts = 5_601;
+
+        // WinAll or BothForfeit cannot open a late-mirror claim.
+        assert_eq!(
+            plan_open_xclaim(m, pool, cp(1, 255, 255, 1, 255), late_ts),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        assert_eq!(
+            plan_open_xclaim(m, pool, cp(0, 255, 255, 255, 255), late_ts),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+
+        // LoseAll (TimeoutP2Wins when local is P1) opens a late-mirror claim.
+        let opened = plan_open_xclaim(m, pool, cp(1, 255, 255, 2, 255), late_ts).unwrap();
+        assert!(flag_is_late_mirror_claim(opened.flags));
+        assert_eq!(
+            opened.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutP2Wins)
+        );
+
+        // Superseding with a terminal WinAll (HeteroP1Wins) is capped to HomogBothCorrect (0 float drawn).
+        let sup = plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), late_ts + 10).unwrap();
+        assert_eq!(
+            sup.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::HomogBothCorrect)
+        );
+
+        // Counter-equivocation on a late-mirror claim is ALSO capped to HomogBothCorrect.
+        let eq = plan_counter_equivocation(opened, 1, 1, true, late_ts + 10).unwrap();
+        assert_eq!(
+            eq.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::HomogBothCorrect)
+        );
+
+        // Past refund timeout opens_at, even LoseAll cannot open a late-mirror claim.
+        let opens_at = compute_refund_timeout_opens_at(
+            m.match_deadline,
+            pool.max_claim_window_secs,
+            pool.skew_margin_secs,
+            m.claim_window_end,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_open_xclaim(m, pool, cp(1, 255, 255, 2, 255), (opens_at as i64) + 1),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+    }
+
+    #[test]
+    fn local_equivocation_slashes_immediately_and_combines_symmetrically_with_counter() {
+        let (m, pool) = locked_match_and_pool(true);
+
+        // Local equivocation only -> P2 wins (local forfeits), immediate settle_xclaim allowed.
+        let leq = plan_local_equivocation(m, 2, 2, true).unwrap();
+        assert!(leq.local_equivocated);
+        assert_eq!(leq.status, XMatchStatusCore::Claiming);
+        assert_eq!(leq.best_step_count, EQUIVOCATION_FINAL_STEP);
+        assert_eq!(
+            leq.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutP2Wins)
+        );
+        assert!(!can_settle_xmatch(leq));
+
+        // Immediate settle_xclaim BEFORE claim_window_end succeeds when local_equivocated!
+        let settled = plan_settle_xclaim(
+            leq,
+            pool,
+            m.locked_at + 1,
+            5_000,
+            false,
+            600_000_000,
+            RENT_FLOOR,
+            60_000_000,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        assert_eq!(settled.split.to_player, 0);
+        assert_eq!(settled.split.to_pool_reimburse, m.stake_lamports);
+        assert_eq!(settled.split.tranche_released, m.tranche_lamports);
+        assert_eq!(settled.pool.locked_lamports, 0);
+        assert!(!settled.local_player_won);
+
+        // Order-independence: counter then local == local then counter == TimeoutBothForfeit.
+        let ceq_first = plan_counter_equivocation(m, 2, 2, true, 3_000).unwrap();
+        let both_1 = plan_local_equivocation(ceq_first, 2, 2, true).unwrap();
+        let both_2 = plan_counter_equivocation(leq, 2, 2, true, 3_000).unwrap();
+        assert_eq!(
+            both_1.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutBothForfeit)
+        );
+        assert_eq!(
+            both_2.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutBothForfeit)
+        );
+    }
+
+    #[test]
+    fn refund_nocert_and_refund_timeout_conserve_stake_and_unlock_pool() {
+        let m_funded = funded_match(true);
+        let pool = sample_pool();
+
+        // No-cert refund rejected at or before fund_deadline.
+        assert_eq!(
+            plan_refund_xmatch(
+                m_funded,
+                pool,
+                RefundKindCore::NoCert,
+                m_funded.fund_deadline,
+                0,
+                0,
+                m_funded.stake_lamports + RENT_FLOOR,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::DeadlineNotReached)
+        );
+        // No-cert refund succeeds after fund_deadline, pool untouched.
+        let r_nc = plan_refund_xmatch(
+            m_funded,
+            pool,
+            RefundKindCore::NoCert,
+            m_funded.fund_deadline + 1,
+            0,
+            0,
+            m_funded.stake_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        assert_eq!(r_nc.xmatch.status, XMatchStatusCore::RefundedNoCert);
+        assert_eq!(r_nc.to_player, m_funded.stake_lamports);
+        assert_eq!(r_nc.tranche_released, 0);
+        assert_eq!(r_nc.pool, pool);
+        assert!(can_close_xmatch(r_nc.xmatch.status));
+
+        // Timeout refund on Locked match
+        let (m_locked, p_locked) = locked_match_and_pool(false);
+        let opens_at = compute_refund_timeout_opens_at(
+            m_locked.match_deadline,
+            p_locked.max_claim_window_secs,
+            p_locked.skew_margin_secs,
+            m_locked.claim_window_end,
+        )
+        .unwrap() as i64;
+
+        // Rejected at opens_at (strict > required).
+        assert_eq!(
+            plan_refund_xmatch(
+                m_locked,
+                p_locked,
+                RefundKindCore::Timeout,
+                opens_at,
+                500_000_000 + RENT_FLOOR,
+                RENT_FLOOR,
+                m_locked.stake_lamports + RENT_FLOOR,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::DeadlineNotReached)
+        );
+
+        // Succeeds at opens_at + 1, unlocking full tranche back to free.
+        let r_to = plan_refund_xmatch(
+            m_locked,
+            p_locked,
+            RefundKindCore::Timeout,
+            opens_at + 1,
+            500_000_000 + RENT_FLOOR,
+            RENT_FLOOR,
+            m_locked.stake_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        assert_eq!(r_to.xmatch.status, XMatchStatusCore::RefundedTimeout);
+        assert_eq!(r_to.to_player, m_locked.stake_lamports);
+        assert_eq!(r_to.tranche_released, m_locked.tranche_lamports);
+        assert_eq!(r_to.pool.locked_lamports, 0);
+        assert_eq!(r_to.pool.free_lamports, 500_000_000);
+        assert!(can_close_xmatch(r_to.xmatch.status));
+
+        // Claiming match cannot flat-refund via Timeout.
+        let claiming =
+            plan_open_xclaim(m_locked, p_locked, cp(0, 255, 255, 255, 255), 3_000).unwrap();
+        assert_eq!(
+            plan_refund_xmatch(
+                claiming,
+                p_locked,
+                RefundKindCore::Timeout,
+                opens_at + 10_000,
+                500_000_000 + RENT_FLOOR,
+                RENT_FLOOR,
+                claiming.stake_lamports + RENT_FLOOR,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::InvalidStatus)
+        );
+    }
+
+    #[test]
+    fn derive_claim_outcome_covers_every_step_and_defensive_guard() {
+        // step 0 and 2 -> both forfeit
+        assert_eq!(
+            derive_claim_outcome(0, 255, 255, 255, 255),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        assert_eq!(
+            derive_claim_outcome(2, 255, 255, 1, 255),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        // step 1 -> committer wins; invalid committer -> both forfeit
+        assert_eq!(
+            derive_claim_outcome(1, 255, 255, 1, 255),
+            XOutcomeCore::TimeoutP1Wins
+        );
+        assert_eq!(
+            derive_claim_outcome(1, 255, 255, 2, 255),
+            XOutcomeCore::TimeoutP2Wins
+        );
+        assert_eq!(
+            derive_claim_outcome(1, 255, 255, 0, 255),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        // step 3 -> sole revealer wins; both or neither revealed -> both forfeit
+        assert_eq!(
+            derive_claim_outcome(3, 0, 255, 1, 255),
+            XOutcomeCore::TimeoutP1Wins
+        );
+        assert_eq!(
+            derive_claim_outcome(3, 255, 1, 1, 255),
+            XOutcomeCore::TimeoutP2Wins
+        );
+        assert_eq!(
+            derive_claim_outcome(3, 0, 1, 1, 255),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        assert_eq!(
+            derive_claim_outcome(3, 255, 255, 1, 255),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        // step 4 -> full terminal payoff matrix
+        assert_eq!(
+            derive_claim_outcome(4, 0, 0, 1, 0),
+            XOutcomeCore::HomogBothCorrect
+        );
+        assert_eq!(
+            derive_claim_outcome(4, 0, 1, 1, 0),
+            XOutcomeCore::HomogP1Correct
+        );
+        assert_eq!(
+            derive_claim_outcome(4, 1, 0, 1, 0),
+            XOutcomeCore::HomogP2Correct
+        );
+        assert_eq!(derive_claim_outcome(4, 1, 1, 1, 0), XOutcomeCore::BothWrong);
+        assert_eq!(
+            derive_claim_outcome(4, 1, 1, 1, 1),
+            XOutcomeCore::HeteroP1Wins
+        );
+        assert_eq!(
+            derive_claim_outcome(4, 1, 1, 2, 1),
+            XOutcomeCore::HeteroP2Wins
+        );
+        assert_eq!(
+            derive_claim_outcome(4, 1, 0, 2, 1),
+            XOutcomeCore::HeteroP1Wins
+        );
+        assert_eq!(
+            derive_claim_outcome(4, 0, 1, 1, 1),
+            XOutcomeCore::HeteroP2Wins
+        );
+        assert_eq!(derive_claim_outcome(4, 0, 0, 1, 1), XOutcomeCore::BothWrong);
+    }
+
+    #[test]
+    fn multi_match_pool_solvency_invariant_holds_across_interleaved_lifecycle() {
+        // Track active locked tranches across 4 interleaved matches (settle, claim settle,
+        // timeout refund, no-cert refund) and assert pool.locked_lamports == sum(active_tranches).
+        let mut pool = sample_pool(); // 500M free, 0 locked
+        let m1 = funded_match(true);
+        let m2 = funded_match(false);
+        let m3 = funded_match(true);
+        let m4 = funded_match(false);
+
+        let l1 = plan_lock_tranche(m1, pool, None, 40_000_000, 3_600, 900).unwrap();
+        pool = l1.pool;
+        let l2 = plan_lock_tranche(m2, pool, None, 30_000_000, 3_600, 900).unwrap();
+        pool = l2.pool;
+        let l3 = plan_lock_tranche(m3, pool, None, 25_000_000, 3_600, 900).unwrap();
+        pool = l3.pool;
+        assert_eq!(pool.locked_lamports, 95_000_000);
+        assert_eq!(pool.free_lamports, 405_000_000);
+
+        // m4 refunds no-cert (was never locked) -> locked stays 95M.
+        let r4 = plan_refund_xmatch(
+            m4,
+            pool,
+            RefundKindCore::NoCert,
+            1_001,
+            0,
+            0,
+            m4.stake_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        pool = r4.pool;
+        assert_eq!(pool.locked_lamports, 95_000_000);
+
+        // m1 settles as local WinAll -> consumes 40M tranche; locked drops to 55M.
+        let s1 = plan_settle_xmatch(
+            l1.xmatch,
+            pool,
+            outcome_to_u8(XOutcomeCore::HeteroP1Wins),
+            4,
+            5_000,
+            false,
+            pool.free_lamports + pool.locked_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+            l1.xmatch.stake_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        pool = s1.pool;
+        assert_eq!(pool.locked_lamports, 55_000_000);
+        assert_eq!(pool.free_lamports, 405_000_000);
+
+        // m2 settles via claim as local LoseAll -> releases 30M tranche + reimburses 50M stake; locked drops to 25M.
+        let c2 = plan_open_xclaim(l2.xmatch, pool, cp(1, 255, 255, 1, 255), 3_000).unwrap();
+        let s2 = plan_settle_xclaim(
+            c2,
+            pool,
+            c2.claim_window_end + 1,
+            5_000,
+            false,
+            pool.free_lamports + pool.locked_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+            c2.stake_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        pool = s2.pool;
+        assert_eq!(pool.locked_lamports, 25_000_000);
+        assert_eq!(pool.free_lamports, 405_000_000 + 30_000_000 + 50_000_000);
+
+        // m3 timeout refunds -> releases 25M tranche; locked drops to 0.
+        let opens_at = compute_refund_timeout_opens_at(
+            l3.xmatch.match_deadline,
+            pool.max_claim_window_secs,
+            pool.skew_margin_secs,
+            l3.xmatch.claim_window_end,
+        )
+        .unwrap() as i64;
+        let r3 = plan_refund_xmatch(
+            l3.xmatch,
+            pool,
+            RefundKindCore::Timeout,
+            opens_at + 1,
+            pool.free_lamports + pool.locked_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+            l3.xmatch.stake_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        pool = r3.pool;
+        assert_eq!(pool.locked_lamports, 0);
+        assert_eq!(pool.free_lamports, 510_000_000); // 500M - 40M (m1 win) + 50M (m2 lose reimburse)
+    }
+
+    #[test]
+    fn mul_div_u64_and_refund_timeout_snapshotted_branch_edge_cases() {
+        assert_eq!(mul_div_u64(1, 1, 0), None);
+        assert_eq!(mul_div_u64(u64::MAX, 1, 1), Some(u64::MAX));
+        assert_eq!(mul_div_u64(u64::MAX, 2, 2), Some(u64::MAX));
+        assert_eq!(mul_div_u64(u64::MAX, 2, 1), None);
+        assert_eq!(mul_div_u64(u64::MAX, u64::MAX, 1), None);
+
+        // When snapshotted claim_window_end exceeds match_deadline + 7 * max_claim_window_secs,
+        // compute_refund_timeout_opens_at returns claim_window_end + 2 * skew.
+        let opens = compute_refund_timeout_opens_at(2_000, 100, 50, 50_000).unwrap();
+        assert_eq!(opens, 50_100);
+    }
+
+    #[test]
+    fn outcome_local_won_and_can_close_xmatch_exhaustive() {
+        let expected_wins = [
+            (XOutcomeCore::HomogBothCorrect, true, true),
+            (XOutcomeCore::HomogP1Correct, true, false),
+            (XOutcomeCore::HomogP2Correct, false, true),
+            (XOutcomeCore::BothWrong, false, false),
+            (XOutcomeCore::HeteroP1Wins, true, false),
+            (XOutcomeCore::HeteroP2Wins, false, true),
+            (XOutcomeCore::TimeoutP1Wins, true, false),
+            (XOutcomeCore::TimeoutP2Wins, false, true),
+            (XOutcomeCore::TimeoutBothForfeit, false, false),
+        ];
+        for (outcome, p1_won, p2_won) in expected_wins {
+            assert_eq!(outcome_local_won(outcome, true), p1_won);
+            assert_eq!(outcome_local_won(outcome, false), p2_won);
+        }
+
+        assert!(!can_close_xmatch(XMatchStatusCore::None));
+        assert!(!can_close_xmatch(XMatchStatusCore::Funded));
+        assert!(!can_close_xmatch(XMatchStatusCore::Locked));
+        assert!(!can_close_xmatch(XMatchStatusCore::Claiming));
+        assert!(can_close_xmatch(XMatchStatusCore::Settled));
+        assert!(can_close_xmatch(XMatchStatusCore::ClaimSettled));
+        assert!(can_close_xmatch(XMatchStatusCore::RefundedNoCert));
+        assert!(can_close_xmatch(XMatchStatusCore::RefundedTimeout));
+    }
+
+    #[test]
+    fn error_paths_across_settle_claim_equivocation_refund_and_rollover() {
+        let (m_locked, pool) = locked_match_and_pool(true);
+        let m_funded = funded_match(true);
+
+        // Rent-floor guards on settle_xmatch (WinAll draws tranche from pool; stake from match).
+        assert_eq!(
+            plan_settle_xmatch(
+                m_locked,
+                pool,
+                outcome_to_u8(XOutcomeCore::HeteroP1Wins),
+                4,
+                5_000,
+                false,
+                m_locked.tranche_lamports + RENT_FLOOR - 1,
+                RENT_FLOOR,
+                m_locked.stake_lamports + RENT_FLOOR,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        assert_eq!(
+            plan_settle_xmatch(
+                m_locked,
+                pool,
+                outcome_to_u8(XOutcomeCore::HeteroP1Wins),
+                4,
+                5_000,
+                false,
+                m_locked.tranche_lamports + RENT_FLOOR,
+                RENT_FLOOR,
+                m_locked.stake_lamports + RENT_FLOOR - 1,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::InsufficientLamports)
+        );
+
+        // Wrong statuses rejected by settle_xmatch, settle_xclaim, open_xclaim, supersede, equivocation, refund.
+        assert_eq!(
+            plan_settle_xmatch(
+                m_funded,
+                pool,
+                0,
+                4,
+                5_000,
+                false,
+                600_000_000,
+                RENT_FLOOR,
+                60_000_000,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        assert_eq!(
+            plan_settle_xclaim(
+                m_locked,
+                pool,
+                99_999,
+                5_000,
+                false,
+                600_000_000,
+                RENT_FLOOR,
+                60_000_000,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        assert_eq!(
+            plan_open_xclaim(m_funded, pool, cp(0, 255, 255, 255, 255), 900),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        assert_eq!(
+            plan_open_xclaim(m_locked, pool, cp(5, 255, 255, 255, 255), 3_000),
+            Err(XChainCoreError::BadOutcome)
+        );
+        assert_eq!(
+            plan_supersede_xclaim(m_locked, cp(1, 255, 255, 1, 255), 3_000),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        assert_eq!(
+            plan_counter_equivocation(m_locked, 1, 2, true, 3_000),
+            Err(XChainCoreError::BadOutcome)
+        );
+        assert_eq!(
+            plan_counter_equivocation(m_locked, 1, 1, false, 3_000),
+            Err(XChainCoreError::BadOutcome)
+        );
+        assert_eq!(
+            plan_counter_equivocation(m_locked, 1, 1, true, m_locked.claim_window_end + 1),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        assert_eq!(
+            plan_local_equivocation(m_funded, 1, 1, true),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        assert_eq!(
+            plan_local_equivocation(m_locked, 1, 2, true),
+            Err(XChainCoreError::BadOutcome)
+        );
+        assert_eq!(
+            plan_local_equivocation(m_locked, 1, 1, false),
+            Err(XChainCoreError::BadOutcome)
+        );
+
+        // Refund rent-floor and status rejections.
+        assert_eq!(
+            plan_refund_xmatch(
+                m_locked,
+                pool,
+                RefundKindCore::NoCert,
+                99_999,
+                0,
+                0,
+                60_000_000,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        assert_eq!(
+            plan_refund_xmatch(
+                m_funded,
+                pool,
+                RefundKindCore::NoCert,
+                m_funded.fund_deadline + 1,
+                0,
+                0,
+                m_funded.stake_lamports + RENT_FLOOR - 1,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::InsufficientLamports)
+        );
+        let opens_at = compute_refund_timeout_opens_at(
+            m_locked.match_deadline,
+            pool.max_claim_window_secs,
+            pool.skew_margin_secs,
+            m_locked.claim_window_end,
+        )
+        .unwrap() as i64;
+        assert_eq!(
+            plan_refund_xmatch(
+                m_locked,
+                pool,
+                RefundKindCore::Timeout,
+                opens_at + 1,
+                RENT_FLOOR - 1,
+                RENT_FLOOR,
+                m_locked.stake_lamports + RENT_FLOOR,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        assert_eq!(
+            plan_refund_xmatch(
+                m_locked,
+                pool,
+                RefundKindCore::Timeout,
+                opens_at + 1,
+                500_000_000 + RENT_FLOOR,
+                RENT_FLOOR,
+                m_locked.stake_lamports + RENT_FLOOR - 1,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::InsufficientLamports)
+        );
+
+        // Daily tranche rollover overflow edge cases.
+        let overflow_w = DailyTrancheWindow {
+            daily_tranche_cap: u64::MAX,
+            window_start: 100,
+            locked_in_window: u64::MAX,
+            window_secs: TRANCHE_WINDOW_SECS,
+        };
+        assert_eq!(
+            plan_daily_tranche_rollover(overflow_w, 1, 200),
+            Err(XChainCoreError::DailyTrancheCapExceeded)
+        );
+        let i64_ov_w = DailyTrancheWindow {
+            daily_tranche_cap: 100,
+            window_start: i64::MAX,
+            locked_in_window: 0,
+            window_secs: 1,
+        };
+        assert_eq!(
+            plan_daily_tranche_rollover(i64_ov_w, 1, i64::MAX),
+            Err(XChainCoreError::ArithmeticOverflow)
+        );
+    }
+}

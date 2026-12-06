@@ -27,25 +27,12 @@ pub(crate) fn validate_close_agent_state(
     agent_key: &Pubkey,
     now: i64,
 ) -> Result<()> {
-    // Checks: agent owns this state
-    require!(agent_state.agent == *agent_key, ShillbotError::NotTaskAgent);
-
-    // Checks: no active claims
-    require!(
-        agent_state.claimed_count == 0,
-        ShillbotError::AgentStateHasActiveClaims
-    );
-
-    // Checks: cannot close AgentState to erase lost challenges (SC-MED-04)
-    require!(
-        agent_state.total_challenges_lost == 0,
-        ShillbotError::InvalidTaskState
-    );
-
-    // Checks: cannot close AgentState to bypass an active score-0 strike cooldown (T1-07)
-    crate::instructions::claim_task::validate_strike_cooldown(agent_state, now)?;
-
-    Ok(())
+    shillbot_core::plan_close_agent_state(
+        agent_state.to_core_state(),
+        agent_state.agent == *agent_key,
+        now,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))
 }
 
 #[derive(Accounts)]

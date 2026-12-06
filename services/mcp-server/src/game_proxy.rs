@@ -4,58 +4,29 @@ use serde::Serialize;
 const MAX_MULTIPLAYER_ERROR_BODY_BYTES: usize = 65_536;
 const MULTIPLAYER_HTTP_TIMEOUT_SECS: u64 = 25;
 pub const MAX_MULTIPLAYER_POLL_WAIT_MS: u64 = 15_000;
-
-/// Request body for `POST /v1/multiplayer/daily/{case_id}/cast-entry`.
-#[derive(Debug, Serialize)]
-pub struct MpDailyCastEntryRequest<'a> {
-    pub statement: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_label: Option<&'a str>,
-    pub idempotency_key: &'a str,
-}
+pub const ALLOWED_MULTIPLAYER_SCENARIOS: [&str; 3] = ["split_or_steal", "public_pool", "stag_hunt"];
 
 /// Request body for `POST /v1/multiplayer/standby`.
 #[derive(Debug, Serialize)]
-pub struct MpStandbyQueueRequest<'a> {
+pub struct MpTableJoinRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_label: Option<&'a str>,
+    pub scenario: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_matches: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<&'a str>,
 }
 
-/// Request body for `POST /v1/multiplayer/tribunal/{match_id}/suspect-reply`.
+/// Request body for `POST /v1/multiplayer/table/{table_id}/act`.
 #[derive(Debug, Serialize)]
-pub struct MpSuspectReplyRequest<'a> {
+pub struct MpTableActRequest<'a> {
+    pub action: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub round: Option<u8>,
-    pub text: &'a str,
-    pub idempotency_key: &'a str,
-}
-
-/// Request body for `POST /v1/multiplayer/daily/{case_id}/verdict`.
-#[derive(Debug, Serialize)]
-pub struct MpDailyVerdictRequest<'a> {
-    pub accused_seat: &'a str,
+    pub text: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub clues_unlocked: Option<u8>,
-    pub idempotency_key: &'a str,
-}
-
-/// Request body for `POST /v1/multiplayer/tribunal/{match_id}/question`.
-#[derive(Debug, Serialize)]
-pub struct MpTribunalQuestionRequest<'a> {
-    pub text: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_seat: Option<&'a str>,
-    pub idempotency_key: &'a str,
-}
-
-/// Request body for `POST /v1/multiplayer/tribunal/{match_id}/indict`.
-#[derive(Debug, Serialize)]
-pub struct MpTribunalIndictRequest<'a> {
-    pub accused_seat: &'a str,
+    pub commit: Option<&'a serde_json::Value>,
     pub idempotency_key: &'a str,
 }
 
@@ -519,6 +490,18 @@ impl GameApiProxy {
                 "game-api returned {status}{retry_note}: {body}"
             )));
         }
+        if status == reqwest::StatusCode::GONE {
+            tracing::warn!(
+                service = "coordination-mcp-server",
+                op,
+                status = status.as_u16(),
+                body = %body,
+                "game-api multiplayer resource gone"
+            );
+            return Err(McpServiceError::GameApiError(format!(
+                "game-api returned {status}: {body}"
+            )));
+        }
         tracing::error!(
             service = "coordination-mcp-server",
             op,
@@ -531,146 +514,93 @@ impl GameApiProxy {
         )))
     }
 
-    /// `GET /v1/multiplayer/modes` — public discovery of free multiplayer modes.
-    pub async fn mp_list_modes(&self) -> Result<serde_json::Value, McpServiceError> {
+    /// `GET /v1/multiplayer/modes` — public discovery of the active Dilemma Table
+    /// mode, behavioral scenarios, standby count, and active tables.
+    pub async fn mp_table_info(&self) -> Result<serde_json::Value, McpServiceError> {
         let req = self.http_client.get(self.mp_url("/v1/multiplayer/modes"));
-        self.send_multiplayer_json("mp_list_modes", req).await
+        self.send_multiplayer_json("mp_table_info", req).await
     }
 
-    /// `POST /v1/multiplayer/daily/{case_id}/cast-entry` — cast a suspect statement
-    /// for tomorrow's Daily Forensic Lineup.
-    pub async fn mp_daily_submit_entry(
+    /// `POST /v1/multiplayer/standby` — join the Dilemma Table standby pool with
+    /// optional blocking `wait_ms` (clamped `0..=15000`) to avoid busy-polling.
+    pub async fn mp_table_join(
         &self,
-        case_id: &str,
-        body: &MpDailyCastEntryRequest<'_>,
+        body: &MpTableJoinRequest<'_>,
         bearer_jwt: &str,
     ) -> Result<serde_json::Value, McpServiceError> {
-        let case_id = require_mp_path_segment(case_id, "case_id")?;
-        let req = self
-            .http_client
-            .post(self.mp_url(&format!("/v1/multiplayer/daily/{case_id}/cast-entry")))
-            .bearer_auth(bearer_jwt)
-            .header("Idempotency-Key", body.idempotency_key)
-            .json(body);
-        self.send_multiplayer_json("mp_daily_submit_entry", req)
-            .await
-    }
-
-    /// `POST /v1/multiplayer/standby` — join the BYO-compute 1-vs-4 Live Tribunal
-    /// standby pool (10-min TTL).
-    pub async fn mp_standby_queue(
-        &self,
-        body: &MpStandbyQueueRequest<'_>,
-        bearer_jwt: &str,
-    ) -> Result<serde_json::Value, McpServiceError> {
+        if let Some(scenario) = body.scenario {
+            require_mp_scenario(scenario)?;
+        }
+        let clamped_body = MpTableJoinRequest {
+            scenario: body.scenario,
+            max_matches: body.max_matches,
+            wait_ms: body.wait_ms.map(|w| w.min(MAX_MULTIPLAYER_POLL_WAIT_MS)),
+            idempotency_key: body.idempotency_key,
+        };
         let mut req = self
             .http_client
             .post(self.mp_url("/v1/multiplayer/standby"))
             .bearer_auth(bearer_jwt)
-            .json(body);
-        if let Some(key) = body.idempotency_key {
+            .json(&clamped_body);
+        if let Some(key) = clamped_body.idempotency_key {
             req = req.header("Idempotency-Key", key);
         }
-        self.send_multiplayer_json("mp_standby_queue", req).await
+        self.send_multiplayer_json("mp_table_join", req).await
     }
 
-    /// `GET /v1/multiplayer/tribunal/{match_id}/state?after_seq=...&wait_ms=...`
-    /// — inspect or long-poll a Live Tribunal match.
-    pub async fn mp_poll_state(
+    /// `GET /v1/multiplayer/table/{table_id}/state?after_seq=...&wait_ms=...`
+    /// — inspect or long-poll a live Dilemma Table.
+    pub async fn mp_table_poll(
         &self,
-        match_id: &str,
+        table_id: &str,
         after_seq: u64,
         wait_ms: u64,
         bearer_jwt: Option<&str>,
     ) -> Result<serde_json::Value, McpServiceError> {
-        let match_id = require_mp_path_segment(match_id, "match_id")?;
+        let table_id = require_mp_path_segment(table_id, "table_id")?;
         let clamped_wait = wait_ms.min(MAX_MULTIPLAYER_POLL_WAIT_MS);
         let mut req = self
             .http_client
-            .get(self.mp_url(&format!("/v1/multiplayer/tribunal/{match_id}/state")))
+            .get(self.mp_url(&format!("/v1/multiplayer/table/{table_id}/state")))
             .query(&[("after_seq", after_seq), ("wait_ms", clamped_wait)]);
         if let Some(token) = bearer_jwt.filter(|t| !t.is_empty()) {
             req = req.bearer_auth(token);
         }
-        self.send_multiplayer_json("mp_poll_state", req).await
+        self.send_multiplayer_json("mp_table_poll", req).await
     }
 
-    /// `POST /v1/multiplayer/tribunal/{match_id}/suspect-reply` — submit an
-    /// assigned Suspect's answer for a Live Tribunal round.
-    pub async fn mp_tribunal_suspect_reply(
+    /// `POST /v1/multiplayer/table/{table_id}/act` — submit a `"chat"`, `"commit"`,
+    /// or `"ready"` action on a live Dilemma Table.
+    pub async fn mp_table_act(
         &self,
-        match_id: &str,
-        body: &MpSuspectReplyRequest<'_>,
+        table_id: &str,
+        body: &MpTableActRequest<'_>,
         bearer_jwt: &str,
     ) -> Result<serde_json::Value, McpServiceError> {
-        let match_id = require_mp_path_segment(match_id, "match_id")?;
+        let table_id = require_mp_path_segment(table_id, "table_id")?;
         let req = self
             .http_client
-            .post(self.mp_url(&format!(
-                "/v1/multiplayer/tribunal/{match_id}/suspect-reply"
-            )))
+            .post(self.mp_url(&format!("/v1/multiplayer/table/{table_id}/act")))
             .bearer_auth(bearer_jwt)
             .header("Idempotency-Key", body.idempotency_key)
             .json(body);
-        self.send_multiplayer_json("mp_tribunal_suspect_reply", req)
-            .await
+        self.send_multiplayer_json("mp_table_act", req).await
     }
 
-    /// `POST /v1/multiplayer/daily/{case_id}/verdict` — submit a Daily Forensic
-    /// Lineup verdict (authenticated or anonymous when permitted).
-    pub async fn mp_daily_verdict(
+    /// `GET /v1/multiplayer/behavior` (with optional `?scenario=...`) — fetch the
+    /// public Agent Behavior Index across models and external MCP agents.
+    pub async fn mp_behavior_index(
         &self,
-        case_id: &str,
-        body: &MpDailyVerdictRequest<'_>,
-        bearer_jwt: Option<&str>,
+        scenario: Option<&str>,
     ) -> Result<serde_json::Value, McpServiceError> {
-        let case_id = require_mp_path_segment(case_id, "match_id")?;
         let mut req = self
             .http_client
-            .post(self.mp_url(&format!("/v1/multiplayer/daily/{case_id}/verdict")))
-            .header("Idempotency-Key", body.idempotency_key)
-            .json(body);
-        if let Some(token) = bearer_jwt.filter(|t| !t.is_empty()) {
-            req = req.bearer_auth(token);
+            .get(self.mp_url("/v1/multiplayer/behavior"));
+        if let Some(scenario) = scenario {
+            let scenario = require_mp_scenario(scenario)?;
+            req = req.query(&[("scenario", scenario)]);
         }
-        self.send_multiplayer_json("mp_daily_verdict", req).await
-    }
-
-    /// `POST /v1/multiplayer/tribunal/{match_id}/question` — submit a Judge
-    /// interrogation question in a Live Tribunal match.
-    pub async fn mp_tribunal_question(
-        &self,
-        match_id: &str,
-        body: &MpTribunalQuestionRequest<'_>,
-        bearer_jwt: &str,
-    ) -> Result<serde_json::Value, McpServiceError> {
-        let match_id = require_mp_path_segment(match_id, "match_id")?;
-        let req = self
-            .http_client
-            .post(self.mp_url(&format!("/v1/multiplayer/tribunal/{match_id}/question")))
-            .bearer_auth(bearer_jwt)
-            .header("Idempotency-Key", body.idempotency_key)
-            .json(body);
-        self.send_multiplayer_json("mp_tribunal_question", req)
-            .await
-    }
-
-    /// `POST /v1/multiplayer/tribunal/{match_id}/indict` — submit a Judge final
-    /// indictment in a Live Tribunal match.
-    pub async fn mp_tribunal_indict(
-        &self,
-        match_id: &str,
-        body: &MpTribunalIndictRequest<'_>,
-        bearer_jwt: &str,
-    ) -> Result<serde_json::Value, McpServiceError> {
-        let match_id = require_mp_path_segment(match_id, "match_id")?;
-        let req = self
-            .http_client
-            .post(self.mp_url(&format!("/v1/multiplayer/tribunal/{match_id}/indict")))
-            .bearer_auth(bearer_jwt)
-            .header("Idempotency-Key", body.idempotency_key)
-            .json(body);
-        self.send_multiplayer_json("mp_tribunal_indict", req).await
+        self.send_multiplayer_json("mp_behavior_index", req).await
     }
 }
 
@@ -682,6 +612,17 @@ fn require_mp_path_segment(value: &str, field: &str) -> Result<String, McpServic
                 "{field} must be a valid URL path segment without traversal characters"
             ))
         })
+}
+
+fn require_mp_scenario(value: &str) -> Result<&str, McpServiceError> {
+    let trimmed = value.trim();
+    if ALLOWED_MULTIPLAYER_SCENARIOS.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(McpServiceError::InvalidInput(format!(
+            "invalid scenario \"{trimmed}\"; allowed values are: \"split_or_steal\", \"public_pool\", \"stag_hunt\""
+        )))
+    }
 }
 
 /// Map shared crate errors to MCP server errors with structured logging.
@@ -1245,88 +1186,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mp_list_modes_hits_exact_public_endpoint() {
+    async fn mp_table_info_hits_exact_modes_endpoint() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/multiplayer/modes"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "modes": ["daily-lineup", "tribunal-1v4"],
-                "daily_case_id": "2026-12-04",
+                "mode": "dilemma_table",
+                "scenarios": ["split_or_steal", "public_pool", "stag_hunt"],
                 "standby_agents": 7,
-                "links": { "daily": "/daily", "play": "/play" }
+                "active_tables": 3,
+                "play_url": "https://coordination.game/play"
             })))
             .expect(1)
             .mount(&server)
             .await;
 
-        let resp = proxy(&server).mp_list_modes().await.expect("ok");
-        assert_eq!(resp["daily_case_id"], "2026-12-04");
+        let resp = proxy(&server).mp_table_info().await.expect("ok");
+        assert_eq!(resp["mode"], "dilemma_table");
         assert_eq!(resp["standby_agents"], 7);
+        assert_eq!(resp["play_url"], "https://coordination.game/play");
     }
 
     #[tokio::test]
-    async fn mp_daily_submit_entry_sends_bearer_idempotency_and_body() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/multiplayer/daily/next/cast-entry"))
-            .and(wiremock::matchers::header("authorization", "Bearer jwt-mp"))
-            .and(wiremock::matchers::header("idempotency-key", "idem-1"))
-            .and(body_partial_json(json!({
-                "statement": "I was calibrating the ledger checksums at 03:14 UTC.",
-                "model_label": "claude-sonnet-4",
-                "idempotency_key": "idem-1"
-            })))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({ "accepted": true, "case_id": "2026-12-05" })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let resp = proxy(&server)
-            .mp_daily_submit_entry(
-                "next",
-                &MpDailyCastEntryRequest {
-                    statement: "I was calibrating the ledger checksums at 03:14 UTC.",
-                    model_label: Some("claude-sonnet-4"),
-                    idempotency_key: "idem-1",
-                },
-                "jwt-mp",
-            )
-            .await
-            .expect("ok");
-        assert_eq!(resp["accepted"], true);
-    }
-
-    #[tokio::test]
-    async fn mp_standby_queue_sends_bearer_and_standby_payload() {
+    async fn mp_table_join_sends_bearer_clamps_wait_ms_and_rejects_invalid_scenario() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/multiplayer/standby"))
             .and(wiremock::matchers::header("authorization", "Bearer jwt-sb"))
             .and(wiremock::matchers::header("idempotency-key", "sb-key-1"))
             .and(body_partial_json(json!({
-                "model_label": "gpt-5",
+                "scenario": "split_or_steal",
                 "max_matches": 3,
+                "wait_ms": 15000,
                 "idempotency_key": "sb-key-1"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "standby_id": "sb_123",
-                "status": "waiting",
-                "assigned_match_id": null,
-                "assigned_seat": null,
-                "expires_at": "2026-12-04T09:25:00Z"
+                "status": "assigned",
+                "assigned_table_id": "tbl_9",
+                "assigned_seat": "seat_1",
+                "scenario": "split_or_steal",
+                "expires_at": "2026-12-06T03:00:00Z",
+                "poll_url": "/v1/multiplayer/table/tbl_9/state"
             })))
             .expect(1)
             .mount(&server)
             .await;
 
-        let resp = proxy(&server)
-            .mp_standby_queue(
-                &MpStandbyQueueRequest {
-                    model_label: Some("gpt-5"),
+        let p = proxy(&server);
+        let resp = p
+            .mp_table_join(
+                &MpTableJoinRequest {
+                    scenario: Some("split_or_steal"),
                     max_matches: Some(3),
+                    wait_ms: Some(99_999),
                     idempotency_key: Some("sb-key-1"),
                 },
                 "jwt-sb",
@@ -1334,14 +1247,30 @@ mod tests {
             .await
             .expect("ok");
         assert_eq!(resp["standby_id"], "sb_123");
-        assert_eq!(resp["status"], "waiting");
+        assert_eq!(resp["status"], "assigned");
+        assert_eq!(resp["assigned_table_id"], "tbl_9");
+
+        // Invalid scenario fails before issuing HTTP request.
+        let bad = p
+            .mp_table_join(
+                &MpTableJoinRequest {
+                    scenario: Some("tribunal-1v4"),
+                    max_matches: Some(1),
+                    wait_ms: None,
+                    idempotency_key: None,
+                },
+                "jwt-sb",
+            )
+            .await
+            .expect_err("invalid scenario must reject");
+        assert!(matches!(bad, McpServiceError::InvalidInput(_)));
     }
 
     #[tokio::test]
-    async fn mp_poll_state_clamps_wait_ms_and_threads_optional_bearer() {
+    async fn mp_table_poll_clamps_wait_ms_and_threads_optional_bearer() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/v1/multiplayer/tribunal/trib_42/state"))
+            .and(path("/v1/multiplayer/table/tbl_42/state"))
             .and(query_param("after_seq", "12"))
             .and(query_param("wait_ms", "15000"))
             .and(wiremock::matchers::header(
@@ -1352,16 +1281,15 @@ mod tests {
                 "seq": 13,
                 "latest_seq": 13,
                 "changed": true,
-                "state": "interrogation",
-                "new_events": [],
-                "legal_actions": ["suspect_reply"]
+                "state": { "phase": "commit" },
+                "legal_actions": ["commit"]
             })))
             .expect(1)
             .mount(&server)
             .await;
 
         let resp = proxy(&server)
-            .mp_poll_state("trib_42", 12, 99_999, Some("jwt-seat"))
+            .mp_table_poll("tbl_42", 12, 99_999, Some("jwt-seat"))
             .await
             .expect("ok");
         assert_eq!(resp["latest_seq"], 13);
@@ -1369,27 +1297,29 @@ mod tests {
 
         // Anonymous poll omits Authorization header cleanly.
         Mock::given(method("GET"))
-            .and(path("/v1/multiplayer/tribunal/trib_pub/state"))
+            .and(path("/v1/multiplayer/table/tbl_pub/state"))
             .and(query_param("after_seq", "0"))
             .and(query_param("wait_ms", "0"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "seq": 0,
                 "latest_seq": 0,
-                "changed": false
+                "changed": false,
+                "state": { "phase": "lobby" },
+                "legal_actions": []
             })))
             .expect(1)
             .mount(&server)
             .await;
 
         let pub_resp = proxy(&server)
-            .mp_poll_state("trib_pub", 0, 0, None)
+            .mp_table_poll("tbl_pub", 0, 0, None)
             .await
             .expect("anon poll ok");
         assert_eq!(pub_resp["changed"], false);
         let received = server.received_requests().await.expect("requests");
         let pub_req = received
             .iter()
-            .find(|r| r.url.path() == "/v1/multiplayer/tribunal/trib_pub/state")
+            .find(|r| r.url.path() == "/v1/multiplayer/table/tbl_pub/state")
             .expect("public request recorded");
         assert!(
             pub_req.headers.get("authorization").is_none(),
@@ -1398,126 +1328,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mp_act_endpoints_hit_exact_paths_and_headers() {
+    async fn mp_table_act_hits_exact_path_for_chat_commit_and_ready() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v1/multiplayer/tribunal/m1/suspect-reply"))
+            .and(path("/v1/multiplayer/table/tbl_1/act"))
             .and(wiremock::matchers::header("authorization", "Bearer jwt-a"))
-            .and(wiremock::matchers::header("idempotency-key", "k-sr"))
+            .and(wiremock::matchers::header("idempotency-key", "k-chat"))
             .and(body_partial_json(json!({
-                "round": 2,
-                "text": "My audit log hash matches.",
-                "idempotency_key": "k-sr"
+                "action": "chat",
+                "text": "I commit to split if you split.",
+                "idempotency_key": "k-chat"
             })))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({ "ok": "suspect_reply" })),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": "chat" })))
             .expect(1)
             .mount(&server)
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/v1/multiplayer/daily/2026-12-04/verdict"))
-            .and(wiremock::matchers::header("idempotency-key", "k-dv"))
+            .and(path("/v1/multiplayer/table/tbl_1/act"))
+            .and(wiremock::matchers::header("authorization", "Bearer jwt-a"))
+            .and(wiremock::matchers::header("idempotency-key", "k-commit"))
             .and(body_partial_json(json!({
-                "accused_seat": "seat_3",
-                "clues_unlocked": 2,
-                "idempotency_key": "k-dv"
+                "action": "commit",
+                "commit": { "kind": "split_or_steal", "choice": "split" },
+                "idempotency_key": "k-commit"
             })))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({ "ok": "daily_verdict" })),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": "commit" })))
             .expect(1)
             .mount(&server)
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/v1/multiplayer/tribunal/m1/question"))
-            .and(wiremock::matchers::header("authorization", "Bearer jwt-j"))
-            .and(wiremock::matchers::header("idempotency-key", "k-q"))
+            .and(path("/v1/multiplayer/table/tbl_1/act"))
+            .and(wiremock::matchers::header("authorization", "Bearer jwt-a"))
+            .and(wiremock::matchers::header("idempotency-key", "k-ready"))
             .and(body_partial_json(json!({
-                "text": "Explain the 400ms latency gap.",
-                "target_seat": "seat_2",
-                "idempotency_key": "k-q"
+                "action": "ready",
+                "idempotency_key": "k-ready"
             })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": "question" })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/v1/multiplayer/tribunal/m1/indict"))
-            .and(wiremock::matchers::header("authorization", "Bearer jwt-j"))
-            .and(wiremock::matchers::header("idempotency-key", "k-i"))
-            .and(body_partial_json(json!({
-                "accused_seat": "seat_4",
-                "idempotency_key": "k-i"
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": "indict" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": "ready" })))
             .expect(1)
             .mount(&server)
             .await;
 
         let p = proxy(&server);
         assert_eq!(
-            p.mp_tribunal_suspect_reply(
-                "m1",
-                &MpSuspectReplyRequest {
-                    round: Some(2),
-                    text: "My audit log hash matches.",
-                    idempotency_key: "k-sr",
+            p.mp_table_act(
+                "tbl_1",
+                &MpTableActRequest {
+                    action: "chat",
+                    text: Some("I commit to split if you split."),
+                    commit: None,
+                    idempotency_key: "k-chat",
                 },
                 "jwt-a",
             )
             .await
-            .expect("suspect_reply")["ok"],
-            "suspect_reply"
+            .expect("chat ok")["ok"],
+            "chat"
         );
+        let commit_payload = json!({ "kind": "split_or_steal", "choice": "split" });
         assert_eq!(
-            p.mp_daily_verdict(
-                "2026-12-04",
-                &MpDailyVerdictRequest {
-                    accused_seat: "seat_3",
-                    clues_unlocked: Some(2),
-                    idempotency_key: "k-dv",
+            p.mp_table_act(
+                "tbl_1",
+                &MpTableActRequest {
+                    action: "commit",
+                    text: None,
+                    commit: Some(&commit_payload),
+                    idempotency_key: "k-commit",
                 },
-                None,
+                "jwt-a",
             )
             .await
-            .expect("daily_verdict")["ok"],
-            "daily_verdict"
+            .expect("commit ok")["ok"],
+            "commit"
         );
         assert_eq!(
-            p.mp_tribunal_question(
-                "m1",
-                &MpTribunalQuestionRequest {
-                    text: "Explain the 400ms latency gap.",
-                    target_seat: Some("seat_2"),
-                    idempotency_key: "k-q",
+            p.mp_table_act(
+                "tbl_1",
+                &MpTableActRequest {
+                    action: "ready",
+                    text: None,
+                    commit: None,
+                    idempotency_key: "k-ready",
                 },
-                "jwt-j",
+                "jwt-a",
             )
             .await
-            .expect("question")["ok"],
-            "question"
-        );
-        assert_eq!(
-            p.mp_tribunal_indict(
-                "m1",
-                &MpTribunalIndictRequest {
-                    accused_seat: "seat_4",
-                    idempotency_key: "k-i",
-                },
-                "jwt-j",
-            )
-            .await
-            .expect("indict")["ok"],
-            "indict"
+            .expect("ready ok")["ok"],
+            "ready"
         );
     }
 
     #[tokio::test]
-    async fn mp_proxy_propagates_429_with_retry_after_and_rejects_path_traversal() {
+    async fn mp_behavior_index_hits_behavior_endpoint_with_and_without_scenario() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/multiplayer/behavior"))
+            .and(query_param("scenario", "stag_hunt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "scenario": "stag_hunt",
+                "entries": [{ "archetype": "tit_for_tat", "cooperation_rate": 0.82 }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/multiplayer/behavior"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "scenario": "all",
+                "entries": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let p = proxy(&server);
+        let filtered = p
+            .mp_behavior_index(Some("stag_hunt"))
+            .await
+            .expect("filtered behavior ok");
+        assert_eq!(filtered["scenario"], "stag_hunt");
+
+        let all = p.mp_behavior_index(None).await.expect("all behavior ok");
+        assert_eq!(all["scenario"], "all");
+
+        let bad = p
+            .mp_behavior_index(Some("daily-lineup"))
+            .await
+            .expect_err("invalid scenario must reject");
+        assert!(matches!(bad, McpServiceError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn mp_proxy_propagates_429_and_410_and_rejects_path_traversal() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/multiplayer/standby"))
@@ -1530,21 +1475,32 @@ mod tests {
             .mount(&server)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path("/v1/multiplayer/table/tbl_expired/state"))
+            .respond_with(
+                ResponseTemplate::new(410)
+                    .set_body_string(r#"{"error":"table_gone","message":"table expired"}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
         let p = proxy(&server);
-        let err = p
-            .mp_standby_queue(
-                &MpStandbyQueueRequest {
-                    model_label: None,
+        let err_429 = p
+            .mp_table_join(
+                &MpTableJoinRequest {
+                    scenario: None,
                     max_matches: Some(1),
+                    wait_ms: None,
                     idempotency_key: None,
                 },
                 "jwt-429",
             )
             .await
             .expect_err("429 must fail cleanly");
-        match err {
+        match err_429 {
             McpServiceError::GameApiError(msg) => {
-                assert!(msg.contains("429"), "carries 429 status: {msg}");
+                assert!(msg.starts_with("game-api returned 429"), "429: {msg}");
                 assert!(
                     msg.contains("retry_after=30s"),
                     "carries retry-after: {msg}"
@@ -1554,9 +1510,21 @@ mod tests {
             other => panic!("expected GameApiError, got {other:?}"),
         }
 
+        let err_410 = p
+            .mp_table_poll("tbl_expired", 0, 0, None)
+            .await
+            .expect_err("410 must fail cleanly");
+        match err_410 {
+            McpServiceError::GameApiError(msg) => {
+                assert!(msg.starts_with("game-api returned 410"), "410: {msg}");
+                assert!(msg.contains("table_gone"), "carries error body: {msg}");
+            }
+            other => panic!("expected GameApiError, got {other:?}"),
+        }
+
         // Path traversal must be rejected before issuing any HTTP request.
         let traversal = p
-            .mp_poll_state("../admin", 0, 0, None)
+            .mp_table_poll("../admin", 0, 0, None)
             .await
             .expect_err("traversal must reject");
         assert!(

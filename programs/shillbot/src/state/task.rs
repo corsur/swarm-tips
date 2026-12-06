@@ -39,6 +39,38 @@ pub enum TaskState {
     Approved = 7,
 }
 
+impl TaskState {
+    pub fn to_core(self) -> shillbot_core::TaskStatusCore {
+        match self {
+            Self::Open => shillbot_core::TaskStatusCore::Open,
+            Self::Claimed => shillbot_core::TaskStatusCore::Claimed,
+            Self::Submitted => shillbot_core::TaskStatusCore::Submitted,
+            Self::Verified => shillbot_core::TaskStatusCore::Verified,
+            Self::Finalized => shillbot_core::TaskStatusCore::Finalized,
+            Self::Disputed => shillbot_core::TaskStatusCore::Disputed,
+            Self::Resolved => shillbot_core::TaskStatusCore::Resolved,
+            Self::Approved => shillbot_core::TaskStatusCore::Approved,
+        }
+    }
+
+    pub fn from_core(status: shillbot_core::TaskStatusCore) -> Result<Self> {
+        match status {
+            shillbot_core::TaskStatusCore::Open => Ok(Self::Open),
+            shillbot_core::TaskStatusCore::Claimed => Ok(Self::Claimed),
+            shillbot_core::TaskStatusCore::Submitted => Ok(Self::Submitted),
+            shillbot_core::TaskStatusCore::Verified => Ok(Self::Verified),
+            shillbot_core::TaskStatusCore::Finalized => Ok(Self::Finalized),
+            shillbot_core::TaskStatusCore::Disputed => Ok(Self::Disputed),
+            shillbot_core::TaskStatusCore::Resolved => Ok(Self::Resolved),
+            shillbot_core::TaskStatusCore::Approved => Ok(Self::Approved),
+            shillbot_core::TaskStatusCore::Expired
+            | shillbot_core::TaskStatusCore::EmergencyReturned => {
+                Err(error!(crate::errors::ShillbotError::InvalidTaskState))
+            }
+        }
+    }
+}
+
 #[account]
 pub struct Task {
     pub task_id: u64,
@@ -171,6 +203,31 @@ impl Task {
         + 32; // payout_to (C2 — appended after bump; realloc 315 → 347)
               // Total = 347. Existing accounts are bytewise-identical for
               // bytes [0..315); migrate_task reallocs + zero-fills the tail.
+
+    pub fn to_core_state(&self) -> shillbot_core::CoreTaskState {
+        shillbot_core::CoreTaskState {
+            status: self.state.to_core(),
+            platform: self.platform,
+            escrow_lamports: self.escrow_lamports,
+            composite_score: self.composite_score,
+            payment_amount: self.payment_amount,
+            fee_amount: self.fee_amount,
+            deadline: self.deadline,
+            submit_margin: self.submit_margin,
+            claim_buffer: self.claim_buffer,
+            created_at: self.created_at,
+            submitted_at: self.submitted_at,
+            verified_at: self.verified_at,
+            challenge_deadline: self.challenge_deadline,
+            attestation_delay_override: self.attestation_delay_override,
+            challenge_window_override: self.challenge_window_override,
+            verification_timeout_override: self.verification_timeout_override,
+            requires_approval: self.requires_approval,
+            verification_kind: self.verification_kind,
+            payout_route_kind: self.payout_route_kind,
+            has_payout_override: self.payout_to != Pubkey::default(),
+        }
+    }
 }
 
 #[cfg(test)]

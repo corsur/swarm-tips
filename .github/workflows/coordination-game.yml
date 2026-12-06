@@ -6,6 +6,7 @@ on:
     paths:
       - 'programs/coordination-game/**'
       - 'crates/protocol-math/**'
+      - 'crates/xchain-core/**'
       - 'crates/shared/**'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
@@ -26,6 +27,7 @@ on:
     paths:
       - 'programs/coordination-game/**'
       - 'crates/protocol-math/**'
+      - 'crates/xchain-core/**'
       - 'crates/shared/**'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
@@ -86,6 +88,7 @@ jobs:
             program:
               - 'programs/coordination-game/**'
               - 'crates/protocol-math/**'
+              - 'crates/xchain-core/**'
               - 'crates/shared/**'
               - 'Anchor.toml'
 
@@ -101,7 +104,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -116,8 +119,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @swarm-tips/client build
-      - run: cargo fmt -p coordination-game --check
-      - run: cargo clippy -p coordination-game --all-targets -- -D warnings
+      - run: cargo fmt -p coordination-game -p xchain-core -- --check
+      - run: cargo clippy -p coordination-game -p xchain-core --all-targets -- -D warnings
 
       - name: Generate throwaway keypair for local validator
         run: |
@@ -126,13 +129,21 @@ jobs:
 
       - name: Build programs
         run: |
-          anchor build -p coordination-game
-          anchor build -p shillbot
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/shillbot/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p shillbot -o target/idl/shillbot.json -t target/types/shillbot.ts
           # startAnchor(".") in the bankrun step loads EVERY program declared in
           # Anchor.toml [programs.localnet]; a missing .so panics
           # solana-program-test on a background thread and hangs the test hook.
-          anchor build -p extension-registry
-          anchor build -p extension-credit
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Check committed public contract bindings
         run: pnpm --filter @swarm-tips/client check:generated
@@ -201,7 +212,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -237,7 +248,10 @@ jobs:
       # Shillbot is deployed only by shillbot-program.yml. Deploying it here too
       # raced that pipeline and could put a stale shillbot back on devnet.
       - name: Build coordination game
-        run: anchor build -p coordination-game
+        run: |
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts
 
       - name: Close orphaned buffer accounts
         run: solana program close --buffers --url devnet --keypair ~/.config/solana/id.json || true
@@ -357,7 +371,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -386,7 +400,10 @@ jobs:
         # solana_chain_tag() (cross-chain leg-A binding). MUST be present on
         # every mainnet build — without it, cross-chain settlement breaks with
         # XCertMismatch. See MAINNET_DEPLOY.md.
-        run: anchor build -p coordination-game -- --features mainnet
+        run: |
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v0 -- --features mainnet
+          anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts -- --features mainnet
 
       - name: Read premium mainnet RPC
         # Fail loudly — never fall back to the rate-limited public endpoint.

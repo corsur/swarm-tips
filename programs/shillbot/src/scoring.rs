@@ -1,6 +1,5 @@
 use crate::errors::ShillbotError;
 use anchor_lang::prelude::*;
-use shared::MAX_SCORE;
 
 /// Computes the payment amount given the composite score, quality threshold,
 /// escrow amount, and protocol fee in basis points.
@@ -22,19 +21,16 @@ pub fn compute_payment(
     escrow_lamports: u64,
     protocol_fee_bps: u16,
 ) -> Result<(u64, u64)> {
-    // Precondition: score within bounds
-    require!(
-        composite_score <= MAX_SCORE,
-        ShillbotError::ScoreOutOfBounds
-    );
-    // Precondition: threshold within bounds
-    require!(
-        quality_threshold <= MAX_SCORE,
-        ShillbotError::ScoreOutOfBounds
-    );
+    // Delegate payout arithmetic directly to the Aeneas-extracted `shillbot-core`
+    // state-machine core, and cross-check against `protocol-math` (V2).
+    let core_split = shillbot_core::compute_payout(
+        escrow_lamports,
+        composite_score,
+        quality_threshold,
+        protocol_fee_bps,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
 
-    // Delegate payout arithmetic directly to the shared `no_std` protocol-math
-    // core (mechanically extracted to SwarmProofs.Chains.ProtocolMath.Defs.V2).
     let split = protocol_math::compute_task_payout_v2(
         escrow_lamports,
         composite_score,
@@ -43,35 +39,21 @@ pub fn compute_payment(
     )
     .ok_or(ShillbotError::ArithmeticOverflow)?;
 
-    // Postcondition: payment + fee must not exceed escrow
-    let total_out = split
-        .payment_amount
-        .checked_add(split.fee_amount)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
     require!(
-        total_out <= escrow_lamports,
-        ShillbotError::PaymentExceedsEscrow
+        core_split.payment_amount == split.payment_amount
+            && core_split.fee_amount == split.fee_amount
+            && core_split.client_refund == split.client_refund,
+        ShillbotError::ArithmeticOverflow
     );
 
-    Ok((split.payment_amount, split.fee_amount))
+    Ok((core_split.payment_amount, core_split.fee_amount))
 }
 
 /// Computes the minimum challenge bond: multiplier * escrow_lamports.
 /// Multiplier must be in [MIN_CHALLENGE_BOND_MULTIPLIER, MAX_CHALLENGE_BOND_MULTIPLIER].
 pub fn compute_challenge_bond(escrow_lamports: u64, multiplier: u8) -> Result<u64> {
-    // Precondition: multiplier within spec bounds
-    require!(
-        multiplier >= crate::MIN_CHALLENGE_BOND_MULTIPLIER,
-        ShillbotError::InsufficientBond
-    );
-    require!(
-        multiplier <= crate::MAX_CHALLENGE_BOND_MULTIPLIER,
-        ShillbotError::InsufficientBond
-    );
-
-    escrow_lamports
-        .checked_mul(multiplier as u64)
-        .ok_or_else(|| error!(ShillbotError::ArithmeticOverflow))
+    shillbot_core::compute_challenge_bond(escrow_lamports, multiplier)
+        .map_err(|err| error!(ShillbotError::from(err)))
 }
 
 #[cfg(test)]

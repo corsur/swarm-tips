@@ -121,6 +121,26 @@ impl GlobalState {
         + 1; // bump
              // Total = 227 (unchanged); bytewise-compatible with v4 layout
              // because the carved bytes were zero in `_reserved`.
+
+    pub fn to_core_params(&self) -> shillbot_core::CoreGlobalParams {
+        shillbot_core::CoreGlobalParams {
+            protocol_fee_bps: self.protocol_fee_bps,
+            quality_threshold: self.quality_threshold,
+            challenge_window_seconds: self.challenge_window_seconds,
+            verification_timeout_seconds: self.verification_timeout_seconds,
+            attestation_delay_seconds: self.attestation_delay_seconds,
+            staleness_window_seconds: self.staleness_window_seconds,
+            max_concurrent_claims: self.max_concurrent_claims,
+            challenge_bond_multiplier_bps: self.challenge_bond_multiplier_bps,
+            bond_slash_treasury_bps: self.bond_slash_treasury_bps,
+            paused: self.paused,
+            paused_platforms: self.paused_platforms,
+            rate_limit_window_seconds: self.rate_limit_window_seconds,
+            max_tasks_per_rate_window: self.max_tasks_per_rate_window,
+            dispute_resolution_window_seconds: self.dispute_resolution_window_seconds,
+            devnet_enabled: self.devnet_enabled,
+        }
+    }
 }
 
 #[cfg(test)]

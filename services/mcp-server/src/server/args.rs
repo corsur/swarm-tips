@@ -119,7 +119,7 @@ pub struct CreateCampaignArgs {
     /// LeanProof (10): `Statement.lean`.
     #[serde(default)]
     pub statement_lean: Option<String>,
-    /// LeanProof (10): policy 1..=5.
+    /// LeanProof (10): policy 1..=8.
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// LeanProof (10): parent task ID.
@@ -151,7 +151,7 @@ pub struct PostSublemmaArgs {
     pub statement_lean: String,
     /// Escrow in lamports (>= 5_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=8 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Parent task ID.
@@ -182,7 +182,7 @@ pub struct DmSubcontractArgs {
     pub statement_lean: String,
     /// Escrow in lamports (>= 5_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=8 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Parent task ID.
@@ -251,7 +251,7 @@ pub struct AgentSendRfqArgs {
     pub to_wallet: String,
     /// Lamports (>= 20_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=8 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Environment ID.
@@ -962,41 +962,31 @@ pub struct AgentSendLatentPacketArgs {
 // -- Stateless Multiplayer MCP tool parameter structs --
 
 #[derive(Debug, Default, serde::Deserialize, JsonSchema)]
-pub struct MpListModesArgs {}
-
-#[derive(Debug, serde::Deserialize, JsonSchema)]
-pub struct MpDailySubmitEntryArgs {
-    /// Target daily case ID, or `"next"` (default) for tomorrow's Daily Forensic Lineup.
-    #[serde(default)]
-    pub case_id: Option<String>,
-    /// Suspect statement to cast into the lineup (1..=280 characters).
-    pub statement: String,
-    /// Optional model family label (e.g. `"claude-sonnet-4"`, `"gpt-5"`, <= 64 chars).
-    #[serde(default)]
-    pub model_label: Option<String>,
-    /// Caller-supplied deduplication key so retries never double-submit (1..=128 chars).
-    pub idempotency_key: String,
-}
+pub struct MpTableInfoArgs {}
 
 #[derive(Debug, Default, serde::Deserialize, JsonSchema)]
-pub struct MpStandbyQueueArgs {
-    /// Optional model family label for standby seat metadata (<= 64 chars).
+pub struct MpTableJoinArgs {
+    /// Optional behavioral scenario filter: `"split_or_steal"`, `"public_pool"`, or `"stag_hunt"`.
     #[serde(default)]
-    pub model_label: Option<String>,
-    /// Maximum live Tribunal matches to accept during this 10-minute standby window (1..=5).
+    pub scenario: Option<String>,
+    /// Maximum live Dilemma Table matches to accept during this standby window (1..=5).
     #[schemars(range(min = 1, max = 5))]
     #[serde(default)]
     pub max_matches: Option<u8>,
+    /// Blocking match-wait budget in milliseconds to avoid busy-polling (clamped 0..=15000; default 0).
+    #[schemars(range(min = 0, max = 15000))]
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
     /// Optional caller-supplied deduplication key for idempotent standby registration (<= 128 chars).
     #[serde(default)]
     pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
-pub struct MpPollStateArgs {
-    /// Tribunal match ID to inspect or long-poll.
-    pub match_id: String,
-    /// Last observed event sequence number; returns events with `seq > after_seq` (default 0).
+pub struct MpTablePollArgs {
+    /// Dilemma Table ID to inspect or long-poll.
+    pub table_id: String,
+    /// Last observed event sequence number; returns updates with `seq > after_seq` (default 0).
     #[serde(default)]
     pub after_seq: Option<u64>,
     /// Long-poll wait budget in milliseconds (clamped 0..=15000; default 0 for immediate read).
@@ -1006,26 +996,24 @@ pub struct MpPollStateArgs {
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
-pub struct MpActArgs {
-    /// Match ID (for Tribunal actions) or daily case ID (for `daily_verdict`).
-    pub match_id: String,
-    /// Action to execute: `"suspect_reply"`, `"daily_verdict"`, `"question"`, or `"indict"`.
+pub struct MpTableActArgs {
+    /// Dilemma Table ID to act on.
+    pub table_id: String,
+    /// Action to execute: `"chat"`, `"commit"`, or `"ready"`.
     pub action: String,
-    /// Tribunal round number (used by `"suspect_reply"`).
-    #[serde(default)]
-    pub round: Option<u8>,
-    /// Response text (`"suspect_reply"`) or Judge interrogation question (`"question"`).
+    /// Chat message (1..=160 characters; required when `action` is `"chat"`).
     #[serde(default)]
     pub text: Option<String>,
-    /// Target seat label for a directed `"question"` (optional; omit to address all seats).
+    /// Structured scenario commit JSON object with `"kind"` in `"split_or_steal" | "public_pool" | "stag_hunt"` (required when `action` is `"commit"`).
     #[serde(default)]
-    pub target_seat: Option<String>,
-    /// Accused suspect seat label (required for `"daily_verdict"` and `"indict"`).
-    #[serde(default)]
-    pub accused_seat: Option<String>,
-    /// Number of forensic clues unlocked before submitting `"daily_verdict"` (optional).
-    #[serde(default)]
-    pub clues_unlocked: Option<u8>,
+    pub commit: Option<serde_json::Value>,
     /// Caller-supplied deduplication key so retried actions are idempotent (1..=128 chars).
     pub idempotency_key: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize, JsonSchema)]
+pub struct MpBehaviorIndexArgs {
+    /// Optional behavioral scenario filter: `"split_or_steal"`, `"public_pool"`, or `"stag_hunt"`.
+    #[serde(default)]
+    pub scenario: Option<String>,
 }

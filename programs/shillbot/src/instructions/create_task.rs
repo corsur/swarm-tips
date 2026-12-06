@@ -40,11 +40,12 @@ pub fn create_task(
     let now = Clock::get()?.unix_timestamp;
     let client_key = ctx.accounts.client.key();
     let global = &ctx.accounts.global_state;
-    // Checks
-    validate_create_task_inputs(
-        global,
+    // Checks + rate-limit + initial task plan via `shillbot-core`.
+    let plan = shillbot_core::plan_create_task(
+        global.to_core_params(),
+        ctx.accounts.client_state.to_core_rate_state(),
         platform,
-        &content_hash,
+        content_hash != [0u8; 32],
         deadline,
         submit_margin,
         claim_buffer,
@@ -55,17 +56,18 @@ pub fn create_task(
         requires_approval,
         verification_kind,
         now,
-    )?;
-    // Effects: rate limit + derive content nonce + init Task PDA (keyed on the
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
+    // Effects: commit rate limit + derive content nonce + init Task PDA (keyed on the
     // client nonce). No global counter — creates don't contend on GlobalState.
-    apply_rate_limit(
-        &mut ctx.accounts.client_state,
-        ctx.bumps.client_state,
-        client_key,
-        global.rate_limit_window_seconds,
-        global.max_tasks_per_rate_window,
-        now,
-    )?;
+    let client_state = &mut ctx.accounts.client_state;
+    if client_state.client == Pubkey::default() {
+        client_state.client = client_key;
+        client_state.bump = ctx.bumps.client_state;
+    }
+    client_state.window_start_ts = plan.client_rate.window_start_ts;
+    client_state.tasks_in_window = plan.client_rate.tasks_in_window;
+    client_state.total_tasks_created = plan.client_rate.total_tasks_created;
     // task_id IS the client-provided nonce now — no global counter read/increment,
     // so create_task no longer takes a write lock on GlobalState (creates scale).
     let task_id = nonce;
@@ -75,22 +77,12 @@ pub fn create_task(
         client_key,
         ctx.bumps.task,
         task_id,
-        platform,
-        escrow_lamports,
         content_hash,
         task_nonce,
-        deadline,
-        submit_margin,
-        claim_buffer,
-        attestation_delay_override,
-        challenge_window_override,
-        verification_timeout_override,
-        requires_approval,
-        verification_kind,
-        now,
-    );
+        plan.task,
+    )?;
     // Interactions: transfer escrow from client to task PDA.
-    transfer_escrow_to_task(&ctx, escrow_lamports)?;
+    transfer_escrow_to_task(&ctx, plan.escrow_inflow)?;
     emit!(TaskCreated {
         task_id,
         client: client_key,
@@ -118,6 +110,7 @@ fn transfer_escrow_to_task(ctx: &Context<CreateTask>, escrow_lamports: u64) -> R
 
 /// Validate every input that does not depend on Task / ClientState mutation.
 /// Pure check phase — all `require!` lives here.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn validate_create_task_inputs(
     global: &GlobalState,
@@ -134,62 +127,27 @@ fn validate_create_task_inputs(
     verification_kind: u8,
     now: i64,
 ) -> Result<()> {
-    require!(!global.paused, ShillbotError::ProtocolPaused);
-
-    require!(
-        shared::PlatformType::from_u8(platform).is_some(),
-        ShillbotError::InvalidPlatform
-    );
-
-    validate_platform_and_kind(
+    shillbot_core::validate_create_task_inputs(
+        global.to_core_params(),
         platform,
-        content_hash,
-        requires_approval,
-        verification_kind,
-        global.devnet_enabled,
+        *content_hash != [0u8; 32],
+        deadline,
+        submit_margin,
+        claim_buffer,
         escrow_lamports,
-    )?;
-
-    let platform_bit = 1u16
-        .checked_shl(platform as u32)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    require!(
-        global.paused_platforms & platform_bit == 0,
-        ShillbotError::PlatformPaused
-    );
-
-    require!(deadline > now, ShillbotError::DeadlineExpired);
-    let max_horizon = if platform == shared::PlatformType::OnChainAction.discriminant() {
-        crate::constants::MAX_ONCHAIN_ACTION_DEADLINE_HORIZON_SECONDS
-    } else {
-        crate::constants::MAX_TASK_DEADLINE_HORIZON_SECONDS
-    };
-    let max_deadline = now
-        .checked_add(max_horizon)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    require!(
-        deadline <= max_deadline,
-        ShillbotError::DeadlineTooFarInFuture
-    );
-
-    require!(submit_margin >= 0, ShillbotError::InvalidParameter);
-    require!(
-        claim_buffer >= submit_margin,
-        ShillbotError::InvalidParameter
-    );
-    require!(escrow_lamports > 0, ShillbotError::InvalidParameter);
-
-    validate_timing_overrides(
-        global,
-        platform,
         attestation_delay_override,
         challenge_window_override,
         verification_timeout_override,
+        requires_approval,
+        verification_kind,
+        now,
     )
+    .map_err(|err| error!(ShillbotError::from(err)))
 }
 
 /// Validate platform-specific invariants (`verification_kind`, `content_hash`,
 /// `requires_approval`, minimum escrow, and devnet gating for `OnChainAction` and `LeanProof`).
+#[cfg(test)]
 pub(crate) fn validate_platform_and_kind(
     platform: u8,
     content_hash: &[u8; 32],
@@ -198,42 +156,20 @@ pub(crate) fn validate_platform_and_kind(
     devnet_enabled: bool,
     escrow_lamports: u64,
 ) -> Result<()> {
-    // verification_kind is append-only: 0 | 1 today.
-    // - LeanProof requires kind 1 (DeterministicAttested).
-    // - OnChainAction supports kind 1 on mainnet & devnet; kind 0 is devnet-only.
-    // - Social platforms require kind 0.
-    require!(
-        verification_kind <= 1,
-        ShillbotError::InvalidVerificationKind
-    );
-    let is_lean = platform == shared::PlatformType::LeanProof.discriminant();
-    let is_onchain_action = platform == shared::PlatformType::OnChainAction.discriminant();
-    if is_lean {
-        require!(
-            verification_kind == 1,
-            ShillbotError::VerificationKindMismatch
-        );
-    } else if is_onchain_action {
-        require!(*content_hash != [0u8; 32], ShillbotError::InvalidParameter);
-        require!(!requires_approval, ShillbotError::InvalidParameter);
-        if verification_kind == 0 {
-            require!(devnet_enabled, ShillbotError::DevnetOnly);
-        }
-        require!(
-            escrow_lamports >= crate::constants::MIN_CAMPAIGN_ESCROW_LAMPORTS,
-            ShillbotError::BelowMinimumEscrow
-        );
-    } else {
-        require!(
-            verification_kind == 0,
-            ShillbotError::VerificationKindMismatch
-        );
-    }
-    Ok(())
+    shillbot_core::validate_platform_and_kind(
+        platform,
+        *content_hash != [0u8; 32],
+        requires_approval,
+        verification_kind,
+        devnet_enabled,
+        escrow_lamports,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))
 }
 
 /// Validate per-task timing overrides (`0` = global default) and `S02-F01`
 /// timeout ordering (`effective_verification_timeout > effective_attestation_delay + staleness_window`).
+#[cfg(test)]
 fn validate_timing_overrides(
     global: &GlobalState,
     platform: u8,
@@ -241,112 +177,14 @@ fn validate_timing_overrides(
     challenge_window_override: u32,
     verification_timeout_override: u32,
 ) -> Result<()> {
-    let is_onchain_action = platform == shared::PlatformType::OnChainAction.discriminant();
-    let min_attestation_delay = if is_onchain_action {
-        crate::constants::MIN_ONCHAIN_ACTION_ATTESTATION_DELAY_SECONDS
-    } else {
-        3_600
-    };
-    let min_challenge_window = if is_onchain_action { 900 } else { 3_600 };
-
-    // Timing-override bounds: 0 means "use the global default", any nonzero
-    // value must fall inside the per-field [min, max] window.
-    if attestation_delay_override > 0 {
-        require!(
-            (min_attestation_delay..=2_592_000).contains(&attestation_delay_override),
-            ShillbotError::TimingOverrideOutOfBounds
-        );
-    }
-    if challenge_window_override > 0 {
-        require!(
-            (min_challenge_window..=604_800).contains(&challenge_window_override),
-            ShillbotError::TimingOverrideOutOfBounds
-        );
-    }
-    if verification_timeout_override > 0 {
-        require!(
-            (86_400..=2_592_000).contains(&verification_timeout_override),
-            ShillbotError::TimingOverrideOutOfBounds
-        );
-    }
-
-    let effective_attestation_delay = if attestation_delay_override > 0 {
-        i64::from(attestation_delay_override)
-    } else {
-        global.attestation_delay_seconds
-    };
-    if is_onchain_action {
-        require!(
-            effective_attestation_delay
-                >= i64::from(crate::constants::MIN_ONCHAIN_ACTION_ATTESTATION_DELAY_SECONDS),
-            ShillbotError::TimingOverrideOutOfBounds
-        );
-    }
-    let effective_verification_timeout = if verification_timeout_override > 0 {
-        i64::from(verification_timeout_override)
-    } else {
-        global.verification_timeout_seconds
-    };
-    require!(
-        effective_verification_timeout
-            > effective_attestation_delay.saturating_add(global.staleness_window_seconds),
-        ShillbotError::InvalidTimeoutOrdering
-    );
-
-    Ok(())
-}
-
-/// Apply the per-client sliding-window rate limit (Phase 3 blocker #2).
-///
-/// Pure CEI inside the helper: compute the next-state values, validate,
-/// then mutate the ClientState account.
-fn apply_rate_limit(
-    client_state: &mut Account<'_, ClientState>,
-    client_state_bump: u8,
-    client_key: Pubkey,
-    rate_limit_window_seconds: i64,
-    max_tasks_per_rate_window: u32,
-    now: i64,
-) -> Result<()> {
-    let is_first_call = client_state.client == Pubkey::default();
-    let elapsed = if is_first_call {
-        i64::MAX
-    } else {
-        now.checked_sub(client_state.window_start_ts)
-            .ok_or(ShillbotError::ArithmeticOverflow)?
-    };
-    let window_expired = elapsed >= rate_limit_window_seconds;
-    let new_count: u32 = if is_first_call || window_expired {
-        1
-    } else {
-        client_state
-            .tasks_in_window
-            .checked_add(1)
-            .ok_or(ShillbotError::ArithmeticOverflow)?
-    };
-
-    require!(
-        new_count <= max_tasks_per_rate_window,
-        ShillbotError::RateLimitExceeded
-    );
-
-    if is_first_call {
-        // FIRST-CALL SENTINEL: detection at `is_first_call` above depends on
-        // `client_state.client` being `Pubkey::default()` before this
-        // assignment. No future code path may ever reset `client` to default.
-        client_state.client = client_key;
-        client_state.bump = client_state_bump;
-    }
-    if is_first_call || window_expired {
-        client_state.window_start_ts = now;
-    }
-    client_state.tasks_in_window = new_count;
-    client_state.total_tasks_created = client_state
-        .total_tasks_created
-        .checked_add(1)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-
-    Ok(())
+    shillbot_core::validate_timing_overrides(
+        global.to_core_params(),
+        platform,
+        attestation_delay_override,
+        challenge_window_override,
+        verification_timeout_override,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))
 }
 
 /// Read 16 bytes from the SlotHashes sysvar (offset 8 — past the count
@@ -368,55 +206,45 @@ fn derive_task_nonce(slot_hashes: &AccountInfo) -> Result<[u8; 16]> {
     Ok(task_nonce)
 }
 
-/// Write the Task PDA's initial field set. Pure assignment — no I/O.
-#[allow(clippy::too_many_arguments)]
+/// Write the Task PDA's initial field set from `shillbot_core::CoreTaskState`.
 fn init_task_account(
     task: &mut Task,
     client: Pubkey,
     bump: u8,
     task_id: u64,
-    platform: u8,
-    escrow_lamports: u64,
     content_hash: [u8; 32],
     task_nonce: [u8; 16],
-    deadline: i64,
-    submit_margin: i64,
-    claim_buffer: i64,
-    attestation_delay_override: u32,
-    challenge_window_override: u32,
-    verification_timeout_override: u32,
-    requires_approval: bool,
-    verification_kind: u8,
-    now: i64,
-) {
+    core_task: shillbot_core::CoreTaskState,
+) -> Result<()> {
     task.task_id = task_id;
     task.client = client;
     task.agent = Pubkey::default();
-    task.state = TaskState::Open;
-    task.platform = platform;
-    task.escrow_lamports = escrow_lamports;
+    task.state = TaskState::from_core(core_task.status)?;
+    task.platform = core_task.platform;
+    task.escrow_lamports = core_task.escrow_lamports;
     task.content_hash = content_hash;
     task.content_id_hash = [0u8; 32];
     task.task_nonce = task_nonce;
-    task.composite_score = 0;
-    task.payment_amount = 0;
-    task.fee_amount = 0;
-    task.deadline = deadline;
-    task.submit_margin = submit_margin;
-    task.claim_buffer = claim_buffer;
-    task.created_at = now;
-    task.submitted_at = 0;
-    task.verified_at = 0;
-    task.challenge_deadline = 0;
-    task.attestation_delay_override = attestation_delay_override;
-    task.challenge_window_override = challenge_window_override;
-    task.verification_timeout_override = verification_timeout_override;
+    task.composite_score = core_task.composite_score;
+    task.payment_amount = core_task.payment_amount;
+    task.fee_amount = core_task.fee_amount;
+    task.deadline = core_task.deadline;
+    task.submit_margin = core_task.submit_margin;
+    task.claim_buffer = core_task.claim_buffer;
+    task.created_at = core_task.created_at;
+    task.submitted_at = core_task.submitted_at;
+    task.verified_at = core_task.verified_at;
+    task.challenge_deadline = core_task.challenge_deadline;
+    task.attestation_delay_override = core_task.attestation_delay_override;
+    task.challenge_window_override = core_task.challenge_window_override;
+    task.verification_timeout_override = core_task.verification_timeout_override;
     task.verification_hash = [0u8; 32];
-    task.requires_approval = u8::from(requires_approval);
-    task.verification_kind = verification_kind;
-    task.payout_route_kind = crate::state::PAYOUT_ROUTE_UNSET_OR_LEGACY;
+    task.requires_approval = core_task.requires_approval;
+    task.verification_kind = core_task.verification_kind;
+    task.payout_route_kind = core_task.payout_route_kind;
     task._reserved = [0u8; 17];
     task.bump = bump;
+    Ok(())
 }
 
 #[derive(Accounts)]

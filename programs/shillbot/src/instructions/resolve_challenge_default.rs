@@ -20,122 +20,76 @@ pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Resul
     let task = &ctx.accounts.task;
     let challenge = &ctx.accounts.challenge;
     let global = &ctx.accounts.global_state;
-    // Checks
-    validate_default_resolution(task, challenge, global, now)?;
+    // Checks + settlement split plan via `shillbot-core`.
+    let plan = shillbot_core::plan_resolve_challenge_default(
+        task.to_core_state(),
+        challenge.to_core_state(),
+        global.to_core_params(),
+        challenge.task_id == task.task_id && challenge._reserved == task.client.to_bytes(),
+        true,
+        now,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
     crate::instructions::finalize_task::validate_payout_recipient(
         &ctx.accounts.agent,
         task,
         ctx.remaining_accounts,
     )?;
-    let bond = challenge.bond_lamports;
-    let escrow = task.escrow_lamports;
     let task_id = task.task_id;
     let task_agent = task.agent;
-    let payment = task.payment_amount;
-    let fee = task.fee_amount;
     let composite_score = task.composite_score;
-    // Postcondition precheck: conservation over the escrow.
-    let total_out = payment
-        .checked_add(fee)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    require!(total_out <= escrow, ShillbotError::PaymentExceedsEscrow);
     // Effects
     let challenge = &mut ctx.accounts.challenge;
-    challenge.resolved = true;
-    challenge.challenger_won = false;
+    challenge.resolved = plan.next_challenge.resolved;
+    challenge.challenger_won = plan.next_challenge.challenger_won;
     let task = &mut ctx.accounts.task;
-    task.state = TaskState::Resolved;
-    if payment > 0 {
+    task.state = TaskState::from_core(plan.next_task.status)?;
+    if plan.should_update_agent_stats {
         crate::instructions::finalize_task::update_agent_stats(
             ctx.remaining_accounts,
             ctx.program_id,
             &task_agent,
-            payment,
+            plan.escrow_to_agent,
             composite_score,
         )?;
     }
     // Interactions: pinned payment + fee + remainder, bond back un-slashed.
-    distribute_default_resolution(&ctx, payment, fee, escrow, bond)?;
-    emit!(ChallengeDefaultResolved {
-        task_id,
-        payment_amount: payment,
-        fee_amount: fee,
-        bond_returned: bond,
-    });
-    Ok(())
-}
-
-/// Pure check phase: Disputed state, window enabled, strictly past the
-/// resolution deadline, challenge/task binding.
-fn validate_default_resolution(
-    task: &Task,
-    challenge: &Challenge,
-    global: &GlobalState,
-    now: i64,
-) -> Result<()> {
-    require!(
-        task.state == TaskState::Disputed,
-        ShillbotError::InvalidTaskState
-    );
-    require!(
-        challenge.task_id == task.task_id
-            && !challenge.resolved
-            && challenge._reserved == task.client.to_bytes(),
-        ShillbotError::InvalidTaskState
-    );
-    let window = global.dispute_resolution_window_seconds;
-    require!(window > 0, ShillbotError::DisputeWindowDisabled);
-    let resolution_deadline = challenge
-        .created_at
-        .checked_add(window)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    // Strict inequality — mirrors finalize_task's `now > challenge_deadline`
-    // so the authority's window and the permissionless crank never overlap
-    // ambiguously at the boundary second.
-    require!(
-        now > resolution_deadline,
-        ShillbotError::DisputeWindowStillOpen
-    );
-    Ok(())
-}
-
-/// Interaction phase: pinned amounts out of the task escrow, bond back to
-/// the challenger. Accounts close to client/challenger via constraints.
-fn distribute_default_resolution(
-    ctx: &Context<ResolveChallengeDefault>,
-    payment: u64,
-    fee: u64,
-    escrow: u64,
-    bond: u64,
-) -> Result<()> {
     let task_info = ctx.accounts.task.to_account_info();
-    if payment > 0 {
-        transfer_lamports(&task_info, &ctx.accounts.agent.to_account_info(), payment)?;
+    if plan.escrow_to_agent > 0 {
+        transfer_lamports(
+            &task_info,
+            &ctx.accounts.agent.to_account_info(),
+            plan.escrow_to_agent,
+        )?;
     }
-    if fee > 0 {
-        transfer_lamports(&task_info, &ctx.accounts.treasury.to_account_info(), fee)?;
+    if plan.escrow_to_treasury > 0 {
+        transfer_lamports(
+            &task_info,
+            &ctx.accounts.treasury.to_account_info(),
+            plan.escrow_to_treasury,
+        )?;
     }
-    let total_out = payment
-        .checked_add(fee)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let remainder = escrow
-        .checked_sub(total_out)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    if remainder > 0 {
+    if plan.escrow_to_client > 0 {
         transfer_lamports(
             &task_info,
             &ctx.accounts.client.to_account_info(),
-            remainder,
+            plan.escrow_to_client,
         )?;
     }
-    if bond > 0 {
+    if plan.bond_to_challenger > 0 {
         let challenge_info = ctx.accounts.challenge.to_account_info();
         transfer_lamports(
             &challenge_info,
             &ctx.accounts.challenger.to_account_info(),
-            bond,
+            plan.bond_to_challenger,
         )?;
     }
+    emit!(ChallengeDefaultResolved {
+        task_id,
+        payment_amount: plan.escrow_to_agent,
+        fee_amount: plan.escrow_to_treasury,
+        bond_returned: plan.bond_to_challenger,
+    });
     Ok(())
 }
 

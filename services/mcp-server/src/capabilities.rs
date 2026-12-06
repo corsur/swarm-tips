@@ -233,11 +233,11 @@ mod tests {
     #[test]
     fn multiplayer_tools_are_free_public_game_surface_only() {
         for name in [
-            "mp_list_modes",
-            "mp_daily_submit_entry",
-            "mp_standby_queue",
-            "mp_poll_state",
-            "mp_act",
+            "mp_behavior_index",
+            "mp_table_act",
+            "mp_table_info",
+            "mp_table_join",
+            "mp_table_poll",
         ] {
             let cap = capability(name).expect("mp_* tool must be classified");
             assert_eq!(cap.category, Category::Game, "{name}");

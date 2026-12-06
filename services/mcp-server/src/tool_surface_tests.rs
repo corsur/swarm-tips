@@ -231,11 +231,11 @@ fn tool_name_manifest_is_exact() {
         "game_send_message",
         "game_submit_tx",
         "list_related_servers",
-        "mp_act",
-        "mp_daily_submit_entry",
-        "mp_list_modes",
-        "mp_poll_state",
-        "mp_standby_queue",
+        "mp_behavior_index",
+        "mp_table_act",
+        "mp_table_info",
+        "mp_table_join",
+        "mp_table_poll",
         "register_wallet",
         "xchain_build_create_match",
         "xchain_build_create_xmatch",
@@ -1287,23 +1287,23 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
     ),
     // Stateless Multiplayer Game (5) — proxied to api.coordination.game /v1/multiplayer/*
     (
-        "mp_act",
+        "mp_behavior_index",
         ToolParity::GameMultiplayerEndpoint {
             host: "api.coordination.game",
-            method: "POST",
-            path: "/v1/multiplayer/tribunal/{match_id}/suspect-reply",
+            method: "GET",
+            path: "/v1/multiplayer/behavior",
         },
     ),
     (
-        "mp_daily_submit_entry",
+        "mp_table_act",
         ToolParity::GameMultiplayerEndpoint {
             host: "api.coordination.game",
             method: "POST",
-            path: "/v1/multiplayer/daily/{case_id}/cast-entry",
+            path: "/v1/multiplayer/table/{table_id}/act",
         },
     ),
     (
-        "mp_list_modes",
+        "mp_table_info",
         ToolParity::GameMultiplayerEndpoint {
             host: "api.coordination.game",
             method: "GET",
@@ -1311,19 +1311,19 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
         },
     ),
     (
-        "mp_poll_state",
-        ToolParity::GameMultiplayerEndpoint {
-            host: "api.coordination.game",
-            method: "GET",
-            path: "/v1/multiplayer/tribunal/{match_id}/state",
-        },
-    ),
-    (
-        "mp_standby_queue",
+        "mp_table_join",
         ToolParity::GameMultiplayerEndpoint {
             host: "api.coordination.game",
             method: "POST",
             path: "/v1/multiplayer/standby",
+        },
+    ),
+    (
+        "mp_table_poll",
+        ToolParity::GameMultiplayerEndpoint {
+            host: "api.coordination.game",
+            method: "GET",
+            path: "/v1/multiplayer/table/{table_id}/state",
         },
     ),
 ];

@@ -70,6 +70,18 @@ impl AgentState {
         + 8    // total_challenges_lost
         + 8    // last_strike_at (carved from _reserved[8])
         + 1; // bump
+
+    pub fn to_core_state(&self) -> shillbot_core::CoreAgentState {
+        shillbot_core::CoreAgentState {
+            claimed_count: self.claimed_count,
+            total_completed: self.total_completed,
+            total_earned: self.total_earned,
+            total_score_sum: self.total_score_sum,
+            total_tasks_claimed: self.total_tasks_claimed,
+            total_challenges_lost: self.total_challenges_lost,
+            last_strike_at: self.last_strike_at,
+        }
+    }
 }
 
 #[cfg(test)]

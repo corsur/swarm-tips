@@ -1,13 +1,8 @@
 use anchor_lang::prelude::*;
 
-use crate::constants::{
-    MAX_RATE_LIMIT_WINDOW_SECONDS, MAX_TASKS_PER_RATE_WINDOW_CEILING,
-    MIN_RATE_LIMIT_WINDOW_SECONDS, MIN_TASKS_PER_RATE_WINDOW,
-};
 use crate::errors::ShillbotError;
 use crate::events::ParamsUpdated;
 use crate::state::GlobalState;
-use crate::{MAX_CHALLENGE_BOND_MULTIPLIER, MIN_CHALLENGE_BOND_MULTIPLIER};
 
 /// Authority-only instruction to update tunable protocol parameters.
 #[allow(clippy::too_many_arguments)]
@@ -136,72 +131,21 @@ fn validate_update(
     max_tasks_per_rate_window: u32,
     dispute_resolution_window_seconds: i64,
 ) -> Result<()> {
-    // Fee within bounds [100, 2500] bps
-    require!(
-        (shared::MIN_PROTOCOL_FEE_BPS..=shared::MAX_PROTOCOL_FEE_BPS).contains(&protocol_fee_bps),
-        ShillbotError::ProtocolFeeBoundsExceeded
-    );
-    // Quality threshold within bounds (strictly less than MAX_SCORE so score_range > 0)
-    require!(
-        quality_threshold < shared::MAX_SCORE,
-        ShillbotError::QualityThresholdBoundsExceeded
-    );
-    // Timing parameters must be strictly positive
-    require!(
-        challenge_window_seconds > 0,
-        ShillbotError::InvalidParameter
-    );
-    require!(
-        verification_timeout_seconds > 0,
-        ShillbotError::InvalidParameter
-    );
-    require!(
-        attestation_delay_seconds > 0,
-        ShillbotError::InvalidParameter
-    );
-    require!(
-        staleness_window_seconds > 0,
-        ShillbotError::InvalidParameter
-    );
-    require!(
-        verification_timeout_seconds
-            > attestation_delay_seconds.saturating_add(staleness_window_seconds),
-        ShillbotError::InvalidTimeoutOrdering
-    );
-    require!(max_concurrent_claims > 0, ShillbotError::InvalidParameter);
-    // Challenge bond multiplier within bounds [2, 10]
-    require!(
-        (MIN_CHALLENGE_BOND_MULTIPLIER..=MAX_CHALLENGE_BOND_MULTIPLIER)
-            .contains(&challenge_bond_multiplier),
-        ShillbotError::InsufficientBond
-    );
-    // bond_slash_treasury_bps within [0, 10000]
-    require!(
-        bond_slash_treasury_bps <= 10_000,
-        ShillbotError::ProtocolFeeBoundsExceeded
-    );
-    // (D3) rate-limit window within bounds
-    require!(
-        (MIN_RATE_LIMIT_WINDOW_SECONDS..=MAX_RATE_LIMIT_WINDOW_SECONDS)
-            .contains(&rate_limit_window_seconds),
-        ShillbotError::RateLimitExceeded
-    );
-    // (D3) max_tasks_per_rate_window within bounds
-    require!(
-        (MIN_TASKS_PER_RATE_WINDOW..=MAX_TASKS_PER_RATE_WINDOW_CEILING)
-            .contains(&max_tasks_per_rate_window),
-        ShillbotError::RateLimitExceeded
-    );
-    // Dispute-resolution window: 0 = disabled, else within [1h, 30d].
-    if dispute_resolution_window_seconds != 0 {
-        require!(
-            (crate::MIN_DISPUTE_RESOLUTION_WINDOW_SECONDS
-                ..=crate::MAX_DISPUTE_RESOLUTION_WINDOW_SECONDS)
-                .contains(&dispute_resolution_window_seconds),
-            ShillbotError::InvalidParameter
-        );
-    }
-    Ok(())
+    shillbot_core::validate_update_params(
+        protocol_fee_bps,
+        quality_threshold,
+        challenge_window_seconds,
+        verification_timeout_seconds,
+        attestation_delay_seconds,
+        staleness_window_seconds,
+        max_concurrent_claims,
+        challenge_bond_multiplier,
+        bond_slash_treasury_bps,
+        rate_limit_window_seconds,
+        max_tasks_per_rate_window,
+        dispute_resolution_window_seconds,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))
 }
 
 #[derive(Accounts)]

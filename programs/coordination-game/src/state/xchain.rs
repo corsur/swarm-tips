@@ -33,6 +33,34 @@ pub enum XChainStatus {
     RefundedTimeout,
 }
 
+impl XChainStatus {
+    pub(crate) fn to_core(self) -> xchain_core::XMatchStatusCore {
+        match self {
+            Self::None => xchain_core::XMatchStatusCore::None,
+            Self::Funded => xchain_core::XMatchStatusCore::Funded,
+            Self::Locked => xchain_core::XMatchStatusCore::Locked,
+            Self::Claiming => xchain_core::XMatchStatusCore::Claiming,
+            Self::Settled => xchain_core::XMatchStatusCore::Settled,
+            Self::ClaimSettled => xchain_core::XMatchStatusCore::ClaimSettled,
+            Self::RefundedNoCert => xchain_core::XMatchStatusCore::RefundedNoCert,
+            Self::RefundedTimeout => xchain_core::XMatchStatusCore::RefundedTimeout,
+        }
+    }
+
+    pub(crate) fn from_core(status: xchain_core::XMatchStatusCore) -> Self {
+        match status {
+            xchain_core::XMatchStatusCore::None => Self::None,
+            xchain_core::XMatchStatusCore::Funded => Self::Funded,
+            xchain_core::XMatchStatusCore::Locked => Self::Locked,
+            xchain_core::XMatchStatusCore::Claiming => Self::Claiming,
+            xchain_core::XMatchStatusCore::Settled => Self::Settled,
+            xchain_core::XMatchStatusCore::ClaimSettled => Self::ClaimSettled,
+            xchain_core::XMatchStatusCore::RefundedNoCert => Self::RefundedNoCert,
+            xchain_core::XMatchStatusCore::RefundedTimeout => Self::RefundedTimeout,
+        }
+    }
+}
+
 /// Per-match cross-chain escrow + claim state. Doubles as the stake
 /// lamport vault. Cross-chain deadlines are unix seconds (NOT slots) so
 /// the certificate means the same thing on both legs.
@@ -95,28 +123,62 @@ impl XChainMatch {
         + 1  // status (enum tag)
         + 1; // bump
 
-    pub const PLAYER_IS_P1_MASK: u8 = 0x01;
-    pub const CLAIM_EXTENDED_FLAG: u8 = 0x02;
-    pub const LATE_MIRROR_CLAIM_FLAG: u8 = 0x04;
+    pub const PLAYER_IS_P1_MASK: u8 = xchain_core::PLAYER_IS_P1_MASK;
+    pub const CLAIM_EXTENDED_FLAG: u8 = xchain_core::CLAIM_EXTENDED_FLAG;
+    pub const LATE_MIRROR_CLAIM_FLAG: u8 = xchain_core::LATE_MIRROR_CLAIM_FLAG;
 
     pub fn is_p1(&self) -> bool {
-        (self.player_is_p1 & Self::PLAYER_IS_P1_MASK) != 0
+        xchain_core::flag_is_p1(self.player_is_p1)
     }
 
     pub fn claim_extended(&self) -> bool {
-        (self.player_is_p1 & Self::CLAIM_EXTENDED_FLAG) != 0
+        xchain_core::flag_claim_extended(self.player_is_p1)
     }
 
     pub fn set_claim_extended(&mut self) {
-        self.player_is_p1 |= Self::CLAIM_EXTENDED_FLAG;
+        self.player_is_p1 = xchain_core::set_claim_extended_flag(self.player_is_p1);
     }
 
     pub fn is_late_mirror_claim(&self) -> bool {
-        (self.player_is_p1 & Self::LATE_MIRROR_CLAIM_FLAG) != 0
+        xchain_core::flag_is_late_mirror_claim(self.player_is_p1)
     }
 
     pub fn set_late_mirror_claim(&mut self) {
-        self.player_is_p1 |= Self::LATE_MIRROR_CLAIM_FLAG;
+        self.player_is_p1 = xchain_core::set_late_mirror_claim_flag(self.player_is_p1);
+    }
+
+    pub(crate) fn to_core(&self) -> xchain_core::CoreXMatch {
+        xchain_core::CoreXMatch {
+            flags: self.player_is_p1,
+            stake_lamports: self.stake_lamports,
+            tranche_lamports: self.tranche_lamports,
+            fund_deadline: self.fund_deadline,
+            match_deadline: self.match_deadline,
+            locked_at: self.locked_at,
+            claim_window_end: self.claim_window_end,
+            claim_window_secs: self.claim_window_secs,
+            best_step_count: self.best_step_count,
+            best_outcome_kind: self.best_outcome_kind,
+            local_equivocated: self.local_equivocated,
+            counter_equivocated: self.counter_equivocated,
+            status: self.status.to_core(),
+        }
+    }
+
+    pub(crate) fn apply_core(&mut self, core: xchain_core::CoreXMatch) {
+        self.player_is_p1 = core.flags;
+        self.stake_lamports = core.stake_lamports;
+        self.tranche_lamports = core.tranche_lamports;
+        self.fund_deadline = core.fund_deadline;
+        self.match_deadline = core.match_deadline;
+        self.locked_at = core.locked_at;
+        self.claim_window_end = core.claim_window_end;
+        self.claim_window_secs = core.claim_window_secs;
+        self.best_step_count = core.best_step_count;
+        self.best_outcome_kind = core.best_outcome_kind;
+        self.local_equivocated = core.local_equivocated;
+        self.counter_equivocated = core.counter_equivocated;
+        self.status = XChainStatus::from_core(core.status);
     }
 }
 
@@ -149,6 +211,24 @@ impl XPayoutPool {
         + 4  // max_claim_window_secs
         + 4  // skew_margin_secs
         + 1; // bump
+
+    pub(crate) fn to_core(&self) -> xchain_core::CoreXPool {
+        xchain_core::CoreXPool {
+            free_lamports: self.free_lamports,
+            locked_lamports: self.locked_lamports,
+            max_tranche_lamports: self.max_tranche_lamports,
+            max_claim_window_secs: self.max_claim_window_secs,
+            skew_margin_secs: self.skew_margin_secs,
+        }
+    }
+
+    pub(crate) fn apply_core(&mut self, core: xchain_core::CoreXPool) {
+        self.free_lamports = core.free_lamports;
+        self.locked_lamports = core.locked_lamports;
+        self.max_tranche_lamports = core.max_tranche_lamports;
+        self.max_claim_window_secs = core.max_claim_window_secs;
+        self.skew_margin_secs = core.skew_margin_secs;
+    }
 }
 
 #[cfg(test)]
@@ -163,8 +243,25 @@ mod tests {
     }
 
     #[test]
+    fn status_core_roundtrip_is_bijective() {
+        for status in [
+            XChainStatus::None,
+            XChainStatus::Funded,
+            XChainStatus::Locked,
+            XChainStatus::Claiming,
+            XChainStatus::Settled,
+            XChainStatus::ClaimSettled,
+            XChainStatus::RefundedNoCert,
+            XChainStatus::RefundedTimeout,
+        ] {
+            assert_eq!(XChainStatus::from_core(status.to_core()), status);
+        }
+    }
+
+    #[test]
     fn xmatch_space_is_211_and_claim_extended_preserves_p1_bit() {
         assert_eq!(XChainMatch::SPACE, 211);
+        assert_eq!(XPayoutPool::SPACE, 93);
         let mut m = XChainMatch {
             match_id: [0; 32],
             tournament_id: 1,
