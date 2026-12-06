@@ -52,7 +52,7 @@ pub use lexer::{
 pub use policy::{
     canonical_policy_json, ALL_CANONICAL_POLICIES, LEAN_POLICY_V1_JSON, LEAN_POLICY_V2_JSON,
     LEAN_POLICY_V3_JSON, LEAN_POLICY_V4_JSON, LEAN_POLICY_V5_JSON, LEAN_POLICY_V6_JSON,
-    LEAN_POLICY_V7_JSON,
+    LEAN_POLICY_V7_JSON, LEAN_POLICY_V8_JSON,
 };
 pub use precheck::{
     check_proof_source, check_statement_source, compose_challenge_file, compose_check_file,

@@ -996,3 +996,117 @@ end
     // 4. Policy 6 must still reject `import Aeneas`
     assert!(check_statement_source("import Aeneas\ndef statementProp : Prop := True", 6).is_err());
 }
+
+#[test]
+fn policy_v8_verity_allows_pure_model_imports_and_strictly_rejects_solidity_import_macro() {
+    let (mode, allow) = policy_mode_and_imports(8).expect("policy 8 must be supported");
+    assert_eq!(mode, CheckMode::ExportKernel);
+    assert_eq!(
+        allow,
+        vec![
+            "Verity".to_string(),
+            "Compiler.CompilationModel".to_string(),
+            "Compiler.SolidityImport.EntryPointInvariants".to_string(),
+            "Compiler.SolidityImport.Transactions".to_string(),
+            "Compiler.SolidityImport.Access".to_string(),
+            "Compiler.SolidityImport.Coverage".to_string(),
+            "Compiler.SolidityImport.Report".to_string(),
+            "Mathlib".to_string(),
+        ]
+    );
+
+    // 1. Valid Policy v8 statement using allowed Verity pure-model + Mathlib imports passes.
+    let valid_verity_stmt = r#"-- swarm:polarity=bidirectional
+import Verity
+import Compiler.CompilationModel
+import Compiler.SolidityImport.EntryPointInvariants
+import Compiler.SolidityImport.Transactions
+import Compiler.SolidityImport.Access
+import Compiler.SolidityImport.Coverage
+import Compiler.SolidityImport.Report
+import Mathlib.Tactic
+
+def statementProp : Prop := True
+"#;
+    let plan =
+        validate_and_compose_target_statement(valid_verity_stmt, "statementProp", mode, &allow)
+            .expect("valid Verity pure-model statement must pass Policy 8");
+    assert!(plan.allows_disproof);
+    assert_eq!(plan.statement_imports.len(), 8);
+    assert!(check_statement_source(valid_verity_stmt, 8).is_ok());
+
+    // 2. Real checked-in ShillbotEscrow Verity model paired with `statementProp` MUST pass Policy 8.
+    let shillbot_escrow_model =
+        include_str!("../../../../proofs/SoftwareFV/Verity/ShillbotEscrow.lean");
+    let real_model_stmt = format!(
+        "{shillbot_escrow_model}\ndef statementProp : Prop := shillbotEscrowModel.name = \"ShillbotEscrow\"\n"
+    );
+    let model_plan =
+        validate_and_compose_target_statement(&real_model_stmt, "statementProp", mode, &allow)
+            .expect("real ShillbotEscrow Verity model must pass Policy 8");
+    assert_eq!(
+        model_plan.statement_imports,
+        vec![
+            "Compiler.CompilationModel".to_string(),
+            "Compiler.SolidityImport.EntryPointInvariants".to_string(),
+        ]
+    );
+    assert!(check_statement_source(&real_model_stmt, 8).is_ok());
+    assert!(check_proof_source(
+        &real_model_stmt,
+        8,
+        "import Mathlib.Tactic\ntheorem proof : statementProp := rfl\n",
+    )
+    .is_ok());
+
+    // 3. CRITICAL SECURITY GATE: Policy v8 MUST strictly reject `Compiler.SolidityImport.Import`,
+    //    bare `Compiler.SolidityImport`, `Compiler`, `IO.Process`, `Aeneas`, and meta escapes
+    //    so the `solidity_import` macro is blocked at static precheck in addition to container removal.
+    for bad_stmt in [
+        "import Compiler.SolidityImport.Import\ndef statementProp : Prop := True\n",
+        "import Compiler.SolidityImport.Import.Extra\ndef statementProp : Prop := True\n",
+        "import Compiler.SolidityImport\ndef statementProp : Prop := True\n",
+        "import Compiler.SolidityImport.Quote\ndef statementProp : Prop := True\n",
+        "import Compiler\ndef statementProp : Prop := True\n",
+        "import IO.Process\ndef statementProp : Prop := True\n",
+        "import Aeneas\ndef statementProp : Prop := True\n",
+        "import Lean.Elab\ndef statementProp : Prop := True\n",
+        "import Verity\naxiom fake : False\ndef statementProp : Prop := True\n",
+    ] {
+        assert!(
+            validate_and_compose_target_statement(bad_stmt, "statementProp", mode, &allow).is_err(),
+            "Policy v8 validate_and_compose_target_statement MUST reject:\n{bad_stmt}"
+        );
+        assert!(
+            check_statement_source(bad_stmt, 8).is_err(),
+            "Policy v8 check_statement_source MUST reject:\n{bad_stmt}"
+        );
+    }
+
+    // 4. Proof submissions MUST also be blocked from importing `Compiler.SolidityImport.Import`,
+    //    `Compiler.SolidityImport`, `IO.Process`, or `Aeneas` under Policy v8.
+    for bad_proof in [
+        "import Compiler.SolidityImport.Import\ntheorem proof : statementProp := trivial\n",
+        "import Compiler.SolidityImport\ntheorem proof : statementProp := trivial\n",
+        "import IO.Process\ntheorem proof : statementProp := trivial\n",
+        "import Aeneas\ntheorem proof : statementProp := trivial\n",
+    ] {
+        assert!(
+            check_proof_source(valid_verity_stmt, 8, bad_proof).is_err(),
+            "Policy v8 check_proof_source MUST reject:\n{bad_proof}"
+        );
+    }
+
+    // 5. Policies 6 and 7 must still reject Verity imports.
+    for older in [6u32, 7u32] {
+        assert!(
+            check_statement_source("import Verity\ndef statementProp : Prop := True\n", older)
+                .is_err()
+        );
+        assert!(check_statement_source(
+            "import Compiler.CompilationModel\ndef statementProp : Prop := True\n",
+            older
+        )
+        .is_err());
+    }
+}
