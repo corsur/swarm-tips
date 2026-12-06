@@ -35,7 +35,17 @@ run(
   [
     "--input-type=module",
     "--eval",
-    `for (const specifier of ["@swarm-tips/client", "@swarm-tips/client/shillbot", "@swarm-tips/client/shillbot/api"]) {
+    `for (const specifier of [
+  "@swarm-tips/client",
+  "@swarm-tips/client/shillbot",
+  "@swarm-tips/client/shillbot/api",
+  "@swarm-tips/client/multiplayer",
+  "@swarm-tips/client/shorts",
+  "@swarm-tips/client/comms",
+  "@swarm-tips/client/inbox",
+  "@swarm-tips/client/swarm",
+  "@swarm-tips/client/coordination-game/api",
+]) {
   await import(specifier);
 }`,
   ],
@@ -77,6 +87,9 @@ const imports = [
   "@swarm-tips/client/evm",
   "@swarm-tips/client/evm/testing",
   "@swarm-tips/client/inbox",
+  "@swarm-tips/client/comms",
+  "@swarm-tips/client/multiplayer",
+  "@swarm-tips/client/shorts",
   "@swarm-tips/client/vow",
   "@swarm-tips/client/swarm",
 ];
@@ -108,6 +121,9 @@ const browserImports = {
   evm: "@swarm-tips/client/evm",
   evmTesting: "@swarm-tips/client/evm/testing",
   inbox: "@swarm-tips/client/inbox",
+  comms: "@swarm-tips/client/comms",
+  multiplayer: "@swarm-tips/client/multiplayer",
+  shorts: "@swarm-tips/client/shorts",
   vow: "@swarm-tips/client/vow",
   shillbotApi: "@swarm-tips/client/shillbot/api",
   swarm: "@swarm-tips/client/swarm",

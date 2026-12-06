@@ -10,11 +10,14 @@ Security invariants enforced here before ANY tensor touches model inference:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.server
 import json
 import os
+import re
 import socketserver
+import stat
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,8 +32,9 @@ from safetensors.torch import save as safetensors_save
 
 MAX_LATENT_PACKET_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_LAYER_L2_NORM = 25_000.0
-DEFAULT_COMMS_URL = "https://mcp.swarm.tips"
-DEFAULT_AUTH_URL = "https://api.coordination.game"
+DEFAULT_COMMS_URL = os.environ.get("SWARM_MCP_URL", "https://mcp.swarm.tips")
+DEFAULT_AUTH_URL = os.environ.get("SWARM_GAME_URL", "https://api.coordination.game")
+CHALLENGE_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class LatentSecurityError(ValueError):
@@ -43,6 +47,38 @@ class SwarmAgentIdentity:
     wallet: str
     caip10: str
     jwt: str
+
+
+def _validate_challenge_nonce(nonce: Any) -> str:
+    """Refuse to sign anything other than a canonical 64-char lowercase hex challenge nonce."""
+    if not isinstance(nonce, str) or not CHALLENGE_NONCE_RE.match(nonce):
+        raise LatentSecurityError(
+            "refusing to sign non-canonical auth challenge nonce (expected 64 lowercase hex chars)"
+        )
+    return nonce
+
+
+def _check_keyfile_permissions(path: Path) -> None:
+    """Enforce owner-only (0o600) permissions on POSIX keypair files, matching `@swarm-tips/client`."""
+    if os.name != "posix":
+        return
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        raise PermissionError(
+            f"keypair file {path} has overly permissive mode {oct(mode)}; run `chmod 600 {path}`"
+        )
+
+
+def _decode_jwt_wallet(token: str) -> str:
+    parts = token.split(".")
+    if len(parts) < 2:
+        raise ValueError("SWARM_AUTH_TOKEN is not a valid JWT")
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    wallet = payload.get("wallet") or payload.get("sub")
+    if not isinstance(wallet, str) or not wallet:
+        raise ValueError("SWARM_AUTH_TOKEN JWT payload missing `wallet` claim")
+    return wallet
 
 
 def _authenticate_signing_key(
@@ -60,7 +96,7 @@ def _authenticate_signing_key(
             json={"wallet": wallet},
         )
         ch.raise_for_status()
-        nonce = ch.json()["nonce"]
+        nonce = _validate_challenge_nonce(ch.json().get("nonce"))
 
         sig = sk.sign(nonce.encode("utf-8")).signature
         sig_b58 = base58.b58encode(sig).decode("ascii")
@@ -89,7 +125,9 @@ def load_agent_from_keyfile(
     auth_base_url: str = DEFAULT_AUTH_URL,
 ) -> SwarmAgentIdentity:
     """Load the exact same Solana CLI JSON `[u8; 64]` or base58 keypair used by `swarm` CLI."""
-    raw = Path(keypair_path).expanduser().read_text(encoding="utf-8").strip()
+    path = Path(keypair_path).expanduser()
+    _check_keyfile_permissions(path)
+    raw = path.read_text(encoding="utf-8").strip()
     if raw.startswith("["):
         arr = json.loads(raw)
         if not isinstance(arr, list) or len(arr) not in (32, 64):
@@ -108,10 +146,22 @@ def resolve_agent_identity(
     keypair_file: str | None = None,
     auth_base_url: str = DEFAULT_AUTH_URL,
 ) -> SwarmAgentIdentity:
-    """Use `--keypair-file` / `SOLANA_KEYPAIR_FILE` if provided, otherwise mint an ephemeral agent."""
-    kp = keypair_file or os.environ.get("SOLANA_KEYPAIR_FILE") or os.environ.get("SWARM_KEYPAIR_FILE")
+    """Resolve identity using canonical `@swarm-tips/client` env vars (`SWARM_SOLANA_KEYPAIR_PATH`
+    or `SWARM_AUTH_TOKEN`), with deprecated fallback to `SOLANA_KEYPAIR_FILE`/`SWARM_KEYPAIR_FILE`
+    before falling back to an ephemeral agent."""
+    kp = (
+        keypair_file
+        or os.environ.get("SWARM_SOLANA_KEYPAIR_PATH")
+        or os.environ.get("SOLANA_KEYPAIR_FILE")
+        or os.environ.get("SWARM_KEYPAIR_FILE")
+    )
     if kp:
         return load_agent_from_keyfile(kp, label=label, auth_base_url=auth_base_url)
+    auth_token = os.environ.get("SWARM_AUTH_TOKEN", "").strip()
+    if auth_token:
+        wallet = _decode_jwt_wallet(auth_token)
+        caip10 = wallet if ":" in wallet else f"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wallet}"
+        return SwarmAgentIdentity(label=label, wallet=wallet, caip10=caip10, jwt=auth_token)
     return mint_ephemeral_agent(label=label, auth_base_url=auth_base_url)
 
 

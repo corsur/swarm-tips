@@ -153,7 +153,15 @@ fn validate_request_sources(
                     detail: "statement contains `import` in self-contained mode — malformed LeanProof campaign".to_string(),
                 });
             }
-            if forbidden_token(&req.proof, &["import"]).is_some() {
+            let (proof_imports, proof_body) = extract_imports(&req.proof);
+            for module in &proof_imports {
+                if module != TARGET_STATEMENT_MODULE {
+                    return Err(PreCheck::Fail {
+                        detail: "proof contains `import` in self-contained mode".to_string(),
+                    });
+                }
+            }
+            if forbidden_token(&proof_body, &["import"]).is_some() {
                 return Err(PreCheck::Fail {
                     detail: "proof contains `import` in self-contained mode".to_string(),
                 });
@@ -162,7 +170,7 @@ fn validate_request_sources(
                 statement_imports: Vec::new(),
                 statement_body: req.statement.clone(),
                 proof_imports: Vec::new(),
-                proof_body: req.proof.clone(),
+                proof_body,
             })
         }
         CheckMode::Mathlib
@@ -203,15 +211,23 @@ fn validate_request_sources(
                 });
             }
 
-            let (proof_imports, proof_body) = extract_imports(&req.proof);
-            for module in &proof_imports {
-                if !import_allowed(module, &req.import_allowlist) {
+            let (raw_proof_imports, proof_body) = extract_imports(&req.proof);
+            let mut proof_imports = Vec::with_capacity(raw_proof_imports.len());
+            for module in raw_proof_imports {
+                if module == TARGET_STATEMENT_MODULE {
+                    // `precheck_two_stage` prepends `import TargetStatement` unconditionally;
+                    // allowing it in solver `Solution.lean` keeps `swarm tasks init` workspaces
+                    // compatible with both local `lake build` and `/preflight` / `/submit`.
+                    continue;
+                }
+                if !import_allowed(&module, &req.import_allowlist) {
                     return Err(PreCheck::Fail {
                         detail: format!(
                             "proof imports `{module}`, not in the policy import allow-list"
                         ),
                     });
                 }
+                proof_imports.push(module);
             }
             if forbidden_token(&proof_body, &["import"]).is_some() {
                 return Err(PreCheck::Fail {
@@ -430,7 +446,7 @@ pub fn extract_statement_preamble(statement_lean: &str) -> Result<String, String
     let preamble = raw_lines[..idx].join("\n");
     Ok(preamble.trim_end().to_string())
 }
-/// Resolve `(CheckMode, import_allowlist)` for a numeric `lean_policy` version (`1..=6`).
+/// Resolve `(CheckMode, import_allowlist)` for a numeric `lean_policy` version (`1..=7`).
 pub fn policy_mode_and_imports(lean_policy: u32) -> Result<(CheckMode, Vec<String>), String> {
     match lean_policy {
         1 => Ok((CheckMode::SelfContained, Vec::new())),
@@ -452,11 +468,15 @@ pub fn policy_mode_and_imports(lean_policy: u32) -> Result<(CheckMode, Vec<Strin
             ],
         )),
         6 => Ok((CheckMode::ExportKernel, vec!["Mathlib".to_string()])),
+        7 => Ok((
+            CheckMode::ExportKernel,
+            vec!["Aeneas".to_string(), "Mathlib".to_string()],
+        )),
         other => Err(format!("unknown lean_policy version {other}")),
     }
 }
 
-/// Validate a campaign `statement_lean` source against `lean_policy` (`1..=6`).
+/// Validate a campaign `statement_lean` source against `lean_policy` (`1..=7`).
 /// Runs synchronously during `create_campaign` before any funds are locked on-chain.
 pub fn check_statement_source(statement: &str, lean_policy: u32) -> Result<(), String> {
     let (mode, import_allowlist) = policy_mode_and_imports(lean_policy)?;

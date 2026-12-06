@@ -173,3 +173,53 @@ export {
   type OpenApiSchemas,
   type OpenApiServerUrl,
 } from "./generated/openapi.js";
+
+export {
+  LEAN_POLICIES,
+  LEAN_POLICY_VERSIONS,
+  getLeanPolicySpec,
+  type LeanExternalPackagePin,
+  type LeanPolicySpec,
+} from "./generated/lean-policies.js";
+
+export {
+  DEFAULT_MULTIPLAYER_BASE_URL,
+  MultiplayerApiError,
+  MultiplayerClient,
+  type ActiveMultiplayerResponse,
+  type DailyLineupResponse,
+  type DailyVerdictRequest,
+  type DailyVerdictResponse,
+  type GuestSessionResponse,
+  type MultiplayerClientOptions,
+  type MultiplayerModeInfo,
+  type MultiplayerModesResponse,
+  type StandbyRequest,
+  type StandbyResponse,
+  type StationReplayView,
+  type StationStartRequest,
+  type StationStartResponse,
+  type TribunalPollResponse,
+  type TribunalReplayView,
+  type TribunalStateView,
+} from "./multiplayer/index.js";
+
+export {
+  DEFAULT_SHORTS_BASE_URL,
+  ShortsClient,
+  type CampaignShortEntry,
+  type CampaignShortsResponse,
+  type CreateShortCryptoRequest,
+  type CreateShortCryptoResponse,
+  type CreateShortRequest,
+  type CreateShortResponse,
+  type ShortGenMode,
+  type ShortStatus,
+  type ShortStatusResponse,
+} from "./shorts/index.js";
+
+export type {
+  WebhookConfig,
+  WebhookDeleteResult,
+  WebhookRegistrationResult,
+} from "./inbox/client.js";

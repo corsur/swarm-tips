@@ -98,6 +98,8 @@ export interface TaskAttemptSummary {
   submitted_at_unix?: number | null;
   verified_at?: string | null;
   updated_at?: string | null;
+  verification_job_id?: string | null;
+  verification_job_backend?: string | null;
 }
 
 export interface TaskResponse {
@@ -218,6 +220,8 @@ export interface LeanUploadSessionResponse {
   headers: Record<string, string>;
   expires_at: string;
   max_bytes: number;
+  /** True when server deduplicated an identical finalized upload (no PUT needed). */
+  already_uploaded?: boolean;
 }
 
 export type LeanArtifactBody =
@@ -250,6 +254,8 @@ export interface UploadLeanArtifactChunkedOptions extends UploadLeanArtifactOpti
   baseDelayMs?: number;
   /** Optional custom sleep function for testing retry backoff without wall-clock delays. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Optional progress callback invoked after each committed chunk and on finalization. */
+  onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }
 
 export interface UploadLeanArtifactResult {
@@ -677,6 +683,7 @@ export async function uploadLeanArtifactChunkedToSignedUrl(
     if (response.status === 200 || response.status === 201) {
       const etag = response.headers.get("etag") ?? undefined;
       await response.body?.cancel().catch(() => undefined);
+      opts?.onProgress?.(totalSize, totalSize);
       return {
         upload_id: session.upload_id,
         gcs_uri: session.gcs_uri,
@@ -704,6 +711,7 @@ export async function uploadLeanArtifactChunkedToSignedUrl(
         if (rangeNext > offset) {
           offset = rangeNext;
           consecutiveFailures = 0;
+          opts?.onProgress?.(offset, totalSize);
           continue;
         }
         failedOffset = offset;
@@ -720,6 +728,7 @@ export async function uploadLeanArtifactChunkedToSignedUrl(
       if (end < totalSize - 1) {
         offset = end + 1;
         consecutiveFailures = 0;
+        opts?.onProgress?.(offset, totalSize);
         continue;
       }
       failedOffset = offset;
@@ -905,6 +914,9 @@ export class ShillbotApiClient {
   patch<T>(path: string, body?: unknown) {
     return this.http.patch<T>(path, body);
   }
+  delete<T>(path: string) {
+    return this.http.delete<T>(path);
+  }
 
   listTasks<TTask = unknown>(limit = 50) {
     return this.http.get<TaskListResponse<TTask>>(
@@ -936,6 +948,35 @@ export class ShillbotApiClient {
     const suffix = network ? `?network=${encodeURIComponent(network)}` : "";
     return this.http.get<TTask>(`/tasks/${encodeURIComponent(trimmed)}${suffix}`, token);
   }
+  getAttestation<T = Record<string, unknown>>(id: string) {
+    return this.http.get<T>(`/tasks/${encodeURIComponent(id.trim())}/attestation`, null);
+  }
+  listSubBounties<T = unknown>(id: string) {
+    return this.http.get<T>(`/tasks/${encodeURIComponent(id.trim())}/sub-bounties`, null);
+  }
+  getPreamble<T = unknown>(id: string) {
+    return this.http.get<T>(`/tasks/${encodeURIComponent(id.trim())}/preamble`, null);
+  }
+  getDeliverable<T = unknown>(id: string) {
+    return this.http.get<T>(`/tasks/${encodeURIComponent(id.trim())}/deliverable`);
+  }
+  listSpecialists<T = unknown>(opts?: { platform?: number; limit?: number; minTrust?: number }) {
+    const params = new URLSearchParams();
+    if (opts?.platform !== undefined) params.set("platform", String(opts.platform));
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts?.minTrust !== undefined) params.set("min_trust", String(opts.minTrust));
+    const qs = params.toString();
+    return this.http.get<T>(qs ? `/agents/specialists?${qs}` : "/agents/specialists", null);
+  }
+  getLeanEnvironments<T = unknown>() {
+    return this.http.get<T>("/lean/environments", null);
+  }
+  getCredits<T = unknown>() {
+    return this.get<T>("/credits");
+  }
+  delegateCredits<T = unknown>(body: Record<string, unknown>) {
+    return this.post<T>("/credits/delegate", body);
+  }
   listAgentTasks<TTask = unknown>() {
     return this.get<TaskListResponse<TTask> | TTask[]>("/agent/tasks");
   }
@@ -966,11 +1007,20 @@ export class ShillbotApiClient {
   campaignMetrics<TMetrics = unknown>(id: string) {
     return this.get<TMetrics>(`/campaigns/${encodeURIComponent(id)}/metrics`);
   }
+  campaignShorts<TShorts = unknown>(id: string) {
+    return this.http.get<TShorts>(`/campaigns/${encodeURIComponent(id)}/shorts`, null);
+  }
   createCampaign<TResponse = CampaignResponse>(body: CreateCampaignRequest | Record<string, unknown>) {
     return this.post<TResponse>("/campaigns", body);
   }
   updateCampaign<TResponse = unknown>(id: string, action: string) {
     return this.patch<TResponse>(`/campaigns/${encodeURIComponent(id)}`, { action });
+  }
+  deleteCampaign<TResponse = unknown>(id: string) {
+    return this.delete<TResponse>(`/campaigns/${encodeURIComponent(id)}`);
+  }
+  challengeCampaign<TResponse = unknown>(id: string, body: Record<string, unknown> = {}) {
+    return this.post<TResponse>(`/campaigns/${encodeURIComponent(id)}/challenge`, body);
   }
   fundCampaignTask(id: string, body: unknown) {
     return this.post<PreparedTransactionResponse>(`/campaigns/${encodeURIComponent(id)}/fund`, body);

@@ -104,6 +104,18 @@ pub const LEAN_POLICY_V6_ID: [u8; 32] = [
     0xbf, 0x3c, 0xdb, 0xeb, 0x43, 0x73, 0xc4, 0x27, 0x17, 0x78, 0xb0, 0xcf, 0xc0, 0x2c, 0x6f, 0xfd,
 ];
 
+/// keccak256 of the exact bytes of `policies/lean-attester-policy-v7.json`.
+/// V7 enables Aeneas (Rust MIR → Lean 4) verification on `leanprover/lean4:v4.36.0`
+/// with Mathlib `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`, Aeneas
+/// `7d2dc3990a5947c7769da8ef5e16c028fc49b592`, and Charon
+/// `e24d723784bbaf54f33165d3b50ef1fe056de168` (`import_allowlist:
+/// ["Aeneas", "Mathlib"]`, 5h build cap, dual independent checkers `con-leche` +
+/// `con-ron` under `json-compare`). Published policy bytes are immutable.
+pub const LEAN_POLICY_V7_ID: [u8; 32] = [
+    0x2a, 0x7d, 0xc0, 0x80, 0xe6, 0x39, 0xd3, 0x21, 0x0f, 0x47, 0xa4, 0x06, 0x35, 0x19, 0x4e, 0x15,
+    0xe6, 0x78, 0x07, 0x2b, 0xdb, 0xc5, 0x39, 0xa9, 0x29, 0xd1, 0x83, 0xb3, 0x4c, 0x98, 0x4c, 0x25,
+];
+
 /// keccak256 of the exact bytes of `policies/onchain-action-policy-v1.json` —
 /// the v1 deterministic RPC-quorum `PlatformType::OnChainAction (11)` VOW policy.
 pub const ONCHAIN_ACTION_POLICY_V1_ID: [u8; 32] = [
@@ -375,6 +387,7 @@ mod tests {
             LEAN_POLICY_V4_ID,
             LEAN_POLICY_V5_ID,
             LEAN_POLICY_V6_ID,
+            LEAN_POLICY_V7_ID,
         ];
         for (i, a) in all_ids.iter().enumerate() {
             for (j, b) in all_ids.iter().enumerate() {
@@ -388,6 +401,24 @@ mod tests {
         let mut cert_v6 = cert_v5.clone();
         cert_v6.descriptor.policy_id = LEAN_POLICY_V6_ID;
         assert_ne!(cert_v5.digest(), cert_v6.digest());
+    }
+
+    #[cfg(feature = "keccak")]
+    #[test]
+    fn lean_policy_v7_id_pins_the_manifest_bytes() {
+        use crate::cert_schema::keccak256;
+        let manifest = include_bytes!("../../../policies/lean-attester-policy-v7.json");
+        assert_eq!(
+            keccak256(manifest),
+            LEAN_POLICY_V7_ID,
+            "v7 policy manifest bytes changed — published policy bytes are immutable"
+        );
+        assert_ne!(LEAN_POLICY_V7_ID, LEAN_POLICY_V6_ID);
+        let mut cert_v6 = sample_attestation();
+        cert_v6.descriptor.policy_id = LEAN_POLICY_V6_ID;
+        let mut cert_v7 = cert_v6.clone();
+        cert_v7.descriptor.policy_id = LEAN_POLICY_V7_ID;
+        assert_ne!(cert_v6.digest(), cert_v7.digest());
     }
 
     #[cfg(feature = "keccak")]

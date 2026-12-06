@@ -18,6 +18,12 @@ export interface SwarmClientErrorOptions {
   retryable?: boolean;
   cause?: unknown;
   status?: number;
+  /** Machine-readable server error code from canonical envelope (`error_code` / `reason` / `error`). */
+  errorCode?: string;
+  /** Parsed Retry-After / retry_after_secs duration in seconds (for 429 / 503 responses). */
+  retryAfterSecs?: number;
+  /** Optional server-provided actionable recovery hint. */
+  recovery?: string;
 }
 
 /** Stable error boundary shared by every headless client entrypoint. */
@@ -27,6 +33,9 @@ export class SwarmClientError extends Error {
   readonly retryable: boolean;
   readonly cause?: unknown;
   readonly status?: number;
+  readonly errorCode?: string;
+  readonly retryAfterSecs?: number;
+  readonly recovery?: string;
 
   constructor(options: SwarmClientErrorOptions) {
     super(options.message);
@@ -36,6 +45,9 @@ export class SwarmClientError extends Error {
     this.retryable = options.retryable ?? false;
     this.cause = options.cause;
     this.status = options.status;
+    this.errorCode = options.errorCode;
+    this.retryAfterSecs = options.retryAfterSecs;
+    this.recovery = options.recovery;
   }
 }
 

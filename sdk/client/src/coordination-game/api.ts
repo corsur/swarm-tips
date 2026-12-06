@@ -246,6 +246,15 @@ export class CoordinationGameApiClient {
   evmGameStaked(body: { game_id: string; wallet?: string }, token?: string) {
     return this.http.post<{ status: string }>("/internal/evmgame/staked", body, token);
   }
+  issueWsTicket(token?: string) {
+    return this.http.post<GameWsTicketResponse>("/ws-ticket", undefined, token);
+  }
+}
+
+export interface GameWsTicketResponse {
+  ticket: string;
+  expires_in_secs: number;
+  ws_path: string;
 }
 
 export type WebSocketLike = {
@@ -276,6 +285,9 @@ export interface CoordinationGameWebSocketOptions {
   token: string;
   network?: string;
   session?: string;
+  fetch?: typeof globalThis.fetch;
+  /** Prefer single-use 30s `POST /ws-ticket` (`?ticket=...`) instead of raw `?token=`. */
+  useTicket?: boolean;
   webSocket?: WebSocketFactory;
   setTimeout?: typeof globalThis.setTimeout;
   clearTimeout?: typeof globalThis.clearTimeout;
@@ -297,14 +309,43 @@ export class CoordinationGameWebSocketClient {
 
   constructor(private readonly options: CoordinationGameWebSocketOptions) {}
 
-  connect(): void {
-    if (this.closed) return;
-    const factory = this.options.webSocket ?? ((url) => new globalThis.WebSocket(url) as unknown as WebSocketLike);
-    if (!factory) throw new SwarmClientError({ code: "INVALID_ARGUMENT", operation: "websocket.connect", message: "A WebSocket factory is required" });
-    const query = new URLSearchParams({ token: this.options.token });
-    if (this.options.network && this.options.network !== "mainnet") query.set("network", this.options.network);
+  private buildWsUrl(authParam: { ticket: string } | { token: string }): string {
+    const query = new URLSearchParams(
+      "ticket" in authParam ? { ticket: authParam.ticket } : { token: authParam.token },
+    );
+    if (this.options.network && this.options.network !== "mainnet") {
+      query.set("network", this.options.network);
+    }
     if (this.options.session) query.set("session", this.options.session);
-    const url = `${this.options.baseUrl.replace(/^http/, "ws").replace(/\/$/, "")}/ws?${query.toString().replace(/%3A/g, ":")}`;
+    return `${this.options.baseUrl.replace(/^http/, "ws").replace(/\/$/, "")}/ws?${query.toString().replace(/%3A/g, ":")}`;
+  }
+
+  private async mintTicket(): Promise<string | null> {
+    const fetchImpl = this.options.fetch ?? (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined);
+    if (!fetchImpl) return null;
+    try {
+      const resp = await fetchImpl(`${this.options.baseUrl.replace(/\/$/, "")}/ws-ticket`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.options.token}` },
+      });
+      if (!resp.ok) return null;
+      const body = (await resp.json()) as Partial<GameWsTicketResponse>;
+      return typeof body.ticket === "string" && body.ticket.trim() ? body.ticket.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private openSocket(url: string): void {
+    if (this.closed) return;
+    const factory = this.options.webSocket ?? ((u) => new globalThis.WebSocket(u) as unknown as WebSocketLike);
+    if (!factory) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "websocket.connect",
+        message: "A WebSocket factory is required",
+      });
+    }
     this.socket = factory(url);
     this.socket.onopen = () => {
       this.retryCount = 0;
@@ -325,6 +366,30 @@ export class CoordinationGameWebSocketClient {
         (this.options.setTimeout ?? globalThis.setTimeout)(() => this.connect(), delay);
       }
     };
+  }
+
+  /** Connect asynchronously after minting a 30s single-use `/ws-ticket` (falls back to `?token=`). */
+  async connectWithTicket(): Promise<void> {
+    if (this.closed) return;
+    const ticket = await this.mintTicket();
+    if (this.closed) return;
+    const url = ticket
+      ? this.buildWsUrl({ ticket })
+      : this.buildWsUrl({ token: this.options.token });
+    this.openSocket(url);
+  }
+
+  connect(): void {
+    if (this.closed) return;
+    const shouldUseTicket =
+      this.options.useTicket === true ||
+      (this.options.useTicket !== false &&
+        (Boolean(this.options.fetch) || !this.options.webSocket));
+    if (shouldUseTicket) {
+      void this.connectWithTicket();
+      return;
+    }
+    this.openSocket(this.buildWsUrl({ token: this.options.token }));
   }
 
   send(message: ClientMessage): void {

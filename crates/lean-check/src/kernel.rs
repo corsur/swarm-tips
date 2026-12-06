@@ -204,12 +204,18 @@ pub fn inspect_lean4export_reader<R: std::io::BufRead>(
 
     if !inspection.has_guard_theorem {
         return Err(format!(
-            "lean4export output is missing guard theorem `{GUARD_THEOREM}`"
+            "lean4export output is missing guard theorem `{GUARD_THEOREM}` — create `Check.lean` \
+             with `import TargetStatement`, `import Solution`, and \
+             `theorem {GUARD_THEOREM} : {TARGET_STATEMENT_PROP} := @_root_.proof`, then export \
+             with `lake env lean4export --export-unsafe Check -- {GUARD_THEOREM}`"
         ));
     }
     if !inspection.has_target_prop {
         return Err(format!(
-            "lean4export output is missing target proposition `{TARGET_STATEMENT_PROP}`"
+            "lean4export output is missing target proposition `{TARGET_STATEMENT_PROP}` — define \
+             `def _root_.{TARGET_STATEMENT_PROP} : Prop := @_root_.statementProp` at the bottom \
+             of `TargetStatement.lean` and export `Check` via \
+             `lake env lean4export --export-unsafe Check -- {GUARD_THEOREM}`"
         ));
     }
     if inspection.declaration_count == 0 {
@@ -403,6 +409,9 @@ struct ExportAccumulator {
     not_const_expr_ids: std::collections::HashSet<u64>,
     /// `"ie"` expr indices matching `app(const(Not, []), const(SwarmVerifyTarget.statementProp, []))`.
     negated_target_expr_ids: std::collections::HashSet<u64>,
+    /// Map from `"ie"` `const` expr index to `"in"` name index (tiny compared to total exprs;
+    /// used only to print human-readable head constant names on `swarm_verify_guard` type errors).
+    const_expr_name_idx: std::collections::HashMap<u64, u64>,
     axioms: Vec<String>,
     used_swarm_proofs: Vec<String>,
     used_swarm_proofs_seen: std::collections::HashSet<String>,
@@ -426,6 +435,7 @@ impl ExportAccumulator {
             target_prop_expr_ids: std::collections::HashSet::new(),
             not_const_expr_ids: std::collections::HashSet::new(),
             negated_target_expr_ids: std::collections::HashSet::new(),
+            const_expr_name_idx: std::collections::HashMap::new(),
             axioms: Vec::new(),
             used_swarm_proofs: Vec::new(),
             used_swarm_proofs_seen: std::collections::HashSet::new(),
@@ -534,6 +544,7 @@ impl ExportAccumulator {
                     .get("us")
                     .and_then(serde_json::Value::as_array)
                     .ok_or_else(|| format!("missing `const.us` on line {line_no}"))?;
+                self.const_expr_name_idx.insert(ie, name_idx);
                 if us.is_empty() {
                     if name == TARGET_STATEMENT_PROP {
                         self.target_prop_expr_ids.insert(ie);
@@ -566,6 +577,11 @@ impl ExportAccumulator {
                     .ok_or_else(|| format!("missing `{kind}.name` on line {line_no}"))?;
                 let name = resolve_name_idx(&self.names, name_idx)?;
                 check_ndjson_decl_safety(decl_obj, &name)?;
+                if kind == "def" {
+                    if let Some(hints_val) = decl_obj.get("hints") {
+                        validate_def_hints(hints_val, &name, line_no)?;
+                    }
+                }
                 if name == GUARD_THEOREM {
                     if kind != "thm" {
                         return Err(format!(
@@ -589,9 +605,19 @@ impl ExportAccumulator {
                     } else if self.negated_target_expr_ids.contains(&type_idx) {
                         self.guard_is_disproof = true;
                     } else {
+                        let resolved_const = self
+                            .const_expr_name_idx
+                            .get(&type_idx)
+                            .and_then(|nid| self.names.get(nid))
+                            .map(|c| format!(" (const `{}`)", truncate_for_detail(c)))
+                            .unwrap_or_default();
                         return Err(format!(
-                            "guard theorem `{GUARD_THEOREM}` has invalid kernel type expr {type_idx} \
-                             (must be exact `{TARGET_STATEMENT_PROP}` or `Not {TARGET_STATEMENT_PROP}`)"
+                            "guard theorem `{GUARD_THEOREM}` has invalid kernel type expr {type_idx}{resolved_const} \
+                             (must be exact `{TARGET_STATEMENT_PROP}` or `Not {TARGET_STATEMENT_PROP}`). \
+                             Define `def _root_.{TARGET_STATEMENT_PROP} : Prop := @_root_.statementProp` \
+                             in `TargetStatement.lean`, declare \
+                             `theorem {GUARD_THEOREM} : {TARGET_STATEMENT_PROP} := @_root_.proof` in `Check.lean`, \
+                             and export with `lake env lean4export --export-unsafe Check -- {GUARD_THEOREM}`"
                         ));
                     }
                     self.has_guard_theorem = true;
@@ -656,6 +682,40 @@ impl ExportAccumulator {
         }
         Ok(())
     }
+}
+
+/// Validate `def.hints` against the `lean4export` v3 NDJSON `ReducibilityHints` schema
+/// accepted by `con-leche` and `con-ron`:
+/// - `"opaque"` or `"abbrev"` (string)
+/// - `{"opaque": null}` or `{"abbrev": null}` (single-key object)
+/// - `{"regular": <u32>}` (single-key object with non-negative height <= `u32::MAX`)
+fn validate_def_hints(
+    hints: &serde_json::Value,
+    decl_name: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let valid = match hints {
+        serde_json::Value::String(s) => matches!(s.as_str(), "opaque" | "abbrev"),
+        serde_json::Value::Object(map) if map.len() == 1 => {
+            if let Some(v) = map.get("opaque").or_else(|| map.get("abbrev")) {
+                v.is_null()
+            } else if let Some(v) = map.get("regular") {
+                v.as_u64().is_some_and(|h| h <= u64::from(u32::MAX))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(format!(
+            "malformed `def.hints` field for `{}` on line {line_no}: expected \"opaque\", \
+             \"abbrev\", or {{\"regular\": <uint>}} (do not hand-edit lean4export NDJSON; \
+             regenerate via `lake env lean4export --export-unsafe Check -- {GUARD_THEOREM}`)",
+            truncate_for_detail(decl_name)
+        ));
+    }
+    Ok(())
 }
 
 fn parse_ndjson_export_reader<R: std::io::BufRead>(
@@ -800,6 +860,8 @@ fn parse_justified_count_from_summary(line: &str) -> Option<u64> {
 /// - Exit `1` → [`ConCheckerVerdict::Rejected`].
 /// - Exit `2` → [`ConCheckerVerdict::Declined`] (unsupported feature / limit,
 ///   e.g. `con-ron` 32-bit handle table overflow → triggers `nanoda_bin` fallback).
+/// - Exit `3` (malformed NDJSON / schema parse error in solver input) →
+///   [`ConCheckerVerdict::Rejected`] unless stderr indicates a missing file / I/O error.
 /// - Any other exit code or missing acceptance / justified symbol proof line →
 ///   [`ConCheckerVerdict::Error`] (fail closed).
 pub fn evaluate_con_checker_output(
@@ -824,6 +886,29 @@ pub fn evaluate_con_checker_output(
                 ConCheckerVerdict::Declined(format!("{checker_name} declined proof (exit code 2)"))
             } else {
                 ConCheckerVerdict::Declined(format!("{checker_name} declined proof: {detail}"))
+            }
+        }
+        Some(3) => {
+            let detail = combine_checker_streams(stdout, stderr);
+            let lower = detail.to_ascii_lowercase();
+            let looks_like_io_or_cli_error = lower.contains("no such file")
+                || lower.contains("cannot open")
+                || lower.contains("permission denied")
+                || lower.contains("usage:");
+            if looks_like_io_or_cli_error {
+                ConCheckerVerdict::Error(format!(
+                    "{checker_name} I/O or CLI invocation error (exit code 3): {detail}"
+                ))
+            } else if detail.is_empty() {
+                ConCheckerVerdict::Rejected(format!(
+                    "{checker_name} rejected malformed lean4export NDJSON (exit code 3) — \
+                     regenerate via `lake env lean4export --export-unsafe Check -- {GUARD_THEOREM}`"
+                ))
+            } else {
+                ConCheckerVerdict::Rejected(format!(
+                    "{checker_name} rejected malformed lean4export NDJSON: {detail} \
+                     (do not hand-edit NDJSON; regenerate via `lake env lean4export --export-unsafe Check -- {GUARD_THEOREM}`)"
+                ))
             }
         }
         Some(0) => {

@@ -87,9 +87,45 @@ export class HttpClient {
     if (!response.ok) {
       const raw = await response.text().catch(() => "");
       let message = `HTTP ${response.status}`;
+      let errorCode: string | undefined;
+      let bodyRetryable: boolean | undefined;
+      let retryAfterSecs: number | undefined;
+      let recovery: string | undefined;
+      const retryHeader = response.headers?.get?.("retry-after")?.trim();
+      if (retryHeader) {
+        if (/^\d+$/.test(retryHeader)) {
+          retryAfterSecs = Number(retryHeader);
+        } else {
+          const parsedDate = Date.parse(retryHeader);
+          if (Number.isFinite(parsedDate)) {
+            retryAfterSecs = Math.max(0, Math.ceil((parsedDate - Date.now()) / 1000));
+          }
+        }
+      }
       try {
-        const body = JSON.parse(raw) as { message?: string; error?: string };
+        const body = JSON.parse(raw) as {
+          message?: string;
+          error?: string;
+          error_code?: string;
+          reason?: string;
+          retryable?: boolean;
+          retry_after_secs?: number;
+          recovery?: string;
+        };
         message = body.message ?? body.error ?? message;
+        const rawCode = body.error_code ?? body.reason ?? body.error;
+        if (typeof rawCode === "string" && rawCode.trim() && rawCode.length <= 80 && !/\s/.test(rawCode.trim())) {
+          errorCode = rawCode.trim();
+        }
+        if (typeof body.retryable === "boolean") {
+          bodyRetryable = body.retryable;
+        }
+        if (typeof body.retry_after_secs === "number" && Number.isFinite(body.retry_after_secs)) {
+          retryAfterSecs = body.retry_after_secs;
+        }
+        if (typeof body.recovery === "string" && body.recovery.trim()) {
+          recovery = body.recovery.trim();
+        }
       } catch {
         if (raw.trim()) message = raw.slice(0, 500);
       }
@@ -97,8 +133,13 @@ export class HttpClient {
         code: "HTTP_ERROR",
         operation,
         message,
-        retryable: response.status === 408 || response.status === 429 || response.status >= 500,
+        retryable:
+          bodyRetryable ??
+          (response.status === 408 || response.status === 429 || response.status >= 500),
         status: response.status,
+        ...(errorCode ? { errorCode } : {}),
+        ...(retryAfterSecs !== undefined ? { retryAfterSecs } : {}),
+        ...(recovery ? { recovery } : {}),
       });
     }
     if (response.status === 204) return undefined as T;
@@ -132,5 +173,9 @@ export class HttpClient {
       body: body === undefined ? undefined : JSON.stringify(body),
       token,
     });
+  }
+
+  delete<T>(path: string, token?: string | null): Promise<T> {
+    return this.request(path, { method: "DELETE", token });
   }
 }

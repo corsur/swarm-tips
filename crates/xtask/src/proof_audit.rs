@@ -2073,6 +2073,7 @@ mod tests {
         for rel in [
             "SwarmProofs/Registry.lean",
             "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
+            "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
             "environment-lock.json",
             "registry.json",
         ]
@@ -2110,6 +2111,7 @@ mod tests {
         for rel in [
             "SwarmProofs/Registry.lean",
             "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
+            "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
             "environment-lock.json",
             "registry.json",
         ]

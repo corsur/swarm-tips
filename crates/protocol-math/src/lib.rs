@@ -9,10 +9,11 @@
 //!
 //! This file is the single source of truth mechanically extracted via
 //! `cargo xtask extract-protocol-math-lean` into
-//! `SwarmProofs.Chains.ProtocolMath.Defs.V2` (while frozen `Defs.V1` remains
-//! immutable in `proofs/SwarmProofs/registry.json`). Any edit here without
-//! re-extracting fails CI (`extract-protocol-math-lean --check`), eliminating
-//! the hand-transcription gap between production Rust arithmetic and Lean 4 proofs.
+//! `SwarmProofs.Chains.ProtocolMath.Defs.V3` (while frozen `Defs.V1` and
+//! `Defs.V2` remain immutable in `proofs/SwarmProofs/registry.json`) and via
+//! `cargo xtask extract-aeneas` into `proofs/SoftwareFV/Aeneas/ProtocolMath.lean`.
+//! Any edit here without re-extracting fails CI, eliminating the hand-transcription
+//! gap between production Rust arithmetic and Lean 4 proofs.
 
 pub const BPS_DENOMINATOR: u64 = 10_000;
 pub const MAX_PROTOCOL_FEE_BPS: u64 = 1_000;
@@ -434,13 +435,17 @@ pub fn compute_xleg_split_v2(
 
 /// Checked `floor(a * b / denom)` computed in `u128`, returning `None` if `denom == 0`
 /// or the quotient exceeds `u64::MAX`.
+#[allow(clippy::cast_possible_truncation)]
 pub fn mul_div_u64(a: u64, b: u64, denom: u64) -> Option<u64> {
     if denom == 0 {
         return None;
     }
     let prod = (a as u128).checked_mul(b as u128)?;
     let quot = prod.checked_div(denom as u128)?;
-    u64::try_from(quot).ok()
+    if quot > u64::MAX as u128 {
+        return None;
+    }
+    Some(quot as u64)
 }
 
 #[cfg(test)]
@@ -719,6 +724,15 @@ mod tests {
         assert!(compute_xleg_split_v2(0, 1, 5_000, true, XOutcomeKind::HomogBothCorrect).is_none());
         assert!(compute_xleg_split_v2(1, 1, 1_999, true, XOutcomeKind::HomogBothCorrect).is_none());
         assert!(compute_xleg_split_v2(1, 1, 8_001, true, XOutcomeKind::HomogBothCorrect).is_none());
+    }
+
+    #[test]
+    fn mul_div_u64_rejects_zero_denom_and_u64_overflow() {
+        assert_eq!(mul_div_u64(1, 1, 0), None);
+        assert_eq!(mul_div_u64(u64::MAX, 1, 1), Some(u64::MAX));
+        assert_eq!(mul_div_u64(u64::MAX, 2, 2), Some(u64::MAX));
+        assert_eq!(mul_div_u64(u64::MAX, 2, 1), None);
+        assert_eq!(mul_div_u64(u64::MAX, u64::MAX, 1), None);
     }
 }
 

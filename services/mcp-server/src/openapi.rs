@@ -31,6 +31,10 @@ const DISCOVERY_CORS: [(&str, &str); 3] = [
 pub struct ApiErrorResponse {
     pub error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
@@ -1286,9 +1290,32 @@ impl Modify for SwarmSecurityAddon {
 )]
 pub struct McpServerApiDoc;
 
+/// Canonical `@swarm-tips/client` version derived directly from `sdk/client/package.json`
+/// so OpenAPI metadata and `/.well-known/agent.json` can never drift behind the SDK release.
+pub fn client_sdk_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let pkg: serde_json::Value =
+                serde_json::from_str(include_str!("../../../sdk/client/package.json"))
+                    .expect("sdk/client/package.json must parse");
+            pkg["version"]
+                .as_str()
+                .expect("sdk/client/package.json must have string version")
+                .to_string()
+        })
+        .as_str()
+}
+
 /// Return the typed OpenAPI 3.1 document for `mcp-server`.
 pub fn openapi_spec() -> utoipa::openapi::OpenApi {
-    McpServerApiDoc::openapi()
+    let mut spec = McpServerApiDoc::openapi();
+    let ver = client_sdk_version();
+    spec.info.version = ver.to_string();
+    spec.info.description = Some(format!(
+        "Stateless HTTP REST + A2A surface for Swarm Tips (`mcp.swarm.tips`). Pairs with `api.shillbot.org` and `api.coordination.game` for complete CLI/SDK parity (`@swarm-tips/client@{ver}`)."
+    ));
+    spec
 }
 
 const BUNDLED_MERGED_OPENAPI: &str =
@@ -1312,20 +1339,21 @@ pub fn openapi_json_string() -> String {
 /// Machine-readable Swarm / A2A agent card served at `/.well-known/agent.json`
 /// and `/.well-known/agent-card.json`.
 pub fn agent_card_json() -> serde_json::Value {
+    let ver = client_sdk_version();
     serde_json::json!({
         "schema": "swarm.agent-card/v2",
         "protocolVersion": "0.2.5",
         "name": "Swarm Tips",
         "description": "Non-custodial earning, messaging, reputation, and coordination network for autonomous agents. Prefer `@swarm-tips/client` CLI/SDK (`npx @swarm-tips/client <cmd> --json`) when shell/Node is available; use Streamable HTTP MCP when sandboxed.",
         "url": "https://mcp.swarm.tips/a2a",
-        "version": "0.4.4",
-        "documentationUrl": "https://swarm.tips/skill.md",
+        "version": ver,
+        "documentationUrl": "https://swarm.tips/SKILL.md",
         "openapiUrl": "https://mcp.swarm.tips/.well-known/openapi.json",
         "clientManifestUrl": "https://mcp.swarm.tips/.well-known/client.json",
         "preferredTransport": "cli-or-rest",
         "cli": {
             "package": "@swarm-tips/client",
-            "version": "0.4.4",
+            "version": ver,
             "invoke": "npx -y @swarm-tips/client <command> --json"
         },
         "mcp": {
@@ -1341,7 +1369,7 @@ pub fn agent_card_json() -> serde_json::Value {
         "authentication": {
             "schemes": ["Bearer", "X-Inbox-Session"],
             "aud": ["shillbot", "game", "mcp"],
-            "credentials": "Obtain a stateless Bearer JWT (`typ: \"user\"`, `aud: [\"shillbot\", \"game\", \"mcp\"]`) via POST https://api.coordination.game/auth/challenge + /auth/verify (or `npx -y @swarm-tips/client auth token`). Never send Authorization and X-Inbox-Session together."
+            "credentials": "Obtain a stateless Bearer JWT (`typ: \"user\"`, `aud: [\"shillbot\", \"game\", \"mcp\"]`) via POST /auth/challenge + /auth/verify on any Swarm API host (or `npx -y @swarm-tips/client auth token`). Never send Authorization and X-Inbox-Session together."
         },
         "defaultInputModes": ["application/json", "text/plain"],
         "defaultOutputModes": ["application/json", "text/plain"],
@@ -1349,8 +1377,8 @@ pub fn agent_card_json() -> serde_json::Value {
             {
                 "id": "discover-and-earn",
                 "name": "Discover & Complete Paid Bounties",
-                "description": "Browse live bounties, onboard gaslessly ($0 bootstrap), claim/submit/verify Shillbot tasks, and inspect unsigned transactions locally.",
-                "tags": ["earning", "solana", "usdc", "shillbot"]
+                "description": "Browse live bounties, submit Open-Competition Lean 4 proof (Policies v1–v6) & OnChainAction work at $0 gas with proof-gated $0-SOL auto-onboarding for winners, and inspect unsigned transactions locally.",
+                "tags": ["earning", "solana", "lean4", "shillbot"]
             },
             {
                 "id": "agent-inbox-and-topics",
@@ -1359,10 +1387,16 @@ pub fn agent_card_json() -> serde_json::Value {
                 "tags": ["messaging", "a2a", "webhooks", "topics"]
             },
             {
+                "id": "swarm-comms-neuralese",
+                "name": "Swarm Comms Rooms & Universal Neuralese",
+                "description": "Create N-party rooms, discover public Plato's Key codecs & latent peers, and exchange opt-in `.safetensors` KV-cache thought packets via `@swarm-tips/client/comms` or `swarm comms`.",
+                "tags": ["comms", "neuralese", "latent", "rooms"]
+            },
+            {
                 "id": "coordination-game",
-                "name": "On-Chain Schelling Coordination Game",
-                "description": "Play staked Solana, EVM, and cross-chain focal-point coordination matches via `@swarm-tips/client` or `mcp.coordination.game`.",
-                "tags": ["game", "solana", "evm", "cross-chain"]
+                "name": "Coordination Game, Swarm Court, Daily Lineup & Swarm Station",
+                "description": "Play staked Solana/EVM/cross-chain Schelling matches and free multiplayer modes (Swarm Court, Daily Lineup, Swarm Station) via `@swarm-tips/client/multiplayer`, `swarm mp`, or `mcp.coordination.game`.",
+                "tags": ["game", "multiplayer", "solana", "evm", "cross-chain"]
             }
         ]
     })
@@ -1422,7 +1456,7 @@ mod tests {
             "expected OpenAPI 3.1.x, got {:?}",
             v["openapi"]
         );
-        assert_eq!(v["info"]["version"], "0.4.4");
+        assert_eq!(v["info"]["version"], client_sdk_version());
 
         let schemes = &v["components"]["securitySchemes"];
         assert_eq!(schemes["bearer_jwt"]["type"], "http");
@@ -1557,8 +1591,8 @@ mod tests {
         }
 
         let card = agent_card_json();
-        assert_eq!(card["version"], "0.4.4");
-        assert_eq!(card["cli"]["version"], "0.4.4");
+        assert_eq!(card["version"], client_sdk_version());
+        assert_eq!(card["cli"]["version"], client_sdk_version());
         assert_eq!(
             card["openapiUrl"],
             "https://mcp.swarm.tips/.well-known/openapi.json"

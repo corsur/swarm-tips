@@ -897,3 +897,102 @@ fn lake_project_file_validator_accepts_local_modules_and_rejects_escape_tokens()
     )
     .is_err());
 }
+
+#[test]
+fn policy_v7_aeneas_classic_and_module_headers_pass_and_disallowed_public_imports_fail() {
+    let (mode, allow) = policy_mode_and_imports(7).expect("policy 7 must be supported");
+    assert_eq!(mode, CheckMode::ExportKernel);
+    assert_eq!(allow, vec!["Aeneas".to_string(), "Mathlib".to_string()]);
+
+    // 1. Classic Aeneas output (`-use-lean-modules false`)
+    let classic_aeneas = r#"-- swarm:polarity=bidirectional
+import Aeneas
+open Aeneas Aeneas.Std Result ControlFlow Error
+set_option linter.dupNamespace false
+set_option linter.hashCommand false
+set_option linter.unusedVariables false
+set_option maxHeartbeats 1000000
+
+noncomputable section
+
+namespace protocol_math
+
+@[discriminant isize]
+inductive Outcome where
+| Ok : Outcome
+| Err : Outcome
+
+@[reducible, simp]
+def mul_div_u64 (a b c : U64) : Result (Option U64) := do
+  ok (some a)
+
+def loop_step (n : U64) : Result U64 :=
+  ok n
+partial_fixpoint
+
+end protocol_math
+
+def statementProp : Prop :=
+  ∀ a b c : U64, protocol_math.mul_div_u64 a b c = ok (some a)
+"#;
+    let classic_plan =
+        validate_and_compose_target_statement(classic_aeneas, "statementProp", mode, &allow)
+            .expect("classic Aeneas statement must pass");
+    assert_eq!(classic_plan.statement_imports, vec!["Aeneas".to_string()]);
+    assert!(classic_plan.allows_disproof);
+    assert!(classic_plan
+        .target_statement_source
+        .starts_with("import Aeneas\n"));
+    assert!(check_statement_source(classic_aeneas, 7).is_ok());
+
+    // 2. Lean 4.36 module mode (`module` + `public import Aeneas` + `@[expose] public section`)
+    let module_aeneas = r#"/- Leading block comment -/
+module
+public import Aeneas
+public import Mathlib.Tactic
+@[expose] public section
+
+def statementProp : Prop := True
+end
+"#;
+    let module_plan =
+        validate_and_compose_target_statement(module_aeneas, "statementProp", mode, &allow)
+            .expect("Lean 4.36 module Aeneas statement must pass");
+    assert_eq!(
+        module_plan.statement_imports,
+        vec!["Aeneas".to_string(), "Mathlib.Tactic".to_string()]
+    );
+    assert!(
+        !module_plan
+            .target_statement_source
+            .lines()
+            .any(|l| l.trim() == "module"),
+        "leading `module` line must be stripped when composing TargetStatement.lean"
+    );
+    assert!(module_plan
+        .target_statement_source
+        .starts_with("import Aeneas\nimport Mathlib.Tactic\n"));
+    assert!(check_statement_source(module_aeneas, 7).is_ok());
+
+    // 3. Disallowed `public import`, `meta import`, `import all`, and mid-file `public import` MUST fail
+    for bad in [
+        "module\npublic import IO.Process\ndef statementProp : Prop := True\n",
+        "module\npublic import Zeta23.Chebyshev\ndef statementProp : Prop := True\n",
+        "module\nmeta import Aeneas\ndef statementProp : Prop := True\n",
+        "module\nimport all Aeneas\ndef statementProp : Prop := True\n",
+        "import Aeneas\ndef helper : Nat := 1\npublic import Aeneas\ndef statementProp : Prop := True\n",
+        "import Aeneas\naxiom fake : False\ndef statementProp : Prop := True\n",
+    ] {
+        assert!(
+            validate_and_compose_target_statement(bad, "statementProp", mode, &allow).is_err(),
+            "Policy v7 must reject disallowed statement:\n{bad}"
+        );
+        assert!(
+            check_statement_source(bad, 7).is_err(),
+            "check_statement_source(7) must reject:\n{bad}"
+        );
+    }
+
+    // 4. Policy 6 must still reject `import Aeneas`
+    assert!(check_statement_source("import Aeneas\ndef statementProp : Prop := True", 6).is_err());
+}

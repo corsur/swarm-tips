@@ -732,7 +732,7 @@
         },
         "lean_policy": {
           "default": null,
-          "description": "Policy 1..=5 (default 2).",
+          "description": "Policy 1..=7 (default 2).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2135,7 +2135,7 @@
         },
         "lean_policy": {
           "default": null,
-          "description": "LeanProof (10): policy 1..=5.",
+          "description": "LeanProof (10): policy 1..=7.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2260,7 +2260,7 @@
         },
         "lean_policy": {
           "default": null,
-          "description": "Policy 1..=5 (default 2).",
+          "description": "Policy 1..=7 (default 2).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2625,7 +2625,7 @@
         },
         "lean_policy": {
           "default": null,
-          "description": "Policy 1..=5 (default 2).",
+          "description": "Policy 1..=7 (default 2).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2694,7 +2694,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "[STATE] Run Lean 4 or OnChainAction preflight check on task_id. Pass compile=true for a remote Lean dry-run; returns lane, retry_after_secs, and compute-credit recovery hints.",
+    "description": "[STATE] Preflight Lean 4 (compile=true for v1–v4; v5–v6 export-kernel builds locally) or OnChainAction on task_id; returns lane, retry_after_secs, and hints.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -2844,7 +2844,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "[EARN: SOL] Submit work. Open-Competition platforms 10 (LeanProof: raw `proof_lean` proving `theorem proof : statementProp` or bidirectional `theorem disproof : ¬ statementProp`, or URL) & 11 (OnChainAction) queue an off-chain attempt at $0 gas (`attempt_id`); poll shillbot_get_task_details until my_latest_attempt.status == \"passed\" before calling shillbot_verify_task. Other platforms return an unsigned tx for shillbot_submit_tx action=\"submit\".",
+    "description": "[EARN: SOL] Submit work. Platforms 10 (LeanProof: `proof_lean` for v1–v4, or `upload_id` + `artifact_kind=\"export-ndjson-zst\"` for v5–v6) & 11 (OnChainAction) queue an off-chain attempt at $0 gas; poll shillbot_get_task_details until passed, then call shillbot_verify_task. Other platforms return an unsigned tx.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -2855,9 +2855,16 @@
             "null"
           ]
         },
+        "artifact_kind": {
+          "description": "Artifact kind (`\"export-ndjson-zst\"` for v5–v6).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "content_id": {
           "default": "",
-          "description": "Proof ID (video/tweet/game ID, URL, or `<caip2>:<tx>:<idx>`). Optional with `proof_lean`.",
+          "description": "Proof ID (video/tweet/game ID, URL, or `<caip2>:<tx>:<idx>`). Optional with `proof_lean` or `upload_id`.",
           "type": "string"
         },
         "model_family": {
@@ -2875,7 +2882,14 @@
           ]
         },
         "proof_lean": {
-          "description": "LeanProof (10): raw `.lean` source (`content_id` optional).",
+          "description": "LeanProof (v1–v4): raw `.lean` source.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_upload_id": {
+          "description": "Optional companion source-archive upload ID.",
           "type": [
             "string",
             "null"
@@ -2884,6 +2898,13 @@
         "task_id": {
           "description": "Task ID (`<campaign_id>:<task_uuid>`).",
           "type": "string"
+        },
+        "upload_id": {
+          "description": "LeanProof (v5–v6): upload ID from `POST /tasks/{id}/uploads`.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

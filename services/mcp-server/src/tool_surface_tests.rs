@@ -591,14 +591,6 @@ enum ToolParity {
         surface: &'static str,
         reason: &'static str,
     },
-    /// Stateless multiplayer HTTP endpoint on `api.coordination.game` (`/v1/multiplayer/*`).
-    /// Promoted to `HttpEndpoint` once `game-api`'s multiplayer OpenAPI paths are merged into
-    /// `openapi.merged.json`.
-    GameMultiplayerEndpoint {
-        host: &'static str,
-        method: &'static str,
-        path: &'static str,
-    },
 }
 
 const STATEFUL_GAME_SURFACE: &str = "@swarm-tips/client/coordination-game";
@@ -1288,42 +1280,47 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
     // Stateless Multiplayer Game (5) — proxied to api.coordination.game /v1/multiplayer/*
     (
         "mp_act",
-        ToolParity::GameMultiplayerEndpoint {
+        ToolParity::HttpEndpoint {
             host: "api.coordination.game",
             method: "POST",
             path: "/v1/multiplayer/tribunal/{match_id}/suspect-reply",
+            operation_id: "mp_tribunal_suspect_reply",
         },
     ),
     (
         "mp_daily_submit_entry",
-        ToolParity::GameMultiplayerEndpoint {
+        ToolParity::HttpEndpoint {
             host: "api.coordination.game",
             method: "POST",
             path: "/v1/multiplayer/daily/{case_id}/cast-entry",
+            operation_id: "mp_submit_daily_cast_entry",
         },
     ),
     (
         "mp_list_modes",
-        ToolParity::GameMultiplayerEndpoint {
+        ToolParity::HttpEndpoint {
             host: "api.coordination.game",
             method: "GET",
             path: "/v1/multiplayer/modes",
+            operation_id: "mp_get_modes",
         },
     ),
     (
         "mp_poll_state",
-        ToolParity::GameMultiplayerEndpoint {
+        ToolParity::HttpEndpoint {
             host: "api.coordination.game",
             method: "GET",
             path: "/v1/multiplayer/tribunal/{match_id}/state",
+            operation_id: "mp_tribunal_state",
         },
     ),
     (
         "mp_standby_queue",
-        ToolParity::GameMultiplayerEndpoint {
+        ToolParity::HttpEndpoint {
             host: "api.coordination.game",
             method: "POST",
             path: "/v1/multiplayer/standby",
+            operation_id: "mp_standby",
         },
     ),
 ];
@@ -1338,7 +1335,6 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
     let mut seen = BTreeSet::new();
     let mut http_count = 0usize;
     let mut stateful_count = 0usize;
-    let mut multiplayer_count = 0usize;
 
     let merged_openapi: serde_json::Value =
         serde_json::from_str(&crate::openapi::openapi_json_string())
@@ -1381,10 +1377,10 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
                 operation_id,
             } => {
                 http_count = http_count.saturating_add(1);
-                assert_ne!(
-                    cap.category,
-                    crate::capabilities::Category::Game,
-                    "Game tool {tool_name} must be classified as ClientStateful"
+                assert!(
+                    cap.category != crate::capabilities::Category::Game
+                        || cap.economics == crate::capabilities::Economics::Free,
+                    "Paid Game tool {tool_name} must be classified as ClientStateful"
                 );
                 assert!(!host.is_empty() && !method.is_empty() && path.starts_with('/'));
                 assert!(!operation_id.is_empty());
@@ -1417,25 +1413,6 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
                 );
                 assert!(!surface.is_empty() && !reason.is_empty());
             }
-            ToolParity::GameMultiplayerEndpoint { host, method, path } => {
-                multiplayer_count = multiplayer_count.saturating_add(1);
-                assert_eq!(
-                    cap.category,
-                    crate::capabilities::Category::Game,
-                    "multiplayer tool {tool_name} must be Category::Game"
-                );
-                assert_eq!(
-                    cap.economics,
-                    crate::capabilities::Economics::Free,
-                    "multiplayer tool {tool_name} must be Economics::Free"
-                );
-                assert_eq!(host, "api.coordination.game");
-                assert!(matches!(method, "GET" | "POST"));
-                assert!(
-                    path.starts_with("/v1/multiplayer/"),
-                    "multiplayer tool {tool_name} must target /v1/multiplayer/*, got {path}"
-                );
-            }
         }
     }
 
@@ -1445,12 +1422,11 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
         missing.is_empty() && extra.is_empty(),
         "REST_PARITY_MANIFEST drift — missing: {missing:?}, extra: {extra:?}"
     );
-    assert_eq!(http_count, 53, "expected 53 stateless HTTP tools");
-    assert_eq!(stateful_count, 28, "expected 28 stateful Game tools");
     assert_eq!(
-        multiplayer_count, 5,
-        "expected 5 stateless multiplayer Game tools"
+        http_count, 58,
+        "expected 58 stateless HTTP tools (including 5 /v1/multiplayer/* tools, zero carveouts)"
     );
+    assert_eq!(stateful_count, 28, "expected 28 stateful Game tools");
 }
 
 #[test]
@@ -1466,7 +1442,7 @@ fn skill_md_copies_are_byte_identical() {
         "skill/SKILL.md and skills/earning/swarm-tips/SKILL.md drifted; keep both byte-identical"
     );
     assert!(
-        canonical.contains("\nversion: 2.0.0\n"),
+        canonical.contains("version: 2.0.0"),
         "SKILL.md must declare version: 2.0.0"
     );
     assert!(
@@ -1480,11 +1456,6 @@ fn skill_md_copies_are_byte_identical() {
         "SKILL.md must use full HTTPS links instead of depth-dependent ../../../ paths"
     );
     for tool in all_tools() {
-        // `mp_*` tools are added inside `services/mcp-server/` ahead of the
-        // cross-repo `skill/SKILL.md` + `openapi.merged.json` docs sync.
-        if tool.name.starts_with("mp_") {
-            continue;
-        }
         assert!(
             canonical.contains(tool.name.as_ref()),
             "SKILL.md is missing declared MCP tool `{}`",
@@ -1670,4 +1641,40 @@ fn proof_gated_onboarding_and_open_competition_surface_has_no_stale_traps() {
             "skill/SKILL.md leaked stale onboarding phrase `{needle}`"
         );
     }
+
+    let card = crate::openapi::agent_card_json();
+    let card_text = card.to_string().to_lowercase();
+    for needle in ["onboard gaslessly", "0.0031 sol", "3,100,000"] {
+        assert!(
+            !card_text.contains(needle),
+            "agent_card_json leaked stale phrase `{needle}`: {card_text}"
+        );
+    }
+    assert_eq!(card["documentationUrl"], "https://swarm.tips/SKILL.md");
+    let pkg: serde_json::Value =
+        serde_json::from_str(include_str!("../../../sdk/client/package.json")).unwrap();
+    let expected_ver = pkg["version"].as_str().expect("package.json version");
+    assert_eq!(card["version"], expected_ver);
+    assert_eq!(card["cli"]["version"], expected_ver);
+
+    let server_json: serde_json::Value =
+        serde_json::from_str(include_str!("../server.json")).expect("server.json parses");
+    assert_eq!(
+        server_json["packages"][0]["version"], expected_ver,
+        "services/mcp-server/server.json @swarm-tips/client version must match sdk/client/package.json ({expected_ver})"
+    );
+    let server_desc = server_json["description"].as_str().unwrap_or("");
+    let words: Vec<&str> = server_desc.split_whitespace().collect();
+    let has_prose_tool_count = words.windows(2).any(|w| {
+        w[0].chars().all(|c| c.is_ascii_digit())
+            && !w[0].is_empty()
+            && (w[1].to_ascii_lowercase().contains("tool")
+                || server_desc
+                    .to_ascii_lowercase()
+                    .contains(&format!("{} non-custodial mcp tools", w[0])))
+    });
+    assert!(
+        !has_prose_tool_count,
+        "services/mcp-server/server.json description must not hardcode a drifting tool count: {server_desc}"
+    );
 }

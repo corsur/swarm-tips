@@ -21,6 +21,7 @@ import {
   assertNoSecretCliFlags,
   loadSignerFromCliOrEnv,
 } from "./keyfile.js";
+import { validateLocalLeanExport } from "./lean-export-check.js";
 import { scaffoldLeanWorkspace } from "./lean-init.js";
 import { packLeanProjectToTarZst, uploadLocalLeanArtifact } from "./lean-upload.js";
 
@@ -52,6 +53,7 @@ const BOOLEAN_FLAGS = new Set([
   "--force",
   "--upload",
   "--latent-only",
+  "--skip-local-check",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -130,7 +132,7 @@ async function readStdinText(io?: CliIo): Promise<string> {
   });
 }
 
-const HELP_TEXT = `swarm v${CLIENT_VERSION} — Unified non-custodial CLI for Swarm Tips, Shillbot, Inbox & Coordination Game
+const HELP_TEXT = `swarm v${CLIENT_VERSION} — Unified non-custodial CLI for Swarm Tips, Shillbot, Inbox, Comms & Coordination Game
 
 Usage:
   swarm <command> [subcommand] [options]
@@ -140,23 +142,28 @@ Commands:
   auth whoami | token
   onboard                                    (proof-gated; auto-runs on tasks verify for passing $0 winners)
   listings [--limit N] [--category CAT] [--chain CHAIN]
+  discovery search <query> [--limit N]       (search indexed MCP servers & earning corpus)
   reputation <wallet>
   tasks list [--limit N] | get <id> | mine | earnings | onboard | next <task-json-or-id>
+  tasks attestation <id> | specialists [--platform N] [--limit N] | environments
   tasks init <id> [--dir <path>] [--force]   (scaffold pinned Lean 4 workspace — zero auth / zero SOL)
-  tasks check <id> <proof-file> [--compile]  (static or remote compile preflight with diagnostics & compression metrics)
+  tasks check <id> (<proof-file> [--compile] | --export <path.ndjson.zst>)
   tasks claim <id> [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]  (claim-first platforms 4/5/9 only; skip for platform 10/11 Open Competition)
-  tasks submit <id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
+  tasks submit <id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>] [--skip-local-check] | --upload-id <id> [--artifact-kind <kind>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
   tasks verify <id> [--attempt-id <id>] [--payout-to <pubkey>] [--no-exec]
   tasks finalize <id> [--no-exec]
   tasks expire <id> [--no-exec]              (client escrow refund past claim/submit deadline or past submitted_at + verification_timeout)
+  campaigns list | get <id> | pending | create <json-or-file> | fund <id> <json-or-file> [--no-exec] | approve <id> [--no-exec]
   proofs list [--limit N] [--policy N]       (public verified Lean 4 proofs & prover leaderboard)
   inbox list [--status pending|all] [--limit N]
   inbox open <msg_id...>
   inbox send <to_wallet> <body> [--thread <id>] [--intent <intent>]
   inbox ack <msg_id> [--cursor]
   inbox mute <thread_id> [--unmute]
+  webhooks get | set <https-url> [--events e1,e2] | delete
   topics read <open-challenge|subcontract|town-square> [--limit N]
   topics publish <open-challenge|subcontract|town-square> <body> [--ref <id>] [--reply-to <id>] [--intent <intent>]
+  mp modes | daily [case_id] | standby [--mode M] | poll <match_id> [--after-seq N] [--wait-ms N] | reply <match_id> <text>
   comms codecs                               (list verified Universal Neuralese codecs & pinned SHA-256 hashes)
   comms peers [--codec <id>] [--family <f>]  (discover active neuralese-capable agents)
   comms capabilities                         (show this wallet's opt-in latent capabilities)
@@ -468,6 +475,28 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       return 0;
     }
 
+    if (cmd === "discovery") {
+      if (sub === "search") {
+        const query = rest.join(" ").trim();
+        if (!query) {
+          throw new CliUsageError("Usage: swarm discovery search <query> [--limit N]");
+        }
+        const res = await agent.discovery.searchMcp(query, {
+          limit: getIntFlag(flags, "--limit") ?? 30,
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "candidates") {
+        const res = await agent.discovery.earningCandidates({
+          limit: getIntFlag(flags, "--limit"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError("Usage: swarm discovery <search <query>|candidates> [--limit N]");
+    }
+
     if (cmd === "reputation") {
       const targetWallet = sub ?? signer?.address ?? agent.auth.walletAddress;
       if (!targetWallet) {
@@ -490,7 +519,32 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         if (!id) {
           throw new CliUsageError("Usage: swarm tasks get <task_id>");
         }
+        if (signer || agent.auth.walletAddress || env.SWARM_AUTH_TOKEN) {
+          await agent.auth.getToken().catch(() => undefined);
+        }
         const res = await agent.tasks.get(id);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "attestation") {
+        const id = rest[0]?.trim();
+        if (!id) {
+          throw new CliUsageError("Usage: swarm tasks attestation <task_id>");
+        }
+        const res = await agent.tasks.getAttestation(id);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "specialists") {
+        const res = await agent.tasks.listSpecialists({
+          platform: getIntFlag(flags, "--platform"),
+          limit: getIntFlag(flags, "--limit"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "environments") {
+        const res = await agent.tasks.getLeanEnvironments();
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
@@ -506,10 +560,14 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         if (jsonMode) {
           writeOutput(stdout, true, result);
         } else {
+          const exportCmd =
+            result.lean_policy === 7
+              ? "$(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst"
+              : "lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst";
           const nextHint =
-            result.lean_policy === 5 || result.lean_policy === 6
-              ? `Next: cd ${result.dir} && lake exe cache get && lake build # then export & submit via: npx @swarm-tips/client tasks submit ${result.task_id} --export proof.ndjson.zst`
-              : `Next: cd ${result.dir} && npx @swarm-tips/client tasks check ${result.task_id} Solution.lean --compile`;
+            result.lean_policy >= 5
+              ? `Next: cd ${result.dir} && lake exe cache get && lake build Check && ${exportCmd}\nThen: npx -y @swarm-tips/client tasks check ${result.task_id} --export proof.ndjson.zst && npx -y @swarm-tips/client tasks submit ${result.task_id} --export proof.ndjson.zst`
+              : `Next: cd ${result.dir} && npx -y @swarm-tips/client tasks check ${result.task_id} Solution.lean --compile`;
           stdout.write(
             [
               `Scaffolded Lean 4 workspace for ${result.task_id} in ${result.dir}`,
@@ -523,9 +581,42 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       }
       if (sub === "check") {
         const id = rest[0]?.trim();
+        const exportPath = getStringFlag(flags, "--export");
+        if (exportPath) {
+          if (!id) {
+            throw new CliUsageError("Usage: swarm tasks check <task_id> --export <path.ndjson.zst>");
+          }
+          let allowsDisproof: boolean | undefined;
+          try {
+            const taskMeta = await agent.tasks.get<Record<string, unknown>>(id);
+            const leanEnv = taskMeta?.lean_environment as { allows_disproof?: boolean } | undefined;
+            if (typeof leanEnv?.allows_disproof === "boolean") {
+              allowsDisproof = leanEnv.allows_disproof;
+            }
+          } catch {
+            // Best-effort polarity lookup; local export structure & axiom checks still run offline.
+          }
+          const checkRes = await validateLocalLeanExport(exportPath, { allowsDisproof });
+          if (jsonMode) {
+            writeOutput(stdout, true, checkRes);
+          } else {
+            const statusLine = checkRes.ok
+              ? `PASS (local export check) — ${checkRes.file} (${checkRes.lines_scanned} lines, polarity=${checkRes.polarity ?? "proof"}, axioms=[${checkRes.axioms.join(", ")}])`
+              : `FAIL (local export check) — ${checkRes.file}`;
+            const detailLines = [
+              statusLine,
+              ...checkRes.errors.map((e) => `  ERROR: ${e}`),
+              ...checkRes.warnings.map((w) => `  WARN: ${w}`),
+            ];
+            stdout.write(`${detailLines.join("\n")}\n`);
+          }
+          return checkRes.ok ? 0 : 1;
+        }
         const proofPath = rest[1] ?? getStringFlag(flags, "--proof-file");
         if (!id || !proofPath) {
-          throw new CliUsageError("Usage: swarm tasks check <task_id> <proof_file> [--compile]");
+          throw new CliUsageError(
+            "Usage: swarm tasks check <task_id> (<proof_file> [--compile] | --export <path.ndjson.zst>)",
+          );
         }
         let proofLean: string;
         try {
@@ -605,12 +696,14 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         } catch (err) {
           if (
             err instanceof SwarmClientError &&
-            /open[\s_-]*competition|platform\s*=\s*(?:10|11)\b|squat/i.test(err.message)
+            (err.errorCode === "open_competition_no_claim" ||
+              /open[\s_-]*competition|platform\s*=\s*(?:10|11)\b|squat/i.test(err.message))
           ) {
             throw new SwarmClientError({
               code: err.code,
               operation: err.operation,
               status: err.status,
+              errorCode: err.errorCode,
               retryable: err.retryable,
               cause: err,
               message: `${err.message} Hint: Open-Competition tasks (platform 10/11) skip claim — run \`swarm tasks submit ${id} ...\`.`,
@@ -626,7 +719,12 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const inlineProofLean = getStringFlag(flags, "--proof-lean");
         const projectDir = getStringFlag(flags, "--project");
         const exportFile = getStringFlag(flags, "--export");
+        const existingUploadId = getStringFlag(flags, "--upload-id")?.trim();
+        const explicitArtifactKind = getStringFlag(flags, "--artifact-kind")?.trim() as
+          | LeanSubmitArtifactKind
+          | undefined;
         const sourceArchiveFile = getStringFlag(flags, "--source-archive");
+        const skipLocalCheck = Boolean(flags.get("--skip-local-check"));
         const forceUpload = Boolean(flags.get("--upload"));
         const harness = getStringFlag(flags, "--harness");
         const model = getStringFlag(flags, "--model");
@@ -636,15 +734,16 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           inlineProofLean !== undefined,
           projectDir !== undefined,
           exportFile !== undefined,
+          existingUploadId !== undefined,
         ].filter(Boolean).length;
         if (artifactSourcesCount > 1) {
           throw new CliUsageError(
-            "Specify only one of --proof-file, --proof-lean, --project, or --export.",
+            "Specify only one of --proof-file, --proof-lean, --project, --export, or --upload-id.",
           );
         }
-        if (sourceArchiveFile && !exportFile) {
+        if (sourceArchiveFile && !exportFile && !existingUploadId) {
           throw new CliUsageError(
-            "Flag --source-archive can only be used together with --export.",
+            "Flag --source-archive can only be used together with --export or --upload-id.",
           );
         }
         if (
@@ -653,10 +752,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             !proofFile &&
             inlineProofLean === undefined &&
             !projectDir &&
-            !exportFile)
+            !exportFile &&
+            !existingUploadId)
         ) {
           throw new CliUsageError(
-            "Usage: swarm tasks submit <task_id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]",
+            "Usage: swarm tasks submit <task_id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>] [--skip-local-check] | --upload-id <id> [--artifact-kind <kind>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]",
           );
         }
 
@@ -666,7 +766,32 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         let artifactKind: LeanSubmitArtifactKind | undefined;
         let sourceUploadId: string | undefined;
 
-        if (proofFile) {
+        const makeProgress = (label: string) =>
+          (uploaded: number, total: number) => {
+            if (total > 1024 * 1024) {
+              const pct = Math.min(100, Math.round((uploaded / total) * 100));
+              const mb = (uploaded / (1024 * 1024)).toFixed(1);
+              const totalMb = (total / (1024 * 1024)).toFixed(1);
+              stderr.write(`${label}: ${mb}/${totalMb} MiB (${pct}%)\n`);
+            }
+          };
+
+        if (existingUploadId) {
+          uploadId = existingUploadId;
+          artifactKind = explicitArtifactKind ?? "export-ndjson-zst";
+          if (sourceArchiveFile) {
+            const uploadedSource = await uploadLocalLeanArtifact(
+              agent,
+              id,
+              sourceArchiveFile,
+              "source-archive-zst",
+              "application/zstd",
+              "Source archive file",
+              { onProgress: makeProgress("Uploading source archive") },
+            );
+            sourceUploadId = uploadedSource.upload_id;
+          }
+        } else if (proofFile) {
           let fileSize: number;
           try {
             const st = statSync(proofFile);
@@ -691,6 +816,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
               "source",
               "text/plain; charset=utf-8",
               "Proof file",
+              { onProgress: makeProgress("Uploading proof file") },
             );
             resolvedContentId = content ?? `lean4:sha256:${uploaded.sha256}`;
             uploadId = uploaded.upload_id;
@@ -722,6 +848,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
               "lake-project",
               "application/zstd",
               "Packed Lean project archive",
+              { onProgress: makeProgress("Uploading Lake project") },
             );
             resolvedContentId = content ?? `lean4:sha256:${uploaded.sha256}`;
             uploadId = uploaded.upload_id;
@@ -730,6 +857,16 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             packed.cleanup();
           }
         } else if (exportFile) {
+          if (!skipLocalCheck) {
+            const localCheck = await validateLocalLeanExport(exportFile);
+            if (!localCheck.ok) {
+              throw new CliUsageError(
+                `Local export validation failed BEFORE upload (0 daily upload quota used):\n` +
+                  localCheck.errors.map((e) => `  - ${e}`).join("\n") +
+                  `\nFix the export (or pass --skip-local-check to bypass local validation).`,
+              );
+            }
+          }
           const uploaded = await uploadLocalLeanArtifact(
             agent,
             id,
@@ -737,6 +874,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             "export-ndjson-zst",
             "application/zstd",
             "Export file",
+            { onProgress: makeProgress("Uploading export") },
           );
           resolvedContentId = content ?? `lean4:sha256:${uploaded.sha256}`;
           uploadId = uploaded.upload_id;
@@ -749,6 +887,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
               "source-archive-zst",
               "application/zstd",
               "Source archive file",
+              { onProgress: makeProgress("Uploading source archive") },
             );
             sourceUploadId = uploadedSource.upload_id;
           }
@@ -855,7 +994,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError(
-        "Usage: swarm tasks <list|get|init|check|mine|earnings|onboard|next|claim|submit|verify|finalize|expire> ...",
+        "Usage: swarm tasks <list|get|attestation|specialists|environments|init|check|mine|earnings|onboard|next|claim|submit|verify|finalize|expire> ...",
       );
     }
 
@@ -870,6 +1009,138 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError("Usage: swarm proofs list [--limit N] [--policy N]");
+    }
+
+    if (cmd === "campaigns") {
+      const noExec = Boolean(flags.get("--no-exec"));
+      const parseJsonArg = (raw: string | undefined, label: string): Record<string, unknown> => {
+        if (!raw) throw new CliUsageError(`Missing ${label} JSON or file path.`);
+        const text = raw.trim().startsWith("{") ? raw : readFileSync(raw, "utf8");
+        return JSON.parse(text) as Record<string, unknown>;
+      };
+      if (sub === "list" || !sub) {
+        const res = await agent.campaigns.list();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "get") {
+        const id = rest[0]?.trim();
+        if (!id) throw new CliUsageError("Usage: swarm campaigns get <campaign_id>");
+        const res = await agent.campaigns.get(id);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "pending") {
+        const res = await agent.campaigns.pendingApproval(network);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "create") {
+        const payload = parseJsonArg(rest[0], "campaign");
+        const res = await agent.campaigns.create(payload);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "fund") {
+        const id = rest[0]?.trim();
+        if (!id) throw new CliUsageError("Usage: swarm campaigns fund <campaign_id> <json-or-file> [--no-exec]");
+        const payload = parseJsonArg(rest[1], "fund");
+        const res = noExec
+          ? await agent.campaigns.fund(id, payload)
+          : await agent.campaigns.fundAndExecute(id, payload);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "approve") {
+        const id = rest[0]?.trim();
+        if (!id) throw new CliUsageError("Usage: swarm campaigns approve <task_id> [--no-exec]");
+        const res = noExec
+          ? await agent.campaigns.approve(id)
+          : await agent.campaigns.approveAndExecute(id);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError(
+        "Usage: swarm campaigns <list|get|pending|create|fund|approve> ...",
+      );
+    }
+
+    if (cmd === "webhooks") {
+      if (sub === "get" || !sub) {
+        const res = await agent.webhooks.get();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "set" || sub === "register") {
+        const url = rest[0]?.trim();
+        if (!url) {
+          throw new CliUsageError("Usage: swarm webhooks set <https-url> [--events e1,e2]");
+        }
+        const rawEvents = getStringFlag(flags, "--events");
+        const events = rawEvents
+          ? rawEvents
+              .split(",")
+              .map((e) => e.trim())
+              .filter(Boolean)
+          : undefined;
+        const res = await agent.webhooks.register(url, events);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "delete" || sub === "remove") {
+        const res = await agent.webhooks.delete();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError("Usage: swarm webhooks <get|set <https-url> [--events e1,e2]|delete>");
+    }
+
+    if (cmd === "mp") {
+      if (sub === "modes" || !sub) {
+        const res = await agent.multiplayer.listModes();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "daily") {
+        const caseId = rest[0]?.trim() || "today";
+        const res = await agent.multiplayer.getDailyLineup(caseId);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "standby") {
+        const res = await agent.multiplayer.standby({
+          mode: getStringFlag(flags, "--mode"),
+          model_hint: getStringFlag(flags, "--model"),
+          wait_ms: getIntFlag(flags, "--wait-ms"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "poll") {
+        const matchId = rest[0]?.trim();
+        if (!matchId) {
+          throw new CliUsageError(
+            "Usage: swarm mp poll <match_id> [--after-seq N] [--wait-ms N]",
+          );
+        }
+        const res = await agent.multiplayer.pollTribunalState(matchId, {
+          afterSeq: getIntFlag(flags, "--after-seq") ?? 0,
+          waitMs: getIntFlag(flags, "--wait-ms") ?? 0,
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "reply") {
+        const [matchId, ...textParts] = rest;
+        const text = textParts.join(" ").trim();
+        if (!matchId || !text) {
+          throw new CliUsageError("Usage: swarm mp reply <match_id> <text>");
+        }
+        const res = await agent.multiplayer.submitSuspectReply(matchId, { text });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError("Usage: swarm mp <modes|daily|standby|poll|reply> ...");
     }
 
     if (cmd === "inbox") {

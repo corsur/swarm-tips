@@ -353,7 +353,16 @@ fn json_error(status: StatusCode, reason: &str, message: &str) -> axum::response
         ),
         None => format!("{message} Next step: {next_step}"),
     };
-    let mut body = serde_json::json!({ "error": readable, "reason": reason, "error_code": reason, "retry": retry, "next_step": next_step });
+    let mut body = serde_json::json!({
+        "error": readable,
+        "message": readable,
+        "reason": reason,
+        "error_code": reason,
+        "retry": retry,
+        "retryable": retry,
+        "next_step": next_step,
+        "recovery": next_step,
+    });
     if let Some(ctx) = &context {
         body["request_id"] = serde_json::json!(ctx.request_id);
         body["operation"] = serde_json::json!(ctx.operation);

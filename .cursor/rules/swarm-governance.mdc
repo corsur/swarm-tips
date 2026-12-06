@@ -1,0 +1,12 @@
+---
+description: Swarm Tips unified SDK, CLI, MCP, and Lean policy governance
+alwaysApply: true
+---
+
+Follow `AGENTS.md` and `CLAUDE.md` in the repository root.
+
+Locked invariants:
+- `@swarm-tips/client` (`sdk/client/`) is the ONLY JS/TS SDK and CLI (`swarm`). Never create a new standalone SDK/CLI package under `sdk/` (allowlist: `client`, `vow-verifier-py`).
+- Keep pure-HTTP subpaths (`./multiplayer`, `./inbox`, `./comms`, `./swarm`, `./shillbot/api`, `./coordination-game/api`, `./shorts`) 100% free of static Solana/Anchor/Viem imports.
+- Derive Lean policy metadata in `sdk/client` from `policies/lean-attester-policy-v*.json` via `sync:generated` and derive `@swarm-tips/client` version in `services/mcp-server/src/openapi.rs` from `sdk/client/package.json`.
+- Run `cargo test --locked -p lean-check -p xtask -p mcp-server` and `pnpm --filter @swarm-tips/client test` before pushing.

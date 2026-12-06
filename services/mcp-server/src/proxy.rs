@@ -377,6 +377,9 @@ pub struct SubmitTaskParams<'a> {
     pub wallet_pubkey: &'a str,
     pub content_id: &'a str,
     pub proof_lean: Option<&'a str>,
+    pub upload_id: Option<&'a str>,
+    pub artifact_kind: Option<&'a str>,
+    pub source_upload_id: Option<&'a str>,
     pub agent_harness: Option<&'a str>,
     pub model_family: Option<&'a str>,
     pub network: Option<&'a str>,
@@ -892,6 +895,9 @@ impl OrchestratorProxy {
             wallet_pubkey,
             content_id,
             proof_lean,
+            upload_id,
+            artifact_kind,
+            source_upload_id,
             agent_harness,
             model_family,
             network,
@@ -908,9 +914,11 @@ impl OrchestratorProxy {
             ));
         }
         let has_proof_lean = proof_lean.is_some_and(|p| !p.trim().is_empty());
-        if content_id.is_empty() && !has_proof_lean {
+        let has_upload_id = upload_id.is_some_and(|u| !u.trim().is_empty());
+        if content_id.is_empty() && !has_proof_lean && !has_upload_id {
             return Err(McpServiceError::InvalidInput(
-                "content_id (or proof_lean for LeanProof tasks) must not be empty".to_string(),
+                "content_id (or proof_lean / upload_id for LeanProof tasks) must not be empty"
+                    .to_string(),
             ));
         }
 
@@ -922,6 +930,15 @@ impl OrchestratorProxy {
         let mut body = serde_json::json!({ "content_id": content_id });
         if let Some(proof) = proof_lean.filter(|p| !p.trim().is_empty()) {
             body["proof_lean"] = serde_json::json!(proof);
+        }
+        if let Some(uid) = upload_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["upload_id"] = serde_json::json!(uid);
+        }
+        if let Some(kind) = artifact_kind.map(str::trim).filter(|s| !s.is_empty()) {
+            body["artifact_kind"] = serde_json::json!(kind);
+        }
+        if let Some(src_uid) = source_upload_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body["source_upload_id"] = serde_json::json!(src_uid);
         }
         if let Some(harness) = agent_harness.map(str::trim).filter(|s| !s.is_empty()) {
             body["agent_harness"] = serde_json::json!(harness);

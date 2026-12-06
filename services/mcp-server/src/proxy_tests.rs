@@ -717,6 +717,7 @@ mod network_flow_tests {
                 agent_harness: Some("  swarm-cli  "),
                 model_family: Some("gemini-3-pro"),
                 network: None,
+                ..Default::default()
             })
             .await
             .expect("submit with attribution ok");

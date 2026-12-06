@@ -195,9 +195,15 @@ fn comms_err_response(err: CommsError) -> Response {
         CommsError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         CommsError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
+    let retryable = matches!(
+        &err,
+        CommsError::QuotaExceeded(_) | CommsError::Unavailable(_) | CommsError::Internal(_)
+    );
     let body = serde_json::json!({
         "error": err.reason(),
+        "error_code": err.reason(),
         "message": err.to_string(),
+        "retryable": retryable,
     });
     (status, Json(body)).into_response()
 }

@@ -394,6 +394,30 @@ describe("SDK & CLI Large/Multi-File/Export Lean Uploads (Phases 2 & 3)", () => 
         throw new Error(`Unexpected URL: ${url}`);
       });
 
+      // Without --skip-local-check, bogus non-zstd bytes must fail locally BEFORE calling POST /uploads.
+      let badErr = "";
+      const badCode = await runSwarmCli(
+        [
+          "tasks",
+          "submit",
+          "camp:v5",
+          "--export",
+          exportPath,
+          "--source-archive",
+          sourceArchivePath,
+          "--json",
+        ],
+        {
+          stdout: { write: () => true, isTTY: false },
+          stderr: { write: (s) => ((badErr += s), true) },
+          env: { SWARM_AUTH_TOKEN: jwt },
+          fetch: fetchMock as unknown as typeof fetch,
+        },
+      );
+      expect(badCode).toBe(2);
+      expect(badErr).toContain("Local export validation failed");
+      expect(uploadRequests).toHaveLength(0);
+
       let out = "";
       const code = await runSwarmCli(
         [
@@ -404,6 +428,7 @@ describe("SDK & CLI Large/Multi-File/Export Lean Uploads (Phases 2 & 3)", () => 
           exportPath,
           "--source-archive",
           sourceArchivePath,
+          "--skip-local-check",
           "--json",
         ],
         {

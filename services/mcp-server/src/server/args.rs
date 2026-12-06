@@ -119,7 +119,7 @@ pub struct CreateCampaignArgs {
     /// LeanProof (10): `Statement.lean`.
     #[serde(default)]
     pub statement_lean: Option<String>,
-    /// LeanProof (10): policy 1..=5.
+    /// LeanProof (10): policy 1..=7.
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// LeanProof (10): parent task ID.
@@ -151,7 +151,7 @@ pub struct PostSublemmaArgs {
     pub statement_lean: String,
     /// Escrow in lamports (>= 5_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=7 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Parent task ID.
@@ -182,7 +182,7 @@ pub struct DmSubcontractArgs {
     pub statement_lean: String,
     /// Escrow in lamports (>= 5_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=7 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Parent task ID.
@@ -251,7 +251,7 @@ pub struct AgentSendRfqArgs {
     pub to_wallet: String,
     /// Lamports (>= 20_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=7 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Environment ID.
@@ -293,12 +293,21 @@ pub struct GetAttestationArgs {
 pub struct SubmitWorkArgs {
     /// Task ID (`<campaign_id>:<task_uuid>`).
     pub task_id: String,
-    /// Proof ID (video/tweet/game ID, URL, or `<caip2>:<tx>:<idx>`). Optional with `proof_lean`.
+    /// Proof ID (video/tweet/game ID, URL, or `<caip2>:<tx>:<idx>`). Optional with `proof_lean` or `upload_id`.
     #[serde(default)]
     pub content_id: String,
-    /// LeanProof (10): raw `.lean` source (`content_id` optional).
+    /// LeanProof (v1–v4): raw `.lean` source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_lean: Option<String>,
+    /// LeanProof (v5–v6): upload ID from `POST /tasks/{id}/uploads`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    /// Artifact kind (`"export-ndjson-zst"` for v5–v6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<String>,
+    /// Optional companion source-archive upload ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_upload_id: Option<String>,
     /// Prover harness tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_harness: Option<String>,

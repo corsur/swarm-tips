@@ -1,0 +1,49 @@
+name: Anti-Divergence & Lean Contract Guards
+
+on:
+  pull_request:
+    paths:
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'pnpm-workspace.yaml'
+      - 'sdk/**'
+      - 'services/**'
+      - 'crates/lean-check/**'
+      - 'crates/xtask/**'
+      - 'policies/**'
+      - 'skill/**'
+      - 'examples/**'
+      - '.github/workflows/xtask-guards.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'pnpm-workspace.yaml'
+      - 'sdk/**'
+      - 'services/**'
+      - 'crates/lean-check/**'
+      - 'crates/xtask/**'
+      - 'policies/**'
+      - 'skill/**'
+      - 'examples/**'
+      - '.github/workflows/xtask-guards.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xtask-guards-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guards:
+    name: xtask & lean-check boundary guards
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run lean-check & xtask boundary/contract guardrails
+        run: cargo test --locked -p lean-check -p xtask

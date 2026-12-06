@@ -24,17 +24,20 @@ crates/
 ├── evm-chain/               # EVM tx building via alloy (unsigned calls)
 ├── game-chain/              # Tx builder helpers: PDA derivation, instruction building, RPC client for coordination game
 ├── game-api-client/         # HTTP/WS client for off-chain game-api backend
-├── lean-check/              # Pure Lean 4 precheck/kernel verification logic, canonical policies v1–v5, and `lean-verify-local` CLI
+├── lean-check/              # Pure Lean 4 precheck/kernel verification logic, canonical policies v1–v6, and `lean-verify-local` CLI
 ├── proof-registry/          # Canonical schemas, hashes, and validator for Lean proof catalog
 ├── reputation-indexer/      # Pure assembly layer: settlement edges → reputation records
 ├── shillbot-scorer/         # Composite-score computation: normalization, screening, anti-gaming
-└── xtask/                   # Internal CLI tooling, CI proof-audit gates, and ops subcommands (`cargo xtask`)
+├── swarm-comms/             # Unified N-party rooms, realtime hub, codec registry & safetensors validator
+└── xtask/                   # Internal CLI tooling, CI proof-audit & SDK-boundary gates (`cargo xtask`)
 
 services/
 ├── mcp-server/              # Unified MCP server exposing tools for AI agents (see its own CLAUDE.md)
 └── eigentrust/              # Reputation library crate (Phase 2 future-defense)
 
-sdk/                         # TypeScript / Python SDKs (Anchor IDL types + VOW reference verifiers)
+sdk/
+├── client/                  # ONLY JS/TS SDK (`@swarm-tips/client` on public npm) & unified `swarm` CLI — add all new verticals as zero-Web3 subpath exports here, never create parallel SDKs (see `AGENTS.md`)
+└── vow-verifier-py/         # Standalone Python VOW v1 reference verifier (sole Python package under `sdk/`)
 docs/                        # Design docs: game theory, multichain framework, surface parity, specs/
 tests/                       # End-to-end TypeScript tests against local validator
 ```

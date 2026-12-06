@@ -28,22 +28,23 @@ const USAGE: &str = "\
 usage: lean-verify-local <subcommand> [options]
 
 Subcommands:
-  precheck --statement <Statement.lean> --proof <Proof.lean> [--policy <1..6>]
+  precheck --statement <Statement.lean> --proof <Proof.lean> [--policy <1..7>]
       Run exact two-stage static precheck (policy allowlist, compression limits,
       and bidirectional polarity) and print a JSON verdict.
 
-  inspect-export --export <export.ndjson> [--policy <1..6>] [--disproof]
-      Inspect a lean4export v3 NDJSON file (axioms, declaration safety, guard
-      theorem polarity, and SwarmProofs citations) and print JSON metrics.
+  inspect-export --export <export.ndjson[.zst]> [--policy <1..7>] [--disproof]
+      Inspect a lean4export v3 NDJSON (or zstd-compressed .ndjson.zst) file
+      (axioms, declaration safety, def.hints schema, guard theorem polarity, and
+      SwarmProofs citations) and print JSON metrics.
 
-  verify-export --export <export.ndjson> [--policy <1..6>] [--disproof]
-                [--challenge <challenge.ndjson>]
+  verify-export --export <export.ndjson[.zst]> [--policy <1..7>] [--disproof]
+                [--challenge <challenge.ndjson[.zst]>]
                 [--nanoda <path>] [--con-leche <path>] [--con-ron <path>]
       Run lean4export inspection AND invoke any provided independent kernel
       verifier binaries (nanoda_bin, con-leche, con-ron), printing a JSON verdict.
 
-  policy <1..6>
-      Print the exact canonical lean-attester-policy JSON bytes for version 1..=6.
+  policy <1..7>
+      Print the exact canonical lean-attester-policy JSON bytes for version 1..=7.
 
 Exit codes:
   0  Check passed / command succeeded
@@ -124,7 +125,7 @@ impl Drop for TempFileGuard {
 
 fn load_policy_fields(version: u32) -> Result<PolicyFields, String> {
     let raw = canonical_policy_json(version)
-        .ok_or_else(|| format!("unknown lean policy version `{version}` (expected 1..=6)"))?;
+        .ok_or_else(|| format!("unknown lean policy version `{version}` (expected 1..=7)"))?;
     let (mode, import_allowlist) = policy_mode_and_imports(version)?;
     let parsed: Value = serde_json::from_slice(raw)
         .map_err(|e| format!("invalid canonical policy v{version} JSON: {e}"))?;
@@ -178,10 +179,10 @@ fn load_policy_fields(version: u32) -> Result<PolicyFields, String> {
 fn parse_policy_version(raw: &str) -> Result<u32, String> {
     let version = raw
         .parse::<u32>()
-        .map_err(|_| format!("invalid policy version `{raw}` (expected integer 1..=6)"))?;
+        .map_err(|_| format!("invalid policy version `{raw}` (expected integer 1..=7)"))?;
     if canonical_policy_json(version).is_none() {
         return Err(format!(
-            "unsupported policy version `{version}` (expected 1..=6)"
+            "unsupported policy version `{version}` (expected 1..=7)"
         ));
     }
     Ok(version)
@@ -418,11 +419,99 @@ fn run_precheck(
     }
 }
 
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+fn is_zstd_file(path: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let mut file = File::open(path)
+        .map_err(|e| format!("failed to open export file {}: {e}", path.display()))?;
+    let mut magic = [0u8; 4];
+    let n = file
+        .read(&mut magic)
+        .map_err(|e| format!("failed to read header of {}: {e}", path.display()))?;
+    Ok(n == 4 && magic == ZSTD_MAGIC)
+}
+
+fn materialize_plain_ndjson(
+    path: &Path,
+    prefix: &str,
+) -> Result<(PathBuf, Option<TempFileGuard>), String> {
+    if !is_zstd_file(path)? {
+        return Ok((path.to_path_buf(), None));
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let out_path = std::env::temp_dir().join(format!(
+        "lean-verify-local-{prefix}-{}-{seq}.ndjson",
+        std::process::id()
+    ));
+    let out_file = File::create(&out_path).map_err(|e| {
+        format!(
+            "failed to create decompressed temp file {}: {e}",
+            out_path.display()
+        )
+    })?;
+    let output = Command::new("zstd")
+        .args(["-dc", "--"])
+        .arg(path)
+        .stdout(std::process::Stdio::from(out_file))
+        .output()
+        .map_err(|e| {
+            format!(
+                "failed to spawn `zstd -dc` to decompress {}: {e} (install `zstd` or pass an uncompressed .ndjson file)",
+                path.display()
+            )
+        })?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "zstd decompression failed for {}: {}",
+            path.display(),
+            stderr.trim()
+        ));
+    }
+    Ok((out_path.clone(), Some(TempFileGuard { path: out_path })))
+}
+
 fn inspect_export_file(
     export_path: &Path,
     allowlist: &[String],
     disproof: bool,
 ) -> Result<ExportInspection, String> {
+    if is_zstd_file(export_path)? {
+        let mut child = Command::new("zstd")
+            .args(["-dc", "--"])
+            .arg(export_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "failed to spawn `zstd -dc` for {}: {e} (install `zstd` or pass an uncompressed .ndjson file)",
+                    export_path.display()
+                )
+            })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "zstd stdout pipe unavailable".to_string())?;
+        let result =
+            inspect_lean4export_reader_with_polarity(BufReader::new(stdout), allowlist, disproof);
+        let status = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting for zstd decompression: {e}"))?;
+        let inspection = result?;
+        if !status.status.success() {
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            return Err(format!(
+                "zstd stream for {} ended with error: {}",
+                export_path.display(),
+                stderr.trim()
+            ));
+        }
+        return Ok(inspection);
+    }
+
     let file = File::open(export_path)
         .map_err(|e| format!("failed to open export file {}: {e}", export_path.display()))?;
     let reader = BufReader::new(file);
@@ -577,6 +666,21 @@ fn run_verify_export(
         }
     };
 
+    let need_plain = nanoda_bin.is_some() || con_leche_bin.is_some() || con_ron_bin.is_some();
+    let (plain_export_path, _export_temp_guard) = if need_plain {
+        materialize_plain_ndjson(export_path, "export")?
+    } else {
+        (export_path.to_path_buf(), None)
+    };
+    let (plain_challenge_path, _challenge_temp_guard) = match (need_plain, challenge_path) {
+        (true, Some(ch)) => {
+            let (p, g) = materialize_plain_ndjson(ch, "challenge")?;
+            (Some(p), g)
+        }
+        (_, Some(ch)) => (Some(ch.to_path_buf()), None),
+        (_, None) => (None, None),
+    };
+
     let mut checkers_invoked = 0usize;
     let mut checkers_accepted = 0usize;
     let mut failures: Vec<String> = Vec::new();
@@ -585,7 +689,7 @@ fn run_verify_export(
 
     if let Some(nanoda) = nanoda_bin {
         checkers_invoked += 1;
-        let (res, elapsed) = invoke_nanoda(nanoda, export_path, &policy.axiom_allowlist);
+        let (res, elapsed) = invoke_nanoda(nanoda, &plain_export_path, &policy.axiom_allowlist);
         match res {
             Ok(checked_declarations) => {
                 checkers_accepted += 1;
@@ -609,7 +713,12 @@ fn run_verify_export(
     for (name, bin_opt) in [("con-leche", con_leche_bin), ("con-ron", con_ron_bin)] {
         if let Some(bin) = bin_opt {
             checkers_invoked += 1;
-            let rec = invoke_con_checker(name, bin, export_path, challenge_path);
+            let rec = invoke_con_checker(
+                name,
+                bin,
+                &plain_export_path,
+                plain_challenge_path.as_deref(),
+            );
             match &rec.verdict {
                 ConCheckerVerdict::Accepted { .. } => {
                     checkers_accepted += 1;
@@ -769,8 +878,12 @@ mod tests {
             parse_args(&args(&["policy", "6"])).unwrap(),
             CliCommand::Policy { version: 6 }
         );
+        assert_eq!(
+            parse_args(&args(&["policy", "7"])).unwrap(),
+            CliCommand::Policy { version: 7 }
+        );
         assert!(parse_args(&args(&["policy", "0"])).is_err());
-        assert!(parse_args(&args(&["policy", "7"])).is_err());
+        assert!(parse_args(&args(&["policy", "8"])).is_err());
         assert!(parse_args(&args(&["policy"])).is_err());
 
         assert_eq!(
@@ -805,6 +918,22 @@ mod tests {
                 policy_version: 6,
             }
         );
+        assert_eq!(
+            parse_args(&args(&[
+                "precheck",
+                "--statement",
+                "S.lean",
+                "--proof=P.lean",
+                "--policy",
+                "7",
+            ]))
+            .unwrap(),
+            CliCommand::Precheck {
+                statement_path: PathBuf::from("S.lean"),
+                proof_path: PathBuf::from("P.lean"),
+                policy_version: 7,
+            }
+        );
         assert!(parse_args(&args(&["precheck", "--statement", "S.lean"])).is_err());
 
         assert_eq!(
@@ -828,7 +957,7 @@ mod tests {
                 "--export",
                 "out.ndjson",
                 "--policy",
-                "6",
+                "7",
                 "--disproof",
                 "--challenge",
                 "chal.ndjson",
@@ -841,7 +970,7 @@ mod tests {
             .unwrap(),
             CliCommand::VerifyExport {
                 export_path: PathBuf::from("out.ndjson"),
-                policy_version: 6,
+                policy_version: 7,
                 disproof: true,
                 challenge_path: Some(PathBuf::from("chal.ndjson")),
                 nanoda_bin: Some(PathBuf::from("/bin/nanoda")),
@@ -875,6 +1004,27 @@ mod tests {
             "56a005855ea17e0b0958f73ec801ae140b0a1679"
         );
         assert_eq!(parsed_v6["max_source_archive_bytes"], 2_147_483_648u64);
+
+        let out_v7 = execute(CliCommand::Policy { version: 7 }).unwrap();
+        assert!(out_v7.passed);
+        assert_eq!(out_v7.stdout_bytes, lean_check::LEAN_POLICY_V7_JSON);
+        let parsed_v7: Value = serde_json::from_slice(&out_v7.stdout_bytes).unwrap();
+        assert_eq!(parsed_v7["version"], 7);
+        assert_eq!(parsed_v7["mode"], "export-kernel");
+        assert_eq!(parsed_v7["toolchain"], "leanprover/lean4:v4.36.0");
+        assert_eq!(
+            parsed_v7["mathlib_rev"],
+            "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+        );
+        assert_eq!(
+            parsed_v7["aeneas_rev"],
+            "7d2dc3990a5947c7769da8ef5e16c028fc49b592"
+        );
+        assert_eq!(
+            parsed_v7["charon_rev"],
+            "e24d723784bbaf54f33165d3b50ef1fe056de168"
+        );
+        assert_eq!(parsed_v7["import_allowlist"], json!(["Aeneas", "Mathlib"]));
     }
 
     #[test]
@@ -974,7 +1124,7 @@ mod tests {
 {"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
 {"ie":0,"sort":0}
 {"ie":1,"const":{"name":2,"us":[]}}
-{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":"regular","safety":"safe"}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":{"regular":1},"safety":"safe"}}
 {"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
 "#;
 

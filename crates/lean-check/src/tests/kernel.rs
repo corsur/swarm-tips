@@ -111,7 +111,7 @@ fn stage_b_export_and_nanoda_accept_clean_and_zero_axiom_and_reject_spoofs_and_b
 {"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
 {"ie":0,"sort":0}
 {"ie":1,"const":{"name":2,"us":[]}}
-{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":"regular","safety":"safe"}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":{"regular":1},"safety":"safe"}}
 {"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
 "#;
     let ins0 = inspect_lean4export(zero_ax_ndjson, &allow).expect("valid positive export");
@@ -142,7 +142,7 @@ fn stage_b_export_and_nanoda_accept_clean_and_zero_axiom_and_reject_spoofs_and_b
 {"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
 {"axiom":{"name":3,"levelParams":[],"type":0,"isUnsafe":false}}
 {"axiom":{"name":5,"levelParams":[],"type":0,"isUnsafe":false}}
-{"def":{"name":7,"levelParams":[],"type":0,"value":0,"hints":"regular","safety":"safe"}}
+{"def":{"name":7,"levelParams":[],"type":0,"value":0,"hints":{"regular":1},"safety":"safe"}}
 {"thm":{"name":8,"levelParams":[],"type":1,"value":0}}
 "#;
     let eval_std = evaluate_stage_b(std_ax_ndjson, &nanoda_ok, &allow);
@@ -540,7 +540,7 @@ con-leche: theorem fake_swarm_verify_guard justified by the solution
         ConCheckerVerdict::Declined(msg) if msg.contains("arena handle table")
     ));
 
-    // 8. Exit 3 or signal (`None`) -> Error:
+    // 8. Exit 3 malformed NDJSON -> deterministic Rejected; unexpected exit code / signal (`None`) -> Error:
     assert!(matches!(
         evaluate_con_checker_output(
             "con-ron",
@@ -549,7 +549,11 @@ con-leche: theorem fake_swarm_verify_guard justified by the solution
             "con-ron: malformed JSON on line 42",
             GUARD_THEOREM
         ),
-        ConCheckerVerdict::Error(msg) if msg.contains("malformed JSON")
+        ConCheckerVerdict::Rejected(msg) if msg.contains("malformed JSON")
+    ));
+    assert!(matches!(
+        evaluate_con_checker_output("con-ron", Some(137), "", "killed", GUARD_THEOREM),
+        ConCheckerVerdict::Error(_)
     ));
     assert!(matches!(
         evaluate_con_checker_output("con-ron", None, "", "killed by SIGABRT", GUARD_THEOREM),
@@ -877,5 +881,107 @@ fn inspect_lean4export_reader_compact_id_set_dense_sparse_and_u64_max() {
     assert!(
         err_max.contains(&format!("duplicate lean4export level index {max_id}")),
         "{err_max}"
+    );
+}
+
+#[test]
+fn evaluate_con_checker_output_classifies_exit_3_malformed_ndjson_as_rejected() {
+    // Malformed hints field (Solver 1 live Mainnet incident) -> deterministic Rejected, NOT Error
+    let verdict = evaluate_con_checker_output(
+        "con-leche",
+        Some(3),
+        "",
+        "error: malformed hints field (byte 74)\n",
+        GUARD_THEOREM,
+    );
+    match verdict {
+        ConCheckerVerdict::Rejected(detail) => {
+            assert!(
+                detail.contains("malformed hints field (byte 74)"),
+                "{detail}"
+            );
+            assert!(
+                detail.contains("lean4export --export-unsafe Check"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected Rejected for con-leche exit 3 malformed NDJSON, got {other:?}"),
+    }
+
+    // Genuine missing-file I/O error on exit 3 remains Error (infra issue, not solver rejection)
+    let io_verdict = evaluate_con_checker_output(
+        "con-leche",
+        Some(3),
+        "",
+        "con-leche: cannot open /tmp/missing.ndjson: No such file or directory\n",
+        GUARD_THEOREM,
+    );
+    assert!(
+        matches!(io_verdict, ConCheckerVerdict::Error(_)),
+        "expected Error for missing file I/O failure, got {io_verdict:?}"
+    );
+}
+
+#[test]
+fn inspect_lean4export_validates_def_hints_and_resolves_guard_const_name() {
+    let allow = allowlist();
+
+    // 1. Hand-patched string `"hints": "regular"` (missing integer height) must be rejected in Stage A
+    let bad_hints = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":"regular","safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_hints =
+        inspect_lean4export(bad_hints, &allow).expect_err("invalid def.hints must fail");
+    assert!(err_hints.contains("malformed `def.hints`"), "{err_hints}");
+    assert!(err_hints.contains("line 6"), "{err_hints}");
+
+    // Valid hints shapes (`"opaque"`, `"abbrev"`, `{"opaque":null}`, `{"regular":7}`) all pass
+    for hints_json in [
+        r#""opaque""#,
+        r#""abbrev""#,
+        r#"{"opaque":null}"#,
+        r#"{"regular":7}"#,
+    ] {
+        let ok_ndjson = format!(
+            "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"SwarmVerifyTarget\"}}}}\n\
+             {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"statementProp\"}}}}\n\
+             {{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"swarm_verify_guard\"}}}}\n\
+             {{\"ie\":0,\"sort\":0}}\n\
+             {{\"ie\":1,\"const\":{{\"name\":2,\"us\":[]}}}}\n\
+             {{\"def\":{{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":{hints_json},\"safety\":\"safe\"}}}}\n\
+             {{\"thm\":{{\"name\":3,\"levelParams\":[],\"type\":1,\"value\":0}}}}\n"
+        );
+        inspect_lean4export(&ok_ndjson, &allow)
+            .unwrap_or_else(|e| panic!("valid hints {hints_json} failed: {e}"));
+    }
+
+    // 2. Wrong guard theorem type (`RiemannHypothesis` instead of `SwarmVerifyTarget.statementProp`)
+    // resolves the constant name AND prints Check.lean + lean4export remediation guidance.
+    let wrong_guard_type = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"RiemannHypothesis"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"ie":2,"const":{"name":4,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":{"regular":1},"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":0}}
+"#;
+    let err_guard =
+        inspect_lean4export(wrong_guard_type, &allow).expect_err("wrong guard type must fail");
+    assert!(
+        err_guard.contains("const `RiemannHypothesis`"),
+        "expected resolved constant name in error, got: {err_guard}"
+    );
+    assert!(
+        err_guard.contains("Check.lean")
+            && err_guard
+                .contains("lake env lean4export --export-unsafe Check -- swarm_verify_guard"),
+        "expected Check.lean + lean4export remediation hint, got: {err_guard}"
     );
 }

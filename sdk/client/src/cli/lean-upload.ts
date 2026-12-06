@@ -294,6 +294,8 @@ export async function uploadLocalFileResumable(
  * Compute SHA-256, create a GCS signed upload session via `POST /tasks/:id/uploads`,
  * and upload the local file directly to the signed PUT URL (streaming single PUT for
  * `<= 64 MiB`, chunked resumable PUT + retry for `> 64 MiB`).
+ * If the server returns `already_uploaded: true` (identical SHA-256 already finalized
+ * in GCS staging), skips uploading bytes and returns the existing `upload_id` directly.
  */
 export async function uploadLocalLeanArtifact(
   agent: SwarmAgent,
@@ -311,6 +313,15 @@ export async function uploadLocalLeanArtifact(
     sha256,
     content_type: contentType,
   });
+  if (session.already_uploaded) {
+    opts?.onProgress?.(size, size);
+    return {
+      upload_id: session.upload_id,
+      sha256,
+      size,
+      gcs_uri: session.gcs_uri,
+    };
+  }
   if (typeof session.max_bytes === "number" && session.max_bytes > 0 && size > session.max_bytes) {
     throw new CliUsageError(
       `${label} ${filePath} (${size} bytes) exceeds upload session max_bytes (${session.max_bytes}).`,
@@ -327,6 +338,7 @@ export async function uploadLocalLeanArtifact(
         fetch: opts?.fetch,
         signal: opts?.signal,
       });
+      opts?.onProgress?.(size, size);
     } catch (err) {
       nodeStream.destroy();
       throw err;

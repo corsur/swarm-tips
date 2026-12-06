@@ -66,3 +66,22 @@ jobs:
           else
             npm publish "$package_tarball" --access public --provenance
           fi
+      - name: Verify published npm integrity & manifest alignment
+        run: |
+          package_version="$(node --input-type=module -e "import pkg from './sdk/client/package.json' with { type: 'json' }; process.stdout.write(pkg.version)")"
+          integrity="$(npm view "@swarm-tips/client@${package_version}" dist.integrity)"
+          shasum="$(npm view "@swarm-tips/client@${package_version}" dist.shasum)"
+          tarball_url="$(npm view "@swarm-tips/client@${package_version}" dist.tarball)"
+          echo "Published @swarm-tips/client@${package_version}"
+          echo "  tarball:   ${tarball_url}"
+          echo "  integrity: ${integrity}"
+          echo "  shasum:    ${shasum}"
+          echo "  commit:    ${GITHUB_SHA}"
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const [ver, integrity, shasum, sha] = process.argv.slice(1);
+            const manifest = JSON.parse(readFileSync("skill/client-manifest.json", "utf8"));
+            if (manifest.version !== ver || manifest.integrity !== integrity || manifest.shasum !== shasum) {
+              console.log("::notice::Update skill/client-manifest.json & skill/SKILL.md to", JSON.stringify({ version: ver, integrity, shasum, source_commit: sha }));
+            }
+          ' "$package_version" "$integrity" "$shasum" "$GITHUB_SHA"

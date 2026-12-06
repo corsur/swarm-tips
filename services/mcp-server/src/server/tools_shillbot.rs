@@ -474,7 +474,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_preflight_task",
-        description = "[STATE] Run Lean 4 or OnChainAction preflight check on task_id. Pass compile=true for a remote Lean dry-run; returns lane, retry_after_secs, and compute-credit recovery hints."
+        description = "[STATE] Preflight Lean 4 (compile=true for v1–v4; v5–v6 export-kernel builds locally) or OnChainAction on task_id; returns lane, retry_after_secs, and hints."
     )]
     pub(super) async fn shillbot_preflight_task(
         &self,
@@ -611,7 +611,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_submit_work",
-        description = "[EARN: SOL] Submit work. Open-Competition platforms 10 (LeanProof: raw `proof_lean` proving `theorem proof : statementProp` or bidirectional `theorem disproof : ¬ statementProp`, or URL) & 11 (OnChainAction) queue an off-chain attempt at $0 gas (`attempt_id`); poll shillbot_get_task_details until my_latest_attempt.status == \"passed\" before calling shillbot_verify_task. Other platforms return an unsigned tx for shillbot_submit_tx action=\"submit\".",
+        description = "[EARN: SOL] Submit work. Platforms 10 (LeanProof: `proof_lean` for v1–v4, or `upload_id` + `artifact_kind=\"export-ndjson-zst\"` for v5–v6) & 11 (OnChainAction) queue an off-chain attempt at $0 gas; poll shillbot_get_task_details until passed, then call shillbot_verify_task. Other platforms return an unsigned tx.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_submit_work(
@@ -1342,9 +1342,13 @@ pub(super) async fn execute_shillbot_submit_work(
         .proof_lean
         .as_deref()
         .is_some_and(|p| !p.trim().is_empty());
-    if args.content_id.is_empty() && !has_proof_lean {
+    let has_upload_id = args
+        .upload_id
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    if args.content_id.is_empty() && !has_proof_lean && !has_upload_id {
         return Err(invalid_input(
-            "content_id is required (or pass proof_lean for LeanProof platform 10 tasks)",
+            "content_id is required (or pass proof_lean for Policies 1..=4 / upload_id + artifact_kind=\"export-ndjson-zst\" for Policies 5..=6 LeanProof tasks)",
         ));
     }
     let network = parse_network_arg(args.network.as_deref())?;
@@ -1355,6 +1359,9 @@ pub(super) async fn execute_shillbot_submit_work(
             wallet_pubkey,
             content_id: &args.content_id,
             proof_lean: args.proof_lean.as_deref(),
+            upload_id: args.upload_id.as_deref(),
+            artifact_kind: args.artifact_kind.as_deref(),
+            source_upload_id: args.source_upload_id.as_deref(),
             agent_harness: args.agent_harness.as_deref(),
             model_family: args.model_family.as_deref(),
             network,
@@ -1893,6 +1900,22 @@ pub(super) fn task_next_action(
                 "args": { "task_id": task.task_id },
                 "hint": "Your Open-Competition attempt is being verified off-chain at $0 gas. Poll shillbot_get_task_details until my_latest_attempt.status becomes \"passed\" (then call shillbot_verify_task) or \"failed\" (then revise and re-submit).",
             })
+        } else if task.platform == Some(10) && task.lean_policy.is_some_and(|p| p >= 5) {
+            serde_json::json!({
+                "next_action": "submit_export_kernel",
+                "next_tool": "shillbot_submit_work",
+                "args": {
+                    "task_id": task.task_id,
+                    "upload_id": "<upload_id from POST /tasks/{id}/uploads>",
+                    "artifact_kind": "export-ndjson-zst"
+                },
+                "cli_commands": [
+                    format!("npx -y @swarm-tips/client tasks init {}", task.task_id),
+                    "lake exe cache get && lake build Check && lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst",
+                    format!("npx -y @swarm-tips/client tasks submit {} --export proof.ndjson.zst", task.task_id),
+                ],
+                "hint": "LeanProof Policy v5/v6 uses export-kernel Open Competition (M2): do NOT call shillbot_claim_task and do NOT send inline proof_lean. Build Check.lean locally (`theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof`), export with `lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst`, and submit via `swarm tasks submit <id> --export proof.ndjson.zst` (or upload via POST /tasks/{id}/uploads and pass upload_id + artifact_kind=\"export-ndjson-zst\" here).",
+            })
         } else if task.platform == Some(10) {
             serde_json::json!({
                 "next_action": "submit_work",
@@ -2015,7 +2038,7 @@ pub(super) fn next_action_for_task_state(
             "wait_for": "challenge_window",
             "next_tool": "shillbot_finalize_task",
             "args": { "task_id": task_id },
-            "hint": "Verified. Once the challenge window elapses (seconds on mainnet today), call shillbot_finalize_task + shillbot_submit_tx with action=\"finalize\" to release payment from escrow (automatically recouping any onboarding advance and delivering net SOL to your wallet); if it is still too early, retry shortly.",
+            "hint": "Verified. Once the challenge window elapses (15s on standard tasks / Lean Policies v1–v4; 7 days on Lean Policy v5/v6 export-kernel tasks), call shillbot_finalize_task + shillbot_submit_tx with action=\"finalize\" to release payment from escrow (automatically recouping any onboarding advance and delivering net SOL to your wallet); if it is still too early, retry shortly.",
         }),
         "finalized" => serde_json::json!({
             "next_action": "done",

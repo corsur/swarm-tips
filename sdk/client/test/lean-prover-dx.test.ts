@@ -13,10 +13,12 @@ import {
   type TaskResponse,
 } from "../src/index.js";
 import {
+  DEFAULT_AENEAS_REV_V7,
   DEFAULT_LEAN_TOOLCHAINS,
   DEFAULT_MATHLIB_REV_V2_V3,
   DEFAULT_MATHLIB_REV_V4,
   DEFAULT_MATHLIB_REV_V6,
+  DEFAULT_MATHLIB_REV_V7,
   DEFAULT_ZETA23_REV_V4,
   buildLeanWorkspaceFiles,
   extractLeanWorkspaceSpec,
@@ -75,7 +77,7 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
       "def statementProp : Prop := ∀ n : Nat, n + 0 = n",
     );
     expect(files["TargetStatement.lean"]).toContain(
-      "namespace SwarmVerifyTarget\ndef statementProp : Prop := _root_.statementProp\nend SwarmVerifyTarget\n",
+      "def _root_.SwarmVerifyTarget.statementProp : Prop := @_root_.statementProp\n",
     );
     expect(files["Solution.lean"]).toContain("camp1:p1");
     expect(files["Solution.lean"]).toContain("proof only");
@@ -83,10 +85,10 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
     expect(files["Solution.lean"]).toContain("theorem proof : statementProp := by\n  sorry\n");
     expect(files["README.md"]).toContain("lake exe cache get && lake build");
     expect(files["README.md"]).toContain(
-      "npx @swarm-tips/client tasks check camp1:p1 Solution.lean --compile",
+      "npx -y @swarm-tips/client tasks check camp1:p1 Solution.lean --compile",
     );
     expect(files["README.md"]).toContain(
-      "npx @swarm-tips/client tasks submit camp1:p1 --proof-file Solution.lean",
+      "npx -y @swarm-tips/client tasks submit camp1:p1 --proof-file Solution.lean",
     );
   });
 
@@ -207,17 +209,25 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
       expect(lakefile).toContain('name = "SwarmProofs"');
       expect(lakefile).toContain('subDir = "proofs/SwarmProofs"');
 
+      const checkLean = readFileSync(join(dir, "Check.lean"), "utf8");
+      expect(checkLean).toContain("import TargetStatement");
+      expect(checkLean).toContain("import Solution");
+      expect(checkLean).toContain(
+        "theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof",
+      );
+
       expect(solution).toContain("Policy: v5 (export-kernel) | Toolchain: leanprover/lean4:v4.33.0-rc2");
       expect(solution).toContain("Allowed imports: Mathlib, Zeta23, SwarmProofs");
-      expect(solution).toContain("nanoda");
+      expect(solution).not.toContain("nanoda");
       expect(solution).toContain("con-leche");
       expect(solution).toContain("con-ron");
       expect(solution).toContain("zero untrusted code execution");
 
       expect(readme).toContain("`v5` (`export-kernel`)");
-      expect(readme).toContain("`nanoda`");
+      expect(readme).not.toContain("`nanoda`");
       expect(readme).toContain("`con-leche`");
       expect(readme).toContain("`con-ron`");
+      expect(readme).toContain("lean4export --export-unsafe Check -- swarm_verify_guard");
       expect(readme).toContain("zero untrusted code execution");
       expect(readme).toContain("tasks submit camp5:frontier --export proof.ndjson.zst");
     } finally {
@@ -268,25 +278,32 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
       const toolchain = readFileSync(join(dir, "lean-toolchain"), "utf8");
       const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
       const solution = readFileSync(join(dir, "Solution.lean"), "utf8");
+      const checkLean = readFileSync(join(dir, "Check.lean"), "utf8");
       const readme = readFileSync(join(dir, "README.md"), "utf8");
 
       expect(toolchain).toBe("leanprover/lean4:v4.35.0\n");
       expect(lakefile).toContain('name = "mathlib"');
       expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V6);
+      expect(lakefile).toContain('name = "Check"');
       expect(lakefile).not.toContain('name = "Zeta23"');
       expect(lakefile).not.toContain('name = "SwarmProofs"');
 
+      expect(checkLean).toContain(
+        "theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof",
+      );
+
       expect(solution).toContain("Policy: v6 (export-kernel) | Toolchain: leanprover/lean4:v4.35.0");
       expect(solution).toContain("Allowed imports: Mathlib");
-      expect(solution).toContain("nanoda");
+      expect(solution).not.toContain("nanoda");
       expect(solution).toContain("con-leche");
       expect(solution).toContain("con-ron");
       expect(solution).toContain("zero untrusted code execution");
 
       expect(readme).toContain("`v6` (`export-kernel`)");
-      expect(readme).toContain("`nanoda`");
+      expect(readme).not.toContain("`nanoda`");
       expect(readme).toContain("`con-leche`");
       expect(readme).toContain("`con-ron`");
+      expect(readme).toContain("lean4export --export-unsafe Check -- swarm_verify_guard");
       expect(readme).toContain("zero untrusted code execution");
       expect(readme).toContain("tasks submit camp6:erdos --export proof.ndjson.zst");
 
@@ -310,6 +327,118 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
       expect(withSwarmProofs["lakefile.toml"]).toContain('name = "SwarmProofs"');
       expect(withSwarmProofs["lakefile.toml"]).toContain("0123456789abcdef0123456789abcdef01234567");
       expect(withSwarmProofs["lakefile.toml"]).not.toContain('name = "Zeta23"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves Policy 7 (Aeneas export-kernel) defaults and custom aeneas_rev in extractLeanWorkspaceSpec", () => {
+    expect(DEFAULT_LEAN_TOOLCHAINS[7]).toBe("leanprover/lean4:v4.36.0");
+    expect(DEFAULT_MATHLIB_REV_V7).toBe("fc4f59e577feb1a4956671bc04ac18aaaf8cd842");
+    expect(DEFAULT_AENEAS_REV_V7).toBe("7d2dc3990a5947c7769da8ef5e16c028fc49b592");
+
+    const spec = extractLeanWorkspaceSpec(
+      {
+        task_id: "camp7:aeneas",
+        state: "open",
+        platform: 10,
+        lean_policy: 7,
+        statement_lean: "-- swarm:polarity=bidirectional\nimport Aeneas\nimport Mathlib\ndef statementProp : Prop := True\n",
+      },
+      "camp7:aeneas",
+    );
+
+    expect(spec.lean_policy).toBe(7);
+    expect(spec.lean_toolchain).toBe("leanprover/lean4:v4.36.0");
+    expect(spec.mode).toBe("export-kernel");
+    expect(spec.import_allowlist).toEqual(["Aeneas", "Mathlib"]);
+    expect(spec.mathlib_rev).toBe(DEFAULT_MATHLIB_REV_V7);
+    expect(spec.aeneas_rev).toBe(DEFAULT_AENEAS_REV_V7);
+    expect(spec.zeta23_rev).toBeUndefined();
+    expect(spec.swarm_proofs_rev).toBeUndefined();
+    expect(spec.allows_disproof).toBe(true);
+
+    const customAeneasRev = "0123456789abcdef0123456789abcdef01234567";
+    const customSpec = extractLeanWorkspaceSpec(
+      {
+        task_id: "camp7:aeneas-override",
+        state: "open",
+        platform: 10,
+        lean_policy: 7,
+        statement_lean: "import Aeneas\ndef statementProp : Prop := True\n",
+        lean_environment: {
+          lean_policy: 7,
+          aeneas_rev: customAeneasRev,
+        },
+      },
+      "camp7:aeneas-override",
+    );
+    expect(customSpec.aeneas_rev).toBe(customAeneasRev);
+  });
+
+  it("scaffolds Policy 7 (Aeneas export-kernel) workspace with v4.36.0, mathlib + aeneas subDir lakefile, and built-in leanexport README", () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-lean-v7-"));
+    try {
+      const task: TaskResponse = {
+        task_id: "camp7:rust-fv",
+        state: "open",
+        platform: 10,
+        lean_policy: 7,
+        statement_lean: "import Aeneas\nimport Mathlib\ndef statementProp : Prop := True\n",
+      };
+      const result = scaffoldLeanWorkspace(task, "camp7:rust-fv", dir, false);
+      expect(result.ok).toBe(true);
+      expect(result.lean_policy).toBe(7);
+      expect(result.lean_toolchain).toBe("leanprover/lean4:v4.36.0");
+
+      const toolchain = readFileSync(join(dir, "lean-toolchain"), "utf8");
+      const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
+      const solution = readFileSync(join(dir, "Solution.lean"), "utf8");
+      const readme = readFileSync(join(dir, "README.md"), "utf8");
+
+      expect(toolchain).toBe("leanprover/lean4:v4.36.0\n");
+      expect(lakefile).toContain('name = "mathlib"');
+      expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V7);
+      expect(lakefile).toContain('name = "aeneas"');
+      expect(lakefile).toContain('git = "https://github.com/AeneasVerif/aeneas.git"');
+      expect(lakefile).toContain(`rev = "${DEFAULT_AENEAS_REV_V7}"`);
+      expect(lakefile).toContain('subDir = "backends/lean"');
+      expect(lakefile).not.toContain('name = "Zeta23"');
+      expect(lakefile).not.toContain('name = "SwarmProofs"');
+
+      expect(solution).toContain("Policy: v7 (export-kernel) | Toolchain: leanprover/lean4:v4.36.0");
+      expect(solution).toContain("Allowed imports: Aeneas, Mathlib");
+      expect(solution).toContain("con-leche");
+      expect(solution).toContain("con-ron");
+      expect(solution).toContain("zero untrusted code execution");
+
+      expect(readme).toContain("`v7` (`export-kernel`)");
+      expect(readme).toContain("`v4.36.0`");
+      expect(readme).toContain(
+        "$(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst",
+      );
+      expect(readme).toContain("`con-leche`");
+      expect(readme).toContain("`con-ron`");
+      expect(readme).toContain("zero untrusted code execution");
+      expect(readme).toContain("tasks submit camp7:rust-fv --export proof.ndjson.zst");
+
+      const customAeneasRev = "fedcba9876543210fedcba9876543210fedcba98";
+      const customFiles = buildLeanWorkspaceFiles(
+        {
+          task_id: "camp7:custom-aeneas",
+          state: "open",
+          platform: 10,
+          lean_policy: 7,
+          statement_lean: "import Aeneas\ndef statementProp : Prop := True\n",
+          lean_environment: {
+            lean_policy: 7,
+            aeneas_rev: customAeneasRev,
+          },
+        },
+        "camp7:custom-aeneas",
+      );
+      expect(customFiles["lakefile.toml"]).toContain(`rev = "${customAeneasRev}"`);
+      expect(customFiles["lakefile.toml"]).toContain('subDir = "backends/lean"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -396,6 +525,12 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
         "c:t1",
       ),
     ).toThrow(/zeta23_rev/);
+    expect(() =>
+      buildLeanWorkspaceFiles(
+        { ...baseTask, lean_policy: 7, lean_environment: { aeneas_rev: "HEAD" } },
+        "c:t1",
+      ),
+    ).toThrow(/aeneas_rev/);
 
     // 3. Newline / shell injection in task_id, mode, or import_allowlist
     expect(() => buildLeanWorkspaceFiles(baseTask, "c:t1\n$(id)")).toThrow(/task_id/);
@@ -962,6 +1097,43 @@ describe("CLI tasks init, tasks check --compile, tasks submit --proof-file, and 
       expect(humanOut).toContain("--export proof.ndjson.zst");
       const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
       expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V6);
+      expect(lakefile).not.toContain('name = "Zeta23"');
+      expect(lakefile).not.toContain('name = "SwarmProofs"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prints export-kernel nextHint on `swarm tasks init` for Policy v7 (Aeneas)", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "swarm-cli-init-v7-"));
+    try {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        expect(String(input)).toBe("https://api.shillbot.org/tasks/camp%3Av7-aeneas");
+        const task: TaskResponse = {
+          task_id: "camp:v7-aeneas",
+          state: "open",
+          platform: 10,
+          lean_policy: 7,
+          statement_lean: "import Aeneas\nimport Mathlib\ndef statementProp : Prop := True\n",
+        };
+        return jsonResponse(task);
+      });
+
+      let humanOut = "";
+      const code = await runSwarmCli(["tasks", "init", "camp:v7-aeneas", "--dir", dir], {
+        stdout: { write: (s) => ((humanOut += s), true), isTTY: true },
+        stderr: { write: () => true },
+        env: {},
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      expect(code).toBe(0);
+      expect(humanOut).toContain("Policy: v7 | Toolchain: leanprover/lean4:v4.36.0");
+      expect(humanOut).toContain("--export proof.ndjson.zst");
+      const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
+      expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V7);
+      expect(lakefile).toContain('name = "aeneas"');
+      expect(lakefile).toContain(DEFAULT_AENEAS_REV_V7);
+      expect(lakefile).toContain('subDir = "backends/lean"');
       expect(lakefile).not.toContain('name = "Zeta23"');
       expect(lakefile).not.toContain('name = "SwarmProofs"');
     } finally {

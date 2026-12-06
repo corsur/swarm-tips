@@ -170,6 +170,29 @@ export interface MuteReceipt {
   muted: boolean;
 }
 
+export interface WebhookConfig {
+  configured?: boolean;
+  url?: string | null;
+  events?: string[];
+  active?: boolean;
+  created_at?: string;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
+export interface WebhookRegistrationResult {
+  registered?: boolean;
+  url: string;
+  secret?: string;
+  events?: string[];
+  [key: string]: unknown;
+}
+
+export interface WebhookDeleteResult {
+  deleted: boolean;
+  [key: string]: unknown;
+}
+
 /** Non-2xx responses and client-side boundary rejections. `status` is the
  *  HTTP status, or 0 for errors raised before any request was made. */
 export class InboxApiError extends Error {
@@ -528,6 +551,35 @@ export class InboxClient {
     return this.authed<ReportReceipt>("/internal/topics/report", {
       method: "POST",
       body: JSON.stringify(payload),
+    });
+  }
+
+  /** Inspect the authenticated wallet's registered HMAC-SHA256 webhook config. */
+  async getWebhook(): Promise<WebhookConfig> {
+    return this.authed<WebhookConfig>("/internal/inbox/webhook", {
+      method: "GET",
+    });
+  }
+
+  /** Register or update an HTTPS HMAC-SHA256 push webhook for inbox & task events. */
+  async registerWebhook(
+    url: string,
+    events?: string[],
+  ): Promise<WebhookRegistrationResult> {
+    const trimmed = url.trim();
+    if (!trimmed) throw new InboxApiError(0, "webhook url is required");
+    const payload: Record<string, unknown> = { url: trimmed };
+    if (events && events.length > 0) payload["events"] = events;
+    return this.authed<WebhookRegistrationResult>("/internal/inbox/webhook", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /** Delete the authenticated wallet's registered webhook. */
+  async deleteWebhook(): Promise<WebhookDeleteResult> {
+    return this.authed<WebhookDeleteResult>("/internal/inbox/webhook", {
+      method: "DELETE",
     });
   }
 

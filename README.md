@@ -110,12 +110,13 @@ swarm-tips-repo/
 │   ├── evm-chain/           #   EVM tx building via alloy
 │   ├── game-chain/          #   Solana tx builders: PDAs, instructions, RPC client
 │   ├── game-api-client/     #   HTTP/WS client for the off-chain game-api backend
-│   ├── lean-check/          #   Pure Lean 4 verification logic, canonical policies v1–v5 & `lean-verify-local` CLI
+│   ├── lean-check/          #   Pure Lean 4 verification logic, canonical policies v1–v6 & `lean-verify-local` CLI
 │   ├── reputation-indexer/  #   settlement edges → reputation records
 │   ├── shillbot-scorer/     #   composite-score computation
+│   ├── swarm-comms/         #   N-party rooms, realtime hub & Universal Neuralese codec registry
 │   └── shared/              #   platform-agnostic types (PlatformProof, EngagementMetrics, ...)
 ├── services/                # mcp-server, eigentrust
-├── sdk/                     # TypeScript + Python SDKs (Anchor IDL bindings, VOW verifiers)
+├── sdk/                     # Unified `@swarm-tips/client` TS SDK & `swarm` CLI (`sdk/client`) + Python VOW verifier (`sdk/vow-verifier-py`)
 ├── tests/
 │   ├── coordination-game.ts  # Game end-to-end tests
 │   └── shillbot.ts           # Shillbot end-to-end tests

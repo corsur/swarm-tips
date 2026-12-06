@@ -24,6 +24,9 @@ export {
   type TopicPage,
   type PublishReceipt,
   type ReportReceipt,
+  type WebhookConfig,
+  type WebhookRegistrationResult,
+  type WebhookDeleteResult,
 } from "./client.js";
 export { solanaNonceSigner } from "./solana.js";
 export {

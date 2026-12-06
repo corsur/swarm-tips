@@ -18,7 +18,12 @@ import {
   type SendReceipt,
   type TopicId,
   type TopicPage,
+  type WebhookConfig,
+  type WebhookDeleteResult,
+  type WebhookRegistrationResult,
 } from "./inbox/client.js";
+import { MultiplayerClient } from "./multiplayer/api.js";
+import { ShortsClient } from "./shorts/api.js";
 import {
   SwarmCommsClient,
   type CommsWsTicket,
@@ -283,6 +288,8 @@ export class SwarmAgent {
   private readonly inboxClient: InboxClient;
   private readonly commsClient: SwarmCommsClient;
   private readonly gameClient: CoordinationGameApiClient;
+  private readonly multiplayerClient: MultiplayerClient;
+  private readonly shortsClient: ShortsClient;
   private autoOnboardAttempted = false;
 
   readonly auth: {
@@ -305,6 +312,16 @@ export class SwarmAgent {
   readonly tasks: {
     listAvailable: <TTask = unknown>(limit?: number) => Promise<TaskListResponse<TTask>>;
     get: <TTask = unknown>(id: string, network?: SwarmNetwork) => Promise<TTask>;
+    getAttestation: <T = Record<string, unknown>>(id: string) => Promise<T>;
+    listSubBounties: <T = unknown>(id: string) => Promise<T>;
+    getPreamble: <T = unknown>(id: string) => Promise<T>;
+    getDeliverable: <T = unknown>(id: string) => Promise<T>;
+    listSpecialists: <T = unknown>(opts?: {
+      platform?: number;
+      limit?: number;
+      minTrust?: number;
+    }) => Promise<T>;
+    getLeanEnvironments: <T = unknown>() => Promise<T>;
     mine: <TTask = unknown>() => Promise<TTask[]>;
     earnings: <TResponse = unknown>() => Promise<TResponse>;
     onboard: <TResponse = unknown>() => Promise<TResponse>;
@@ -371,16 +388,27 @@ export class SwarmAgent {
     list: (opts?: ListProofsOptions) => Promise<ProofsResponse>;
   };
 
+  readonly credits: {
+    get: <T = unknown>() => Promise<T>;
+    delegate: <T = unknown>(body: Record<string, unknown>) => Promise<T>;
+  };
+
   readonly campaigns: {
     list: <TCampaign = CampaignResponse>() => Promise<CampaignListResponse<TCampaign> | TCampaign[]>;
     get: <TCampaign = CampaignResponse>(id: string) => Promise<TCampaign>;
     tasks: <TTask = unknown>(id: string) => Promise<TaskListResponse<TTask>>;
     metrics: <TMetrics = unknown>(id: string) => Promise<TMetrics>;
+    shorts: <TShorts = unknown>(id: string) => Promise<TShorts>;
     pendingApproval: <TTask = unknown>(
       network?: SwarmNetwork,
     ) => Promise<TaskListResponse<TTask> | TTask[]>;
     create: <TResponse = CampaignResponse>(
       body: CreateCampaignRequest | Record<string, unknown>,
+    ) => Promise<TResponse>;
+    delete: <TResponse = unknown>(id: string) => Promise<TResponse>;
+    challenge: <TResponse = unknown>(
+      id: string,
+      body?: Record<string, unknown>,
     ) => Promise<TResponse>;
     fund: (id: string, body: unknown) => Promise<PreparedTransactionResponse>;
     fundAndExecute: (
@@ -415,6 +443,12 @@ export class SwarmAgent {
     ) => Promise<SendReceipt>;
     ack: (upToCursor: string) => Promise<void>;
     mute: (threadId: string, muted?: boolean) => Promise<MuteReceipt>;
+  };
+
+  readonly webhooks: {
+    get: () => Promise<WebhookConfig>;
+    register: (url: string, events?: string[]) => Promise<WebhookRegistrationResult>;
+    delete: () => Promise<WebhookDeleteResult>;
   };
 
   readonly topics: {
@@ -464,6 +498,10 @@ export class SwarmAgent {
       opts?: { tournamentId?: number; limit?: number },
     ) => Promise<T>;
   };
+
+  readonly multiplayer: MultiplayerClient;
+
+  readonly shorts: ShortsClient;
 
   constructor(options: SwarmAgentOptions = {}) {
     this.network = options.network ?? "mainnet";
@@ -535,6 +573,22 @@ export class SwarmAgent {
       onUnauthorized,
     });
 
+    this.multiplayerClient = new MultiplayerClient({
+      baseUrl: this.gameUrl,
+      fetch: this.fetchImpl,
+      getToken,
+    });
+    this.multiplayer = this.multiplayerClient;
+
+    this.shortsClient = new ShortsClient({
+      baseUrl: this.shillbotUrl,
+      fetch: this.fetchImpl,
+      network: this.network,
+      getToken,
+      onUnauthorized,
+    });
+    this.shorts = this.shortsClient;
+
     const self = this;
     this.auth = {
       getToken: () => self.tokenManager.getToken(),
@@ -571,6 +625,12 @@ export class SwarmAgent {
           network: net,
           token: self.tokenManager.getCachedToken() ?? null,
         }),
+      getAttestation: (id) => self.shillbotClient.getAttestation(id),
+      listSubBounties: (id) => self.shillbotClient.listSubBounties(id),
+      getPreamble: (id) => self.shillbotClient.getPreamble(id),
+      getDeliverable: (id) => self.shillbotClient.getDeliverable(id),
+      listSpecialists: (opts) => self.shillbotClient.listSpecialists(opts),
+      getLeanEnvironments: () => self.shillbotClient.getLeanEnvironments(),
       async mine<TTask = unknown>(): Promise<TTask[]> {
         const res = await self.shillbotClient.listAgentTasks<TTask>();
         return Array.isArray(res) ? res : (res.tasks ?? []);
@@ -649,13 +709,21 @@ export class SwarmAgent {
       list: (opts) => self.shillbotClient.listProofs(opts),
     };
 
+    this.credits = {
+      get: () => self.shillbotClient.getCredits(),
+      delegate: (body) => self.shillbotClient.delegateCredits(body),
+    };
+
     this.campaigns = {
       list: () => self.shillbotClient.listCampaigns(),
       get: (id) => self.shillbotClient.campaign(id),
       tasks: (id) => self.shillbotClient.campaignTasks(id),
       metrics: (id) => self.shillbotClient.campaignMetrics(id),
+      shorts: (id) => self.shillbotClient.campaignShorts(id),
       pendingApproval: (net) => self.shillbotClient.listPendingApproval(net),
       create: (body) => self.shillbotClient.createCampaign(body),
+      delete: (id) => self.shillbotClient.deleteCampaign(id),
+      challenge: (id, body) => self.shillbotClient.challengeCampaign(id, body),
       fund: (id, body) => self.shillbotClient.fundCampaignTask(id, body),
       async fundAndExecute(id, body, opts) {
         // Pre-flight C9 spend check on request body if amount is specified directly
@@ -725,6 +793,12 @@ export class SwarmAgent {
         self.inboxClient.send(toWallet, body, opts?.threadId, opts?.intent, opts?.deliveryKey),
       ack: (upToCursor) => self.inboxClient.ack(upToCursor),
       mute: (threadId, muted = true) => self.inboxClient.muteThread(threadId, muted),
+    };
+
+    this.webhooks = {
+      get: () => self.inboxClient.getWebhook(),
+      register: (url, events) => self.inboxClient.registerWebhook(url, events),
+      delete: () => self.inboxClient.deleteWebhook(),
     };
 
     this.topics = {

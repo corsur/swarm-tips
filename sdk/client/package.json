@@ -1,6 +1,6 @@
 {
   "name": "@swarm-tips/client",
-  "version": "0.4.20",
+  "version": "0.4.21",
   "mcpName": "io.github.corsur/swarm-tips",
   "description": "Typed browser and Node.js clients for Swarm Tips, Shillbot, and Coordination Game",
   "type": "module",
@@ -42,6 +42,21 @@
       "types": "./dist/coordination-game/api.d.ts",
       "import": "./dist/coordination-game/api.js",
       "require": "./dist/coordination-game/api.js"
+    },
+    "./multiplayer": {
+      "types": "./dist/multiplayer/index.d.ts",
+      "import": "./dist/multiplayer/index.js",
+      "require": "./dist/multiplayer/index.js"
+    },
+    "./shorts": {
+      "types": "./dist/shorts/index.d.ts",
+      "import": "./dist/shorts/index.js",
+      "require": "./dist/shorts/index.js"
+    },
+    "./comms": {
+      "types": "./dist/comms/index.d.ts",
+      "import": "./dist/comms/index.js",
+      "require": "./dist/comms/index.js"
     },
     "./swarm": {
       "types": "./dist/swarm/index.d.ts",
