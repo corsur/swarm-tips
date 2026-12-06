@@ -62,11 +62,14 @@ pub struct ExtractTarget {
     pub include: &'static [&'static str],
 }
 
+// Note: `core::result::{Try, FromResidual}` are already monadic builtins in
+// `Aeneas/Std/Core/Convert.lean` (`core.result.Result.Insts.CoreOpsTry.branch`
+// returns `Std.Result (ControlFlow ...)`). Including their MIR bodies in Charon
+// causes Aeneas's purity pass to wrap `CoreOpsTry.branch` in `lift (...)`,
+// producing double-wrapped `Result (Result ...)` type errors in Lean v4.36.0.
 const CORE_RESULT_OPTION_INCLUDES: &[&str] = &[
     "core::option::{core::ops::try_trait::Try<_>}::_",
     "core::option::{core::ops::try_trait::FromResidual<_, _>}::_",
-    "core::result::{core::ops::try_trait::Try<_>}::_",
-    "core::result::{core::ops::try_trait::FromResidual<_, _>}::_",
     "core::option::{core::option::Option<_>}::ok_or",
 ];
 

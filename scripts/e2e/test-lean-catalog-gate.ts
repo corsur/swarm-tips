@@ -18,6 +18,7 @@ import {
   assertMainnetPolicyCoverage,
   assertNotPreviouslySettled,
   assertRegistryComposableStatement,
+  assertExternalPolicyStatementValid,
   assertSeedingAllowedForEntry,
   assertValidProbeResponse,
   BRIDGE_LEMMAS_BY_DEFS_MODULE,
@@ -41,6 +42,7 @@ import {
   orderCatalogParentsFirst,
   parseLeanPolicyArg,
   parseNetworkArg,
+  parseStatementHeaderMeta,
   ProofRegistryManifest,
   resolveSubBountyCampaignFields,
   sha256Hex,
@@ -1560,7 +1562,7 @@ async function runUnitTests(): Promise<void> {
             escrowLamports: 25_000_000,
           }
         ),
-      /requires export-kernel Policy v5 or v6/
+      /requires export-kernel Policy v5\/v6\/v7\/v8/
     );
     // Blocked if escrow exceeds 0.05 SOL hard cap
     assert.throws(
@@ -1700,6 +1702,106 @@ async function runUnitTests(): Promise<void> {
   }
   console.log(
     "  [PASS] Accord v2 frontier sub-bounty ordering, parentSlug resolution, CLI overrides & fail-closed missing-parent guard"
+  );
+  // 16. Policy v7 (Aeneas) & Policy v8 (Verity) smart-contract FV bounties + @disproof-embargo-hours
+  {
+    const openByName = new Map(openEntries.map((e) => [e.name, e]));
+    const mainnetPolicy = loadMainnetPolicy();
+    const expectedSmartContractFv: Array<{
+      slug: string;
+      policy: 7 | 8;
+      disproofEmbargoHours: number;
+    }> = [
+      {
+        slug: "bidir-aeneas-shillbot-extension-credit-multitx-solvency",
+        policy: 7,
+        disproofEmbargoHours: 336,
+      },
+      {
+        slug: "bidir-aeneas-xchain-byzantine-pool-solvency",
+        policy: 7,
+        disproofEmbargoHours: 336,
+      },
+      {
+        slug: "bidir-verity-shillbot-escrow-multitask-solvency",
+        policy: 8,
+        disproofEmbargoHours: 336,
+      },
+    ];
+    for (const spec of expectedSmartContractFv) {
+      const entry = openByName.get(spec.slug);
+      assert.ok(entry, `missing catalog entry ${spec.slug}`);
+      assert.equal(entry.declaredLeanPolicy, spec.policy);
+      assert.equal(entry.disproofEmbargoHours, spec.disproofEmbargoHours);
+      assert.equal(
+        FRONTIER_TASK_CONFIG[spec.slug]?.disproofEmbargoHours,
+        spec.disproofEmbargoHours
+      );
+      assert.ok(
+        (FRONTIER_TASK_CONFIG[spec.slug]?.escrowLamports ?? 0) > 0,
+        `${spec.slug} must configure FRONTIER_TASK_CONFIG escrowLamports`
+      );
+      assertExternalPolicyStatementValid(entry, spec.policy);
+      const polEntry = assertMainnetEntryAllowed(entry, mainnetPolicy, {
+        requireRedteam: true,
+        requireSignedAttestation: false,
+      });
+      assert.equal(polEntry.status, "novel-unpublished");
+      assert.equal(polEntry.lean_policy, spec.policy);
+    }
+
+    // parseStatementHeaderMeta parses @disproof-embargo-hours and rejects invalid values
+    const parsedMeta = parseStatementHeaderMeta(
+      "-- swarm:polarity=bidirectional\n-- @lean-policy: 8\n-- @disproof-embargo-hours: 336\nimport Verity\n"
+    );
+    assert.equal(parsedMeta.leanPolicy, 8);
+    assert.equal(parsedMeta.disproofEmbargoHours, 336);
+    for (const badHeader of [
+      "-- @disproof-embargo-hours: -1\n",
+      "-- @disproof-embargo-hours: 3.5\n",
+      "-- @disproof-embargo-hours: abc\n",
+      "-- @disproof-embargo-hours: 99999\n",
+    ]) {
+      assert.throws(
+        () => parseStatementHeaderMeta(badHeader),
+        /Invalid @disproof-embargo-hours/
+      );
+    }
+
+    // Negative Policy 7/8 import allowlist checks (must reject Compiler.SolidityImport.Import and Lean)
+    assert.throws(
+      () =>
+        assertExternalPolicyStatementValid(
+          {
+            name: "bad-policy8-solidity-import",
+            kind: "open",
+            program: "general",
+            declaredLeanPolicy: 8,
+            statement:
+              "-- @lean-policy: 8\nimport Compiler.SolidityImport.Import\ndef statementProp : Prop := True\n",
+          },
+          8
+        ),
+      /EXTERNAL-POLICY GATE FAILED.*disallowed import 'Compiler\.SolidityImport\.Import'/
+    );
+    assert.throws(
+      () =>
+        assertExternalPolicyStatementValid(
+          {
+            name: "bad-policy7-lean-import",
+            kind: "open",
+            program: "general",
+            declaredLeanPolicy: 7,
+            statement:
+              "-- @lean-policy: 7\nimport Aeneas\nimport Lean\ndef statementProp : Prop := True\n",
+          },
+          7
+        ),
+      /EXTERNAL-POLICY GATE FAILED.*disallowed import 'Lean'/
+    );
+  }
+  console.log(
+    "  [PASS] Policy v7 (Aeneas) & Policy v8 (Verity) smart-contract FV headers, @disproof-embargo-hours: 336, mainnet policy, and import allowlist guards"
   );
   console.log("=== All offline unit tests PASSED ===\n");
 }

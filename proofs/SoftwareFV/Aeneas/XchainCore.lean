@@ -569,7 +569,7 @@ def check_quote_freshness
   let i1 ← lift (UScalar.cast .U128 quote_max_age_secs)
   let o ← lift (U128.checked_add i i1)
   let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let anchor ←
@@ -603,49 +603,46 @@ def compute_xleg_payoff
         let bps ← lift (UScalar.cast .U64 treasury_split_bps)
         let o ← lift (U64.checked_add stake tranche)
         let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-        let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
           let o1 ← lift (U64.checked_div stake 2#u64)
           let r1 ←
             core.option.Option.ok_or o1 XChainCoreError.ArithmeticOverflow
-          let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
             let o2 ← lift (U64.checked_sub stake val1)
             let r2 ←
               core.option.Option.ok_or o2 XChainCoreError.ArithmeticOverflow
-            let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+            let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
             match cf2 with
             | core.ops.control_flow.ControlFlow.Continue val2 =>
               let o3 ← mul_div_u64 val2 bps BPS_DENOMINATOR
               let r3 ←
                 core.option.Option.ok_or o3 XChainCoreError.ArithmeticOverflow
-              let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+              let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
               match cf3 with
               | core.ops.control_flow.ControlFlow.Continue val3 =>
                 let o4 ← lift (U64.checked_sub val2 val3)
                 let r4 ←
                   core.option.Option.ok_or o4
                     XChainCoreError.ArithmeticOverflow
-                let cf4 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r4)
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                 match cf4 with
                 | core.ops.control_flow.ControlFlow.Continue val4 =>
                   let o5 ← mul_div_u64 stake bps BPS_DENOMINATOR
                   let r5 ←
                     core.option.Option.ok_or o5
                       XChainCoreError.ArithmeticOverflow
-                  let cf5 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r5)
+                  let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
                   match cf5 with
                   | core.ops.control_flow.ControlFlow.Continue val5 =>
                     let o6 ← lift (U64.checked_sub stake val5)
                     let r6 ←
                       core.option.Option.ok_or o6
                         XChainCoreError.ArithmeticOverflow
-                    let cf6 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r6)
+                    let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
                     match cf6 with
                     | core.ops.control_flow.ControlFlow.Continue val6 =>
                       let (i, i1, i2, i3, i4) ←
@@ -702,8 +699,7 @@ def compute_xleg_payoff
                       let r7 ←
                         core.option.Option.ok_or o7
                           XChainCoreError.ArithmeticOverflow
-                      let cf7 ←
-                        lift (core.result.Result.Insts.CoreOpsTry.branch r7)
+                      let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
                       match cf7 with
                       | core.ops.control_flow.ControlFlow.Continue val7 =>
                         let o8 ← lift (U64.checked_add val7 i2)
@@ -711,7 +707,7 @@ def compute_xleg_payoff
                           core.option.Option.ok_or o8
                             XChainCoreError.ArithmeticOverflow
                         let cf8 ←
-                          lift (core.result.Result.Insts.CoreOpsTry.branch r8)
+                          core.result.Result.Insts.CoreOpsTry.branch r8
                         match cf8 with
                         | core.ops.control_flow.ControlFlow.Continue val8 =>
                           let o9 ← lift (U64.checked_add val8 i3)
@@ -719,8 +715,7 @@ def compute_xleg_payoff
                             core.option.Option.ok_or o9
                               XChainCoreError.ArithmeticOverflow
                           let cf9 ←
-                            lift (core.result.Result.Insts.CoreOpsTry.branch
-                              r9)
+                            core.result.Result.Insts.CoreOpsTry.branch r9
                           match cf9 with
                           | core.ops.control_flow.ControlFlow.Continue val9 =>
                             let o10 ← lift (U64.checked_add val9 i4)
@@ -728,8 +723,7 @@ def compute_xleg_payoff
                               core.option.Option.ok_or o10
                                 XChainCoreError.ArithmeticOverflow
                             let cf10 ←
-                              lift (core.result.Result.Insts.CoreOpsTry.branch
-                                r10)
+                              core.result.Result.Insts.CoreOpsTry.branch r10
                             match cf10 with
                             | core.ops.control_flow.ControlFlow.Continue val10
                               =>
@@ -800,7 +794,7 @@ def route_xleg_prize_for_tournament
   then
     let o ← lift (U64.checked_add to_treasury to_prize)
     let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       ok (core.result.Result.Ok (val, 0#u64))
@@ -835,33 +829,33 @@ def compute_refund_timeout_opens_at
   let i ← lift (UScalar.hcast .I128 skew_margin_secs)
   let o ← lift (I128.checked_mul 2#i128 i)
   let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let i1 ← lift (UScalar.hcast .I128 MAX_CLAIM_WINDOW_MULTIPLIER)
     let i2 ← lift (UScalar.hcast .I128 max_claim_window_secs)
     let o1 ← lift (I128.checked_mul i1 i2)
     let r1 ← core.option.Option.ok_or o1 XChainCoreError.ArithmeticOverflow
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let i3 ← lift (IScalar.cast .I128 match_deadline)
       let o2 ← lift (I128.checked_add i3 val1)
       let r2 ← core.option.Option.ok_or o2 XChainCoreError.ArithmeticOverflow
-      let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
         let o3 ← lift (I128.checked_add val2 val)
         let r3 ←
           core.option.Option.ok_or o3 XChainCoreError.ArithmeticOverflow
-        let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
           let i4 ← lift (IScalar.cast .I128 claim_window_end_ts)
           let o4 ← lift (I128.checked_add i4 val)
           let r4 ←
             core.option.Option.ok_or o4 XChainCoreError.ArithmeticOverflow
-          let cf4 ← lift (core.result.Result.Insts.CoreOpsTry.branch r4)
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue val4 =>
             if val3 >= val4
@@ -893,7 +887,7 @@ def maybe_extend_claim_window
   let i ← lift (UScalar.hcast .I64 m.claim_window_secs)
   let o ← lift (I64.checked_add now i)
   let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     if val > m.claim_window_end
@@ -992,7 +986,7 @@ def validate_terminal_outcome
   := do
   let o ← outcome_from_u8 outcome_kind
   let r ← core.option.Option.ok_or o XChainCoreError.BadOutcome
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     if step_count != TERMINAL_STEP_COUNT
@@ -1044,7 +1038,7 @@ def validate_open_xclaim_window
         let r ←
           compute_refund_timeout_opens_at m.match_deadline
             pool.max_claim_window_secs pool.skew_margin_secs m.claim_window_end
-        let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
           let i ← lift (IScalar.cast .I128 now)
@@ -1133,7 +1127,7 @@ def plan_pool_deposit
   else
     let o ← lift (U64.checked_add pool.free_lamports amount)
     let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       ok (core.result.Result.Ok { pool with free_lamports := val })
@@ -1159,7 +1153,7 @@ def plan_pool_withdraw
     else
       let o ← lift (U64.checked_sub pool.free_lamports amount)
       let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-      let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         ok (core.result.Result.Ok { pool with free_lamports := val })
@@ -1214,7 +1208,7 @@ def plan_daily_tranche_rollover
   else
     let o ← lift (I64.checked_add window.window_start window.window_secs)
     let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let base_locked ←
@@ -1224,7 +1218,7 @@ def plan_daily_tranche_rollover
       let o1 ← lift (U64.checked_add base_locked tranche_lamports)
       let r1 ←
         core.option.Option.ok_or o1 XChainCoreError.DailyTrancheCapExceeded
-      let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         if val1 > window.daily_tranche_cap
@@ -1267,21 +1261,21 @@ def plan_lock_tranche
           let r ←
             claim_window_end m.match_deadline claim_window_secs
               pool.max_claim_window_secs
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
             let o ←
               lift (U64.checked_sub pool.free_lamports tranche_lamports)
             let r1 ←
               core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-            let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val1 =>
               let o1 ←
                 lift (U64.checked_add pool.locked_lamports tranche_lamports)
               let r2 ←
                 core.option.Option.ok_or o1 XChainCoreError.ArithmeticOverflow
-              let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
               match cf2 with
               | core.ops.control_flow.ControlFlow.Continue val2 =>
                 ok (core.result.Result.Ok
@@ -1317,20 +1311,20 @@ def plan_lock_tranche
               LockTranchePlan (core.convert.FromSame XChainCoreError) residual
         | some w =>
           let r ← plan_daily_tranche_rollover w tranche_lamports now
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
             let r1 ←
               claim_window_end m.match_deadline claim_window_secs
                 pool.max_claim_window_secs
-            let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val1 =>
               let o ←
                 lift (U64.checked_sub pool.free_lamports tranche_lamports)
               let r2 ←
                 core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-              let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
               match cf2 with
               | core.ops.control_flow.ControlFlow.Continue val2 =>
                 let o1 ←
@@ -1338,8 +1332,7 @@ def plan_lock_tranche
                 let r3 ←
                   core.option.Option.ok_or o1
                     XChainCoreError.ArithmeticOverflow
-                let cf3 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                 match cf3 with
                 | core.ops.control_flow.ControlFlow.Continue val3 =>
                   ok (core.result.Result.Ok
@@ -1387,11 +1380,11 @@ def plan_open_xclaim
   Result (core.result.Result CoreXMatch XChainCoreError)
   := do
   let r ← validate_open_xclaim_window m pool now
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let r1 ← validate_open_claim_step cp.step_count
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       let claimed_outcome ←
@@ -1405,7 +1398,7 @@ def plan_open_xclaim
         then
           let i ← set_late_mirror_claim_flag m.flags
           let r2 ← maybe_extend_claim_window { m with flags := i } now
-          let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
             let i1 ← outcome_to_u8 claimed_outcome
@@ -1423,7 +1416,7 @@ def plan_open_xclaim
         else ok (core.result.Result.Err XChainCoreError.DeadlinePassed)
       else
         let r2 ← maybe_extend_claim_window m now
-        let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
           let i ← outcome_to_u8 claimed_outcome
@@ -1453,15 +1446,15 @@ def plan_supersede_xclaim
   Result (core.result.Result CoreXMatch XChainCoreError)
   := do
   let r ← validate_supersede_window m now
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
     let r1 ← validate_supersede_step m cp.step_count
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       let r2 ← maybe_extend_claim_window m now
-      let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val =>
         let raw_outcome ←
@@ -1503,7 +1496,7 @@ def plan_counter_equivocation
         if digests_distinct
         then
           let r ← maybe_extend_claim_window m now
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
             let local_is_p1 ← flag_is_p1 val.flags
@@ -1571,31 +1564,31 @@ def plan_execute_settlement
   let r ←
     compute_xleg_payoff outcome local_is_p1 next_match.stake_lamports
       next_match.tranche_lamports treasury_split_bps
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let o ←
       lift (U64.checked_sub pool.locked_lamports next_match.tranche_lamports)
     let r1 ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let o1 ←
         lift (U64.checked_add val.tranche_released val.to_pool_reimburse)
       let r2 ← core.option.Option.ok_or o1 XChainCoreError.ArithmeticOverflow
-      let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
         let o2 ← lift (U64.checked_add pool.free_lamports val2)
         let r3 ←
           core.option.Option.ok_or o2 XChainCoreError.ArithmeticOverflow
-        let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
           let r4 ←
             route_xleg_prize_for_tournament val.to_treasury val.to_prize
               tournament_finalized
-          let cf4 ← lift (core.result.Result.Insts.CoreOpsTry.branch r4)
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue val4 =>
             let (effective_to_treasury, effective_to_prize) := val4
@@ -1604,13 +1597,13 @@ def plan_execute_settlement
                 val.tranche_released)
             let r5 ←
               core.option.Option.ok_or o3 XChainCoreError.ArithmeticOverflow
-            let cf5 ← lift (core.result.Result.Insts.CoreOpsTry.branch r5)
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
             match cf5 with
             | core.ops.control_flow.ControlFlow.Continue val5 =>
               let o4 ← lift (U64.checked_sub val.to_player val5)
               let r6 ←
                 core.option.Option.ok_or o4 XChainCoreError.ArithmeticOverflow
-              let cf6 ← lift (core.result.Result.Insts.CoreOpsTry.branch r6)
+              let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
               match cf6 with
               | core.ops.control_flow.ControlFlow.Continue val6 =>
                 let o5 ←
@@ -1619,24 +1612,21 @@ def plan_execute_settlement
                 let r7 ←
                   core.option.Option.ok_or o5
                     XChainCoreError.ArithmeticOverflow
-                let cf7 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r7)
+                let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
                 match cf7 with
                 | core.ops.control_flow.ControlFlow.Continue val7 =>
                   let o6 ← lift (U64.checked_add val7 effective_to_prize)
                   let r8 ←
                     core.option.Option.ok_or o6
                       XChainCoreError.ArithmeticOverflow
-                  let cf8 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r8)
+                  let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r8
                   match cf8 with
                   | core.ops.control_flow.ControlFlow.Continue val8 =>
                     let o7 ← lift (U64.checked_add val8 val6)
                     let r9 ←
                       core.option.Option.ok_or o7
                         XChainCoreError.ArithmeticOverflow
-                    let cf9 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r9)
+                    let cf9 ← core.result.Result.Insts.CoreOpsTry.branch r9
                     match cf9 with
                     | core.ops.control_flow.ControlFlow.Continue val9 =>
                       if val9 != next_match.stake_lamports
@@ -1730,7 +1720,7 @@ def plan_settle_xmatch
   if b
   then
     let r ← validate_terminal_outcome outcome_kind step_count
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       plan_execute_settlement { m with status := XMatchStatusCore.Settled }
@@ -1767,7 +1757,7 @@ def plan_settle_xclaim
     then
       let o ← outcome_from_u8 m.best_outcome_kind
       let r ← core.option.Option.ok_or o XChainCoreError.InvalidGameState
-      let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         plan_execute_settlement
@@ -1783,7 +1773,7 @@ def plan_settle_xclaim
       else
         let o ← outcome_from_u8 m.best_outcome_kind
         let r ← core.option.Option.ok_or o XChainCoreError.InvalidGameState
-        let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
           plan_execute_settlement
@@ -1850,7 +1840,7 @@ def plan_refund_xmatch
       let r ←
         compute_refund_timeout_opens_at m.match_deadline
           pool.max_claim_window_secs pool.skew_margin_secs m.claim_window_end
-      let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         let i ← lift (IScalar.cast .I128 now)
@@ -1871,7 +1861,7 @@ def plan_refund_xmatch
                 lift (U64.checked_sub pool.locked_lamports m.tranche_lamports)
               let r1 ←
                 core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
-              let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+              let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
               match cf1 with
               | core.ops.control_flow.ControlFlow.Continue val1 =>
                 let o1 ←
@@ -1879,8 +1869,7 @@ def plan_refund_xmatch
                 let r2 ←
                   core.option.Option.ok_or o1
                     XChainCoreError.ArithmeticOverflow
-                let cf2 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                 match cf2 with
                 | core.ops.control_flow.ControlFlow.Continue val2 =>
                   ok (core.result.Result.Ok

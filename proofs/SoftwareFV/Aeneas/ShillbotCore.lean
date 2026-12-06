@@ -674,7 +674,7 @@ def compute_payout
         else
           let o ← lift (U64.checked_sub MAX_SCORE threshold)
           let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
             if val = 0#u64
@@ -689,37 +689,33 @@ def compute_payout
               let o1 ← lift (U64.checked_sub score threshold)
               let r1 ←
                 core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-              let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+              let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
               match cf1 with
               | core.ops.control_flow.ControlFlow.Continue val1 =>
                 let o2 ← mul_div_u64 escrow_lamports val1 val
                 let r2 ←
                   core.option.Option.ok_or o2 CoreError.ArithmeticOverflow
-                let cf2 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                 match cf2 with
                 | core.ops.control_flow.ControlFlow.Continue val2 =>
                   let i ← lift (UScalar.cast .U64 fee_bps)
                   let o3 ← mul_div_u64 val2 i BPS_DENOMINATOR
                   let r3 ←
                     core.option.Option.ok_or o3 CoreError.ArithmeticOverflow
-                  let cf3 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+                  let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                   match cf3 with
                   | core.ops.control_flow.ControlFlow.Continue val3 =>
                     let o4 ← lift (U64.checked_sub val2 val3)
                     let r4 ←
                       core.option.Option.ok_or o4 CoreError.ArithmeticOverflow
-                    let cf4 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r4)
+                    let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                     match cf4 with
                     | core.ops.control_flow.ControlFlow.Continue val4 =>
                       let o5 ← lift (U64.checked_add val4 val3)
                       let r5 ←
                         core.option.Option.ok_or o5
                           CoreError.ArithmeticOverflow
-                      let cf5 ←
-                        lift (core.result.Result.Insts.CoreOpsTry.branch r5)
+                      let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
                       match cf5 with
                       | core.ops.control_flow.ControlFlow.Continue val5 =>
                         if val5 > escrow_lamports
@@ -733,8 +729,7 @@ def compute_payout
                             core.option.Option.ok_or o6
                               CoreError.ArithmeticOverflow
                           let cf6 ←
-                            lift (core.result.Result.Insts.CoreOpsTry.branch
-                              r6)
+                            core.result.Result.Insts.CoreOpsTry.branch r6
                           match cf6 with
                           | core.ops.control_flow.ControlFlow.Continue val6 =>
                             ok (core.result.Result.Ok
@@ -797,17 +792,17 @@ def compute_bond_slash
     let i ← lift (UScalar.cast .U64 treasury_bps)
     let o ← mul_div_u64 bond_lamports i BPS_DENOMINATOR
     let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let o1 ← lift (U64.checked_sub bond_lamports val)
       let r1 ← core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-      let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let o2 ← lift (U64.checked_add val1 val)
         let r2 ← core.option.Option.ok_or o2 CoreError.ArithmeticOverflow
-        let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           if val2 != bond_lamports
@@ -1026,20 +1021,20 @@ def validate_timing_overrides
   let r ←
     check_optional_override_bounds attestation_delay_override
       min_attestation_delay MAX_ATTESTATION_DELAY_OVERRIDE_SECONDS
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
     let r1 ←
       check_optional_override_bounds challenge_window_override
         min_challenge_window MAX_CHALLENGE_WINDOW_OVERRIDE_SECONDS
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       let r2 ←
         check_optional_override_bounds verification_timeout_override
           MIN_VERIFICATION_TIMEOUT_OVERRIDE_SECONDS
           MAX_VERIFICATION_TIMEOUT_OVERRIDE_SECONDS
-      let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue _ =>
         let effective_attestation_delay ←
@@ -1093,7 +1088,7 @@ def rate_limit_window_expired
   then
     let o ← lift (I64.checked_sub now client_rate.window_start_ts)
     let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       ok (core.result.Result.Ok (val >= rate_limit_window_seconds))
@@ -1111,7 +1106,7 @@ def plan_rate_limit
   Result (core.result.Result CoreClientRateState CoreError)
   := do
   let r ← rate_limit_window_expired client_rate rate_limit_window_seconds now
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     if val
@@ -1125,7 +1120,7 @@ def plan_rate_limit
           else ok (client_rate, client_rate.window_start_ts)
         let o ← lift (U64.checked_add client_rate1.total_tasks_created 1#u64)
         let r1 ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-        let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
           ok (core.result.Result.Ok
@@ -1141,7 +1136,7 @@ def plan_rate_limit
     else
       let o ← lift (U32.checked_add client_rate.tasks_in_window 1#u32)
       let r1 ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-      let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         if val1 > max_tasks_per_rate_window
@@ -1154,7 +1149,7 @@ def plan_rate_limit
           let o1 ←
             lift (U64.checked_add client_rate.total_tasks_created 1#u64)
           let r2 ← core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-          let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
             ok (core.result.Result.Ok
@@ -1192,14 +1187,14 @@ def validate_create_task_inputs
   else
     let o ← platform_bit_mask platform
     let r ← core.option.Option.ok_or o CoreError.InvalidPlatform
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
         validate_platform_and_kind platform content_hash_is_nonzero
           requires_approval verification_kind global.devnet_enabled
           escrow_lamports
-      let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue _ =>
         let i ← lift (global.paused_platforms &&& val)
@@ -1212,7 +1207,7 @@ def validate_create_task_inputs
             let max_horizon ← max_deadline_horizon_for_platform platform
             let o1 ← lift (I64.checked_add now max_horizon)
             let r2 ← core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-            let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+            let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
             match cf2 with
             | core.ops.control_flow.ControlFlow.Continue val1 =>
               if deadline > val1
@@ -1258,13 +1253,13 @@ def plan_create_task
       deadline submit_margin claim_buffer escrow_lamports
       attestation_delay_override challenge_window_override
       verification_timeout_override requires_approval verification_kind now
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
     let r1 ←
       plan_rate_limit client_rate global.rate_limit_window_seconds
         global.max_tasks_per_rate_window now
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val =>
       if requires_approval
@@ -1342,12 +1337,12 @@ def commit_claim_plan
   := do
   let o ← lift (U8.checked_add agent.claimed_count 1#u8)
   let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let o1 ← lift (U64.checked_add agent.total_tasks_claimed 1#u64)
     let r1 ← core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       ok (core.result.Result.Ok
@@ -1381,12 +1376,12 @@ def plan_claim
         required_claim_bundle_mode task.platform task.verification_kind
           task.requires_approval
       let r ← check_bundle_requirement bundle_mode bundle_satisfied
-      let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue _ =>
         let o ← lift (I64.checked_add now task.claim_buffer)
         let r1 ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-        let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val =>
           if val >= task.deadline
@@ -1397,7 +1392,7 @@ def plan_claim
               ok (core.result.Result.Err CoreError.MaxConcurrentClaimsExceeded)
             else
               let r2 ← validate_strike_cooldown agent.last_strike_at now
-              let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
               match cf2 with
               | core.ops.control_flow.ControlFlow.Continue _ =>
                 commit_claim_plan task agent bundle_mode
@@ -1441,14 +1436,14 @@ def plan_claim_session
   then ok (core.result.Result.Err CoreError.ProtocolPaused)
   else
     let r ← check_session_permission session SESSION_CLAIM_TASK_BIT now
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       match task.status with
       | TaskStatusCore.Open =>
         let o ← lift (I64.checked_add now task.claim_buffer)
         let r1 ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-        let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val =>
           if val >= task.deadline
@@ -1459,7 +1454,7 @@ def plan_claim_session
               ok (core.result.Result.Err CoreError.MaxConcurrentClaimsExceeded)
             else
               let r2 ← validate_strike_cooldown agent.last_strike_at now
-              let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
               match cf2 with
               | core.ops.control_flow.ControlFlow.Continue _ =>
                 let bundle_mode ←
@@ -1467,8 +1462,7 @@ def plan_claim_session
                     task.verification_kind task.requires_approval
                 let r3 ←
                   check_bundle_requirement bundle_mode bundle_satisfied
-                let cf3 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                 match cf3 with
                 | core.ops.control_flow.ControlFlow.Continue _ =>
                   commit_claim_plan task agent bundle_mode
@@ -1625,7 +1619,7 @@ def plan_submit
   then ok (core.result.Result.Err CoreError.ProtocolPaused)
   else
     let r ← check_submit_content_len task.platform content_id_len
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       match task.status with
@@ -1636,7 +1630,7 @@ def plan_submit
         then
           let o ← lift (I64.checked_sub task.deadline task.submit_margin)
           let r1 ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-          let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val =>
             if now >= val
@@ -1650,8 +1644,7 @@ def plan_submit
                   let o1 ← lift (U8.checked_sub agent.claimed_count 1#u8)
                   let r2 ←
                     core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-                  let cf2 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                  let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                   match cf2 with
                   | core.ops.control_flow.ControlFlow.Continue val1 =>
                     ok (core.result.Result.Ok
@@ -1712,7 +1705,7 @@ def plan_submit_session
   Result (core.result.Result SubmitPlan CoreError)
   := do
   let r ← validate_submit_session session now
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
     plan_submit task agent global content_id_len caller_is_agent
@@ -1872,7 +1865,7 @@ def commit_verify_plan
     let r ←
       compute_payout task.escrow_lamports score global.quality_threshold
         global.protocol_fee_bps
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let challenge_window ←
@@ -1880,7 +1873,7 @@ def commit_verify_plan
           global.challenge_window_seconds
       let o ← lift (I64.checked_add now challenge_window)
       let r1 ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-      let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         ok (core.result.Result.Ok
@@ -1921,7 +1914,7 @@ def plan_verify_oracle
   then ok (core.result.Result.Err CoreError.ProtocolPaused)
   else
     let r ← check_verify_required_status task
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       if task.verification_kind != VERIFICATION_KIND_ORACLE_METRICS
@@ -1951,8 +1944,7 @@ def plan_verify_oracle
                           attestation_delay)
                       let r1 ←
                         core.option.Option.ok_or o CoreError.ArithmeticOverflow
-                      let cf1 ←
-                        lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+                      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                       match cf1 with
                       | core.ops.control_flow.ControlFlow.Continue val =>
                         let o1 ←
@@ -1962,7 +1954,7 @@ def plan_verify_oracle
                           core.option.Option.ok_or o1
                             CoreError.ArithmeticOverflow
                         let cf2 ←
-                          lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                          core.result.Result.Insts.CoreOpsTry.branch r2
                         match cf2 with
                         | core.ops.control_flow.ControlFlow.Continue val1 =>
                           if val > val1
@@ -2004,8 +1996,7 @@ def plan_verify_oracle
                         attestation_delay)
                     let r1 ←
                       core.option.Option.ok_or o CoreError.ArithmeticOverflow
-                    let cf1 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+                    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                     match cf1 with
                     | core.ops.control_flow.ControlFlow.Continue val =>
                       let o1 ←
@@ -2014,8 +2005,7 @@ def plan_verify_oracle
                       let r2 ←
                         core.option.Option.ok_or o1
                           CoreError.ArithmeticOverflow
-                      let cf2 ←
-                        lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                       match cf2 with
                       | core.ops.control_flow.ControlFlow.Continue val1 =>
                         if val > val1
@@ -2063,8 +2053,7 @@ def plan_verify_oracle
                         attestation_delay)
                     let r1 ←
                       core.option.Option.ok_or o CoreError.ArithmeticOverflow
-                    let cf1 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+                    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                     match cf1 with
                     | core.ops.control_flow.ControlFlow.Continue val =>
                       let o1 ←
@@ -2073,8 +2062,7 @@ def plan_verify_oracle
                       let r2 ←
                         core.option.Option.ok_or o1
                           CoreError.ArithmeticOverflow
-                      let cf2 ←
-                        lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                       match cf2 with
                       | core.ops.control_flow.ControlFlow.Continue val1 =>
                         if val > val1
@@ -2114,8 +2102,7 @@ def plan_verify_oracle
                     lift (I64.checked_add task.submitted_at attestation_delay)
                   let r1 ←
                     core.option.Option.ok_or o CoreError.ArithmeticOverflow
-                  let cf1 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+                  let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                   match cf1 with
                   | core.ops.control_flow.ControlFlow.Continue val =>
                     let o1 ←
@@ -2123,8 +2110,7 @@ def plan_verify_oracle
                         global.staleness_window_seconds)
                     let r2 ←
                       core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-                    let cf2 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                    let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                     match cf2 with
                     | core.ops.control_flow.ControlFlow.Continue val1 =>
                       if val > val1
@@ -2171,8 +2157,7 @@ def plan_verify_oracle
                     lift (I64.checked_add task.submitted_at attestation_delay)
                   let r1 ←
                     core.option.Option.ok_or o CoreError.ArithmeticOverflow
-                  let cf1 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+                  let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                   match cf1 with
                   | core.ops.control_flow.ControlFlow.Continue val =>
                     let o1 ←
@@ -2180,8 +2165,7 @@ def plan_verify_oracle
                         global.staleness_window_seconds)
                     let r2 ←
                       core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-                    let cf2 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                    let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                     match cf2 with
                     | core.ops.control_flow.ControlFlow.Continue val1 =>
                       if val > val1
@@ -2221,16 +2205,14 @@ def plan_verify_oracle
                   lift (I64.checked_add task.submitted_at attestation_delay)
                 let r1 ←
                   core.option.Option.ok_or o CoreError.ArithmeticOverflow
-                let cf1 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+                let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                 match cf1 with
                 | core.ops.control_flow.ControlFlow.Continue val =>
                   let o1 ←
                     lift (I64.checked_add val global.staleness_window_seconds)
                   let r2 ←
                     core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-                  let cf2 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                  let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                   match cf2 with
                   | core.ops.control_flow.ControlFlow.Continue val1 =>
                     if val > val1
@@ -2276,7 +2258,7 @@ def plan_verify_attested
   then ok (core.result.Result.Err CoreError.ProtocolPaused)
   else
     let r ← check_verify_required_status task
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
       if task.verification_kind != VERIFICATION_KIND_DETERMINISTIC_ATTESTED
@@ -2362,20 +2344,20 @@ def plan_atomic_m2_verify
     then ok (core.result.Result.Err CoreError.InvalidInstructionBundle)
     else
       let r ← plan_claim task agent global now true
-      let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         let r1 ←
           plan_submit val.next_task val.next_agent global content_id_len true
             true now
-        let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
           let r2 ←
             plan_verify_attested val1.next_task global score
               verification_hash_is_nonzero attester_is_oracle_authority
               attester_is_task_agent now
-          let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
             ok (core.result.Result.Ok
@@ -2406,17 +2388,17 @@ def apply_agent_completion_stats
   := do
   let o ← lift (U64.checked_add agent.total_completed 1#u64)
   let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let o1 ← lift (U64.checked_add agent.total_earned payment_amount)
     let r1 ← core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let o2 ← lift (U64.checked_add agent.total_score_sum composite_score)
       let r2 ← core.option.Option.ok_or o2 CoreError.ArithmeticOverflow
-      let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
         ok (core.result.Result.Ok
@@ -2463,7 +2445,7 @@ def plan_finalize
         then
           let o ← lift (U64.checked_add task.payment_amount task.fee_amount)
           let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
             if val > task.escrow_lamports
@@ -2472,7 +2454,7 @@ def plan_finalize
               let o1 ← lift (U64.checked_sub task.escrow_lamports val)
               let r1 ←
                 core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-              let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+              let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
               match cf1 with
               | core.ops.control_flow.ControlFlow.Continue val1 =>
                 ok (core.result.Result.Ok
@@ -2534,7 +2516,7 @@ def plan_challenge
           let multiplier ←
             lift (UScalar.cast .U8 global.challenge_bond_multiplier_bps)
           let r ← compute_challenge_bond task.escrow_lamports multiplier
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
             ok (core.result.Result.Ok
@@ -2579,7 +2561,7 @@ def check_authority_dispute_window
     let o ←
       lift (I64.checked_add created_at dispute_resolution_window_seconds)
     let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       if now > val
@@ -2621,7 +2603,7 @@ def plan_resolve_challenge
           let r ←
             check_authority_dispute_window challenge.created_at
               global.dispute_resolution_window_seconds now
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue _ =>
             if challenger_won
@@ -2650,22 +2632,19 @@ def plan_resolve_challenge
                   lift (U64.checked_add task.payment_amount task.fee_amount)
                 let r1 ←
                   core.option.Option.ok_or o CoreError.ArithmeticOverflow
-                let cf1 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+                let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                 match cf1 with
                 | core.ops.control_flow.ControlFlow.Continue val =>
                   let o1 ← lift (U64.checked_sub task.escrow_lamports val)
                   let r2 ←
                     core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-                  let cf2 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                  let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                   match cf2 with
                   | core.ops.control_flow.ControlFlow.Continue val1 =>
                     let r3 ←
                       compute_bond_slash challenge.bond_lamports
                         global.bond_slash_treasury_bps
-                    let cf3 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+                    let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
                       ok (core.result.Result.Ok
@@ -2747,7 +2726,7 @@ def plan_resolve_challenge_default
             lift (I64.checked_add challenge.created_at
               global.dispute_resolution_window_seconds)
           let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
             if now <= val
@@ -2759,8 +2738,7 @@ def plan_resolve_challenge_default
                   lift (U64.checked_add task.payment_amount task.fee_amount)
                 let r1 ←
                   core.option.Option.ok_or o1 CoreError.ArithmeticOverflow
-                let cf1 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+                let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
                 match cf1 with
                 | core.ops.control_flow.ControlFlow.Continue val1 =>
                   if val1 > task.escrow_lamports
@@ -2770,8 +2748,7 @@ def plan_resolve_challenge_default
                     let o2 ← lift (U64.checked_sub task.escrow_lamports val1)
                     let r2 ←
                       core.option.Option.ok_or o2 CoreError.ArithmeticOverflow
-                    let cf2 ←
-                      lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+                    let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                     match cf2 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
                       ok (core.result.Result.Ok
@@ -2853,7 +2830,7 @@ def plan_expire
         global.verification_timeout_seconds
     let o ← lift (I64.checked_add task.submitted_at verification_timeout)
     let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       if now <= val
@@ -2882,7 +2859,7 @@ def plan_expire
         global.verification_timeout_seconds
     let o ← lift (I64.checked_add task.submitted_at verification_timeout)
     let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       if now <= val
@@ -3057,7 +3034,7 @@ def plan_create_session
         else
           let o ← lift (I64.checked_add now duration_seconds)
           let r ← core.option.Option.ok_or o CoreError.ArithmeticOverflow
-          let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
             ok (core.result.Result.Ok

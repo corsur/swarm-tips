@@ -219,7 +219,7 @@ def plan_open_advance
       let r ←
         validate_backing_extension extender_matches_backer recipient_matches
           is_unbonding bond_lamports min_bond_lamports
-      let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue _ =>
         if advance_is_uninitialized
@@ -258,7 +258,7 @@ def plan_recoup
     let available ←
       lift (core.num.U64.saturating_sub vault_balance rent_floor)
     let r ← outstanding_lamports state
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let to_backer ← if available < val
@@ -267,28 +267,28 @@ def plan_recoup
       let o ← lift (U64.checked_sub available to_backer)
       let r1 ←
         core.option.Option.ok_or o ExtensionCreditCoreError.ArithmeticOverflow
-      let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let o1 ← lift (U64.checked_add state.recouped_lamports to_backer)
         let r2 ←
           core.option.Option.ok_or o1
             ExtensionCreditCoreError.ArithmeticOverflow
-        let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let o2 ← lift (U64.checked_sub vault_balance to_backer)
           let r3 ←
             core.option.Option.ok_or o2
               ExtensionCreditCoreError.ArithmeticOverflow
-          let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
             let o3 ← lift (U64.checked_sub val3 val1)
             let r4 ←
               core.option.Option.ok_or o3
                 ExtensionCreditCoreError.ArithmeticOverflow
-            let cf4 ← lift (core.result.Result.Insts.CoreOpsTry.branch r4)
+            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
             match cf4 with
             | core.ops.control_flow.ControlFlow.Continue val4 =>
               if val2 = state.principal_lamports
@@ -338,7 +338,7 @@ def plan_recoup
     let available ←
       lift (core.num.U64.saturating_sub vault_balance rent_floor)
     let r ← outstanding_lamports state
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let to_backer ← if available < val
@@ -347,28 +347,28 @@ def plan_recoup
       let o ← lift (U64.checked_sub available to_backer)
       let r1 ←
         core.option.Option.ok_or o ExtensionCreditCoreError.ArithmeticOverflow
-      let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let o1 ← lift (U64.checked_add state.recouped_lamports to_backer)
         let r2 ←
           core.option.Option.ok_or o1
             ExtensionCreditCoreError.ArithmeticOverflow
-        let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let o2 ← lift (U64.checked_sub vault_balance to_backer)
           let r3 ←
             core.option.Option.ok_or o2
               ExtensionCreditCoreError.ArithmeticOverflow
-          let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
             let o3 ← lift (U64.checked_sub val3 val1)
             let r4 ←
               core.option.Option.ok_or o3
                 ExtensionCreditCoreError.ArithmeticOverflow
-            let cf4 ← lift (core.result.Result.Insts.CoreOpsTry.branch r4)
+            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
             match cf4 with
             | core.ops.control_flow.ControlFlow.Continue val4 =>
               if val2 = state.principal_lamports
@@ -434,7 +434,7 @@ def plan_mark_default
       match state.status with
       | AdvanceStatusCore.Active =>
         let r ← outstanding_lamports state
-        let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
           if val = 0#u64
@@ -451,7 +451,7 @@ def plan_mark_default
             let r1 ←
               core.option.Option.ok_or o
                 ExtensionCreditCoreError.ArithmeticOverflow
-            let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val1 =>
               let o1 ←
@@ -459,23 +459,21 @@ def plan_mark_default
               let r2 ←
                 core.option.Option.ok_or o1
                   ExtensionCreditCoreError.ArithmeticOverflow
-              let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
               match cf2 with
               | core.ops.control_flow.ControlFlow.Continue val2 =>
                 let o2 ← lift (U64.checked_sub vault_balance to_backer)
                 let r3 ←
                   core.option.Option.ok_or o2
                     ExtensionCreditCoreError.ArithmeticOverflow
-                let cf3 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                 match cf3 with
                 | core.ops.control_flow.ControlFlow.Continue val3 =>
                   let o3 ← lift (U64.checked_sub val3 val1)
                   let r4 ←
                     core.option.Option.ok_or o3
                       ExtensionCreditCoreError.ArithmeticOverflow
-                  let cf4 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r4)
+                  let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                   match cf4 with
                   | core.ops.control_flow.ControlFlow.Continue val4 =>
                     ok (core.result.Result.Ok
@@ -515,7 +513,7 @@ def plan_mark_default
             residual
       | AdvanceStatusCore.Recouped =>
         let r ← outstanding_lamports state
-        let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
           if val = 0#u64
@@ -532,7 +530,7 @@ def plan_mark_default
             let r1 ←
               core.option.Option.ok_or o
                 ExtensionCreditCoreError.ArithmeticOverflow
-            let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val1 =>
               let o1 ←
@@ -540,23 +538,21 @@ def plan_mark_default
               let r2 ←
                 core.option.Option.ok_or o1
                   ExtensionCreditCoreError.ArithmeticOverflow
-              let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
               match cf2 with
               | core.ops.control_flow.ControlFlow.Continue val2 =>
                 let o2 ← lift (U64.checked_sub vault_balance to_backer)
                 let r3 ←
                   core.option.Option.ok_or o2
                     ExtensionCreditCoreError.ArithmeticOverflow
-                let cf3 ←
-                  lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                 match cf3 with
                 | core.ops.control_flow.ControlFlow.Continue val3 =>
                   let o3 ← lift (U64.checked_sub val3 val1)
                   let r4 ←
                     core.option.Option.ok_or o3
                       ExtensionCreditCoreError.ArithmeticOverflow
-                  let cf4 ←
-                    lift (core.result.Result.Insts.CoreOpsTry.branch r4)
+                  let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                   match cf4 with
                   | core.ops.control_flow.ControlFlow.Continue val4 =>
                     ok (core.result.Result.Ok
@@ -616,7 +612,7 @@ def plan_close_advance
     match state.status with
     | AdvanceStatusCore.Active =>
       let r ← outstanding_lamports state
-      let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         if val != 0#u64
@@ -639,7 +635,7 @@ def plan_close_advance
           residual
     | AdvanceStatusCore.Recouped =>
       let r ← outstanding_lamports state
-      let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         if val != 0#u64

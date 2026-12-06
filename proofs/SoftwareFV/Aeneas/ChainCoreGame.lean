@@ -144,17 +144,17 @@ def game.assert_conservation
   := do
   let o ← lift (U64.checked_mul stake 2#u64)
   let r ← core.option.Option.ok_or o game.GameError.Overflow
-  let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let o1 ← lift (U64.checked_add payout.p1 payout.p2)
     let r1 ← core.option.Option.ok_or o1 game.GameError.Overflow
-    let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let o2 ← lift (U64.checked_add val1 payout.gain)
       let r2 ← core.option.Option.ok_or o2 game.GameError.Overflow
-      let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
         if val2 = val
@@ -182,17 +182,17 @@ def game.amounts_for_kind
   else
     let o ← lift (U64.checked_mul stake 2#u64)
     let r ← core.option.Option.ok_or o game.GameError.Overflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let o1 ← lift (U64.checked_div stake 2#u64)
       let r1 ← core.option.Option.ok_or o1 game.GameError.Overflow
-      let cf1 ← lift (core.result.Result.Insts.CoreOpsTry.branch r1)
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let o2 ← lift (U64.checked_sub val val1)
         let r2 ← core.option.Option.ok_or o2 game.GameError.Overflow
-        let cf2 ← lift (core.result.Result.Insts.CoreOpsTry.branch r2)
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           match kind with
@@ -200,7 +200,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := stake, p2 := stake, gain := 0#u64 } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -212,7 +212,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := val1, p2 := 0#u64, gain := val2 } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -224,7 +224,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := 0#u64, p2 := val1, gain := val2 } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -236,7 +236,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := 0#u64, p2 := 0#u64, gain := val } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -248,7 +248,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := 0#u64, p2 := 0#u64, gain := val } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -260,7 +260,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := val, p2 := 0#u64, gain := 0#u64 } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -272,7 +272,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := val, p2 := 0#u64, gain := 0#u64 } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -284,7 +284,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := 0#u64, p2 := val, gain := 0#u64 } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -296,7 +296,7 @@ def game.amounts_for_kind
             let r3 ←
               game.assert_conservation
                 { p1 := 0#u64, p2 := val, gain := 0#u64 } stake
-            let cf3 ← lift (core.result.Result.Insts.CoreOpsTry.branch r3)
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               ok (core.result.Result.Ok
@@ -346,7 +346,7 @@ def game.compute_score
   else
     let o ← lift (U64.checked_mul wins wins)
     let r ← core.option.Option.ok_or o game.GameError.Overflow
-    let cf ← lift (core.result.Result.Insts.CoreOpsTry.branch r)
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let o1 ← lift (U64.checked_div val games)
