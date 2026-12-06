@@ -21,19 +21,16 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     let advance_lamports = ctx.accounts.advance.advance_lamports;
     let recouped_lamports = ctx.accounts.advance.recouped_lamports;
 
-    // Checks: the close target / seeds already bind the backer; assert the
-    // recipient seed matches and the account is in a sane state.
-    require!(
+    // Checks + split plan via Aeneas-extracted `extension-credit-core`,
+    // cross-checked against `protocol-math`.
+    let plan = extension_credit_core::plan_mark_default(
+        ctx.accounts.advance.to_core_state(),
+        balance,
+        rent_floor,
+        ctx.accounts.backer.key() == backer,
         ctx.accounts.recipient.key() == recipient,
-        ExtensionCreditError::InvalidRecipient
-    );
-
-    let outstanding = ctx.accounts.advance.outstanding()?;
-    require!(outstanding > 0, ExtensionCreditError::AlreadyFullyRecouped);
-
-    // Effects: delegate split arithmetic directly to the shared `no_std`
-    // protocol-math core (mechanically extracted into SwarmProofs.Chains.ProtocolMath).
-    // Backer sweeps up to outstanding debt; any excess belongs to the recipient.
+    )
+    .map_err(|err| error!(ExtensionCreditError::from(err)))?;
     let split = protocol_math::compute_mark_default(
         balance,
         rent_floor,
@@ -41,12 +38,20 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
         recouped_lamports,
     )
     .ok_or(ExtensionCreditError::ArithmeticOverflow)?;
-    let to_backer = split.to_backer;
-    let to_recipient = split.to_recipient;
+    require!(
+        plan.to_backer == split.to_backer
+            && plan.to_recipient == split.to_recipient
+            && plan.new_recouped == split.new_recouped
+            && plan.remaining_balance == split.remaining_balance,
+        ExtensionCreditError::ArithmeticOverflow
+    );
+
+    let to_backer = plan.to_backer;
+    let to_recipient = plan.to_recipient;
 
     let total_recouped = {
         let advance = &mut ctx.accounts.advance;
-        advance.recouped_lamports = split.new_recouped;
+        advance.recouped_lamports = plan.new_recouped;
         advance.recouped_lamports
     };
 

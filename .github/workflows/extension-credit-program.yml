@@ -6,6 +6,7 @@ on:
     paths:
       - 'programs/extension-credit/**'
       - 'crates/protocol-math/**'
+      - 'crates/extension-credit-core/**'
       - 'tests/extension-credit.ts'
       - 'tsconfig.json'
       - 'package.json'
@@ -15,6 +16,7 @@ on:
     paths:
       - 'programs/extension-credit/**'
       - 'crates/protocol-math/**'
+      - 'crates/extension-credit-core/**'
       - 'tests/extension-credit.ts'
       - 'tsconfig.json'
       - 'package.json'
@@ -63,6 +65,7 @@ jobs:
             program:
               - 'programs/extension-credit/**'
               - 'crates/protocol-math/**'
+              - 'crates/extension-credit-core/**'
 
   test:
     runs-on: ubuntu-latest
@@ -90,8 +93,8 @@ jobs:
           cache: 'pnpm'
 
       - run: pnpm install --frozen-lockfile
-      - run: cargo fmt -p extension-credit -- --check
-      - run: cargo clippy -p extension-credit --all-targets -- -D warnings
+      - run: cargo fmt -p extension-credit -p extension-credit-core -- --check
+      - run: cargo clippy -p extension-credit -p extension-credit-core --all-targets -- -D warnings
 
       - name: Generate throwaway keypair for local validator
         run: |
@@ -99,9 +102,12 @@ jobs:
           solana-keygen new --no-bip39-passphrase --silent -o ~/.config/solana/id.json
 
       - name: Build programs
+        # Agave v4.3.0 defaults `cargo build-sbf` to sBPF v3, which Devnet/Mainnet
+        # reject (`Detected sbpf_version required by the executable which are not enabled`).
+        # Pin `-- --arch v0` for Devnet/Mainnet sBPF compatibility.
         run: |
-          anchor build -p extension-registry
-          anchor build -p extension-credit
+          anchor build -p extension-registry -- --arch v0
+          anchor build -p extension-credit -- --arch v0
 
       - name: Start local validator
         run: |
@@ -164,7 +170,7 @@ jobs:
           chmod 600 ~/.config/solana/id.json target/deploy/extension_credit-keypair.json
 
       - name: Build program
-        run: anchor build -p extension-credit
+        run: anchor build -p extension-credit -- --arch v0
 
       - name: Extend programdata if the new build is larger
         run: bash scripts/ensure-programdata-len.sh Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh target/deploy/extension_credit.so https://api.devnet.solana.com
@@ -245,7 +251,7 @@ jobs:
           chmod 600 ~/.config/solana/id.json target/deploy/extension_credit-keypair.json
 
       - name: Build program
-        run: anchor build -p extension-credit
+        run: anchor build -p extension-credit -- --arch v0
 
       - name: Read premium mainnet RPC
         run: |

@@ -24,6 +24,7 @@ usage: cargo xtask <subcommand> [args...]
 
 Subcommands:
   extract-aeneas [--crate <name>] [--check]
+  check-core-wiring
   extract-protocol-math-lean [--check]
   check-protocol-math-wiring
   prepare-proof-promotion-audit [--package <dir>]
@@ -81,6 +82,11 @@ fn dispatch(args: &[String]) -> Result<()> {
             let root = workspace_root()?;
             let aeneas_args = parse_extract_aeneas_args(rest)?;
             extract_aeneas::run_extract_aeneas(&root, &aeneas_args)
+        }
+        "check-core-wiring" => {
+            ensure!(rest.is_empty(), "{USAGE}");
+            let root = workspace_root()?;
+            extract_aeneas::run_check_core_wiring(&root)
         }
         "extract-protocol-math-lean" => {
             let root = workspace_root()?;

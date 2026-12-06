@@ -11,11 +11,13 @@ pub fn close_advance(ctx: Context<CloseAdvance>) -> Result<()> {
     let balance = advance_ai.lamports();
 
     // Checks: fully recouped, and the vault holds nothing but rent.
-    require!(
-        ctx.accounts.advance.outstanding()? == 0,
-        ExtensionCreditError::NotFullyRecouped
-    );
-    require!(balance <= rent_floor, ExtensionCreditError::VaultNotDrained);
+    let _plan = extension_credit_core::plan_close_advance(
+        ctx.accounts.advance.to_core_state(),
+        balance,
+        rent_floor,
+        ctx.accounts.backer.key() == ctx.accounts.advance.backer,
+    )
+    .map_err(|err| error!(ExtensionCreditError::from(err)))?;
 
     emit!(AdvanceClosed {
         backer: ctx.accounts.advance.backer,

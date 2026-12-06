@@ -1,9 +1,9 @@
 use anchor_lang::prelude::*;
 use anchor_lang::system_program;
+pub use extension_credit_core::{plan_open_advance_flows, OpenAdvanceFlows};
 use extension_registry::constants::MIN_BOND_LAMPORTS;
 use extension_registry::state::Extension;
 
-use crate::constants::MIN_ADVANCE_LAMPORTS;
 use crate::errors::ExtensionCreditError;
 use crate::events::AdvanceOpened;
 use crate::state::Advance;
@@ -14,19 +14,14 @@ pub fn validate_backing_extension(
     backer: &Pubkey,
     recipient: &Pubkey,
 ) -> Result<()> {
-    require!(
-        extension.extender == *backer && extension.recipient == *recipient,
-        ExtensionCreditError::MissingActiveExtension
-    );
-    require!(
-        !extension.is_unbonding(),
-        ExtensionCreditError::ExtensionUnbonding
-    );
-    require!(
-        extension.bond_lamports >= MIN_BOND_LAMPORTS,
-        ExtensionCreditError::InsufficientExtensionBond
-    );
-    Ok(())
+    extension_credit_core::validate_backing_extension(
+        extension.extender == *backer,
+        extension.recipient == *recipient,
+        extension.is_unbonding(),
+        extension.bond_lamports,
+        MIN_BOND_LAMPORTS,
+    )
+    .map_err(|err| error!(ExtensionCreditError::from(err)))
 }
 
 /// Validates that the canonical `Advance` PDA is currently uninitialized / closed
@@ -38,30 +33,6 @@ pub fn validate_uninitialized_advance(advance_ai: &AccountInfo) -> Result<()> {
         ExtensionCreditError::AdvanceAlreadyActive
     );
     Ok(())
-}
-
-/// Planned lamport flows for `open_advance` (P1-03):
-/// - `recipient` ALWAYS receives 100% of `pre_existing` late payouts + `advance_lamports`
-/// - `backer` ALWAYS pays 100% of `rent_floor` + `advance_lamports` (never subsidized by
-///   pre-existing lamports sitting on a closed PDA)
-/// - `advance` PDA ends with exact balance `rent_floor`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct OpenAdvanceFlows {
-    pub pre_existing_to_recipient: u64,
-    pub backer_to_recipient: u64,
-    pub backer_to_advance_rent: u64,
-}
-
-pub fn plan_open_advance_flows(
-    pre_existing: u64,
-    advance_lamports: u64,
-    rent_floor: u64,
-) -> OpenAdvanceFlows {
-    OpenAdvanceFlows {
-        pre_existing_to_recipient: pre_existing,
-        backer_to_recipient: advance_lamports,
-        backer_to_advance_rent: rent_floor,
-    }
 }
 
 /// Backer fronts working capital to the recipient and opens the advance (which
@@ -80,21 +51,24 @@ pub fn open_advance(ctx: Context<OpenAdvance>, advance_lamports: u64) -> Result<
     let backer_key = ctx.accounts.backer.key();
     let recipient_key = ctx.accounts.recipient.key();
     let advance_ai = ctx.accounts.advance.to_account_info();
-
-    // Checks
-    require!(
-        advance_lamports >= MIN_ADVANCE_LAMPORTS,
-        ExtensionCreditError::AdvanceTooLow
-    );
-    require!(
-        backer_key != recipient_key,
-        ExtensionCreditError::SelfAdvance
-    );
-    validate_backing_extension(&ctx.accounts.extension, &backer_key, &recipient_key)?;
-    validate_uninitialized_advance(&advance_ai)?;
-
     let rent_floor = Rent::get()?.minimum_balance(Advance::SPACE);
-    let flows = plan_open_advance_flows(advance_ai.lamports(), advance_lamports, rent_floor);
+
+    // Checks + pure state/flow plan via `extension-credit-core`
+    let plan = extension_credit_core::plan_open_advance(
+        advance_lamports,
+        advance_ai.lamports(),
+        rent_floor,
+        backer_key == recipient_key,
+        advance_ai.owner == &system_program::ID && advance_ai.data_is_empty(),
+        ctx.accounts.extension.extender == backer_key,
+        ctx.accounts.extension.recipient == recipient_key,
+        ctx.accounts.extension.is_unbonding(),
+        ctx.accounts.extension.bond_lamports,
+        MIN_BOND_LAMPORTS,
+        now,
+    )
+    .map_err(|err| error!(ExtensionCreditError::from(err)))?;
+    let flows = plan.flows;
 
     let bump = ctx.bumps.advance;
     let signer_seeds: &[&[&[u8]]] = &[&[
@@ -160,9 +134,9 @@ pub fn open_advance(ctx: Context<OpenAdvance>, advance_lamports: u64) -> Result<
     let state = Advance {
         backer: backer_key,
         recipient: recipient_key,
-        advance_lamports,
-        recouped_lamports: 0,
-        created_at: now,
+        advance_lamports: plan.next_state.principal_lamports,
+        recouped_lamports: plan.next_state.recouped_lamports,
+        created_at: plan.next_state.opened_at,
         bump,
         _reserved: [0u8; 16],
     };
@@ -172,8 +146,8 @@ pub fn open_advance(ctx: Context<OpenAdvance>, advance_lamports: u64) -> Result<
     emit!(AdvanceOpened {
         backer: backer_key,
         recipient: recipient_key,
-        advance_lamports,
-        created_at: now,
+        advance_lamports: plan.next_state.principal_lamports,
+        created_at: plan.next_state.opened_at,
     });
     Ok(())
 }

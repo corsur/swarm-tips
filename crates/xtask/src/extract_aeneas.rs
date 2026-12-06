@@ -1,12 +1,15 @@
 //! Deterministic Charon + Aeneas Rust MIR -> Lean 4 extractor (`cargo xtask extract-aeneas`).
 //!
-//! Translates pinned Rust verification targets (`crates/protocol-math`, `crates/chain-core`)
+//! Translates pinned Rust verification targets (`crates/protocol-math`, `crates/chain-core`,
+//! `crates/shillbot-core`, `crates/extension-credit-core`, `crates/xchain-core`)
 //! through Charon (Rust MIR -> LLBC) and Aeneas (LLBC -> pure Lean 4) into checked-in
 //! modules under `proofs/SoftwareFV/Aeneas/*.lean`, enforcing:
 //! - exact pinned upstream Aeneas/Charon revisions and SHA-256-verified release archives,
 //! - machine-independent path normalization for bit-for-bit macOS <-> Linux CI parity,
 //! - a hard zero-trust-bypass security gate rejecting any `axiom`, `sorry`, `unsafe`,
-//!   `opaque`, `@[extern`, `native_decide`, or leaked absolute host path.
+//!   `opaque`, `@[extern`, `native_decide`, or leaked absolute host path,
+//! - a hard core-wiring gate (`cargo xtask check-core-wiring`) verifying live Solana
+//!   Anchor programs delegate directly to the extracted core crates.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -59,6 +62,14 @@ pub struct ExtractTarget {
     pub include: &'static [&'static str],
 }
 
+const CORE_RESULT_OPTION_INCLUDES: &[&str] = &[
+    "core::option::{core::ops::try_trait::Try<_>}::_",
+    "core::option::{core::ops::try_trait::FromResidual<_, _>}::_",
+    "core::result::{core::ops::try_trait::Try<_>}::_",
+    "core::result::{core::ops::try_trait::FromResidual<_, _>}::_",
+    "core::option::{core::option::Option<_>}::ok_or",
+];
+
 pub const EXTRACT_TARGETS: &[ExtractTarget] = &[
     ExtractTarget {
         crate_name: "protocol-math",
@@ -93,13 +104,129 @@ pub const EXTRACT_TARGETS: &[ExtractTarget] = &[
             "chain_core::game::outcome_to_wins",
             "chain_core::game::compute_score",
         ],
-        include: &[
-            "core::option::{core::ops::try_trait::Try<_>}::_",
-            "core::option::{core::ops::try_trait::FromResidual<_, _>}::_",
-            "core::result::{core::ops::try_trait::Try<_>}::_",
-            "core::result::{core::ops::try_trait::FromResidual<_, _>}::_",
-            "core::option::{core::option::Option<_>}::ok_or",
+        include: CORE_RESULT_OPTION_INCLUDES,
+    },
+    ExtractTarget {
+        crate_name: "shillbot-core",
+        llbc_stem: "shillbot_core",
+        generated_lean_filename: "ShillbotCore.lean",
+        rust_source_rel: "crates/shillbot-core/src/lib.rs",
+        output_lean_rel: "proofs/SoftwareFV/Aeneas/ShillbotCore.lean",
+        start_from: &[
+            "shillbot_core::mul_div_u64",
+            "shillbot_core::platform_bit_mask",
+            "shillbot_core::compute_payout",
+            "shillbot_core::compute_challenge_bond",
+            "shillbot_core::compute_bond_slash",
+            "shillbot_core::required_claim_bundle_mode",
+            "shillbot_core::validate_strike_cooldown",
+            "shillbot_core::validate_update_params",
+            "shillbot_core::validate_platform_and_kind",
+            "shillbot_core::validate_timing_overrides",
+            "shillbot_core::plan_rate_limit",
+            "shillbot_core::validate_create_task_inputs",
+            "shillbot_core::plan_create_task",
+            "shillbot_core::plan_claim",
+            "shillbot_core::plan_claim_session",
+            "shillbot_core::plan_set_payout_to",
+            "shillbot_core::can_fallback_on_closed_payout_vault",
+            "shillbot_core::plan_submit",
+            "shillbot_core::validate_submit_session",
+            "shillbot_core::plan_submit_session",
+            "shillbot_core::plan_approve",
+            "shillbot_core::should_reopen_on_zero_score",
+            "shillbot_core::reopen_task_state",
+            "shillbot_core::plan_verify_oracle",
+            "shillbot_core::plan_verify_attested",
+            "shillbot_core::plan_atomic_m2_verify",
+            "shillbot_core::apply_agent_completion_stats",
+            "shillbot_core::plan_finalize",
+            "shillbot_core::plan_challenge",
+            "shillbot_core::plan_resolve_challenge",
+            "shillbot_core::plan_resolve_challenge_default",
+            "shillbot_core::plan_expire",
+            "shillbot_core::is_emergency_returnable_status",
+            "shillbot_core::plan_emergency_return",
+            "shillbot_core::plan_close_agent_state",
+            "shillbot_core::plan_create_session",
         ],
+        include: CORE_RESULT_OPTION_INCLUDES,
+    },
+    ExtractTarget {
+        crate_name: "extension-credit-core",
+        llbc_stem: "extension_credit_core",
+        generated_lean_filename: "ExtensionCreditCore.lean",
+        rust_source_rel: "crates/extension-credit-core/src/lib.rs",
+        output_lean_rel: "proofs/SoftwareFV/Aeneas/ExtensionCreditCore.lean",
+        start_from: &[
+            "extension_credit_core::advance_state_from_live",
+            "extension_credit_core::outstanding_lamports",
+            "extension_credit_core::validate_backing_extension",
+            "extension_credit_core::plan_open_advance_flows",
+            "extension_credit_core::plan_open_advance",
+            "extension_credit_core::plan_recoup",
+            "extension_credit_core::plan_mark_default",
+            "extension_credit_core::plan_close_advance",
+            "extension_credit_core::plan_sweep_closed_advance",
+        ],
+        include: CORE_RESULT_OPTION_INCLUDES,
+    },
+    ExtractTarget {
+        crate_name: "xchain-core",
+        llbc_stem: "xchain_core",
+        generated_lean_filename: "XchainCore.lean",
+        rust_source_rel: "crates/xchain-core/src/lib.rs",
+        output_lean_rel: "proofs/SoftwareFV/Aeneas/XchainCore.lean",
+        start_from: &[
+            "xchain_core::pack_initial_flags",
+            "xchain_core::flag_is_p1",
+            "xchain_core::flag_claim_extended",
+            "xchain_core::set_claim_extended_flag",
+            "xchain_core::flag_is_late_mirror_claim",
+            "xchain_core::set_late_mirror_claim_flag",
+            "xchain_core::outcome_from_u8",
+            "xchain_core::outcome_to_u8",
+            "xchain_core::is_timeout_outcome",
+            "xchain_core::is_xleg_win_all",
+            "xchain_core::is_xleg_lose_all",
+            "xchain_core::outcome_local_won",
+            "xchain_core::derive_terminal_outcome",
+            "xchain_core::derive_claim_outcome",
+            "xchain_core::cap_late_mirror_outcome",
+            "xchain_core::equivocation_outcome",
+            "xchain_core::mul_div_u64",
+            "xchain_core::checked_tranche_u64",
+            "xchain_core::check_quote_freshness",
+            "xchain_core::compute_xleg_payoff",
+            "xchain_core::route_xleg_prize_for_tournament",
+            "xchain_core::claim_window_end",
+            "xchain_core::compute_refund_timeout_opens_at",
+            "xchain_core::maybe_extend_claim_window",
+            "xchain_core::can_lock_xtranche",
+            "xchain_core::can_settle_xmatch",
+            "xchain_core::can_close_xmatch",
+            "xchain_core::can_submit_counter_equivocation",
+            "xchain_core::can_prove_local_equivocation",
+            "xchain_core::validate_terminal_outcome",
+            "xchain_core::validate_open_claim_step",
+            "xchain_core::validate_open_xclaim_window",
+            "xchain_core::validate_supersede_window",
+            "xchain_core::validate_supersede_step",
+            "xchain_core::plan_initialize_xpool",
+            "xchain_core::plan_pool_deposit",
+            "xchain_core::plan_pool_withdraw",
+            "xchain_core::plan_create_xmatch",
+            "xchain_core::plan_daily_tranche_rollover",
+            "xchain_core::plan_lock_tranche",
+            "xchain_core::plan_open_xclaim",
+            "xchain_core::plan_supersede_xclaim",
+            "xchain_core::plan_counter_equivocation",
+            "xchain_core::plan_local_equivocation",
+            "xchain_core::plan_settle_xmatch",
+            "xchain_core::plan_settle_xclaim",
+            "xchain_core::plan_refund_xmatch",
+        ],
+        include: CORE_RESULT_OPTION_INCLUDES,
     },
 ];
 
@@ -741,6 +868,214 @@ pub fn run_extract_aeneas(repo_root: &Path, args: &ExtractAeneasArgs) -> Result<
     Ok(())
 }
 
+const REQUIRED_CORE_MANIFESTS: &[(&str, &str)] = &[
+    ("programs/shillbot/Cargo.toml", "shillbot-core"),
+    (
+        "programs/extension-credit/Cargo.toml",
+        "extension-credit-core",
+    ),
+    ("programs/coordination-game/Cargo.toml", "xchain-core"),
+];
+
+const REQUIRED_CORE_CALLSITES: &[(&str, &str)] = &[
+    // shillbot -> shillbot-core
+    (
+        "programs/shillbot/src/scoring.rs",
+        "shillbot_core::compute_payout(",
+    ),
+    (
+        "programs/shillbot/src/scoring.rs",
+        "shillbot_core::compute_challenge_bond(",
+    ),
+    (
+        "programs/shillbot/src/instructions/approve_task.rs",
+        "shillbot_core::plan_approve(",
+    ),
+    (
+        "programs/shillbot/src/instructions/challenge_task.rs",
+        "shillbot_core::plan_challenge(",
+    ),
+    (
+        "programs/shillbot/src/instructions/claim_task.rs",
+        "shillbot_core::plan_claim(",
+    ),
+    (
+        "programs/shillbot/src/instructions/claim_task_session.rs",
+        "shillbot_core::plan_claim_session(",
+    ),
+    (
+        "programs/shillbot/src/instructions/close_agent_state.rs",
+        "shillbot_core::plan_close_agent_state(",
+    ),
+    (
+        "programs/shillbot/src/instructions/create_session.rs",
+        "shillbot_core::plan_create_session(",
+    ),
+    (
+        "programs/shillbot/src/instructions/create_task.rs",
+        "shillbot_core::plan_create_task(",
+    ),
+    (
+        "programs/shillbot/src/instructions/emergency_return.rs",
+        "shillbot_core::plan_emergency_return(",
+    ),
+    (
+        "programs/shillbot/src/instructions/expire_task.rs",
+        "shillbot_core::plan_expire(",
+    ),
+    (
+        "programs/shillbot/src/instructions/finalize_task.rs",
+        "shillbot_core::plan_finalize(",
+    ),
+    (
+        "programs/shillbot/src/instructions/resolve_challenge.rs",
+        "shillbot_core::plan_resolve_challenge(",
+    ),
+    (
+        "programs/shillbot/src/instructions/resolve_challenge_default.rs",
+        "shillbot_core::plan_resolve_challenge_default(",
+    ),
+    (
+        "programs/shillbot/src/instructions/set_payout_to.rs",
+        "shillbot_core::plan_set_payout_to(",
+    ),
+    (
+        "programs/shillbot/src/instructions/submit_work.rs",
+        "shillbot_core::plan_submit(",
+    ),
+    (
+        "programs/shillbot/src/instructions/submit_work_session.rs",
+        "shillbot_core::plan_submit_session(",
+    ),
+    (
+        "programs/shillbot/src/instructions/update_params.rs",
+        "shillbot_core::validate_update_params(",
+    ),
+    (
+        "programs/shillbot/src/instructions/verify_task.rs",
+        "shillbot_core::plan_verify_oracle(",
+    ),
+    (
+        "programs/shillbot/src/instructions/verify_task_attested.rs",
+        "shillbot_core::plan_verify_attested(",
+    ),
+    // extension-credit -> extension-credit-core
+    (
+        "programs/extension-credit/src/instructions/open_advance.rs",
+        "extension_credit_core::plan_open_advance(",
+    ),
+    (
+        "programs/extension-credit/src/instructions/route_and_recoup.rs",
+        "extension_credit_core::plan_recoup(",
+    ),
+    (
+        "programs/extension-credit/src/instructions/mark_default.rs",
+        "extension_credit_core::plan_mark_default(",
+    ),
+    (
+        "programs/extension-credit/src/instructions/close_advance.rs",
+        "extension_credit_core::plan_close_advance(",
+    ),
+    (
+        "programs/extension-credit/src/instructions/sweep_closed_advance.rs",
+        "extension_credit_core::plan_sweep_closed_advance(",
+    ),
+    // coordination-game -> xchain-core
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_initialize_xpool(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_pool_deposit(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_pool_withdraw(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_create_xmatch(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_lock_tranche(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_open_xclaim(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_supersede_xclaim(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_counter_equivocation(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_local_equivocation(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_settle_xmatch(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_settle_xclaim(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_refund_xmatch(",
+    ),
+    (
+        "programs/coordination-game/src/cert.rs",
+        "xchain_core::derive_claim_outcome(",
+    ),
+    (
+        "programs/coordination-game/src/payoff.rs",
+        "xchain_core::is_xleg_win_all(",
+    ),
+    (
+        "programs/coordination-game/src/payoff.rs",
+        "xchain_core::is_xleg_lose_all(",
+    ),
+];
+
+/// Verifies that all three live Solana Anchor programs (`shillbot`,
+/// `extension-credit`, `coordination-game`) depend on their Aeneas-extracted
+/// pure-Rust core crates (`shillbot-core`, `extension-credit-core`, `xchain-core`)
+/// and invoke them directly across their instruction handlers (zero shadow-crate drift).
+pub fn run_check_core_wiring(repo_root: &Path) -> Result<()> {
+    for (rel_path, needle) in REQUIRED_CORE_MANIFESTS {
+        let path = repo_root.join(rel_path);
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        ensure!(
+            content.contains(needle),
+            "{rel_path} must depend on `{needle}` (no shadow-crate drift)"
+        );
+    }
+
+    for (rel_path, callsite) in REQUIRED_CORE_CALLSITES {
+        let path = repo_root.join(rel_path);
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        ensure!(
+            content.contains(callsite),
+            "{rel_path} must delegate directly to `{callsite}`"
+        );
+    }
+
+    println!(
+        "OK: shillbot (-> shillbot-core), extension-credit (-> extension-credit-core), and coordination-game (-> xchain-core) are wired cleanly across {} manifests and {} callsites",
+        REQUIRED_CORE_MANIFESTS.len(),
+        REQUIRED_CORE_CALLSITES.len()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,25 +1168,109 @@ end protocol_math
     #[test]
     fn select_targets_filters_by_crate_and_rejects_unknown() {
         let all = select_targets(None).unwrap();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 5);
         assert_eq!(all[0].crate_name, "protocol-math");
         assert_eq!(all[1].crate_name, "chain-core");
+        assert_eq!(all[2].crate_name, "shillbot-core");
+        assert_eq!(all[3].crate_name, "extension-credit-core");
+        assert_eq!(all[4].crate_name, "xchain-core");
 
-        let pm = select_targets(Some("protocol-math")).unwrap();
-        assert_eq!(pm.len(), 1);
-        assert_eq!(
-            pm[0].output_lean_rel,
-            "proofs/SoftwareFV/Aeneas/ProtocolMath.lean"
-        );
+        assert_eq!(all[0].start_from.len(), 7);
+        assert_eq!(all[1].start_from.len(), 5);
+        assert_eq!(all[2].start_from.len(), 36);
+        assert_eq!(all[3].start_from.len(), 9);
+        assert_eq!(all[4].start_from.len(), 47);
 
-        let cc = select_targets(Some("chain-core")).unwrap();
-        assert_eq!(cc.len(), 1);
-        assert_eq!(
-            cc[0].output_lean_rel,
-            "proofs/SoftwareFV/Aeneas/ChainCoreGame.lean"
-        );
+        let expected = [
+            (
+                "protocol-math",
+                "proofs/SoftwareFV/Aeneas/ProtocolMath.lean",
+            ),
+            ("chain-core", "proofs/SoftwareFV/Aeneas/ChainCoreGame.lean"),
+            (
+                "shillbot-core",
+                "proofs/SoftwareFV/Aeneas/ShillbotCore.lean",
+            ),
+            (
+                "extension-credit-core",
+                "proofs/SoftwareFV/Aeneas/ExtensionCreditCore.lean",
+            ),
+            ("xchain-core", "proofs/SoftwareFV/Aeneas/XchainCore.lean"),
+        ];
+        for (crate_name, lean_rel) in expected {
+            let selected = select_targets(Some(crate_name)).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].output_lean_rel, lean_rel);
+        }
 
         assert!(select_targets(Some("nonexistent-crate")).is_err());
+    }
+
+    #[test]
+    fn check_core_wiring_passes_on_workspace_and_rejects_missing_manifest_or_callsite() {
+        let root = workspace_root();
+        run_check_core_wiring(&root).unwrap();
+
+        // Build a synthetic workspace tree containing all required manifests and callsites.
+        let tmp = ScopedTempDir::create("xtask-core-wiring-test").unwrap();
+        for (rel_path, _) in REQUIRED_CORE_MANIFESTS
+            .iter()
+            .chain(REQUIRED_CORE_CALLSITES.iter())
+        {
+            let dst = tmp.path.join(rel_path);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            if !dst.exists() {
+                fs::copy(root.join(rel_path), &dst).unwrap();
+            }
+        }
+        run_check_core_wiring(&tmp.path).unwrap();
+
+        // Dropping a core crate from a program manifest MUST fail.
+        let shillbot_manifest = tmp.path.join("programs/shillbot/Cargo.toml");
+        let orig_manifest = fs::read_to_string(&shillbot_manifest).unwrap();
+        fs::write(
+            &shillbot_manifest,
+            orig_manifest.replace("shillbot-core", "shadow-core"),
+        )
+        .unwrap();
+        let err = run_check_core_wiring(&tmp.path).unwrap_err().to_string();
+        assert!(err.contains("shillbot-core"), "unexpected error: {err}");
+        fs::write(&shillbot_manifest, orig_manifest).unwrap();
+
+        // Dropping a core callsite from an instruction handler MUST fail.
+        let xchain_ix = tmp
+            .path
+            .join("programs/coordination-game/src/instructions/xchain.rs");
+        let orig_xchain = fs::read_to_string(&xchain_ix).unwrap();
+        fs::write(
+            &xchain_ix,
+            orig_xchain.replace("xchain_core::plan_settle_xmatch(", "local_settle_xmatch("),
+        )
+        .unwrap();
+        let err = run_check_core_wiring(&tmp.path).unwrap_err().to_string();
+        assert!(
+            err.contains("xchain_core::plan_settle_xmatch("),
+            "unexpected error: {err}"
+        );
+        fs::write(&xchain_ix, orig_xchain).unwrap();
+
+        // Dropping an extension-credit callsite MUST also fail.
+        let recoup_ix = tmp
+            .path
+            .join("programs/extension-credit/src/instructions/route_and_recoup.rs");
+        let orig_recoup = fs::read_to_string(&recoup_ix).unwrap();
+        fs::write(
+            &recoup_ix,
+            orig_recoup.replace("extension_credit_core::plan_recoup(", "local_recoup("),
+        )
+        .unwrap();
+        let err = run_check_core_wiring(&tmp.path).unwrap_err().to_string();
+        assert!(
+            err.contains("extension_credit_core::plan_recoup("),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

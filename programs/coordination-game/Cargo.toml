@@ -35,6 +35,7 @@ solana-secp256k1-recover = "2"
 # the EVM CertLib. Default features only (no host keccak pulled into BPF).
 chain-core = { path = "../../crates/chain-core" }
 protocol-math = { path = "../../crates/protocol-math" }
+xchain-core = { path = "../../crates/xchain-core" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

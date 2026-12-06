@@ -10,11 +10,12 @@ use crate::events::ClosedAdvanceSwept;
 /// can be swept directly to `recipient` using PDA signer seeds.
 pub fn sweep_closed_advance(ctx: Context<SweepClosedAdvance>) -> Result<()> {
     let vault_ai = ctx.accounts.advance_pda.to_account_info();
-    require!(
+    let plan = extension_credit_core::plan_sweep_closed_advance(
         vault_ai.owner == &system_program::ID && vault_ai.data_is_empty(),
-        ExtensionCreditError::InvalidLamportSource
-    );
-    let amount = vault_ai.lamports();
+        vault_ai.lamports(),
+    )
+    .map_err(|err| error!(ExtensionCreditError::from(err)))?;
+    let amount = plan.to_recipient;
     if amount == 0 {
         return Ok(());
     }

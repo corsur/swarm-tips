@@ -46,6 +46,15 @@ impl ClientState {
         + 8   // total_tasks_created
         + 32  // _reserved
         + 1; // bump
+
+    pub fn to_core_rate_state(&self) -> shillbot_core::CoreClientRateState {
+        shillbot_core::CoreClientRateState {
+            is_initialized: self.client != Pubkey::default(),
+            window_start_ts: self.window_start_ts,
+            tasks_in_window: self.tasks_in_window,
+            total_tasks_created: self.total_tasks_created,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -17,41 +17,49 @@ use crate::state::{AgentState, GlobalState, SessionDelegate, Task, TaskState};
 pub fn claim_task_session(ctx: Context<ClaimTaskSession>) -> Result<()> {
     let clock = Clock::get()?;
     let agent_key = ctx.accounts.session_delegate.agent;
-    // Checks
-    validate_claim_session_inputs(
-        &ctx.accounts.global_state,
-        &ctx.accounts.session_delegate,
-        &ctx.accounts.task,
-        &ctx.accounts.agent_state,
+    // Checks via `shillbot-core` (session + state + timing + limits + strike)
+    let plan = shillbot_core::plan_claim_session(
+        ctx.accounts.task.to_core_state(),
+        ctx.accounts.agent_state.to_core_state(),
+        ctx.accounts.session_delegate.to_core_state(),
+        ctx.accounts.global_state.to_core_params(),
         clock.unix_timestamp,
-    )?;
-    if ctx.accounts.task.verification_kind == 1 && ctx.accounts.task.requires_approval == 0 {
-        enforce_atomic_session_verified_bundle(
-            ctx.program_id,
-            &ctx.accounts.task.key(),
-            &ctx.accounts.session_delegate.key(),
-            &ctx.accounts.delegate.key(),
-            &ctx.accounts.global_state.oracle_authority,
-            ctx.remaining_accounts,
-        )?;
-    } else if ctx.accounts.task.platform == shared::PlatformType::OnChainAction.discriminant()
-        || ctx.accounts.task.platform == shared::PlatformType::LeanProof.discriminant()
-    {
-        enforce_atomic_session_submit_bundle(
-            ctx.program_id,
-            &ctx.accounts.task.key(),
-            &ctx.accounts.session_delegate.key(),
-            &ctx.accounts.delegate.key(),
-            ctx.remaining_accounts,
-        )?;
+        true,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
+    match plan.bundle_mode {
+        shillbot_core::ClaimBundleMode::AtomicVerifiedM2 => {
+            enforce_atomic_session_verified_bundle(
+                ctx.program_id,
+                &ctx.accounts.task.key(),
+                &ctx.accounts.session_delegate.key(),
+                &ctx.accounts.delegate.key(),
+                &ctx.accounts.global_state.oracle_authority,
+                ctx.remaining_accounts,
+            )?;
+        }
+        shillbot_core::ClaimBundleMode::AtomicSubmitM1 => {
+            enforce_atomic_session_submit_bundle(
+                ctx.program_id,
+                &ctx.accounts.task.key(),
+                &ctx.accounts.session_delegate.key(),
+                &ctx.accounts.delegate.key(),
+                ctx.remaining_accounts,
+            )?;
+        }
+        shillbot_core::ClaimBundleMode::Standalone => {}
     }
-    // Effects
-    commit_claim_state(
-        &mut ctx.accounts.agent_state,
-        &mut ctx.accounts.task,
-        agent_key,
-        ctx.bumps.agent_state,
-    )?;
+    // Effects: commit `shillbot-core` `ClaimPlan` to accounts.
+    let agent_state = &mut ctx.accounts.agent_state;
+    if agent_state.agent == Pubkey::default() {
+        agent_state.agent = agent_key;
+        agent_state.bump = ctx.bumps.agent_state;
+    }
+    agent_state.claimed_count = plan.next_agent.claimed_count;
+    agent_state.total_tasks_claimed = plan.next_agent.total_tasks_claimed;
+    let task = &mut ctx.accounts.task;
+    task.agent = agent_key;
+    task.state = TaskState::from_core(plan.next_task.status)?;
     // Interactions: none
     emit!(TaskClaimed {
         task_id: ctx.accounts.task.task_id,
@@ -171,50 +179,11 @@ pub(crate) fn is_matching_submit_work_session(
         && ix.accounts[4].is_signer
 }
 
-/// Pure check phase. Protocol-paused, session-bitmask-has-claim,
-/// session-not-expired, task-Open, claim-buffer satisfied,
-/// concurrent-claim-limit not exceeded.
-fn validate_claim_session_inputs(
-    global: &GlobalState,
-    session: &SessionDelegate,
-    task: &Task,
-    agent_state: &AgentState,
-    now: i64,
-) -> Result<()> {
-    require!(!global.paused, ShillbotError::ProtocolPaused);
-    require!(
-        session.allowed_instructions & SessionDelegate::CLAIM_TASK_BIT != 0,
-        ShillbotError::InvalidSessionDelegate
-    );
-    if session.expires_at > 0 {
-        require!(now < session.expires_at, ShillbotError::SessionExpired);
-    }
-    require!(
-        task.state == TaskState::Open,
-        ShillbotError::InvalidTaskState
-    );
-    // The kind-1 self-claim guard was removed here too (see claim_task.rs for
-    // the rationale) — it protected nothing real and a two-wallet split bypassed
-    // it. Kept the delegated and direct claim paths consistent.
-    let earliest_claim_deadline = now
-        .checked_add(task.claim_buffer)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    require!(
-        earliest_claim_deadline < task.deadline,
-        ShillbotError::ClaimBufferInsufficient
-    );
-    require!(
-        agent_state.claimed_count < global.max_concurrent_claims,
-        ShillbotError::MaxConcurrentClaimsExceeded
-    );
-    crate::instructions::claim_task::validate_strike_cooldown(agent_state, now)?;
-    Ok(())
-}
-
 /// Pure effect phase. Initialize the AgentState slots on first claim,
 /// increment claimed_count AND total_tasks_claimed, transition task → Claimed.
 /// Both counters must move exactly as they do in `claim_task`: the two paths
 /// differ only in who signs, never in what they record.
+#[cfg(test)]
 fn commit_claim_state(
     agent_state: &mut AgentState,
     task: &mut Task,

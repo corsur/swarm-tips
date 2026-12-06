@@ -2,7 +2,7 @@ use anchor_lang::prelude::*;
 
 use crate::errors::ShillbotError;
 use crate::events::PayoutRouteSet;
-use crate::state::{Task, TaskState};
+use crate::state::Task;
 
 /// The task's agent sets a payment-routing override (C2 — extension-credit).
 /// `finalize_task` (and `resolve_challenge`) will then pay `payout_to` (e.g. a
@@ -22,28 +22,15 @@ pub fn set_payout_to(ctx: Context<SetPayoutTo>, payout_to: Pubkey) -> Result<()>
     let task = &ctx.accounts.task;
     let task_key = task.key();
 
-    // Checks: caller is the task's agent.
-    require!(
+    // Pure caller + state + one-shot lock + pubkey gate via `shillbot-core`.
+    let pubkey_valid = validate_payout_target_pubkey(&payout_to, &task_key, &task.client).is_ok();
+    let _precheck = shillbot_core::plan_set_payout_to(
+        task.to_core_state(),
         ctx.accounts.agent.key() == task.agent,
-        ShillbotError::NotTaskAgent
-    );
-    // State gate: pre-verification only (route locked before payout is known).
-    require!(
-        matches!(
-            task.state,
-            TaskState::Claimed | TaskState::Submitted | TaskState::Approved
-        ),
-        ShillbotError::InvalidTaskState
-    );
-    // One-shot lock: a route, once set, is immutable.
-    require!(
-        task.payout_to == Pubkey::default(),
-        ShillbotError::PayoutRouteLocked
-    );
-    // Reject footgun / fund-trap targets: the zero pubkey (a no-op that would
-    // also defeat the lock), the task PDA itself (self-pay, swept to the client
-    // on close), the client, programs, and sysvars.
-    validate_payout_target_pubkey(&payout_to, &task_key, &task.client)?;
+        pubkey_valid,
+        crate::state::PAYOUT_ROUTE_UNSET_OR_LEGACY,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
 
     // When the caller also passes the `payout_to` AccountInfo as `remaining_accounts[0]`,
     // validate its owner and data layout immediately so invalid non-system targets
@@ -63,13 +50,20 @@ pub fn set_payout_to(ctx: Context<SetPayoutTo>, payout_to: Pubkey) -> Result<()>
     } else {
         classify_payout_route_kind_without_account(&payout_to)
     };
+    let next_task = shillbot_core::plan_set_payout_to(
+        task.to_core_state(),
+        ctx.accounts.agent.key() == task.agent,
+        true,
+        route_kind,
+    )
+    .map_err(|err| error!(ShillbotError::from(err)))?;
 
     // Effects
     let task_id = task.task_id;
     let agent = task.agent;
     let task = &mut ctx.accounts.task;
     task.payout_to = payout_to;
-    task.payout_route_kind = route_kind;
+    task.payout_route_kind = next_task.payout_route_kind;
 
     emit!(PayoutRouteSet {
         task_id,

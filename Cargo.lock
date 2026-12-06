@@ -1427,6 +1427,7 @@ dependencies = [
  "solana-keccak-hasher",
  "solana-secp256k1-recover",
  "solana-sha256-hasher",
+ "xchain-core",
 ]
 
 [[package]]
@@ -1993,9 +1994,14 @@ name = "extension-credit"
 version = "0.1.0"
 dependencies = [
  "anchor-lang",
+ "extension-credit-core",
  "extension-registry",
  "protocol-math",
 ]
+
+[[package]]
+name = "extension-credit-core"
+version = "0.1.0"
 
 [[package]]
 name = "extension-registry"
@@ -4845,6 +4851,7 @@ dependencies = [
  "protocol-math",
  "serde_json",
  "shared",
+ "shillbot-core",
  "solana-define-syscall",
  "solana-sha256-hasher",
 ]
@@ -4865,6 +4872,10 @@ dependencies = [
  "solana-system-interface",
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "shillbot-core"
+version = "0.1.0"
 
 [[package]]
 name = "shlex"
@@ -7942,6 +7953,10 @@ checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
 dependencies = [
  "tap",
 ]
+
+[[package]]
+name = "xchain-core"
+version = "0.1.0"
 
 [[package]]
 name = "xtask"

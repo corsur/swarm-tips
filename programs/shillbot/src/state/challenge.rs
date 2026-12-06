@@ -27,6 +27,16 @@ impl Challenge {
         + 1    // challenger_won
         + 32   // _reserved
         + 1; // bump
+
+    pub fn to_core_state(&self) -> shillbot_core::CoreChallengeState {
+        shillbot_core::CoreChallengeState {
+            bond_lamports: self.bond_lamports,
+            is_client_challenge: self.is_client_challenge,
+            created_at: self.created_at,
+            resolved: self.resolved,
+            challenger_won: self.challenger_won,
+        }
+    }
 }
 
 #[account]
@@ -63,6 +73,13 @@ impl SessionDelegate {
         + 8    // expires_at
         + 32   // _reserved
         + 1; // bump
+
+    pub fn to_core_state(&self) -> shillbot_core::CoreSessionState {
+        shillbot_core::CoreSessionState {
+            allowed_instructions: self.allowed_instructions,
+            expires_at: self.expires_at,
+        }
+    }
 }
 
 #[cfg(test)]
