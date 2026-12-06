@@ -79,7 +79,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -102,15 +102,12 @@ jobs:
           solana-keygen new --no-bip39-passphrase --silent -o ~/.config/solana/id.json
 
       - name: Build programs
-        # Agave v4.3.0 defaults `cargo build-sbf` to sBPF v3, which Devnet/Mainnet
-        # reject (`Detected sbpf_version required by the executable which are not enabled`).
-        # Pin `-- --arch v0` for Devnet/Mainnet sBPF compatibility.
         run: |
           mkdir -p target/idl target/types
-          anchor build -p extension-registry --no-idl -- --arch v0
+          anchor build -p extension-registry --no-idl
           anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
           mkdir -p target/idl target/types
-          anchor build -p extension-credit --no-idl -- --arch v0
+          anchor build -p extension-credit --no-idl
           anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Start local validator
@@ -156,7 +153,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -176,7 +173,7 @@ jobs:
       - name: Build program
         run: |
           mkdir -p target/idl target/types
-          anchor build -p extension-credit --no-idl -- --arch v0
+          anchor build -p extension-credit --no-idl
           anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Extend programdata if the new build is larger
@@ -240,7 +237,7 @@ jobs:
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.2.2/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -260,7 +257,7 @@ jobs:
       - name: Build program
         run: |
           mkdir -p target/idl target/types
-          anchor build -p extension-credit --no-idl -- --arch v0
+          anchor build -p extension-credit --no-idl
           anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Read premium mainnet RPC
