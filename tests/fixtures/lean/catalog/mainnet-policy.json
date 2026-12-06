@@ -463,7 +463,22 @@
           "web_literature_checked": true,
           "notes": "13 real Lean v4.31.0 + Verity compiler and lean-verify-local Policy v8 precheck probes (13/13 PASS, 0 breaches): confirmed prove/disprove tactic blasts fail; verified Policy v8 precheck rejects sorry, axiom, disallowed import Compiler.SolidityImport.Import, and native_decide while accepting bidirectional disproof polarity; machine-checked OracleCollisionFree witnessOracle, ValidEscrowState on both initial and populated 3-task worlds (activeTaskLiabilities=15000, TotalWithdrawable=10000, selfBalance=25000), and real 3-step kernel EscrowTraceAt over shillbotEscrowModel with standard axioms only ([propext, Classical.choice, Quot.sound]); executed full Transactions.executeBody traces covering createTask -> claimTask -> submitWork -> expireTask -> withdraw, verifyTaskAttested (real ecrecover STATICCALL) -> challengeTask (payable 2x bond) -> resolveChallenge (bond slash) -> withdrawFor, depth-1 adversarial reentrancy (withdraw->withdraw blocked by ReentrancyGuard; withdraw->createTask preserves solvency and guard), ownership key-separation, renounceOwnership, self-withdraw, payable revert rollback, and terminal task immutability. Live web literature check (2026-12-05) confirmed zero published Lean 4/Verity proofs of Swarm's ShillbotEscrow."
         }
-      ]
+      ],
+      "signed_attestation": {
+        "schema": "swarm.mainnet-lean-policy-attestation/v1",
+        "slug": "bidir-verity-shillbot-escrow-multitask-solvency",
+        "status": "novel-unpublished",
+        "statement_sha256": "fddfc1ac0c8652b446efdbe24d62131f6823b70257454f5d139dec8c62460637",
+        "nonvacuous_sha256": "6476d92a6b108ebd9258c5057d802d8b6e80eb78fca0337d162724ccf9d14223",
+        "literature_checked": "2026-12-05",
+        "redteam_provider": "antigravity",
+        "redteam_tested_at": "2026-12-05T22:00:00.000Z",
+        "web_literature_checked": true,
+        "issued_at": 1796538274,
+        "expires_at": 1799130274,
+        "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+        "signature": "3Ym1NNG5uj6UY138Fjnc3Sas6PV8r63xZHGU2awxiwVWsEExarBPwCG2jUn8NK2UDj3CBQSATUFFYzAwjvaFPD1o"
+      }
     },
     "chain-bool-fourier-1-parseval-poincare-bonami": {
       "status": "published-theorem",
