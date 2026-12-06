@@ -97,7 +97,7 @@ jobs:
           solana-keygen new --no-bip39-passphrase --silent -o ~/.config/solana/id.json
 
       - name: Build program
-        run: anchor build -p extension-registry
+        run: cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
 
       - name: Start local validator
         run: |
@@ -159,7 +159,7 @@ jobs:
           chmod 600 ~/.config/solana/id.json target/deploy/extension_registry-keypair.json
 
       - name: Build program
-        run: anchor build -p extension-registry
+        run: cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
 
       - name: Close orphaned buffer accounts
         run: solana program close --buffers --url devnet --keypair ~/.config/solana/id.json || true
@@ -255,7 +255,7 @@ jobs:
           chmod 600 ~/.config/solana/id.json target/deploy/extension_registry-keypair.json
 
       - name: Build program
-        run: anchor build -p extension-registry
+        run: cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
 
       - name: Read premium mainnet RPC
         run: |
