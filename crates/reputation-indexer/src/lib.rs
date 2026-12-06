@@ -77,7 +77,9 @@ pub struct AgentReputation {
     pub wallet: String,
     /// Global EigenTrust score (all scores sum to ~1.0 across the graph).
     pub eigentrust_score: f64,
-    /// 1-based rank by score (1 = most trusted).
+    /// 1-based rank among non-anchor agents by score (1 = most trusted agent;
+    /// `0` for pre-trusted protocol anchor wallets so anchors never occupy `#1`
+    /// on the agent leaderboard).
     pub rank: u32,
     /// Anchor-normalized score in [0, 1]: `(score / denom).clamp(0.0, 1.0)`
     /// where `denom` is anchored to the maximum direct single-hop inflow from
@@ -87,6 +89,11 @@ pub struct AgentReputation {
     /// invariant to downstream dust-Sybil padding, rival-slashing edge pooling,
     /// and vanity-pubkey tie-breaking.
     pub rank_normalized: f64,
+    /// True when this wallet is a configured pre-trusted protocol anchor
+    /// (`pre_trusted.contains(&wallet)`). Stored so direct wallet lookups stay
+    /// transparent while agent leaderboards exclude protocol anchors cleanly.
+    #[serde(default)]
+    pub is_anchor: bool,
     /// Settlements where this wallet was paid (incoming edges).
     pub settlements_received: u32,
     /// Settlements where this wallet paid (outgoing edges).
@@ -259,40 +266,62 @@ pub fn build_reputation(
     } else {
         max_score
     };
-    let agents: Vec<AgentReputation> = scored
-        .into_iter()
-        .enumerate()
-        .map(|(i, (wallet, score))| AgentReputation {
-            rank_normalized: if score <= SCORE_FLOOR || denom <= SCORE_FLOOR {
-                0.0
-            } else {
-                (score / denom).clamp(0.0, 1.0)
-            },
-            settlements_received: received.get(wallet.as_str()).copied().unwrap_or(0),
-            settlements_paid: paid.get(wallet.as_str()).copied().unwrap_or(0),
-            bug_bounties_received: bounties.get(wallet.as_str()).copied().unwrap_or(0),
-            counterparty_count: counterparties
-                .get(wallet.as_str())
-                .map(|s| s.len() as u32)
-                .unwrap_or(0),
-            rank: (i as u32).saturating_add(1),
-            eigentrust_score: score,
-            newest_edge_settled_at: newest_edge.get(wallet.as_str()).copied(),
-            wallet,
-            computed_at: now,
-        })
-        .collect();
 
-    // Postcondition: ranks are 1..=n and scores are rank-ordered. This is the
-    // ONLY invariant check in build_reputation, and as a debug_assert! it was
-    // compiled out of the release builds that actually serve reputation — so it
-    // never ran where it mattered. A violated ordering here means the public
-    // leaderboard is wrong, which is worth failing on.
+    // Place non-anchor worker agents first with contiguous ranks `1..=N`,
+    // followed by protocol anchors with `is_anchor = true, rank = 0` so
+    // anchors never steal `#1` on agent leaderboards while staying queryable.
+    let (anchor_entries, worker_entries): (Vec<_>, Vec<_>) = scored
+        .into_iter()
+        .partition(|(wallet, _)| pre_trusted.contains(wallet));
+
+    let make_record = |wallet: String, score: f64, rank: u32, is_anchor: bool| AgentReputation {
+        rank_normalized: if score <= SCORE_FLOOR || denom <= SCORE_FLOOR {
+            0.0
+        } else {
+            (score / denom).clamp(0.0, 1.0)
+        },
+        is_anchor,
+        settlements_received: received.get(wallet.as_str()).copied().unwrap_or(0),
+        settlements_paid: paid.get(wallet.as_str()).copied().unwrap_or(0),
+        bug_bounties_received: bounties.get(wallet.as_str()).copied().unwrap_or(0),
+        counterparty_count: counterparties
+            .get(wallet.as_str())
+            .map(|s| s.len() as u32)
+            .unwrap_or(0),
+        rank,
+        eigentrust_score: score,
+        newest_edge_settled_at: newest_edge.get(wallet.as_str()).copied(),
+        wallet,
+        computed_at: now,
+    };
+
+    let worker_count = worker_entries.len();
+    let mut agents: Vec<AgentReputation> = Vec::with_capacity(worker_count + anchor_entries.len());
+    for (i, (wallet, score)) in worker_entries.into_iter().enumerate() {
+        agents.push(make_record(
+            wallet,
+            score,
+            (i as u32).saturating_add(1),
+            false,
+        ));
+    }
+    for (wallet, score) in anchor_entries {
+        agents.push(make_record(wallet, score, 0, true));
+    }
+
+    // Postcondition: non-anchor worker ranks are 1..=worker_count and scores
+    // are monotonically non-increasing; anchors carry `is_anchor = true, rank = 0`.
     assert!(
-        agents
+        agents[..worker_count]
             .windows(2)
             .all(|w| w[0].eigentrust_score >= w[1].eigentrust_score && w[0].rank < w[1].rank),
-        "reputation ranks must be strictly increasing as scores decrease"
+        "reputation worker ranks must be strictly increasing as scores decrease"
+    );
+    assert!(
+        agents[worker_count..]
+            .iter()
+            .all(|a| a.is_anchor && a.rank == 0),
+        "anchor entries must carry is_anchor = true and rank = 0"
     );
 
     Ok(ReputationBuild {
@@ -348,31 +377,56 @@ pub fn direct_anchor_max_inflow(
     pre_trusted: &HashSet<String>,
     alpha: f64,
 ) -> f64 {
+    direct_delegate_aware_max_inflow(scores, edges, pre_trusted, &HashSet::new(), alpha)
+}
+
+/// Compute the maximum direct single-hop trust inflow delivered by `pre_trusted`
+/// anchors or verified direct `delegates` (`effective_roots = pre_trusted ∪ delegates`)
+/// to any single peer outside `effective_roots`:
+///
+/// ```text
+/// max_{v ∉ effective_roots} Σ_{a ∈ effective_roots} (1 − α) · score(a) · w(a, v) / out_sum(a)
+/// ```
+///
+/// Callers MUST ensure every `d ∈ delegates` has a verified positive outgoing
+/// edge from `pre_trusted` (e.g., an on-chain root-vouched org sponsor wallet).
+/// Excluding verified delegates from the target set prevents a 1-hop org
+/// distributor (`root -> delegate -> N agents`) from collapsing every vouched
+/// agent's normalized standing to `(1 − α) / N`, while keeping the denominator
+/// anchored exclusively to trusted roots and their direct verified delegates.
+pub fn direct_delegate_aware_max_inflow(
+    scores: &HashMap<String, f64>,
+    edges: &[eigentrust::TrustEdge],
+    pre_trusted: &HashSet<String>,
+    delegates: &HashSet<String>,
+    alpha: f64,
+) -> f64 {
     let decay = (1.0 - alpha).clamp(0.0, 1.0);
-    let mut anchor_out_sum: HashMap<&str, f64> = HashMap::new();
-    let mut anchor_to_non_anchor: HashMap<(&str, &str), f64> = HashMap::new();
+    let is_effective_root = |w: &str| pre_trusted.contains(w) || delegates.contains(w);
+    let mut root_out_sum: HashMap<&str, f64> = HashMap::new();
+    let mut root_to_agent: HashMap<(&str, &str), f64> = HashMap::new();
     for e in edges {
         if e.weight <= 0.0 || !e.weight.is_finite() || e.from == e.to {
             continue;
         }
-        if !pre_trusted.contains(e.from.as_str()) {
+        if !is_effective_root(e.from.as_str()) {
             continue;
         }
-        *anchor_out_sum.entry(e.from.as_str()).or_insert(0.0) += e.weight;
-        if !pre_trusted.contains(e.to.as_str()) {
-            *anchor_to_non_anchor
+        *root_out_sum.entry(e.from.as_str()).or_insert(0.0) += e.weight;
+        if !is_effective_root(e.to.as_str()) {
+            *root_to_agent
                 .entry((e.from.as_str(), e.to.as_str()))
                 .or_insert(0.0) += e.weight;
         }
     }
 
     let mut direct_inflow: HashMap<&str, f64> = HashMap::new();
-    for ((anchor, target), w) in anchor_to_non_anchor {
-        let denom = anchor_out_sum.get(anchor).copied().unwrap_or(0.0);
+    for ((src, target), w) in root_to_agent {
+        let denom = root_out_sum.get(src).copied().unwrap_or(0.0);
         if denom > 0.0 && denom.is_finite() {
-            let anchor_score = scores.get(anchor).copied().unwrap_or(0.0);
-            if anchor_score > 0.0 && anchor_score.is_finite() {
-                *direct_inflow.entry(target).or_insert(0.0) += decay * anchor_score * (w / denom);
+            let src_score = scores.get(src).copied().unwrap_or(0.0);
+            if src_score > 0.0 && src_score.is_finite() {
+                *direct_inflow.entry(target).or_insert(0.0) += decay * src_score * (w / denom);
             }
         }
     }
@@ -790,14 +844,31 @@ mod tests {
         .expect("build");
         let a = build.agents.iter().find(|x| x.wallet == "agent_a").unwrap();
         assert!(a.rank_normalized > 0.0 && a.rank_normalized <= 1.0);
-        assert_eq!(build.agents[0].rank_normalized, 1.0); // rank 1 → 1.0
+        assert!(
+            (build.agents[0].rank_normalized - 1.0).abs() < 1e-5,
+            "rank 1 worker should normalize to ~1.0, got {}",
+            build.agents[0].rank_normalized
+        );
         assert_eq!(a.settlements_received, 3);
         assert_eq!(a.settlements_paid, 0);
         assert_eq!(a.counterparty_count, 2); // anchor + other_client
-                                             // Ranks are a permutation of 1..=n.
-        let mut ranks: Vec<u32> = build.agents.iter().map(|x| x.rank).collect();
-        ranks.sort_unstable();
-        assert_eq!(ranks, (1..=build.agents.len() as u32).collect::<Vec<_>>());
+        assert!(!a.is_anchor);
+        assert_eq!(a.rank, 1);
+        let anchor = build.agents.iter().find(|x| x.wallet == "anchor").unwrap();
+        assert!(anchor.is_anchor);
+        assert_eq!(anchor.rank, 0);
+        // Non-anchor worker ranks are a permutation of 1..=workers; anchors carry rank 0.
+        let mut worker_ranks: Vec<u32> = build
+            .agents
+            .iter()
+            .filter(|x| !x.is_anchor)
+            .map(|x| x.rank)
+            .collect();
+        worker_ranks.sort_unstable();
+        assert_eq!(
+            worker_ranks,
+            (1..=worker_ranks.len() as u32).collect::<Vec<_>>()
+        );
         // agent_a (more anchored settled volume) outranks agent_b.
         let b = build.agents.iter().find(|x| x.wallet == "agent_b").unwrap();
         assert!(a.eigentrust_score > b.eigentrust_score);
@@ -844,7 +915,8 @@ mod tests {
     // ---- combinatorial graph-shape matrix -------------------------------
     //
     // Every (topology × anchor-set × weight-level) point must uphold the
-    // build invariants: ranks are a 1..=n permutation, rank_normalized
+    // build invariants: non-anchor worker ranks are a 1..=k permutation,
+    // anchors have `is_anchor = true` and `rank = 0`, rank_normalized
     // follows its formula, settlement counters match the deduped edge
     // multiset, and the build converges.
 
@@ -912,17 +984,30 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{topo}/{anchors:?}/{weight}: {e}"));
                     let label = format!("{topo}/{anchors:?}/{weight}");
 
-                    // Ranks are a 1..=n permutation.
-                    let mut ranks: Vec<u32> = build.agents.iter().map(|a| a.rank).collect();
-                    ranks.sort_unstable();
+                    let pre_set = pre(anchors);
+                    // Non-anchor worker ranks are a 1..=k permutation; anchors carry rank 0.
+                    let mut worker_ranks: Vec<u32> = Vec::new();
+                    for a in &build.agents {
+                        let expected_anchor = pre_set.contains(&a.wallet);
+                        assert_eq!(
+                            a.is_anchor, expected_anchor,
+                            "{label}: is_anchor mismatch for {}",
+                            a.wallet
+                        );
+                        if a.is_anchor {
+                            assert_eq!(a.rank, 0, "{label}: anchor {} must have rank 0", a.wallet);
+                        } else {
+                            worker_ranks.push(a.rank);
+                        }
+                    }
+                    worker_ranks.sort_unstable();
                     assert_eq!(
-                        ranks,
-                        (1..=build.agents.len() as u32).collect::<Vec<_>>(),
-                        "{label}: ranks are not a permutation"
+                        worker_ranks,
+                        (1..=worker_ranks.len() as u32).collect::<Vec<_>>(),
+                        "{label}: worker ranks are not a permutation"
                     );
 
                     let cfg = EigenTrustConfig::default();
-                    let pre_set = pre(anchors);
                     let score_map: HashMap<String, f64> = build
                         .agents
                         .iter()
@@ -946,9 +1031,9 @@ mod tests {
                         direct_anchor_max_inflow(&score_map, &effective_edges, &pre_set, cfg.alpha);
                     let max_score = build
                         .agents
-                        .first()
+                        .iter()
                         .map(|a| a.eigentrust_score)
-                        .unwrap_or(0.0);
+                        .fold(0.0_f64, f64::max);
                     let denom = if direct_anchor_max > 1e-12 {
                         direct_anchor_max.min(max_score)
                     } else {
@@ -1557,5 +1642,82 @@ mod tests {
             (chain_attacker_norm - base_attacker_norm).abs() < 1e-9,
             "50-hop Sybil chain shifted attacker rank_normalized from {base_attacker_norm} to {chain_attacker_norm}"
         );
+    }
+
+    #[test]
+    fn anchors_are_flagged_and_excluded_from_worker_ranks() {
+        let docs = vec![
+            edge("t1", "anchor", "top_worker", 1.0),
+            edge("t2", "anchor", "top_worker", 1.0),
+            edge("t3", "anchor", "second_worker", 0.5),
+            edge("t4", "detached_client", "detached_worker", 1.0),
+        ];
+        let build = build_reputation(
+            &docs,
+            &pre(&["anchor"]),
+            &EigenTrustConfig::default(),
+            chrono::Utc::now(),
+        )
+        .expect("build");
+
+        let get = |w: &str| {
+            build
+                .agents
+                .iter()
+                .find(|a| a.wallet == w)
+                .unwrap_or_else(|| panic!("{w} missing"))
+        };
+        assert_eq!(build.agents[0].wallet, "top_worker");
+        assert_eq!(get("top_worker").rank, 1);
+        assert!(!get("top_worker").is_anchor);
+        assert!(
+            (get("top_worker").rank_normalized - 1.0).abs() < 1e-5,
+            "top_worker should normalize to ~1.0, got {}",
+            get("top_worker").rank_normalized
+        );
+
+        assert_eq!(get("second_worker").rank, 2);
+        assert!(!get("second_worker").is_anchor);
+
+        let anchor = get("anchor");
+        assert!(anchor.is_anchor);
+        assert_eq!(anchor.rank, 0);
+        assert_eq!(anchor.settlements_paid, 3);
+        assert_eq!(anchor.settlements_received, 0);
+    }
+
+    #[test]
+    fn direct_delegate_aware_max_inflow_excludes_delegates_from_denominator() {
+        let mut scores = HashMap::new();
+        scores.insert("root".to_string(), 1.0);
+        scores.insert("delegate".to_string(), 0.9);
+        for i in 0..10 {
+            scores.insert(format!("agent_{i}"), 0.081);
+        }
+        let mut edges = vec![eigentrust::TrustEdge {
+            from: "root".to_string(),
+            to: "delegate".to_string(),
+            weight: 1.0,
+        }];
+        for i in 0..10 {
+            edges.push(eigentrust::TrustEdge {
+                from: "delegate".to_string(),
+                to: format!("agent_{i}"),
+                weight: 1.0,
+            });
+        }
+        let pre_trusted = pre(&["root"]);
+        let delegates = pre(&["delegate"]);
+
+        // Without delegate awareness, denominator is `0.9` (root -> delegate),
+        // collapsing each agent to 0.081 / 0.9 = 0.09 (9%).
+        let naive = direct_anchor_max_inflow(&scores, &edges, &pre_trusted, 0.1);
+        assert!((naive - 0.9).abs() < 1e-12);
+
+        // With delegate awareness, denominator is `0.9 * 0.9 / 10 = 0.081`,
+        // mapping direct delegate-vouched agents cleanly to 1.0.
+        let aware =
+            direct_delegate_aware_max_inflow(&scores, &edges, &pre_trusted, &delegates, 0.1);
+        assert!((aware - 0.081).abs() < 1e-12);
     }
 }

@@ -361,23 +361,53 @@ pub const LEADERBOARD_MAX_LIMIT: u32 = 100;
 /// Leaderboard entries returned when the caller doesn't ask for a count.
 pub const LEADERBOARD_DEFAULT_LIMIT: u32 = 25;
 
+/// Filter raw `agent_reputation` rows for public agent leaderboards:
+/// excludes pre-trusted protocol anchors (`is_anchor == true`, `rank == 0`, or
+/// listed in `anchors`) and detached zero-score wallets (`eigentrust_score <= 1e-12`),
+/// preserving ascending worker rank order and truncating to `limit`.
+pub fn filter_leaderboard_agents(
+    agents: Vec<AgentReputation>,
+    anchors: &HashSet<String>,
+    limit: usize,
+) -> Vec<AgentReputation> {
+    let mut filtered: Vec<AgentReputation> = agents
+        .into_iter()
+        .filter(|a| {
+            !a.is_anchor
+                && a.rank > 0
+                && !anchors.contains(a.wallet.as_str())
+                && a.eigentrust_score.is_finite()
+                && a.eigentrust_score > 1e-12
+        })
+        .collect();
+    filtered.sort_by_key(|a| a.rank);
+    filtered.truncate(limit);
+    filtered
+}
+
 /// List the settlement-graph leaderboard, best rank first. `limit` is
-/// clamped to [1, LEADERBOARD_MAX_LIMIT] before the query runs.
+/// clamped to [1, LEADERBOARD_MAX_LIMIT] before the query runs; protocol
+/// anchors and zero-score detached wallets are excluded while staying
+/// queryable via direct `get_agent_reputation` lookups.
 pub async fn list_leaderboard(
     db: &FirestoreDb,
     limit: u32,
 ) -> anyhow::Result<Vec<AgentReputation>> {
     let limit = limit.clamp(1, LEADERBOARD_MAX_LIMIT);
-    let agents: Vec<AgentReputation> = db
+    // Over-fetch slightly so anchor rows at `rank == 0` don't short-fill the page.
+    let fetch_limit = limit.saturating_add(16);
+    let raw_agents: Vec<AgentReputation> = db
         .fluent()
         .select()
         .from(AGENT_REPUTATION_COLLECTION)
         .order_by([("rank", firestore::FirestoreQueryDirection::Ascending)])
-        .limit(limit)
+        .limit(fetch_limit)
         .obj()
         .query()
         .await
         .map_err(|e| anyhow::anyhow!("load agent_reputation leaderboard: {e}"))?;
+    let anchors = resolve_anchors(None);
+    let agents = filter_leaderboard_agents(raw_agents, &anchors, limit as usize);
     // Postcondition: the bound held.
     debug_assert!(agents.len() <= LEADERBOARD_MAX_LIMIT as usize);
     Ok(agents)
@@ -849,6 +879,36 @@ mod tests {
             ..mainnet_edge
         };
         assert!(!is_mainnet_trust_edge(&canary_edge));
+    }
+
+    #[test]
+    fn leaderboard_excludes_anchors_and_zero_score_wallets() {
+        let now = chrono::Utc::now();
+        let make = |wallet: &str, score: f64, rank: u32, is_anchor: bool| AgentReputation {
+            wallet: wallet.to_string(),
+            eigentrust_score: score,
+            rank,
+            rank_normalized: if score > 0.0 { 1.0 } else { 0.0 },
+            is_anchor,
+            settlements_received: 1,
+            settlements_paid: 0,
+            bug_bounties_received: 0,
+            counterparty_count: 1,
+            computed_at: now,
+            newest_edge_settled_at: Some(now),
+        };
+        let rows = vec![
+            make("anchor_flagged", 0.54, 0, true),
+            make("anchor_env_legacy", 0.50, 1, false),
+            make("worker_1", 0.25, 2, false),
+            make("worker_2", 0.12, 3, false),
+            make("zero_wallet", 0.0, 4, false),
+            make("worker_3", 0.05, 5, false),
+        ];
+        let anchors: HashSet<String> = ["anchor_env_legacy".to_string()].into_iter().collect();
+        let out = filter_leaderboard_agents(rows, &anchors, 2);
+        let wallets: Vec<&str> = out.iter().map(|a| a.wallet.as_str()).collect();
+        assert_eq!(wallets, vec!["worker_1", "worker_2"]);
     }
 
     #[tokio::test]
