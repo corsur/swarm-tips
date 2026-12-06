@@ -324,6 +324,7 @@ class UniversalNeuraleseTranslator(nn.Module):
                 )
         with safe_open(str(path), framework="pt", device="cpu") as f:
             meta = dict(f.metadata() or {})
+            file_shapes = {k: tuple(f.get_slice(k).get_shape()) for k in f.keys()}
 
         def _bounded_int(key: str, default: int, lo: int, hi: int) -> int:
             raw = meta.get(key, default)
@@ -351,6 +352,50 @@ class UniversalNeuraleseTranslator(nn.Module):
         if qwen_head_dim not in (64, 128, 256):
             raise ValueError(f"translator metadata qwen_head_dim ({qwen_head_dim}) not in (64, 128, 256)")
 
+        # Defense 1 (Issue #36 Break-v1): cap combined parameter product BEFORE instantiating any module.
+        est_params = estimate_translator_params(
+            n_tap_layers=n_tap_layers,
+            d_in=d_in,
+            d_lat=d_lat,
+            n_blocks=n_blocks,
+            n_slots=n_slots,
+            qwen_layers=qwen_layers,
+            qwen_kv_heads=qwen_kv_heads,
+            qwen_head_dim=qwen_head_dim,
+        )
+        if est_params > MAX_TRANSLATOR_PARAMS:
+            raise ValueError(
+                f"translator metadata implies {est_params:,} parameters, exceeding MAX_TRANSLATOR_PARAMS ({MAX_TRANSLATOR_PARAMS:,})"
+            )
+
+        # Defense 2: verify exact tensor keys & shapes on zero-memory 'meta' device BEFORE allocating CPU/GPU RAM.
+        with torch.device("meta"):
+            meta_model = cls(
+                n_tap_layers=n_tap_layers,
+                d_in=d_in,
+                d_lat=d_lat,
+                n_heads=n_heads,
+                n_blocks=n_blocks,
+                n_slots=n_slots,
+                qwen_layers=qwen_layers,
+                qwen_kv_heads=qwen_kv_heads,
+                qwen_head_dim=qwen_head_dim,
+            )
+            expected_shapes = {k: tuple(v.shape) for k, v in meta_model.state_dict().items()}
+
+        if file_shapes != expected_shapes:
+            missing = sorted(set(expected_shapes) - set(file_shapes))
+            extra = sorted(set(file_shapes) - set(expected_shapes))
+            mismatched = [
+                f"{k}: file={file_shapes[k]} expected={expected_shapes[k]}"
+                for k in sorted(set(expected_shapes) & set(file_shapes))
+                if file_shapes[k] != expected_shapes[k]
+            ]
+            raise ValueError(
+                f"translator safetensors header mismatch before allocation "
+                f"(missing={len(missing)}, extra={len(extra)}, shape_mismatches={mismatched[:3]})"
+            )
+
         model = cls(
             n_tap_layers=n_tap_layers,
             d_in=d_in,
@@ -369,6 +414,33 @@ class UniversalNeuraleseTranslator(nn.Module):
         model.load_state_dict(sd, strict=True)
         model.to(device).eval()
         return model, meta
+
+
+MAX_TRANSLATOR_PARAMS = 120_000_000
+
+
+def estimate_translator_params(
+    *,
+    n_tap_layers: int,
+    d_in: int,
+    d_lat: int,
+    n_blocks: int,
+    n_slots: int,
+    qwen_layers: int,
+    qwen_kv_heads: int,
+    qwen_head_dim: int,
+) -> int:
+    """Exact pre-allocation element count (params + buffers) for UniversalNeuraleseTranslator."""
+    out_dim = qwen_layers * 2 * qwen_kv_heads * qwen_head_dim
+    buffers = n_tap_layers * d_in + n_tap_layers + qwen_layers * 2
+    layer_projs = n_tap_layers * (d_in * d_lat + d_lat)
+    norms = 4 * d_lat  # in_norm + out_norm
+    latents = n_slots * d_lat
+    # PerceiverBlock: 2x MultiheadAttention (in_proj 3*d^2+3d, out_proj d^2+d) + MLP (4*d^2+3d) + 4x LayerNorm (8d)
+    per_block = 12 * d_lat * d_lat + 19 * d_lat
+    kv_head = d_lat * out_dim + out_dim
+    kv_gate = qwen_layers * 2
+    return buffers + layer_projs + norms + latents + n_blocks * per_block + kv_head + kv_gate
 
 
 MAX_KV_ABS_VALUE = 1e3

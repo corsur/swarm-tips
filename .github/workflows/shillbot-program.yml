@@ -126,16 +126,21 @@ jobs:
           solana-keygen new --no-bip39-passphrase --silent -o ~/.config/solana/id.json
 
       - name: Build programs
-        # Agave v4.3.0 defaults `cargo build-sbf` to sBPF v3, which Devnet/Mainnet
-        # reject (`Detected sbpf_version required by the executable which are not enabled`).
-        # Pin `-- --arch v0` for Devnet/Mainnet sBPF compatibility.
         run: |
-          anchor build -p coordination-game -- --arch v0
-          anchor build -p shillbot -- --arch v0
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/shillbot/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p shillbot -o target/idl/shillbot.json -t target/types/shillbot.ts
           # extension programs too: `pnpm run lint` runs repo-wide `tsc`, which
           # typechecks tests/extension-*.ts and needs their generated types.
-          anchor build -p extension-registry -- --arch v0
-          anchor build -p extension-credit -- --arch v0
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Check committed unified-client bindings
         run: pnpm --filter @swarm-tips/client check:generated
@@ -220,7 +225,10 @@ jobs:
           chmod 600 target/deploy/shillbot-keypair.json
 
       - name: Build shillbot
-        run: anchor build -p shillbot -- --arch v0
+        run: |
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/shillbot/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          anchor idl build -p shillbot -o target/idl/shillbot.json -t target/types/shillbot.ts
 
       - name: Close orphaned buffer accounts
         run: solana program close --buffers --url devnet --keypair ~/.config/solana/id.json || true
@@ -338,7 +346,10 @@ jobs:
           chmod 600 target/deploy/shillbot-keypair.json
 
       - name: Build shillbot only
-        run: anchor build -p shillbot -- --arch v0
+        run: |
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/shillbot/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          anchor idl build -p shillbot -o target/idl/shillbot.json -t target/types/shillbot.ts
 
       - name: Read premium mainnet RPC
         run: |

@@ -732,7 +732,7 @@
         },
         "lean_policy": {
           "default": null,
-          "description": "Policy 1..=5 (default 2).",
+          "description": "Policy 1..=8 (default 2).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2092,7 +2092,7 @@
         },
         "lean_policy": {
           "default": null,
-          "description": "LeanProof (10): policy 1..=5.",
+          "description": "LeanProof (10): policy 1..=8.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2217,7 +2217,7 @@
         },
         "lean_policy": {
           "default": null,
-          "description": "Policy 1..=5 (default 2).",
+          "description": "Policy 1..=8 (default 2).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -2582,7 +2582,7 @@
         },
         "lean_policy": {
           "default": null,
-          "description": "Policy 1..=5 (default 2).",
+          "description": "Policy 1..=8 (default 2).",
           "format": "uint32",
           "minimum": 0,
           "type": [

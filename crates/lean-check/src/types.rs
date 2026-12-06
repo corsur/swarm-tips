@@ -512,6 +512,10 @@ pub struct JobResult {
     pub input_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<LeanDiagnostic>,
+    /// `true` when the verified kernel guard theorem proved `Not SwarmVerifyTarget.statementProp`
+    /// on a bidirectional campaign (`-- swarm:polarity=bidirectional`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_disproof: bool,
 }
 
 impl JobResult {
@@ -532,6 +536,7 @@ impl JobResult {
             duration_ms,
             input_sha256: None,
             diagnostics: Vec::new(),
+            is_disproof: false,
         }
     }
 
@@ -546,6 +551,7 @@ impl JobResult {
             duration_ms,
             input_sha256: None,
             diagnostics: Vec::new(),
+            is_disproof: false,
         }
     }
 
@@ -560,6 +566,7 @@ impl JobResult {
             duration_ms,
             input_sha256: None,
             diagnostics: Vec::new(),
+            is_disproof: false,
         }
     }
 }

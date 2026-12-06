@@ -57,6 +57,24 @@ impl BugBountyEdgeDoc {
             settled_at: Some(self.recorded_at),
         }
     }
+
+    /// Convert a verified `bug_bounty_edges` record into a `TrustEdgeDoc` whose
+    /// `from` wallet is guaranteed to sit in `anchors` (when non-empty).
+    ///
+    /// Legacy/manual bug-bounty docs written with an unanchored org wallet
+    /// (e.g. the support-responder mailbox `5vsGoTRoc...` when
+    /// `REPUTATION_ANCHORS` only anchors `SUPPORT_WALLET_ROOT`) would otherwise
+    /// pass zero EigenTrust mass and create a 0.0-score ghost wallet on the
+    /// leaderboard.
+    pub fn to_anchored_trust_edge(&self, anchors: &HashSet<String>) -> TrustEdgeDoc {
+        let mut edge = self.to_trust_edge();
+        if !anchors.contains(&edge.from) {
+            if let Some(anchor) = select_bounty_anchor(anchors) {
+                edge.from = anchor;
+            }
+        }
+        edge
+    }
 }
 
 /// Deterministic document id for `(reporter_wallet, patch_commit)` so
@@ -209,7 +227,7 @@ pub async fn rebuild(
             docs.extend(
                 bounties
                     .iter()
-                    .map(BugBountyEdgeDoc::to_trust_edge)
+                    .map(|b| b.to_anchored_trust_edge(anchors))
                     .filter(is_mainnet_trust_edge),
             );
         }
@@ -688,6 +706,81 @@ mod tests {
         let id3 = bug_bounty_doc_id("So11111111111111111111111111111111111111112", "def5678");
         assert_eq!(id1, id2);
         assert_ne!(id1, id3);
+    }
+
+    #[test]
+    fn unanchored_bug_bounty_edge_remaps_to_configured_anchor_and_accrues_trust() {
+        let anchor_root = crate::inbox::SUPPORT_WALLET_ROOT;
+        let legacy_responder = "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu";
+        let solver = "SolverWallet11111111111111111111111111111111";
+        let researcher = "ResearcherWallet1111111111111111111111111111";
+        let anchors: HashSet<String> = [anchor_root.to_string()].into_iter().collect();
+
+        let legacy_bounty = BugBountyEdgeDoc {
+            doc_id: "bounty_legacy_support_responder".into(),
+            from: legacy_responder.into(),
+            to: researcher.into(),
+            weight: 2.0,
+            severity: "medium".into(),
+            patch_commit: "deadbeef".into(),
+            report_id: None,
+            recorded_at: chrono::Utc::now(),
+        };
+        let remapped = legacy_bounty.to_anchored_trust_edge(&anchors);
+        assert_eq!(remapped.from, anchor_root);
+
+        // If `from` is already an active anchor, preserve it unchanged.
+        let both_anchors: HashSet<String> = [anchor_root.to_string(), legacy_responder.to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            legacy_bounty.to_anchored_trust_edge(&both_anchors).from,
+            legacy_responder
+        );
+
+        let settlement = TrustEdgeDoc {
+            tx_sig: "sig_settlement_1".into(),
+            from: anchor_root.into(),
+            to: solver.into(),
+            weight: 1.0,
+            task_id: 42,
+            source: "shillbot_finalize".into(),
+            chain: SOLANA_MAINNET_CAIP2.into(),
+            settled_at: None,
+        };
+        let build = build_reputation(
+            &[settlement, remapped],
+            &anchors,
+            &EigenTrustConfig::default(),
+            chrono::Utc::now(),
+        )
+        .expect("reputation build must succeed");
+
+        // Unanchored legacy responder wallet must not appear as a 0.0-score ghost entry.
+        assert!(
+            !build.agents.iter().any(|a| a.wallet == legacy_responder),
+            "unanchored responder wallet must not leak into leaderboard"
+        );
+        let solver_rep = build
+            .agents
+            .iter()
+            .find(|a| a.wallet == solver)
+            .expect("solver present");
+        let researcher_rep = build
+            .agents
+            .iter()
+            .find(|a| a.wallet == researcher)
+            .expect("researcher present");
+        assert_eq!(researcher_rep.bug_bounties_received, 1);
+        assert!(
+            researcher_rep.eigentrust_score > solver_rep.eigentrust_score,
+            "weight-2.0 bug bounty must outscore weight-1.0 settlement"
+        );
+        let ratio = researcher_rep.eigentrust_score / solver_rep.eigentrust_score;
+        assert!(
+            (ratio - 2.0).abs() < 1e-6,
+            "expected exact 2.0x proportional trust ratio, got {ratio}"
+        );
     }
 
     #[test]

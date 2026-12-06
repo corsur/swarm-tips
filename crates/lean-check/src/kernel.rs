@@ -247,6 +247,28 @@ pub fn inspect_lean4export_reader_with_polarity<R: std::io::BufRead>(
     Ok(inspection)
 }
 
+/// Inspect and validate `lean4export` v3 NDJSON output, accepting either
+/// positive (`SwarmVerifyTarget.statementProp`) or disproof
+/// (`Not SwarmVerifyTarget.statementProp`) polarity when `allows_disproof` is
+/// `true`, and rejecting disproofs when `allows_disproof` is `false`.
+///
+/// The underlying parser still enforces that `swarm_verify_guard` has one of
+/// those two exact concrete kernel types (never `P ∨ ¬P` or a tautology).
+pub fn inspect_lean4export_reader_auto_polarity<R: std::io::BufRead>(
+    reader: R,
+    allowlist: &[String],
+    allows_disproof: bool,
+) -> Result<ExportInspection, String> {
+    let inspection = inspect_lean4export_reader(reader, allowlist)?;
+    if inspection.guard_is_disproof && !allows_disproof {
+        return Err(format!(
+            "guard theorem `{GUARD_THEOREM}` polarity mismatch: export has disproof (`Not {TARGET_STATEMENT_PROP}`), expected positive (`{TARGET_STATEMENT_PROP}`) — disproof requires `-- {}` in statement_lean",
+            crate::types::BIDIRECTIONAL_POLARITY_MARKER
+        ));
+    }
+    Ok(inspection)
+}
+
 /// Inspect and validate in-memory `lean4export` output.
 pub fn inspect_lean4export(
     raw_export: &str,
@@ -265,6 +287,20 @@ pub fn inspect_lean4export_with_polarity(
         std::io::Cursor::new(raw_export.as_bytes()),
         allowlist,
         expected_disproof,
+    )
+}
+
+/// Inspect and validate in-memory `lean4export` output with automatic polarity
+/// detection for bidirectional statements.
+pub fn inspect_lean4export_auto_polarity(
+    raw_export: &str,
+    allowlist: &[String],
+    allows_disproof: bool,
+) -> Result<ExportInspection, String> {
+    inspect_lean4export_reader_auto_polarity(
+        std::io::Cursor::new(raw_export.as_bytes()),
+        allowlist,
+        allows_disproof,
     )
 }
 

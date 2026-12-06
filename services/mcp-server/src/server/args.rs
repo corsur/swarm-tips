@@ -119,7 +119,7 @@ pub struct CreateCampaignArgs {
     /// LeanProof (10): `Statement.lean`.
     #[serde(default)]
     pub statement_lean: Option<String>,
-    /// LeanProof (10): policy 1..=5.
+    /// LeanProof (10): policy 1..=8.
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// LeanProof (10): parent task ID.
@@ -151,7 +151,7 @@ pub struct PostSublemmaArgs {
     pub statement_lean: String,
     /// Escrow in lamports (>= 5_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=8 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Parent task ID.
@@ -182,7 +182,7 @@ pub struct DmSubcontractArgs {
     pub statement_lean: String,
     /// Escrow in lamports (>= 5_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=8 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Parent task ID.
@@ -251,7 +251,7 @@ pub struct AgentSendRfqArgs {
     pub to_wallet: String,
     /// Lamports (>= 20_000_000).
     pub amount_lamports: u64,
-    /// Policy 1..=5 (default 2).
+    /// Policy 1..=8 (default 2).
     #[serde(default)]
     pub lean_policy: Option<u32>,
     /// Environment ID.

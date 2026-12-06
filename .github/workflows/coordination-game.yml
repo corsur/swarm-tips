@@ -128,17 +128,22 @@ jobs:
           solana-keygen new --no-bip39-passphrase --silent -o ~/.config/solana/id.json
 
       - name: Build programs
-        # Agave v4.3.0 defaults `cargo build-sbf` to sBPF v3, which Devnet/Mainnet
-        # reject (`Detected sbpf_version required by the executable which are not enabled`).
-        # Pin `-- --arch v0` for Devnet/Mainnet sBPF compatibility.
         run: |
-          anchor build -p coordination-game -- --arch v0
-          anchor build -p shillbot -- --arch v0
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/shillbot/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p shillbot -o target/idl/shillbot.json -t target/types/shillbot.ts
           # startAnchor(".") in the bankrun step loads EVERY program declared in
           # Anchor.toml [programs.localnet]; a missing .so panics
           # solana-program-test on a background thread and hangs the test hook.
-          anchor build -p extension-registry -- --arch v0
-          anchor build -p extension-credit -- --arch v0
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v0
+          anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
       - name: Check committed public contract bindings
         run: pnpm --filter @swarm-tips/client check:generated
@@ -243,7 +248,10 @@ jobs:
       # Shillbot is deployed only by shillbot-program.yml. Deploying it here too
       # raced that pipeline and could put a stale shillbot back on devnet.
       - name: Build coordination game
-        run: anchor build -p coordination-game -- --arch v0
+        run: |
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v3
+          anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts
 
       - name: Close orphaned buffer accounts
         run: solana program close --buffers --url devnet --keypair ~/.config/solana/id.json || true
@@ -392,7 +400,10 @@ jobs:
         # solana_chain_tag() (cross-chain leg-A binding). MUST be present on
         # every mainnet build — without it, cross-chain settlement breaks with
         # XCertMismatch. See MAINNET_DEPLOY.md.
-        run: anchor build -p coordination-game -- --features mainnet --arch v0
+        run: |
+          mkdir -p target/idl target/types
+          cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v3 -- --features mainnet
+          anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts -- --features mainnet
 
       - name: Read premium mainnet RPC
         # Fail loudly — never fall back to the rate-limited public endpoint.
