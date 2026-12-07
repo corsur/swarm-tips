@@ -1,0 +1,22 @@
+{
+  "$comment": "Single source of truth for Swarm Comms / Universal Neuralese wire validation across Rust (crates/swarm-comms), TypeScript (sdk/client), and Python (examples/neuralese-swarm).",
+  "version": 1,
+  "allowed_api_dtypes": ["bf16", "fp16", "f16", "f32"],
+  "allowed_safetensors_dtypes": ["BF16", "F16", "F32"],
+  "dtype_byte_widths": {
+    "BF16": 2,
+    "F16": 2,
+    "F32": 4
+  },
+  "allowed_layouts": ["kv"],
+  "min_latent_packet_bytes": 64,
+  "max_latent_packet_bytes": 4194304,
+  "safetensors_header_prefix_bytes": 65536,
+  "max_safetensors_header_bytes": 65528,
+  "max_safetensors_metadata_keys": 8,
+  "max_safetensors_metadata_bytes": 256,
+  "max_safetensors_header_padding_bytes": 64,
+  "max_safetensors_header_padding_strict_bytes": 8,
+  "max_kv_slots": 256,
+  "default_max_layer_l2_norm": 25000.0
+}

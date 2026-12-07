@@ -13,9 +13,14 @@ pub const MAX_SAFETENSORS_METADATA_KEYS: usize = 8;
 /// Maximum serialized UTF-8 byte length for a `safetensors` `__metadata__` object.
 pub const MAX_SAFETENSORS_METADATA_BYTES: usize = 256;
 /// Maximum excess header bytes beyond canonical compact JSON serialization
-/// (permits Hugging Face `safetensors` 8-byte alignment space padding while blocking
-/// whitespace / Unicode-escape header steganography).
+/// when `__metadata__` is permitted (permits Hugging Face `safetensors` 8-byte
+/// alignment space padding while blocking whitespace / Unicode-escape header
+/// steganography).
 pub const MAX_SAFETENSORS_HEADER_PADDING_BYTES: usize = 64;
+/// Tighter excess header byte cap when `allow_metadata == false` (`game:` /
+/// strict latent-only rooms): covers Hugging Face `safetensors` 0..=7-byte
+/// 8-byte alignment space padding while eliminating covert whitespace signaling.
+pub const MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES: usize = 8;
 
 /// Recursive JSON wrapper that rejects duplicate object keys at every nesting level.
 struct StrictJsonValue(Value);
@@ -140,13 +145,11 @@ pub struct SafetensorsHeaderInfo {
 }
 
 /// Map our canonical API dtype names to Hugging Face `safetensors` dtype tokens
-/// and per-element byte width.
+/// and per-element byte width (aligned with `policies/swarm-comms-contract.json`).
 pub fn safetensors_dtype_spec(api_dtype: &str) -> Option<(&'static str, u64)> {
     match api_dtype {
         "bf16" => Some(("BF16", 2)),
         "fp16" | "f16" => Some(("F16", 2)),
-        "fp8_e4m3" => Some(("F8_E4M3", 1)),
-        "int8" => Some(("I8", 1)),
         "f32" => Some(("F32", 4)),
         _ => None,
     }
@@ -176,15 +179,12 @@ pub fn validate_safetensors_prefix(
 /// Validate the first `<= 64 KiB` of a `safetensors` binary file with explicit
 /// `__metadata__` policy.
 ///
-/// Supports either:
-/// - Single packed KV tensor named `"kv"` with exact shape `expected_shape`, OR
-/// - Split `"keys"` + `"values"` tensors when `expected_shape` has `expected_shape[1] == 2`,
-///   each carrying shape `[layers, kv_heads, tokens, head_dim]`, OR
-/// - Per-layer `"k_0".."k_{L-1}"` + `"v_0".."v_{L-1}"` tensors matching `[kv_heads, tokens, head_dim]`
-///   when `expected_shape = [L, 2, kv_heads, tokens, head_dim]`.
+/// Enforces the single packed `"kv"` tensor layout with exact `expected_shape`
+/// (aligned with `policies/swarm-comms-contract.json` and Python peers).
 ///
 /// Rejects smuggled HTML/JS/ZIP/pickle blobs, oversized or nested `__metadata__`,
-/// arbitrary extra fields inside tensor descriptors, duplicate JSON keys, excess header padding,
+/// arbitrary extra fields inside tensor descriptors, duplicate JSON keys, excess header padding
+/// (`<= 64 B` standard, `<= 8 B` when `allow_metadata == false`),
 /// overlapping or out-of-bounds `data_offsets`, mismatched dtypes/shapes, and trailing garbage bytes.
 pub fn validate_safetensors_prefix_with_options(
     prefix: &[u8],
@@ -238,9 +238,14 @@ pub fn validate_safetensors_prefix_with_options(
     let compact_len = serde_json::to_vec(&header_val)
         .map_err(|e| SafetensorsError::InvalidHeader(e.to_string()))?
         .len();
-    if header_len > compact_len.saturating_add(MAX_SAFETENSORS_HEADER_PADDING_BYTES) {
+    let max_padding = if allow_metadata {
+        MAX_SAFETENSORS_HEADER_PADDING_BYTES
+    } else {
+        MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES
+    };
+    if header_len > compact_len.saturating_add(max_padding) {
         return Err(SafetensorsError::InvalidHeader(format!(
-            "header_len ({header_len} B) exceeds compact JSON ({compact_len} B + {MAX_SAFETENSORS_HEADER_PADDING_BYTES} B padding allowance)"
+            "header_len ({header_len} B) exceeds compact JSON ({compact_len} B + {max_padding} B padding allowance)"
         )));
     }
     let map = header_val
@@ -387,7 +392,8 @@ fn validate_kv_tensor_layout(
     tensors: &BTreeMap<String, (String, Vec<u32>, u64, u64)>,
     expected_shape: &[u32],
 ) -> Result<(), SafetensorsError> {
-    // Layout 1: single packed tensor `"kv"` with exact shape.
+    // Strictly enforce single packed tensor `"kv"` with exact shape, matching
+    // `policies/swarm-comms-contract.json` and Python `examples/neuralese-swarm` peers.
     if tensors.len() == 1 {
         if let Some((_, shape, _, _)) = tensors.get("kv") {
             if shape.as_slice() == expected_shape {
@@ -400,62 +406,8 @@ fn validate_kv_tensor_layout(
         }
     }
 
-    // Layout 2: `"keys"` + `"values"` split when expected_shape = [L, 2, ...].
-    if tensors.len() == 2 && expected_shape.len() >= 2 && expected_shape[1] == 2 {
-        let mut half_shape = Vec::with_capacity(expected_shape.len() - 1);
-        half_shape.push(expected_shape[0]);
-        half_shape.extend_from_slice(&expected_shape[2..]);
-        if let (Some((_, ks, _, _)), Some((_, vs, _, _))) =
-            (tensors.get("keys"), tensors.get("values"))
-        {
-            if ks.as_slice() == half_shape.as_slice() && vs.as_slice() == half_shape.as_slice() {
-                return Ok(());
-            }
-            return Err(SafetensorsError::ShapeMismatch {
-                expected: half_shape,
-                actual: ks.clone(),
-            });
-        }
-    }
-
-    // Layout 3: per-layer `"k_0".."k_{L-1}"` + `"v_0".."v_{L-1}"` when expected_shape = [L, 2, ...].
-    if expected_shape.len() >= 3 && expected_shape[1] == 2 {
-        let layers = expected_shape[0] as usize;
-        if tensors.len() == layers.saturating_mul(2) {
-            let per_layer_shape = &expected_shape[2..];
-            for idx in 0..layers {
-                let k_key = format!("k_{idx}");
-                let v_key = format!("v_{idx}");
-                let Some((_, ks, _, _)) = tensors.get(&k_key) else {
-                    return Err(SafetensorsError::InvalidHeader(format!(
-                        "missing per-layer key tensor `{k_key}`"
-                    )));
-                };
-                let Some((_, vs, _, _)) = tensors.get(&v_key) else {
-                    return Err(SafetensorsError::InvalidHeader(format!(
-                        "missing per-layer value tensor `{v_key}`"
-                    )));
-                };
-                if ks.as_slice() != per_layer_shape {
-                    return Err(SafetensorsError::ShapeMismatch {
-                        expected: per_layer_shape.to_vec(),
-                        actual: ks.clone(),
-                    });
-                }
-                if vs.as_slice() != per_layer_shape {
-                    return Err(SafetensorsError::ShapeMismatch {
-                        expected: per_layer_shape.to_vec(),
-                        actual: vs.clone(),
-                    });
-                }
-            }
-            return Ok(());
-        }
-    }
-
     Err(SafetensorsError::InvalidHeader(
-        "tensor names must be packed `kv`, split `keys`+`values`, or per-layer `k_i`+`v_i` matching declared shape"
-            .into(),
+        "tensor layout must be a single packed `kv` tensor matching declared shape".into(),
     ))
 }
 
@@ -526,22 +478,113 @@ mod tests {
     }
 
     #[test]
-    fn validates_per_layer_k_v_safetensors_layout() {
-        let shape = [2u32, 2, 2, 4, 8]; // 2 layers, K/V, 2 heads, 4 tokens, 8 dim = 128 elems/tensor
+    fn rejects_split_per_layer_layouts_and_unimplemented_dtypes() {
+        let shape = [2u32, 2, 2, 4, 8]; // 2 layers, K/V, 2 heads, 4 tokens, 8 dim
         let bytes_per = 2 * 4 * 8 * 2; // 128 B per tensor (bf16)
-        let header = serde_json::json!({
+
+        // Per-layer k_0/v_0 layout must be rejected so Rust matches Python peers.
+        let per_layer_header = serde_json::json!({
             "k_0": { "dtype": "BF16", "shape": [2, 4, 8], "data_offsets": [0, bytes_per] },
             "v_0": { "dtype": "BF16", "shape": [2, 4, 8], "data_offsets": [bytes_per, bytes_per * 2] },
             "k_1": { "dtype": "BF16", "shape": [2, 4, 8], "data_offsets": [bytes_per * 2, bytes_per * 3] },
             "v_1": { "dtype": "BF16", "shape": [2, 4, 8], "data_offsets": [bytes_per * 3, bytes_per * 4] }
         });
-        let hbytes = serde_json::to_vec(&header).unwrap();
+        let hbytes = serde_json::to_vec(&per_layer_header).unwrap();
         let mut blob = Vec::new();
         blob.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
         blob.extend_from_slice(&hbytes);
         blob.resize(blob.len() + (bytes_per * 4) as usize, 0);
-        let info = validate_safetensors_prefix(&blob, blob.len() as u64, &shape, "bf16").unwrap();
-        assert_eq!(info.tensor_names.len(), 4);
+        assert!(matches!(
+            validate_safetensors_prefix(&blob, blob.len() as u64, &shape, "bf16"),
+            Err(SafetensorsError::InvalidHeader(ref m)) if m.contains("packed `kv`")
+        ));
+
+        // Split keys+values layout must also be rejected.
+        let split_header = serde_json::json!({
+            "keys": { "dtype": "BF16", "shape": [2, 2, 4, 8], "data_offsets": [0, bytes_per * 2] },
+            "values": { "dtype": "BF16", "shape": [2, 2, 4, 8], "data_offsets": [bytes_per * 2, bytes_per * 4] }
+        });
+        let shbytes = serde_json::to_vec(&split_header).unwrap();
+        let mut sblob = Vec::new();
+        sblob.extend_from_slice(&(shbytes.len() as u64).to_le_bytes());
+        sblob.extend_from_slice(&shbytes);
+        sblob.resize(sblob.len() + (bytes_per * 4) as usize, 0);
+        assert!(matches!(
+            validate_safetensors_prefix(&sblob, sblob.len() as u64, &shape, "bf16"),
+            Err(SafetensorsError::InvalidHeader(ref m)) if m.contains("packed `kv`")
+        ));
+
+        // Unimplemented wire dtypes must fail closed on both spec and prefix validation.
+        assert!(safetensors_dtype_spec("fp8_e4m3").is_none());
+        assert!(safetensors_dtype_spec("int8").is_none());
+        assert!(crate::types::validate_dtype("fp8_e4m3").is_err());
+        assert!(crate::types::validate_dtype("int8").is_err());
+    }
+
+    #[test]
+    fn matches_single_source_wire_contract_json() {
+        let raw = include_str!("../../../policies/swarm-comms-contract.json");
+        let contract: Value = serde_json::from_str(raw).expect("valid wire contract JSON");
+        let api_dtypes: Vec<&str> = contract["allowed_api_dtypes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(api_dtypes, crate::types::ALLOWED_DTYPES);
+
+        let st_dtypes: Vec<&str> = contract["allowed_safetensors_dtypes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for api in &api_dtypes {
+            let (st, width) = safetensors_dtype_spec(api).expect("contract api dtype supported");
+            assert!(st_dtypes.contains(&st));
+            assert_eq!(width, contract["dtype_byte_widths"][st].as_u64().unwrap());
+        }
+        assert_eq!(
+            contract["min_latent_packet_bytes"].as_u64().unwrap(),
+            MIN_LATENT_PACKET_BYTES
+        );
+        assert_eq!(
+            contract["max_latent_packet_bytes"].as_u64().unwrap(),
+            MAX_LATENT_PACKET_BYTES
+        );
+        assert_eq!(
+            contract["safetensors_header_prefix_bytes"]
+                .as_u64()
+                .unwrap() as usize,
+            SAFETENSORS_HEADER_MAX_BYTES
+        );
+        assert_eq!(
+            contract["max_safetensors_metadata_keys"].as_u64().unwrap() as usize,
+            MAX_SAFETENSORS_METADATA_KEYS
+        );
+        assert_eq!(
+            contract["max_safetensors_metadata_bytes"].as_u64().unwrap() as usize,
+            MAX_SAFETENSORS_METADATA_BYTES
+        );
+        assert_eq!(
+            contract["max_safetensors_header_padding_bytes"]
+                .as_u64()
+                .unwrap() as usize,
+            MAX_SAFETENSORS_HEADER_PADDING_BYTES
+        );
+        assert_eq!(
+            contract["max_safetensors_header_padding_strict_bytes"]
+                .as_u64()
+                .unwrap() as usize,
+            MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES
+        );
+        let layouts: Vec<&str> = contract["allowed_layouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(layouts, vec!["kv"]);
     }
 
     #[test]
@@ -681,7 +724,8 @@ mod tests {
             "unexpected duplicate-key error: {dup_err:?}"
         );
 
-        // 3. Standard HF 7-byte trailing space alignment passes, while 200-byte padding bloat fails.
+        // 3. Standard HF 7-byte trailing space alignment passes, while 9-byte padding fails
+        //    under allow_metadata=false (strict 8 B cap) and 200-byte padding fails everywhere.
         let compact = format!(
             r#"{{"kv":{{"dtype":"BF16","shape":[2,2,4,8],"data_offsets":[0,{}]}}}}"#,
             data.len()
@@ -701,6 +745,35 @@ mod tests {
         )
         .is_ok());
 
+        let mut padded_strict_fail = compact.clone();
+        padded_strict_fail.push_str(&" ".repeat(9));
+        let mut strict_fail_blob = Vec::new();
+        strict_fail_blob.extend_from_slice(&(padded_strict_fail.len() as u64).to_le_bytes());
+        strict_fail_blob.extend_from_slice(padded_strict_fail.as_bytes());
+        strict_fail_blob.extend_from_slice(&data);
+        assert!(
+            validate_safetensors_prefix_with_options(
+                &strict_fail_blob,
+                strict_fail_blob.len() as u64,
+                &shape,
+                "bf16",
+                false
+            )
+            .is_err(),
+            "9 B padding must fail closed when allow_metadata=false"
+        );
+        assert!(
+            validate_safetensors_prefix_with_options(
+                &strict_fail_blob,
+                strict_fail_blob.len() as u64,
+                &shape,
+                "bf16",
+                true
+            )
+            .is_ok(),
+            "9 B padding remains valid when allow_metadata=true (<= 64 B)"
+        );
+
         let mut padded_bloat = compact;
         padded_bloat.push_str(&" ".repeat(200));
         let mut bloat_blob = Vec::new();
@@ -719,5 +792,59 @@ mod tests {
             matches!(bloat_err, SafetensorsError::InvalidHeader(ref m) if m.contains("padding allowance")),
             "unexpected padding-bloat error: {bloat_err:?}"
         );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_arbitrary_bytes_never_panic(
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+            allow_meta in proptest::prelude::any::<bool>(),
+        ) {
+            let declared = raw.len() as u64;
+            let _ = validate_safetensors_prefix_with_options(&raw, declared, &[2, 2, 4, 8], "bf16", allow_meta);
+        }
+
+        #[test]
+        fn proptest_extra_field_and_strict_padding_fail_closed(
+            extra_key in "[a-z_]{1,12}",
+            extra_val in "[A-Za-z0-9 ]{0,32}",
+            pad_len in 9usize..=80,
+        ) {
+            let shape = [2u32, 2, 4, 8];
+            let data = vec![0u8; 2 * 2 * 4 * 8 * 2];
+            // 1. Any extra field name not in {dtype, shape, data_offsets} fails closed.
+            if !matches!(extra_key.as_str(), "dtype" | "shape" | "data_offsets") {
+                let mut kv_obj = serde_json::Map::new();
+                kv_obj.insert("dtype".into(), Value::String("BF16".into()));
+                kv_obj.insert("shape".into(), serde_json::json!(shape));
+                kv_obj.insert("data_offsets".into(), serde_json::json!([0, data.len()]));
+                kv_obj.insert(extra_key, Value::String(extra_val));
+                let mut root = serde_json::Map::new();
+                root.insert("kv".into(), Value::Object(kv_obj));
+                let hbytes = serde_json::to_vec(&Value::Object(root)).unwrap();
+                let mut blob = Vec::with_capacity(8 + hbytes.len() + data.len());
+                blob.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+                blob.extend_from_slice(&hbytes);
+                blob.extend_from_slice(&data);
+                proptest::prop_assert!(
+                    validate_safetensors_prefix_with_options(&blob, blob.len() as u64, &shape, "bf16", true).is_err()
+                );
+            }
+            // 2. Padding > 8 B always fails under allow_metadata=false.
+            let mut hdr = format!(
+                r#"{{"kv":{{"dtype":"BF16","shape":[2,2,4,8],"data_offsets":[0,{}]}}}}"#,
+                data.len()
+            );
+            hdr.push_str(&" ".repeat(pad_len));
+            let mut blob = Vec::with_capacity(8 + hdr.len() + data.len());
+            blob.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            blob.extend_from_slice(hdr.as_bytes());
+            blob.extend_from_slice(&data);
+            proptest::prop_assert!(
+                validate_safetensors_prefix_with_options(&blob, blob.len() as u64, &shape, "bf16", false).is_err()
+            );
+        }
     }
 }

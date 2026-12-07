@@ -949,7 +949,7 @@ pub struct AgentSendLatentPacketArgs {
     pub tensor_sha256: String,
     /// Tensor dimensions.
     pub shape: Vec<u32>,
-    /// bf16 | fp16 | fp8_e4m3 | int8 | f32.
+    /// bf16 | fp16 | f16 | f32.
     pub dtype: String,
     /// Exact .safetensors byte size (64..=4194304).
     pub byte_len: u64,

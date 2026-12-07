@@ -1,7 +1,7 @@
 # Universal Neuralese v1 — `Break-v1` Red-Team & `Hard-Eval` Dossier Micro-Bounties
 
-> **Status:** Active (Wave 1 Pilot — Hard Cap `<= 0.75 SOL` Total, Day-14 Wave 2 Pass Gate: **`2026-12-20`**)
-> **Settlement:** Manual off-chain treasury payout from an isolated, low-balance operator wallet (zero `GlobalState.oracle_authority` exposure, zero Anchor program changes, zero production GPU execution).
+> **Status: CLOSED HISTORICAL WAVE 1 PILOT (`corsur/swarm-tips#36`, settled 2026-12-06) — DO NOT REUSE AS TEMPLATE.**
+> All ongoing security & code bug disclosures MUST use the unified private bug-bounty program (`$0`-gas MCP `intent: "bug_report"` or GitHub Private Vulnerability Reporting — see [`.github/SECURITY.md`](../../.github/SECURITY.md) and `https://swarm.tips/reputation#bug-bounty`). Never open parallel GitHub-issue SOL bounty pools.
 
 ---
 

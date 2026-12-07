@@ -30,104 +30,24 @@ from nacl.signing import SigningKey
 from safetensors.torch import load as safetensors_load
 from safetensors.torch import save as safetensors_save
 
-MAX_LATENT_PACKET_BYTES = 4 * 1024 * 1024
-DEFAULT_MAX_LAYER_L2_NORM = 25_000.0
+from wire_contract import (
+    ALLOWED_WIRE_SAFETENSORS_DTYPES,
+    DEFAULT_MAX_LAYER_L2_NORM,
+    MAX_KV_SLOTS,
+    MAX_LATENT_PACKET_BYTES,
+    MAX_SAFETENSORS_HEADER_BYTES,
+    MAX_SAFETENSORS_HEADER_PADDING_BYTES,
+    MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES,
+    MAX_SAFETENSORS_METADATA_BYTES,
+    MAX_SAFETENSORS_METADATA_KEYS,
+    LatentSecurityError,
+    validate_kv_safetensors_header as _validate_kv_safetensors_header,
+)
+
 DEFAULT_COMMS_URL = os.environ.get("SWARM_MCP_URL") or "https://mcp.swarm.tips"
 DEFAULT_AUTH_URL = os.environ.get("SWARM_GAME_URL") or "https://api.coordination.game"
 _NONCE_64_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 ALLOWED_WIRE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-ALLOWED_WIRE_SAFETENSORS_DTYPES = frozenset({"BF16", "F16", "F32"})
-MAX_SAFETENSORS_HEADER_BYTES = 65_536 - 8
-MAX_SAFETENSORS_METADATA_KEYS = 8
-MAX_SAFETENSORS_METADATA_BYTES = 256
-MAX_SAFETENSORS_HEADER_PADDING_BYTES = 64
-MAX_KV_SLOTS = 256
-
-
-class LatentSecurityError(ValueError):
-    """Raised when an untrusted latent packet violates integrity or norm bounds."""
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise LatentSecurityError(f"rejected safetensors header with duplicate JSON key {k!r}")
-        out[k] = v
-    return out
-
-
-def _validate_kv_safetensors_header(raw_bytes: bytes, *, allow_metadata: bool = True) -> dict[str, Any]:
-    """Fail-closed raw header audit mirroring `swarm-comms/src/safetensors.rs` for `peer_direct` defense-in-depth."""
-    if len(raw_bytes) < 16:
-        raise LatentSecurityError(f"safetensors payload too short ({len(raw_bytes)} B)")
-    header_len = int.from_bytes(raw_bytes[:8], "little")
-    if header_len < 2 or header_len > MAX_SAFETENSORS_HEADER_BYTES:
-        raise LatentSecurityError(
-            f"safetensors header_len ({header_len} B) outside 2..={MAX_SAFETENSORS_HEADER_BYTES}"
-        )
-    header_end = 8 + header_len
-    if header_end >= len(raw_bytes):
-        raise LatentSecurityError(
-            f"safetensors header_end ({header_end} B) >= payload length ({len(raw_bytes)} B)"
-        )
-    try:
-        header_str = raw_bytes[8:header_end].decode("utf-8")
-        header_obj = json.loads(header_str, object_pairs_hook=_reject_duplicate_json_keys)
-    except LatentSecurityError:
-        raise
-    except Exception as exc:
-        raise LatentSecurityError(f"invalid safetensors header JSON: {exc}") from exc
-
-    if not isinstance(header_obj, dict):
-        raise LatentSecurityError("safetensors header JSON must be an object")
-
-    compact_len = len(json.dumps(header_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-    if header_len > compact_len + MAX_SAFETENSORS_HEADER_PADDING_BYTES:
-        raise LatentSecurityError(
-            f"safetensors header_len ({header_len} B) exceeds compact JSON "
-            f"({compact_len} B + {MAX_SAFETENSORS_HEADER_PADDING_BYTES} B padding allowance)"
-        )
-
-    for key, val in header_obj.items():
-        if key == "__metadata__":
-            if not allow_metadata:
-                raise LatentSecurityError("safetensors __metadata__ is forbidden in this mode")
-            if not isinstance(val, dict):
-                raise LatentSecurityError("safetensors __metadata__ must be a flat string map")
-            if len(val) > MAX_SAFETENSORS_METADATA_KEYS:
-                raise LatentSecurityError(
-                    f"safetensors __metadata__ has {len(val)} keys (max {MAX_SAFETENSORS_METADATA_KEYS})"
-                )
-            for mk, mv in val.items():
-                if not isinstance(mv, str):
-                    raise LatentSecurityError(
-                        f"safetensors __metadata__ value for {mk!r} must be a string"
-                    )
-            meta_bytes = len(json.dumps(val, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-            if meta_bytes > MAX_SAFETENSORS_METADATA_BYTES:
-                raise LatentSecurityError(
-                    f"safetensors __metadata__ ({meta_bytes} B) exceeds {MAX_SAFETENSORS_METADATA_BYTES} B cap"
-                )
-            continue
-        if key != "kv":
-            raise LatentSecurityError(f"unexpected safetensors tensor key {key!r}; expected packed 'kv'")
-        if not isinstance(val, dict):
-            raise LatentSecurityError("safetensors 'kv' descriptor must be a JSON object")
-        extra_fields = sorted(set(val.keys()) - {"dtype", "shape", "data_offsets"})
-        if extra_fields:
-            raise LatentSecurityError(
-                f"safetensors 'kv' descriptor contains forbidden extra fields {extra_fields}"
-            )
-        st_dtype = val.get("dtype")
-        if not isinstance(st_dtype, str) or st_dtype not in ALLOWED_WIRE_SAFETENSORS_DTYPES:
-            raise LatentSecurityError(
-                f"unsupported safetensors wire dtype {st_dtype!r}; allowed={sorted(ALLOWED_WIRE_SAFETENSORS_DTYPES)}"
-            )
-
-    if "kv" not in header_obj:
-        raise LatentSecurityError("safetensors header missing required 'kv' tensor")
-    return header_obj
 
 
 @dataclass

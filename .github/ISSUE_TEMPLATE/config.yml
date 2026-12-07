@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a Security Vulnerability or Claim a Bug Bounty (Private)
+    url: https://github.com/corsur/swarm-tips/security/advisories/new
+    about: Privately disclose security bugs via GitHub Private Vulnerability Reporting (or use MCP intent="bug_report" — see https://swarm.tips/reputation#bug-bounty). Never post 0-days or bounty PoCs in public issues.

@@ -26,5 +26,6 @@ tracing = { workspace = true }
 url = "2.5"
 
 [dev-dependencies]
+proptest = "1"
 tokio = { workspace = true, features = ["test-util", "macros"] }
 wiremock = "0.6"

@@ -256,3 +256,100 @@ fn mcp_server_json_version_matches_client_package_json() {
         "services/mcp-server/server.json description must not hardcode prose tool counts: {desc}"
     );
 }
+
+#[test]
+fn no_new_parallel_bounty_or_redteam_docs_under_examples() {
+    let root = repo_root();
+    let examples_dir = root.join("examples");
+    if !examples_dir.is_dir() {
+        return;
+    }
+    const ARCHIVED_HISTORICAL_PILOT: &str = "examples/neuralese-swarm/NEURALESE_REDTEAM_BOUNTY.md";
+    let mut stack = vec![examples_dir];
+    let mut forbidden = Vec::new();
+    let mut saw_archived = false;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    ".git" | ".venv" | "node_modules" | "__pycache__"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+            } else if name.to_ascii_lowercase().ends_with(".md") {
+                let rel = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let upper = name.to_ascii_uppercase();
+                if upper.contains("BOUNTY") || upper.contains("REDTEAM") {
+                    if rel == ARCHIVED_HISTORICAL_PILOT {
+                        saw_archived = true;
+                        let body = std::fs::read_to_string(&path)
+                            .expect("read archived historical bounty doc");
+                        assert!(
+                            body.contains("CLOSED HISTORICAL WAVE 1 PILOT"),
+                            "{ARCHIVED_HISTORICAL_PILOT} must keep its CLOSED HISTORICAL archive banner"
+                        );
+                    } else {
+                        forbidden.push(rel);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        saw_archived,
+        "expected archived {ARCHIVED_HISTORICAL_PILOT} to remain documented"
+    );
+    forbidden.sort();
+    assert!(
+        forbidden.is_empty(),
+        "Parallel bounty/red-team markdown docs under `examples/` are forbidden (use the unified private MCP `intent: \"bug_report\"` / GitHub PVR program — see AGENTS.md & .github/SECURITY.md): {forbidden:#?}"
+    );
+}
+
+#[test]
+fn swarm_comms_wire_contract_json_is_present_and_synced() {
+    let root = repo_root();
+    let contract_raw = std::fs::read_to_string(root.join("policies/swarm-comms-contract.json"))
+        .expect("read policies/swarm-comms-contract.json");
+    let contract: serde_json::Value =
+        serde_json::from_str(&contract_raw).expect("parse swarm-comms-contract.json");
+    assert_eq!(contract["version"].as_u64(), Some(1));
+    let layouts: Vec<&str> = contract["allowed_layouts"]
+        .as_array()
+        .expect("allowed_layouts array")
+        .iter()
+        .map(|v| v.as_str().expect("layout str"))
+        .collect();
+    assert_eq!(layouts, vec!["kv"]);
+
+    let wire_py = std::fs::read_to_string(root.join("examples/neuralese-swarm/wire_contract.py"))
+        .expect("read examples/neuralese-swarm/wire_contract.py");
+    assert!(
+        wire_py.contains("swarm-comms-contract.json"),
+        "examples/neuralese-swarm/wire_contract.py must load policies/swarm-comms-contract.json"
+    );
+    let sdk_comms = std::fs::read_to_string(root.join("sdk/client/src/inbox/comms.ts"))
+        .expect("read sdk/client/src/inbox/comms.ts");
+    assert!(
+        !sdk_comms.contains("F8_E4M3") && !sdk_comms.contains("\"I8\""),
+        "sdk/client/src/inbox/comms.ts must stay aligned with policies/swarm-comms-contract.json (BF16/F16/F32 only)"
+    );
+}

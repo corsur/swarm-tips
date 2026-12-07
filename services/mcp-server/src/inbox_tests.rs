@@ -108,6 +108,7 @@ fn quota_doc_roundtrip_and_defaults() {
         sends: 4,
         reads: 100,
         posts: 7,
+        bug_reports: 1,
         expires_at: ts("2026-08-27T00:00:00Z"),
     };
     let json = serde_json::to_string(&doc).expect("serialize");
@@ -115,12 +116,16 @@ fn quota_doc_roundtrip_and_defaults() {
     assert_eq!(parsed.sends, 4);
     assert_eq!(parsed.reads, 100);
     assert_eq!(parsed.posts, 7);
+    assert_eq!(parsed.bug_reports, 1);
 
     // Shell doc before any increment lands: counters default 0 —
-    // including `posts` on quota docs written before W3.
+    // including `posts` and `bug_reports` on legacy quota docs.
     let shell = r#"{"wallet":"w","date":"20260824","expires_at":"2026-08-27T00:00:00Z"}"#;
     let parsed: QuotaDoc = serde_json::from_str(shell).expect("shell deserializes");
-    assert_eq!((parsed.sends, parsed.reads, parsed.posts), (0, 0, 0));
+    assert_eq!(
+        (parsed.sends, parsed.reads, parsed.posts, parsed.bug_reports),
+        (0, 0, 0, 0)
+    );
 }
 
 #[test]
@@ -1421,7 +1426,7 @@ fn responder_payload_and_signature_pin_to_known_bytes() {
     // The bridge verifies X-Swarm-Responder-Signature over the EXACT body
     // bytes; pin both the serialized shape and the HMAC so a change to
     // either breaks here, not in production.
-    let payload = responder_payload_json("wallet-from", "task:42", "m1", "need help");
+    let payload = responder_payload_json("wallet-from", "task:42", "m1", "need help", None);
     assert_eq!(
         payload,
         r#"{"body":"need help","from_wallet":"wallet-from","msg_id":"m1","thread_id":"task:42"}"#
@@ -1432,11 +1437,23 @@ fn responder_payload_and_signature_pin_to_known_bytes() {
     assert_eq!(decoded["thread_id"], "task:42");
     assert_eq!(decoded["msg_id"], "m1");
     assert_eq!(decoded["body"], "need help");
+    assert!(decoded.get("intent").is_none());
     // Known-answer HMAC (openssl dgst -sha256 -hmac <secret> over payload).
     assert_eq!(
         webhook_signature("shared-responder-secret", &payload),
         "sha256=5bb2438d6985c8b0be589f6704d2c8d6724cbd4e5e33c1cdf89e55ee34fb083f"
     );
+
+    // When intent is supplied, it is included inside the signed JSON payload.
+    let with_intent = responder_payload_json(
+        "wallet-from",
+        "task:42",
+        "m1",
+        "need help",
+        Some("bug_report"),
+    );
+    let decoded_intent: serde_json::Value = serde_json::from_str(&with_intent).expect("valid json");
+    assert_eq!(decoded_intent["intent"], "bug_report");
 }
 
 #[test]
@@ -1453,6 +1470,7 @@ fn plan_support_responder_covers_every_branch() {
         "task:42",
         "m1",
         "need help",
+        None,
         url,
         Some(secret),
     )
@@ -1460,32 +1478,33 @@ fn plan_support_responder_covers_every_branch() {
     assert_eq!(post.url, url);
     assert_eq!(
         post.body,
-        responder_payload_json(&other, "task:42", "m1", "need help"),
+        responder_payload_json(&other, "task:42", "m1", "need help", None),
         "signed body matches the wire body"
     );
     assert_eq!(post.signature, webhook_signature(secret, &post.body));
 
     // Not the support mailbox → no trigger.
     assert!(
-        plan_support_responder(&other, &other, "t", "m", "hi", url, Some(secret)).is_none(),
+        plan_support_responder(&other, &other, "t", "m", "hi", None, url, Some(secret)).is_none(),
         "non-support recipient never triggers"
     );
 
     // Self-reply loop guard: FROM the support wallet → no trigger.
     assert!(
-        plan_support_responder(&support, &support, "t", "m", "hi", url, Some(secret)).is_none(),
+        plan_support_responder(&support, &support, "t", "m", "hi", None, url, Some(secret))
+            .is_none(),
         "support→support never triggers"
     );
 
     // Not configured: empty url → no trigger, no error.
     assert!(
-        plan_support_responder(&support, &other, "t", "m", "hi", "", Some(secret)).is_none(),
+        plan_support_responder(&support, &other, "t", "m", "hi", None, "", Some(secret)).is_none(),
         "empty url disables the trigger"
     );
 
     // Not configured: missing secret → no trigger (never POST unsigned).
     assert!(
-        plan_support_responder(&support, &other, "t", "m", "hi", url, None).is_none(),
+        plan_support_responder(&support, &other, "t", "m", "hi", None, url, None).is_none(),
         "missing secret disables the trigger"
     );
 }
@@ -1663,7 +1682,8 @@ fn bug_report_intent_requires_support_recipient_and_is_banned_from_public_board(
     );
 
     assert!(
-        validate_bug_report_send(Some("bug_report"), true, SenderTier::SessionVerified).is_ok()
+        validate_bug_report_send(Some("bug_report"), true, SenderTier::SessionVerified).is_err(),
+        "bug_report must reject $0-gas SessionVerified keys to block Sybil spam"
     );
     assert!(validate_bug_report_send(Some("bug_report"), true, SenderTier::WalletVerified).is_ok());
     assert!(validate_bug_report_send(Some("bug_report"), true, SenderTier::Reputable).is_ok());
@@ -1676,6 +1696,25 @@ fn bug_report_intent_requires_support_recipient_and_is_banned_from_public_board(
         "bug_report from unverified wallet must be rejected"
     );
     assert!(validate_bug_report_send(Some("question"), false, SenderTier::Unproven).is_ok());
+
+    assert_eq!(effective_bug_report_limit(SenderTier::Unproven, false), 0);
+    assert_eq!(effective_bug_report_limit(SenderTier::Unproven, true), 0);
+    assert_eq!(
+        effective_bug_report_limit(SenderTier::SessionVerified, false),
+        0
+    );
+    assert_eq!(
+        effective_bug_report_limit(SenderTier::WalletVerified, false),
+        limits::BUG_REPORTS_PER_DAY_WALLET_VERIFIED
+    );
+    assert_eq!(
+        effective_bug_report_limit(SenderTier::Reputable, false),
+        limits::BUG_REPORTS_PER_DAY_REPUTABLE
+    );
+    assert_eq!(
+        InboxRejection::BugReportQuotaExceeded { limit: 2 }.reason(),
+        "bug_report_quota_exceeded"
+    );
 }
 
 #[test]

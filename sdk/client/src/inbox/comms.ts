@@ -282,7 +282,7 @@ export interface ValidatedSafetensorsHeader {
   >;
 }
 
-const ALLOWED_SAFETENSORS_DTYPES = new Set(["BF16", "F16", "F8_E4M3", "I8", "F32"]);
+const ALLOWED_SAFETENSORS_DTYPES = new Set(["BF16", "F16", "F32"]);
 
 /**
  * Compute lowercase 64-char hex SHA-256 over raw tensor bytes.
@@ -293,7 +293,8 @@ export function sha256Hex(bytes: Uint8Array): string {
 
 /**
  * Validate `.safetensors` binary framing and optionally verify exact SHA-256.
- * Rejects HTML/JS/ZIP smuggling, oversized headers (> 64 KiB), and out-of-bounds offsets.
+ * Rejects HTML/JS/ZIP smuggling, oversized headers (> 64 KiB), non-`kv` tensor layouts,
+ * unsupported dtypes, and out-of-bounds offsets.
  */
 export function validateSafetensorsBytes(
   bytes: Uint8Array,
@@ -342,6 +343,9 @@ export function validateSafetensorsBytes(
 
   for (const [key, value] of Object.entries(parsed)) {
     if (key === "__metadata__") continue;
+    if (key !== "kv") {
+      throw new InboxApiError(0, `unexpected safetensors tensor '${key}'; expected packed 'kv'`);
+    }
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new InboxApiError(0, `invalid tensor entry '${key}'`);
     }
@@ -384,7 +388,7 @@ export function validateSafetensorsBytes(
  * Build a minimal valid single-tensor (`"kv"`) `.safetensors` byte buffer.
  */
 export function buildSafetensorsBytes(
-  dtype: "BF16" | "F16" | "F8_E4M3" | "I8" | "F32",
+  dtype: "BF16" | "F16" | "F32",
   shape: number[],
   rawTensorBytes: Uint8Array,
   metadata?: Record<string, string>

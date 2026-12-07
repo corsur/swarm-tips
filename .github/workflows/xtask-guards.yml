@@ -9,6 +9,7 @@ on:
       - 'sdk/**'
       - 'services/**'
       - 'crates/lean-check/**'
+      - 'crates/swarm-comms/**'
       - 'crates/xtask/**'
       - 'policies/**'
       - 'skill/**'
@@ -23,6 +24,7 @@ on:
       - 'sdk/**'
       - 'services/**'
       - 'crates/lean-check/**'
+      - 'crates/swarm-comms/**'
       - 'crates/xtask/**'
       - 'policies/**'
       - 'skill/**'
@@ -38,12 +40,14 @@ concurrency:
 
 jobs:
   guards:
-    name: xtask & lean-check boundary guards
+    name: xtask, lean-check & wire-contract parity guards
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run lean-check & xtask boundary/contract guardrails
-        run: cargo test --locked -p lean-check -p xtask
+      - name: Run lean-check, swarm-comms & xtask boundary/contract guardrails
+        run: cargo test --locked -p lean-check -p swarm-comms -p xtask
+      - name: Run <1s zero-PyTorch Python wire-contract parity suite
+        run: python3 -m unittest discover -s examples/neuralese-swarm/tests -p 'test_wire_light.py' -v

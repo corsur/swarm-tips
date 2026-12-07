@@ -1,0 +1,43 @@
+name: Neuralese Wire & CPU PyTorch Parity
+
+on:
+  pull_request:
+    paths:
+      - 'examples/neuralese-swarm/**'
+      - 'crates/swarm-comms/**'
+      - 'policies/swarm-comms-contract.json'
+      - '.github/workflows/neuralese-parity.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'examples/neuralese-swarm/**'
+      - 'crates/swarm-comms/**'
+      - 'policies/swarm-comms-contract.json'
+      - '.github/workflows/neuralese-parity.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neuralese-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-parity:
+    name: CPU PyTorch Neuralese regression & fp16/OOM suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - name: Install CPU-only PyTorch and test deps
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python3 -m pip install pytest safetensors httpx base58 pynacl numpy
+      - name: Run zero-torch wire parity + full CPU PyTorch regression tests
+        run: |
+          python3 -m pytest examples/neuralese-swarm/tests/test_wire_light.py examples/neuralese-swarm/tests/test_neuralese.py -v

@@ -36,8 +36,8 @@ pub const MAX_ROOM_MEMBERS: usize = 64;
 /// Maximum length of a `room_id` (accommodates `dm:{caip10_a}|{caip10_b}`).
 pub const MAX_ROOM_ID_BYTES: usize = 400;
 
-/// Supported tensor dtypes (aligned with Hugging Face `safetensors` spec + FP8/INT8 quantization).
-pub const ALLOWED_DTYPES: [&str; 6] = ["bf16", "fp16", "fp8_e4m3", "int8", "f32", "f16"];
+/// Supported tensor dtypes aligned with `policies/swarm-comms-contract.json`.
+pub const ALLOWED_DTYPES: [&str; 4] = ["bf16", "fp16", "f16", "f32"];
 
 /// Supported RoPE alignment descriptors for KV-cache injection.
 pub const ALLOWED_ROPE_MODES: [&str; 3] = ["pre_rope", "post_rope_aligned", "unrotated"];
@@ -287,7 +287,7 @@ pub struct LatentCodecSpec {
     pub procrustes_basis_sha256: Option<String>,
     /// Expected tensor dimensions, e.g. `[28, 2, 4, 64, 128]` (`[layers, 2, kv_heads, tokens, head_dim]`).
     pub kv_shape: Vec<u32>,
-    /// Supported tensor dtypes (e.g. `["bf16", "fp16", "fp8_e4m3"]`).
+    /// Supported tensor dtypes (e.g. `["bf16", "fp16", "f32"]`).
     pub dtypes: Vec<String>,
     /// RoPE alignment convention (`"pre_rope"` | `"post_rope_aligned"` | `"unrotated"`).
     #[serde(default = "default_rope_mode")]
@@ -320,9 +320,10 @@ impl LatentCodecSpec {
         }
         validate_shape(&self.kv_shape)?;
         if self.dtypes.is_empty() || self.dtypes.len() > ALLOWED_DTYPES.len() {
-            return Err(CommsValidationError::InvalidDtype(
-                "dtypes must contain 1..=6 supported dtypes".into(),
-            ));
+            return Err(CommsValidationError::InvalidDtype(format!(
+                "dtypes must contain 1..={} supported dtypes",
+                ALLOWED_DTYPES.len()
+            )));
         }
         for dt in &self.dtypes {
             validate_dtype(dt)?;
@@ -1045,7 +1046,7 @@ mod tests {
             anchor_family: "smollm2".into(),
             procrustes_basis_sha256: None,
             kv_shape: vec![28, 2, 4, 64, 128],
-            dtypes: vec!["bf16".into(), "fp8_e4m3".into()],
+            dtypes: vec!["bf16".into(), "fp16".into()],
             rope_mode: "post_rope_aligned".into(),
         }
     }

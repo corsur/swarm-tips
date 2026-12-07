@@ -44,6 +44,7 @@ struct ProposedDelivery {
     fingerprint: String,
     message: InboxMessageDoc,
     limit: u32,
+    bug_report_limit: u32,
     quota_expiry: FirestoreTimestamp,
 }
 
@@ -95,6 +96,7 @@ impl Accounting {
                 sends: 0,
                 reads: 0,
                 posts: 0,
+                bug_reports: 0,
                 expires_at: proposed.quota_expiry.clone(),
             }),
             thread: thread.unwrap_or(ThreadMetaDoc {
@@ -122,6 +124,12 @@ impl Accounting {
                 limit: proposed.limit,
             });
         }
+        let is_bug_report = doc.intent.as_deref() == Some("bug_report");
+        if is_bug_report && self.quota.bug_reports >= i64::from(proposed.bug_report_limit) {
+            return Err(InboxRejection::BugReportQuotaExceeded {
+                limit: proposed.bug_report_limit,
+            });
+        }
         if self.thread.muted {
             return Err(InboxRejection::ThreadMuted);
         }
@@ -129,6 +137,9 @@ impl Accounting {
             return Err(InboxRejection::ThreadFull);
         }
         self.quota.sends = self.quota.sends.saturating_add(1);
+        if is_bug_report {
+            self.quota.bug_reports = self.quota.bug_reports.saturating_add(1);
+        }
         self.thread.message_count = self.thread.message_count.saturating_add(1);
         self.thread.last_msg_at = Some(doc.sent_at.clone());
         self.mailbox.unread_count = self.mailbox.unread_count.saturating_add(1);
@@ -270,6 +281,7 @@ impl Inbox {
             id: digest(&["inbox-delivery-v1", &req.from, key]),
             fingerprint: digest(&[&to, &thread_id, intent.as_deref().unwrap_or(""), &req.body]),
             limit: effective_send_limit(req.tier, is_support_mailbox(&to), req.seed),
+            bug_report_limit: effective_bug_report_limit(req.tier, req.seed),
             quota_expiry: FirestoreTimestamp(quota_expiry),
             message: InboxMessageDoc {
                 schema: MESSAGE_SCHEMA.into(),

@@ -17,6 +17,8 @@ on:
       - 'crates/chain-registry/**'
       - 'crates/chain-core/**'
       - 'crates/evm-chain/**'
+      - 'crates/swarm-comms/**'
+      - 'policies/swarm-comms-contract.json'
   pull_request:
     paths:
       - 'services/mcp-server/**'
@@ -27,6 +29,8 @@ on:
       - 'crates/chain-registry/**'
       - 'crates/chain-core/**'
       - 'crates/evm-chain/**'
+      - 'crates/swarm-comms/**'
+      - 'policies/swarm-comms-contract.json'
       - 'sdk/client/**'
   workflow_dispatch:
 

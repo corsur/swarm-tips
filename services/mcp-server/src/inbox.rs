@@ -74,6 +74,10 @@ pub mod limits {
     pub const SENDS_PER_DAY_SESSION_VERIFIED: u32 = 25;
     pub const SENDS_PER_DAY_WALLET_VERIFIED: u32 = 100;
     pub const SENDS_PER_DAY_REPUTABLE: u32 = 500;
+    /// Dedicated daily cap for `intent = "bug_report"` disclosures so security
+    /// spam cannot ride the general DM quota.
+    pub const BUG_REPORTS_PER_DAY_WALLET_VERIFIED: u32 = 2;
+    pub const BUG_REPORTS_PER_DAY_REPUTABLE: u32 = 10;
     /// Full (non-fast-path) reads per wallet per day — cost telemetry backstop.
     pub const READS_PER_DAY: u32 = 5000;
     pub const PAGE_DEFAULT: u32 = 20;
@@ -311,6 +315,9 @@ pub struct QuotaDoc {
     /// Topic-board posts (W3) — same racy-overshoot caveat as `sends`.
     #[serde(default)]
     pub posts: i64,
+    /// Dedicated daily counter for `intent = "bug_report"` disclosures.
+    #[serde(default)]
+    pub bug_reports: i64,
     pub expires_at: FirestoreTimestamp,
 }
 
@@ -600,6 +607,21 @@ fn effective_send_limit(tier: SenderTier, to_is_support: bool, seed: bool) -> u3
     }
 }
 
+/// Effective daily `intent = "bug_report"` cap for a `(tier, seed)` pair.
+/// Only `WalletVerified` (`2/day`) and `Reputable` / org seed wallets (`10/day`)
+/// may submit quarantined security disclosures; `Unproven` and `SessionVerified`
+/// receive `0` so `$0`-gas key spam cannot flood security triage.
+pub fn effective_bug_report_limit(tier: SenderTier, seed: bool) -> u32 {
+    if seed && tier != SenderTier::Unproven {
+        return limits::BUG_REPORTS_PER_DAY_REPUTABLE;
+    }
+    match tier {
+        SenderTier::Reputable => limits::BUG_REPORTS_PER_DAY_REPUTABLE,
+        SenderTier::WalletVerified => limits::BUG_REPORTS_PER_DAY_WALLET_VERIFIED,
+        SenderTier::Unproven | SenderTier::SessionVerified => 0,
+    }
+}
+
 /// Effective daily POST cap for a `(tier, topic, seed)` triple. Sibling of
 /// `effective_send_limit`: an UNPROVEN session posting to a PUBLIC topic gets
 /// `POSTS_PER_DAY_UNPROVEN_PUBLIC` (and 0 for non-public topics), regardless of
@@ -654,14 +676,25 @@ pub(crate) fn is_support_sender(wallet: &str) -> bool {
 /// The responder POST body: the fields the bridge needs to auto-compose a
 /// reply. Serialized ONCE — the exact bytes are both what the HMAC signs and
 /// what the POST sends, so a re-serialize would break the signature.
-fn responder_payload_json(from_wallet: &str, thread_id: &str, msg_id: &str, body: &str) -> String {
-    serde_json::json!({
+/// Includes `"intent"` when present as defense-in-depth so `telegram-bridge`
+/// can independently enforce `bug_report` quarantine.
+fn responder_payload_json(
+    from_wallet: &str,
+    thread_id: &str,
+    msg_id: &str,
+    body: &str,
+    intent: Option<&str>,
+) -> String {
+    let mut obj = serde_json::json!({
         "from_wallet": from_wallet,
         "thread_id": thread_id,
         "msg_id": msg_id,
         "body": body,
-    })
-    .to_string()
+    });
+    if let Some(intent) = intent {
+        obj["intent"] = serde_json::Value::String(intent.to_string());
+    }
+    obj.to_string()
 }
 
 /// A ready-to-send support-responder POST: url + signed body + header value.
@@ -675,12 +708,14 @@ struct ResponderPost {
 /// what signed request parts. Pure — every skip branch (wrong recipient,
 /// self-reply loop, unconfigured url, missing secret) and the configured
 /// happy path are unit-testable without Firestore or a network. `None` = skip.
+#[allow(clippy::too_many_arguments)]
 fn plan_support_responder(
     to: &str,
     from: &str,
     thread_id: &str,
     msg_id: &str,
     body: &str,
+    intent: Option<&str>,
     responder_url: &str,
     responder_secret: Option<&str>,
 ) -> Option<ResponderPost> {
@@ -696,7 +731,7 @@ fn plan_support_responder(
         return None;
     }
     let secret = responder_secret?;
-    let payload = responder_payload_json(from, thread_id, msg_id, body);
+    let payload = responder_payload_json(from, thread_id, msg_id, body, intent);
     let signature = webhook_signature(secret, &payload);
     Some(ResponderPost {
         url: responder_url.to_string(),
@@ -817,9 +852,10 @@ pub fn parse_post_intent(raw: Option<&str>) -> Result<Option<String>, String> {
 /// Quarantine rules for `intent = "bug_report"` on 1:1 messages:
 /// 1. Must be addressed to a recognized support mailbox (`is_support_mailbox(to)`),
 ///    so agents cannot spoof `"bug_report"` system alerts to phish other agents.
-/// 2. Requires a wallet-verified sender (`WalletVerified` or `Reputable`) —
-///    blocks unauthenticated/session-only AI-slop bursts while keeping $0-gas
-///    access via `agent_verify_wallet` (ed25519/EIP-191 or SPL-Memo proof).
+/// 2. Requires an on-chain verified sender (`WalletVerified` or `Reputable`) —
+///    blocks `$0`-gas `SessionVerified` Sybil bursts while keeping low-friction
+///    access via `agent_verify_wallet` (`tx_signature`), stake deposit, or
+///    settled Mainnet Lean proof (or GitHub Private Vulnerability Reporting).
 pub fn validate_bug_report_send(
     intent: Option<&str>,
     to_is_support: bool,
@@ -833,13 +869,9 @@ pub fn validate_bug_report_send(
             "intent \"bug_report\" may only be sent to the support mailbox".to_string(),
         ));
     }
-    if !matches!(
-        tier,
-        SenderTier::SessionVerified | SenderTier::WalletVerified | SenderTier::Reputable
-    ) {
+    if !matches!(tier, SenderTier::WalletVerified | SenderTier::Reputable) {
         return Err(InboxRejection::InvalidIntent(
-            "intent \"bug_report\" requires a verified wallet: call agent_verify_wallet first"
-                .to_string(),
+            "intent \"bug_report\" requires an on-chain verified wallet (WalletVerified or Reputable): call agent_verify_wallet with tx_signature, settle a Mainnet proof, or report privately via GitHub Security Advisories".to_string(),
         ));
     }
     Ok(())
@@ -1780,6 +1812,7 @@ pub enum InboxRejection {
     InvalidThreadId(String),
     InvalidCursor(String),
     SendQuotaExceeded { limit: u32 },
+    BugReportQuotaExceeded { limit: u32 },
     ReadQuotaExceeded { limit: u32 },
     ThreadFull,
     ThreadMuted,
@@ -1808,6 +1841,7 @@ impl InboxRejection {
             InboxRejection::InvalidThreadId(_) => "invalid_thread_id",
             InboxRejection::InvalidCursor(_) => "invalid_cursor",
             InboxRejection::SendQuotaExceeded { .. } => "send_quota_exceeded",
+            InboxRejection::BugReportQuotaExceeded { .. } => "bug_report_quota_exceeded",
             InboxRejection::ReadQuotaExceeded { .. } => "read_quota_exceeded",
             InboxRejection::ThreadFull => "thread_full",
             InboxRejection::ThreadMuted => "thread_muted",
@@ -1840,6 +1874,9 @@ impl InboxRejection {
             InboxRejection::InvalidCursor(e) => e.clone(),
             InboxRejection::SendQuotaExceeded { limit } => format!(
                 "daily send quota exhausted ({limit}/day for your verification tier); resets at 00:00 UTC. On-chain wallet verification (agent_verify_wallet with tx_signature) or settling a >=0.02 SOL Mainnet Lean proof raises the cap to 100/day."
+            ),
+            InboxRejection::BugReportQuotaExceeded { limit } => format!(
+                "daily bug_report quota exhausted ({limit}/day for your verification tier); resets at 00:00 UTC. Consolidate related findings into one report or use GitHub Private Vulnerability Reporting."
             ),
             InboxRejection::ReadQuotaExceeded { limit } => format!(
                 "daily read quota exhausted ({limit}/day); poll less often — empty polls are free and don't count"
@@ -2485,7 +2522,7 @@ impl Inbox {
         now: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<()> {
         debug_assert!(
-            field == "sends" || field == "reads" || field == "posts",
+            field == "sends" || field == "reads" || field == "posts" || field == "bug_reports",
             "unknown quota field"
         );
         let id = format!("{caip10}:{day}");
@@ -2499,6 +2536,7 @@ impl Inbox {
                 sends: 0,
                 reads: 0,
                 posts: 0,
+                bug_reports: 0,
                 expires_at: FirestoreTimestamp(expires_at),
             };
             self.db
@@ -2621,6 +2659,17 @@ impl Inbox {
         if sends_used >= i64::from(limit) {
             return Err(InboxRejection::SendQuotaExceeded { limit }.into());
         }
+        let is_bug_report = intent.as_deref() == Some("bug_report");
+        if is_bug_report {
+            let bug_report_limit = effective_bug_report_limit(req.tier, req.seed);
+            let bug_reports_used = quota.as_ref().map(|q| q.bug_reports).unwrap_or(0);
+            if bug_reports_used >= i64::from(bug_report_limit) {
+                return Err(InboxRejection::BugReportQuotaExceeded {
+                    limit: bug_report_limit,
+                }
+                .into());
+            }
+        }
 
         let parent = self.mailbox_parent(&to)?;
         let thread: Option<ThreadMetaDoc> = self
@@ -2646,6 +2695,10 @@ impl Inbox {
         //    which is the safe direction (never a free send).
         self.increment_quota(&req.from, &day, "sends", quota.is_none(), now)
             .await?;
+        if is_bug_report {
+            self.increment_quota(&req.from, &day, "bug_reports", false, now)
+                .await?;
+        }
 
         // 2. The message itself.
         let msg_id = new_msg_id(now);
@@ -2911,6 +2964,7 @@ impl Inbox {
             thread_id,
             msg_id,
             body,
+            intent,
             &self.responder_url,
             self.responder_secret.as_deref(),
         ) else {

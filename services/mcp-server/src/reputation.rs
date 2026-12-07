@@ -27,10 +27,30 @@ pub const TRUST_EDGES_COLLECTION: &str = "trust_edges";
 pub const BUG_BOUNTY_EDGES_COLLECTION: &str = "bug_bounty_edges";
 pub const AGENT_REPUTATION_COLLECTION: &str = "agent_reputation";
 
+/// Scope classification for a recorded bug bounty in `bug_bounty_edges`.
+///
+/// Only `ProdCode` fixes enter the EigenTrust graph and increment
+/// `bug_bounties_received` (which promotes wallets to `SenderTier::Reputable`).
+/// `Example` and `Doc` fixes are persisted for provenance/badges with
+/// `weight = 0.0` so non-production fixes never displace Mainnet solvers or
+/// unlock `1 GiB/day` latent quotas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BugBountyScope {
+    #[default]
+    ProdCode,
+    Example,
+    Doc,
+}
+
+fn default_bounty_scope() -> BugBountyScope {
+    BugBountyScope::ProdCode
+}
+
 /// Durable record of a maintainer-verified security/code bug bounty in
-/// Firestore `bug_bounty_edges/{doc_id}`. Merged into the EigenTrust edge
-/// list on every `rebuild` so verified researchers earn first-class
-/// graph standing anchored at the DAO/support root.
+/// Firestore `bug_bounty_edges/{doc_id}`. `ProdCode` edges are merged into the
+/// EigenTrust edge list on every `rebuild` so verified researchers earn
+/// first-class graph standing anchored at the DAO/support root.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BugBountyEdgeDoc {
     pub doc_id: String,
@@ -41,6 +61,14 @@ pub struct BugBountyEdgeDoc {
     pub patch_commit: String,
     #[serde(default)]
     pub report_id: Option<String>,
+    #[serde(default = "default_bounty_scope")]
+    pub scope: BugBountyScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure_channel: Option<String>,
+    #[serde(default)]
+    pub grandfathered_pilot: bool,
     pub recorded_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -77,8 +105,33 @@ impl BugBountyEdgeDoc {
     }
 }
 
-/// Deterministic document id for `(reporter_wallet, patch_commit)` so
-/// re-recording the same merged fix overwrites the same edge doc.
+/// Filter `bug_bounty_edges` docs down to EigenTrust-eligible Mainnet edges:
+/// strictly `BugBountyScope::ProdCode` with positive finite weight (`> 0.0`).
+/// `Example` and `Doc` records remain stored for audit/badges without entering
+/// `build_reputation` or promoting `SenderTier::Reputable`.
+pub fn collect_weighted_bounty_edges(
+    bounties: &[BugBountyEdgeDoc],
+    anchors: &HashSet<String>,
+) -> Vec<TrustEdgeDoc> {
+    bounties
+        .iter()
+        .filter(|b| b.scope == BugBountyScope::ProdCode && b.weight.is_finite() && b.weight > 0.0)
+        .map(|b| b.to_anchored_trust_edge(anchors))
+        .filter(is_mainnet_trust_edge)
+        .collect()
+}
+
+/// Strict 40-char lowercase ASCII hexadecimal Git commit SHA check.
+pub fn is_valid_commit_sha40(commit: &str) -> bool {
+    commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Legacy v1 deterministic document id for `(reporter_wallet, patch_commit)`.
+/// Retained for backwards compatibility with existing v1 Mainnet records when
+/// `finding_id` is omitted.
 pub fn bug_bounty_doc_id(reporter_wallet: &str, patch_commit: &str) -> String {
     use sha2::{Digest, Sha256};
     assert!(
@@ -94,6 +147,27 @@ pub fn bug_bounty_doc_id(reporter_wallet: &str, patch_commit: &str) -> String {
     hasher.update(patch_commit.as_bytes());
     let hex = hex::encode(hasher.finalize());
     format!("bounty_{}", &hex[..32])
+}
+
+/// Domain-separated v2 deterministic document id keyed on
+/// `(reporter_wallet, patch_commit_40hex, finding_id)` so multiple distinct
+/// findings fixed in a single consolidated commit never overwrite each other.
+pub fn bug_bounty_doc_id_v2(reporter_wallet: &str, patch_commit: &str, finding_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    assert!(
+        !reporter_wallet.is_empty(),
+        "reporter_wallet validated upstream"
+    );
+    assert!(!patch_commit.is_empty(), "patch_commit validated upstream");
+    assert!(!finding_id.is_empty(), "finding_id validated upstream");
+    let mut hasher = Sha256::new();
+    hasher.update(b"swarm-bug-bounty-v2\0");
+    for part in [reporter_wallet, patch_commit, finding_id] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let hex = hex::encode(hasher.finalize());
+    format!("bounty_v2_{}", &hex[..32])
 }
 
 /// Deterministically select the anchor wallet that issues a bug-bounty trust
@@ -133,6 +207,30 @@ pub fn resolve_bounty_weight(
         ));
     }
     Ok((sev, weight))
+}
+
+/// Scope-aware bounty weight resolution: `ProdCode` carries `(0.0, MAX_EDGE_WEIGHT]`,
+/// whereas `Example` and `Doc` are badge-only (`0.0`) and reject positive overrides.
+pub fn resolve_bounty_weight_for_scope(
+    scope: BugBountyScope,
+    severity: Option<&str>,
+    explicit_weight: Option<f64>,
+) -> Result<(String, f64), String> {
+    match scope {
+        BugBountyScope::ProdCode => resolve_bounty_weight(severity, explicit_weight),
+        BugBountyScope::Example | BugBountyScope::Doc => {
+            let (sev, _) = resolve_bounty_weight(severity, None)?;
+            if let Some(w) = explicit_weight {
+                if !w.is_finite() || w != 0.0 {
+                    return Err(
+                        "non-prod_code bounty scope (example/doc) must carry weight 0.0 (badge-only)"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok((sev, 0.0))
+        }
+    }
 }
 
 /// Wire summary returned by the rebuild endpoint.
@@ -215,26 +313,22 @@ pub async fn rebuild(
     docs.retain(is_mainnet_trust_edge);
     let non_mainnet_dropped = raw_loaded.saturating_sub(docs.len());
 
-    match db
+    // Fail closed if `bug_bounty_edges` cannot be read: continuing without
+    // bounty edges would cause the prune step below to delete bug-bounty-only
+    // wallets from `agent_reputation` and wipe their `Reputable` standing.
+    let bounties: Vec<BugBountyEdgeDoc> = db
         .fluent()
         .select()
         .from(BUG_BOUNTY_EDGES_COLLECTION)
         .obj::<BugBountyEdgeDoc>()
         .query()
         .await
-    {
-        Ok(bounties) => {
-            docs.extend(
-                bounties
-                    .iter()
-                    .map(|b| b.to_anchored_trust_edge(anchors))
-                    .filter(is_mainnet_trust_edge),
-            );
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "bug_bounty_edges query failed during rebuild — continuing with settlement edges");
-        }
-    }
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "load bug_bounty_edges failed (aborting rebuild to prevent pruning): {e}"
+            )
+        })?;
+    docs.extend(collect_weighted_bounty_edges(&bounties, anchors));
 
     let build = build_reputation(
         &docs,
@@ -463,6 +557,14 @@ pub struct RecordBountyRequest {
     #[serde(default)]
     pub report_id: Option<String>,
     #[serde(default)]
+    pub scope: Option<BugBountyScope>,
+    #[serde(default)]
+    pub finding_id: Option<String>,
+    #[serde(default)]
+    pub disclosure_channel: Option<String>,
+    #[serde(default)]
+    pub grandfathered_pilot: bool,
+    #[serde(default)]
     pub anchors: Option<Vec<String>>,
 }
 
@@ -555,25 +657,77 @@ fn build_bounty_edge_doc(
     })?;
     let reporter_native = crate::inbox::caip10_address(&mailbox).to_string();
     let commit = req.patch_commit.trim();
-    if commit.len() < 7 || commit.len() > 128 || commit.contains('/') {
+    if !is_valid_commit_sha40(commit) {
         return Err((
             axum::http::StatusCode::BAD_REQUEST,
-            "patch_commit must be 7..=128 characters and must not contain '/'".to_string(),
+            "patch_commit must be a 40-character lowercase hexadecimal Git commit SHA".to_string(),
         ));
     }
     if let Some(report_id) = req.report_id.as_deref() {
         crate::inbox::validate_id_token(report_id, "report_id")
             .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
     }
-    let (severity, weight) = resolve_bounty_weight(req.severity.as_deref(), req.weight)
-        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+    let finding_id = match req
+        .finding_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(fid) => {
+            if fid.chars().any(char::is_whitespace) {
+                return Err((
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "finding_id must not contain whitespace".to_string(),
+                ));
+            }
+            crate::inbox::validate_id_token(fid, "finding_id")
+                .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
+            Some(fid.to_string())
+        }
+        None => None,
+    };
+    let disclosure_channel = match req
+        .disclosure_channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("mcp_bug_report") => Some("mcp_bug_report".to_string()),
+        Some("gh_pvr") => Some("gh_pvr".to_string()),
+        Some("grandfathered_pilot") => {
+            if !req.grandfathered_pilot {
+                return Err((
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "disclosure_channel \"grandfathered_pilot\" requires grandfathered_pilot=true"
+                        .to_string(),
+                ));
+            }
+            Some("grandfathered_pilot".to_string())
+        }
+        Some(other) => {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                format!(
+                    "disclosure_channel must be one of [\"mcp_bug_report\", \"gh_pvr\", \"grandfathered_pilot\"]; got {other:?}"
+                ),
+            ));
+        }
+        None => None,
+    };
+    let scope = req.scope.unwrap_or_default();
+    let (severity, weight) =
+        resolve_bounty_weight_for_scope(scope, req.severity.as_deref(), req.weight)
+            .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, e))?;
     let Some(anchor) = select_bounty_anchor(anchors) else {
         return Err((
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             "no anchors: pass {\"anchors\": [...]} or set REPUTATION_ANCHORS".to_string(),
         ));
     };
-    let doc_id = bug_bounty_doc_id(&reporter_native, commit);
+    let doc_id = match finding_id.as_deref() {
+        Some(fid) => bug_bounty_doc_id_v2(&reporter_native, commit, fid),
+        None => bug_bounty_doc_id(&reporter_native, commit),
+    };
     Ok(BugBountyEdgeDoc {
         doc_id,
         from: anchor,
@@ -582,6 +736,10 @@ fn build_bounty_edge_doc(
         severity,
         patch_commit: commit.to_string(),
         report_id: req.report_id.clone(),
+        scope,
+        finding_id,
+        disclosure_channel,
+        grandfathered_pilot: req.grandfathered_pilot,
         recorded_at: now,
     })
 }
@@ -754,6 +912,10 @@ mod tests {
             severity: "medium".into(),
             patch_commit: "deadbeef".into(),
             report_id: None,
+            scope: BugBountyScope::ProdCode,
+            finding_id: None,
+            disclosure_channel: None,
+            grandfathered_pilot: false,
             recorded_at: chrono::Utc::now(),
         };
         let remapped = legacy_bounty.to_anchored_trust_edge(&anchors);
@@ -810,6 +972,154 @@ mod tests {
         assert!(
             (ratio - 2.0).abs() < 1e-6,
             "expected exact 2.0x proportional trust ratio, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn v2_doc_ids_strict_sha40_and_scope_gating_protect_eigentrust_and_reputable_tier() {
+        let anchors: HashSet<String> = [crate::inbox::SUPPORT_WALLET_ROOT.to_string()]
+            .into_iter()
+            .collect();
+        let sha40 = "ccac7839866d817e7da2234644d4556b7715fc8a";
+        let now = chrono::Utc::now();
+
+        // 1. Short commit SHA or uppercase hex is rejected to prevent 7-char vs 40-char double-mint.
+        let short_req = RecordBountyRequest {
+            reporter_wallet: "EtWEhrELaj5SVAKp6foyHwxHaQf3dWZjFgWBNburRviZ".into(),
+            patch_commit: "ccac783".into(),
+            severity: Some("medium".into()),
+            weight: None,
+            report_id: None,
+            scope: Some(BugBountyScope::ProdCode),
+            finding_id: Some("issue36-14".into()),
+            disclosure_channel: Some("mcp_bug_report".into()),
+            grandfathered_pilot: false,
+            anchors: None,
+        };
+        assert_eq!(
+            build_bounty_edge_doc(&short_req, &anchors, now)
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+
+        // 2. public_issue disclosure channel is rejected unless grandfathered_pilot is explicitly true.
+        let pub_req = RecordBountyRequest {
+            patch_commit: sha40.into(),
+            disclosure_channel: Some("public_issue".into()),
+            ..short_req
+        };
+        assert_eq!(
+            build_bounty_edge_doc(&pub_req, &anchors, now)
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+
+        // 3. Multiple distinct findings on the same commit + wallet get distinct v2 doc_ids.
+        let req_14 = RecordBountyRequest {
+            reporter_wallet: "EtWEhrELaj5SVAKp6foyHwxHaQf3dWZjFgWBNburRviZ".into(),
+            patch_commit: sha40.into(),
+            severity: Some("medium".into()),
+            weight: Some(2.0),
+            report_id: Some("issue36".into()),
+            scope: Some(BugBountyScope::ProdCode),
+            finding_id: Some("issue36-14".into()),
+            disclosure_channel: Some("grandfathered_pilot".into()),
+            grandfathered_pilot: true,
+            anchors: None,
+        };
+        let req_11 = RecordBountyRequest {
+            finding_id: Some("issue36-11".into()),
+            ..RecordBountyRequest {
+                reporter_wallet: req_14.reporter_wallet.clone(),
+                patch_commit: req_14.patch_commit.clone(),
+                severity: req_14.severity.clone(),
+                weight: req_14.weight,
+                report_id: req_14.report_id.clone(),
+                scope: req_14.scope,
+                finding_id: None,
+                disclosure_channel: req_14.disclosure_channel.clone(),
+                grandfathered_pilot: true,
+                anchors: None,
+            }
+        };
+        let doc_14 = build_bounty_edge_doc(&req_14, &anchors, now).unwrap();
+        let doc_11 = build_bounty_edge_doc(&req_11, &anchors, now).unwrap();
+        assert_ne!(doc_14.doc_id, doc_11.doc_id);
+        assert!(doc_14.doc_id.starts_with("bounty_v2_"));
+
+        // 4. Example / Doc scopes reject positive weight, persist with weight=0.0, and NEVER enter
+        //    EigenTrust or increment `bug_bounties_received` (preventing Reputable tier escalation).
+        let bad_example = RecordBountyRequest {
+            reporter_wallet: "EgGarDjFAEMYWe67X7mzMv4WnC7iQQZzwZKVS8k81J8T".into(),
+            patch_commit: sha40.into(),
+            severity: Some("high".into()),
+            weight: Some(3.5),
+            report_id: Some("issue36".into()),
+            scope: Some(BugBountyScope::Example),
+            finding_id: Some("issue36-04".into()),
+            disclosure_channel: Some("grandfathered_pilot".into()),
+            grandfathered_pilot: true,
+            anchors: None,
+        };
+        assert_eq!(
+            build_bounty_edge_doc(&bad_example, &anchors, now)
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+
+        let example_doc = build_bounty_edge_doc(
+            &RecordBountyRequest {
+                weight: None,
+                ..bad_example
+            },
+            &anchors,
+            now,
+        )
+        .unwrap();
+        assert_eq!(example_doc.scope, BugBountyScope::Example);
+        assert_eq!(example_doc.weight, 0.0);
+
+        let weighted = collect_weighted_bounty_edges(
+            &[doc_14.clone(), doc_11.clone(), example_doc.clone()],
+            &anchors,
+        );
+        assert_eq!(
+            weighted.len(),
+            2,
+            "example bounty must not enter EigenTrust"
+        );
+        let build =
+            build_reputation(&weighted, &anchors, &EigenTrustConfig::default(), now).unwrap();
+        assert!(
+            !build.agents.iter().any(|a| a.wallet == example_doc.to),
+            "example-only wallet must not appear in agent_reputation or gain Reputable tier"
+        );
+        let prod_rep = build
+            .agents
+            .iter()
+            .find(|a| a.wallet == doc_14.to)
+            .expect("prod_code researcher present");
+        assert_eq!(prod_rep.bug_bounties_received, 2);
+
+        // 5. Legacy v1 Firestore docs missing `scope`/`finding_id`/`grandfathered_pilot` still deserialize as ProdCode.
+        let legacy_json = serde_json::json!({
+            "doc_id": "bounty_legacy_v1",
+            "from": crate::inbox::SUPPORT_WALLET_ROOT,
+            "to": "2qu3Do11111111111111111111111111111111111111",
+            "weight": 2.0,
+            "severity": "medium",
+            "patch_commit": "abc1234",
+            "recorded_at": now,
+        });
+        let legacy_doc: BugBountyEdgeDoc = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_doc.scope, BugBountyScope::ProdCode);
+        assert!(!legacy_doc.grandfathered_pilot);
+        assert_eq!(
+            collect_weighted_bounty_edges(&[legacy_doc], &anchors).len(),
+            1
         );
     }
 
@@ -955,7 +1265,7 @@ mod tests {
 
         let bounty_body = serde_json::json!({
             "reporter_wallet": "0x1111111111111111111111111111111111111111",
-            "patch_commit": "abcdef1234567",
+            "patch_commit": "abcdef0123456789abcdef0123456789abcdef01",
             "severity": "medium",
         })
         .to_string();
