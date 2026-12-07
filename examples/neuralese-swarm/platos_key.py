@@ -278,8 +278,14 @@ def apply_procrustes_map(h: torch.Tensor, pmap: dict[str, torch.Tensor]) -> torc
     mu_s = pmap["mu_src"].to(device=device, dtype=torch.float32)
     mu_t = pmap["mu_tgt"].to(device=device, dtype=torch.float32)
     rot = pmap["R"].to(device=device, dtype=torch.float32)
-    scale = pmap["scale"].to(device=device, dtype=torch.float32)
-    return scale * ((h.float() - mu_s) @ rot) + mu_t
+    raw_scale = pmap["scale"]
+    if raw_scale.numel() != 1:
+        raise ValueError(f"Procrustes scale must be scalar, got shape {tuple(raw_scale.shape)}")
+    scale = raw_scale.to(device=device, dtype=torch.float32).reshape(())
+    out = scale * ((h.float() - mu_s) @ rot) + mu_t
+    if not torch.isfinite(out).all():
+        raise ValueError("apply_procrustes_map produced non-finite hidden states")
+    return out
 
 
 def _prefix_token_len(tokenizer: Any) -> int:
@@ -595,6 +601,11 @@ MAX_PROCRUSTES_ORTH_ERR = 1e-2
 MAX_PROCRUSTES_D_SRC = 8192
 MAX_PROCRUSTES_D_TGT = 4096
 MAX_PROCRUSTES_LAYERS = 8
+ALLOWED_PROCRUSTES_SAFETENSORS_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
+# Calibrated with >10x headroom over official v1 weights (peak_abs=970.4, scale_max=18.57)
+MAX_PROCRUSTES_MEAN_ABS = 1e4
+MAX_PROCRUSTES_SCALE = 1e3
+MIN_PROCRUSTES_SCALE = 1e-6
 
 
 def compute_orthogonality_error(R: torch.Tensor) -> float:
@@ -619,7 +630,7 @@ def load_procrustes_safetensors(
     expected_sha256: str | None = None,
     max_orth_err: float = MAX_PROCRUSTES_ORTH_ERR,
 ) -> tuple[list[int], list[dict[str, torch.Tensor]], dict[str, Any]]:
-    """Load a `.safetensors` Plato's Key file with fail-closed SHA-256 and recomputed orthogonality verification."""
+    """Load a `.safetensors` Plato's Key file with header-first shape/dtype, SHA-256, and orthogonality checks."""
     path = Path(path)
     if expected_sha256 is not None:
         actual = file_sha256(path)
@@ -627,13 +638,82 @@ def load_procrustes_safetensors(
             raise ValueError(
                 f"Procrustes SHA-256 mismatch for {path}: expected={expected_sha256}, actual={actual}"
             )
+
+    # Header-first validation BEFORE loading any tensor data into RAM (blocks broadcast OOM & extra tensors).
     with safe_open(str(path), framework="pt", device="cpu") as f:
         raw_meta = dict(f.metadata() or {})
-    tap_layers: list[int] = json.loads(raw_meta["tap_layers"])
-    if not (1 <= len(tap_layers) <= MAX_PROCRUSTES_LAYERS):
-        raise ValueError(
-            f"Procrustes tap_layers length ({len(tap_layers)}) outside safe bounds [1, {MAX_PROCRUSTES_LAYERS}]"
-        )
+        if "tap_layers" not in raw_meta:
+            raise ValueError("Procrustes metadata missing required 'tap_layers'")
+        try:
+            tap_layers = json.loads(raw_meta["tap_layers"])
+        except Exception as exc:
+            raise ValueError(f"invalid Procrustes tap_layers metadata: {exc}") from exc
+        if (
+            not isinstance(tap_layers, list)
+            or not (1 <= len(tap_layers) <= MAX_PROCRUSTES_LAYERS)
+            or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in tap_layers)
+        ):
+            raise ValueError(
+                f"Procrustes tap_layers ({tap_layers!r}) outside safe bounds [1, {MAX_PROCRUSTES_LAYERS}]"
+            )
+
+        expected_keys = {
+            f"layer_{i}.{suffix}"
+            for i in range(len(tap_layers))
+            for suffix in ("mu_src", "mu_tgt", "R", "scale", "orth_err")
+        }
+        actual_keys = set(f.keys())
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            extra = sorted(actual_keys - expected_keys)
+            raise ValueError(
+                f"Procrustes safetensors key mismatch before load (missing={missing[:3]}, extra={extra[:3]})"
+            )
+
+        expected_dims: tuple[int, int] | None = None
+        for i in range(len(tap_layers)):
+            shapes_i: dict[str, tuple[int, ...]] = {}
+            for suffix in ("mu_src", "mu_tgt", "R", "scale", "orth_err"):
+                key = f"layer_{i}.{suffix}"
+                sl = f.get_slice(key)
+                dt = sl.get_dtype()
+                if dt not in ALLOWED_PROCRUSTES_SAFETENSORS_DTYPES:
+                    raise ValueError(
+                        f"Procrustes {key} has unsupported dtype {dt!r}; "
+                        f"allowed={sorted(ALLOWED_PROCRUSTES_SAFETENSORS_DTYPES)}"
+                    )
+                shapes_i[suffix] = tuple(sl.get_shape())
+
+            r_shape = shapes_i["R"]
+            if (
+                len(r_shape) != 2
+                or not (1 <= r_shape[0] <= MAX_PROCRUSTES_D_SRC)
+                or not (1 <= r_shape[1] <= MAX_PROCRUSTES_D_TGT)
+            ):
+                raise ValueError(
+                    f"Procrustes layer_{i}.R shape {r_shape} exceeds bounds ({MAX_PROCRUSTES_D_SRC}, {MAX_PROCRUSTES_D_TGT})"
+                )
+            d_src_i, d_tgt_i = r_shape
+            if expected_dims is None:
+                expected_dims = (d_src_i, d_tgt_i)
+            elif expected_dims != (d_src_i, d_tgt_i):
+                raise ValueError(
+                    f"Procrustes layer_{i}.R shape {r_shape} inconsistent with layer_0 {expected_dims}"
+                )
+            if shapes_i["mu_src"] != (d_src_i,) or shapes_i["mu_tgt"] != (d_tgt_i,):
+                raise ValueError(
+                    f"Procrustes layer_{i} mean shape mismatch before load: "
+                    f"mu_src={shapes_i['mu_src']}, mu_tgt={shapes_i['mu_tgt']}, R={r_shape}"
+                )
+            if shapes_i["scale"] not in ((), (1,)):
+                raise ValueError(
+                    f"Procrustes layer_{i}.scale must be scalar () or (1,), got shape {shapes_i['scale']}"
+                )
+            if shapes_i["orth_err"] not in ((), (1,)):
+                raise ValueError(
+                    f"Procrustes layer_{i}.orth_err must be scalar () or (1,), got shape {shapes_i['orth_err']}"
+                )
+
     tensors = safetensors_load_file(str(path), device="cpu")
     maps: list[dict[str, torch.Tensor]] = []
     recomputed_orth_errs: list[float] = []
@@ -641,17 +721,21 @@ def load_procrustes_safetensors(
         mu_src = tensors[f"layer_{i}.mu_src"].float()
         mu_tgt = tensors[f"layer_{i}.mu_tgt"].float()
         R = tensors[f"layer_{i}.R"].float()
-        scale = tensors[f"layer_{i}.scale"].float()
+        scale = tensors[f"layer_{i}.scale"].float().reshape(())
         for tname, tval in (("mu_src", mu_src), ("mu_tgt", mu_tgt), ("R", R), ("scale", scale)):
             if not torch.isfinite(tval).all():
                 raise ValueError(f"Procrustes layer_{i}.{tname} contains non-finite values")
-        if R.ndim != 2 or not (1 <= R.shape[0] <= MAX_PROCRUSTES_D_SRC) or not (1 <= R.shape[1] <= MAX_PROCRUSTES_D_TGT):
+        for mname, mval in (("mu_src", mu_src), ("mu_tgt", mu_tgt)):
+            peak = float(mval.abs().max().item()) if mval.numel() > 0 else 0.0
+            if peak > MAX_PROCRUSTES_MEAN_ABS:
+                raise ValueError(
+                    f"Procrustes layer_{i}.{mname} max abs ({peak:.3g}) exceeds safe ceiling ({MAX_PROCRUSTES_MEAN_ABS:.3g})"
+                )
+        scale_val = float(scale.item())
+        if not (MIN_PROCRUSTES_SCALE <= scale_val <= MAX_PROCRUSTES_SCALE):
             raise ValueError(
-                f"Procrustes layer_{i}.R shape {tuple(R.shape)} exceeds bounds ({MAX_PROCRUSTES_D_SRC}, {MAX_PROCRUSTES_D_TGT})"
-            )
-        if mu_src.shape != (R.shape[0],) or mu_tgt.shape != (R.shape[1],):
-            raise ValueError(
-                f"Procrustes layer_{i} mean shape mismatch: mu_src={tuple(mu_src.shape)}, mu_tgt={tuple(mu_tgt.shape)}, R={tuple(R.shape)}"
+                f"Procrustes layer_{i}.scale ({scale_val:.3g}) outside safe bounds "
+                f"[{MIN_PROCRUSTES_SCALE:.3g}, {MAX_PROCRUSTES_SCALE:.3g}]"
             )
         orth_err_val = compute_orthogonality_error(R)
         if orth_err_val > max_orth_err:

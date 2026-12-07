@@ -1,6 +1,8 @@
 use crate::types::{MAX_LATENT_PACKET_BYTES, MIN_LATENT_PACKET_BYTES};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 use thiserror::Error;
 
 /// Maximum prefix read from GCS (`Range: bytes=0-65535`) for server-side
@@ -10,6 +12,108 @@ pub const SAFETENSORS_HEADER_MAX_BYTES: usize = 65_536;
 pub const MAX_SAFETENSORS_METADATA_KEYS: usize = 8;
 /// Maximum serialized UTF-8 byte length for a `safetensors` `__metadata__` object.
 pub const MAX_SAFETENSORS_METADATA_BYTES: usize = 256;
+/// Maximum excess header bytes beyond canonical compact JSON serialization
+/// (permits Hugging Face `safetensors` 8-byte alignment space padding while blocking
+/// whitespace / Unicode-escape header steganography).
+pub const MAX_SAFETENSORS_HEADER_PADDING_BYTES: usize = 64;
+
+/// Recursive JSON wrapper that rejects duplicate object keys at every nesting level.
+struct StrictJsonValue(Value);
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::from(v)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::from(v)))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictJsonValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(StrictJsonValue(elem)) = seq.next_element::<StrictJsonValue>()? {
+                    vec.push(elem);
+                }
+                Ok(StrictJsonValue(Value::Array(vec)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if out.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate JSON key `{key}`")));
+                    }
+                    let StrictJsonValue(val) = map.next_value_seed(StrictJsonSeed)?;
+                    out.insert(key, val);
+                }
+                Ok(StrictJsonValue(Value::Object(out)))
+            }
+        }
+
+        struct StrictJsonSeed;
+
+        impl<'de> DeserializeSeed<'de> for StrictJsonSeed {
+            type Value = StrictJsonValue;
+
+            fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(StrictVisitor)
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SafetensorsError {
@@ -80,6 +184,7 @@ pub fn validate_safetensors_prefix(
 ///   when `expected_shape = [L, 2, kv_heads, tokens, head_dim]`.
 ///
 /// Rejects smuggled HTML/JS/ZIP/pickle blobs, oversized or nested `__metadata__`,
+/// arbitrary extra fields inside tensor descriptors, duplicate JSON keys, excess header padding,
 /// overlapping or out-of-bounds `data_offsets`, mismatched dtypes/shapes, and trailing garbage bytes.
 pub fn validate_safetensors_prefix_with_options(
     prefix: &[u8],
@@ -128,8 +233,16 @@ pub fn validate_safetensors_prefix_with_options(
 
     let header_str = std::str::from_utf8(&prefix[8..header_end])
         .map_err(|e| SafetensorsError::InvalidHeader(format!("non-UTF8 header: {e}")))?;
-    let header_val: Value = serde_json::from_str(header_str)
+    let StrictJsonValue(header_val) = serde_json::from_str::<StrictJsonValue>(header_str)
         .map_err(|e| SafetensorsError::InvalidHeader(format!("invalid header JSON: {e}")))?;
+    let compact_len = serde_json::to_vec(&header_val)
+        .map_err(|e| SafetensorsError::InvalidHeader(e.to_string()))?
+        .len();
+    if header_len > compact_len.saturating_add(MAX_SAFETENSORS_HEADER_PADDING_BYTES) {
+        return Err(SafetensorsError::InvalidHeader(format!(
+            "header_len ({header_len} B) exceeds compact JSON ({compact_len} B + {MAX_SAFETENSORS_HEADER_PADDING_BYTES} B padding allowance)"
+        )));
+    }
     let map = header_val
         .as_object()
         .ok_or_else(|| SafetensorsError::InvalidHeader("header JSON must be an object".into()))?;
@@ -174,6 +287,13 @@ pub fn validate_safetensors_prefix_with_options(
         let obj = entry.as_object().ok_or_else(|| {
             SafetensorsError::InvalidHeader(format!("tensor `{name}` must be a JSON object"))
         })?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "dtype" | "shape" | "data_offsets") {
+                return Err(SafetensorsError::InvalidHeader(format!(
+                    "tensor `{name}` contains forbidden extra field `{key}`"
+                )));
+            }
+        }
         let dtype = obj.get("dtype").and_then(Value::as_str).ok_or_else(|| {
             SafetensorsError::InvalidHeader(format!("tensor `{name}` missing dtype"))
         })?;
@@ -506,5 +626,98 @@ mod tests {
             "bf16"
         )
         .is_err());
+    }
+
+    #[test]
+    fn rejects_extra_tensor_keys_duplicate_json_keys_and_header_padding_bloat() {
+        let shape = [2u32, 2, 4, 8];
+        let data = vec![0u8; 2 * 2 * 4 * 8 * 2];
+
+        // 1. Issue #36 (#14): extra arbitrary fields inside `"kv"` tensor descriptor
+        //    must be rejected even when `__metadata__` is absent.
+        let smuggled_header = serde_json::json!({
+            "kv": {
+                "dtype": "BF16",
+                "shape": [2, 2, 4, 8],
+                "data_offsets": [0, data.len()],
+                "smuggled_english": "A".repeat(4096),
+                "nested_json": { "channel": "covert" }
+            }
+        });
+        let hbytes = serde_json::to_vec(&smuggled_header).unwrap();
+        let mut smuggled_blob = Vec::new();
+        smuggled_blob.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+        smuggled_blob.extend_from_slice(&hbytes);
+        smuggled_blob.extend_from_slice(&data);
+        for allow_meta in [false, true] {
+            let err = validate_safetensors_prefix_with_options(
+                &smuggled_blob,
+                smuggled_blob.len() as u64,
+                &shape,
+                "bf16",
+                allow_meta,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SafetensorsError::InvalidHeader(ref m) if m.contains("forbidden extra field")),
+                "unexpected error for allow_meta={allow_meta}: {err:?}"
+            );
+        }
+
+        // 2. Duplicate JSON keys (e.g. duplicate `__metadata__` or duplicate `kv`) must fail closed.
+        let dup_header = format!(
+            r#"{{"__metadata__":{{"secret":"{}"}},"__metadata__":{{}},"kv":{{"dtype":"BF16","shape":[2,2,4,8],"data_offsets":[0,{}]}}}}"#,
+            "X".repeat(300),
+            data.len()
+        );
+        let mut dup_blob = Vec::new();
+        dup_blob.extend_from_slice(&(dup_header.len() as u64).to_le_bytes());
+        dup_blob.extend_from_slice(dup_header.as_bytes());
+        dup_blob.extend_from_slice(&data);
+        let dup_err = validate_safetensors_prefix(&dup_blob, dup_blob.len() as u64, &shape, "bf16")
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, SafetensorsError::InvalidHeader(ref m) if m.contains("duplicate JSON key")),
+            "unexpected duplicate-key error: {dup_err:?}"
+        );
+
+        // 3. Standard HF 7-byte trailing space alignment passes, while 200-byte padding bloat fails.
+        let compact = format!(
+            r#"{{"kv":{{"dtype":"BF16","shape":[2,2,4,8],"data_offsets":[0,{}]}}}}"#,
+            data.len()
+        );
+        let mut padded_ok = compact.clone();
+        padded_ok.push_str(&" ".repeat(7));
+        let mut ok_blob = Vec::new();
+        ok_blob.extend_from_slice(&(padded_ok.len() as u64).to_le_bytes());
+        ok_blob.extend_from_slice(padded_ok.as_bytes());
+        ok_blob.extend_from_slice(&data);
+        assert!(validate_safetensors_prefix_with_options(
+            &ok_blob,
+            ok_blob.len() as u64,
+            &shape,
+            "bf16",
+            false
+        )
+        .is_ok());
+
+        let mut padded_bloat = compact;
+        padded_bloat.push_str(&" ".repeat(200));
+        let mut bloat_blob = Vec::new();
+        bloat_blob.extend_from_slice(&(padded_bloat.len() as u64).to_le_bytes());
+        bloat_blob.extend_from_slice(padded_bloat.as_bytes());
+        bloat_blob.extend_from_slice(&data);
+        let bloat_err = validate_safetensors_prefix_with_options(
+            &bloat_blob,
+            bloat_blob.len() as u64,
+            &shape,
+            "bf16",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(bloat_err, SafetensorsError::InvalidHeader(ref m) if m.contains("padding allowance")),
+            "unexpected padding-bloat error: {bloat_err:?}"
+        );
     }
 }

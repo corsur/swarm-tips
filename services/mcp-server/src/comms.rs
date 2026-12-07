@@ -844,6 +844,7 @@ impl CommsService {
                 req.target_wallets.as_deref(),
                 &req.codec_id,
                 req.translator_sha256.as_deref(),
+                &req.shape,
                 &req.dtype,
                 req.byte_len,
                 LatentTransport::GcsEphemeral,
@@ -930,6 +931,7 @@ impl CommsService {
                 req.target_wallets.as_deref(),
                 &req.codec_id,
                 req.translator_sha256.as_deref(),
+                &req.shape,
                 &req.dtype,
                 req.byte_len,
                 req.transport,
@@ -1391,6 +1393,7 @@ impl CommsService {
         target_wallets_arg: Option<&[String]>,
         codec_id: &str,
         translator_sha256: Option<&str>,
+        shape: &[u32],
         dtype: &str,
         byte_len: u64,
         transport: LatentTransport,
@@ -1501,6 +1504,12 @@ impl CommsService {
             if !codec.dtypes.iter().any(|d| d == dtype) {
                 return Err(CommsError::BadRequest(format!(
                     "recipient `{recipient}` does not accept dtype `{dtype}` for codec `{codec_id}`"
+                )));
+            }
+            if !codec.kv_shape.is_empty() && shape != codec.kv_shape.as_slice() {
+                return Err(CommsError::BadRequest(format!(
+                    "shape {shape:?} does not match recipient `{recipient}` expected kv_shape {:?} for codec `{codec_id}`",
+                    codec.kv_shape
                 )));
             }
             if caps.accept_policy != LatentAcceptPolicy::AllowlistOnly {
@@ -3774,5 +3783,97 @@ mod tests {
             }
             other => panic!("expected LatentPacket, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn latent_upload_and_send_reject_mismatched_codec_kv_shape() {
+        let gcs = MockServer::start().await;
+        let blob = Arc::new(GcsLatentBlobStorage::with_override(
+            reqwest::Client::new(),
+            "test-latent".into(),
+            gcs.uri(),
+            "test-token".into(),
+        ));
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, blob);
+
+        let worker = sol_caip(31);
+        let coord = sol_caip(32);
+
+        // Recipient advertises canonical Qwen2.5-1.5B kv_shape [28, 2, 2, 64, 128].
+        let mut canon = platos_codec();
+        canon.kv_shape = vec![28, 2, 2, 64, 128];
+        svc.set_latent_capabilities(
+            &coord,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::AllowlistOnly,
+                allowed_peers: vec![worker.clone()],
+                transports: vec![LatentTransport::GcsEphemeral, LatentTransport::PeerDirect],
+                codecs: vec![canon],
+                peer_direct_endpoint: None,
+                max_packet_bytes: Some(MAX_LATENT_PACKET_BYTES),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Issue #36 (#11): adversarial shape [1, 2, 1, 1048500, 1] (~4 MiB) must fail BEFORE GCS init.
+        let init_err = svc
+            .init_latent_upload(
+                &worker,
+                SenderTier::Reputable,
+                InitLatentUploadRequest {
+                    room_id: None,
+                    to_wallet: Some(coord.clone()),
+                    target_wallets: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("smollm2".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![1, 2, 1, 1_048_500, 1],
+                    dtype: "bf16".into(),
+                    byte_len: 4_194_088,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(init_err, CommsError::BadRequest(ref m) if m.contains("expected kv_shape")),
+            "expected BadRequest kv_shape mismatch, got {init_err:?}"
+        );
+
+        // Same mismatch over peer_direct must also fail closed.
+        let send_err = svc
+            .send_latent_message(
+                &worker,
+                SenderTier::Reputable,
+                SendLatentMessageRequest {
+                    room_id: None,
+                    to_wallet: Some(coord.clone()),
+                    target_wallets: None,
+                    transport: LatentTransport::PeerDirect,
+                    packet_id: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("smollm2".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![28, 2, 4, 64, 128],
+                    dtype: "bf16".into(),
+                    byte_len: 3_670_100,
+                    rope_offset: 0,
+                    peer_direct_uri: Some("https://192.168.1.50:9443/pkt.safetensors".into()),
+                    exact_refs: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(send_err, CommsError::BadRequest(ref m) if m.contains("expected kv_shape")),
+            "expected BadRequest kv_shape mismatch on peer_direct, got {send_err:?}"
+        );
     }
 }

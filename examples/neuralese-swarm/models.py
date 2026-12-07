@@ -272,6 +272,8 @@ class UniversalNeuraleseTranslator(nn.Module):
         raw = raw.permute(0, 2, 3, 4, 1, 5).contiguous()
         scale = (self.qwen_kv_rms * self.kv_gate).view(1, self.qwen_layers, 2, 1, 1, 1)
         raw = raw * scale
+        if not torch.isfinite(raw).all():
+            raise ValueError("UniversalNeuraleseTranslator.forward produced non-finite KV outputs")
         return raw[:, :, 0], raw[:, :, 1]
 
     def save_safetensors(
@@ -324,7 +326,16 @@ class UniversalNeuraleseTranslator(nn.Module):
                 )
         with safe_open(str(path), framework="pt", device="cpu") as f:
             meta = dict(f.metadata() or {})
-            file_shapes = {k: tuple(f.get_slice(k).get_shape()) for k in f.keys()}
+            file_shapes: dict[str, tuple[int, ...]] = {}
+            for k in f.keys():
+                sl = f.get_slice(k)
+                dt = sl.get_dtype()
+                if dt not in ALLOWED_TRANSLATOR_SAFETENSORS_DTYPES:
+                    raise ValueError(
+                        f"translator tensor {k!r} has unsupported dtype {dt!r}; "
+                        f"allowed={sorted(ALLOWED_TRANSLATOR_SAFETENSORS_DTYPES)}"
+                    )
+                file_shapes[k] = tuple(sl.get_shape())
 
         def _bounded_int(key: str, default: int, lo: int, hi: int) -> int:
             raw = meta.get(key, default)
@@ -411,12 +422,37 @@ class UniversalNeuraleseTranslator(nn.Module):
         for k, v in sd.items():
             if not torch.isfinite(v).all():
                 raise ValueError(f"translator tensor {k!r} contains NaN or Inf")
+            peak = float(v.abs().max().item()) if v.numel() > 0 else 0.0
+            if k in TRANSLATOR_BUFFER_KEYS:
+                if peak > MAX_TRANSLATOR_BUFFER_ABS:
+                    raise ValueError(
+                        f"translator buffer {k!r} max abs ({peak:.3g}) exceeds safe ceiling ({MAX_TRANSLATOR_BUFFER_ABS:.3g})"
+                    )
+            else:
+                if peak > MAX_TRANSLATOR_WEIGHT_ABS:
+                    raise ValueError(
+                        f"translator weight {k!r} max abs ({peak:.3g}) exceeds safe ceiling ({MAX_TRANSLATOR_WEIGHT_ABS:.3g})"
+                    )
+        in_rms_min = float(sd["in_rms"].min().item())
+        in_rms_max = float(sd["in_rms"].max().item())
+        if in_rms_min < MIN_TRANSLATOR_IN_RMS or in_rms_max > MAX_TRANSLATOR_IN_RMS:
+            raise ValueError(
+                f"translator in_rms range [{in_rms_min:.3g}, {in_rms_max:.3g}] outside safe bounds "
+                f"[{MIN_TRANSLATOR_IN_RMS:.3g}, {MAX_TRANSLATOR_IN_RMS:.3g}]"
+            )
         model.load_state_dict(sd, strict=True)
         model.to(device).eval()
         return model, meta
 
 
 MAX_TRANSLATOR_PARAMS = 120_000_000
+ALLOWED_TRANSLATOR_SAFETENSORS_DTYPES = frozenset({"BF16", "F16", "F32"})
+TRANSLATOR_BUFFER_KEYS = frozenset({"in_mean", "in_rms", "qwen_kv_rms", "kv_gate"})
+# Calibrated with >10x headroom over official v1 weights (weight_max=1.05, buffer_max=966.1, in_rms=[3.11, 16.51])
+MAX_TRANSLATOR_BUFFER_ABS = 1e4
+MAX_TRANSLATOR_WEIGHT_ABS = 100.0
+MIN_TRANSLATOR_IN_RMS = 1e-3
+MAX_TRANSLATOR_IN_RMS = 1e4
 
 
 def estimate_translator_params(
@@ -443,8 +479,18 @@ def estimate_translator_params(
     return buffers + layer_projs + norms + latents + n_blocks * per_block + kv_head + kv_gate
 
 
-MAX_KV_ABS_VALUE = 1e3
-MAX_KV_SLOT_L2_NORM = 1e4
+ALLOWED_KV_TORCH_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+MAX_KV_SLOTS = 256
+# Calibrated from official v1 real KV peaks (k_peak=150.2, v_peak=16.4, slot_l2_peak=564.0)
+MAX_KV_ABS_VALUE = 512.0
+MAX_KV_VALUE_ABS_VALUE = 128.0
+MAX_KV_SLOT_L2_NORM = 2048.0
+MAX_KV_VALUE_SLOT_L2_NORM = 512.0
+# Tighter float16 ceilings preventing IEEE-754 fp16 (>65,504) o_proj/SwiGLU NaN collapse on T4 / eager fp16
+MAX_KV_ABS_VALUE_FP16 = 384.0
+MAX_KV_VALUE_ABS_VALUE_FP16 = 64.0
+MAX_KV_SLOT_L2_NORM_FP16 = 1536.0
+MAX_KV_VALUE_SLOT_L2_NORM_FP16 = 256.0
 
 
 def validate_kv_tensor_values(
@@ -452,24 +498,78 @@ def validate_kv_tensor_values(
     v_batch: torch.Tensor,
     *,
     max_abs: float = MAX_KV_ABS_VALUE,
+    max_v_abs: float = MAX_KV_VALUE_ABS_VALUE,
     max_slot_l2: float = MAX_KV_SLOT_L2_NORM,
+    max_v_slot_l2: float = MAX_KV_VALUE_SLOT_L2_NORM,
+    max_slots: int = MAX_KV_SLOTS,
+    receiver_dtype: torch.dtype | None = None,
 ) -> None:
-    """Fail-closed numerical hygiene check before injecting untrusted KV packets into attention."""
+    """Fail-closed numerical & shape hygiene check before injecting untrusted KV packets into attention."""
     for name, t in (("k_batch", k_batch), ("v_batch", v_batch)):
         if t.ndim != 5:
             raise ValueError(f"{name} must be 5D [N, L, H_kv, K_slots, D_h], got shape {tuple(t.shape)}")
+        if t.dtype not in ALLOWED_KV_TORCH_DTYPES:
+            raise ValueError(
+                f"{name} has unsupported dtype {t.dtype}; allowed={[str(d) for d in ALLOWED_KV_TORCH_DTYPES]}"
+            )
+    if k_batch.shape != v_batch.shape:
+        raise ValueError(
+            f"k_batch shape {tuple(k_batch.shape)} does not match v_batch shape {tuple(v_batch.shape)}"
+        )
+    k_slots = int(k_batch.shape[3])
+    if not (1 <= k_slots <= max_slots):
+        raise ValueError(f"K_slots ({k_slots}) outside safe bounds [1, {max_slots}]")
+
+    eff_k_abs = max_abs
+    eff_v_abs = min(max_abs, max_v_abs)
+    eff_k_l2 = max_slot_l2
+    eff_v_l2 = min(max_slot_l2, max_v_slot_l2)
+    if receiver_dtype == torch.float16 or k_batch.dtype == torch.float16 or v_batch.dtype == torch.float16:
+        eff_k_abs = min(eff_k_abs, MAX_KV_ABS_VALUE_FP16)
+        eff_v_abs = min(eff_v_abs, MAX_KV_VALUE_ABS_VALUE_FP16)
+        eff_k_l2 = min(eff_k_l2, MAX_KV_SLOT_L2_NORM_FP16)
+        eff_v_l2 = min(eff_v_l2, MAX_KV_VALUE_SLOT_L2_NORM_FP16)
+
+    for name, t, abs_lim, l2_lim in (
+        ("k_batch", k_batch, eff_k_abs, eff_k_l2),
+        ("v_batch", v_batch, eff_v_abs, eff_v_l2),
+    ):
         tf = t.float()
         if not torch.isfinite(tf).all():
             raise ValueError(f"{name} contains non-finite (NaN/Inf) entries")
         peak = float(tf.abs().max().item()) if tf.numel() > 0 else 0.0
-        if peak > max_abs:
-            raise ValueError(f"{name} max abs ({peak:.3g}) exceeds safe ceiling ({max_abs:.3g})")
+        if peak > abs_lim:
+            raise ValueError(f"{name} max abs ({peak:.3g}) exceeds safe ceiling ({abs_lim:.3g})")
         slot_norms = tf.norm(dim=-1)
         peak_norm = float(slot_norms.max().item()) if slot_norms.numel() > 0 else 0.0
-        if peak_norm > max_slot_l2:
+        if peak_norm > l2_lim:
             raise ValueError(
-                f"{name} max per-slot L2 norm ({peak_norm:.3g}) exceeds safe ceiling ({max_slot_l2:.3g})"
+                f"{name} max per-slot L2 norm ({peak_norm:.3g}) exceeds safe ceiling ({l2_lim:.3g})"
             )
+
+
+def _validate_kv_matches_receiver(
+    qwen: AutoModelForCausalLM,
+    k_pre: torch.Tensor,
+    v_val: torch.Tensor,
+) -> None:
+    """Reject KV shape mismatches (layers, kv_heads, head_dim, slots) BEFORE RoPE / attention allocation."""
+    if k_pre.ndim != 5 or v_val.ndim != 5 or k_pre.shape != v_val.shape:
+        raise ValueError(
+            f"KV tensors must be matching 5D [N, L, H_kv, K_slots, D_h], got K={tuple(k_pre.shape)}, V={tuple(v_val.shape)}"
+        )
+    _bsz, n_layers, h_kv, k_slots, d_h = k_pre.shape
+    if not (1 <= k_slots <= MAX_KV_SLOTS):
+        raise ValueError(f"KV slot count ({k_slots}) outside safe bounds [1, {MAX_KV_SLOTS}]")
+    cfg = qwen.config
+    exp_layers = int(cfg.num_hidden_layers)
+    exp_kv_heads = int(cfg.num_key_value_heads)
+    exp_head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads))
+    if (n_layers, h_kv, d_h) != (exp_layers, exp_kv_heads, exp_head_dim):
+        raise ValueError(
+            f"KV shape (layers={n_layers}, kv_heads={h_kv}, head_dim={d_h}) does not match receiver "
+            f"(layers={exp_layers}, kv_heads={exp_kv_heads}, head_dim={exp_head_dim})"
+        )
 
 
 def inject_kv_with_rope(
@@ -479,6 +579,7 @@ def inject_kv_with_rope(
     offset: int = 0,
 ) -> DynamicCache:
     """Apply Qwen2.5 rotary embeddings at `offset..offset+K_slots` and pack into `DynamicCache`."""
+    _validate_kv_matches_receiver(qwen, k_pre, v_val)
     bsz, n_layers, _h_kv, k_slots, _d_h = k_pre.shape
     dtype = qwen.dtype
     k_pre = k_pre.to(device=qwen.device, dtype=dtype)
@@ -506,7 +607,8 @@ def score_kv_candidates(
     offset: int = 0,
 ) -> list[float]:
     """Score a batch of `[N, L, H_kv, K_slots, D_h]` candidate KV caches against `query_prompt`."""
-    validate_kv_tensor_values(k_batch, v_batch)
+    _validate_kv_matches_receiver(qwen, k_batch, v_batch)
+    validate_kv_tensor_values(k_batch, v_batch, receiver_dtype=qwen.dtype)
     n_cands = k_batch.shape[0]
     k_slots = k_batch.shape[3]
     yes_id = qwen_tok.encode(" Yes", add_special_tokens=False)[0]
@@ -529,6 +631,8 @@ def score_kv_candidates(
         use_cache=False,
     ).last_hidden_state
     logits = qwen.lm_head(hd[:, -1, :]).float()
+    if not torch.isfinite(logits).all():
+        raise ValueError("receiver produced non-finite logits during KV candidate scoring")
     scores = (logits[:, yes_id] - logits[:, no_id]).cpu().tolist()
     return [float(s) for s in scores]
 

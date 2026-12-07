@@ -322,3 +322,143 @@ def test_harvest_live_archive_disjoint_splits_and_minhash_dedup() -> None:
     lo, hi = bootstrap_ci95([True] * 80 + [False] * 20)
     assert 0.70 < lo < 0.80 < hi < 0.90
 
+
+def test_issue36_break_v1_regressions(tmp_path: Path) -> None:
+    """Regression suite covering all Issue #36 Break-v1 exploits (#04, #11, #12, #14, #30, #40)."""
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file as st_save_file
+
+    from models import inject_kv_with_rope, validate_kv_tensor_values
+
+    # 1. Issue #36 (#30): F8_E4M3 wire packet must fail closed with LatentSecurityError (never NotImplementedError).
+    fp8_raw_data = bytes(2 * 2 * 2 * 4 * 8)
+    fp8_header = json.dumps(
+        {"kv": {"dtype": "F8_E4M3", "shape": [2, 2, 2, 4, 8], "data_offsets": [0, len(fp8_raw_data)]}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    fp8_blob = len(fp8_header).to_bytes(8, "little") + fp8_header + fp8_raw_data
+    fp8_sha = hashlib.sha256(fp8_blob).hexdigest()
+    with pytest.raises(LatentSecurityError, match="unsupported safetensors wire dtype"):
+        validate_and_load_kv_safetensors(fp8_blob, fp8_sha, expected_shape=[2, 2, 2, 4, 8])
+
+    # 2. Issue #36 (#14): extra arbitrary fields inside "kv" descriptor & duplicate keys & padding bloat fail closed.
+    bf16_data = bytes(2 * 2 * 2 * 4 * 8 * 2)
+    smuggle_header = json.dumps(
+        {
+            "kv": {
+                "dtype": "BF16",
+                "shape": [2, 2, 2, 4, 8],
+                "data_offsets": [0, len(bf16_data)],
+                "smuggled_english": "A" * 4096,
+            }
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    smuggle_blob = len(smuggle_header).to_bytes(8, "little") + smuggle_header + bf16_data
+    with pytest.raises(LatentSecurityError, match="forbidden extra fields"):
+        validate_and_load_kv_safetensors(
+            smuggle_blob,
+            hashlib.sha256(smuggle_blob).hexdigest(),
+            expected_shape=[2, 2, 2, 4, 8],
+        )
+
+    dup_header = (
+        f'{{"__metadata__":{{"a":"b"}},"__metadata__":{{}},'
+        f'"kv":{{"dtype":"BF16","shape":[2,2,2,4,8],"data_offsets":[0,{len(bf16_data)}]}}}}'
+    ).encode("utf-8")
+    dup_blob = len(dup_header).to_bytes(8, "little") + dup_header + bf16_data
+    with pytest.raises(LatentSecurityError, match="duplicate JSON key"):
+        validate_and_load_kv_safetensors(dup_blob, hashlib.sha256(dup_blob).hexdigest())
+
+    # 3. Issue #36 (#11): adversarial shape [1, 2, 1, 1048500, 1] blocked in protocol.py AND models.py BEFORE RoPE!
+    huge_slot_data = bytes(1 * 2 * 1 * 512 * 1 * 2)
+    huge_slot_hdr = json.dumps(
+        {"kv": {"dtype": "BF16", "shape": [1, 2, 1, 512, 1], "data_offsets": [0, len(huge_slot_data)]}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    huge_slot_blob = len(huge_slot_hdr).to_bytes(8, "little") + huge_slot_hdr + huge_slot_data
+    with pytest.raises(LatentSecurityError, match="slot count"):
+        validate_and_load_kv_safetensors(huge_slot_blob, hashlib.sha256(huge_slot_blob).hexdigest())
+
+    fake_qwen = SimpleNamespace(
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(num_hidden_layers=28, num_key_value_heads=2, hidden_size=1536, num_attention_heads=12),
+    )
+    bad_head_k = torch.zeros(1, 28, 4, 64, 128, dtype=torch.bfloat16)
+    bad_head_v = torch.zeros(1, 28, 4, 64, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="does not match receiver"):
+        inject_kv_with_rope(fake_qwen, bad_head_k, bad_head_v)  # type: ignore[arg-type]
+
+    # 4. Issue #36 (#04): F16 KV packet with val=880.0 (even 1-slot) rejected BEFORE attention overflow!
+    k_fp16_poison = torch.zeros(1, 2, 2, 8, 16, dtype=torch.float16)
+    v_fp16_poison = torch.zeros(1, 2, 2, 8, 16, dtype=torch.float16)
+    k_fp16_poison[:, :, :, 0, :] = 880.0
+    v_fp16_poison[:, :, :, 0, :] = 880.0
+    with pytest.raises(ValueError, match="exceeds safe ceiling"):
+        validate_kv_tensor_values(k_fp16_poison, v_fp16_poison, receiver_dtype=torch.float16)
+
+    # Legitimate official v1 KV scale (k_peak ~ 150, v_peak ~ 16.4) still passes on both bf16 and fp16!
+    k_legit = torch.zeros(1, 2, 2, 8, 128, dtype=torch.bfloat16)
+    v_legit = torch.zeros(1, 2, 2, 8, 128, dtype=torch.bfloat16)
+    k_legit[0, 0, 0, 0, 0] = 155.0
+    v_legit[0, 0, 0, 0, 0] = 18.0
+    validate_kv_tensor_values(k_legit, v_legit, receiver_dtype=torch.float16)
+    validate_kv_tensor_values(k_legit, v_legit, receiver_dtype=torch.bfloat16)
+
+    # 5. Issue #36 (#12): post-27ee515 finite translator with in_mean=1e38 / in_rms=1e-5 must be rejected at load!
+    tr = UniversalNeuraleseTranslator(
+        n_tap_layers=2,
+        d_in=256,
+        d_lat=64,
+        n_heads=4,
+        n_blocks=1,
+        n_slots=8,
+        qwen_layers=2,
+        qwen_kv_heads=2,
+        qwen_head_dim=64,
+    )
+    tr.in_mean.fill_(1e38)
+    tr.in_rms.fill_(1e-5)
+    poison_tr_path = tmp_path / "poison_translator.safetensors"
+    tr.save_safetensors(poison_tr_path, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="exceeds safe ceiling"):
+        UniversalNeuraleseTranslator.from_safetensors(poison_tr_path, device="cpu")
+
+    # 6. Issue #36 (#40): Procrustes non-scalar scale (broadcast OOM) & scale=1e38 (NaN) rejected before load/use!
+    q_full, _ = torch.linalg.qr(torch.randn(32, 32))
+    r_orth = q_full[:16, :32].clone().to(torch.float16).contiguous()
+    oom_proc_path = tmp_path / "procrustes_scale_oom.safetensors"
+    st_save_file(
+        {
+            "layer_0.mu_src": torch.zeros(16, dtype=torch.float32),
+            "layer_0.mu_tgt": torch.zeros(32, dtype=torch.float32),
+            "layer_0.R": r_orth,
+            "layer_0.scale": torch.ones((4096, 1, 1, 1), dtype=torch.float32),
+            "layer_0.orth_err": torch.tensor(0.0, dtype=torch.float32),
+        },
+        str(oom_proc_path),
+        metadata={"tap_layers": "[4]"},
+    )
+    with pytest.raises(ValueError, match="scale must be scalar"):
+        load_procrustes_safetensors(oom_proc_path)
+
+    nan_proc_path = tmp_path / "procrustes_scale_nan.safetensors"
+    st_save_file(
+        {
+            "layer_0.mu_src": torch.zeros(16, dtype=torch.float32),
+            "layer_0.mu_tgt": torch.zeros(32, dtype=torch.float32),
+            "layer_0.R": r_orth,
+            "layer_0.scale": torch.tensor(1e38, dtype=torch.float32),
+            "layer_0.orth_err": torch.tensor(0.0, dtype=torch.float32),
+        },
+        str(nan_proc_path),
+        metadata={"tap_layers": "[4]"},
+    )
+    with pytest.raises(ValueError, match="outside safe bounds"):
+        load_procrustes_safetensors(nan_proc_path)
+
+
