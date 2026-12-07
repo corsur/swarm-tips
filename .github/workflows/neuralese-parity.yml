@@ -37,7 +37,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pip install pytest safetensors httpx base58 pynacl numpy
+          python3 -m pip install pytest safetensors httpx base58 pynacl numpy transformers datasets
       - name: Run zero-torch wire parity + full CPU PyTorch regression tests
         run: |
           python3 -m pytest examples/neuralese-swarm/tests/test_wire_light.py examples/neuralese-swarm/tests/test_neuralese.py -v
