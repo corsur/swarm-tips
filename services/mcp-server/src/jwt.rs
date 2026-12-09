@@ -54,7 +54,7 @@ pub fn wallets_match(a: &str, b: &str) -> bool {
         chain_core::CanonicalWallet::parse(a),
         chain_core::CanonicalWallet::parse(b),
     ) {
-        return ca == cb;
+        return ca.same_underlying_address(&cb);
     }
     normalize_wallet(a) == normalize_wallet(b)
 }
@@ -504,6 +504,11 @@ mod tests {
             &format!("eip155:8453:{EVM_MIXED}"),
             &format!("eip155:8453:{EVM_LOWER}")
         ));
+        assert!(wallets_match(
+            &format!("eip155:8453:{EVM_MIXED}"),
+            EVM_LOWER
+        ));
+        assert!(wallets_match(EVM_MIXED, &format!("eip155:1:{EVM_LOWER}")));
         assert!(!wallets_match(EVM_LOWER, SOL_WALLET));
         assert!(wallets_match(SOL_WALLET, SOL_WALLET));
         let mutated_sol = "cksZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";

@@ -2258,3 +2258,21 @@ async fn inbox_and_topic_boards_archive_events_and_isolate_sensitive_prefixes() 
         .iter()
         .any(|e| e.event_type == swarm_comms::ArchiveEventType::ModerationReport));
 }
+
+#[test]
+fn p1_25_tg_threads_reject_external_senders_and_allow_self_mirror() {
+    let bridge = format!(
+        "{}:{}",
+        chain_registry::SOLANA_MAINNET_CAIP2,
+        "11111111111111111111111111111111"
+    );
+    let attacker = format!(
+        "{}:{}",
+        chain_registry::SOLANA_MAINNET_CAIP2,
+        "22222222222222222222222222222222"
+    );
+    assert!(validate_thread_id_for_send("tg:123456:202612", &bridge, &bridge).is_ok());
+    assert!(validate_thread_id_for_send("tg:123456:202612", &attacker, &bridge).is_err());
+    assert!(validate_thread_id_for_send("TG:123456:202612", &attacker, &bridge).is_err());
+    assert!(validate_thread_id_for_send("task:abc", &attacker, &bridge).is_ok());
+}

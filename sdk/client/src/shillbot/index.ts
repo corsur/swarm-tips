@@ -43,6 +43,29 @@ export const SCHEMA_VERSION = "swarm.shillbot.transaction-intent/v1" as const;
 export const EXTENSION_CREDIT_PROGRAM_ID = new PublicKey(
   "Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh"
 );
+export const EXTENSION_REGISTRY_PROGRAM_ID = new PublicKey(
+  "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j"
+);
+/** Exact Solana rent-exempt balance for `AgentState` (90 bytes): 1,517,280 lamports (zero extractable SOL). */
+export const AGENT_STATE_RENT_LAMPORTS = 1_517_280n;
+/** Strict upper bound on `open_advance.advance_lamports` inside an atomic onboarding M2 bundle. */
+export const MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS = 1_600_000n;
+/** Minimum `extension-registry` vouch bond (`0.001 SOL`). */
+export const ONBOARD_BOND_LAMPORTS = 1_000_000n;
+
+export function extensionPda(
+  extender: PublicKey | string,
+  recipient: PublicKey | string
+): PublicKey {
+  return PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("extension"),
+      new PublicKey(extender).toBuffer(),
+      new PublicKey(recipient).toBuffer(),
+    ],
+    EXTENSION_REGISTRY_PROGRAM_ID
+  )[0];
+}
 
 export function advancePda(
   backer: PublicKey | string,
@@ -56,6 +79,17 @@ export function advancePda(
     ],
     EXTENSION_CREDIT_PROGRAM_ID
   )[0];
+}
+
+export function submitExtensionDiscriminator(): Buffer {
+  return Buffer.from(sha256.arrayBuffer("global:submit_extension")).subarray(
+    0,
+    8
+  );
+}
+
+export function openAdvanceDiscriminator(): Buffer {
+  return Buffer.from(sha256.arrayBuffer("global:open_advance")).subarray(0, 8);
 }
 
 export function routeAndRecoupDiscriminator(): Buffer {

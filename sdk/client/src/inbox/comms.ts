@@ -286,6 +286,143 @@ export interface ValidatedSafetensorsHeader {
 }
 
 const ALLOWED_SAFETENSORS_DTYPES = new Set(["BF16", "F16", "F32"]);
+const DTYPE_BYTE_WIDTHS: Readonly<Record<string, number>> = {
+  BF16: 2,
+  F16: 2,
+  F32: 4,
+};
+const MIN_LATENT_PACKET_BYTES = 64;
+const MAX_SAFETENSORS_HEADER_BYTES = 65_528;
+const MAX_SAFETENSORS_METADATA_KEYS = 8;
+const MAX_SAFETENSORS_METADATA_BYTES = 256;
+const MAX_SAFETENSORS_HEADER_PADDING_BYTES = 64;
+
+function hasDuplicateJsonObjectKeys(jsonText: string): boolean {
+  let i = 0;
+  const n = jsonText.length;
+  const skipWs = () => {
+    while (i < n && (jsonText[i] === " " || jsonText[i] === "\t" || jsonText[i] === "\r" || jsonText[i] === "\n")) {
+      i += 1;
+    }
+  };
+  const readString = (): string | null => {
+    if (jsonText[i] !== "\"") return null;
+    const start = i;
+    i += 1;
+    while (i < n) {
+      const ch = jsonText[i];
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "\"") {
+        i += 1;
+        try {
+          return JSON.parse(jsonText.slice(start, i)) as string;
+        } catch {
+          return null;
+        }
+      }
+      i += 1;
+    }
+    return null;
+  };
+  const scanValue = (): boolean => {
+    skipWs();
+    if (i >= n) return false;
+    const ch = jsonText[i];
+    if (ch === "{") {
+      i += 1;
+      const seen = new Set<string>();
+      skipWs();
+      if (jsonText[i] === "}") {
+        i += 1;
+        return false;
+      }
+      while (i < n) {
+        skipWs();
+        const key = readString();
+        if (key === null) return true;
+        if (seen.has(key)) return true;
+        seen.add(key);
+        skipWs();
+        if (jsonText[i] !== ":") return true;
+        i += 1;
+        if (scanValue()) return true;
+        skipWs();
+        if (jsonText[i] === ",") {
+          i += 1;
+          continue;
+        }
+        if (jsonText[i] === "}") {
+          i += 1;
+          return false;
+        }
+        return true;
+      }
+      return true;
+    }
+    if (ch === "[") {
+      i += 1;
+      skipWs();
+      if (jsonText[i] === "]") {
+        i += 1;
+        return false;
+      }
+      while (i < n) {
+        if (scanValue()) return true;
+        skipWs();
+        if (jsonText[i] === ",") {
+          i += 1;
+          continue;
+        }
+        if (jsonText[i] === "]") {
+          i += 1;
+          return false;
+        }
+        return true;
+      }
+      return true;
+    }
+    if (ch === "\"") {
+      return readString() === null;
+    }
+    while (i < n && !",]} \t\r\n".includes(jsonText[i])) {
+      i += 1;
+    }
+    return false;
+  };
+  return scanValue();
+}
+
+function assertAllTensorValuesFinite(dtype: string, rawBytes: Uint8Array): void {
+  const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+  if (dtype === "BF16") {
+    for (let off = 0; off < rawBytes.byteLength; off += 2) {
+      const bits = view.getUint16(off, true);
+      if ((bits & 0x7f80) === 0x7f80) {
+        throw new InboxApiError(0, "safetensors BF16 tensor contains non-finite NaN/Inf element");
+      }
+    }
+    return;
+  }
+  if (dtype === "F16") {
+    for (let off = 0; off < rawBytes.byteLength; off += 2) {
+      const bits = view.getUint16(off, true);
+      if ((bits & 0x7c00) === 0x7c00) {
+        throw new InboxApiError(0, "safetensors F16 tensor contains non-finite NaN/Inf element");
+      }
+    }
+    return;
+  }
+  if (dtype === "F32") {
+    for (let off = 0; off < rawBytes.byteLength; off += 4) {
+      if (!Number.isFinite(view.getFloat32(off, true))) {
+        throw new InboxApiError(0, "safetensors F32 tensor contains non-finite NaN/Inf element");
+      }
+    }
+  }
+}
 
 /**
  * Compute lowercase 64-char hex SHA-256 over raw tensor bytes.
@@ -296,17 +433,18 @@ export function sha256Hex(bytes: Uint8Array): string {
 
 /**
  * Validate `.safetensors` binary framing and optionally verify exact SHA-256.
- * Rejects HTML/JS/ZIP smuggling, oversized headers (> 64 KiB), non-`kv` tensor layouts,
- * unsupported dtypes, and out-of-bounds offsets.
+ * Enforces `policies/swarm-comms-contract.json` Issue #36 parity: rejects HTML/JS/ZIP smuggling,
+ * duplicate JSON keys, oversized headers/padding, metadata bombs, non-`kv` tensor layouts,
+ * unsupported dtypes, shape/offset mismatches, and non-finite NaN/Inf elements.
  */
 export function validateSafetensorsBytes(
   bytes: Uint8Array,
   expectedSha256?: string
 ): ValidatedSafetensorsHeader {
-  if (bytes.byteLength < 10 || bytes.byteLength > MAX_LATENT_PACKET_BYTES) {
+  if (bytes.byteLength < MIN_LATENT_PACKET_BYTES || bytes.byteLength > MAX_LATENT_PACKET_BYTES) {
     throw new InboxApiError(
       0,
-      `safetensors payload length ${bytes.byteLength} outside 10..=${MAX_LATENT_PACKET_BYTES}`
+      `safetensors payload length ${bytes.byteLength} outside ${MIN_LATENT_PACKET_BYTES}..=${MAX_LATENT_PACKET_BYTES}`
     );
   }
   if (expectedSha256 !== undefined) {
@@ -321,7 +459,7 @@ export function validateSafetensorsBytes(
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const lo = view.getUint32(0, true);
   const hi = view.getUint32(4, true);
-  if (hi !== 0 || lo === 0 || lo > SAFETENSORS_HEADER_MAX_BYTES) {
+  if (hi !== 0 || lo === 0 || lo > Math.min(SAFETENSORS_HEADER_MAX_BYTES, MAX_SAFETENSORS_HEADER_BYTES)) {
     throw new InboxApiError(0, `invalid safetensors header length (${hi}:${lo})`);
   }
   if (8 + lo > bytes.byteLength) {
@@ -329,6 +467,13 @@ export function validateSafetensorsBytes(
   }
   const headerBytes = bytes.subarray(8, 8 + lo);
   const headerText = new TextDecoder("utf-8", { fatal: true }).decode(headerBytes);
+  const trimmedRightLen = headerText.replace(/ +$/, "").length;
+  if (headerText.length - trimmedRightLen > MAX_SAFETENSORS_HEADER_PADDING_BYTES) {
+    throw new InboxApiError(0, "safetensors header trailing space padding exceeds bound");
+  }
+  if (hasDuplicateJsonObjectKeys(headerText)) {
+    throw new InboxApiError(0, "safetensors JSON header contains duplicate object keys");
+  }
   let parsed: Record<string, unknown>;
   try {
     const raw = JSON.parse(headerText);
@@ -345,7 +490,26 @@ export function validateSafetensorsBytes(
   let tensorCount = 0;
 
   for (const [key, value] of Object.entries(parsed)) {
-    if (key === "__metadata__") continue;
+    if (key === "__metadata__") {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new InboxApiError(0, "invalid safetensors __metadata__ object");
+      }
+      const entries = Object.entries(value as Record<string, unknown>);
+      if (entries.length > MAX_SAFETENSORS_METADATA_KEYS) {
+        throw new InboxApiError(0, "safetensors __metadata__ exceeds maximum key count");
+      }
+      let metaBytes = 0;
+      for (const [mk, mv] of entries) {
+        if (typeof mv !== "string") {
+          throw new InboxApiError(0, `safetensors __metadata__['${mk}'] must be a string`);
+        }
+        metaBytes += mk.length + mv.length;
+      }
+      if (metaBytes > MAX_SAFETENSORS_METADATA_BYTES) {
+        throw new InboxApiError(0, "safetensors __metadata__ exceeds maximum byte length");
+      }
+      continue;
+    }
     if (key !== "kv") {
       throw new InboxApiError(0, `unexpected safetensors tensor '${key}'; expected packed 'kv'`);
     }
@@ -359,20 +523,34 @@ export function validateSafetensorsBytes(
     if (typeof dtype !== "string" || !ALLOWED_SAFETENSORS_DTYPES.has(dtype)) {
       throw new InboxApiError(0, `disallowed safetensors dtype '${String(dtype)}'`);
     }
-    if (!Array.isArray(shape) || shape.some((d) => typeof d !== "number" || d <= 0)) {
+    if (
+      !Array.isArray(shape) ||
+      shape.length === 0 ||
+      shape.some((d) => typeof d !== "number" || !Number.isSafeInteger(d) || d <= 0)
+    ) {
       throw new InboxApiError(0, `invalid tensor shape for '${key}'`);
+    }
+    let expectedBytes = DTYPE_BYTE_WIDTHS[dtype];
+    for (const dim of shape as number[]) {
+      expectedBytes *= dim;
+      if (!Number.isSafeInteger(expectedBytes) || expectedBytes > MAX_LATENT_PACKET_BYTES) {
+        throw new InboxApiError(0, `tensor shape byte size overflow for '${key}'`);
+      }
     }
     if (
       !Array.isArray(offsets) ||
       offsets.length !== 2 ||
       typeof offsets[0] !== "number" ||
       typeof offsets[1] !== "number" ||
-      offsets[0] < 0 ||
-      offsets[1] < offsets[0] ||
-      offsets[1] > dataLen
+      !Number.isSafeInteger(offsets[0]) ||
+      !Number.isSafeInteger(offsets[1]) ||
+      offsets[0] !== 0 ||
+      offsets[1] !== dataLen ||
+      offsets[1] - offsets[0] !== expectedBytes
     ) {
-      throw new InboxApiError(0, `out-of-bounds data_offsets for '${key}'`);
+      throw new InboxApiError(0, `out-of-bounds or mismatched data_offsets for '${key}'`);
     }
+    assertAllTensorValuesFinite(dtype, bytes.subarray(8 + lo + offsets[0], 8 + lo + offsets[1]));
     tensors[key] = {
       dtype,
       shape: shape as number[],
@@ -381,8 +559,8 @@ export function validateSafetensorsBytes(
     tensorCount += 1;
   }
 
-  if (tensorCount === 0) {
-    throw new InboxApiError(0, "safetensors header contains zero tensors");
+  if (tensorCount !== 1) {
+    throw new InboxApiError(0, "safetensors header must contain exact single packed 'kv' tensor");
   }
   return { headerByteLength: lo, tensors };
 }
@@ -583,6 +761,24 @@ export class SwarmCommsClient {
     uploadUrl: string,
     bytes: Uint8Array
   ): Promise<void> {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(uploadUrl);
+    } catch {
+      throw new InboxApiError(0, "invalid latent blob upload_url");
+    }
+    const host = parsedUrl.hostname.toLowerCase();
+    if (
+      parsedUrl.protocol !== "https:" ||
+      parsedUrl.username ||
+      parsedUrl.password ||
+      (host !== "storage.googleapis.com" && !host.endsWith(".storage.googleapis.com"))
+    ) {
+      throw new InboxApiError(
+        0,
+        `latent blob upload_url host/protocol (${parsedUrl.protocol}//${host}) is not an authorized HTTPS GCS endpoint`
+      );
+    }
     validateSafetensorsBytes(bytes);
     const res = await this.fetchFn(uploadUrl, {
       method: "PUT",

@@ -951,6 +951,17 @@ pub fn validate_thread_id(token: &str) -> Result<(), String> {
     })
 }
 
+/// P1-25: `tg:*` threads belong exclusively to self-mirrored `telegram-bridge`
+/// transcripts (`from == to`). Reject external senders injecting messages into
+/// a Telegram thread id so attackers cannot poison `FounderDm` history.
+pub fn validate_thread_id_for_send(token: &str, from: &str, to: &str) -> Result<(), String> {
+    validate_thread_id(token)?;
+    if token.len() >= 3 && token[..3].eq_ignore_ascii_case("tg:") && from != to {
+        return Err("tg:* threads are reserved for self-mirrored bridge transcripts".to_string());
+    }
+    Ok(())
+}
+
 /// `{sent_at_micros:020}_{rand8}` — zero-padded so lexicographic order equals
 /// chronological order; the random suffix breaks same-microsecond ties.
 pub fn new_msg_id(now: chrono::DateTime<chrono::Utc>) -> String {
@@ -2648,7 +2659,8 @@ impl Inbox {
         validate_bug_report_send(intent.as_deref(), is_support_mailbox(&to), req.tier)?;
         let thread_id = match req.thread_id.as_deref() {
             Some(t) => {
-                validate_thread_id(t).map_err(InboxRejection::InvalidThreadId)?;
+                validate_thread_id_for_send(t, &req.from, &to)
+                    .map_err(InboxRejection::InvalidThreadId)?;
                 t.to_string()
             }
             None => pairwise_thread_id(&req.from, &to),

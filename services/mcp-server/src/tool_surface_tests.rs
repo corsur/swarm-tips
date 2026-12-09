@@ -1626,14 +1626,16 @@ fn proof_gated_onboarding_and_open_competition_surface_has_no_stale_traps() {
         .expect("shillbot_onboard description")
         .to_lowercase();
     assert!(
-        onboard_desc.contains("proof-gated") && onboard_desc.contains("0.0026"),
-        "shillbot_onboard must state proof-gated 0.0026 SOL contract: {onboard_desc}"
+        onboard_desc.contains("zero-extraction") && onboard_desc.contains("1,517,280"),
+        "shillbot_onboard must state zero-extraction 1,517,280 lamport contract: {onboard_desc}"
     );
 
     let skill_text = include_str!("../../../skill/SKILL.md").to_lowercase();
     for needle in [
         "3,100,000",
         "0.0031 sol",
+        "2,600,000",
+        "0.0026 sol",
         "call `shillbot_onboard` right after `agent_verify_wallet`",
     ] {
         assert!(

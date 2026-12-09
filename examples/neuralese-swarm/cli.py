@@ -320,7 +320,7 @@ def cmd_play(args: argparse.Namespace) -> None:
                 h = torch.stack([apply_procrustes_map(h[:, i], pmaps[i]) for i in range(len(taps))], dim=1)
             k_pre, v_val = translator(h, m)
         packed = torch.stack([k_pre[0], v_val[0]], dim=1).to("cpu", torch.bfloat16)
-        raw, sha = encode_kv_safetensors(packed, metadata={"model": args.model.split("/")[-1], "codec": args.codec})
+        raw, sha = encode_kv_safetensors(packed, metadata=None)
 
         ident = resolve_agent_identity("worker", keypair_file=args.keypair_file, auth_base_url=args.auth_url)
         client = SwarmCommsClient(args.comms_url, ident.jwt)
@@ -387,7 +387,7 @@ def cmd_play(args: argparse.Namespace) -> None:
             tensor_rx = validate_and_load_kv_safetensors(raw_rx, env["tensor_sha256"], expected_shape=kv_shape)
             rx_k.append(tensor_rx[:, 0].unsqueeze(0))
             rx_v.append(tensor_rx[:, 1].unsqueeze(0))
-            labels.append((m.get("sender_wallet", "?"), env.get("source_family", "?"), env["tensor_sha256"]))
+            labels.append((m.get("from_wallet") or m.get("from_seat") or "?", env.get("source_family", "?"), env["tensor_sha256"]))
         client.close()
 
         qwen, qwen_tok = load_hf_causal_lm(QWEN_RECEIVER_REPO, device=device)

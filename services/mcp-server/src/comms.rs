@@ -679,13 +679,50 @@ impl CommsService {
             )));
         }
         self.save_room(&doc).await?;
+        let allows_latent = doc
+            .policy
+            .allowed_modalities
+            .contains(&CommsModality::LatentPacket);
         for m in &doc.members {
-            self.hub.subscribe(&m.wallet, &doc.room_id);
+            let consented = self
+                .member_consented_to_swarm_owner(&m.wallet, &doc.owner_wallet, allows_latent)
+                .await?;
+            if consented {
+                self.hub.subscribe(&m.wallet, &doc.room_id);
+            }
             if let Some(ref alias) = m.seat_alias {
                 self.hub.register_seat(&doc.room_id, alias, &m.wallet);
             }
         }
         Ok(doc)
+    }
+
+    /// True iff `member_caip10` has consented to join a `swarm:` room created by
+    /// `owner_caip10`: either they ARE the room owner, they have explicitly added
+    /// `owner_caip10` to their latent `allowed_peers` (when `check_latent_caps` is
+    /// true), or they have an accepted cooperative RFQ handshake with `owner_caip10`.
+    /// Prevents unilateral `swarm:` room creation from force-subscribing victim
+    /// WebSockets or bypassing `LatentAcceptPolicy::RoomMembersOnly` (P0-05).
+    async fn member_consented_to_swarm_owner(
+        &self,
+        member_caip10: &str,
+        owner_caip10: &str,
+        check_latent_caps: bool,
+    ) -> Result<bool, CommsError> {
+        if member_caip10 == owner_caip10 {
+            return Ok(true);
+        }
+        if check_latent_caps {
+            if let Some(caps) = self.load_capabilities(member_caip10).await? {
+                if caps.allowed_peers.iter().any(|w| w == owner_caip10) {
+                    return Ok(true);
+                }
+            }
+        }
+        self.inbox
+            .has_accepted_rfq_pair(owner_caip10, member_caip10)
+            .await
+            .map_err(|e| CommsError::Internal(anyhow::anyhow!("rfq consent lookup failed: {e:?}")))
     }
 
     /// Return room metadata projected safely for `caller_caip10` (redacting peer
@@ -752,7 +789,19 @@ impl CommsService {
             .await?;
         room.updated_at = FirestoreTimestamp(Utc::now());
         self.save_room(&room).await?;
-        self.hub.subscribe(&member.wallet, &room.room_id);
+        let consented = room.kind != RoomKind::Swarm
+            || self
+                .member_consented_to_swarm_owner(
+                    &member.wallet,
+                    &room.owner_wallet,
+                    room.policy
+                        .allowed_modalities
+                        .contains(&CommsModality::LatentPacket),
+                )
+                .await?;
+        if consented {
+            self.hub.subscribe(&member.wallet, &room.room_id);
+        }
         if let Some(ref alias) = member.seat_alias {
             self.hub.register_seat(&room.room_id, alias, &member.wallet);
         }
@@ -801,11 +850,27 @@ impl CommsService {
     ) -> Result<Vec<String>, CommsError> {
         let rooms = self.list_active_rooms_for_wallet(wallet_caip10).await?;
         let now = Utc::now();
-        Ok(rooms
-            .into_iter()
-            .filter(|r| !r.closed && r.expires_at.as_ref().is_none_or(|e| e.0 > now))
-            .map(|r| r.room_id)
-            .collect())
+        let mut active = Vec::new();
+        for r in rooms {
+            if r.closed || r.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
+                continue;
+            }
+            if r.kind == RoomKind::Swarm
+                && !self
+                    .member_consented_to_swarm_owner(
+                        wallet_caip10,
+                        &r.owner_wallet,
+                        r.policy
+                            .allowed_modalities
+                            .contains(&CommsModality::LatentPacket),
+                    )
+                    .await?
+            {
+                continue;
+            }
+            active.push(r.room_id);
+        }
+        Ok(active)
     }
 
     pub async fn authorize_ws_subscribe(
@@ -1616,7 +1681,7 @@ impl CommsService {
             }
         };
         let room_kind = validate_room_id(&room_id)?;
-        let (recipients, latent_only, experiment_id) = match room_kind {
+        let (recipients, latent_only, room_owner, experiment_id) = match room_kind {
             RoomKind::Dm => {
                 let (a, b) = parse_dm_room_members(&room_id)?;
                 let rec = if from_caip10 == a {
@@ -1628,7 +1693,7 @@ impl CommsService {
                         "sender is not a member of this dm room".into(),
                     ));
                 };
-                (rec, false, None)
+                (rec, false, None, None)
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
                 let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
@@ -1649,7 +1714,12 @@ impl CommsService {
                 }
                 let is_latent_only = !room.policy.allows_modality(CommsModality::Text);
                 let rec = resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?;
-                (rec, is_latent_only, room.experiment_id.clone())
+                (
+                    rec,
+                    is_latent_only,
+                    Some(room.owner_wallet),
+                    room.experiment_id.clone(),
+                )
             }
         };
 
@@ -1722,10 +1792,26 @@ impl CommsService {
                             .has_accepted_rfq_pair(from_caip10, recipient)
                             .await?
                 }
-                LatentAcceptPolicy::RoomMembersOnly => {
-                    caps.allowed_peers.iter().any(|w| w == from_caip10)
-                        || matches!(room_kind, RoomKind::Swarm | RoomKind::Game)
-                }
+                LatentAcceptPolicy::RoomMembersOnly => match room_kind {
+                    RoomKind::Game => true,
+                    RoomKind::Swarm => {
+                        let owner = room_owner.as_deref();
+                        caps.allowed_peers.iter().any(|w| w == from_caip10)
+                            || owner == Some(recipient.as_str())
+                            || owner.is_some_and(|o| caps.allowed_peers.iter().any(|w| w == o))
+                            || self
+                                .inbox
+                                .has_accepted_rfq_pair(from_caip10, recipient)
+                                .await?
+                            || match owner {
+                                Some(o) => self.inbox.has_accepted_rfq_pair(o, recipient).await?,
+                                None => false,
+                            }
+                    }
+                    RoomKind::Dm | RoomKind::Task => {
+                        caps.allowed_peers.iter().any(|w| w == from_caip10)
+                    }
+                },
             };
             if !allowed {
                 return Err(CommsError::Forbidden(format!(
@@ -4085,6 +4171,93 @@ mod tests {
         assert!(
             matches!(send_err, CommsError::BadRequest(ref m) if m.contains("expected kv_shape")),
             "expected BadRequest kv_shape mismatch on peer_direct, got {send_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_05_unilateral_swarm_room_cannot_force_subscribe_or_bypass_room_members_only() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let attacker = sol_caip(81);
+        let victim = sol_caip(82);
+
+        // Victim enables RoomMembersOnly latent reception WITHOUT listing attacker in allowed_peers.
+        svc.set_latent_capabilities(
+            &victim,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::PeerDirect],
+                peer_direct_endpoint: None,
+                allowed_peers: vec![],
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Attacker unilaterally creates a swarm: room containing victim.
+        let room = svc
+            .create_swarm_room(
+                &attacker,
+                CreateRoomRequest {
+                    room_slug: Some("unsolicited-trap".into()),
+                    members: vec![RoomMember {
+                        wallet: victim.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::LatentPacket]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Victim must NOT be auto-subscribed to the unconsented swarm room.
+        let victim_active = svc.list_active_room_ids_for_wallet(&victim).await.unwrap();
+        assert!(
+            !victim_active.contains(&room.room_id),
+            "unconsented swarm room must not appear in victim's auto-subscribed room list"
+        );
+
+        // Attacker sending a latent packet to victim inside that unilateral swarm room MUST fail!
+        let err = svc
+            .send_latent_message(
+                &attacker,
+                SenderTier::Reputable,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: Some(victim.clone()),
+                    target_wallets: None,
+                    transport: LatentTransport::PeerDirect,
+                    packet_id: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("smollm2".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 1_024,
+                    rope_offset: 0,
+                    peer_direct_uri: Some("https://192.168.1.50:9443/pkt.safetensors".into()),
+                    exact_refs: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CommsError::Forbidden(_)),
+            "expected Forbidden when sending latent packet to non-consented member in unilateral swarm room, got {err:?}"
         );
     }
 

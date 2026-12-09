@@ -9,7 +9,7 @@
 export const CROSS_CHAIN_GAME_ABI = [
   {
     "type": "function",
-    "name": "CHAIN_TAG",
+    "name": "chainTag",
     "inputs": [],
     "outputs": [
       {
@@ -567,7 +567,8 @@ export const COORDINATION_GAME_ABI = [
     "name": "joinGame",
     "inputs": [
       { "name": "gameId", "type": "bytes32", "internalType": "bytes32" },
-      { "name": "player", "type": "address", "internalType": "address" }
+      { "name": "player", "type": "address", "internalType": "address" },
+      { "name": "operatorSig", "type": "bytes", "internalType": "bytes" }
     ],
     "outputs": [],
     "stateMutability": "payable"

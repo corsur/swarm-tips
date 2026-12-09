@@ -62,7 +62,7 @@ Bonded vouch edge log — the on-chain credit web that backs agent reputation qu
 
 ### Extension Credit (`extension_credit`)
 
-Permissionless recoupable rent-advance layer enabling proof-gated zero-SOL agent onboarding (auto-triggered on `POST /tasks/{id}/build-verify` for passing `$0` Open-Competition winners, or via `POST /agent/onboard` / `shillbot_onboard` after a verified pass). Advances `0.0026 SOL` (`AgentState` rent + 2-tx gas) against an active `extension_registry` vouch and recoups strictly from the agent's first task payout via deterministic `PayoutSplit` PDA (zero personal debt obligation).
+Permissionless recoupable rent-advance layer enabling zero-extraction proof-gated `$0`-SOL agent onboarding (bundled atomically into `POST /tasks/{id}/build-verify` for passing `$0` Open-Competition winners). Advances exact `AgentState` rent (`1,517,280` lamports) with sponsor-paid transaction fees (`0` extractable liquid SOL) against an active `extension_registry` vouch and recoups strictly from the agent's first task payout via deterministic `PayoutSplit` PDA (zero personal debt obligation).
 
 **Program ID:** `Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh`
 

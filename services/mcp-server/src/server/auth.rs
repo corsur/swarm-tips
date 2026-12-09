@@ -165,8 +165,9 @@ pub(super) fn solana_registration_response(
              (platform=11) Open-Competition bounties at $0 gas via shillbot_submit_work \
              — do NOT call shillbot_claim_task or upfront shillbot_onboard. Once your \
              attempt passes off-chain verification on an Open task (>= 0.005 SOL), \
-             shillbot_verify_task automatically onboards eligible $0 wallets with a \
-             recoupable 0.0026 SOL advance to settle on-chain."
+             shillbot_verify_task automatically bundles zero-extraction onboarding \
+             (1,517,280 lamports exact AgentState rent + sponsor-paid gas, 0 extractable \
+             SOL, recouped at sponsor-paid finalize) to settle on-chain."
         );
     }
     response

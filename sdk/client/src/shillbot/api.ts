@@ -298,6 +298,23 @@ function isReadableStreamBody(body: LeanArtifactBody): body is ReadableStream<Ui
   return typeof ReadableStream !== "undefined" && body instanceof ReadableStream;
 }
 
+const ALLOWED_SIGNED_UPLOAD_HOSTS = new Set(["storage.googleapis.com"]);
+
+function isAllowedSignedUploadHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return ALLOWED_SIGNED_UPLOAD_HOSTS.has(lower) || lower.endsWith(".storage.googleapis.com");
+}
+
+function isAllowedSignedUploadHeader(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return (
+    lower === "content-type" ||
+    lower === "content-md5" ||
+    lower === "cache-control" ||
+    lower.startsWith("x-goog-")
+  );
+}
+
 function validateUploadSessionAndFetch(
   session: LeanUploadSessionResponse,
   opts: UploadLeanArtifactOptions | undefined,
@@ -320,11 +337,18 @@ function validateUploadSessionAndFetch(
       message: "Upload session upload_url is not a valid URL",
     });
   }
-  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+  if (parsedUrl.protocol !== "https:") {
     throw new SwarmClientError({
       code: "INVALID_ARGUMENT",
       operation,
-      message: `Upload session upload_url protocol "${parsedUrl.protocol}" is not permitted`,
+      message: `Upload session upload_url protocol "${parsedUrl.protocol}" is not permitted (https required)`,
+    });
+  }
+  if (parsedUrl.username || parsedUrl.password || !isAllowedSignedUploadHost(parsedUrl.hostname)) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `Upload session upload_url host "${parsedUrl.hostname}" is not an authorized GCS upload host`,
     });
   }
   const method = (session.method || "PUT").trim().toUpperCase();
@@ -351,7 +375,7 @@ function validateUploadSessionAndFetch(
   const headers: Record<string, string> = {};
   if (session.headers && typeof session.headers === "object") {
     for (const [key, value] of Object.entries(session.headers)) {
-      if (typeof value === "string") {
+      if (typeof value === "string" && isAllowedSignedUploadHeader(key)) {
         headers[key] = value;
       }
     }

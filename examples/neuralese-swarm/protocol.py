@@ -229,7 +229,7 @@ def encode_kv_safetensors(
 ) -> tuple[bytes, str]:
     """Serialize a packed `[L, 2, H_kv, T, D]` KV tensor into `.safetensors` bytes."""
     cpu_contig = kv_tensor.detach().to("cpu").contiguous()
-    raw = safetensors_save({"kv": cpu_contig}, metadata=metadata or {})
+    raw = safetensors_save({"kv": cpu_contig}, metadata=metadata if metadata else None)
     if len(raw) > MAX_LATENT_PACKET_BYTES:
         raise LatentSecurityError(
             f"serialized safetensors size {len(raw)} exceeds {MAX_LATENT_PACKET_BYTES} B cap"

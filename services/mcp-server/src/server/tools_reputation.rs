@@ -106,9 +106,9 @@ impl SwarmTipsMcp {
             None => None,
         };
 
-        let credit_web_present = credit_web
-            .as_ref()
-            .is_some_and(|cw| cw.extensions_count >= 1 && cw.position.is_some());
+        let credit_web_present = credit_web.as_ref().is_some_and(|cw| {
+            cw.extensions_count >= 1 && cw.position.is_some_and(|p| p.is_finite() && p > 1e-12)
+        });
         let evaluated = evaluate_economic_trust_score(
             shillbot_input,
             eigentrust_record.as_ref(),
@@ -163,7 +163,7 @@ impl SwarmTipsMcp {
             "wallet": target_wallet,
             "position": position,
             "extensions_received": extensions_received,
-            "has_standing": position.is_some() && extensions_received >= 1,
+            "has_standing": position.is_some_and(|p| p.is_finite() && p > 1e-12) && extensions_received >= 1,
         });
         Ok(text_result(&result))
     }

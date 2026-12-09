@@ -150,7 +150,10 @@ impl CommsHttpState {
         if tier == inbox::SenderTier::Reputable {
             return Ok(());
         }
-        let Some(client_ip) = crate::rate_limit::extract_gcp_lb_client_ip(headers) else {
+        let Some(client_ip) = api_transport::current_caller()
+            .map(|c| c.peer.ip())
+            .or_else(|| crate::rate_limit::extract_gcp_lb_client_ip(headers))
+        else {
             return Ok(());
         };
         let cluster = ip_cluster_key(client_ip);

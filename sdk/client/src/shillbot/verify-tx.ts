@@ -10,9 +10,15 @@ import { SHILLBOT_PROGRAM_ID, shillbotInstructionDiscriminator } from "../contra
 import { SwarmClientError, TransactionMismatchError } from "../errors.js";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
+  EXTENSION_REGISTRY_PROGRAM_ID,
+  MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS,
+  ONBOARD_BOND_LAMPORTS,
   advancePda,
+  extensionPda,
   inspectTransaction,
+  openAdvanceDiscriminator,
   routeAndRecoupDiscriminator,
+  submitExtensionDiscriminator,
   type Action,
   type Network,
   type TransactionInspection,
@@ -548,6 +554,7 @@ function verifyInstructionAuthorityAndShape(
   inspected: TransactionInspection,
   expected: VerifyBuiltTransactionExpectation,
   operation: string,
+  opts?: { allowAtomicOnboardVerify?: boolean; allowSponsoredFinalizeRecoup?: boolean },
 ): void {
   const { spec, ix, data } = decoded;
   if (ix.accounts.length < spec.minAccounts) {
@@ -564,7 +571,11 @@ function verifyInstructionAuthorityAndShape(
   }
 
   const expectedFeePayer = expected.feePayer ?? expected.sponsor ?? expected.wallet;
-  if (!spec.allowsSponsoredFeePayer && inspected.fee_payer !== expectedFeePayer) {
+  if (
+    !spec.allowsSponsoredFeePayer &&
+    inspected.fee_payer !== expectedFeePayer &&
+    !(spec.name === "finalize_task" && opts?.allowSponsoredFinalizeRecoup)
+  ) {
     throw txMismatch(
       operation,
       `Instruction ${spec.name} requires fee_payer ${expectedFeePayer}, got ${inspected.fee_payer}`,
@@ -593,7 +604,10 @@ function verifyInstructionAuthorityAndShape(
       );
     }
   } else if (spec.authoritySlot === "fee_payer") {
-    if (inspected.fee_payer !== expectedFeePayer) {
+    if (
+      inspected.fee_payer !== expectedFeePayer &&
+      !(spec.name === "finalize_task" && opts?.allowSponsoredFinalizeRecoup)
+    ) {
       throw txMismatch(
         operation,
         `Instruction ${spec.name} requires fee_payer ${expectedFeePayer}, got ${inspected.fee_payer}`,
@@ -641,7 +655,7 @@ function verifyInstructionAuthorityAndShape(
     const walletIsAttester = attester === expected.wallet;
     const walletIsExpectedFeePayer =
       inspected.fee_payer === expectedFeePayer && expected.wallet === expectedFeePayer;
-    if (!walletIsAttester && !walletIsExpectedFeePayer) {
+    if (!walletIsAttester && !walletIsExpectedFeePayer && !opts?.allowAtomicOnboardVerify) {
       throw txMismatch(
         operation,
         `Instruction verify_task_attested requires wallet ${expected.wallet} to occupy attester slot [2] or fee_payer`,
@@ -730,8 +744,13 @@ export function verifyBuiltTransaction(
     (expected.action === "verify" || expected.instructionName === "verify_task");
   const isFinalizeContext =
     expected.action === "finalize" || expected.instructionName === "finalize_task";
+  const isVerifyContext =
+    expected.action === "verify" ||
+    expected.instructionName === "verify_task" ||
+    expected.instructionName === "verify_task_attested";
   const shillbotId = SHILLBOT_PROGRAM_ID.toBase58();
   const extensionCreditId = EXTENSION_CREDIT_PROGRAM_ID.toBase58();
+  const extensionRegistryId = EXTENSION_REGISTRY_PROGRAM_ID.toBase58();
   const alwaysAllowed = new Set<string>([
     shillbotId,
     ComputeBudgetProgram.programId.toBase58(),
@@ -739,6 +758,7 @@ export function verifyBuiltTransaction(
       ? [SWITCHBOARD_PROGRAM_IDS.devnet, Secp256k1Program.programId.toBase58()]
       : []),
     ...(isFinalizeContext ? [extensionCreditId] : []),
+    ...(isVerifyContext ? [extensionRegistryId, extensionCreditId] : []),
     ...(expected.allowedProgramIds ?? []),
   ]);
   const unrelated = inspected.instructions.find(
@@ -789,22 +809,115 @@ export function verifyBuiltTransaction(
     }
   }
 
-  verifyInstructionAuthorityAndShape(primary, inspected, expected, operation);
-
-  // Validate optional `extension-credit::route_and_recoup` companion on `finalize`
+  const registryIxs = inspected.instructions
+    .map((ix, txIndex) => ({ ix, txIndex }))
+    .filter((entry) => entry.ix.program_id === extensionRegistryId);
   const creditIxs = inspected.instructions
     .map((ix, txIndex) => ({ ix, txIndex }))
     .filter((entry) => entry.ix.program_id === extensionCreditId);
-  if (creditIxs.length > 0) {
-    if (!isFinalizeContext || primary.spec.name !== "finalize_task") {
+
+  // Validate optional zero-extraction atomic onboarding prefix on `verify_task_attested` (`P0-02`):
+  // `[submit_extension(sponsor, wallet, bond>=1M), open_advance(sponsor, wallet, <=1.6M)]`
+  let atomicOnboardAdvancePda: PublicKey | undefined;
+  let atomicOnboardAdvTxIndex: number | undefined;
+  if (registryIxs.length > 0 || (creditIxs.length > 0 && !isFinalizeContext)) {
+    if (!isVerifyContext || primary.spec.name !== "verify_task_attested") {
+      throw txMismatch(
+        operation,
+        "extension-registry/extension-credit onboarding companions are only permitted on M2 verify_task_attested bundles",
+      );
+    }
+    if (registryIxs.length !== 1 || creditIxs.length !== 1) {
+      throw txMismatch(
+        operation,
+        "Atomic onboarding verify bundle requires exact 1 submit_extension and 1 open_advance instruction",
+      );
+    }
+    if (inspected.fee_payer === expected.wallet) {
+      throw txMismatch(
+        operation,
+        "Atomic onboarding verify bundle requires sponsor fee_payer !== agent wallet",
+      );
+    }
+    const sponsorKey = inspected.fee_payer;
+    const { ix: extIx, txIndex: extTxIndex } = registryIxs[0];
+    const { ix: advIx, txIndex: advTxIndex } = creditIxs[0];
+    if (advTxIndex !== extTxIndex + 1) {
+      throw txMismatch(
+        operation,
+        "Atomic onboarding open_advance must immediately follow submit_extension",
+      );
+    }
+    const extData = Buffer.from(extIx.data_base64, "base64");
+    if (
+      extData.length !== 17 ||
+      !extData.subarray(0, 8).equals(submitExtensionDiscriminator()) ||
+      extData[8] !== 0
+    ) {
+      throw txMismatch(operation, "Invalid extension-registry submit_extension instruction");
+    }
+    const bondLamports = new DataView(extData.buffer, extData.byteOffset + 9, 8).getBigUint64(0, true);
+    if (bondLamports < ONBOARD_BOND_LAMPORTS) {
+      throw txMismatch(operation, "submit_extension bond_lamports is below minimum bond");
+    }
+    const expectedExtPda = extensionPda(sponsorKey, expected.wallet).toBase58();
+    const systemProgramId = "11111111111111111111111111111111";
+    if (
+      extIx.accounts.length !== 4 ||
+      extIx.accounts[0] !== expectedExtPda ||
+      extIx.accounts[1] !== sponsorKey ||
+      !inspected.signers.includes(sponsorKey) ||
+      extIx.accounts[2] !== expected.wallet ||
+      extIx.accounts[3] !== systemProgramId
+    ) {
+      throw txMismatch(operation, "submit_extension accounts do not match canonical onboarding tuple");
+    }
+
+    const advData = Buffer.from(advIx.data_base64, "base64");
+    if (advData.length !== 16 || !advData.subarray(0, 8).equals(openAdvanceDiscriminator())) {
+      throw txMismatch(operation, "Invalid extension-credit open_advance instruction");
+    }
+    const advanceLamports = new DataView(advData.buffer, advData.byteOffset + 8, 8).getBigUint64(0, true);
+    if (advanceLamports === 0n || advanceLamports > MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS) {
+      throw txMismatch(
+        operation,
+        `Atomic onboarding advance_lamports ${advanceLamports} exceeds cap ${MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS}`,
+      );
+    }
+    const derivedAdvPk = advancePda(sponsorKey, expected.wallet);
+    if (
+      advIx.accounts.length !== 5 ||
+      advIx.accounts[0] !== derivedAdvPk.toBase58() ||
+      advIx.accounts[1] !== expectedExtPda ||
+      advIx.accounts[2] !== sponsorKey ||
+      !inspected.signers.includes(sponsorKey) ||
+      advIx.accounts[3] !== expected.wallet ||
+      advIx.accounts[4] !== systemProgramId
+    ) {
+      throw txMismatch(operation, "open_advance accounts do not match canonical onboarding tuple");
+    }
+    if (expectedPayoutPubkey && !expectedPayoutPubkey.equals(derivedAdvPk)) {
+      throw txMismatch(
+        operation,
+        `expected.payoutTo (${expectedPayoutPubkey.toBase58()}) differs from atomic onboarding Advance PDA (${derivedAdvPk.toBase58()})`,
+      );
+    }
+    atomicOnboardAdvancePda = derivedAdvPk;
+    atomicOnboardAdvTxIndex = advTxIndex;
+  }
+
+  // Validate optional `extension-credit::route_and_recoup` companion on `finalize`
+  let isSponsoredFinalizeRecoup = false;
+  if (isFinalizeContext && creditIxs.length > 0) {
+    if (primary.spec.name !== "finalize_task") {
       throw txMismatch(operation, "extension-credit instruction only permitted on finalize_task");
     }
     if (creditIxs.length !== 1) {
       throw txMismatch(operation, "At most one extension-credit instruction is permitted");
     }
     const { ix: creditIx, txIndex: creditTxIndex } = creditIxs[0];
-    if (creditTxIndex <= primary.txIndex) {
-      throw txMismatch(operation, "route_and_recoup must execute after finalize_task");
+    if (creditTxIndex !== primary.txIndex + 1) {
+      throw txMismatch(operation, "route_and_recoup must execute immediately after finalize_task");
     }
     const creditData = Buffer.from(creditIx.data_base64, "base64");
     if (creditData.length !== 8 || !creditData.equals(routeAndRecoupDiscriminator())) {
@@ -842,7 +955,21 @@ export function verifyBuiltTransaction(
         `route_and_recoup advance account (${advanceAcct}) does not match canonical Advance PDA (${derivedAdvance})`,
       );
     }
+    if (inspected.fee_payer !== expected.wallet) {
+      if (inspected.fee_payer !== backerAcct) {
+        throw txMismatch(
+          operation,
+          `Sponsored finalize_task fee_payer (${inspected.fee_payer}) must equal route_and_recoup backer (${backerAcct})`,
+        );
+      }
+      isSponsoredFinalizeRecoup = true;
+    }
   }
+
+  verifyInstructionAuthorityAndShape(primary, inspected, expected, operation, {
+    allowAtomicOnboardVerify: atomicOnboardAdvancePda !== undefined,
+    allowSponsoredFinalizeRecoup: isSponsoredFinalizeRecoup,
+  });
 
   // Validate Switchboard / Secp256k1 companions strictly (mirrors Rust `shillbot-chain`, P1-15).
   // Runs BEFORE any `companions.length === 0` or `set_payout_to` early returns so injected
@@ -1049,6 +1176,8 @@ export function verifyBuiltTransaction(
     inspected.fee_payer !== expected.wallet &&
     explicitFeePayer === undefined &&
     !isSponsoredClaimOrSubmit &&
+    !isSponsoredFinalizeRecoup &&
+    atomicOnboardAdvancePda === undefined &&
     !(primary.spec.name === "verify_task_attested" && primary.ix.accounts[2] === expected.wallet)
   ) {
     throw txMismatch(
@@ -1073,6 +1202,12 @@ export function verifyBuiltTransaction(
     : (expectedPayoutPubkey ?? derivedAdvancePda);
 
   if (companions.length === 0) {
+    if (atomicOnboardAdvancePda !== undefined) {
+      throw txMismatch(
+        operation,
+        "Atomic onboarding verify bundle requires claim_task, set_payout_to, submit_work, and verify_task_attested",
+      );
+    }
     if (
       expectedPayoutPubkey &&
       primary.spec.name !== "set_payout_to" &&
@@ -1091,6 +1226,12 @@ export function verifyBuiltTransaction(
     companions.length === 1 &&
     companions[0].spec.name === "set_payout_to"
   ) {
+    if (atomicOnboardAdvancePda !== undefined) {
+      throw txMismatch(
+        operation,
+        "Atomic onboarding verify bundle requires full M2 [claim_task, set_payout_to, submit_work, verify_task_attested]",
+      );
+    }
     if (companions[0].txIndex >= primary.txIndex) {
       throw txMismatch(operation, "set_payout_to must precede verify instruction");
     }
@@ -1104,8 +1245,8 @@ export function verifyBuiltTransaction(
     return inspected;
   }
 
-  // M2 Open-Competition 1-tx verify bundle:
-  // `[ComputeBudget?, claim_task(sysvar), set_payout_to?, submit_work, verify_task_attested(MAX_SCORE)]`
+  // M2 Open-Competition 1-tx verify bundle (self-paid OR zero-extraction sponsor-paid atomic onboarding):
+  // `[ComputeBudget?, (submit_extension, open_advance)?, claim_task(sysvar), set_payout_to?, submit_work, verify_task_attested(MAX_SCORE)]`
   const isM2VerifyNoPayout =
     isVerifyLifecycle &&
     primary.spec.name === "verify_task_attested" &&
@@ -1137,7 +1278,20 @@ export function verifyBuiltTransaction(
         `Unexpected program ${unexpectedProgramInM2.program_id} in M2 verify bundle`,
       );
     }
-    if (inspected.fee_payer !== expected.wallet) {
+    if (atomicOnboardAdvancePda !== undefined) {
+      if (!isM2VerifyWithPayout) {
+        throw txMismatch(
+          operation,
+          "Atomic onboarding M2 verify bundle requires set_payout_to routing to the Advance PDA",
+        );
+      }
+      if (inspected.fee_payer === expected.wallet) {
+        throw txMismatch(
+          operation,
+          "Atomic onboarding M2 verify bundle requires sponsor fee_payer !== agent wallet",
+        );
+      }
+    } else if (inspected.fee_payer !== expected.wallet) {
       throw txMismatch(
         operation,
         `M2 verify bundle requires fee_payer ${expected.wallet}, got ${inspected.fee_payer}`,
@@ -1178,6 +1332,16 @@ export function verifyBuiltTransaction(
     const claimIx = companions[0];
     const payoutIx = isM2VerifyWithPayout ? companions[1] : undefined;
     const submitIx = isM2VerifyWithPayout ? companions[2] : companions[1];
+
+    if (
+      atomicOnboardAdvTxIndex !== undefined &&
+      claimIx.txIndex !== atomicOnboardAdvTxIndex + 1
+    ) {
+      throw txMismatch(
+        operation,
+        "Atomic onboarding claim_task must immediately follow open_advance",
+      );
+    }
 
     if (payoutIx) {
       if (
@@ -1238,7 +1402,7 @@ export function verifyBuiltTransaction(
         payoutIx,
         expected.wallet,
         lifecycleTaskPda,
-        expectedPayoutPubkey,
+        atomicOnboardAdvancePda ?? expectedPayoutPubkey,
         operation,
       );
     }
