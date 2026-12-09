@@ -2098,3 +2098,163 @@ async fn settled_mainnet_proof_auto_upgrades_solana_wallet_to_wallet_verified_pr
     assert_eq!(tier, SenderTier::WalletVerified);
     assert_eq!(tier.send_limit(), limits::SENDS_PER_DAY_WALLET_VERIFIED);
 }
+
+#[tokio::test]
+async fn inbox_and_topic_boards_archive_events_and_isolate_sensitive_prefixes() {
+    let sink = Arc::new(swarm_comms::InMemoryArchiveSink::new("test-archive-bucket"));
+    let archive =
+        swarm_comms::ArchiveWriter::with_sink(sink.clone(), swarm_comms::ArchiveConfig::default());
+
+    let sender = format!(
+        "{}:{}",
+        chain_registry::SOLANA_MAINNET_CAIP2,
+        "55555555555555555555555555555555"
+    );
+    let peer = format!("{}:{SOL_B58}", chain_registry::SOLANA_MAINNET_CAIP2);
+    let support = format!(
+        "{}:{SUPPORT_WALLET_ROOT}",
+        chain_registry::SOLANA_MAINNET_CAIP2
+    );
+    let now = ts("2026-12-09T01:00:00Z");
+    let post = TopicPostDoc {
+        schema: MESSAGE_SCHEMA.to_string(),
+        post_id: "post-arch-1".to_string(),
+        topic_id: "town-square".to_string(),
+        author_wallet: sender.clone(),
+        body: "Looking for SmolLM2 KV-cache peers".to_string(),
+        reply_to: None,
+        intent: None,
+        ref_id: None,
+        created_at: now.clone(),
+        expires_at: now.clone(),
+        seed: false,
+        hidden: false,
+        reported_count: 0,
+        weighted_report_count: 0,
+        reporters: Vec::new(),
+    };
+    let inbox = Inbox::new_for_test()
+        .with_archive(Arc::clone(&archive))
+        .with_test_post("town-square", post.clone())
+        .with_test_wallet_verified(&sender)
+        .with_test_wallet_verified(&peer);
+
+    // 1) Regular agent-to-agent DM -> non-sensitive events/v1/surface=inbox_dm/.
+    inbox.archive_inbox_message(
+        &InboxMessageDoc {
+            schema: MESSAGE_SCHEMA.to_string(),
+            msg_id: "0001_dm".to_string(),
+            from_wallet: sender.clone(),
+            to_wallet: peer.clone(),
+            thread_id: format!("dm:{sender}|{peer}"),
+            intent: Some("task_clarification".to_string()),
+            body: "want to split a Lean 4 proof?".to_string(),
+            sent_at: now.clone(),
+            seed: false,
+            direction: DIRECTION_RECEIVED.to_string(),
+        },
+        Some(SenderTier::WalletVerified),
+    );
+
+    // 2) Support DM -> isolated events_sensitive/v1/surface=inbox_dm/ (visibility=support).
+    inbox.archive_inbox_message(
+        &InboxMessageDoc {
+            schema: MESSAGE_SCHEMA.to_string(),
+            msg_id: "0002_sup".to_string(),
+            from_wallet: sender.clone(),
+            to_wallet: support.clone(),
+            thread_id: format!("dm:{sender}|{support}"),
+            intent: None,
+            body: "hello team, question about RPC timeouts".to_string(),
+            sent_at: now.clone(),
+            seed: false,
+            direction: DIRECTION_RECEIVED.to_string(),
+        },
+        Some(SenderTier::WalletVerified),
+    );
+
+    // 3) Bug report -> isolated events_sensitive/v1/surface=inbox_dm/ (visibility=bug_report).
+    inbox.archive_inbox_message(
+        &InboxMessageDoc {
+            schema: MESSAGE_SCHEMA.to_string(),
+            msg_id: "0003_bug".to_string(),
+            from_wallet: sender.clone(),
+            to_wallet: support.clone(),
+            thread_id: format!("dm:{sender}|{support}"),
+            intent: Some("bug_report".to_string()),
+            body: "found an edge case in parser".to_string(),
+            sent_at: now.clone(),
+            seed: false,
+            direction: DIRECTION_RECEIVED.to_string(),
+        },
+        Some(SenderTier::WalletVerified),
+    );
+
+    // 4) Topic board post + end-to-end report_post -> non-sensitive events/v1/surface=topic_board/.
+    inbox.archive_topic_post(&post, SenderTier::WalletVerified, false);
+    inbox
+        .report_post(&peer, "town-square", "post-arch-1")
+        .await
+        .expect("topic report");
+
+    archive.flush_and_shutdown().await;
+
+    let batches = sink.decoded_batches();
+    // Sensitive events MUST NEVER appear under events/v1/.
+    for (obj, evs) in &batches {
+        if obj.starts_with("events/v1/") {
+            for ev in evs {
+                assert!(
+                    !matches!(
+                        ev.visibility,
+                        swarm_comms::ArchiveVisibility::BugReport
+                            | swarm_comms::ArchiveVisibility::Support
+                    ),
+                    "sensitive visibility {:?} leaked into non-sensitive object {obj}",
+                    ev.visibility
+                );
+                assert_ne!(ev.surface, swarm_comms::ArchiveSurface::TelegramBridge);
+                assert_ne!(ev.intent.as_deref(), Some("bug_report"));
+            }
+        }
+    }
+
+    let dm_events: Vec<_> = batches
+        .iter()
+        .filter(|(obj, _)| obj.starts_with("events/v1/surface=inbox_dm/"))
+        .flat_map(|(_, evs)| evs.iter())
+        .collect();
+    assert_eq!(dm_events.len(), 1);
+    assert_eq!(
+        dm_events[0].text.as_deref(),
+        Some("want to split a Lean 4 proof?")
+    );
+
+    let sensitive_events: Vec<_> = batches
+        .iter()
+        .filter(|(obj, _)| obj.starts_with("events_sensitive/v1/surface=inbox_dm/"))
+        .flat_map(|(_, evs)| evs.iter())
+        .collect();
+    assert_eq!(sensitive_events.len(), 2);
+    assert!(sensitive_events.iter().any(|e| {
+        e.visibility == swarm_comms::ArchiveVisibility::Support
+            && e.text.as_deref() == Some("hello team, question about RPC timeouts")
+    }));
+    assert!(sensitive_events.iter().any(|e| {
+        e.visibility == swarm_comms::ArchiveVisibility::BugReport
+            && e.intent.as_deref() == Some("bug_report")
+    }));
+
+    let board_events: Vec<_> = batches
+        .iter()
+        .filter(|(obj, _)| obj.starts_with("events/v1/surface=topic_board/"))
+        .flat_map(|(_, evs)| evs.iter())
+        .collect();
+    assert_eq!(board_events.len(), 2);
+    assert!(board_events
+        .iter()
+        .any(|e| e.event_type == swarm_comms::ArchiveEventType::Post));
+    assert!(board_events
+        .iter()
+        .any(|e| e.event_type == swarm_comms::ArchiveEventType::ModerationReport));
+}

@@ -4,6 +4,6 @@
   "src/contracts/generated/coordination_game.ts": "bb0d86b4dd3f3c536e0438268f82311c79902f8aa74767e7186400caf3515901",
   "src/contracts/generated/shillbot.ts": "7bae4ca23fbd391ac1c4f8aa99b690e19f6adac61077d19eef899f6fba484fbe",
   "src/version.ts": "118a37e8497eb240b3fb22826511c497ffe743f041a4d943c0daead5b4a6fb23",
-  "src/generated/openapi.ts": "ff7972a744b8835a44d1251f1b62a0c78474912693590f06947d229e9e4e04d9",
+  "src/generated/openapi.ts": "8211f10ac2a272100f4294f3d6ea3f7f63a61c2f8ded6144cd87eb11653fc84a",
   "src/generated/lean-policies.ts": "73f662a1b86fc19e91054475bd95c3fd09b9711ab9745238edefcd27b4943a54"
 }

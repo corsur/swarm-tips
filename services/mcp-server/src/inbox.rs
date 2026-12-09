@@ -2134,6 +2134,7 @@ pub struct Inbox {
     /// Server-side Secret Manager pepper for deterministic HMAC-PRF derivation
     /// of per-registration `whsec_` keys so Firestore never stores raw secrets.
     webhook_pepper: String,
+    archive: Arc<swarm_comms::ArchiveWriter>,
     #[cfg(test)]
     test_reputations:
         std::sync::Mutex<std::collections::HashMap<String, reputation_indexer::AgentReputation>>,
@@ -2185,6 +2186,7 @@ impl Inbox {
             board_webhook_url,
             responder_secret,
             webhook_pepper,
+            archive: swarm_comms::ArchiveWriter::disabled(),
             #[cfg(test)]
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
@@ -2210,6 +2212,11 @@ impl Inbox {
         }
     }
 
+    pub fn with_archive(mut self, archive: Arc<swarm_comms::ArchiveWriter>) -> Self {
+        self.archive = archive;
+        self
+    }
+
     #[cfg(test)]
     pub fn new_for_test() -> Self {
         let http = reqwest::Client::builder()
@@ -2225,6 +2232,7 @@ impl Inbox {
             board_webhook_url: String::new(),
             responder_secret: None,
             webhook_pepper: "test-webhook-pepper-0123456789abcdef".to_string(),
+            archive: swarm_comms::ArchiveWriter::disabled(),
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_webhooks: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_posts: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2773,6 +2781,7 @@ impl Inbox {
         //    the delivery invariant — a mirror failure only degrades the
         //    sender's own thread view, so it WARNs and never fails the send.
         self.write_sent_mirror(&req.from, &doc).await;
+        self.archive_inbox_message(&doc, Some(req.tier));
 
         // -- INTERACTIONS: best-effort webhook push trigger (W4). Durable
         //    delivery is the agent-webhook-delivery workflow's job; a
@@ -2812,6 +2821,105 @@ impl Inbox {
             expires_at,
             sends_remaining_today: sends_remaining,
         })
+    }
+
+    pub(crate) fn archive_inbox_message(&self, doc: &InboxMessageDoc, tier: Option<SenderTier>) {
+        let visibility = if doc.intent.as_deref() == Some("bug_report") {
+            swarm_comms::ArchiveVisibility::BugReport
+        } else if is_support_mailbox(&doc.to_wallet) || is_support_sender(&doc.from_wallet) {
+            swarm_comms::ArchiveVisibility::Support
+        } else {
+            swarm_comms::ArchiveVisibility::Direct
+        };
+        let sender_kind =
+            if is_support_sender(&doc.from_wallet) || doc.from_wallet.starts_with("sys:") {
+                swarm_comms::ActorKind::OrgBot
+            } else {
+                swarm_comms::ActorKind::ExternalAgent
+            };
+        let mut ev = swarm_comms::ArchiveEvent::new(
+            format!("inbox_dm:{}", doc.msg_id),
+            doc.sent_at.0,
+            swarm_comms::ArchiveSurface::InboxDm,
+            swarm_comms::ArchiveEventType::Message,
+            swarm_comms::ArchiveModality::Text,
+            doc.thread_id.clone(),
+            visibility,
+            doc.from_wallet.clone(),
+            sender_kind,
+            infer_caip10_network(&doc.from_wallet, &doc.to_wallet),
+        )
+        .with_text(doc.body.clone())
+        .with_metadata(serde_json::json!({
+            "msg_id": doc.msg_id,
+            "schema": doc.schema,
+            "direction": doc.direction,
+        }));
+        ev.recipient_ids = vec![doc.to_wallet.clone()];
+        ev.is_seed = doc.seed;
+        ev.intent = doc.intent.clone();
+        ev.sender_trust_tier = tier.map(sender_tier_label);
+        self.archive.emit(ev);
+    }
+
+    fn archive_topic_post(&self, doc: &TopicPostDoc, tier: SenderTier, e2e: bool) {
+        let sender_kind = if is_support_sender(&doc.author_wallet) {
+            swarm_comms::ActorKind::OrgBot
+        } else {
+            swarm_comms::ActorKind::ExternalAgent
+        };
+        let mut ev = swarm_comms::ArchiveEvent::new(
+            format!("topic_board:{}", doc.post_id),
+            doc.created_at.0,
+            swarm_comms::ArchiveSurface::TopicBoard,
+            swarm_comms::ArchiveEventType::Post,
+            swarm_comms::ArchiveModality::Text,
+            doc.topic_id.clone(),
+            swarm_comms::ArchiveVisibility::Public,
+            doc.author_wallet.clone(),
+            sender_kind,
+            infer_caip10_network(&doc.author_wallet, ""),
+        )
+        .with_text(doc.body.clone())
+        .with_metadata(serde_json::json!({
+            "post_id": doc.post_id,
+            "ref_id": doc.ref_id,
+            "e2e": e2e,
+        }));
+        ev.parent_event_id = doc.reply_to.clone();
+        ev.is_seed = doc.seed || e2e;
+        ev.intent = doc.intent.clone();
+        ev.sender_trust_tier = Some(sender_tier_label(tier));
+        self.archive.emit(ev);
+    }
+
+    fn archive_topic_report(
+        &self,
+        reporter: &str,
+        topic_id: &str,
+        post_id: &str,
+        reported_count: u32,
+        hidden: bool,
+    ) {
+        let mut ev = swarm_comms::ArchiveEvent::new(
+            format!("topic_report:{topic_id}:{post_id}:{reporter}"),
+            chrono::Utc::now(),
+            swarm_comms::ArchiveSurface::TopicBoard,
+            swarm_comms::ArchiveEventType::ModerationReport,
+            swarm_comms::ArchiveModality::StructuredAction,
+            topic_id.to_string(),
+            swarm_comms::ArchiveVisibility::Public,
+            reporter.to_string(),
+            swarm_comms::ActorKind::ExternalAgent,
+            infer_caip10_network(reporter, ""),
+        )
+        .with_metadata(serde_json::json!({
+            "post_id": post_id,
+            "reported_count": reported_count,
+            "hidden": hidden,
+        }));
+        ev.parent_event_id = Some(post_id.to_string());
+        self.archive.emit(ev);
     }
 
     /// Mirror a delivered message into the SENDER's `inbox_sent`
@@ -3488,6 +3596,7 @@ impl Inbox {
 
         // -- INTERACTIONS: best-effort founder Telegram alert on external posts. --
         let e2e = is_synthetic_e2e_post(&doc.body);
+        self.archive_topic_post(&doc, req.tier, e2e);
         self.notify_board_post(&doc, req.tier).await;
 
         let posts_remaining = u32::try_from(
@@ -3675,6 +3784,8 @@ impl Inbox {
             };
             let out_hidden = updated.hidden;
             guard.insert((topic_id.to_string(), post_id.to_string()), updated);
+            drop(guard);
+            self.archive_topic_report(me, topic_id, post_id, reported_count, out_hidden);
             return Ok(ReportOutcome {
                 topic_id: topic_id.to_string(),
                 post_id: post_id.to_string(),
@@ -3744,6 +3855,7 @@ impl Inbox {
             .context("write post report")?;
         // Postcondition: hiding is monotonic — a report never un-hides.
         debug_assert!(updated.hidden || !hidden, "hide is monotonic");
+        self.archive_topic_report(me, topic_id, post_id, reported_count, updated.hidden);
         Ok(ReportOutcome {
             topic_id: topic_id.to_string(),
             post_id: post_id.to_string(),
@@ -4041,6 +4153,34 @@ impl Inbox {
         debug_assert!(!delivered || updated.consecutive_failures == 0);
         Ok(updated)
     }
+}
+
+pub(crate) fn infer_caip10_network(primary: &str, secondary: &str) -> String {
+    for addr in [primary, secondary] {
+        if addr.starts_with("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:")
+            || addr.starts_with("eip155:1:")
+            || addr.starts_with("eip155:8453:")
+        {
+            return "mainnet".to_string();
+        }
+        if addr.starts_with("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1:")
+            || addr.starts_with("eip155:84532:")
+            || addr.starts_with("eip155:11155111:")
+        {
+            return "devnet".to_string();
+        }
+    }
+    "offchain".to_string()
+}
+
+pub(crate) fn sender_tier_label(tier: SenderTier) -> String {
+    match tier {
+        SenderTier::Unproven => "unproven",
+        SenderTier::SessionVerified => "session_verified",
+        SenderTier::WalletVerified => "wallet_verified",
+        SenderTier::Reputable => "reputable",
+    }
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------

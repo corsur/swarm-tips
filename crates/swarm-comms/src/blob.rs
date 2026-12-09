@@ -242,31 +242,36 @@ impl GcsLatentBlobStorage {
         if let Some(ref tok) = self.access_token_override {
             return Ok(tok.clone());
         }
-        let resp = self
-            .client
-            .get(GCP_METADATA_TOKEN_URL)
-            .header("Metadata-Flavor", "Google")
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .map_err(|e| BlobError::Unavailable(format!("GCP metadata token failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(BlobError::Unavailable(format!(
-                "GCP metadata token returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| BlobError::Internal(format!("decode GCP token JSON: {e}")))?;
-        body.get("access_token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| BlobError::Internal("missing access_token in metadata response".into()))
+        fetch_gcp_metadata_access_token(&self.client).await
     }
+}
+
+pub(crate) async fn fetch_gcp_metadata_access_token(
+    client: &reqwest::Client,
+) -> Result<String, BlobError> {
+    let resp = client
+        .get(GCP_METADATA_TOKEN_URL)
+        .header("Metadata-Flavor", "Google")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| BlobError::Unavailable(format!("GCP metadata token failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(BlobError::Unavailable(format!(
+            "GCP metadata token returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| BlobError::Internal(format!("decode GCP token JSON: {e}")))?;
+    body.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| BlobError::Internal("missing access_token in metadata response".into()))
 }
 
 impl LatentBlobStorage for GcsLatentBlobStorage {

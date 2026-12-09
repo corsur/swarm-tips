@@ -15,12 +15,20 @@
 //! - Cold or public-board `LatentPacket` sends are structurally forbidden to
 //!   prevent untrusted continuous latent prompt injection.
 
+pub mod archive;
 pub mod blob;
 pub mod hub;
 pub mod registry;
 pub mod safetensors;
 pub mod types;
 
+pub use archive::{
+    canonical_event_batch_object, canonical_neuralese_blob_object, encode_ndjson_gzip, ActorKind,
+    ArchiveConfig, ArchiveError, ArchiveEvent, ArchiveEventType, ArchiveModality, ArchivePrefix,
+    ArchiveSink, ArchiveSurface, ArchiveVisibility, ArchiveWriter, BlobCopyOutcome,
+    DisabledArchiveSink, GcsArchiveSink, InMemoryArchiveSink, ARCHIVE_SCHEMA_VERSION,
+    DEFAULT_MAX_TENSOR_ARCHIVE_BYTES_PER_DAY,
+};
 pub use blob::{
     encode_gcs_object_segment, BlobError, BlobHeadMeta, BlobInspection, BlobStream,
     DisabledLatentBlobStorage, GcsLatentBlobStorage, LatentBlobStorage,
