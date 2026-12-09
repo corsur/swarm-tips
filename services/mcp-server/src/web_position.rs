@@ -248,7 +248,8 @@ pub async fn try_agent_web_position(
     let delegates = resolve_web_position_delegates();
     let position = compute_web_positions_with_delegates(&edges, WEB_POSITION_ROOT, &delegates)
         .get(agent)
-        .copied();
+        .copied()
+        .filter(|p| p.is_finite() && *p > 1e-12);
     Ok((position, received))
 }
 

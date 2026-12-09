@@ -2537,7 +2537,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "[EARN][STATE] Proof-gated 0-SOL bootstrap for a fresh wallet: advances 0.0026 SOL (AgentState rent + 2-tx gas, recouped at finalize) ONLY after you hold a verified passed Open-Competition attempt on a third-party-funded Open task (>= 0.005 SOL). Do NOT call before passing a proof — browsing, preflight, and shillbot_submit_work on platforms 10/11 require 0 SOL, and shillbot_verify_task auto-onboards eligible $0 winners.",
+    "description": "[EARN][STATE] Retired standalone upfront SOL advance: zero-extraction $0-SOL onboarding is bundled atomically into shillbot_verify_task (1,517,280 lamports exact AgentState rent + sponsor-paid fees, 0 extractable SOL, recouped at finalize). Submit platforms 10/11 at $0 gas, then call shillbot_verify_task once passed.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

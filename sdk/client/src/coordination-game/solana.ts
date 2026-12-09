@@ -100,24 +100,66 @@ function anchorProgram(connection: Connection, wallet: SolanaWalletSigner, commi
 
 export function generateSessionKeypair(): Keypair { return Keypair.generate(); }
 
+function sessionStorageKey(walletAddress: string): string {
+  return `${SESSION_STORAGE_KEY}:${walletAddress}`;
+}
+
+function parseStoredSessionEntry(
+  raw: string | null,
+  walletAddress: string,
+): { keypair: Keypair; createdAt: number } | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as { secretKey?: unknown; createdAt?: unknown; wallet?: unknown };
+    if (
+      !Array.isArray(value.secretKey) ||
+      value.secretKey.length !== 64 ||
+      typeof value.createdAt !== "number" ||
+      value.wallet !== walletAddress
+    ) {
+      return null;
+    }
+    return {
+      keypair: Keypair.fromSecretKey(Uint8Array.from(value.secretKey as number[])),
+      createdAt: value.createdAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read an unexpired Solana session keypair for `walletAddress`.
+ * Never deletes stored session keys on TTL expiry or wallet mismatch so funded
+ * ephemeral session keys remain recoverable via `readStoredSessionForRecovery`.
+ */
 export function readStoredSession(
   storage: SolanaSessionStorage,
   walletAddress: string,
   now: () => number = Date.now,
 ): Keypair | null {
-  const raw = storage.getItem(SESSION_STORAGE_KEY);
-  if (!raw) return null;
-  try {
-    const value = JSON.parse(raw) as { secretKey?: unknown; createdAt?: unknown; wallet?: unknown };
-    if (!Array.isArray(value.secretKey) || value.secretKey.length !== 64 || typeof value.createdAt !== "number" || value.wallet !== walletAddress || now() - value.createdAt > SESSION_TTL_MS) {
-      storage.removeItem(SESSION_STORAGE_KEY);
-      return null;
-    }
-    return Keypair.fromSecretKey(Uint8Array.from(value.secretKey as number[]));
-  } catch {
-    storage.removeItem(SESSION_STORAGE_KEY);
+  const entry =
+    parseStoredSessionEntry(storage.getItem(sessionStorageKey(walletAddress)), walletAddress) ??
+    parseStoredSessionEntry(storage.getItem(SESSION_STORAGE_KEY), walletAddress);
+  if (!entry) return null;
+  if (now() - entry.createdAt > SESSION_TTL_MS) {
     return null;
   }
+  return entry.keypair;
+}
+
+/**
+ * Read a stored Solana session keypair for `walletAddress` even if its TTL has expired,
+ * allowing callers to sweep leftover session SOL back to the owner wallet safely.
+ */
+export function readStoredSessionForRecovery(
+  storage: SolanaSessionStorage,
+  walletAddress: string,
+): Keypair | null {
+  const entry =
+    parseStoredSessionEntry(storage.getItem(sessionStorageKey(walletAddress)), walletAddress) ??
+    parseStoredSessionEntry(storage.getItem(SESSION_STORAGE_KEY), walletAddress);
+  return entry?.keypair ?? null;
 }
 
 export function storeSession(
@@ -126,14 +168,25 @@ export function storeSession(
   walletAddress: string,
   now: () => number = Date.now,
 ): void {
-  storage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
-    secretKey: Array.from(session.secretKey),
-    createdAt: now(),
-    wallet: walletAddress,
-  }));
+  storage.setItem(
+    sessionStorageKey(walletAddress),
+    JSON.stringify({
+      secretKey: Array.from(session.secretKey),
+      createdAt: now(),
+      wallet: walletAddress,
+    }),
+  );
 }
 
-export function clearSession(storage: SolanaSessionStorage): void {
+export function clearSession(storage: SolanaSessionStorage, walletAddress?: string): void {
+  if (walletAddress) {
+    storage.removeItem(sessionStorageKey(walletAddress));
+    const legacy = parseStoredSessionEntry(storage.getItem(SESSION_STORAGE_KEY), walletAddress);
+    if (legacy) {
+      storage.removeItem(SESSION_STORAGE_KEY);
+    }
+    return;
+  }
   storage.removeItem(SESSION_STORAGE_KEY);
 }
 

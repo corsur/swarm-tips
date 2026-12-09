@@ -78,7 +78,7 @@ pub fn handler(
                 };
                 let eigentrust = crate::reputation::try_get_agent_reputation(&db,&wallet).await?;
                 Ok::<_,anyhow::Error>(serde_json::json!({"wallet":wallet,"web_position":web_position,
-                    "extensions_received":extensions_received,"has_standing":web_position.is_some() && extensions_received >= 1,"eigentrust":eigentrust}))
+                    "extensions_received":extensions_received,"has_standing":web_position.is_some_and(|p| p.is_finite() && p > 1e-12) && extensions_received >= 1,"eigentrust":eigentrust}))
             }.await;
                 match result {
                     Ok(body) => response(StatusCode::OK, body),

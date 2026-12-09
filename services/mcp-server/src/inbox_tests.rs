@@ -2098,3 +2098,22 @@ async fn settled_mainnet_proof_auto_upgrades_solana_wallet_to_wallet_verified_pr
     assert_eq!(tier, SenderTier::WalletVerified);
     assert_eq!(tier.send_limit(), limits::SENDS_PER_DAY_WALLET_VERIFIED);
 }
+
+#[test]
+fn p1_25_tg_threads_reject_external_senders_and_allow_self_mirror() {
+    let bridge = format!(
+        "{}:{}",
+        chain_registry::SOLANA_MAINNET_CAIP2,
+        "11111111111111111111111111111111"
+    );
+    let attacker = format!(
+        "{}:{}",
+        chain_registry::SOLANA_MAINNET_CAIP2,
+        "22222222222222222222222222222222"
+    );
+    assert!(validate_thread_id_for_send("tg:123456:202612", &bridge, &bridge).is_ok());
+    assert!(validate_thread_id_for_send("tg:123456:202612", &attacker, &bridge).is_err());
+    assert!(validate_thread_id_for_send("TG:123456:202612", &attacker, &bridge).is_err());
+    assert!(validate_thread_id_for_send("task:abc", &attacker, &bridge).is_ok());
+}
+

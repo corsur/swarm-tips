@@ -300,6 +300,7 @@ export interface CoordinationGameWebSocketOptions {
 export class CoordinationGameWebSocketClient {
   private socket: WebSocketLike | null = null;
   private pingTimer: ReturnType<typeof globalThis.setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private retryCount = 0;
   private closed = false;
   private readonly outbox: ClientMessage[] = [];
@@ -336,6 +337,24 @@ export class CoordinationGameWebSocketClient {
     }
   }
 
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      (this.options.clearTimeout ?? globalThis.clearTimeout)(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.retryCount >= (this.options.maxRetries ?? 10)) return;
+    this.clearReconnect();
+    const delay = Math.min(2 ** this.retryCount * 1_000, 10_000);
+    this.retryCount += 1;
+    this.reconnectTimer = (this.options.setTimeout ?? globalThis.setTimeout)(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
   private openSocket(url: string): void {
     if (this.closed) return;
     const factory = this.options.webSocket ?? ((u) => new globalThis.WebSocket(u) as unknown as WebSocketLike);
@@ -346,37 +365,42 @@ export class CoordinationGameWebSocketClient {
         message: "A WebSocket factory is required",
       });
     }
-    this.socket = factory(url);
-    this.socket.onopen = () => {
+    this.socket?.close();
+    const sock = factory(url);
+    this.socket = sock;
+    sock.onopen = () => {
+      if (this.closed || this.socket !== sock) return;
       this.retryCount = 0;
       this.startPing();
       this.flush();
       this.onOpen?.();
     };
-    this.socket.onmessage = (event) => {
+    sock.onmessage = (event) => {
+      if (this.closed || this.socket !== sock) return;
       try { this.onMessage?.(JSON.parse(String(event.data)) as ServerMessage); }
       catch { /* malformed peer data is ignored */ }
     };
-    this.socket.onclose = () => {
+    sock.onclose = () => {
+      if (this.socket !== sock) return;
       this.stopPing();
       this.onClose?.();
-      if (!this.closed && this.retryCount < (this.options.maxRetries ?? 10)) {
-        const delay = Math.min(2 ** this.retryCount * 1_000, 10_000);
-        this.retryCount += 1;
-        (this.options.setTimeout ?? globalThis.setTimeout)(() => this.connect(), delay);
-      }
+      this.scheduleReconnect();
     };
   }
 
-  /** Connect asynchronously after minting a 30s single-use `/ws-ticket` (falls back to `?token=`). */
+  /**
+   * Connect asynchronously after minting a 30s single-use `/ws-ticket`.
+   * Never downgrades silently to putting raw Bearer JWTs in query strings (`AGENTS.md`).
+   */
   async connectWithTicket(): Promise<void> {
     if (this.closed) return;
     const ticket = await this.mintTicket();
     if (this.closed) return;
-    const url = ticket
-      ? this.buildWsUrl({ ticket })
-      : this.buildWsUrl({ token: this.options.token });
-    this.openSocket(url);
+    if (!ticket) {
+      this.scheduleReconnect();
+      return;
+    }
+    this.openSocket(this.buildWsUrl({ ticket }));
   }
 
   connect(): void {
@@ -400,9 +424,11 @@ export class CoordinationGameWebSocketClient {
   close(): void {
     this.closed = true;
     this.outbox.length = 0;
+    this.clearReconnect();
     this.stopPing();
-    this.socket?.close();
+    const sock = this.socket;
     this.socket = null;
+    sock?.close();
   }
 
   get connected(): boolean { return this.socket?.readyState === 1; }

@@ -76,6 +76,7 @@ import {
   advancePda,
   decodeExtensionCreditAdvance,
   inspectTransaction,
+  openAdvanceDiscriminator,
   shillbotInstructionDiscriminator,
 } from "./shillbot/index.js";
 import type { EvmSwarmSigner, SolanaSwarmSigner, SwarmSigner } from "./signer/types.js";
@@ -94,8 +95,8 @@ export type SwarmNetwork = "mainnet" | "devnet";
 /** Default EVM gas price ceiling (`maxFeePerGas` = 50 gwei). */
 export const DEFAULT_MAX_NETWORK_FEE_WEI = 50_000_000_000n;
 
-/** Recoupable SOL advance (`0.0026 SOL` = `2_600_000` lamports) fronted by proof-gated onboarding / `/agent/onboard`. */
-export const ONBOARD_ADVANCE_LAMPORTS = 2_600_000;
+/** Recoupable SOL advance (`1_517_280` lamports = exact `AgentState` rent, `0` extractable SOL) bundled atomically into zero-extraction `build-verify` onboarding. */
+export const ONBOARD_ADVANCE_LAMPORTS = 1_517_280;
 
 /** Minimum SOL balance (`0.00255 SOL` = `2_550_000` lamports) required for self-paid `AgentState` initialization + lifecycle fees. */
 export const MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS = 2_550_000;
@@ -850,7 +851,7 @@ export class SwarmAgent {
     };
   }
 
-  /** Bootstrap a zero-funds Solana agent wallet via recoupable Advance PDA fronting (`2_600_000` lamports). */
+  /** Legacy standalone onboard endpoint (retired in favor of zero-extraction atomic onboarding inside verify/build-verify). */
   onboard<TResponse = unknown>(): Promise<TResponse> {
     return this.shillbotClient.onboard<TResponse>();
   }
@@ -1083,17 +1084,33 @@ export class SwarmAgent {
       }
     }
 
+    const effectiveFeePayer =
+      opts?.feePayer ??
+      (sponsorMode === "none" && this.signer?.chain === "solana"
+        ? this.signer.address
+        : undefined);
+    const expectedContentId =
+      action === "submit" && contentId !== undefined && contentId !== ""
+        ? contentId
+        : undefined;
+
     return this.executePreparedAction(id, action, prepared, {
       connection,
-      feePayer: opts?.feePayer,
+      feePayer: effectiveFeePayer,
       payoutTo: resolvedPayoutTo,
       payoutToResolved,
+      contentId: expectedContentId,
     });
   }
 
   /**
-   * Resolve an authorized `payoutTo` pubkey (`P1-2` / `HIGH-02`):
+   * Resolve an authorized `payoutTo` pubkey (`P1-2` / `HIGH-02` / `P0-02`):
    * - If caller explicitly passed `explicitPayoutTo`, return it verbatim.
+   * - If the transaction itself is a zero-extraction atomic onboarding M2 bundle containing
+   *   `extension_credit::open_advance(advance=candidatePayoutTo, backer=fee_payer, recipient=walletAddress)`,
+   *   accept `advancePda(fee_payer, walletAddress)` directly because the Advance PDA is initialized
+   *   atomically inside the same transaction (`verifyBuiltTransaction` independently validates the
+   *   full `submit_extension -> open_advance(<=1.6M) -> claim_task -> set_payout_to -> submit_work -> verify_task_attested` tuple).
    * - Otherwise, NEVER trust `advance_backer` or `required_payout_to` from the API response alone:
    *   1. When `advance_backer` is provided, verify `advancePda(advance_backer, walletAddress) === candidatePayoutTo`.
    *   2. Fetch the PDA on-chain via `connection.getAccountInfo(candidatePk, "confirmed")` and require:
@@ -1132,6 +1149,39 @@ export class SwarmAgent {
       } else {
         candidatePk = new PublicKey(candidatePayoutTo);
       }
+
+      // Check whether this tx itself atomically opens the Advance PDA (`P0-02`).
+      const encodedTx = prepared.co_signed_transaction || prepared.transaction;
+      if (encodedTx) {
+        try {
+          const inspected = inspectTransaction(encodedTx);
+          const openAdvDisc = openAdvanceDiscriminator();
+          const creditId = EXTENSION_CREDIT_PROGRAM_ID.toBase58();
+          const hasMatchingOpenAdvance = inspected.instructions.some((ix) => {
+            if (ix.program_id !== creditId || ix.accounts.length !== 5) return false;
+            const data = Buffer.from(ix.data_base64, "base64");
+            if (data.length !== 16 || !data.subarray(0, 8).equals(openAdvDisc)) return false;
+            const [advAcct, , backerAcct, recipientAcct] = ix.accounts;
+            if (
+              backerAcct !== inspected.fee_payer ||
+              recipientAcct !== walletAddress ||
+              advAcct !== candidatePk.toBase58()
+            ) {
+              return false;
+            }
+            if (expectedBacker && backerAcct !== expectedBacker.toBase58()) {
+              return false;
+            }
+            return advancePda(backerAcct, walletAddress).equals(candidatePk);
+          });
+          if (hasMatchingOpenAdvance) {
+            return candidatePk.toBase58();
+          }
+        } catch {
+          // Fall through to on-chain lookup; malformed txs fail closed in validatePreparedTransaction.
+        }
+      }
+
       const acct = await connection.getAccountInfo(candidatePk, "confirmed");
       if (!acct || acct.lamports <= 0) {
         return undefined;
@@ -1171,6 +1221,7 @@ export class SwarmAgent {
       feePayer?: string;
       payoutTo?: string;
       payoutToResolved?: boolean;
+      contentId?: string;
     },
   ): Promise<ExecutedTaskResult> {
     const signer = this.requireSigner();
@@ -1265,6 +1316,7 @@ export class SwarmAgent {
       feePayer?: string;
       payoutTo?: string;
       payoutToResolved?: boolean;
+      contentId?: string;
     },
   ): Promise<ExecutedTaskResult> {
     const encodedTx = prepared.transaction || prepared.co_signed_transaction || "";
@@ -1323,6 +1375,7 @@ export class SwarmAgent {
       taskPda: prepared.task_pda,
       ...(opts.feePayer !== undefined ? { feePayer: opts.feePayer } : {}),
       ...(resolvedPayoutTo !== undefined ? { payoutTo: resolvedPayoutTo } : {}),
+      ...(opts.contentId !== undefined ? { contentId: opts.contentId } : {}),
       ...(action === "create" && opts.expectedEscrowLamports !== undefined
         ? { escrowLamports: opts.expectedEscrowLamports }
         : {}),

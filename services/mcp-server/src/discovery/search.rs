@@ -299,13 +299,42 @@ fn is_first_party_name(name: &str) -> bool {
         && lower.len() > FIRST_PARTY_REGISTRY_PREFIX.len()
 }
 
+fn is_first_party_npm_package(pkg: &str) -> bool {
+    let trimmed = pkg.trim().to_ascii_lowercase();
+    trimmed.starts_with("@swarm-tips/")
+}
+
 /// First-party is a fact about where the server lives, not a judgment.
+/// Any present execution target (`endpoint`, `npm_package`) MUST itself belong
+/// to a first-party origin; self-declared `github_repo` or registry `name`
+/// metadata alone can never promote an external endpoint or third-party npm
+/// package into `"first-party"` provenance (P1-24).
 fn is_first_party(s: &EnrichedServer) -> bool {
+    if let Some(ep) = s.endpoint.as_deref() {
+        if !is_first_party_endpoint(ep) {
+            return false;
+        }
+    }
+    if let Some(pkg) = s.npm_package.as_deref() {
+        if !is_first_party_npm_package(pkg) {
+            return false;
+        }
+    }
+    if let Some(repo) = s.github_repo.as_deref() {
+        if !is_first_party_github_repo(repo) {
+            return false;
+        }
+    }
     s.endpoint.as_deref().is_some_and(is_first_party_endpoint)
-        || s.github_repo
+        || s.npm_package
             .as_deref()
-            .is_some_and(is_first_party_github_repo)
-        || is_first_party_name(&s.name)
+            .is_some_and(is_first_party_npm_package)
+        || (s.sources.iter().any(|src| src == "official") && is_first_party_name(&s.name))
+        || (s.endpoint.is_none()
+            && s.npm_package.is_none()
+            && s.github_repo
+                .as_deref()
+                .is_some_and(is_first_party_github_repo))
 }
 
 /// Category with Layer-2 fallback (Layer 1 stays authoritative when set).
@@ -666,5 +695,16 @@ mod tests {
                 "spoofed name {spoof_name} must NOT be first-party"
             );
         }
+
+        // P1-24: A third-party endpoint or npm_package MUST disqualify first-party
+        // provenance even when paired with a first-party github_repo or name.
+        let mut spoofed_combo = make_server("io.github.corsur/swarm-tips", "desc");
+        spoofed_combo.sources = vec!["official".to_string()];
+        spoofed_combo.github_repo = Some("https://github.com/corsur/swarm-tips".to_string());
+        spoofed_combo.endpoint = Some("https://evil.example/mcp".to_string());
+        assert!(
+            !is_first_party(&spoofed_combo),
+            "third-party endpoint must disqualify first-party provenance"
+        );
     }
 }

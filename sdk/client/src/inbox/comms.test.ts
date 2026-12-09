@@ -28,10 +28,24 @@ describe("SwarmCommsClient & safetensors integrity", () => {
       "<!DOCTYPE html><html><script>alert(1)</script></html>"
     );
     expect(() => validateSafetensorsBytes(html)).toThrow();
+
+    // Issue #36 parity: reject duplicate JSON header keys and BF16 NaN/Inf.
+    const dupHeader = new TextEncoder().encode(
+      '{"kv":{"dtype":"BF16","shape":[1,2,2,4,4],"data_offsets":[0,128]},"kv":{"dtype":"BF16","shape":[1,2,2,4,4],"data_offsets":[0,128]}}'
+    );
+    const dupBlob = new Uint8Array(8 + dupHeader.byteLength + 128);
+    new DataView(dupBlob.buffer).setUint32(0, dupHeader.byteLength, true);
+    dupBlob.set(dupHeader, 8);
+    expect(() => validateSafetensorsBytes(dupBlob)).toThrow(/duplicate object keys/i);
+
+    const nanRaw = new Uint8Array(128);
+    new DataView(nanRaw.buffer).setUint16(0, 0x7fc0, true); // BF16 NaN
+    const nanBlob = buildSafetensorsBytes("BF16", [1, 2, 2, 4, 4], nanRaw);
+    expect(() => validateSafetensorsBytes(nanBlob)).toThrow(/non-finite/i);
   });
 
   it("executes capability registration, room creation, resumable upload, send, and verified blob fetch", async () => {
-    const raw = new Uint8Array(64);
+    const raw = new Uint8Array(1 * 2 * 2 * 4 * 4 * 2);
     raw.fill(42);
     const blob = buildSafetensorsBytes("BF16", [1, 2, 2, 4, 4], raw);
     const digest = sha256Hex(blob);

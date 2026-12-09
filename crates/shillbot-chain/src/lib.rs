@@ -257,12 +257,120 @@ pub fn claim_submit_and_verify_attested_instructions(
 /// Canonical `extension-credit` program ID (`Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh`).
 pub const EXTENSION_CREDIT_PROGRAM_ID: Pubkey = shillbot::constants::EXTENSION_CREDIT_PROGRAM_ID;
 
+/// Canonical `extension-registry` program ID (`H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j`).
+pub const EXTENSION_REGISTRY_PROGRAM_ID: Pubkey =
+    solana_sdk::pubkey!("H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j");
+
+/// Exact Solana rent-exempt minimum balance for `shillbot::state::AgentState` (`90` bytes):
+/// `(128 + 90) * 3480 * 2 = 1,517,280` lamports.
+/// Fronting this exact amount inside an atomic `[submit_extension, open_advance, claim_task,
+/// set_payout_to, submit_work, verify_task_attested]` bundle leaves `0` liquid SOL in the
+/// agent EOA (zero extractable SOL) while allowing `$0` agents to earn and settle.
+pub const AGENT_STATE_RENT_LAMPORTS: u64 = 1_517_280;
+
+/// Strict upper bound on `open_advance.advance_lamports` inside an atomic onboarding M2 bundle
+/// so no untrusted API response can inflate an agent's repayment obligation above `AgentState` rent.
+pub const MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS: u64 = 1_600_000;
+
+/// Minimum `extension-registry` vouch bond (`0.001 SOL`, recoverable by sponsor via reclaim).
+pub const ONBOARD_BOND_LAMPORTS: u64 = 1_000_000;
+
+/// Canonical `extension-registry` extension type (`0` = capability validation).
+pub const EXTENSION_TYPE_CAPABILITY_VALIDATION: u8 = 0;
+
+pub fn extension_pda(extender: &Pubkey, recipient: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[b"extension", extender.as_ref(), recipient.as_ref()],
+        &EXTENSION_REGISTRY_PROGRAM_ID,
+    )
+    .0
+}
+
 pub fn advance_pda(backer: &Pubkey, recipient: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(
         &[b"advance", backer.as_ref(), recipient.as_ref()],
         &EXTENSION_CREDIT_PROGRAM_ID,
     )
     .0
+}
+
+pub fn submit_extension_instruction(
+    extender: Pubkey,
+    recipient: Pubkey,
+    bond_lamports: u64,
+) -> Instruction {
+    let mut data = Vec::with_capacity(17);
+    data.extend_from_slice(&discriminator("submit_extension"));
+    data.push(EXTENSION_TYPE_CAPABILITY_VALIDATION);
+    data.extend_from_slice(&bond_lamports.to_le_bytes());
+    Instruction {
+        program_id: EXTENSION_REGISTRY_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(extension_pda(&extender, &recipient), false),
+            AccountMeta::new(extender, true),
+            AccountMeta::new_readonly(recipient, false),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+        ],
+        data,
+    }
+}
+
+pub fn open_advance_instruction(
+    backer: Pubkey,
+    recipient: Pubkey,
+    advance_lamports: u64,
+) -> Instruction {
+    let mut data = Vec::with_capacity(16);
+    data.extend_from_slice(&discriminator("open_advance"));
+    data.extend_from_slice(&advance_lamports.to_le_bytes());
+    Instruction {
+        program_id: EXTENSION_CREDIT_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(advance_pda(&backer, &recipient), false),
+            AccountMeta::new_readonly(extension_pda(&backer, &recipient), false),
+            AccountMeta::new(backer, true),
+            AccountMeta::new(recipient, false),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+        ],
+        data,
+    }
+}
+
+/// Build the canonical zero-extraction atomic onboarding + `M2` Open-Competition bundle:
+/// `[submit_extension(sponsor, agent, 1_000_000), open_advance(sponsor, agent, advance_lamports),
+///   claim_task(+sysvar), set_payout_to(advance_pda), submit_work(content_id),
+///   verify_task_attested(MAX_SCORE, verification_hash)]`.
+///
+/// With `sponsor` as `fee_payer` and `advance_lamports == AGENT_STATE_RENT_LAMPORTS`
+/// (`1_517_280` lamports), `open_advance` fronts exact `AgentState` rent and `claim_task`
+/// immediately consumes it in the same transaction, leaving `0` extractable SOL in the
+/// agent wallet while transitioning `Open -> Verified` atomically with `payout_to = advance_pda`.
+pub fn atomic_onboard_and_verify_instructions(
+    sponsor: Pubkey,
+    agent: Pubkey,
+    task: Pubkey,
+    content_id: Vec<u8>,
+    attester: Pubkey,
+    verification_hash: [u8; 32],
+    advance_lamports: u64,
+) -> Vec<Instruction> {
+    let adv_pda = advance_pda(&sponsor, &agent);
+    let mut out = Vec::with_capacity(6);
+    out.push(submit_extension_instruction(
+        sponsor,
+        agent,
+        ONBOARD_BOND_LAMPORTS,
+    ));
+    out.push(open_advance_instruction(sponsor, agent, advance_lamports));
+    out.extend(claim_submit_and_verify_attested_instructions(
+        agent,
+        task,
+        content_id,
+        Some(adv_pda),
+        attester,
+        verification_hash,
+    ));
+    out
 }
 
 pub fn set_payout_to_instruction(agent: Pubkey, task: Pubkey, payout_to: Pubkey) -> Instruction {
@@ -287,6 +395,25 @@ pub fn route_and_recoup_instruction(
             AccountMeta::new(advance, false),
             AccountMeta::new(backer, false),
             AccountMeta::new(recipient, false),
+        ],
+        data: discriminator("route_and_recoup").to_vec(),
+    }
+}
+
+/// Same as [`route_and_recoup_instruction`], marking `recipient` as a required signer so a
+/// sponsor-paid finalize transaction (`fee_payer == backer`) still requires the winning `$0`
+/// agent's local signature before broadcast (`P0-02` zero-extraction onboarding finalize).
+pub fn route_and_recoup_recipient_signer_instruction(
+    advance: Pubkey,
+    backer: Pubkey,
+    recipient: Pubkey,
+) -> Instruction {
+    Instruction {
+        program_id: EXTENSION_CREDIT_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(advance, false),
+            AccountMeta::new(backer, false),
+            AccountMeta::new(recipient, true),
         ],
         data: discriminator("route_and_recoup").to_vec(),
     }
@@ -342,6 +469,23 @@ pub fn finalize_and_recoup_instructions(
     vec![
         finalize_task_with_agent_state_instruction(task, advance, task_agent, client, treasury),
         route_and_recoup_instruction(advance, backer, task_agent),
+    ]
+}
+
+/// Sponsor-paid variant of [`finalize_and_recoup_instructions`] where `backer` pays the
+/// `0.00001 SOL` finalize fee strictly while recouping its own on-chain `Advance` PDA and
+/// `task_agent` co-signs as `route_and_recoup.recipient` (`P0-02`).
+pub fn finalize_and_recoup_sponsored_instructions(
+    task: Pubkey,
+    task_agent: Pubkey,
+    client: Pubkey,
+    treasury: Pubkey,
+    advance: Pubkey,
+    backer: Pubkey,
+) -> Vec<Instruction> {
+    vec![
+        finalize_task_with_agent_state_instruction(task, advance, task_agent, client, treasury),
+        route_and_recoup_recipient_signer_instruction(advance, backer, task_agent),
     ]
 }
 
@@ -910,11 +1054,13 @@ pub fn validate(
     }
     let fee_payer = keys[0];
     if sponsor.is_some()
-        && !(matches!(expected.action, Action::Claim | Action::Submit)
-            || (expected.action == Action::Create && expected.network == "devnet"))
+        && !(matches!(
+            expected.action,
+            Action::Claim | Action::Submit | Action::Verify | Action::Finalize
+        ) || (expected.action == Action::Create && expected.network == "devnet"))
     {
         return Err(ValidationError::Request(
-            "sponsorship is only valid for claim, submit, and devnet create".into(),
+            "sponsorship is only valid for claim, submit, atomic onboarding verify, recoupment finalize, and devnet create".into(),
         ));
     }
     if fee_payer != sponsor.unwrap_or(wallet) {
@@ -930,6 +1076,8 @@ pub fn validate(
     let submit_disc = discriminator("submit_work");
     let set_payout_disc = discriminator("set_payout_to");
     let route_and_recoup_disc = discriminator("route_and_recoup");
+    let submit_extension_disc = discriminator("submit_extension");
+    let open_advance_disc = discriminator("open_advance");
     let switchboard_submit_disc = discriminator("pull_feed_submit_response_consensus");
     let compute_program = Pubkey::from_str(COMPUTE_BUDGET_PROGRAM)
         .map_err(|_| ValidationError::Transaction("invalid compute budget program id".into()))?;
@@ -948,12 +1096,15 @@ pub fn validate(
 
     let mut matched = None;
     let mut is_attested_verify = false;
+    let mut onboarding_ext_pos: Option<usize> = None;
+    let mut onboarding_adv_pos: Option<(usize, Pubkey)> = None;
     let mut preceding_reopen_pos: Option<usize> = None;
     let mut preceding_claim_pos: Option<usize> = None;
     let mut preceding_submit_pos: Option<usize> = None;
     let mut companion_submit_content_id: Option<String> = None;
     let mut payout_pos: Option<usize> = None;
     let mut payout_routing = 0_usize;
+    let mut effective_payout_to: Option<Pubkey> = None;
     let mut recoup_accounts: Option<(Pubkey, Pubkey, Pubkey)> = None;
     let mut secp_indices = Vec::new();
     let mut switchboard_indices = Vec::new();
@@ -1053,6 +1204,18 @@ pub fn validate(
                         "atomic claim_task must appear once before submit_work".into(),
                     ));
                 }
+                if let Some((adv_pos, _)) = onboarding_adv_pos {
+                    if position != adv_pos.saturating_add(1) {
+                        return Err(ValidationError::Rejected(
+                            "claim_task must immediately follow atomic onboarding open_advance"
+                                .into(),
+                        ));
+                    }
+                } else if onboarding_ext_pos.is_some() {
+                    return Err(ValidationError::Rejected(
+                        "atomic onboarding bundle requires open_advance between submit_extension and claim_task".into(),
+                    ));
+                }
                 if let Some(reopen_pos) = preceding_reopen_pos {
                     if position != reopen_pos.saturating_add(1) {
                         return Err(ValidationError::Rejected(
@@ -1116,7 +1279,20 @@ pub fn validate(
                     }
                 }
                 payout_routing = payout_routing.saturating_add(1);
-                if payout_routing > 1 || allowed_payout_to.is_none() {
+                let authorized_payout_target = match onboarding_adv_pos {
+                    Some((_, adv_pda)) => {
+                        if let Some(explicit) = allowed_payout_to {
+                            if explicit != adv_pda {
+                                return Err(ValidationError::Rejected(
+                                    "atomic onboarding allowed_payout_to differs from bundled Advance PDA".into(),
+                                ));
+                            }
+                        }
+                        Some(adv_pda)
+                    }
+                    None => allowed_payout_to,
+                };
+                if payout_routing > 1 || authorized_payout_target.is_none() {
                     return Err(ValidationError::Rejected(
                         "unexpected payout-routing instruction".into(),
                     ));
@@ -1126,7 +1302,7 @@ pub fn validate(
                     || keys.get(usize::from(ix.accounts[1])) != Some(&wallet)
                     || usize::from(ix.accounts[1]) >= required
                     || ix.data.get(8..40)
-                        != allowed_payout_to
+                        != authorized_payout_target
                             .map(|p| p.to_bytes())
                             .as_ref()
                             .map(|p| p.as_slice())
@@ -1135,6 +1311,7 @@ pub fn validate(
                         "payout routing differs from the authorized sponsor route".into(),
                     ));
                 }
+                effective_payout_to = authorized_payout_target;
                 payout_pos = Some(position);
             } else if disc == set_payout_disc && expected.action == Action::Claim {
                 return Err(ValidationError::Rejected(
@@ -1191,6 +1368,116 @@ pub fn validate(
                     ));
                 }
                 switchboard_indices.push(position);
+                true
+            } else if expected.action == Action::Verify
+                && is_sponsored
+                && *program == EXTENSION_REGISTRY_PROGRAM_ID
+            {
+                let Some(sponsor_key) = sponsor else {
+                    return Err(ValidationError::Rejected(
+                        "extension-registry companion requires sponsor fee payer".into(),
+                    ));
+                };
+                if sponsor_key == wallet {
+                    return Err(ValidationError::Rejected(
+                        "atomic onboarding sponsor cannot equal agent wallet".into(),
+                    ));
+                }
+                if onboarding_ext_pos.is_some()
+                    || onboarding_adv_pos.is_some()
+                    || preceding_claim_pos.is_some()
+                    || matched.is_some()
+                {
+                    return Err(ValidationError::Rejected(
+                        "submit_extension must appear once before open_advance and claim_task"
+                            .into(),
+                    ));
+                }
+                if ix.data.len() != 17
+                    || ix.data.get(..8) != Some(submit_extension_disc.as_slice())
+                    || ix.data[8] != EXTENSION_TYPE_CAPABILITY_VALIDATION
+                {
+                    return Err(ValidationError::Rejected(
+                        "invalid extension-registry submit_extension instruction".into(),
+                    ));
+                }
+                let bond_bytes: [u8; 8] = ix.data[9..17].try_into().map_err(|_| {
+                    ValidationError::Rejected("invalid submit_extension bond_lamports".into())
+                })?;
+                if u64::from_le_bytes(bond_bytes) < ONBOARD_BOND_LAMPORTS {
+                    return Err(ValidationError::Rejected(
+                        "submit_extension bond_lamports is below minimum bond".into(),
+                    ));
+                }
+                let expected_ext = extension_pda(&sponsor_key, &wallet);
+                if ix.accounts.len() != 4
+                    || keys.get(usize::from(ix.accounts[0])) != Some(&expected_ext)
+                    || keys.get(usize::from(ix.accounts[1])) != Some(&sponsor_key)
+                    || usize::from(ix.accounts[1]) >= required
+                    || keys.get(usize::from(ix.accounts[2])) != Some(&wallet)
+                    || keys.get(usize::from(ix.accounts[3]))
+                        != Some(&solana_system_interface::program::ID)
+                {
+                    return Err(ValidationError::Rejected(
+                        "submit_extension accounts do not match canonical onboarding tuple".into(),
+                    ));
+                }
+                onboarding_ext_pos = Some(position);
+                true
+            } else if expected.action == Action::Verify
+                && is_sponsored
+                && *program == EXTENSION_CREDIT_PROGRAM_ID
+            {
+                let Some(sponsor_key) = sponsor else {
+                    return Err(ValidationError::Rejected(
+                        "open_advance companion requires sponsor fee payer".into(),
+                    ));
+                };
+                let Some(ext_pos) = onboarding_ext_pos else {
+                    return Err(ValidationError::Rejected(
+                        "open_advance in atomic onboarding bundle must follow submit_extension"
+                            .into(),
+                    ));
+                };
+                if onboarding_adv_pos.is_some()
+                    || position != ext_pos.saturating_add(1)
+                    || preceding_claim_pos.is_some()
+                    || matched.is_some()
+                {
+                    return Err(ValidationError::Rejected(
+                        "open_advance must appear once immediately after submit_extension".into(),
+                    ));
+                }
+                if ix.data.len() != 16 || ix.data.get(..8) != Some(open_advance_disc.as_slice()) {
+                    return Err(ValidationError::Rejected(
+                        "invalid extension-credit open_advance instruction".into(),
+                    ));
+                }
+                let adv_bytes: [u8; 8] = ix.data[8..16].try_into().map_err(|_| {
+                    ValidationError::Rejected("invalid open_advance lamports".into())
+                })?;
+                let adv_lamports = u64::from_le_bytes(adv_bytes);
+                if adv_lamports == 0 || adv_lamports > MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS {
+                    return Err(ValidationError::Rejected(format!(
+                        "atomic onboarding advance_lamports {adv_lamports} exceeds cap {MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS}"
+                    )));
+                }
+                let expected_adv = advance_pda(&sponsor_key, &wallet);
+                let expected_ext = extension_pda(&sponsor_key, &wallet);
+                if ix.accounts.len() != 5
+                    || keys.get(usize::from(ix.accounts[0])) != Some(&expected_adv)
+                    || keys.get(usize::from(ix.accounts[1])) != Some(&expected_ext)
+                    || keys.get(usize::from(ix.accounts[2])) != Some(&sponsor_key)
+                    || usize::from(ix.accounts[2]) >= required
+                    || keys.get(usize::from(ix.accounts[3])) != Some(&wallet)
+                    || keys.get(usize::from(ix.accounts[4]))
+                        != Some(&solana_system_interface::program::ID)
+                {
+                    return Err(ValidationError::Rejected(
+                        "open_advance accounts do not match canonical onboarding tuple".into(),
+                    ));
+                }
+                onboarding_adv_pos = Some((position, expected_adv));
                 true
             } else if expected.action == Action::Finalize && *program == EXTENSION_CREDIT_PROGRAM_ID
             {
@@ -1296,6 +1583,19 @@ pub fn validate(
         }
     }
     if expected.action == Action::Verify {
+        if is_sponsored {
+            if onboarding_ext_pos.is_none()
+                || onboarding_adv_pos.is_none()
+                || preceding_claim_pos.is_none()
+                || preceding_submit_pos.is_none()
+                || payout_routing != 1
+                || !is_attested_verify
+            {
+                return Err(ValidationError::Rejected(
+                    "sponsored verify is only permitted for a complete zero-extraction atomic onboarding M2 bundle".into(),
+                ));
+            }
+        }
         if is_attested_verify {
             if !secp_indices.is_empty() || !switchboard_indices.is_empty() {
                 return Err(ValidationError::Rejected(
@@ -1518,13 +1818,27 @@ pub fn validate(
         }
     }
     if expected.action == Action::Finalize {
-        if let Some((adv_key, _, _)) = recoup_accounts {
+        if let Some((adv_key, backer_key, recipient_key)) = recoup_accounts {
             if account_key(2)? != adv_key {
                 return Err(ValidationError::Rejected(
                     "finalize_task payout recipient differs from route_and_recoup advance PDA"
                         .into(),
                 ));
             }
+            if let Some(sponsor_key) = sponsor {
+                if backer_key != sponsor_key
+                    || recipient_key != wallet
+                    || adv_key != advance_pda(&sponsor_key, &wallet)
+                {
+                    return Err(ValidationError::Rejected(
+                        "sponsored finalize_task must recoup the sponsor's canonical Advance PDA for the caller wallet".into(),
+                    ));
+                }
+            }
+        } else if is_sponsored {
+            return Err(ValidationError::Rejected(
+                "sponsored finalize_task requires a trailing route_and_recoup instruction".into(),
+            ));
         }
     }
     if account_key(expected.action.task_account_position())? != task {
@@ -1662,7 +1976,9 @@ pub fn validate(
         fee_payer: fee_payer.to_string(),
         sponsor: expected.sponsor.clone(),
         payout_to: if payout_routing == 1 {
-            expected.allowed_payout_to.clone()
+            effective_payout_to
+                .map(|p| p.to_string())
+                .or_else(|| expected.allowed_payout_to.clone())
         } else {
             recoup_accounts.map(|(adv, _, _)| adv.to_string())
         },
@@ -3022,13 +3338,18 @@ mod tests {
             .to_string()
             .contains("sponsorship is only valid"));
 
-        let mut verify_req = request(Action::Verify, client, task);
-        verify_req.network = "devnet".into();
-        verify_req.sponsor = Some(sponsor.to_string());
-        assert!(validate(&tx, &verify_req)
+        let mut approve_req = request(Action::Approve, client, task);
+        approve_req.network = "devnet".into();
+        approve_req.sponsor = Some(sponsor.to_string());
+        assert!(validate(&tx, &approve_req)
             .unwrap_err()
             .to_string()
             .contains("sponsorship is only valid"));
+
+        let mut verify_req = request(Action::Verify, client, task);
+        verify_req.network = "devnet".into();
+        verify_req.sponsor = Some(sponsor.to_string());
+        assert!(validate(&tx, &verify_req).is_err());
     }
 
     #[test]
@@ -3127,5 +3448,140 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("content id differs"));
+    }
+
+    #[test]
+    fn agent_state_rent_constant_matches_solana_rent_default() {
+        let exact = solana_sdk::rent::Rent::default().minimum_balance(shillbot::state::AgentState::SPACE);
+        assert_eq!(AGENT_STATE_RENT_LAMPORTS, exact);
+        assert!(AGENT_STATE_RENT_LAMPORTS <= MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS);
+    }
+
+    #[test]
+    fn atomic_zero_extraction_onboard_verify_and_sponsored_finalize_validate_strictly() {
+        let sponsor = Pubkey::new_unique();
+        let agent = Pubkey::new_unique();
+        let client = Pubkey::new_unique();
+        let treasury = Pubkey::new_unique();
+        let attester = Pubkey::new_unique();
+        let task = task_pda(99, &client);
+        let adv = advance_pda(&sponsor, &agent);
+        let cid = "lean4:sha256:zero_extract_test";
+        let hash = [0x5au8; 32];
+
+        // 1. Valid 7-ix atomic onboarding M2 bundle (sponsor fee_payer, exact AgentState rent).
+        let mut ixs = vec![Instruction {
+            program_id: Pubkey::from_str(COMPUTE_BUDGET_PROGRAM).unwrap(),
+            accounts: vec![],
+            data: [vec![2u8], 450_000u32.to_le_bytes().to_vec()].concat(),
+        }];
+        ixs.extend(atomic_onboard_and_verify_instructions(
+            sponsor,
+            agent,
+            task,
+            cid.as_bytes().to_vec(),
+            attester,
+            hash,
+            AGENT_STATE_RENT_LAMPORTS,
+        ));
+        let tx = transaction(ixs, &sponsor);
+        let req = ValidationRequest {
+            action: Action::Verify,
+            network: "mainnet".into(),
+            wallet: agent.to_string(),
+            task_pda: task.to_string(),
+            escrow_lamports: None,
+            content_id: Some(cid.into()),
+            sponsor: Some(sponsor.to_string()),
+            expected_accounts: None,
+            expected_data: None,
+            require_payout_routing: true,
+            allowed_payout_to: Some(adv.to_string()),
+            switchboard_feed: Some(attester.to_string()),
+            recoup_backer: None,
+            recoup_recipient: None,
+            expire_task_state: None,
+        };
+        let inspected = validate(&tx, &req).expect("valid atomic onboarding bundle must pass");
+        assert_eq!(inspected.fee_payer, sponsor.to_string());
+        assert_eq!(inspected.payout_to, Some(adv.to_string()));
+        assert_eq!(inspected.instruction_count, 7);
+        assert_eq!(inspected.instruction_index, 6);
+
+        // 2. Inflated advance_lamports (> MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS) rejected.
+        let inflated_tx = transaction(
+            atomic_onboard_and_verify_instructions(
+                sponsor,
+                agent,
+                task,
+                cid.as_bytes().to_vec(),
+                attester,
+                hash,
+                MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS.saturating_add(1),
+            ),
+            &sponsor,
+        );
+        assert!(validate(&inflated_tx, &req)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds cap"));
+
+        // 3. Sponsor-paid M2 verify WITHOUT atomic onboarding instructions rejected.
+        let bare_sponsored_verify = transaction(
+            claim_submit_and_verify_attested_instructions(
+                agent,
+                task,
+                cid.as_bytes().to_vec(),
+                Some(adv),
+                attester,
+                hash,
+            ),
+            &sponsor,
+        );
+        assert!(validate(&bare_sponsored_verify, &req)
+            .unwrap_err()
+            .to_string()
+            .contains("atomic onboarding"));
+
+        // 4. Sponsor-paid recoupment finalize_task + route_and_recoup passes.
+        let fin_tx = transaction(
+            finalize_and_recoup_sponsored_instructions(
+                task, agent, client, treasury, adv, sponsor,
+            ),
+            &sponsor,
+        );
+        let fin_req = ValidationRequest {
+            action: Action::Finalize,
+            network: "mainnet".into(),
+            wallet: agent.to_string(),
+            task_pda: task.to_string(),
+            escrow_lamports: None,
+            content_id: None,
+            sponsor: Some(sponsor.to_string()),
+            expected_accounts: None,
+            expected_data: None,
+            require_payout_routing: true,
+            allowed_payout_to: Some(adv.to_string()),
+            switchboard_feed: None,
+            recoup_backer: Some(sponsor.to_string()),
+            recoup_recipient: Some(agent.to_string()),
+            expire_task_state: None,
+        };
+        let fin_inspected =
+            validate(&fin_tx, &fin_req).expect("sponsor-paid recoupment finalize must pass");
+        assert_eq!(fin_inspected.fee_payer, sponsor.to_string());
+        assert_eq!(fin_inspected.payout_to, Some(adv.to_string()));
+
+        // 5. Sponsor-paid finalize WITHOUT route_and_recoup rejected.
+        let bare_fin_tx = transaction(
+            vec![finalize_task_with_agent_state_instruction(
+                task, agent, agent, client, treasury,
+            )],
+            &sponsor,
+        );
+        let mut bare_fin_req = fin_req.clone();
+        bare_fin_req.require_payout_routing = false;
+        bare_fin_req.allowed_payout_to = None;
+        assert!(validate(&bare_fin_tx, &bare_fin_req).is_err());
     }
 }

@@ -556,3 +556,39 @@ fn phase0_command_position_smuggling_bypasses_are_rejected_while_valid_modifiers
         );
     }
 }
+
+#[test]
+fn p1_04_spdx_header_preserved_while_other_comments_stripped() {
+    let spdx = "-- SPDX-License-Identifier: Apache-2.0";
+    let with_spdx = format!(
+        "{spdx}\n-- normal comment\ntheorem proof : statementProp := trivial\n"
+    );
+    let stripped = strip_lean_comments_preserving_syntax(&with_spdx);
+    assert!(
+        stripped.lines().take(5).any(|l| l.trim() == spdx),
+        "exact Apache-2.0 SPDX header on lines 1..=5 must be preserved, got:\n{stripped}"
+    );
+    assert!(
+        !stripped.contains("normal comment"),
+        "ordinary comments must still be stripped, got:\n{stripped}"
+    );
+
+    // Tampered SPDX (e.g., extra payload or MIT) must be stripped, never preserved:
+    let tampered = "-- SPDX-License-Identifier: Apache-2.0 #eval bad\n-- SPDX-License-Identifier: MIT\ntheorem proof : statementProp := trivial\n";
+    let stripped_tampered = strip_lean_comments_preserving_syntax(tampered);
+    assert!(
+        !stripped_tampered.contains("SPDX-License-Identifier"),
+        "tampered or non-Apache-2.0 SPDX lines must be stripped, got:\n{stripped_tampered}"
+    );
+
+    // Exact SPDX after line 5 must NOT be preserved:
+    let late_spdx = format!(
+        "\n\n\n\n\n{spdx}\ntheorem proof : statementProp := trivial\n"
+    );
+    let stripped_late = strip_lean_comments_preserving_syntax(&late_spdx);
+    assert!(
+        !stripped_late.contains("SPDX-License-Identifier"),
+        "SPDX after line 5 must be stripped, got:\n{stripped_late}"
+    );
+}
+

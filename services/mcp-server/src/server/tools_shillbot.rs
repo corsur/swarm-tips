@@ -524,7 +524,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_onboard",
-        description = "[EARN][STATE] Proof-gated 0-SOL bootstrap for a fresh wallet: advances 0.0026 SOL (AgentState rent + 2-tx gas, recouped at finalize) ONLY after you hold a verified passed Open-Competition attempt on a third-party-funded Open task (>= 0.005 SOL). Do NOT call before passing a proof — browsing, preflight, and shillbot_submit_work on platforms 10/11 require 0 SOL, and shillbot_verify_task auto-onboards eligible $0 winners.",
+        description = "[EARN][STATE] Retired standalone upfront SOL advance: zero-extraction $0-SOL onboarding is bundled atomically into shillbot_verify_task (1,517,280 lamports exact AgentState rent + sponsor-paid fees, 0 extractable SOL, recouped at finalize). Submit platforms 10/11 at $0 gas, then call shillbot_verify_task once passed.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_onboard(
@@ -1535,14 +1535,34 @@ pub(super) async fn execute_shillbot_submit_tx(
                 .map_err(|e| invalid_input(&e.to_string()))?;
         (args.signed_transaction.clone(), inspection)
     } else {
-        if args.action != "claim" && args.action != "submit" {
+        if !matches!(
+            args.action.as_str(),
+            "claim" | "submit" | "verify" | "finalize"
+        ) {
             return Err(invalid_input(
-                "gas-sponsored fee payers are only permitted on claim and submit actions",
+                "gas-sponsored fee payers are only permitted on claim, submit, atomic onboarding verify, and recoupment finalize actions",
             ));
         }
-        let allowed_payout_to =
-            shillbot_chain::payout_to_base64(&args.signed_transaction, task_pda, wallet_pubkey)
-                .map_err(|e| invalid_input(&e.to_string()))?;
+        let (allowed_payout_to, recoup_backer, recoup_recipient) = if matches!(
+            chain_action,
+            shillbot_chain::Action::Claim
+                | shillbot_chain::Action::Submit
+                | shillbot_chain::Action::Verify
+        ) {
+            let payout =
+                shillbot_chain::payout_to_base64(&args.signed_transaction, task_pda, wallet_pubkey)
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+            (payout, None, None)
+        } else if chain_action == shillbot_chain::Action::Finalize {
+            match shillbot_chain::route_and_recoup_accounts_base64(&args.signed_transaction)
+                .map_err(|e| invalid_input(&e.to_string()))?
+            {
+                Some((adv, backer, recipient)) => (Some(adv), Some(backer), Some(recipient)),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
         let expected = shillbot_chain::ValidationRequest {
             action: chain_action,
             network: network.unwrap_or("mainnet").to_string(),
@@ -1556,10 +1576,15 @@ pub(super) async fn execute_shillbot_submit_tx(
             expected_accounts: None,
             expected_data: None,
             allowed_payout_to,
-            require_payout_routing: false,
-            switchboard_feed: None,
-            recoup_backer: None,
-            recoup_recipient: None,
+            require_payout_routing: matches!(
+                chain_action,
+                shillbot_chain::Action::Verify | shillbot_chain::Action::Finalize
+            ),
+            switchboard_feed: (chain_action == shillbot_chain::Action::Verify)
+                .then(|| oracle_pubkey.map(str::to_owned))
+                .flatten(),
+            recoup_backer,
+            recoup_recipient,
             expire_task_state: None,
         };
         // Validate message structure and intent before checking signatures or calling sponsor.
@@ -1598,6 +1623,11 @@ pub(super) async fn execute_shillbot_submit_tx(
             .first()
             .is_some_and(|sig| *sig == solana_sdk::signature::Signature::default());
         let co_signed_b64 = if sponsor_slot_empty {
+            if !matches!(args.action.as_str(), "claim" | "submit") {
+                return Err(invalid_input(
+                    "sponsored verify/finalize transactions must already carry the sponsor fee-payer signature",
+                ));
+            }
             let sponsored = orchestrator
                 .sponsor_transaction(
                     normalize_task_id(&args.task_id),

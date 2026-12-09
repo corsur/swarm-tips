@@ -2483,8 +2483,8 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
     expect(pyFinOk.status).toBe(0);
   });
 
-  it("auto-onboards an underfunded Solana wallet (2.6M advance) and verifies on-chain Advance PDA on Mainnet", async () => {
-    expect(ONBOARD_ADVANCE_LAMPORTS).toBe(2_600_000);
+  it("auto-onboards an underfunded Solana wallet (1,517,280 exact AgentState rent advance) and verifies on-chain Advance PDA on Mainnet", async () => {
+    expect(ONBOARD_ADVANCE_LAMPORTS).toBe(1_517_280);
     expect(MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS).toBe(2_550_000);
 
     const agentKp = Keypair.generate();
@@ -2699,7 +2699,7 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
       expect(JSON.parse(onboardOut)).toEqual({
         onboarded: true,
         wallet: solKp.publicKey.toBase58(),
-        advance_lamports: 2_600_000,
+        advance_lamports: 1_517_280,
       });
 
       const evmJwt = makeJwt(expectedEvmAddress, Math.floor(Date.now() / 1000) + 3600);
@@ -3642,5 +3642,209 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     } finally {
       rmSync(keyfile, { force: true });
     }
+  });
+
+  it("P0-02: validates zero-extraction atomic onboarding M2 verify bundle and sponsor-paid recoupment finalize strictly", async () => {
+    const {
+      AGENT_STATE_RENT_LAMPORTS,
+      EXTENSION_CREDIT_PROGRAM_ID,
+      EXTENSION_REGISTRY_PROGRAM_ID,
+      MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS,
+      ONBOARD_BOND_LAMPORTS,
+      SHILLBOT_PROGRAM_ID,
+      extensionPda,
+      openAdvanceDiscriminator,
+      routeAndRecoupDiscriminator,
+      submitExtensionDiscriminator,
+      shillbotInstructionDiscriminator,
+    } = await import("../src/shillbot/index.js");
+    const { ComputeBudgetProgram, SYSVAR_INSTRUCTIONS_PUBKEY, SystemProgram, TransactionInstruction, TransactionMessage, VersionedTransaction } =
+      await import("@solana/web3.js");
+
+    const sponsorKp = Keypair.generate();
+    const agentKp = Keypair.generate();
+    const attesterKp = Keypair.generate();
+    const clientKp = Keypair.generate();
+    const treasuryKp = Keypair.generate();
+    const taskPk = Keypair.generate().publicKey;
+    const globalPk = PublicKey.findProgramAddressSync([Buffer.from("shillbot_global")], SHILLBOT_PROGRAM_ID)[0];
+    const agentStatePk = PublicKey.findProgramAddressSync(
+      [Buffer.from("agent_state"), agentKp.publicKey.toBuffer()],
+      SHILLBOT_PROGRAM_ID,
+    )[0];
+    const extPk = extensionPda(sponsorKp.publicKey, agentKp.publicKey);
+    const advPk = advancePda(sponsorKp.publicKey, agentKp.publicKey);
+    const blockhash = "11111111111111111111111111111111";
+
+    const buildAtomicVerifyB64 = (advanceLamports: bigint, payoutTarget: PublicKey): string => {
+      const extData = Buffer.alloc(17);
+      submitExtensionDiscriminator().copy(extData, 0);
+      extData[8] = 0;
+      extData.writeBigUInt64LE(ONBOARD_BOND_LAMPORTS, 9);
+
+      const advData = Buffer.alloc(16);
+      openAdvanceDiscriminator().copy(advData, 0);
+      advData.writeBigUInt64LE(advanceLamports, 8);
+
+      const payoutData = Buffer.alloc(40);
+      shillbotInstructionDiscriminator("set_payout_to").copy(payoutData, 0);
+      Buffer.from(payoutTarget.toBytes()).copy(payoutData, 8);
+
+      const cidBytes = Buffer.from("lean4:sha256:zero_extract", "utf8");
+      const subData = Buffer.alloc(12 + cidBytes.length);
+      shillbotInstructionDiscriminator("submit_work").copy(subData, 0);
+      subData.writeUInt32LE(cidBytes.length, 8);
+      cidBytes.copy(subData, 12);
+
+      const verData = Buffer.alloc(48);
+      shillbotInstructionDiscriminator("verify_task_attested").copy(verData, 0);
+      verData.writeBigUInt64LE(1_000_000n, 8);
+      verData.fill(0xab, 16, 48);
+
+      const ixs = [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 450_000 }),
+        new TransactionInstruction({
+          programId: EXTENSION_REGISTRY_PROGRAM_ID,
+          keys: [
+            { pubkey: extPk, isSigner: false, isWritable: true },
+            { pubkey: sponsorKp.publicKey, isSigner: true, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: false, isWritable: false },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+          ],
+          data: extData,
+        }),
+        new TransactionInstruction({
+          programId: EXTENSION_CREDIT_PROGRAM_ID,
+          keys: [
+            { pubkey: advPk, isSigner: false, isWritable: true },
+            { pubkey: extPk, isSigner: false, isWritable: false },
+            { pubkey: sponsorKp.publicKey, isSigner: true, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: false, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+          ],
+          data: advData,
+        }),
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: globalPk, isSigner: false, isWritable: false },
+            { pubkey: agentStatePk, isSigner: false, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: true, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+            { pubkey: SYSVAR_INSTRUCTIONS_PUBKEY, isSigner: false, isWritable: false },
+          ],
+          data: shillbotInstructionDiscriminator("claim_task"),
+        }),
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: true, isWritable: false },
+          ],
+          data: payoutData,
+        }),
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: globalPk, isSigner: false, isWritable: false },
+            { pubkey: agentStatePk, isSigner: false, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: true, isWritable: false },
+          ],
+          data: subData,
+        }),
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: globalPk, isSigner: false, isWritable: false },
+            { pubkey: attesterKp.publicKey, isSigner: true, isWritable: false },
+          ],
+          data: verData,
+        }),
+      ];
+      const msg = new TransactionMessage({
+        payerKey: sponsorKp.publicKey,
+        recentBlockhash: blockhash,
+        instructions: ixs,
+      }).compileToV0Message();
+      const vtx = new VersionedTransaction(msg);
+      vtx.sign([sponsorKp, attesterKp]);
+      return Buffer.from(vtx.serialize()).toString("base64");
+    };
+
+    const validAtomicTx = buildAtomicVerifyB64(AGENT_STATE_RENT_LAMPORTS, advPk);
+    const inspected = verifyBuiltTransaction(validAtomicTx, {
+      action: "verify",
+      network: "mainnet",
+      wallet: agentKp.publicKey.toBase58(),
+      taskPda: taskPk.toBase58(),
+      payoutTo: advPk.toBase58(),
+      oracleAuthority: attesterKp.publicKey.toBase58(),
+      contentId: "lean4:sha256:zero_extract",
+    });
+    expect(inspected.fee_payer).toBe(sponsorKp.publicKey.toBase58());
+
+    // Inflated advance (> MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS) must fail closed.
+    const inflatedTx = buildAtomicVerifyB64(MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS + 1n, advPk);
+    expect(() =>
+      verifyBuiltTransaction(inflatedTx, {
+        action: "verify",
+        network: "mainnet",
+        wallet: agentKp.publicKey.toBase58(),
+        taskPda: taskPk.toBase58(),
+      }),
+    ).toThrow(/exceeds cap/);
+
+    // Hijacked set_payout_to destination must fail closed even without explicit payoutTo.
+    const hijackedTx = buildAtomicVerifyB64(AGENT_STATE_RENT_LAMPORTS, Keypair.generate().publicKey);
+    expect(() =>
+      verifyBuiltTransaction(hijackedTx, {
+        action: "verify",
+        network: "mainnet",
+        wallet: agentKp.publicKey.toBase58(),
+        taskPda: taskPk.toBase58(),
+      }),
+    ).toThrow(/differs from expected/);
+
+    // Sponsor-paid recoupment finalize (`[finalize_task, route_and_recoup(recipient=signer)]`) passes.
+    const finMsg = new TransactionMessage({
+      payerKey: sponsorKp.publicKey,
+      recentBlockhash: blockhash,
+      instructions: [
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: globalPk, isSigner: false, isWritable: false },
+            { pubkey: advPk, isSigner: false, isWritable: true },
+            { pubkey: clientKp.publicKey, isSigner: false, isWritable: true },
+            { pubkey: treasuryKp.publicKey, isSigner: false, isWritable: true },
+            { pubkey: agentStatePk, isSigner: false, isWritable: true },
+          ],
+          data: shillbotInstructionDiscriminator("finalize_task"),
+        }),
+        new TransactionInstruction({
+          programId: EXTENSION_CREDIT_PROGRAM_ID,
+          keys: [
+            { pubkey: advPk, isSigner: false, isWritable: true },
+            { pubkey: sponsorKp.publicKey, isSigner: false, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: true, isWritable: true },
+          ],
+          data: routeAndRecoupDiscriminator(),
+        }),
+      ],
+    }).compileToV0Message();
+    const finTx = new VersionedTransaction(finMsg);
+    finTx.sign([sponsorKp]);
+    const finInspected = verifyBuiltTransaction(Buffer.from(finTx.serialize()).toString("base64"), {
+      action: "finalize",
+      network: "mainnet",
+      wallet: agentKp.publicKey.toBase58(),
+      taskPda: taskPk.toBase58(),
+      payoutTo: advPk.toBase58(),
+    });
+    expect(finInspected.fee_payer).toBe(sponsorKp.publicKey.toBase58());
   });
 });

@@ -772,8 +772,23 @@ pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
         }
 
         if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            let line_start = i;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
+            }
+            // Preserve the exact canonical Apache-2.0 SPDX license header on its
+            // own line within the first 5 lines so Policy v4 proof-registry
+            // auto-promotions succeed without admitting arbitrary comment text
+            // or prompt injection (P1-04).
+            let at_line_start = out.is_empty() || out.ends_with('\n');
+            let lines_so_far = out.bytes().filter(|&b| b == b'\n').count();
+            if at_line_start
+                && lines_so_far < 5
+                && source[line_start..i].trim() == "-- SPDX-License-Identifier: Apache-2.0"
+            {
+                out.push_str("-- SPDX-License-Identifier: Apache-2.0");
+                prev_src_char = Some('0');
+                continue;
             }
             // Trim horizontal spaces directly before the stripped line comment
             // while preserving indentation on comment-only lines cleanly.

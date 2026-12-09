@@ -114,6 +114,7 @@ sol! {
     interface CoordinationGame {
         function createGame(bytes32 gameId, bytes32 matchupCommitment, bytes operatorSig, address player) external payable;
         function joinGame(bytes32 gameId, address player, bytes operatorSig) external payable;
+        function cancelPending(bytes32 gameId) external;
         function commitGuess(bytes32 gameId, bytes32 commitment) external;
         function revealGuess(bytes32 gameId, bytes32 r, bytes32 rMatchup) external;
         function resolveTimeout(bytes32 gameId) external;
@@ -561,6 +562,22 @@ pub fn build_reveal_guess_parts(
     r_matchup: [u8; 32],
 ) -> UnsignedEvmCall {
     build_reveal_guess(Address::from(contract), game_id, r, r_matchup)
+}
+
+/// Build an unsigned permissionless `cancelPending` call (non-payable).
+/// Cancels a `Status.Pending` game once `block.timestamp > createdAt + commitWindowSecs`
+/// and credits `withdrawable[player1]` via pull-payment (`CoordinationGameV4.sol`).
+pub fn build_cancel_pending(contract: Address, game_id: [u8; 32]) -> UnsignedEvmCall {
+    let data = CoordinationGame::cancelPendingCall {
+        gameId: game_id.into(),
+    }
+    .abi_encode();
+    call(contract, data, U256::ZERO)
+}
+
+/// Byte-array variant of [`build_cancel_pending`].
+pub fn build_cancel_pending_parts(contract: [u8; 20], game_id: [u8; 32]) -> UnsignedEvmCall {
+    build_cancel_pending(Address::from(contract), game_id)
 }
 
 /// Build an unsigned permissionless `resolveTimeout` call (non-payable).
@@ -1352,5 +1369,15 @@ mod tests {
             lock_expected,
             "lockTranche selector must match CertLib.MatchLiveCert"
         );
+
+        // P0-07: cancelPending(bytes32) selector parity & zero-value encoding.
+        let cancel_expected = &chain_core::cert_schema::keccak256(b"cancelPending(bytes32)")[..4];
+        let contract = address!("0x1111111111111111111111111111111111111111");
+        let game_id = [0x42u8; 32];
+        let cancel_call = build_cancel_pending(contract, game_id);
+        assert_eq!(cancel_call.to, contract);
+        assert_eq!(cancel_call.value, U256::ZERO);
+        assert_eq!(&cancel_call.data[..4], cancel_expected);
+        assert_eq!(&cancel_call.data[4..36], &game_id);
     }
 }
