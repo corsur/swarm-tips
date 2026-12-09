@@ -8116,11 +8116,23 @@
               "null"
             ]
           },
+          "experiment_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "members": {
             "items": {
               "$ref": "#/components/schemas/CommsRoomMemberInput"
             },
             "type": "array"
+          },
+          "require_archived_transport": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "require_shared_codec_for_latent": {
             "type": [
@@ -8432,6 +8444,12 @@
         "properties": {
           "closed": {
             "type": "boolean"
+          },
+          "experiment_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "kind": {
             "type": "string"

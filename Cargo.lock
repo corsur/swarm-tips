@@ -6639,6 +6639,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "chrono",
+ "flate2",
  "futures-util",
  "hex",
  "proptest",
@@ -6651,6 +6652,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
  "wiremock",
 ]
 

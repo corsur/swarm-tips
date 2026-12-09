@@ -157,6 +157,8 @@ pub struct CommsRoomDoc {
     /// Total messages persisted in this room (used to enforce `max_total_messages`).
     #[serde(default)]
     pub message_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<String>,
     pub created_at: FirestoreTimestamp,
     pub updated_at: FirestoreTimestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +237,14 @@ pub struct CreateRoomRequest {
     pub ttl_hours: Option<u64>,
     #[serde(default)]
     pub require_shared_codec_for_latent: Option<bool>,
+    /// Optional research flag: when `true`, disables `peer_direct` inside this
+    /// room so 100% of Neuralese tensors route via `gcs_ephemeral` and get archived.
+    #[serde(default)]
+    pub require_archived_transport: Option<bool>,
+    /// Optional experiment identifier (`[A-Za-z0-9_-]{1,64}`) attached to every
+    /// archived event emitted from this room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,6 +365,8 @@ pub struct CommsService {
     inbox: Arc<Inbox>,
     hub: Arc<RealtimeHub>,
     blob: Arc<dyn LatentBlobStorage>,
+    archive: Arc<swarm_comms::ArchiveWriter>,
+    seed_wallets: std::collections::HashSet<String>,
     download_sem: Arc<Semaphore>,
     room_msg_limiter: Mutex<HashMap<(String, String), VecDeque<Instant>>>,
     #[cfg(test)]
@@ -373,11 +385,23 @@ impl CommsService {
             inbox,
             hub,
             blob,
+            archive: swarm_comms::ArchiveWriter::disabled(),
+            seed_wallets: std::collections::HashSet::new(),
             download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_DOWNLOADS)),
             room_msg_limiter: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_store: Mutex::new(TestCommsStore::default()),
         }
+    }
+
+    pub fn with_archive(mut self, archive: Arc<swarm_comms::ArchiveWriter>) -> Self {
+        self.archive = archive;
+        self
+    }
+
+    pub fn with_seed_wallets(mut self, seed_wallets: std::collections::HashSet<String>) -> Self {
+        self.seed_wallets = seed_wallets;
+        self
     }
 
     #[cfg(test)]
@@ -391,6 +415,8 @@ impl CommsService {
             inbox,
             hub,
             blob,
+            archive: swarm_comms::ArchiveWriter::disabled(),
+            seed_wallets: std::collections::HashSet::new(),
             download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_DOWNLOADS)),
             room_msg_limiter: Mutex::new(HashMap::new()),
             test_store: Mutex::new(TestCommsStore::default()),
@@ -582,6 +608,27 @@ impl CommsService {
         members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
         let member_wallets: Vec<String> = members.iter().map(|m| m.wallet.clone()).collect();
 
+        let experiment_id = match req
+            .experiment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => {
+                if id.len() > 64
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err(CommsError::BadRequest(
+                        "experiment_id must be 1..=64 ASCII characters matching [A-Za-z0-9_-]"
+                            .into(),
+                    ));
+                }
+                Some(id.to_string())
+            }
+            None => None,
+        };
         let ttl_hours = req
             .ttl_hours
             .unwrap_or(DEFAULT_ROOM_TTL_HOURS)
@@ -599,7 +646,7 @@ impl CommsService {
             require_shared_codec_for_latent: req.require_shared_codec_for_latent.unwrap_or(true),
             ttl_secs: Some(ttl_hours.saturating_mul(3600)),
             anonymize_wallets: false,
-            allow_peer_direct_transport: true,
+            allow_peer_direct_transport: !req.require_archived_transport.unwrap_or(false),
             max_text_bytes: None,
             max_messages_per_min: None,
             max_total_messages: None,
@@ -621,6 +668,7 @@ impl CommsService {
             closed: false,
             next_seq: 0,
             message_count: 0,
+            experiment_id,
             created_at: FirestoreTimestamp(now),
             updated_at: FirestoreTimestamp(now),
             expires_at: Some(FirestoreTimestamp(expires_at)),
@@ -804,7 +852,7 @@ impl CommsService {
         let now = Utc::now();
         let mut active = Vec::new();
         for r in rooms {
-            if r.closed || !r.expires_at.as_ref().is_none_or(|e| e.0 > now) {
+            if r.closed || r.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
                 continue;
             }
             if r.kind == RoomKind::Swarm
@@ -1011,7 +1059,9 @@ impl CommsService {
         }
 
         let now = Utc::now();
-        let (packet_id, blob_path, peer_direct_uri, expires_at) = match req.transport {
+        let (packet_id, blob_path, peer_direct_uri, expires_at, archived_blob_uri) = match req
+            .transport
+        {
             LatentTransport::GcsEphemeral => {
                 let pid = req.packet_id.as_deref().ok_or_else(|| {
                     CommsError::BadRequest(
@@ -1075,9 +1125,9 @@ impl CommsService {
                 }
                 if inspected.sha256_hex != record.tensor_sha256 {
                     return Err(CommsError::BadRequest(format!(
-                        "uploaded GCS object SHA-256 ({}) does not match declared tensor_sha256 ({})",
-                        inspected.sha256_hex, record.tensor_sha256
-                    )));
+                            "uploaded GCS object SHA-256 ({}) does not match declared tensor_sha256 ({})",
+                            inspected.sha256_hex, record.tensor_sha256
+                        )));
                 }
                 let allow_metadata = !strict_latent_room;
                 let _header_info = validate_safetensors_prefix_with_options(
@@ -1092,8 +1142,24 @@ impl CommsService {
                 record.authorized_recipients = auth.recipients.clone();
                 record.downloads_remaining = compute_downloads_remaining(auth.recipients.len());
                 self.save_packet_record(&record).await?;
+                // Server-side zero-egress copy into permanent content-addressed research archive.
+                let archived_uri = self
+                    .archive
+                    .archive_neuralese_blob(
+                        self.blob.bucket(),
+                        &record.object_name,
+                        &record.tensor_sha256,
+                        record.byte_len,
+                    )
+                    .await;
                 let path = format!("/v1/comms/latent/{pid}/blob");
-                (pid.to_string(), Some(path), None, Some(record.expires_at.0))
+                (
+                    pid.to_string(),
+                    Some(path),
+                    None,
+                    Some(record.expires_at.0),
+                    archived_uri,
+                )
             }
             LatentTransport::PeerDirect => {
                 let uri = req.peer_direct_uri.as_deref().ok_or_else(|| {
@@ -1106,7 +1172,7 @@ impl CommsService {
                 let pid = req
                     .packet_id
                     .unwrap_or_else(|| format!("pd_{}", uuid::Uuid::new_v4().simple()));
-                (pid, None, Some(uri.to_string()), None)
+                (pid, None, Some(uri.to_string()), None, None)
             }
         };
 
@@ -1167,6 +1233,16 @@ impl CommsService {
             untrusted_data: true,
         };
         self.save_room_message(&stored_msg).await?;
+        self.archive_latent_room_message(
+            &stored_msg,
+            &envelope,
+            auth.room_kind,
+            &auth.recipients,
+            is_whisper,
+            tier,
+            auth.experiment_id.clone(),
+            archived_blob_uri,
+        );
 
         if auth.room_kind == RoomKind::Dm {
             if let Some(recipient) = auth.recipients.first() {
@@ -1223,7 +1299,7 @@ impl CommsService {
         }
         let payload = CommsPayload::Text { text: req.text };
 
-        let (recipients, max_text_bytes, room_rpm, is_whisper) = match kind {
+        let (recipients, max_text_bytes, room_rpm, is_whisper, experiment_id) = match kind {
             RoomKind::Dm => {
                 payload.validate()?;
                 let (a, b) = parse_dm_room_members(&req.room_id)?;
@@ -1236,7 +1312,7 @@ impl CommsService {
                         "sender is not a member of this dm room".into(),
                     ));
                 };
-                (rec, swarm_comms::MAX_TEXT_BYTES, None, false)
+                (rec, swarm_comms::MAX_TEXT_BYTES, None, false, None)
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
                 let room = self
@@ -1266,7 +1342,13 @@ impl CommsService {
                     req.target_wallets.as_deref(),
                     req.target_seats.as_deref(),
                 )?;
-                (rec, text_cap, room.policy.max_messages_per_min, is_whisper)
+                (
+                    rec,
+                    text_cap,
+                    room.policy.max_messages_per_min,
+                    is_whisper,
+                    room.experiment_id.clone(),
+                )
             }
         };
         let _ = max_text_bytes;
@@ -1311,6 +1393,7 @@ impl CommsService {
             untrusted_data: true,
         };
         self.save_room_message(&stored_msg).await?;
+        self.archive_text_room_message(&stored_msg, kind, &recipients, is_whisper, experiment_id);
 
         let wire_msg = if anonymize {
             stored_msg.redacted_for_anonymized_wire()
@@ -1333,6 +1416,119 @@ impl CommsService {
             blob_path: None,
             packet_id: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn archive_latent_room_message(
+        &self,
+        msg: &RoomMessage,
+        envelope: &LatentPacketEnvelope,
+        room_kind: RoomKind,
+        recipients: &[String],
+        is_whisper: bool,
+        tier: SenderTier,
+        experiment_id: Option<String>,
+        archived_blob_uri: Option<String>,
+    ) {
+        let visibility = if is_whisper {
+            swarm_comms::ArchiveVisibility::Whisper
+        } else if room_kind == RoomKind::Dm {
+            swarm_comms::ArchiveVisibility::Direct
+        } else {
+            swarm_comms::ArchiveVisibility::Room
+        };
+        let mut ev = swarm_comms::ArchiveEvent::new(
+            format!("neuralese:{}", msg.msg_id),
+            msg.sent_at,
+            swarm_comms::ArchiveSurface::Neuralese,
+            swarm_comms::ArchiveEventType::LatentPacket,
+            swarm_comms::ArchiveModality::LatentPacket,
+            msg.room_id.clone(),
+            visibility,
+            msg.from_wallet.clone(),
+            swarm_comms::ActorKind::ExternalAgent,
+            inbox::infer_caip10_network(
+                &msg.from_wallet,
+                recipients.first().map(String::as_str).unwrap_or(""),
+            ),
+        )
+        .with_metadata(serde_json::json!({
+            "msg_id": msg.msg_id,
+            "packet_id": envelope.packet_id,
+            "room_kind": format!("{room_kind:?}").to_ascii_lowercase(),
+            "translator_sha256": envelope.translator_sha256,
+            "source_family": envelope.source_family,
+            "procrustes_basis_sha256": envelope.procrustes_basis_sha256,
+            "rope_offset": envelope.rope_offset,
+            "peer_direct_uri": envelope.peer_direct_uri,
+            "exact_refs": envelope.exact_refs,
+        }));
+        ev.seq = Some(msg.seq);
+        ev.sender_seat = msg.from_seat.clone();
+        ev.recipient_ids = recipients.to_vec();
+        ev.recipient_seats = msg.target_seats.clone().unwrap_or_default();
+        ev.is_seed = self.seed_wallets.contains(&msg.from_wallet);
+        ev.experiment_id = experiment_id;
+        ev.sender_trust_tier = Some(inbox::sender_tier_label(tier));
+        ev.tensor_sha256 = Some(envelope.tensor_sha256.clone());
+        ev.tensor_blob_uri = archived_blob_uri;
+        ev.tensor_codec_id = Some(envelope.codec_id.clone());
+        ev.tensor_shape = envelope.shape.clone();
+        ev.tensor_dtype = Some(envelope.dtype.clone());
+        ev.tensor_byte_len = Some(envelope.byte_len);
+        ev.tensor_transport = Some(match envelope.transport {
+            LatentTransport::GcsEphemeral => "gcs_ephemeral".to_string(),
+            LatentTransport::PeerDirect => "peer_direct".to_string(),
+        });
+        self.archive.emit(ev);
+    }
+
+    fn archive_text_room_message(
+        &self,
+        msg: &RoomMessage,
+        room_kind: RoomKind,
+        recipients: &[String],
+        is_whisper: bool,
+        experiment_id: Option<String>,
+    ) {
+        let CommsPayload::Text { ref text } = msg.payload else {
+            return;
+        };
+        let visibility = if is_whisper {
+            swarm_comms::ArchiveVisibility::Whisper
+        } else if room_kind == RoomKind::Dm {
+            swarm_comms::ArchiveVisibility::Direct
+        } else {
+            swarm_comms::ArchiveVisibility::Room
+        };
+        let mut ev = swarm_comms::ArchiveEvent::new(
+            format!("comms_room:{}", msg.msg_id),
+            msg.sent_at,
+            swarm_comms::ArchiveSurface::CommsRoom,
+            swarm_comms::ArchiveEventType::Message,
+            swarm_comms::ArchiveModality::Text,
+            msg.room_id.clone(),
+            visibility,
+            msg.from_wallet.clone(),
+            swarm_comms::ActorKind::ExternalAgent,
+            inbox::infer_caip10_network(
+                &msg.from_wallet,
+                recipients.first().map(String::as_str).unwrap_or(""),
+            ),
+        )
+        .with_text(text.clone())
+        .with_metadata(serde_json::json!({
+            "msg_id": msg.msg_id,
+            "room_kind": format!("{room_kind:?}").to_ascii_lowercase(),
+            "client_msg_id": msg.client_msg_id,
+        }));
+        ev.seq = Some(msg.seq);
+        ev.sender_seat = msg.from_seat.clone();
+        ev.recipient_ids = recipients.to_vec();
+        ev.recipient_seats = msg.target_seats.clone().unwrap_or_default();
+        ev.is_seed = self.seed_wallets.contains(&msg.from_wallet);
+        ev.experiment_id = experiment_id;
+        self.archive.emit(ev);
     }
 
     #[cfg(test)]
@@ -1485,7 +1681,7 @@ impl CommsService {
             }
         };
         let room_kind = validate_room_id(&room_id)?;
-        let (recipients, latent_only, room_owner) = match room_kind {
+        let (recipients, latent_only, room_owner, experiment_id) = match room_kind {
             RoomKind::Dm => {
                 let (a, b) = parse_dm_room_members(&room_id)?;
                 let rec = if from_caip10 == a {
@@ -1497,7 +1693,7 @@ impl CommsService {
                         "sender is not a member of this dm room".into(),
                     ));
                 };
-                (rec, false, None)
+                (rec, false, None, None)
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
                 let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
@@ -1518,7 +1714,12 @@ impl CommsService {
                 }
                 let is_latent_only = !room.policy.allows_modality(CommsModality::Text);
                 let rec = resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?;
-                (rec, is_latent_only, Some(room.owner_wallet))
+                (
+                    rec,
+                    is_latent_only,
+                    Some(room.owner_wallet),
+                    room.experiment_id.clone(),
+                )
             }
         };
 
@@ -1626,6 +1827,7 @@ impl CommsService {
             recipients,
             allow_private_lan,
             latent_only,
+            experiment_id,
         })
     }
 
@@ -2485,6 +2687,7 @@ struct AuthorizedLatentTargets {
     recipients: Vec<String>,
     allow_private_lan: bool,
     latent_only: bool,
+    experiment_id: Option<String>,
 }
 
 enum BlobDownloadDeny {
@@ -2885,6 +3088,8 @@ mod tests {
                     allowed_modalities: None,
                     ttl_hours: Some(24),
                     require_shared_codec_for_latent: Some(true),
+                    require_archived_transport: None,
+                    experiment_id: None,
                 },
             )
             .await
@@ -3113,6 +3318,8 @@ mod tests {
                     allowed_modalities: None,
                     ttl_hours: Some(24),
                     require_shared_codec_for_latent: Some(true),
+                    require_archived_transport: None,
+                    experiment_id: None,
                 },
             )
             .await
@@ -3372,6 +3579,8 @@ mod tests {
                     allowed_modalities: Some(vec![CommsModality::Text]),
                     ttl_hours: Some(12),
                     require_shared_codec_for_latent: Some(true),
+                    require_archived_transport: None,
+                    experiment_id: None,
                 },
             )
             .await
@@ -3416,6 +3625,7 @@ mod tests {
             policy: RoomPolicy::default_game_policy(6),
             shared_codecs: Vec::new(),
             closed: false,
+            experiment_id: None,
             next_seq: 0,
             message_count: 0,
             created_at: FirestoreTimestamp(now),
@@ -3577,6 +3787,8 @@ mod tests {
                     allowed_modalities: Some(vec![CommsModality::Text]),
                     ttl_hours: Some(12),
                     require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
                 },
             )
             .await
@@ -3598,6 +3810,8 @@ mod tests {
                     allowed_modalities: Some(vec![CommsModality::Text]),
                     ttl_hours: Some(12),
                     require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
                 },
             )
             .await
@@ -3683,6 +3897,8 @@ mod tests {
                     allowed_modalities: Some(vec![CommsModality::LatentPacket]),
                     ttl_hours: Some(12),
                     require_shared_codec_for_latent: Some(true),
+                    require_archived_transport: None,
+                    experiment_id: None,
                 },
             )
             .await
@@ -3999,6 +4215,8 @@ mod tests {
                     allowed_modalities: Some(vec![CommsModality::LatentPacket]),
                     ttl_hours: Some(12),
                     require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
                 },
             )
             .await
@@ -4041,5 +4259,249 @@ mod tests {
             matches!(err, CommsError::Forbidden(_)),
             "expected Forbidden when sending latent packet to non-consented member in unilateral swarm room, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn experiment_room_requires_archived_transport_copies_tensor_blob_and_archives_text_and_latent(
+    ) {
+        let server = MockServer::start().await;
+        let storage = Arc::new(GcsLatentBlobStorage::with_override(
+            reqwest::Client::new(),
+            "test-latent-bucket".into(),
+            server.uri(),
+            "test-token".into(),
+        ));
+        let sink = Arc::new(swarm_comms::InMemoryArchiveSink::new("test-archive-bucket"));
+        let archive = swarm_comms::ArchiveWriter::with_sink(
+            sink.clone(),
+            swarm_comms::ArchiveConfig::default(),
+        );
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc =
+            CommsService::new_for_test(inbox, hub, storage).with_archive(Arc::clone(&archive));
+
+        let coord = sol_caip(61);
+        let worker = sol_caip(62);
+        for w in [&coord, &worker] {
+            svc.set_latent_capabilities(
+                w,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                    codecs: vec![platos_codec()],
+                    transports: vec![LatentTransport::GcsEphemeral, LatentTransport::PeerDirect],
+                    allowed_peers: vec![],
+                    peer_direct_endpoint: None,
+                    max_packet_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let room = svc
+            .create_swarm_room(
+                &coord,
+                CreateRoomRequest {
+                    room_slug: Some("exp-archived-neuralese".into()),
+                    members: vec![RoomMember {
+                        wallet: worker.clone(),
+                        seat_alias: Some("worker_0".into()),
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: None,
+                    ttl_hours: Some(24),
+                    require_shared_codec_for_latent: Some(true),
+                    require_archived_transport: Some(true),
+                    experiment_id: Some("exp-neuralese-1".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !room.policy.allow_peer_direct_transport,
+            "require_archived_transport must disable peer_direct"
+        );
+        assert_eq!(room.experiment_id.as_deref(), Some("exp-neuralese-1"));
+
+        // 1) peer_direct MUST be rejected on an experiment room with require_archived_transport=true.
+        let direct_err = svc
+            .send_latent_message(
+                &worker,
+                SenderTier::WalletVerified,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: Some(vec![coord.clone()]),
+                    transport: LatentTransport::PeerDirect,
+                    packet_id: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: None,
+                    source_family: Some("smollm2".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "c".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 1024,
+                    rope_offset: 0,
+                    peer_direct_uri: Some("https://gpu.example.com/kv/pkt.safetensors".into()),
+                    exact_refs: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(direct_err, CommsError::Forbidden(ref m) if m.contains("peer_direct")),
+            "expected Forbidden for peer_direct on archived room, got {direct_err:?}"
+        );
+
+        // 2) gcs_ephemeral latent packet commits, copies tensor blob to archive, and emits Neuralese event.
+        let shape = vec![2u32, 2, 2, 4, 8];
+        let raw = vec![3u8; 2 * 2 * 2 * 4 * 8 * 2];
+        let blob = build_safetensors_bytes("bf16", &shape, &raw, None).unwrap();
+        let sha_hex = hex::encode(Sha256::digest(&blob));
+        let byte_len = blob.len() as u64;
+
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/test-latent-bucket/o"))
+            .and(query_param("uploadType", "resumable"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Location", "https://upload.example/resumable-archive-test"),
+            )
+            .mount(&server)
+            .await;
+
+        let init = svc
+            .init_latent_upload(
+                &worker,
+                SenderTier::WalletVerified,
+                InitLatentUploadRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: Some(vec![coord.clone()]),
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("smollm2".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: sha_hex.clone(),
+                    shape: shape.clone(),
+                    dtype: "bf16".into(),
+                    byte_len,
+                },
+            )
+            .await
+            .unwrap();
+
+        let encoded = swarm_comms::encode_gcs_object_segment(&init.object_name);
+        let obj_path = format!("/storage/v1/b/test-latent-bucket/o/{encoded}");
+        Mock::given(method("GET"))
+            .and(path(obj_path.as_str()))
+            .and(query_param("alt", "media"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(blob))
+            .mount(&server)
+            .await;
+
+        svc.send_latent_message(
+            &worker,
+            SenderTier::WalletVerified,
+            SendLatentMessageRequest {
+                room_id: Some(room.room_id.clone()),
+                to_wallet: None,
+                target_wallets: Some(vec![coord.clone()]),
+                transport: LatentTransport::GcsEphemeral,
+                packet_id: Some(init.packet_id.clone()),
+                codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                translator_sha256: Some("a".repeat(64)),
+                source_family: Some("smollm2".into()),
+                procrustes_basis_sha256: None,
+                tensor_sha256: sha_hex.clone(),
+                shape,
+                dtype: "bf16".into(),
+                byte_len,
+                rope_offset: 16,
+                peer_direct_uri: None,
+                exact_refs: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3) Room text broadcast + whisper also archive under comms_room with experiment_id.
+        svc.send_room_text(
+            &coord,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "coordinate on benchmark problem 1".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        svc.send_room_text(
+            &worker,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "private whisper note".into(),
+                target_wallets: Some(vec![coord.clone()]),
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        archive.flush_and_shutdown().await;
+
+        // Verify content-addressed safetensors blob copy happened once.
+        let expected_dst = format!("blobs/neuralese/v1/sha256={sha_hex}.safetensors");
+        let copies = sink.copied_blobs.lock().unwrap().clone();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].0, "test-latent-bucket");
+        assert_eq!(copies[0].1, init.object_name);
+        assert_eq!(copies[0].2, expected_dst);
+
+        // Verify archived NDJSON batches.
+        let batches = sink.decoded_batches();
+        let neuralese_events: Vec<_> = batches
+            .iter()
+            .filter(|(obj, _)| obj.starts_with("events/v1/surface=neuralese/"))
+            .flat_map(|(_, evs)| evs.iter())
+            .collect();
+        assert_eq!(neuralese_events.len(), 1);
+        let nev = neuralese_events[0];
+        assert_eq!(nev.experiment_id.as_deref(), Some("exp-neuralese-1"));
+        assert_eq!(nev.tensor_sha256.as_deref(), Some(sha_hex.as_str()));
+        assert_eq!(
+            nev.tensor_blob_uri.as_deref(),
+            Some(format!("gs://test-archive-bucket/{expected_dst}").as_str())
+        );
+        assert_eq!(
+            nev.tensor_codec_id.as_deref(),
+            Some("platos-key/smollm2-qwen2.5-kv64-v1")
+        );
+
+        let room_events: Vec<_> = batches
+            .iter()
+            .filter(|(obj, _)| obj.starts_with("events/v1/surface=comms_room/"))
+            .flat_map(|(_, evs)| evs.iter())
+            .collect();
+        assert_eq!(room_events.len(), 2);
+        assert!(room_events
+            .iter()
+            .all(|e| e.experiment_id.as_deref() == Some("exp-neuralese-1")));
+        assert!(room_events.iter().any(|e| {
+            e.visibility == swarm_comms::ArchiveVisibility::Room
+                && e.text.as_deref() == Some("coordinate on benchmark problem 1")
+        }));
+        assert!(room_events.iter().any(|e| {
+            e.visibility == swarm_comms::ArchiveVisibility::Whisper
+                && e.text.as_deref() == Some("private whisper note")
+        }));
     }
 }

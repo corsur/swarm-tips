@@ -306,6 +306,7 @@ impl Inbox {
             .await
             .context("commit keyed inbox delivery")??;
         if fresh {
+            self.archive_inbox_message(&proposed.message, Some(req.tier));
             self.notify_recipient_webhook(&to, &req.from, &thread_id, &receipt.msg_id, now)
                 .await;
             self.notify_support_responder(

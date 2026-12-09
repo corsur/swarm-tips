@@ -645,6 +645,8 @@ impl SwarmTipsMcp {
                             allowed_modalities: None,
                             ttl_hours: args.ttl_hours,
                             require_shared_codec_for_latent: Some(true),
+                            require_archived_transport: None,
+                            experiment_id: None,
                         },
                     )
                     .await

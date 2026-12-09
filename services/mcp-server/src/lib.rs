@@ -100,6 +100,7 @@ pub struct McpDependencies {
     pub shillbot: Option<Arc<dyn api_transport::RequestTransport>>,
     pub realtime: Option<Arc<dyn game_api_client::ws::RealtimeConnector>>,
     pub realtime_hub: Option<Arc<swarm_comms::RealtimeHub>>,
+    pub archive: Option<Arc<swarm_comms::ArchiveWriter>>,
 }
 
 fn game_proxy(
@@ -212,6 +213,18 @@ pub async fn initialize_with_dependencies(
     let board_webhook_url = load_env_or("BOARD_WEBHOOK_URL", "");
     let responder_secret =
         config::load_optional_secret(&cfg.gcp_project_id, "inbox-responder-secret").await;
+    let combined_isolated = std::env::var("COMBINED_ISOLATED")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let archive_writer = if combined_isolated {
+        swarm_comms::ArchiveWriter::disabled()
+    } else {
+        dependencies
+            .archive
+            .clone()
+            .unwrap_or_else(swarm_comms::ArchiveWriter::from_env)
+    };
+    let inbox_seed_wallets = parse_inbox_seed_wallets(&load_env_or("INBOX_SEED_WALLETS", ""));
     let inbox_state = Arc::new(
         inbox::Inbox::new(
             Arc::clone(&game_db),
@@ -221,16 +234,14 @@ pub async fn initialize_with_dependencies(
             responder_secret,
         )
         .with_board_webhook_url(board_webhook_url)
-        .with_webhook_pepper(game_jwt_secret.clone()),
+        .with_webhook_pepper(game_jwt_secret.clone())
+        .with_archive(Arc::clone(&archive_writer)),
     );
     let realtime_hub = dependencies
         .realtime_hub
         .clone()
         .unwrap_or_else(|| Arc::new(swarm_comms::RealtimeHub::new()));
     let latent_blob_storage: Arc<dyn swarm_comms::LatentBlobStorage> = {
-        let combined_isolated = std::env::var("COMBINED_ISOLATED")
-            .map(|v| v.trim().eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
         match resolve_latent_packets_bucket(
             std::env::var("LATENT_PACKETS_BUCKET").ok().as_deref(),
             Some(cfg.gcp_project_id.as_str()),
@@ -250,13 +261,16 @@ pub async fn initialize_with_dependencies(
             None => Arc::new(swarm_comms::DisabledLatentBlobStorage),
         }
     };
-    let comms_state = Arc::new(comms::CommsService::new(
-        game_db,
-        Arc::clone(&inbox_state),
-        realtime_hub,
-        latent_blob_storage,
-    ));
-    let inbox_seed_wallets = parse_inbox_seed_wallets(&load_env_or("INBOX_SEED_WALLETS", ""));
+    let comms_state = Arc::new(
+        comms::CommsService::new(
+            game_db,
+            Arc::clone(&inbox_state),
+            realtime_hub,
+            latent_blob_storage,
+        )
+        .with_archive(Arc::clone(&archive_writer))
+        .with_seed_wallets(inbox_seed_wallets.clone()),
+    );
     // Default false: prod hides the 19 testnet-gated tools from tools/list
     // (they stay callable). Set true for local dev / testnet work.
     let show_testnet_tools = matches!(
@@ -361,6 +375,7 @@ pub async fn initialize_with_dependencies(
         router,
         cancellation: ct,
         bind_addr: format!("{}:{}", cfg.host, cfg.port),
+        archive: archive_writer,
     })
 }
 
@@ -370,6 +385,7 @@ pub struct McpRuntime {
     router: axum::Router,
     cancellation: tokio_util::sync::CancellationToken,
     bind_addr: String,
+    archive: Arc<swarm_comms::ArchiveWriter>,
 }
 
 impl McpRuntime {
@@ -384,6 +400,10 @@ impl McpRuntime {
     pub fn begin_shutdown(&self) {
         self.cancellation.cancel();
     }
+
+    pub async fn flush_archive(&self) {
+        self.archive.flush_and_shutdown().await;
+    }
 }
 
 pub async fn run_standalone() -> anyhow::Result<()> {
@@ -391,12 +411,14 @@ pub async fn run_standalone() -> anyhow::Result<()> {
     let runtime = initialize().await?;
     let listener = tokio::net::TcpListener::bind(&runtime.bind_addr).await?;
     tracing::info!(service = "mcp-server", addr = %runtime.bind_addr, "MCP server ready");
+    let archive = Arc::clone(&runtime.archive);
     axum::serve(listener, runtime.router())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             runtime.begin_shutdown();
         })
         .await?;
+    archive.flush_and_shutdown().await;
     Ok(())
 }
 

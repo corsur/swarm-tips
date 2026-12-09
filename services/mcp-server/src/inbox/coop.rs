@@ -723,6 +723,9 @@ impl Inbox {
             .context("write system mailbox meta")?;
         self.apply_increment(MAILBOXES_COLLECTION, None, to_caip10, "unread_count")
             .await?;
+        if doc.intent.as_deref() != Some("latent_packet") {
+            self.archive_inbox_message(&doc, None);
+        }
 
         Ok(msg_id)
     }

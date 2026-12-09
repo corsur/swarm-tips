@@ -455,6 +455,10 @@ pub struct CommsCreateRoomRequest {
     pub ttl_hours: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_shared_codec_for_latent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_archived_transport: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -465,6 +469,8 @@ pub struct CommsRoomResponse {
     pub members: Vec<serde_json::Value>,
     pub shared_codecs: Vec<String>,
     pub closed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

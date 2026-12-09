@@ -138,6 +138,8 @@ export interface CreateSwarmRoomInput {
   allowed_modalities?: CommsModality[];
   ttl_hours?: number;
   require_shared_codec_for_latent?: boolean;
+  require_archived_transport?: boolean;
+  experiment_id?: string;
 }
 
 export interface SwarmRoomDoc {
@@ -147,6 +149,7 @@ export interface SwarmRoomDoc {
   members: RoomMember[];
   shared_codecs: string[];
   closed: boolean;
+  experiment_id?: string | null;
   created_at?: string;
   updated_at?: string;
   expires_at?: string | null;

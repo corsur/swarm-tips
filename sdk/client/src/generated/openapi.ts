@@ -156,7 +156,9 @@ export interface OpenApiSchemas {
   };
   CommsCreateRoomRequest: {
     allowed_modalities?: Array<string> | null;
+    experiment_id?: string | null;
     members?: Array<OpenApiSchemas["CommsRoomMemberInput"]>;
+    require_archived_transport?: boolean | null;
     require_shared_codec_for_latent?: boolean | null;
     room_slug: string;
     ttl_hours?: number | null;
@@ -215,6 +217,7 @@ export interface OpenApiSchemas {
   };
   CommsRoomResponse: {
     closed: boolean;
+    experiment_id?: string | null;
     kind: string;
     members: Array<unknown>;
     owner_wallet: string;
