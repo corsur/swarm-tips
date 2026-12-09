@@ -119,6 +119,12 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     /// Replay guard over consumed VerifyLib attestation digests (P2-06).
     mapping(bytes32 => bool) public usedAttestations;
 
+    /// Failed artifact hashes already rejected on a CRIT-04 OnChainAction reopen
+    /// for a given taskId. Rejecting resubmission at `submitWork` prevents
+    /// duplicate-artifact bricking of `verifyTaskAttested` (`AttestationUsed`)
+    /// while preserving `VerifyLib.attestationDigest` wire compatibility.
+    mapping(uint64 => mapping(bytes32 => bool)) public rejectedArtifacts;
+
     address public treasury;
     uint16 public protocolFeeBps;
     uint64 public qualityThreshold;
@@ -159,6 +165,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     error InvalidStatus();
     error BadSignature();
     error AttestationUsed();
+    error ArtifactAlreadyRejected();
     error BadConfig();
     error BadKind();
     error BadEscrow();
@@ -311,6 +318,10 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         // Both hashes are commitments the attestation digest binds; a zero
         // value could never verify — reject at the boundary.
         if (contentIdHash == bytes32(0) || artifactHash == bytes32(0)) revert BadCommitment();
+        // Prevent duplicate resubmission of an artifact already rejected on an
+        // earlier CRIT-04 reopen; otherwise `usedAttestations[digest]` would
+        // permanently block subsequent score-0 verification until verificationTimeout.
+        if (rejectedArtifacts[taskId][artifactHash]) revert ArtifactAlreadyRejected();
 
         t.contentIdHash = contentIdHash;
         t.artifactHash = artifactHash;
@@ -372,10 +383,13 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         // when a submission fails verification (`score == 0`) strictly before
         // `t.deadline`, reopen the task in-place to `TaskState.Open` with
         // per-submission fields cleared so another worker can claim without
-        // stranding the client's escrow. At or after `t.deadline`, fall through
-        // to normal `Verified(0)` so the client recovers full escrow.
+        // stranding the client's escrow. Record the rejected artifact hash so
+        // nobody can resubmit it and brick verification with `AttestationUsed`.
+        // At or after `t.deadline`, fall through to normal `Verified(0)` so the
+        // client recovers full escrow.
         if (isOnChainActionPolicy && score == 0 && block.timestamp < t.deadline) {
             address prevWorker = t.worker;
+            rejectedArtifacts[taskId][t.artifactHash] = true;
             t.state = TaskState.Open;
             t.worker = address(0);
             t.contentIdHash = bytes32(0);

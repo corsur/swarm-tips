@@ -2,8 +2,8 @@
 -- @verity-rev: 7265baa246a33adfb69164ed9c57c5ada9b369e2
 -- @solc-version: 0.8.30+commit.73712a01
 -- @solidity-source: evm/src/ShillbotEscrow.sol
--- @solidity-source-sha256: 3beec84002cec39f163ad3d74dd8ae29e485fa398d495c758c80b8588353814e
--- @verity-source-digest: 6a27a74cb766f1267d57c6fbce637072621a277bfc1b60ce50693d03881e30ff
+-- @solidity-source-sha256: a4be5bece5d7255f3abab9613e9cfcb7bd8d605998a6ea5c6651eb7aa31be34c
+-- @verity-source-digest: d64a585cf52f08d4daac495fa71767825d00acff53c36aaeceb5641014a09489
 -- DO NOT EDIT BY HAND. Generated deterministically by `cargo xtask extract-verity`.
 
 import Compiler.CompilationModel
@@ -13,7 +13,7 @@ import Compiler.SolidityImport.EntryPointInvariants
 -- Pure AST representation; zero external compiler calls, zero IO, zero trust assumptions.
 
 def shillbotEscrowSourceDigest : String :=
-  "6a27a74cb766f1267d57c6fbce637072621a277bfc1b60ce50693d03881e30ff"
+  "d64a585cf52f08d4daac495fa71767825d00acff53c36aaeceb5641014a09489"
 
 def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
 {
@@ -32,6 +32,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
     { name := "BadCommitment", params := [] },
     { name := "InvalidStatus", params := [] },
     { name := "NotParticipant", params := [] },
+    { name := "ArtifactAlreadyRejected", params := [] },
     { name := "BadScore", params := [] },
     { name := "ECDSAInvalidSignatureLength", params := [.uint256] },
     { name := "ECDSAInvalidSignature", params := [] },
@@ -72,17 +73,18 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
     { name := "_tasks", ty := .mappingStruct .uint256 [{ name := "client", ty := .uint256, wordOffset := 0, packed := some { offset := 0, width := 160 } }, { name := "worker", ty := .uint256, wordOffset := 1, packed := some { offset := 0, width := 160 } }, { name := "state", ty := .uint256, wordOffset := 1, packed := some { offset := 160, width := 8 } }, { name := "verificationKind", ty := .uint256, wordOffset := 1, packed := some { offset := 168, width := 8 } }, { name := "requiresApproval", ty := .uint256, wordOffset := 1, packed := some { offset := 176, width := 8 } }, { name := "escrowWei", ty := .uint256, wordOffset := 2, packed := some { offset := 0, width := 128 } }, { name := "statementCommitment", ty := .uint256, wordOffset := 3, packed := none }, { name := "policyId", ty := .uint256, wordOffset := 4, packed := none }, { name := "contentIdHash", ty := .uint256, wordOffset := 5, packed := none }, { name := "artifactHash", ty := .uint256, wordOffset := 6, packed := none }, { name := "deadline", ty := .uint256, wordOffset := 7, packed := some { offset := 0, width := 64 } }, { name := "submittedAt", ty := .uint256, wordOffset := 7, packed := some { offset := 64, width := 64 } }, { name := "verifiedAt", ty := .uint256, wordOffset := 7, packed := some { offset := 128, width := 64 } }, { name := "challengeDeadline", ty := .uint256, wordOffset := 7, packed := some { offset := 192, width := 64 } }, { name := "resolutionDeadline", ty := .uint256, wordOffset := 8, packed := some { offset := 0, width := 64 } }, { name := "challengeWindowSecs", ty := .uint256, wordOffset := 8, packed := some { offset := 64, width := 32 } }, { name := "disputeWindowSecs", ty := .uint256, wordOffset := 8, packed := some { offset := 96, width := 32 } }, { name := "verificationTimeoutSecs", ty := .uint256, wordOffset := 8, packed := some { offset := 128, width := 32 } }, { name := "paymentWei", ty := .uint256, wordOffset := 9, packed := some { offset := 0, width := 128 } }, { name := "feeWei", ty := .uint256, wordOffset := 9, packed := some { offset := 128, width := 128 } }, { name := "challenger", ty := .uint256, wordOffset := 10, packed := some { offset := 0, width := 160 } }, { name := "bondWei", ty := .uint256, wordOffset := 11, packed := some { offset := 0, width := 128 } }, { name := "qualityThreshold", ty := .uint256, wordOffset := 11, packed := some { offset := 128, width := 64 } }, { name := "protocolFeeBps", ty := .uint16, wordOffset := 11, packed := some { offset := 192, width := 16 } }, { name := "bondSlashTreasuryBps", ty := .uint16, wordOffset := 11, packed := some { offset := 208, width := 16 } }], slot := some 4, isTransient := false, packedBits := none },
     { name := "nextTaskId", ty := .uint256, slot := some 5, isTransient := false, packedBits := some { offset := 0, width := 64 } },
     { name := "usedAttestations", ty := .mappingStruct .bytes32 [{ name := "__solidity_value", ty := .uint256, wordOffset := 0, packed := some { offset := 0, width := 8 } }], slot := some 6, isTransient := false, packedBits := none },
-    { name := "protocolFeeBps", ty := .uint256, slot := some 7, isTransient := false, packedBits := some { offset := 160, width := 16 } },
-    { name := "treasury", ty := .uint256, slot := some 7, isTransient := false, packedBits := some { offset := 0, width := 160 } },
-    { name := "qualityThreshold", ty := .uint256, slot := some 7, isTransient := false, packedBits := some { offset := 176, width := 64 } },
-    { name := "disputeWindowSecs", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 32, width := 32 } },
-    { name := "bondSlashTreasuryBps", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 104, width := 16 } },
-    { name := "verificationTimeoutSecs", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 64, width := 32 } },
-    { name := "challengeBondMultiplier", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 96, width := 8 } },
-    { name := "minEscrowWei", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 120, width := 128 } },
-    { name := "challengeWindowSecs", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 0, width := 32 } },
-    { name := "maxEscrowWei", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 0, width := 128 } },
-    { name := "_verity_raw_storage", ty := .uint256, slot := some 1009, isTransient := false, packedBits := none }
+    { name := "rejectedArtifacts", ty := .mappingStruct2 .uint256 .bytes32 [{ name := "__solidity_value", ty := .uint256, wordOffset := 0, packed := some { offset := 0, width := 8 } }], slot := some 7, isTransient := false, packedBits := none },
+    { name := "treasury", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 0, width := 160 } },
+    { name := "qualityThreshold", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 176, width := 64 } },
+    { name := "protocolFeeBps", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 160, width := 16 } },
+    { name := "challengeWindowSecs", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 0, width := 32 } },
+    { name := "challengeBondMultiplier", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 96, width := 8 } },
+    { name := "disputeWindowSecs", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 32, width := 32 } },
+    { name := "verificationTimeoutSecs", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 64, width := 32 } },
+    { name := "bondSlashTreasuryBps", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 104, width := 16 } },
+    { name := "minEscrowWei", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 120, width := 128 } },
+    { name := "maxEscrowWei", ty := .uint256, slot := some 10, isTransient := false, packedBits := some { offset := 0, width := 128 } },
+    { name := "_verity_raw_storage", ty := .uint256, slot := some 1010, isTransient := false, packedBits := none }
   ],
   functions := [
     {
@@ -115,6 +117,23 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .returnValues [(.localVar "_verity_slice_tmp_0")]
     ],
     localObligations := []
+  },
+    {
+    name := "rejectedArtifacts",
+    params := [{ name := "arg0", ty := (.uintN 64) }, { name := "arg1", ty := .bytes32 }],
+    abiDecoding := .standard,
+    returnType := none,
+    returns := [.bool],
+    isView := true,
+    allowPostInteractionWrites := false,
+    reentrancyTrusted := false,
+    reentrancyAdversarial := false,
+    body := [
+      .ite (.lt (.calldataload (.literal 4)) (.literal 18446744073709551616)) [] [.revertEmpty],
+      .letVar "_verity_slice_tmp_0" (.logicalNot (.logicalNot (.structMember2 "rejectedArtifacts" (.param "arg0") (.param "arg1") "__solidity_value"))),
+      .returnValues [(.localVar "_verity_slice_tmp_0")]
+    ],
+    localObligations := [{ name := "solidity_scalar_abi_entry", obligation := "Raw source scalar and memory-struct words are validated before source execution; calldata-struct fields are validated at their reads. Failed guards use an explicit zero-byte revert independently of the current EIP-211 returndata buffer. The solc-to-model boundary is checked differentially, not proved.", proofStatus := .unchecked }]
   },
     {
     name := "treasury",
@@ -606,11 +625,13 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .ite (.localVar "_verity_slice_tmp_7") [] [.assignVar "_verity_slice_tmp_8" (.eq (.param "artifactHash") (.literal 0))],
       .letVar "_verity_slice_tmp_9" (.localVar "_verity_slice_tmp_8"),
       .ite (.localVar "_verity_slice_tmp_9") [.requireError (.literal 0) "BadCommitment" []] [],
+      .letVar "_verity_slice_tmp_10" (.logicalNot (.logicalNot (.structMember2 "rejectedArtifacts" (.param "taskId") (.param "artifactHash") "__solidity_value"))),
+      .ite (.localVar "_verity_slice_tmp_10") [.requireError (.literal 0) "ArtifactAlreadyRejected" []] [],
       .setStructMember "_tasks" (.param "taskId") "contentIdHash" (.param "contentIdHash"),
       .setStructMember "_tasks" (.param "taskId") "artifactHash" (.param "artifactHash"),
-      .letVar "_verity_slice_tmp_10" (.bitAnd .blockTimestamp (.literal 18446744073709551615)),
-      .letVar "_verity_slice_tmp_11" (.localVar "_verity_slice_tmp_10"),
-      .setStructMember "_tasks" (.param "taskId") "submittedAt" (.bitAnd (.localVar "_verity_slice_tmp_11") (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_11" (.bitAnd .blockTimestamp (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_12" (.localVar "_verity_slice_tmp_11"),
+      .setStructMember "_tasks" (.param "taskId") "submittedAt" (.bitAnd (.localVar "_verity_slice_tmp_12") (.literal 18446744073709551615)),
       .setStructMember "_tasks" (.param "taskId") "state" (.literal 2),
       .emit "WorkSubmitted" [(.param "taskId"), (.param "contentIdHash"), (.param "artifactHash")],
       .stop
@@ -758,38 +779,38 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .letVar "_verity_slice_tmp_70" (.localVar "_verity_slice_tmp_69"),
       .ite (.localVar "_verity_slice_tmp_69") [.assignVar "_verity_slice_tmp_70" (.lt .blockTimestamp (.bitAnd (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "deadline") (.literal 18446744073709551615)))] [],
       .letVar "_verity_slice_tmp_71" (.localVar "_verity_slice_tmp_70"),
-      .ite (.localVar "_verity_slice_tmp_71") [.letVar "prevWorker" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "worker"), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "state" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "worker" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "contentIdHash" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "artifactHash" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "submittedAt" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "verifiedAt" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "challengeDeadline" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "paymentWei" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "feeWei" (.literal 0), .letVar "_verity_slice_tmp_72" (.bitAnd (.localVar "_verity_slice_tmp_4") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_73" (.bitAnd (.localVar "prevWorker") (.literal 1461501637330902918203684832716283019655932542975)), .emit "TaskReopened" [(.localVar "_verity_slice_tmp_72"), (.localVar "_verity_slice_tmp_73"), (.localVar "digest")], .stop] [],
-      .letVar "_verity_slice_tmp_74" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "qualityThreshold"),
-      .letVar "_verity_slice_tmp_75" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "escrowWei"),
-      .letVar "_verity_slice_tmp_76" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "protocolFeeBps"),
+      .ite (.localVar "_verity_slice_tmp_71") [.letVar "prevWorker" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "worker"), .letVar "_verity_slice_tmp_73" (.literal 1), .letVar "_verity_slice_tmp_72" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "artifactHash"), .setStructMember2 "rejectedArtifacts" (.localVar "_verity_slice_tmp_4") (.localVar "_verity_slice_tmp_72") "__solidity_value" (.logicalNot (.logicalNot (.localVar "_verity_slice_tmp_73"))), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "state" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "worker" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "contentIdHash" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "artifactHash" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "submittedAt" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "verifiedAt" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "challengeDeadline" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "paymentWei" (.literal 0), .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "feeWei" (.literal 0), .letVar "_verity_slice_tmp_74" (.bitAnd (.localVar "_verity_slice_tmp_4") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_75" (.bitAnd (.localVar "prevWorker") (.literal 1461501637330902918203684832716283019655932542975)), .emit "TaskReopened" [(.localVar "_verity_slice_tmp_74"), (.localVar "_verity_slice_tmp_75"), (.localVar "digest")], .stop] [],
+      .letVar "_verity_slice_tmp_76" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "qualityThreshold"),
+      .letVar "_verity_slice_tmp_77" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "escrowWei"),
+      .letVar "_verity_slice_tmp_78" (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "protocolFeeBps"),
       .letVar "payment" (.literal 0),
       .letVar "fee" (.literal 0),
-      .letVar "_verity_slice_tmp_77" (.le (.bitAnd (.localVar "_verity_slice_tmp_5") (.literal 18446744073709551615)) (.literal 1000000)),
-      .ite (.localVar "_verity_slice_tmp_77") [] [.panicCode (.literal 1)],
-      .letVar "_verity_slice_tmp_78" (.lt (.bitAnd (.localVar "_verity_slice_tmp_74") (.literal 18446744073709551615)) (.literal 1000000)),
-      .ite (.localVar "_verity_slice_tmp_78") [] [.panicCode (.literal 1)],
-      .letVar "_verity_slice_tmp_79" (.lt (.bitAnd (.localVar "_verity_slice_tmp_5") (.literal 18446744073709551615)) (.bitAnd (.localVar "_verity_slice_tmp_74") (.literal 18446744073709551615))),
-      .ite (.localVar "_verity_slice_tmp_79") [.assignVar "payment" (.literal 0), .assignVar "fee" (.literal 0)] [.letVar "_verity_slice_tmp_80" (.bitAnd (.localVar "_verity_slice_tmp_74") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_81" (.literal 0), .ite (.lt (.literal 1000000) (.localVar "_verity_slice_tmp_80")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_81" (.sub (.literal 1000000) (.localVar "_verity_slice_tmp_80"))], .letVar "range" (.localVar "_verity_slice_tmp_81"), .letVar "_verity_slice_tmp_85" (.bitAnd (.localVar "_verity_slice_tmp_75") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_82" (.bitAnd (.localVar "_verity_slice_tmp_5") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_83" (.bitAnd (.localVar "_verity_slice_tmp_74") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_84" (.literal 0), .ite (.lt (.localVar "_verity_slice_tmp_82") (.localVar "_verity_slice_tmp_83")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_84" (.sub (.localVar "_verity_slice_tmp_82") (.localVar "_verity_slice_tmp_83"))], .letVar "_verity_slice_tmp_86" (.bitAnd (.localVar "_verity_slice_tmp_84") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_87" (.literal 0), .ite (.eq (.localVar "_verity_slice_tmp_85") (.literal 0)) [.assignVar "_verity_slice_tmp_87" (.mul (.localVar "_verity_slice_tmp_85") (.localVar "_verity_slice_tmp_86"))] [.ite (.eq (.div (.mul (.localVar "_verity_slice_tmp_85") (.localVar "_verity_slice_tmp_86")) (.localVar "_verity_slice_tmp_85")) (.localVar "_verity_slice_tmp_86")) [.assignVar "_verity_slice_tmp_87" (.mul (.localVar "_verity_slice_tmp_85") (.localVar "_verity_slice_tmp_86"))] [.panic .arithmeticOverflow]], .letVar "_verity_slice_tmp_88" (.localVar "_verity_slice_tmp_87"), .letVar "_verity_slice_tmp_89" (.literal 0), .ite (.eq (.localVar "range") (.literal 0)) [.panic .divisionByZero] [.assignVar "_verity_slice_tmp_89" (.div (.localVar "_verity_slice_tmp_88") (.localVar "range"))], .letVar "gross" (.localVar "_verity_slice_tmp_89"), .letVar "_verity_slice_tmp_90" (.bitAnd (.localVar "_verity_slice_tmp_76") (.literal 65535)), .letVar "_verity_slice_tmp_91" (.literal 0), .ite (.eq (.localVar "gross") (.literal 0)) [.assignVar "_verity_slice_tmp_91" (.mul (.localVar "gross") (.localVar "_verity_slice_tmp_90"))] [.ite (.eq (.div (.mul (.localVar "gross") (.localVar "_verity_slice_tmp_90")) (.localVar "gross")) (.localVar "_verity_slice_tmp_90")) [.assignVar "_verity_slice_tmp_91" (.mul (.localVar "gross") (.localVar "_verity_slice_tmp_90"))] [.panic .arithmeticOverflow]], .letVar "_verity_slice_tmp_92" (.localVar "_verity_slice_tmp_91"), .letVar "_verity_slice_tmp_93" (.literal 0), .ite (.eq (.literal 10000) (.literal 0)) [.panic .divisionByZero] [.assignVar "_verity_slice_tmp_93" (.div (.localVar "_verity_slice_tmp_92") (.literal 10000))], .letVar "feeAmt" (.localVar "_verity_slice_tmp_93"), .letVar "_verity_slice_tmp_94" (.literal 0), .ite (.lt (.localVar "gross") (.localVar "feeAmt")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_94" (.sub (.localVar "gross") (.localVar "feeAmt"))], .letVar "pay" (.localVar "_verity_slice_tmp_94"), .letVar "_verity_slice_tmp_95" (.literal 0), .ite (.lt (.add (.localVar "pay") (.localVar "feeAmt")) (.localVar "pay")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_95" (.add (.localVar "pay") (.localVar "feeAmt"))], .letVar "_verity_slice_tmp_96" (.localVar "_verity_slice_tmp_95"), .letVar "_verity_slice_tmp_97" (.bitAnd (.localVar "_verity_slice_tmp_75") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_98" (.le (.localVar "_verity_slice_tmp_96") (.localVar "_verity_slice_tmp_97")), .ite (.localVar "_verity_slice_tmp_98") [] [.panicCode (.literal 1)], .letVar "_verity_slice_tmp_99" (.bitAnd (.localVar "pay") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_100" (.localVar "_verity_slice_tmp_99"), .letVar "_verity_slice_tmp_101" (.bitAnd (.localVar "feeAmt") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_102" (.localVar "_verity_slice_tmp_101"), .assignVar "payment" (.localVar "_verity_slice_tmp_100"), .assignVar "fee" (.localVar "_verity_slice_tmp_102")],
+      .letVar "_verity_slice_tmp_79" (.le (.bitAnd (.localVar "_verity_slice_tmp_5") (.literal 18446744073709551615)) (.literal 1000000)),
+      .ite (.localVar "_verity_slice_tmp_79") [] [.panicCode (.literal 1)],
+      .letVar "_verity_slice_tmp_80" (.lt (.bitAnd (.localVar "_verity_slice_tmp_76") (.literal 18446744073709551615)) (.literal 1000000)),
+      .ite (.localVar "_verity_slice_tmp_80") [] [.panicCode (.literal 1)],
+      .letVar "_verity_slice_tmp_81" (.lt (.bitAnd (.localVar "_verity_slice_tmp_5") (.literal 18446744073709551615)) (.bitAnd (.localVar "_verity_slice_tmp_76") (.literal 18446744073709551615))),
+      .ite (.localVar "_verity_slice_tmp_81") [.assignVar "payment" (.literal 0), .assignVar "fee" (.literal 0)] [.letVar "_verity_slice_tmp_82" (.bitAnd (.localVar "_verity_slice_tmp_76") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_83" (.literal 0), .ite (.lt (.literal 1000000) (.localVar "_verity_slice_tmp_82")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_83" (.sub (.literal 1000000) (.localVar "_verity_slice_tmp_82"))], .letVar "range" (.localVar "_verity_slice_tmp_83"), .letVar "_verity_slice_tmp_87" (.bitAnd (.localVar "_verity_slice_tmp_77") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_84" (.bitAnd (.localVar "_verity_slice_tmp_5") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_85" (.bitAnd (.localVar "_verity_slice_tmp_76") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_86" (.literal 0), .ite (.lt (.localVar "_verity_slice_tmp_84") (.localVar "_verity_slice_tmp_85")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_86" (.sub (.localVar "_verity_slice_tmp_84") (.localVar "_verity_slice_tmp_85"))], .letVar "_verity_slice_tmp_88" (.bitAnd (.localVar "_verity_slice_tmp_86") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_89" (.literal 0), .ite (.eq (.localVar "_verity_slice_tmp_87") (.literal 0)) [.assignVar "_verity_slice_tmp_89" (.mul (.localVar "_verity_slice_tmp_87") (.localVar "_verity_slice_tmp_88"))] [.ite (.eq (.div (.mul (.localVar "_verity_slice_tmp_87") (.localVar "_verity_slice_tmp_88")) (.localVar "_verity_slice_tmp_87")) (.localVar "_verity_slice_tmp_88")) [.assignVar "_verity_slice_tmp_89" (.mul (.localVar "_verity_slice_tmp_87") (.localVar "_verity_slice_tmp_88"))] [.panic .arithmeticOverflow]], .letVar "_verity_slice_tmp_90" (.localVar "_verity_slice_tmp_89"), .letVar "_verity_slice_tmp_91" (.literal 0), .ite (.eq (.localVar "range") (.literal 0)) [.panic .divisionByZero] [.assignVar "_verity_slice_tmp_91" (.div (.localVar "_verity_slice_tmp_90") (.localVar "range"))], .letVar "gross" (.localVar "_verity_slice_tmp_91"), .letVar "_verity_slice_tmp_92" (.bitAnd (.localVar "_verity_slice_tmp_78") (.literal 65535)), .letVar "_verity_slice_tmp_93" (.literal 0), .ite (.eq (.localVar "gross") (.literal 0)) [.assignVar "_verity_slice_tmp_93" (.mul (.localVar "gross") (.localVar "_verity_slice_tmp_92"))] [.ite (.eq (.div (.mul (.localVar "gross") (.localVar "_verity_slice_tmp_92")) (.localVar "gross")) (.localVar "_verity_slice_tmp_92")) [.assignVar "_verity_slice_tmp_93" (.mul (.localVar "gross") (.localVar "_verity_slice_tmp_92"))] [.panic .arithmeticOverflow]], .letVar "_verity_slice_tmp_94" (.localVar "_verity_slice_tmp_93"), .letVar "_verity_slice_tmp_95" (.literal 0), .ite (.eq (.literal 10000) (.literal 0)) [.panic .divisionByZero] [.assignVar "_verity_slice_tmp_95" (.div (.localVar "_verity_slice_tmp_94") (.literal 10000))], .letVar "feeAmt" (.localVar "_verity_slice_tmp_95"), .letVar "_verity_slice_tmp_96" (.literal 0), .ite (.lt (.localVar "gross") (.localVar "feeAmt")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_96" (.sub (.localVar "gross") (.localVar "feeAmt"))], .letVar "pay" (.localVar "_verity_slice_tmp_96"), .letVar "_verity_slice_tmp_97" (.literal 0), .ite (.lt (.add (.localVar "pay") (.localVar "feeAmt")) (.localVar "pay")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_97" (.add (.localVar "pay") (.localVar "feeAmt"))], .letVar "_verity_slice_tmp_98" (.localVar "_verity_slice_tmp_97"), .letVar "_verity_slice_tmp_99" (.bitAnd (.localVar "_verity_slice_tmp_77") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_100" (.le (.localVar "_verity_slice_tmp_98") (.localVar "_verity_slice_tmp_99")), .ite (.localVar "_verity_slice_tmp_100") [] [.panicCode (.literal 1)], .letVar "_verity_slice_tmp_101" (.bitAnd (.localVar "pay") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_102" (.localVar "_verity_slice_tmp_101"), .letVar "_verity_slice_tmp_103" (.bitAnd (.localVar "feeAmt") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_104" (.localVar "_verity_slice_tmp_103"), .assignVar "payment" (.localVar "_verity_slice_tmp_102"), .assignVar "fee" (.localVar "_verity_slice_tmp_104")],
       .letVar "payment_1" (.localVar "payment"),
       .letVar "fee_1" (.localVar "fee"),
       .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "paymentWei" (.bitAnd (.localVar "payment_1") (.literal 340282366920938463463374607431768211455)),
       .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "feeWei" (.bitAnd (.localVar "fee_1") (.literal 340282366920938463463374607431768211455)),
-      .letVar "_verity_slice_tmp_103" (.bitAnd .blockTimestamp (.literal 18446744073709551615)),
-      .letVar "_verity_slice_tmp_104" (.localVar "_verity_slice_tmp_103"),
-      .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "verifiedAt" (.bitAnd (.localVar "_verity_slice_tmp_104") (.literal 18446744073709551615)),
       .letVar "_verity_slice_tmp_105" (.bitAnd .blockTimestamp (.literal 18446744073709551615)),
-      .letVar "_verity_slice_tmp_106" (.bitAnd (.localVar "_verity_slice_tmp_105") (.literal 18446744073709551615)),
-      .letVar "_verity_slice_tmp_107" (.bitAnd (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "challengeWindowSecs") (.literal 4294967295)),
-      .letVar "_verity_slice_tmp_108" (.literal 0),
-      .ite (.lt (.literal 18446744073709551615) (.add (.localVar "_verity_slice_tmp_106") (.localVar "_verity_slice_tmp_107"))) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_108" (.add (.localVar "_verity_slice_tmp_106") (.localVar "_verity_slice_tmp_107"))],
-      .letVar "_verity_slice_tmp_109" (.localVar "_verity_slice_tmp_108"),
-      .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "challengeDeadline" (.bitAnd (.localVar "_verity_slice_tmp_109") (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_106" (.localVar "_verity_slice_tmp_105"),
+      .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "verifiedAt" (.bitAnd (.localVar "_verity_slice_tmp_106") (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_107" (.bitAnd .blockTimestamp (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_108" (.bitAnd (.localVar "_verity_slice_tmp_107") (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_109" (.bitAnd (.structMember "_tasks" (.localVar "_verity_slice_tmp_4") "challengeWindowSecs") (.literal 4294967295)),
+      .letVar "_verity_slice_tmp_110" (.literal 0),
+      .ite (.lt (.literal 18446744073709551615) (.add (.localVar "_verity_slice_tmp_108") (.localVar "_verity_slice_tmp_109"))) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_110" (.add (.localVar "_verity_slice_tmp_108") (.localVar "_verity_slice_tmp_109"))],
+      .letVar "_verity_slice_tmp_111" (.localVar "_verity_slice_tmp_110"),
+      .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "challengeDeadline" (.bitAnd (.localVar "_verity_slice_tmp_111") (.literal 18446744073709551615)),
       .setStructMember "_tasks" (.localVar "_verity_slice_tmp_4") "state" (.literal 3),
-      .letVar "_verity_slice_tmp_110" (.bitAnd (.localVar "_verity_slice_tmp_4") (.literal 18446744073709551615)),
-      .letVar "_verity_slice_tmp_111" (.bitAnd (.localVar "_verity_slice_tmp_5") (.literal 18446744073709551615)),
-      .letVar "_verity_slice_tmp_112" (.bitAnd (.localVar "payment_1") (.literal 340282366920938463463374607431768211455)),
-      .letVar "_verity_slice_tmp_113" (.bitAnd (.localVar "fee_1") (.literal 340282366920938463463374607431768211455)),
-      .emit "TaskVerified" [(.localVar "_verity_slice_tmp_110"), (.localVar "_verity_slice_tmp_111"), (.localVar "_verity_slice_tmp_112"), (.localVar "_verity_slice_tmp_113"), (.localVar "digest")],
+      .letVar "_verity_slice_tmp_112" (.bitAnd (.localVar "_verity_slice_tmp_4") (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_113" (.bitAnd (.localVar "_verity_slice_tmp_5") (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_114" (.bitAnd (.localVar "payment_1") (.literal 340282366920938463463374607431768211455)),
+      .letVar "_verity_slice_tmp_115" (.bitAnd (.localVar "fee_1") (.literal 340282366920938463463374607431768211455)),
+      .emit "TaskVerified" [(.localVar "_verity_slice_tmp_112"), (.localVar "_verity_slice_tmp_113"), (.localVar "_verity_slice_tmp_114"), (.localVar "_verity_slice_tmp_115"), (.localVar "digest")],
       .stop
     ],
     localObligations := [{ name := "solidity_explicit_abi", obligation := "Raw source scalar and memory-struct words are validated before source execution; calldata-struct fields are validated at their reads. Failed guards use an explicit zero-byte revert independently of the current EIP-211 returndata buffer. The solc-to-model boundary is checked differentially, not proved.", proofStatus := .unchecked }, { name := "solidity_static_call_cei", obligation := "State writes follow only closed typed-interface STATICCALLs, which cannot change any state, so the CEI opt-out admits no reentrant write window. Removing those calls leaves a CEI-clean body; this is checked by the importer, not proved.", proofStatus := .unchecked }]

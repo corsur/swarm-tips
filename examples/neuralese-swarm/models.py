@@ -642,12 +642,29 @@ def load_hf_causal_lm(
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> tuple[AutoModelForCausalLM, Any]:
+    import inspect
+
     dev = torch.device(device) if device is not None else default_device()
     dt = dtype if dtype is not None else default_dtype(dev)
     tok = AutoTokenizer.from_pretrained(repo)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
-    model = AutoModelForCausalLM.from_pretrained(
-        repo, dtype=dt, low_cpu_mem_usage=True
-    ).to(dev).eval()
+    load_kwargs: dict[str, Any] = {"low_cpu_mem_usage": True}
+    # transformers >= 4.56 / 5.x accepts `dtype=`; older Colab images (4.48-4.55) expect `torch_dtype=`.
+    try:
+        sig = inspect.signature(AutoModelForCausalLM.from_pretrained)
+        if "dtype" in sig.parameters:
+            load_kwargs["dtype"] = dt
+        else:
+            load_kwargs["torch_dtype"] = dt
+    except (TypeError, ValueError):
+        load_kwargs["torch_dtype"] = dt
+    try:
+        model = AutoModelForCausalLM.from_pretrained(repo, **load_kwargs).to(dev).eval()
+    except TypeError:
+        alt_key = "torch_dtype" if "dtype" in load_kwargs else "dtype"
+        load_kwargs.pop("dtype", None)
+        load_kwargs.pop("torch_dtype", None)
+        load_kwargs[alt_key] = dt
+        model = AutoModelForCausalLM.from_pretrained(repo, **load_kwargs).to(dev).eval()
     return model, tok

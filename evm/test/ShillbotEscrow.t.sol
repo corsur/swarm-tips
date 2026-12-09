@@ -1092,7 +1092,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         assertEq(address(esc).balance, 0, "fully drained, no stranded wei");
     }
 
-    function test_P2_06_verifyTaskAttested_rejectsReplayOfConsumedAttestation() public {
+    function test_P2_06_verifyTaskAttested_rejectsReplayAndDuplicateRejectedArtifact() public {
         uint64 deadline = uint64(block.timestamp + 2 days);
         vm.prank(client);
         uint64 id = esc.createTask{value: ESCROW}(
@@ -1105,17 +1105,33 @@ contract ShillbotEscrowTest is BoundaryBattery {
         bytes memory failSig = _sign(attesterPk, failDigest);
         esc.verifyTaskAttested(id, 0, failSig);
         assertTrue(esc.usedAttestations(failDigest), "consumed attestation digest recorded");
+        assertTrue(esc.rejectedArtifacts(id, ARTIFACT), "rejected artifact recorded on reopen");
 
-        // Re-claim and submit the exact same artifact after reopen; replaying the
-        // old attestation signature MUST revert AttestationUsed (P2-06 / SF5).
+        // Re-claim and attempt to resubmit the exact same failed artifact:
+        // MUST revert ArtifactAlreadyRejected at submitWork so nobody can
+        // trap client escrow behind AttestationUsed until verificationTimeout.
         address worker2 = makeAddr("replayWorker");
         vm.prank(worker2);
         esc.claimTask(id);
         vm.prank(worker2);
+        vm.expectRevert(ShillbotEscrow.ArtifactAlreadyRejected.selector);
         esc.submitWork(id, CONTENT, ARTIFACT);
 
-        vm.expectRevert(ShillbotEscrow.AttestationUsed.selector);
+        // Submitting a fresh artifact after reopen still succeeds and resolves
+        // cleanly (cannot replay old failSig, and fresh score-0 post-deadline refunds).
+        bytes32 freshArtifact = keccak256("fresh-attempt-2");
+        vm.prank(worker2);
+        esc.submitWork(id, CONTENT, freshArtifact);
+
+        vm.expectRevert(ShillbotEscrow.BadSignature.selector);
         esc.verifyTaskAttested(id, 0, failSig);
+
+        vm.warp(deadline + 1);
+        bytes32 freshFailDigest = _digestOn(esc, id, 0);
+        bytes memory freshFailSig = _sign(attesterPk, freshFailDigest);
+        esc.verifyTaskAttested(id, 0, freshFailSig);
+        assertEq(uint8(esc.getTask(id).state), uint8(ShillbotEscrow.TaskState.Verified));
+        assertEq(esc.getTask(id).paymentWei, 0, "post-deadline score-0 resolves cleanly to client refund");
     }
 
     function test_P2_09_setConfig_cannotRepriceOrChangeSlashBpsOfLiveTasks() public {
