@@ -137,9 +137,15 @@ contract CrossChainGame is
     uint32 private constant MIN_WINDOW_SECS = 60; // 1 minute
     uint32 private constant MAX_WINDOW_SECS = 30 days;
     uint128 private constant MAX_TRANCHE_MULTIPLE = 10; // maxTranche <= 10x stake
-    // Worst-case claim chain length in multiples of maxClaimWindowSecs (SF1):
-    // 1 initial window + 1 openClaim (step 0) + 4 supersedeClaim steps (1..=4)
-    // + 1 submitEquivocationProof = 7.
+    // Fixed global dispute-close multiplier (in multiples of `claimWindowSecs`
+    // after `matchDeadline`): step `k ∈ 0..=4` closes at `D + (k + 1) * W`;
+    // late-mirror `LoseAll` supersedes and counter-equivocation proofs close at
+    // `D + 6 * W`.
+    uint256 private constant DISPUTE_CLOSE_WINDOW_MULTIPLIER = 6;
+    // Fixed global settlement-open multiplier (in multiples of `claimWindowSecs`
+    // after `matchDeadline`): un-equivocated `settleClaim` opens strictly after
+    // `D + 7 * W`, separated from `D + 6 * W` by a full `W > 2 * skewMarginSecs`
+    // so neither leg can ever settle while the opposite leg still accepts mutations.
     uint256 private constant MAX_CLAIM_WINDOW_MULTIPLIER = 7;
 
     event MatchCreated(bytes32 indexed matchId, address indexed player, uint128 stakeWei);
@@ -444,10 +450,10 @@ contract CrossChainGame is
     // ---------------------------------------------------------------------
 
     /// @notice Open a claim with the latest both-player-co-signed
-    ///         checkpoint when the counterparty stalls. Inside the initial
-    ///         window (`block.timestamp <= m.claimWindowEnd`), any valid
-    ///         checkpoint is accepted. Inside the post-window cross-leg mirror
-    ///         window (`m.claimWindowEnd < block.timestamp <= m.timeoutOpensAt`),
+    ///         checkpoint when the counterparty stalls. Inside the fixed global
+    ///         step window (`block.timestamp <= D + (stepCount + 1) * W`), any
+    ///         valid checkpoint is accepted. Inside the post-step cross-leg
+    ///         mirror window (`D + (stepCount + 1) * W < block.timestamp <= m.timeoutOpensAt`),
     ///         ONLY a local `LoseAll` forfeiture (exact mirror of a `WinAll`
     ///         claim opened/superseded on the opposite chain under clock skew
     ///         or relay delay) is accepted, and `lateMirrorClaim[matchId]` is
@@ -460,15 +466,14 @@ contract CrossChainGame is
     ) external {
         Match storage m = matches[cert.matchId];
         if (m.status != Status.Locked || localEquivocated[cert.matchId] || m.localEquivocated) revert InvalidStatus();
-        // Use the windows snapshotted at lock (M2) — never the live config.
-        uint64 windowEnd = m.claimWindowEnd;
-        bool isLateMirror = block.timestamp > windowEnd;
-        if (isLateMirror && block.timestamp > m.timeoutOpensAt) revert DeadlinePassed();
+        if (block.timestamp > m.timeoutOpensAt) revert DeadlinePassed();
 
         bytes32 liveDigest = _verifyMatchLive(m, cert, liveSigs);
         if (liveDigest != m.matchLiveDigest) revert CertMismatch();
         if (cp.matchLiveDigest != liveDigest) revert CertMismatch();
         if (cp.stepCount > CertLib.TERMINAL_STEP_COUNT) revert BadOutcome();
+        uint64 stepEnd = _stepClaimDeadline(m.matchDeadline, cert.claimWindowSecs, cp.stepCount);
+        bool isLateMirror = block.timestamp > stepEnd;
         _verifyCheckpoint(cert, cp, cpSigs);
         _verifyMatchupBinding(cp, cert.matchupCommitment);
 
@@ -478,7 +483,6 @@ contract CrossChainGame is
             lateMirrorClaim[cert.matchId] = true;
         }
 
-        _maybeExtendClaimWindow(cert.matchId, m, cert.claimWindowSecs);
         m.status = Status.Claiming;
         m.matchLiveDigest = liveDigest;
         m.bestStepCount = cp.stepCount;
@@ -497,45 +501,49 @@ contract CrossChainGame is
         return outcomeKind;
     }
 
-    /// @dev The initial claim window closes at matchDeadline + claimWindowSecs —
-    ///      anchored to the match deadline (shared by both legs via the cert).
-    ///      claimWindowSecs is bounded by maxClaimWindowSecs so the
-    ///      refundTimeout backstop (matchDeadline + MAX_CLAIM_WINDOW_MULTIPLIER *
-    ///      maxClaimWindowSecs + 2·skew) always strictly follows even a
-    ///      worst-case extended claim chain on the opposite leg (SF1).
-    function _claimWindowEnd(uint64 matchDeadline, uint32 claimWindowSecs) private view returns (uint64) {
-        if (claimWindowSecs > maxClaimWindowSecs) revert BadConfig();
-        uint256 end256 = uint256(matchDeadline) + uint256(claimWindowSecs);
+    /// @dev Fixed global step deadline `matchDeadline + (stepCount + 1) * claimWindowSecs`
+    ///      for `stepCount ∈ 0..=TERMINAL_STEP_COUNT` (identical on both legs; guarantees
+    ///      every higher step or equivocation proof a full `>= claimWindowSecs` response
+    ///      window without any local-timestamp drift across chains).
+    function _stepClaimDeadline(uint64 matchDeadline, uint32 claimWindowSecs, uint8 stepCount)
+        private
+        pure
+        returns (uint64)
+    {
+        if (stepCount > CertLib.TERMINAL_STEP_COUNT) revert BadOutcome();
+        uint256 end256 = uint256(matchDeadline) + (uint256(stepCount) + 1) * uint256(claimWindowSecs);
         if (end256 > type(uint64).max) revert BadConfig();
         return uint64(end256);
     }
 
-    /// @dev Guarantee a full `claimWindowSecs` response window from `block.timestamp`
-    ///      on every `openClaim`, `supersedeClaim`, and `submitEquivocationProof`
-    ///      (P0-01). Infinite extension griefing is structurally impossible because
-    ///      `stepCount` strictly increases in `0..=TERMINAL_STEP_COUNT` (at most 5
-    ///      distinct steps) and `submitEquivocationProof` executes at most once.
-    ///      Also preserves the `timeoutOpensAt >= claimWindowEnd + 2 * skewMarginSecs`
-    ///      invariant using checked `uint64` arithmetic.
-    function _maybeExtendClaimWindow(bytes32 matchId, Match storage m, uint32 claimWindowSecs) private {
-        uint256 extendedEnd256 = block.timestamp + uint256(claimWindowSecs);
-        if (extendedEnd256 > type(uint64).max) revert BadConfig();
-        uint64 extendedEnd = uint64(extendedEnd256);
-        if (extendedEnd > m.claimWindowEnd) {
-            claimExtended[matchId] = true;
-            m.claimWindowEnd = extendedEnd;
-            uint256 minTimeoutOpensAt256 = extendedEnd256 + 2 * uint256(skewMarginSecs);
-            if (minTimeoutOpensAt256 > type(uint64).max) revert BadConfig();
-            uint64 minTimeoutOpensAt = uint64(minTimeoutOpensAt256);
-            if (minTimeoutOpensAt > m.timeoutOpensAt) {
-                m.timeoutOpensAt = minTimeoutOpensAt;
-            }
-        }
+    /// @dev Fixed global dispute-close deadline `matchDeadline + 6 * claimWindowSecs`,
+    ///      after which neither leg may accept `supersedeClaim` or `submitEquivocationProof`.
+    function _disputeCloseDeadline(uint64 matchDeadline, uint32 claimWindowSecs) private pure returns (uint64) {
+        uint256 end256 = uint256(matchDeadline) + DISPUTE_CLOSE_WINDOW_MULTIPLIER * uint256(claimWindowSecs);
+        if (end256 > type(uint64).max) revert BadConfig();
+        return uint64(end256);
     }
 
-    /// @notice Replace the best claim with a strictly more complete
-    ///         checkpoint (reveals supersede commits). Grants a full
-    ///         `claimWindowSecs` response window bounded by `0..=4` steps.
+    /// @dev Fixed global settlement-open boundary `matchDeadline + 7 * claimWindowSecs`
+    ///      (identical on both legs and never mutated by local `block.timestamp`).
+    ///      Enforces `2 * skewMarginSecs < claimWindowSecs <= maxClaimWindowSecs` so
+    ///      neither leg can ever settle (`> D + 7*W`) while the opposite leg can still
+    ///      accept mutations (`<= D + 6*W`), even under max clock skew `S`, and the
+    ///      refundTimeout backstop (`D + 7 * maxClaimWindowSecs + 2 * S`) strictly follows.
+    function _claimWindowEnd(uint64 matchDeadline, uint32 claimWindowSecs) private view returns (uint64) {
+        if (claimWindowSecs > maxClaimWindowSecs) revert BadConfig();
+        if (uint256(claimWindowSecs) <= 2 * uint256(skewMarginSecs)) revert BadConfig();
+        uint256 end256 = uint256(matchDeadline) + MAX_CLAIM_WINDOW_MULTIPLIER * uint256(claimWindowSecs);
+        if (end256 > type(uint64).max) revert BadConfig();
+        return uint64(end256);
+    }
+
+    /// @notice Replace the best claim with a strictly more complete checkpoint
+    ///         (reveals supersede commits) under the fixed global schedule:
+    ///         - Any non-`LoseAll` outcome MUST land `<= D + (stepCount + 1) * W`.
+    ///         - Strict local `LoseAll` (mirroring an opposite-leg `WinAll`) is
+    ///           accepted up to `D + 6 * W`, leaving `>= W - S` margin before
+    ///           un-equivocated settlement opens on both chains at `D + 7 * W`.
     function supersedeClaim(
         CertLib.MatchLiveCert calldata cert,
         CertLib.Checkpoint calldata cp,
@@ -543,9 +551,9 @@ contract CrossChainGame is
     ) external {
         Match storage m = matches[cert.matchId];
         if (m.status != Status.Claiming) revert InvalidStatus();
-        if (block.timestamp > m.claimWindowEnd) revert DeadlinePassed();
         if (cert.matchLiveDigest() != m.matchLiveDigest) revert CertMismatch();
         if (cp.matchLiveDigest != m.matchLiveDigest) revert CertMismatch();
+        if (block.timestamp > _disputeCloseDeadline(m.matchDeadline, cert.claimWindowSecs)) revert DeadlinePassed();
         // An equivocation verdict (bestStepCount == max or localEquivocated) is
         // final and cannot be superseded by a completeness claim.
         if (localEquivocated[cert.matchId] || m.localEquivocated || m.bestStepCount == type(uint8).max) {
@@ -555,10 +563,16 @@ contract CrossChainGame is
         _verifyCheckpoint(cert, cp, cpSigs);
         _verifyMatchupBinding(cp, cert.matchupCommitment);
 
-        _maybeExtendClaimWindow(cert.matchId, m, cert.claimWindowSecs);
+        uint8 capped = _capLateMirrorOutcome(cert.matchId, CertLib.deriveClaimOutcome(cp), m.playerIsP1);
+        if (
+            _classify(capped, m.playerIsP1) != Result.LoseAll
+                && block.timestamp > _stepClaimDeadline(m.matchDeadline, cert.claimWindowSecs, cp.stepCount)
+        ) {
+            revert DeadlinePassed();
+        }
 
         m.bestStepCount = cp.stepCount;
-        m.bestOutcomeKind = _capLateMirrorOutcome(cert.matchId, CertLib.deriveClaimOutcome(cp), m.playerIsP1);
+        m.bestOutcomeKind = capped;
         emit ClaimSuperseded(cert.matchId, cp.stepCount, m.bestOutcomeKind);
     }
 
@@ -568,7 +582,8 @@ contract CrossChainGame is
     ///         is order-independent and never inferred from the current
     ///         claim outcome: local-only → local forfeits; counter-only →
     ///         local wins; both → both forfeit. Executable at most once per
-    ///         match (`!m.counterEquivocated`) and guarantees a full response window.
+    ///         match (`!m.counterEquivocated`) up to the fixed global
+    ///         dispute-close deadline (`D + 6 * W`).
     function submitEquivocationProof(
         CertLib.MatchLiveCert calldata cert,
         CertLib.Checkpoint calldata cpA,
@@ -580,17 +595,14 @@ contract CrossChainGame is
         if (m.status != Status.Locked && m.status != Status.Claiming) revert InvalidStatus();
         if (m.counterEquivocated) revert InvalidStatus();
 
-        // Bind the cert to this match and bound its window the same way
-        // openClaim does — the equivocation proof stands on the duplicate
-        // signature, but the deadline/window it implies must be trusted.
+        // Bind the cert to this match and enforce the fixed global dispute-close
+        // deadline (`D + 6 * W`) using the digest-pinned `cert.claimWindowSecs`.
         bytes32 liveDigest = cert.matchLiveDigest();
         if (cert.matchDeadline != m.matchDeadline) revert CertMismatch();
-        // Snapshotted at lock (M2), immune to a later setConfig.
-        uint64 windowEnd = m.claimWindowEnd;
-        if (block.timestamp > windowEnd) revert DeadlinePassed();
         // Unconditionally bind to the operator-signed cert digest snapshotted
         // at lockTranche (NEW-CRIT-01).
         if (m.matchLiveDigest != liveDigest) revert CertMismatch();
+        if (block.timestamp > _disputeCloseDeadline(m.matchDeadline, cert.claimWindowSecs)) revert DeadlinePassed();
         if (cpA.matchLiveDigest != liveDigest || cpB.matchLiveDigest != liveDigest) {
             revert CertMismatch();
         }
@@ -604,11 +616,8 @@ contract CrossChainGame is
         address signerB = VerifyLib.recoverSigner(digestB, sigB);
         if (signerA != signerB || signerA != m.counterSessionKey) revert BadSignature();
 
-        _maybeExtendClaimWindow(cert.matchId, m, cert.claimWindowSecs);
-
         m.counterEquivocated = true;
         m.status = Status.Claiming;
-        // claimWindowEnd and matchLiveDigest already snapshotted at lock (M2 / NEW-CRIT-01).
         // Verdict from flags only — order-independent, never read from the
         // current claim outcome.
         bool localEq = m.localEquivocated || localEquivocated[cert.matchId];
@@ -979,11 +988,12 @@ contract CrossChainGame is
     /// @notice Appended per-match local equivocation flag (preserves Match struct & slots 0..12).
     mapping(bytes32 => bool) public localEquivocated;
 
-    /// @notice Appended per-match single-extension guard for challenge/supersede response windows.
+    /// @notice Deprecated UUPS slot 14 (formerly per-match extension guard; kept in
+    ///         place so UUPS upgrades never shift slot 15 `lateMirrorClaim` or `__gap`).
     mapping(bytes32 => bool) public claimExtended;
 
     /// @notice Appended per-match flag set when `openClaim` enters `Claiming` inside
-    ///         the post-`claimWindowEnd` cross-leg mirror window (`LoseAll` only).
+    ///         the post-step-window cross-leg mirror window (`LoseAll` only).
     ///         Caps any later `supersedeClaim`/`submitEquivocationProof` outcome so
     ///         a late-mirrored leg can never consume operator float (`tranche`).
     mapping(bytes32 => bool) public lateMirrorClaim;

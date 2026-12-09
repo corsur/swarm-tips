@@ -2116,4 +2116,3 @@ fn p1_25_tg_threads_reject_external_senders_and_allow_self_mirror() {
     assert!(validate_thread_id_for_send("TG:123456:202612", &attacker, &bridge).is_err());
     assert!(validate_thread_id_for_send("task:abc", &attacker, &bridge).is_ok());
 }
-

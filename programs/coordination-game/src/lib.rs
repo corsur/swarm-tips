@@ -207,6 +207,20 @@ pub mod coordination_game {
         instructions::xchain::xpool_withdraw(ctx, amount)
     }
 
+    pub fn initialize_xpool_daily_window(
+        ctx: Context<InitializeXPoolDailyWindow>,
+        daily_tranche_cap: u64,
+    ) -> Result<()> {
+        instructions::xchain::initialize_xpool_daily_window(ctx, daily_tranche_cap)
+    }
+
+    pub fn set_xpool_daily_cap(
+        ctx: Context<SetXPoolDailyCap>,
+        daily_tranche_cap: u64,
+    ) -> Result<()> {
+        instructions::xchain::set_xpool_daily_cap(ctx, daily_tranche_cap)
+    }
+
     pub fn create_xmatch(
         ctx: Context<CreateXMatch>,
         match_id: [u8; 32],

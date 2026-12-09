@@ -469,14 +469,15 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
     );
   });
 
-  it("clock-skew late mirror: rejects WinAll past windowEnd, accepts LoseAll mirror, and caps WinAll supersede to KeepStake", async () => {
-    // 1) LoseAll late mirror past windowEnd succeeds and reimburses 100% stake to pool.
+  it("clock-skew late mirror: rejects WinAll past step-1 deadline, accepts LoseAll mirror, and caps WinAll supersede to KeepStake", async () => {
+    // 1) LoseAll late mirror past step-1 deadline (`D + 2*W`) succeeds and reimburses 100% stake to pool.
     const mLose = await lockMatch(ctx, {
       seed: "clock-skew-late-mirror-lose",
       matchupCommitment: keccak256(enc("commit-late-mirror-1")),
       player,
     });
-    await ctx.rt.warpTo(mLose.windowEnd + 5);
+    const step1EndLose = Number(mLose.cert.matchDeadline) + 2 * CLAIM_WINDOW;
+    await ctx.rt.warpTo(step1EndLose + 5);
 
     // Local is P1: step1Checkpoint has firstCommitter=1 => TimeoutP1Wins (WinAll) => MUST revert!
     let winErr: unknown;
@@ -485,7 +486,10 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
     } catch (e) {
       winErr = e;
     }
-    assert.isDefined(winErr, "WinAll open_xclaim past windowEnd must revert");
+    assert.isDefined(
+      winErr,
+      "WinAll open_xclaim past step-1 deadline must revert"
+    );
     assert.match(String(winErr), /XDeadlinePassed/);
 
     // Local LoseAll (firstCommitter=2 => TimeoutP2Wins) succeeds in the late mirror window!
@@ -521,13 +525,15 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
       "late-mirrored loser forfeits stake to pool"
     );
 
-    // 2) Superseding a late-mirrored LoseAll with a higher-step WinAll caps to KeepStake (0 float drawn).
+    // 2) Superseding a late-mirrored LoseAll with a higher-step WinAll within step-3's
+    // fixed global deadline (`<= D + 4*W`) caps to KeepStake (0 float drawn).
     const mCap = await lockMatch(ctx, {
       seed: "clock-skew-late-mirror-cap",
       matchupCommitment: keccak256(enc("commit-late-mirror-2")),
       player,
     });
-    await ctx.rt.warpTo(mCap.windowEnd + 10);
+    const step1EndCap = Number(mCap.cert.matchDeadline) + 2 * CLAIM_WINDOW;
+    await ctx.rt.warpTo(step1EndCap + 10);
     const cpCapLose: Checkpoint = {
       ...step1Checkpoint(mCap),
       p1Commit: new Uint8Array(32),

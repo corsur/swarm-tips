@@ -179,37 +179,95 @@ async function main(): Promise<void> {
   const onchain = after.data.readBigUInt64LE(CURRENT_SPACE - 8);
   console.log(`  on-chain stake_lamports = ${onchain}`);
   if (onchain === want) {
-    console.log("  PASS: chain already matches the registry");
-    return;
-  }
-  console.log(`  DRIFT: on-chain ${onchain} != registry ${want}`);
-  if (!apply) {
-    console.log("  (read-only run — pass --apply to converge)");
-    process.exit(1);
-  }
-  const sig = await (
-    program as never as {
-      methods: {
-        setStakeLamports: (n: unknown) => {
-          accounts: (a: unknown) => { rpc: () => Promise<string> };
-        };
-      };
+    console.log("  PASS: stake already matches the registry");
+  } else {
+    console.log(`  DRIFT: on-chain ${onchain} != registry ${want}`);
+    if (!apply) {
+      console.log("  (read-only run — pass --apply to converge)");
+      process.exit(1);
     }
-  ).methods
-    // Anchor serializes u64 args via BN; passing a JS bigint fails with
-    // "src.toArrayLike is not a function" AFTER the migration has already
-    // landed, which is the worst place to stop.
-    .setStakeLamports(new BN(want.toString()))
-    .accounts({ globalConfig, authority: authority.publicKey })
-    .rpc();
-  const verify = await connection.getAccountInfo(globalConfig);
-  const now = verify!.data.readBigUInt64LE(CURRENT_SPACE - 8);
-  // A confirmed signature is not proof the value moved.
-  if (now !== want)
-    throw new Error(
-      `set_stake_lamports did not take effect: ${now} != ${want}`
-    );
-  console.log(`  set stake_lamports = ${now} (${sig.slice(0, 16)}…)`);
+    const sig = await (
+      program as never as {
+        methods: {
+          setStakeLamports: (n: unknown) => {
+            accounts: (a: unknown) => { rpc: () => Promise<string> };
+          };
+        };
+      }
+    ).methods
+      // Anchor serializes u64 args via BN; passing a JS bigint fails with
+      // "src.toArrayLike is not a function" AFTER the migration has already
+      // landed, which is the worst place to stop.
+      .setStakeLamports(new BN(want.toString()))
+      .accounts({ globalConfig, authority: authority.publicKey })
+      .rpc();
+    const verify = await connection.getAccountInfo(globalConfig);
+    const now = verify!.data.readBigUInt64LE(CURRENT_SPACE - 8);
+    // A confirmed signature is not proof the value moved.
+    if (now !== want)
+      throw new Error(
+        `set_stake_lamports did not take effect: ${now} != ${want}`
+      );
+    console.log(`  set stake_lamports = ${now} (${sig.slice(0, 16)}…)`);
+  }
+
+  // --- step 3: ensure XPoolDailyWindow PDA exists when XPayoutPool exists ---
+  const [xpool] = PublicKey.findProgramAddressSync(
+    [Buffer.from("xpool")],
+    PROGRAM_ID
+  );
+  const [xpoolDaily] = PublicKey.findProgramAddressSync(
+    [Buffer.from("xpool_daily")],
+    PROGRAM_ID
+  );
+  const xpoolInfo = await connection.getAccountInfo(xpool);
+  if (xpoolInfo && xpoolInfo.data.length === 93) {
+    const dailyInfo = await connection.getAccountInfo(xpoolDaily);
+    if (dailyInfo && dailyInfo.data.length === 33) {
+      console.log(
+        `  xpool_daily: already initialized (${xpoolDaily.toBase58()})`
+      );
+    } else {
+      const maxTranche = xpoolInfo.data.readBigUInt64LE(76);
+      const dailyCap = maxTranche * 50n;
+      console.log(
+        `  xpool_daily: MISSING (${xpoolDaily.toBase58()}); desired daily_tranche_cap=${dailyCap}`
+      );
+      if (!apply) {
+        console.log(
+          "  (read-only run — pass --apply to initialize xpool_daily)"
+        );
+        process.exit(1);
+      }
+      const dailySig = await (
+        program as never as {
+          methods: {
+            initializeXpoolDailyWindow: (cap: unknown) => {
+              accounts: (a: unknown) => { rpc: () => Promise<string> };
+            };
+          };
+        }
+      ).methods
+        .initializeXpoolDailyWindow(new BN(dailyCap.toString()))
+        .accounts({
+          pool: xpool,
+          dailyWindow: xpoolDaily,
+          globalConfig,
+          authority: authority.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc();
+      const verifyDaily = await connection.getAccountInfo(xpoolDaily);
+      if (!verifyDaily || verifyDaily.data.length !== 33) {
+        throw new Error(
+          "initialize_xpool_daily_window did not create 33-byte PDA"
+        );
+      }
+      console.log(
+        `  initialized xpool_daily cap=${dailyCap} (${dailySig.slice(0, 16)}…)`
+      );
+    }
+  }
 }
 
 main().catch((e) => {

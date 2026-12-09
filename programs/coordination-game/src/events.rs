@@ -191,3 +191,8 @@ pub struct StakeConfigured {
     pub new_lamports: u64,
     pub authority: Pubkey,
 }
+
+#[event]
+pub struct XPoolDailyCapUpdated {
+    pub daily_tranche_cap: u64,
+}

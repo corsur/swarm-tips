@@ -370,8 +370,8 @@ contract CrossChainGameHalmos is Test {
         );
     }
 
-    /// @notice Symbolic proof across EVERY timestamp `t` in the post-window
-    ///         cross-leg mirror range `(claimWindowEnd, timeoutOpensAt]`:
+    /// @notice Symbolic proof across EVERY timestamp `t` in the post-step-1
+    ///         cross-leg mirror range `(matchDeadline + 2*CLAIM_WINDOW, timeoutOpensAt]`:
     ///         a local `WinAll` claim ALWAYS reverts (`DeadlinePassed`), while a
     ///         local `LoseAll` mirror claim SUCCEEDS, sets `lateMirrorClaim`,
     ///         and preserves full ETH solvency when settled.
@@ -385,11 +385,13 @@ contract CrossChainGameHalmos is Test {
         );
         game.lockTranche(preCert, preSignedLockSig);
 
-        (,,,,,,,,,,,, uint64 windowEnd,,,, uint64 timeoutOpensAt) = game.matches(MATCH_ID);
-        uint256 maxOffset = uint256(timeoutOpensAt) - uint256(windowEnd);
+        (,,,,,,,,,,,, uint64 settleOpen,,,, uint64 timeoutOpensAt) = game.matches(MATCH_ID);
+        uint256 step1Deadline = uint256(MATCH_DEADLINE) + 2 * uint256(CLAIM_WINDOW);
+        uint256 maxOffset = uint256(timeoutOpensAt) - step1Deadline;
         vm.assume(skewOffset >= 1 && uint256(skewOffset) <= maxOffset);
 
-        vm.warp(uint256(windowEnd) + uint256(skewOffset));
+        uint256 targetTs = step1Deadline + uint256(skewOffset);
+        vm.warp(targetTs);
         if (tryLocalWin) {
             (bool ok,) = address(game)
                 .call(
@@ -406,6 +408,7 @@ contract CrossChainGameHalmos is Test {
             game.openClaim(preCert, preCpLocalLose, preLiveSigs, preCpLocalLoseSigs);
             assert(game.lateMirrorClaim(MATCH_ID));
             (,,,,,,,,,,,, uint64 newEnd,,,,) = game.matches(MATCH_ID);
+            assert(newEnd == settleOpen);
             vm.warp(uint256(newEnd) + 1);
             game.settleClaim(MATCH_ID);
             assert(game.poolLocked() == 0);
@@ -472,7 +475,7 @@ contract CrossChainGameHalmosFuzzBridge is CrossChainGameHalmos {
     }
 
     function testFuzz_check_lateMirrorSkewWindowEnforcesLoseAllOnly(uint32 skewOffset, bool tryLocalWin) public {
-        skewOffset = uint32(bound(skewOffset, 1, 6 * CLAIM_WINDOW + 2 * SKEW));
+        skewOffset = uint32(bound(skewOffset, 1, 5 * CLAIM_WINDOW + 2 * SKEW));
         check_lateMirrorSkewWindowEnforcesLoseAllOnly(skewOffset, tryLocalWin);
     }
 }

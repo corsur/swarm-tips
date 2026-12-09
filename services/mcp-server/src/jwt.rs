@@ -504,7 +504,10 @@ mod tests {
             &format!("eip155:8453:{EVM_MIXED}"),
             &format!("eip155:8453:{EVM_LOWER}")
         ));
-        assert!(wallets_match(&format!("eip155:8453:{EVM_MIXED}"), EVM_LOWER));
+        assert!(wallets_match(
+            &format!("eip155:8453:{EVM_MIXED}"),
+            EVM_LOWER
+        ));
         assert!(wallets_match(EVM_MIXED, &format!("eip155:1:{EVM_LOWER}")));
         assert!(!wallets_match(EVM_LOWER, SOL_WALLET));
         assert!(wallets_match(SOL_WALLET, SOL_WALLET));

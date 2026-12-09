@@ -58,6 +58,7 @@ describe("coordination-game cross-chain (xchain)", () => {
   let globalConfigPda: PublicKey;
   let tournamentPda: PublicKey;
   let poolPda: PublicKey;
+  let dailyWindowPda: PublicKey;
 
   const pda = (seeds: (Buffer | Uint8Array)[]) =>
     PublicKey.findProgramAddressSync(seeds, program.programId)[0];
@@ -95,6 +96,7 @@ describe("coordination-game cross-chain (xchain)", () => {
     globalConfigPda = pda([Buffer.from("global_config")]);
     tournamentPda = pda([Buffer.from("tournament"), u64le(7777)]);
     poolPda = pda([Buffer.from("xpool")]);
+    dailyWindowPda = pda([Buffer.from("xpool_daily")]);
 
     // Idempotent setup (these may already exist from coordination-game.ts).
     await ensure(
@@ -213,6 +215,17 @@ describe("coordination-game cross-chain (xchain)", () => {
       .rpc();
 
     await program.methods
+      .initializeXpoolDailyWindow(TRANCHE.muln(100))
+      .accountsPartial({
+        pool: poolPda,
+        dailyWindow: dailyWindowPda,
+        globalConfig: globalConfigPda,
+        authority: operator.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+
+    await program.methods
       .xpoolDeposit(TRANCHE.muln(4))
       .accountsPartial({
         pool: poolPda,
@@ -303,6 +316,7 @@ describe("coordination-game cross-chain (xchain)", () => {
       .accountsPartial({
         xmatch: xmatchPda,
         pool: poolPda,
+        dailyWindow: dailyWindowPda,
         cranker: provider.wallet.publicKey,
       })
       .rpc();

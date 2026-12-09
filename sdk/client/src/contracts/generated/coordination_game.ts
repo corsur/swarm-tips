@@ -1614,6 +1614,102 @@ export type CoordinationGame = {
       ]
     },
     {
+      "name": "initializeXpoolDailyWindow",
+      "discriminator": [
+        56,
+        113,
+        184,
+        121,
+        106,
+        150,
+        255,
+        15
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "dailyWindow",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  100,
+                  97,
+                  105,
+                  108,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "globalConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "dailyTrancheCap",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "joinGame",
       "discriminator": [
         107,
@@ -2026,6 +2122,30 @@ export type CoordinationGame = {
                   111,
                   111,
                   108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "dailyWindow",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  100,
+                  97,
+                  105,
+                  108,
+                  121
                 ]
               }
             ]
@@ -3097,6 +3217,72 @@ export type CoordinationGame = {
       ]
     },
     {
+      "name": "setXpoolDailyCap",
+      "discriminator": [
+        139,
+        52,
+        90,
+        13,
+        101,
+        154,
+        146,
+        249
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "dailyWindow",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  100,
+                  97,
+                  105,
+                  108,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "operator",
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "dailyTrancheCap",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "settleXclaim",
       "discriminator": [
         217,
@@ -4057,6 +4243,19 @@ export type CoordinationGame = {
         90,
         182
       ]
+    },
+    {
+      "name": "xPoolDailyWindow",
+      "discriminator": [
+        227,
+        118,
+        80,
+        139,
+        187,
+        63,
+        166,
+        27
+      ]
     }
   ],
   "events": [
@@ -4370,6 +4569,19 @@ export type CoordinationGame = {
         150,
         152,
         100
+      ]
+    },
+    {
+      "name": "xPoolDailyCapUpdated",
+      "discriminator": [
+        126,
+        157,
+        16,
+        50,
+        20,
+        87,
+        191,
+        182
       ]
     },
     {
@@ -6224,6 +6436,58 @@ export type CoordinationGame = {
           {
             "name": "skewMarginSecs",
             "type": "u32"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "xPoolDailyCapUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "dailyTrancheCap",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "xPoolDailyWindow",
+      "docs": [
+        "Companion PDA tracking the rolling 24-hour aggregate tranche-lock outflow cap",
+        "for `XPayoutPool` (Solana parity with EVM `CrossChainGame.dailyTrancheCapWei`, M6).",
+        "Stored as a sibling PDA so existing `XPayoutPool` accounts need zero migration.",
+        "",
+        "Seeds: `[\"xpool_daily\"]`"
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "dailyTrancheCap",
+            "docs": [
+              "Maximum aggregate lamports lockable per rolling 24h window (`>= pool.max_tranche_lamports`)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "windowStart",
+            "docs": [
+              "Unix start timestamp of the current rolling 24h window."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "lockedInWindow",
+            "docs": [
+              "Cumulative tranche lamports locked since `window_start`."
+            ],
+            "type": "u64"
           },
           {
             "name": "bump",

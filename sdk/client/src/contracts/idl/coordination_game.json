@@ -1608,6 +1608,102 @@
       ]
     },
     {
+      "name": "initialize_xpool_daily_window",
+      "discriminator": [
+        56,
+        113,
+        184,
+        121,
+        106,
+        150,
+        255,
+        15
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "daily_window",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  100,
+                  97,
+                  105,
+                  108,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "global_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "daily_tranche_cap",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "join_game",
       "discriminator": [
         107,
@@ -2020,6 +2116,30 @@
                   111,
                   111,
                   108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "daily_window",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  100,
+                  97,
+                  105,
+                  108,
+                  121
                 ]
               }
             ]
@@ -3091,6 +3211,72 @@
       ]
     },
     {
+      "name": "set_xpool_daily_cap",
+      "discriminator": [
+        139,
+        52,
+        90,
+        13,
+        101,
+        154,
+        146,
+        249
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "daily_window",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  100,
+                  97,
+                  105,
+                  108,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "operator",
+          "signer": true
+        }
+      ],
+      "args": [
+        {
+          "name": "daily_tranche_cap",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "settle_xclaim",
       "discriminator": [
         217,
@@ -4051,6 +4237,19 @@
         90,
         182
       ]
+    },
+    {
+      "name": "XPoolDailyWindow",
+      "discriminator": [
+        227,
+        118,
+        80,
+        139,
+        187,
+        63,
+        166,
+        27
+      ]
     }
   ],
   "events": [
@@ -4364,6 +4563,19 @@
         150,
         152,
         100
+      ]
+    },
+    {
+      "name": "XPoolDailyCapUpdated",
+      "discriminator": [
+        126,
+        157,
+        16,
+        50,
+        20,
+        87,
+        191,
+        182
       ]
     },
     {
@@ -6218,6 +6430,58 @@
           {
             "name": "skew_margin_secs",
             "type": "u32"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "XPoolDailyCapUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "daily_tranche_cap",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "XPoolDailyWindow",
+      "docs": [
+        "Companion PDA tracking the rolling 24-hour aggregate tranche-lock outflow cap",
+        "for `XPayoutPool` (Solana parity with EVM `CrossChainGame.dailyTrancheCapWei`, M6).",
+        "Stored as a sibling PDA so existing `XPayoutPool` accounts need zero migration.",
+        "",
+        "Seeds: `[\"xpool_daily\"]`"
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "daily_tranche_cap",
+            "docs": [
+              "Maximum aggregate lamports lockable per rolling 24h window (`>= pool.max_tranche_lamports`)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "window_start",
+            "docs": [
+              "Unix start timestamp of the current rolling 24h window."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "locked_in_window",
+            "docs": [
+              "Cumulative tranche lamports locked since `window_start`."
+            ],
+            "type": "u64"
           },
           {
             "name": "bump",

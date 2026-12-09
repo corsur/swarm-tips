@@ -139,6 +139,7 @@ export interface XchainCtx {
   globalConfigPda: PublicKey;
   tournamentPda: PublicKey;
   poolPda: PublicKey;
+  dailyWindowPda: PublicKey;
   tournamentId: BN;
   stake: BN;
   tranche: BN;
@@ -169,6 +170,7 @@ export async function setupXchain(
     u64le(BigInt(p.tournamentId.toString())),
   ]);
   const poolPda = rt.pda([Buffer.from("xpool")]);
+  const dailyWindowPda = rt.pda([Buffer.from("xpool_daily")]);
 
   await rt.program.methods
     .initialize()
@@ -213,6 +215,16 @@ export async function setupXchain(
     })
     .rpc();
   await rt.program.methods
+    .initializeXpoolDailyWindow(p.tranche.muln(100))
+    .accountsPartial({
+      pool: poolPda,
+      dailyWindow: dailyWindowPda,
+      globalConfig: globalConfigPda,
+      authority,
+      systemProgram: SystemProgram.programId,
+    })
+    .rpc();
+  await rt.program.methods
     .xpoolDeposit(p.tranche.muln(8))
     .accountsPartial({
       pool: poolPda,
@@ -227,6 +239,7 @@ export async function setupXchain(
     globalConfigPda,
     tournamentPda,
     poolPda,
+    dailyWindowPda,
     tournamentId: p.tournamentId,
     stake: p.stake,
     tranche: p.tranche,
@@ -320,6 +333,7 @@ export async function lockMatch(
     .accountsPartial({
       xmatch: xmatchPda,
       pool: ctx.poolPda,
+      dailyWindow: ctx.dailyWindowPda,
       cranker: rt.payer,
     })
     .rpc();
@@ -332,7 +346,8 @@ export async function lockMatch(
     liveSigs,
     xmatchPda,
     playerProfilePda,
-    windowEnd: Number(matchDeadline) + ctx.claimWindow,
+    windowEnd:
+      Number(matchDeadline) + MAX_CLAIM_WINDOW_MULTIPLIER * ctx.claimWindow,
   };
 }
 

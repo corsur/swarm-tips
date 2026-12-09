@@ -30,10 +30,15 @@ pub const EQUIVOCATION_FINAL_STEP: u8 = u8::MAX;
 /// Sentinel value for an unrevealed guess (`GUESS_UNREVEALED`).
 pub const GUESS_UNREVEALED: u8 = 255;
 
-/// Worst-case number of `claim_window_secs` intervals a contested leg can span:
-/// 1 initial window (`match_deadline + W`) + 1 `open_xclaim` (step 0)
-/// + 4 `supersede_xclaim` steps (`1..=TERMINAL_STEP_COUNT`)
-/// + 1 `submit_equivocation_proof` = 7.
+/// Fixed global dispute-close multiplier (in multiples of `claim_window_secs`
+/// after `match_deadline`): step `k ∈ 0..=4` closes at `D + (k + 1) * W`;
+/// late-mirror `LoseAll` supersedes and counter-equivocation proofs close at
+/// `D + 6 * W`.
+pub const DISPUTE_CLOSE_WINDOW_MULTIPLIER: u32 = 6;
+/// Fixed global settlement-open multiplier (in multiples of `claim_window_secs`
+/// after `match_deadline`): un-equivocated `settle_xclaim` opens strictly after
+/// `D + 7 * W`, separated from `D + 6 * W` by a full `W > 2 * skew_margin_secs`
+/// so neither leg can ever settle while the opposite leg still accepts mutations.
 pub const MAX_CLAIM_WINDOW_MULTIPLIER: u32 = 7;
 
 /// Standard rolling 24-hour window (seconds) for aggregate daily tranche caps.
@@ -666,7 +671,46 @@ pub fn route_xleg_prize_for_tournament(
     }
 }
 
-/// Computes `match_deadline + claim_window_secs`, bounded by `max_claim_window_secs`.
+/// Computes the fixed global step deadline `match_deadline + (step_count + 1) * claim_window_secs`
+/// for `step_count ∈ 0..=TERMINAL_STEP_COUNT` (identical on both chains; guarantees every
+/// higher step or equivocation proof a full `>= claim_window_secs` response window without
+/// any local-timestamp drift across chains).
+pub fn step_claim_deadline(
+    match_deadline: i64,
+    claim_window_secs: u32,
+    step_count: u8,
+) -> Result<i64, XChainCoreError> {
+    if step_count > TERMINAL_STEP_COUNT {
+        return Err(XChainCoreError::BadOutcome);
+    }
+    let mult = (step_count as i64)
+        .checked_add(1)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let span = mult
+        .checked_mul(claim_window_secs as i64)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    match_deadline
+        .checked_add(span)
+        .ok_or(XChainCoreError::ArithmeticOverflow)
+}
+
+/// Computes the fixed global dispute-close deadline `match_deadline + 6 * claim_window_secs`,
+/// after which neither leg may accept `supersede_xclaim` or `submit_equivocation_proof`.
+pub fn dispute_close_deadline(
+    match_deadline: i64,
+    claim_window_secs: u32,
+) -> Result<i64, XChainCoreError> {
+    let span = (DISPUTE_CLOSE_WINDOW_MULTIPLIER as i64)
+        .checked_mul(claim_window_secs as i64)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    match_deadline
+        .checked_add(span)
+        .ok_or(XChainCoreError::ArithmeticOverflow)
+}
+
+/// Computes the fixed global settlement-open boundary `match_deadline + 7 * claim_window_secs`,
+/// bounded by `max_claim_window_secs`. Identical on both chains and never extended by local
+/// `block.timestamp`, preventing cross-chain claim-window desync under relay latency.
 pub fn claim_window_end(
     match_deadline: i64,
     claim_window_secs: u32,
@@ -675,8 +719,11 @@ pub fn claim_window_end(
     if claim_window_secs > max_claim_window_secs {
         return Err(XChainCoreError::BadConfig);
     }
+    let span = (MAX_CLAIM_WINDOW_MULTIPLIER as i64)
+        .checked_mul(claim_window_secs as i64)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
     match_deadline
-        .checked_add(claim_window_secs as i64)
+        .checked_add(span)
         .ok_or(XChainCoreError::ArithmeticOverflow)
 }
 
@@ -709,20 +756,6 @@ pub fn compute_refund_timeout_opens_at(
     } else {
         Ok(snapshotted_opens_at)
     }
-}
-
-/// Guarantees a full `m.claim_window_secs` response window from `now` whenever
-/// a claim is opened, superseded, or updated by counterparty equivocation (P0-01).
-pub fn maybe_extend_claim_window(m: CoreXMatch, now: i64) -> Result<CoreXMatch, XChainCoreError> {
-    let extended_end = now
-        .checked_add(m.claim_window_secs as i64)
-        .ok_or(XChainCoreError::ArithmeticOverflow)?;
-    let mut next = m;
-    if extended_end > next.claim_window_end {
-        next.flags = set_claim_extended_flag(next.flags);
-        next.claim_window_end = extended_end;
-    }
-    Ok(next)
 }
 
 // ---------------------------------------------------------------------------
@@ -799,17 +832,21 @@ pub fn validate_open_claim_step(step_count: u8) -> Result<(), XChainCoreError> {
     Ok(())
 }
 
-/// Validates `open_xclaim` status and timing window, returning `is_late_mirror`.
+/// Validates `open_xclaim` status and fixed global step window
+/// (`match_deadline + (step_count + 1) * claim_window_secs`), returning `is_late_mirror`.
 pub fn validate_open_xclaim_window(
     m: CoreXMatch,
     pool: CoreXPool,
+    step_count: u8,
     now: i64,
 ) -> Result<bool, XChainCoreError> {
     let is_locked = matches!(m.status, XMatchStatusCore::Locked);
     if !is_locked || m.local_equivocated {
         return Err(XChainCoreError::InvalidStatus);
     }
-    let is_late_mirror = now > m.claim_window_end;
+    validate_open_claim_step(step_count)?;
+    let step_end = step_claim_deadline(m.match_deadline, m.claim_window_secs, step_count)?;
+    let is_late_mirror = now > step_end;
     if is_late_mirror {
         let opens_at = compute_refund_timeout_opens_at(
             m.match_deadline,
@@ -824,12 +861,14 @@ pub fn validate_open_xclaim_window(
     Ok(is_late_mirror)
 }
 
-/// Validates `supersede_xclaim` status and claim window deadline.
+/// Validates `supersede_xclaim` status and fixed global dispute-close deadline
+/// (`match_deadline + 6 * claim_window_secs`).
 pub fn validate_supersede_window(m: CoreXMatch, now: i64) -> Result<(), XChainCoreError> {
     if !matches!(m.status, XMatchStatusCore::Claiming) {
         return Err(XChainCoreError::InvalidStatus);
     }
-    if now > m.claim_window_end {
+    let dispute_end = dispute_close_deadline(m.match_deadline, m.claim_window_secs)?;
+    if now > dispute_end {
         return Err(XChainCoreError::DeadlinePassed);
     }
     Ok(())
@@ -984,7 +1023,7 @@ pub fn plan_daily_tranche_rollover(
 
 /// Transitions `Funded -> Locked`, moving `tranche_lamports` from `pool.free_lamports`
 /// to `pool.locked_lamports`, enforcing `max_tranche_lamports`, pool solvency, optional
-/// rolling daily tranche cap/window rollover, and `claim_window_secs <= max_claim_window_secs`.
+/// rolling daily tranche cap/window rollover, and `2 * skew_margin_secs < claim_window_secs <= max_claim_window_secs`.
 pub fn plan_lock_tranche(
     m: CoreXMatch,
     pool: CoreXPool,
@@ -1001,6 +1040,13 @@ pub fn plan_lock_tranche(
     }
     if tranche_lamports > pool.free_lamports {
         return Err(XChainCoreError::PoolInsufficient);
+    }
+    let min_window = pool
+        .skew_margin_secs
+        .checked_mul(2)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    if claim_window_secs <= min_window {
+        return Err(XChainCoreError::BadConfig);
     }
     let next_daily_window = match daily_window {
         Some(w) => Some(plan_daily_tranche_rollover(w, tranche_lamports, now)?),
@@ -1043,15 +1089,15 @@ pub fn plan_lock_tranche(
 }
 
 /// Transitions `Locked -> Claiming` on a verified co-signed checkpoint, enforcing
-/// normal vs. late-mirror window rules, step bounds, and full response-window extension.
+/// fixed global step-indexed windows (`D + (step_count + 1) * W`) and late-mirror
+/// `LoseAll`-only rules without mutating `claim_window_end` (`D + 7 * W`).
 pub fn plan_open_xclaim(
     m: CoreXMatch,
     pool: CoreXPool,
     cp: CoreCheckpoint,
     now: i64,
 ) -> Result<CoreXMatch, XChainCoreError> {
-    let is_late_mirror = validate_open_xclaim_window(m, pool, now)?;
-    validate_open_claim_step(cp.step_count)?;
+    let is_late_mirror = validate_open_xclaim_window(m, pool, cp.step_count, now)?;
     let claimed_outcome = derive_claim_outcome(
         cp.step_count,
         cp.p1_guess,
@@ -1066,16 +1112,19 @@ pub fn plan_open_xclaim(
         }
         next.flags = set_late_mirror_claim_flag(next.flags);
     }
-    let mut extended = maybe_extend_claim_window(next, now)?;
-    extended.status = XMatchStatusCore::Claiming;
-    extended.best_step_count = cp.step_count;
-    extended.best_outcome_kind = outcome_to_u8(claimed_outcome);
-    Ok(extended)
+    next.status = XMatchStatusCore::Claiming;
+    next.best_step_count = cp.step_count;
+    next.best_outcome_kind = outcome_to_u8(claimed_outcome);
+    Ok(next)
 }
 
 /// Advances an active `Claiming` match with a strictly higher verified checkpoint step
-/// (`best_step_count < step_count <= TERMINAL_STEP_COUNT`), extending the claim window
-/// and applying late-mirror `WinAll` capping when applicable.
+/// (`best_step_count < step_count <= TERMINAL_STEP_COUNT`) within fixed global deadlines:
+/// - Any non-`LoseAll` outcome (`WinAll`, `KeepStake`, `BothForfeit`, `BothWrong`) MUST
+///   land at `now <= step_claim_deadline(D, W, cp.step_count)` (`D + (k + 1) * W`).
+/// - Strict local `LoseAll` (mirroring an opposite-leg `WinAll`) is accepted up to
+///   `dispute_close_deadline(D, W)` (`D + 6 * W`), guaranteeing `>= W - S` watchtower
+///   mirroring margin before `settle_xclaim` opens at `D + 7 * W`.
 pub fn plan_supersede_xclaim(
     m: CoreXMatch,
     cp: CoreCheckpoint,
@@ -1083,7 +1132,8 @@ pub fn plan_supersede_xclaim(
 ) -> Result<CoreXMatch, XChainCoreError> {
     validate_supersede_window(m, now)?;
     validate_supersede_step(m, cp.step_count)?;
-    let mut next = maybe_extend_claim_window(m, now)?;
+    let mut next = m;
+    let local_is_p1 = flag_is_p1(next.flags);
     let raw_outcome = derive_claim_outcome(
         cp.step_count,
         cp.p1_guess,
@@ -1094,16 +1144,24 @@ pub fn plan_supersede_xclaim(
     let capped = cap_late_mirror_outcome(
         flag_is_late_mirror_claim(next.flags),
         raw_outcome,
-        flag_is_p1(next.flags),
+        local_is_p1,
     );
+    if !is_xleg_lose_all(capped, local_is_p1) {
+        let step_end =
+            step_claim_deadline(next.match_deadline, next.claim_window_secs, cp.step_count)?;
+        if now > step_end {
+            return Err(XChainCoreError::DeadlinePassed);
+        }
+    }
     next.best_step_count = cp.step_count;
     next.best_outcome_kind = outcome_to_u8(capped);
     Ok(next)
 }
 
-/// Records a proven counterparty equivocation (`Locked | Claiming -> Claiming`, at most once),
-/// extends the claim window, sets the order-independent slashing outcome (respecting
-/// late-mirror capping), and finalizes `best_step_count = u8::MAX`.
+/// Records a proven counterparty equivocation (`Locked | Claiming -> Claiming`, at most once)
+/// up to `dispute_close_deadline(D, W)` (`D + 6 * W`), preserving a full `W - S > S`
+/// watchtower window to submit `prove_local_equivocation` on the opposite leg before
+/// `settle_xclaim` opens at `D + 7 * W`.
 pub fn plan_counter_equivocation(
     m: CoreXMatch,
     step_a: u8,
@@ -1114,13 +1172,14 @@ pub fn plan_counter_equivocation(
     if !can_submit_counter_equivocation(m) {
         return Err(XChainCoreError::InvalidStatus);
     }
-    if now > m.claim_window_end {
+    let dispute_end = dispute_close_deadline(m.match_deadline, m.claim_window_secs)?;
+    if now > dispute_end {
         return Err(XChainCoreError::DeadlinePassed);
     }
     if step_a != step_b || !digests_distinct {
         return Err(XChainCoreError::BadOutcome);
     }
-    let mut next = maybe_extend_claim_window(m, now)?;
+    let mut next = m;
     next.counter_equivocated = true;
     next.status = XMatchStatusCore::Claiming;
     let local_is_p1 = flag_is_p1(next.flags);
@@ -1800,14 +1859,16 @@ mod tests {
     #[test]
     fn open_supersede_equivocation_and_worst_case_no_race_with_refund_timeout() {
         let (leg_a, pool) = locked_match_and_pool(true);
-        // match_deadline = 2000, claim_window_secs = 3600 -> initial claim_window_end = 5600.
-        assert_eq!(leg_a.claim_window_end, 5_600);
+        // match_deadline = 2000, claim_window_secs = 3600 -> fixed global claim_window_end = 2000 + 7*3600 = 27200.
+        assert_eq!(leg_a.claim_window_end, 2_000 + 7 * 3_600);
+        assert_eq!(step_claim_deadline(2_000, 3_600, 0).unwrap(), 5_600);
+        assert_eq!(step_claim_deadline(2_000, 3_600, 4).unwrap(), 20_000);
+        assert_eq!(dispute_close_deadline(2_000, 3_600).unwrap(), 23_600);
 
-        // 1) open_xclaim(step 0) right at boundary t = 5600 -> extends to 5600 + 3600 = 9200.
+        // 1) open_xclaim(step 0) right at step-0 deadline t = 5600 -> keeps fixed global claim_window_end = 27200.
         let mut cur = plan_open_xclaim(leg_a, pool, cp(0, 255, 255, 255, 255), 5_600).unwrap();
         assert_eq!(cur.status, XMatchStatusCore::Claiming);
-        assert_eq!(cur.claim_window_end, 9_200);
-        assert!(flag_claim_extended(cur.flags));
+        assert_eq!(cur.claim_window_end, 27_200);
         assert!(!flag_is_late_mirror_claim(cur.flags));
         assert_eq!(cur.best_step_count, 0);
         assert_eq!(
@@ -1815,7 +1876,7 @@ mod tests {
             outcome_to_u8(XOutcomeCore::TimeoutBothForfeit)
         );
 
-        // Cannot settle_xclaim before window closes.
+        // Cannot settle_xclaim before fixed global claim_window_end closes.
         assert_eq!(
             plan_settle_xclaim(
                 cur,
@@ -1831,7 +1892,8 @@ mod tests {
             Err(XChainCoreError::DeadlineNotReached)
         );
 
-        // 2..5) supersede steps 1..=4 right at each boundary -> reaches 2000 + 6*3600 = 23600.
+        // 2..5) supersede steps 1..=4 right at each fixed step deadline (9200, 12800, 16400, 20000).
+        // Each step strictly guarantees a full W = 3600s response window after the previous step (P0-01).
         let steps = [
             cp(1, 255, 255, 1, 255),
             cp(2, 255, 255, 1, 255),
@@ -1839,29 +1901,36 @@ mod tests {
             cp(4, 1, 0, 1, 1),
         ];
         for c in steps {
+            let step_end =
+                step_claim_deadline(cur.match_deadline, cur.claim_window_secs, c.step_count)
+                    .unwrap();
             // Non-increasing step fails.
             assert_eq!(
-                plan_supersede_xclaim(
-                    cur,
-                    cp(cur.best_step_count, 1, 0, 1, 1),
-                    cur.claim_window_end
-                ),
+                plan_supersede_xclaim(cur, cp(cur.best_step_count, 1, 0, 1, 1), step_end),
                 Err(XChainCoreError::BadOutcome)
             );
-            cur = plan_supersede_xclaim(cur, c, cur.claim_window_end).unwrap();
+            cur = plan_supersede_xclaim(cur, c, step_end).unwrap();
+            assert_eq!(cur.claim_window_end, 27_200);
         }
         assert_eq!(cur.best_step_count, 4);
         assert_eq!(
             cur.best_outcome_kind,
             outcome_to_u8(XOutcomeCore::HeteroP1Wins)
         );
-        assert_eq!(cur.claim_window_end, 2_000 + 6 * 3_600);
+        assert_eq!(cur.claim_window_end, 2_000 + 7 * 3_600);
 
         // Un-equivocated Claiming can still settle via terminal cert.
         assert!(can_settle_xmatch(cur));
 
-        // 6) Counterparty equivocation right at boundary -> reaches 2000 + 7*3600 = 27200.
-        let after_eq = plan_counter_equivocation(cur, 2, 2, true, cur.claim_window_end).unwrap();
+        // 6) Counterparty equivocation right at dispute_close = 23600 succeeds (full W = 3600s after step 4,
+        // and leaves a full W = 3600s > 2*skew before settle opens at 27200).
+        let dispute_end =
+            dispute_close_deadline(cur.match_deadline, cur.claim_window_secs).unwrap();
+        assert_eq!(
+            plan_counter_equivocation(cur, 2, 2, true, dispute_end + 1),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        let after_eq = plan_counter_equivocation(cur, 2, 2, true, dispute_end).unwrap();
         assert!(after_eq.counter_equivocated);
         assert_eq!(after_eq.best_step_count, EQUIVOCATION_FINAL_STEP);
         assert_eq!(
@@ -1872,15 +1941,15 @@ mod tests {
         assert!(!can_settle_xmatch(after_eq));
         // Repeated counter-equivocation or further supersede rejected.
         assert_eq!(
-            plan_counter_equivocation(after_eq, 2, 2, true, after_eq.claim_window_end),
+            plan_counter_equivocation(after_eq, 2, 2, true, dispute_end),
             Err(XChainCoreError::InvalidStatus)
         );
         assert_eq!(
-            plan_supersede_xclaim(after_eq, cp(4, 1, 0, 1, 1), after_eq.claim_window_end),
+            plan_supersede_xclaim(after_eq, cp(4, 1, 0, 1, 1), dispute_end),
             Err(XChainCoreError::BadOutcome)
         );
 
-        // Untouched Locked Leg B's timeout refund opens strictly AFTER Leg A's worst-case + 2*skew.
+        // Untouched Locked Leg B's timeout refund opens strictly AFTER Leg A's settlement + 2*skew.
         let opens_at = compute_refund_timeout_opens_at(
             leg_a.match_deadline,
             pool.max_claim_window_secs,
@@ -1890,7 +1959,7 @@ mod tests {
         .unwrap();
         assert_eq!(opens_at, (after_eq.claim_window_end as i128) + 2 * 900);
 
-        // Settle claim succeeds strictly after claim_window_end.
+        // Settle claim succeeds strictly after fixed global claim_window_end = 27200.
         let settled = plan_settle_xclaim(
             after_eq,
             pool,
@@ -1911,36 +1980,41 @@ mod tests {
 
     #[test]
     fn late_mirror_claim_restricts_open_to_lose_all_and_caps_supersede_and_equivocation() {
-        let (m, pool) = locked_match_and_pool(true); // local is P1, claim_window_end = 5600
-        let late_ts = 5_601;
+        let (m, pool) = locked_match_and_pool(true); // local is P1; step 0 ends 5600, step 1 ends 9200
+        let late_step1_ts = 9_201;
 
-        // WinAll or BothForfeit cannot open a late-mirror claim.
+        // WinAll (step 1) or BothForfeit (step 0) cannot open past their fixed step deadline.
         assert_eq!(
-            plan_open_xclaim(m, pool, cp(1, 255, 255, 1, 255), late_ts),
+            plan_open_xclaim(m, pool, cp(1, 255, 255, 1, 255), late_step1_ts),
             Err(XChainCoreError::DeadlinePassed)
         );
         assert_eq!(
-            plan_open_xclaim(m, pool, cp(0, 255, 255, 255, 255), late_ts),
+            plan_open_xclaim(m, pool, cp(0, 255, 255, 255, 255), 5_601),
             Err(XChainCoreError::DeadlinePassed)
         );
 
-        // LoseAll (TimeoutP2Wins when local is P1) opens a late-mirror claim.
-        let opened = plan_open_xclaim(m, pool, cp(1, 255, 255, 2, 255), late_ts).unwrap();
+        // LoseAll (TimeoutP2Wins when local is P1) opens a late-mirror claim past step-1 deadline.
+        let opened = plan_open_xclaim(m, pool, cp(1, 255, 255, 2, 255), late_step1_ts).unwrap();
         assert!(flag_is_late_mirror_claim(opened.flags));
         assert_eq!(
             opened.best_outcome_kind,
             outcome_to_u8(XOutcomeCore::TimeoutP2Wins)
         );
 
-        // Superseding with a terminal WinAll (HeteroP1Wins) is capped to HomogBothCorrect (0 float drawn).
-        let sup = plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), late_ts + 10).unwrap();
+        // Superseding with a terminal WinAll (HeteroP1Wins, step 4 deadline = 20000) within step 4's
+        // global window is capped to HomogBothCorrect (0 float drawn), and rejected strictly after 20000!
+        let sup = plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), late_step1_ts + 10).unwrap();
         assert_eq!(
             sup.best_outcome_kind,
             outcome_to_u8(XOutcomeCore::HomogBothCorrect)
         );
+        assert_eq!(
+            plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), 20_001),
+            Err(XChainCoreError::DeadlinePassed)
+        );
 
-        // Counter-equivocation on a late-mirror claim is ALSO capped to HomogBothCorrect.
-        let eq = plan_counter_equivocation(opened, 1, 1, true, late_ts + 10).unwrap();
+        // Counter-equivocation on a late-mirror claim is ALSO capped to HomogBothCorrect (and bounded by 23600).
+        let eq = plan_counter_equivocation(opened, 1, 1, true, late_step1_ts + 10).unwrap();
         assert_eq!(
             eq.best_outcome_kind,
             outcome_to_u8(XOutcomeCore::HomogBothCorrect)
@@ -1957,6 +2031,85 @@ mod tests {
         assert_eq!(
             plan_open_xclaim(m, pool, cp(1, 255, 255, 2, 255), (opens_at as i64) + 1),
             Err(XChainCoreError::DeadlinePassed)
+        );
+    }
+
+    #[test]
+    fn colluding_non_equivocating_step_escalation_cannot_desync_legs_or_drain_float() {
+        // Reproduces private security report: colluding P1 (Leg 1) and P2 (Leg 2) hold
+        // valid non-equivocating cp1 (step=1 -> TimeoutP1Wins) and cp3 (step=3 -> TimeoutP2Wins).
+        // Under any cross-chain relay latency delta > 0, BOTH legs share the identical immutable
+        // settlement boundary D + 7*W = 27200 and step-3 non-LoseAll close D + 4*W = 16400.
+        let (leg1, pool1) = locked_match_and_pool(true); // P1
+        let (leg2, pool2) = locked_match_and_pool(false); // P2
+        assert_eq!(leg1.claim_window_end, leg2.claim_window_end);
+        assert_eq!(leg1.claim_window_end, 27_200);
+
+        let cp1 = cp(1, 255, 255, 1, 255); // TimeoutP1Wins: WinAll on Leg 1, LoseAll on Leg 2
+        let cp3 = cp(3, 255, 0, 1, 255); // TimeoutP2Wins: LoseAll on Leg 1, WinAll on Leg 2
+
+        // Attack trace A (normal window + relay latency delta = 5s):
+        // Leg 1 opens cp1 at t1 = 5600; watchtower mirrors cp1 to Leg 2 at t2 = 5605.
+        let l1_open = plan_open_xclaim(leg1, pool1, cp1, 5_600).unwrap();
+        let l2_open = plan_open_xclaim(leg2, pool2, cp1, 5_605).unwrap();
+        assert_eq!(l1_open.claim_window_end, 27_200);
+        assert_eq!(l2_open.claim_window_end, 27_200);
+
+        // Even at t = 16401 (after step-3 window), Leg 1 STILL cannot settle before 27200,
+        // and Leg 2 REJECTS withheld cp3 (WinAll) after step-3 deadline 16400.
+        assert_eq!(
+            plan_settle_xclaim(
+                l1_open,
+                pool1,
+                16_401,
+                5_000,
+                false,
+                600_000_000,
+                RENT_FLOOR,
+                60_000_000,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::DeadlineNotReached)
+        );
+        assert_eq!(
+            plan_supersede_xclaim(l2_open, cp3, 16_401),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+
+        // If colluders instead file cp3 on Leg 2 at the very last second of step 3 (t = 16400),
+        // watchtower has a full 2*W - S margin (until dispute_close = 23600) to mirror cp3 (LoseAll)
+        // onto Leg 1 BEFORE Leg 1 can settle at 27200!
+        let l2_sup = plan_supersede_xclaim(l2_open, cp3, 16_400).unwrap();
+        assert_eq!(
+            l2_sup.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutP2Wins)
+        );
+        let l1_mirrored = plan_supersede_xclaim(l1_open, cp3, 16_400 + 900 + 60).unwrap();
+        assert_eq!(
+            l1_mirrored.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutP2Wins) // LoseAll on Leg 1 -> pool reimbursed!
+        );
+
+        // Attack trace B (late_mirror on Leg 2 at t2 = 9205 > step-1 deadline 9200):
+        // Withheld cp3 (capped WinAll -> KeepStake) is REJECTED past step-3 deadline 16400
+        // (and past Leg 1 settlement 27200), preventing the LoseAll -> KeepStake float drain!
+        let l2_late = plan_open_xclaim(leg2, pool2, cp1, 9_205).unwrap();
+        assert!(flag_is_late_mirror_claim(l2_late.flags));
+        assert_eq!(
+            plan_supersede_xclaim(l2_late, cp3, 16_401),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        assert_eq!(
+            plan_supersede_xclaim(l2_late, cp3, 27_201),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+
+        // Also verify lock_tranche rejects claim_window_secs <= 2 * skew_margin_secs (W > 2*S invariant).
+        let funded = funded_match(true);
+        let pool_fresh = sample_pool(); // skew = 900 -> 2*skew = 1800
+        assert_eq!(
+            plan_lock_tranche(funded, pool_fresh, None, 40_000_000, 1_800, 900),
+            Err(XChainCoreError::BadConfig)
         );
     }
 

@@ -13,11 +13,13 @@ use crate::cert::{
 use crate::errors::CoordinationError;
 use crate::events::{
     XClaimOpened, XClaimSuperseded, XEquivocationProven, XLocalEquivocationProven, XMatchCreated,
-    XMatchRefunded, XMatchSettled, XPoolDeposited, XPoolWithdrawn, XTrancheLocked,
+    XMatchRefunded, XMatchSettled, XPoolDailyCapUpdated, XPoolDeposited, XPoolWithdrawn,
+    XTrancheLocked,
 };
 use crate::instructions::utils::transfer_lamports;
 use crate::state::{
     GlobalConfig, PlayerProfile, Tournament, XChainMatch, XChainStatus, XPayoutPool,
+    XPoolDailyWindow,
 };
 use anchor_lang::prelude::*;
 
@@ -125,6 +127,34 @@ pub fn xpool_withdraw(ctx: Context<XPoolWithdraw>, amount: u64) -> Result<()> {
     ctx.accounts.pool.apply_core(next_pool);
     transfer_lamports(&pool_ai, &ctx.accounts.operator.to_account_info(), amount)?;
     emit!(XPoolWithdrawn { amount });
+    Ok(())
+}
+
+pub fn initialize_xpool_daily_window(
+    ctx: Context<InitializeXPoolDailyWindow>,
+    daily_tranche_cap: u64,
+) -> Result<()> {
+    require!(
+        daily_tranche_cap >= ctx.accounts.pool.max_tranche_lamports,
+        CoordinationError::XBadConfig
+    );
+    let now = Clock::get()?.unix_timestamp;
+    let dw = &mut ctx.accounts.daily_window;
+    dw.daily_tranche_cap = daily_tranche_cap;
+    dw.window_start = now;
+    dw.locked_in_window = 0;
+    dw.bump = ctx.bumps.daily_window;
+    emit!(XPoolDailyCapUpdated { daily_tranche_cap });
+    Ok(())
+}
+
+pub fn set_xpool_daily_cap(ctx: Context<SetXPoolDailyCap>, daily_tranche_cap: u64) -> Result<()> {
+    require!(
+        daily_tranche_cap >= ctx.accounts.pool.max_tranche_lamports,
+        CoordinationError::XBadConfig
+    );
+    ctx.accounts.daily_window.daily_tranche_cap = daily_tranche_cap;
+    emit!(XPoolDailyCapUpdated { daily_tranche_cap });
     Ok(())
 }
 
@@ -263,7 +293,7 @@ pub fn lock_xtranche(
     let plan = xchain_core::plan_lock_tranche(
         ctx.accounts.xmatch.to_core(),
         ctx.accounts.pool.to_core(),
-        None,
+        Some(ctx.accounts.daily_window.to_core()),
         tranche_lamports,
         cert.claim_window_secs,
         now,
@@ -272,6 +302,9 @@ pub fn lock_xtranche(
     let live_digest = cert.digest();
 
     ctx.accounts.pool.apply_core(plan.pool);
+    if let Some(next_daily_window) = plan.daily_window {
+        ctx.accounts.daily_window.apply_core(next_daily_window);
+    }
     let m = &mut ctx.accounts.xmatch;
     m.apply_core(plan.xmatch);
     m.match_live_digest = live_digest;
@@ -426,21 +459,8 @@ pub(crate) fn can_submit_counter_equivocation(m: &XChainMatch) -> bool {
     xchain_core::can_submit_counter_equivocation(m.to_core())
 }
 
-/// Guarantees a full `m.claim_window_secs` response window from `now` whenever
-/// a claim is opened, superseded, or updated by counterparty equivocation
-/// (P0-01). Infinite extension griefing is structurally impossible because
-/// `step_count` strictly increases in `0..=TERMINAL_STEP_COUNT` (at most 5
-/// distinct steps) and `submit_equivocation_proof` executes at most once.
-#[cfg(test)]
-pub(crate) fn maybe_extend_claim_window(m: &mut XChainMatch, now: i64) -> Result<()> {
-    let next =
-        xchain_core::maybe_extend_claim_window(m.to_core(), now).map_err(map_xchain_core_err)?;
-    m.apply_core(next);
-    Ok(())
-}
-
 /// Caps a `WinAll` outcome to `HomogBothCorrect` (`KeepStake`) when a match
-/// entered `Claiming` via the post-`claim_window_end` cross-leg mirror window.
+/// entered `Claiming` via the post-step-window cross-leg mirror window.
 /// This guarantees a late-mirrored leg can never draw from operator float while
 /// still letting an honest player recover 100% of their stake if challenged
 /// with a stale losing checkpoint.
@@ -471,6 +491,7 @@ pub fn open_xclaim(
     xchain_core::validate_open_xclaim_window(
         ctx.accounts.xmatch.to_core(),
         ctx.accounts.pool.to_core(),
+        cp.step_count,
         now,
     )
     .map_err(map_xchain_core_err)?;
@@ -544,8 +565,8 @@ pub fn supersede_xclaim(
 
 /// Two distinct checkpoints at the same step signed by the counterparty session
 /// key = counterparty equivocation. Executable at most once per match
-/// (`!m.counter_equivocated`) and guarantees a full `claim_window_secs`
-/// response window from `now`.
+/// (`!m.counter_equivocated`) up to the fixed global dispute-close deadline
+/// (`match_deadline + 6 * claim_window_secs`).
 pub fn submit_equivocation_proof(
     ctx: Context<SubmitEquivocation>,
     cert: MatchLiveCertArg,
@@ -566,15 +587,15 @@ pub fn submit_equivocation_proof(
         CoordinationError::XCertMismatch
     );
     // Unconditionally bind `cert` to the operator-signed digest snapshotted at
-    // `lock_xtranche` and use the snapshotted `claim_window_end` (NEW-CRIT-01).
+    // `lock_xtranche` and enforce the fixed global dispute-close deadline
+    // (`match_deadline + 6 * claim_window_secs`, NEW-CRIT-01).
     require!(
         m.match_live_digest == live_digest,
         CoordinationError::XCertMismatch
     );
-    require!(
-        now <= m.claim_window_end,
-        CoordinationError::XDeadlinePassed
-    );
+    let dispute_end = xchain_core::dispute_close_deadline(m.match_deadline, m.claim_window_secs)
+        .map_err(map_xchain_core_err)?;
+    require!(now <= dispute_end, CoordinationError::XDeadlinePassed);
     require!(
         cp_a.match_live_digest == live_digest && cp_b.match_live_digest == live_digest,
         CoordinationError::XCertMismatch
@@ -1012,6 +1033,42 @@ pub struct XPoolWithdraw<'info> {
 }
 
 #[derive(Accounts)]
+pub struct InitializeXPoolDailyWindow<'info> {
+    #[account(seeds = [b"xpool"], bump = pool.bump)]
+    pub pool: Account<'info, XPayoutPool>,
+    #[account(
+        init,
+        payer = authority,
+        space = XPoolDailyWindow::SPACE,
+        seeds = [b"xpool_daily"],
+        bump,
+    )]
+    pub daily_window: Account<'info, XPoolDailyWindow>,
+    #[account(
+        seeds = [b"global_config"],
+        bump = global_config.bump,
+        constraint = global_config.authority == authority.key() @ CoordinationError::XBadConfig,
+    )]
+    pub global_config: Account<'info, GlobalConfig>,
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SetXPoolDailyCap<'info> {
+    #[account(
+        seeds = [b"xpool"],
+        bump = pool.bump,
+        constraint = pool.operator == operator.key() @ CoordinationError::XBadConfig,
+    )]
+    pub pool: Account<'info, XPayoutPool>,
+    #[account(mut, seeds = [b"xpool_daily"], bump = daily_window.bump)]
+    pub daily_window: Account<'info, XPoolDailyWindow>,
+    pub operator: Signer<'info>,
+}
+
+#[derive(Accounts)]
 #[instruction(match_id: [u8; 32])]
 pub struct CreateXMatch<'info> {
     #[account(
@@ -1046,6 +1103,12 @@ pub struct LockXTranche<'info> {
         bump = pool.bump,
     )]
     pub pool: Account<'info, XPayoutPool>,
+    #[account(
+        mut,
+        seeds = [b"xpool_daily"],
+        bump = daily_window.bump,
+    )]
+    pub daily_window: Account<'info, XPoolDailyWindow>,
     /// Permissionless fee payer — authorization is the operator signature on the
     /// cert, not this account. The caller pays the tx fee (gas external).
     pub cranker: Signer<'info>,
@@ -1234,13 +1297,13 @@ pub struct CloseXMatch<'info> {
 mod chain_tag_tests {
     use super::{
         can_settle_xmatch_in_status, can_submit_counter_equivocation,
-        compute_refund_timeout_opens_at, equivocation_outcome, maybe_extend_claim_window,
-        route_xleg_prize_for_tournament, solana_chain_tag, validate_open_claim_step,
-        validate_supersede_step, MAX_CLAIM_WINDOW_MULTIPLIER, XKIND_TIMEOUT_BOTH_FORFEIT,
-        XKIND_TIMEOUT_P1_WINS, XKIND_TIMEOUT_P2_WINS,
+        compute_refund_timeout_opens_at, equivocation_outcome, route_xleg_prize_for_tournament,
+        solana_chain_tag, validate_open_claim_step, validate_supersede_step,
+        MAX_CLAIM_WINDOW_MULTIPLIER, XKIND_TIMEOUT_BOTH_FORFEIT, XKIND_TIMEOUT_P1_WINS,
+        XKIND_TIMEOUT_P2_WINS,
     };
     use crate::cert::{keccak256, TERMINAL_STEP_COUNT};
-    use crate::state::{XChainMatch, XChainStatus};
+    use crate::state::{XChainMatch, XChainStatus, XPoolDailyWindow};
     use anchor_lang::prelude::Pubkey;
 
     // The two cluster CAIP-2 strings (must mirror crates/chain-registry).
@@ -1260,7 +1323,8 @@ mod chain_tag_tests {
             fund_deadline: 1_000,
             match_deadline: 2_000,
             locked_at: 1_500,
-            claim_window_end: 5_600,
+            // Fixed global settlement-open boundary: D + 7*W = 2_000 + 7*3_600 = 27_200.
+            claim_window_end: 27_200,
             claim_window_secs: 3_600,
             match_live_digest: [0x44; 32],
             best_step_count: 1,
@@ -1288,31 +1352,30 @@ mod chain_tag_tests {
     }
 
     #[test]
-    fn claim_window_guarantees_full_response_window_on_late_open_and_after_burned_extension() {
-        let mut m = dummy_xmatch();
-        assert!(!m.claim_extended());
+    fn fixed_global_step_schedule_guarantees_full_response_window_without_leg_desync() {
+        let m = dummy_xmatch();
+        let d = m.match_deadline;
+        let w = m.claim_window_secs;
 
-        // (a) Filing open_xclaim right at t == claim_window_end (5600) MUST extend
-        // claim_window_end by a full claim_window_secs (to 5600 + 3600 = 9200),
-        // eliminating the 0-second challenge window (P0-01).
-        maybe_extend_claim_window(&mut m, 5_600).unwrap();
-        assert_eq!(m.claim_window_end, 9_200);
-        assert!(m.claim_extended());
-        assert!(m.is_p1());
-
-        // (b) Burning a +1s extension on cp1 (at t=5601 -> 9201), then calling
-        // supersede_xclaim(cp3) or submit_equivocation_proof right at t == 9201
-        // MUST STILL grant a full claim_window_secs response window (9201 + 3600 = 12801).
-        maybe_extend_claim_window(&mut m, 5_601).unwrap();
-        assert_eq!(m.claim_window_end, 9_201);
-        maybe_extend_claim_window(&mut m, 9_201).unwrap();
-        assert_eq!(m.claim_window_end, 12_801);
-
-        // Earlier timestamp before match_deadline does not shrink claim_window_end.
-        let mut early = dummy_xmatch();
-        maybe_extend_claim_window(&mut early, 1_500).unwrap();
-        assert_eq!(early.claim_window_end, 5_600);
-        assert!(!early.claim_extended());
+        // Every step k in 0..=4 closes at D + (k+1)*W, guaranteeing a full W
+        // response window for any higher step k' > k or equivocation at D + 6*W.
+        for step in 0..=TERMINAL_STEP_COUNT {
+            let expected =
+                d.saturating_add(i64::from(step.saturating_add(1)).saturating_mul(i64::from(w)));
+            assert_eq!(
+                xchain_core::step_claim_deadline(d, w, step).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            xchain_core::dispute_close_deadline(d, w).unwrap(),
+            d.saturating_add(6i64.saturating_mul(i64::from(w)))
+        );
+        assert_eq!(
+            xchain_core::claim_window_end(d, w, w).unwrap(),
+            d.saturating_add(7i64.saturating_mul(i64::from(w)))
+        );
+        assert_eq!(XPoolDailyWindow::SPACE, 33);
     }
 
     #[test]
@@ -1406,64 +1469,34 @@ mod chain_tag_tests {
     }
 
     #[test]
-    fn worst_case_extended_claim_chain_never_races_locked_leg_refund_timeout() {
-        // Leg A starts at match_deadline = 2_000, claim_window_secs = max_claim_window_secs = 3_600,
-        // initial claim_window_end = 2_000 + 3_600 = 5_600.
-        let mut leg_a = dummy_xmatch();
-        leg_a.status = XChainStatus::Locked;
-        leg_a.best_step_count = 0;
+    fn fixed_claim_window_never_races_locked_leg_refund_timeout() {
+        let leg_a = dummy_xmatch();
         let max_claim_window_secs = leg_a.claim_window_secs;
         let skew_margin_secs: u32 = 900;
 
-        // Worst-case legal extension sequence on Leg A:
-        // 1) open_xclaim(step 0) at t == claim_window_end (2_000 + 1*W -> 2_000 + 2*W)
-        validate_open_claim_step(0).unwrap();
-        let t_open = leg_a.claim_window_end;
-        maybe_extend_claim_window(&mut leg_a, t_open).unwrap();
-        leg_a.status = XChainStatus::Claiming;
-        leg_a.best_step_count = 0;
+        let expected_settle_open = i128::from(leg_a.match_deadline).saturating_add(
+            i128::from(MAX_CLAIM_WINDOW_MULTIPLIER)
+                .saturating_mul(i128::from(max_claim_window_secs)),
+        );
+        assert_eq!(i128::from(leg_a.claim_window_end), expected_settle_open);
 
-        // 2..5) supersede_xclaim(step 1..=4), each right at the boundary -> 2_000 + 6*W
-        for step in 1..=TERMINAL_STEP_COUNT {
-            validate_supersede_step(&leg_a, step).unwrap();
-            let t_sup = leg_a.claim_window_end;
-            maybe_extend_claim_window(&mut leg_a, t_sup).unwrap();
-            leg_a.best_step_count = step;
-        }
-
-        // 6) submit_equivocation_proof right at the boundary -> 2_000 + 7*W
-        assert!(can_submit_counter_equivocation(&leg_a));
-        let t_eq = leg_a.claim_window_end;
-        maybe_extend_claim_window(&mut leg_a, t_eq).unwrap();
-        leg_a.counter_equivocated = true;
-        leg_a.best_step_count = u8::MAX;
-
-        // No further supersedes or counter-equivocation proofs are possible.
-        assert!(validate_supersede_step(&leg_a, TERMINAL_STEP_COUNT).is_err());
-        assert!(!can_submit_counter_equivocation(&leg_a));
-
-        let expected_worst_case_end = i128::from(leg_a.match_deadline)
-            + i128::from(MAX_CLAIM_WINDOW_MULTIPLIER) * i128::from(max_claim_window_secs);
-        assert_eq!(i128::from(leg_a.claim_window_end), expected_worst_case_end);
-
-        // Untouched Locked Leg B has initial claim_window_end = match_deadline + W,
-        // yet its refund_xmatch_timeout backstop opens strictly AFTER Leg A's worst-case
-        // claim_window_end + 2 * skew (SF1).
-        let leg_b_initial_end = leg_a.match_deadline + i64::from(max_claim_window_secs);
+        // Untouched Locked Leg B has the identical fixed global claim_window_end = D + 7*W,
+        // and its refund_xmatch_timeout backstop opens strictly AFTER D + 7*max_W + 2*S (SF1).
         let leg_b_timeout_opens_at = compute_refund_timeout_opens_at(
             leg_a.match_deadline,
             max_claim_window_secs,
             skew_margin_secs,
-            leg_b_initial_end,
+            leg_a.claim_window_end,
         )
         .unwrap();
         assert_eq!(
             leg_b_timeout_opens_at,
-            expected_worst_case_end + 2 * i128::from(skew_margin_secs)
+            expected_settle_open.saturating_add(2i128.saturating_mul(i128::from(skew_margin_secs)))
         );
         assert!(
             leg_b_timeout_opens_at
-                >= i128::from(leg_a.claim_window_end) + 2 * i128::from(skew_margin_secs)
+                >= i128::from(leg_a.claim_window_end)
+                    .saturating_add(2i128.saturating_mul(i128::from(skew_margin_secs)))
         );
     }
 

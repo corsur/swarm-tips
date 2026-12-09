@@ -202,9 +202,10 @@ pub const EXTRACT_TARGETS: &[ExtractTarget] = &[
             "xchain_core::check_quote_freshness",
             "xchain_core::compute_xleg_payoff",
             "xchain_core::route_xleg_prize_for_tournament",
+            "xchain_core::step_claim_deadline",
+            "xchain_core::dispute_close_deadline",
             "xchain_core::claim_window_end",
             "xchain_core::compute_refund_timeout_opens_at",
-            "xchain_core::maybe_extend_claim_window",
             "xchain_core::can_lock_xtranche",
             "xchain_core::can_settle_xmatch",
             "xchain_core::can_close_xmatch",
@@ -1182,7 +1183,7 @@ end protocol_math
         assert_eq!(all[1].start_from.len(), 5);
         assert_eq!(all[2].start_from.len(), 36);
         assert_eq!(all[3].start_from.len(), 9);
-        assert_eq!(all[4].start_from.len(), 47);
+        assert_eq!(all[4].start_from.len(), 48);
 
         let expected = [
             (

@@ -447,6 +447,23 @@ impl GameTxBuilder {
         self.build_unsigned(&[ix]).await
     }
 
+    /// Build the unsigned `initialize_xpool_daily_window` transaction — one-time setup
+    /// of the rolling 24h aggregate tranche cap PDA (`["xpool_daily"]`).
+    pub async fn build_initialize_xpool_daily_window(
+        &self,
+        daily_tranche_cap: u64,
+    ) -> Result<UnsignedTx> {
+        let ix = instructions::build_initialize_xpool_daily_window(daily_tranche_cap, &self.player);
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build the unsigned `set_xpool_daily_cap` transaction — operator-signed update
+    /// of the rolling 24h aggregate tranche cap.
+    pub async fn build_set_xpool_daily_cap(&self, daily_tranche_cap: u64) -> Result<UnsignedTx> {
+        let ix = instructions::build_set_xpool_daily_cap(daily_tranche_cap, &self.player);
+        self.build_unsigned(&[ix]).await
+    }
+
     /// Build the unsigned permissionless `lock_xtranche` transaction — binds the
     /// cert's leg-A tranche from the pool to a funded match, transitioning it to
     /// `Locked` (the precondition for settle). Authorization is `operator_sig`

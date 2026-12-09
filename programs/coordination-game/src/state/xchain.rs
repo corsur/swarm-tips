@@ -231,6 +231,45 @@ impl XPayoutPool {
     }
 }
 
+/// Companion PDA tracking the rolling 24-hour aggregate tranche-lock outflow cap
+/// for `XPayoutPool` (Solana parity with EVM `CrossChainGame.dailyTrancheCapWei`, M6).
+/// Stored as a sibling PDA so existing `XPayoutPool` accounts need zero migration.
+///
+/// Seeds: `["xpool_daily"]`
+#[account]
+pub struct XPoolDailyWindow {
+    /// Maximum aggregate lamports lockable per rolling 24h window (`>= pool.max_tranche_lamports`).
+    pub daily_tranche_cap: u64,
+    /// Unix start timestamp of the current rolling 24h window.
+    pub window_start: i64,
+    /// Cumulative tranche lamports locked since `window_start`.
+    pub locked_in_window: u64,
+    pub bump: u8,
+}
+
+impl XPoolDailyWindow {
+    pub const SPACE: usize = 8  // discriminator
+        + 8 // daily_tranche_cap
+        + 8 // window_start
+        + 8 // locked_in_window
+        + 1; // bump
+
+    pub(crate) fn to_core(&self) -> xchain_core::DailyTrancheWindow {
+        xchain_core::DailyTrancheWindow {
+            daily_tranche_cap: self.daily_tranche_cap,
+            window_start: self.window_start,
+            locked_in_window: self.locked_in_window,
+            window_secs: xchain_core::TRANCHE_WINDOW_SECS,
+        }
+    }
+
+    pub(crate) fn apply_core(&mut self, core: xchain_core::DailyTrancheWindow) {
+        self.daily_tranche_cap = core.daily_tranche_cap;
+        self.window_start = core.window_start;
+        self.locked_in_window = core.locked_in_window;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +301,7 @@ mod tests {
     fn xmatch_space_is_211_and_claim_extended_preserves_p1_bit() {
         assert_eq!(XChainMatch::SPACE, 211);
         assert_eq!(XPayoutPool::SPACE, 93);
+        assert_eq!(XPoolDailyWindow::SPACE, 33);
         let mut m = XChainMatch {
             match_id: [0; 32],
             tournament_id: 1,

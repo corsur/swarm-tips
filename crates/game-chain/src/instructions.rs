@@ -10,9 +10,9 @@ use coordination::{
     cert::{CheckpointArg, MatchLiveCertArg, MatchLiveCertNoA, OutcomeCertArg},
     instruction::{
         CloseXmatch, CommitGuess, CreateGame, CreateXmatch, DepositStake, InitializeXpool,
-        JoinGame, LockXtranche, OpenXclaim, ProveLocalEquivocation, RefundPending,
-        RefundXmatchNocert, RefundXmatchTimeout, RevealGuess, SettleXclaim, SettleXmatch,
-        SubmitEquivocationProof, SupersedeXclaim, XpoolDeposit,
+        InitializeXpoolDailyWindow, JoinGame, LockXtranche, OpenXclaim, ProveLocalEquivocation,
+        RefundPending, RefundXmatchNocert, RefundXmatchTimeout, RevealGuess, SetXpoolDailyCap,
+        SettleXclaim, SettleXmatch, SubmitEquivocationProof, SupersedeXclaim, XpoolDeposit,
     },
     instructions::xchain::CreateXMatchArgs,
     ID as PROGRAM_ID,
@@ -174,13 +174,55 @@ pub fn build_xpool_deposit(amount: u64, funder: &Pubkey) -> Instruction {
     }
 }
 
+/// Build the `initialize_xpool_daily_window` instruction — one-time setup of
+/// the sibling rolling-24h aggregate tranche cap PDA (`["xpool_daily"]`).
+/// Account order mirrors `InitializeXPoolDailyWindow<'info>` exactly.
+pub fn build_initialize_xpool_daily_window(
+    daily_tranche_cap: u64,
+    authority: &Pubkey,
+) -> Instruction {
+    let (xpool_pda, _) = pda::xpool_pda();
+    let (xpool_daily_pda, _) = pda::xpool_daily_pda();
+    let (global_config_pda, _) = pda::global_config_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(xpool_pda, false),
+            AccountMeta::new(xpool_daily_pda, false),
+            AccountMeta::new_readonly(global_config_pda, false),
+            AccountMeta::new(*authority, true), // signer + payer
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: InitializeXpoolDailyWindow { daily_tranche_cap }.data(),
+    }
+}
+
+/// Build the `set_xpool_daily_cap` instruction — operator-signed update of the
+/// rolling-24h aggregate tranche cap (`>= pool.max_tranche_lamports`).
+/// Account order mirrors `SetXPoolDailyCap<'info>` exactly.
+pub fn build_set_xpool_daily_cap(daily_tranche_cap: u64, operator: &Pubkey) -> Instruction {
+    let (xpool_pda, _) = pda::xpool_pda();
+    let (xpool_daily_pda, _) = pda::xpool_daily_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(xpool_pda, false),
+            AccountMeta::new(xpool_daily_pda, false),
+            AccountMeta::new_readonly(*operator, true),
+        ],
+        data: SetXpoolDailyCap { daily_tranche_cap }.data(),
+    }
+}
+
 /// Build the permissionless `lock_xtranche` instruction — moves the cert's
 /// leg-A tranche from the pool's free balance into the locked balance and binds
 /// it to the funded match, transitioning it to `Locked` (the precondition for
-/// settle). Authorization is the operator's match-live signature over the cert
-/// (the same sig relayed at pairing — no new operator action); `cranker` is a
-/// permissionless fee payer (gas external). Account mut-flags mirror
-/// `LockXTranche<'info>` exactly.
+/// settle) while enforcing the rolling 24h `xpool_daily` cap. Authorization is
+/// the operator's match-live signature over the cert (the same sig relayed at
+/// pairing — no new operator action); `cranker` is a permissionless fee payer
+/// (gas external). Account mut-flags mirror `LockXTranche<'info>` exactly.
 pub fn build_lock_xtranche(
     cert: MatchLiveCertArg,
     operator_sig: [u8; 65],
@@ -188,12 +230,14 @@ pub fn build_lock_xtranche(
 ) -> Instruction {
     let (xmatch_pda, _) = pda::xmatch_pda(&cert.match_id);
     let (xpool_pda, _) = pda::xpool_pda();
+    let (xpool_daily_pda, _) = pda::xpool_daily_pda();
 
     Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
             AccountMeta::new(xmatch_pda, false),
             AccountMeta::new(xpool_pda, false),
+            AccountMeta::new(xpool_daily_pda, false),
             AccountMeta::new(*cranker, true), // permissionless fee payer
         ],
         data: LockXtranche { cert, operator_sig }.data(),
@@ -975,6 +1019,44 @@ mod tests {
     }
 
     #[test]
+    fn build_initialize_xpool_daily_window_has_correct_accounts_and_mut_flags() {
+        let authority = Keypair::new();
+        let ix = build_initialize_xpool_daily_window(5_000_000_000, &authority.pubkey());
+
+        assert_eq!(ix.program_id, PROGRAM_ID);
+        assert_eq!(ix.accounts.len(), 5);
+        let (xpool_pda, _) = pda::xpool_pda();
+        let (xpool_daily_pda, _) = pda::xpool_daily_pda();
+        let (global_config_pda, _) = pda::global_config_pda();
+        assert_eq!(ix.accounts[0].pubkey, xpool_pda);
+        assert!(!ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, xpool_daily_pda);
+        assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, global_config_pda);
+        assert!(!ix.accounts[2].is_writable && !ix.accounts[2].is_signer);
+        assert_eq!(ix.accounts[3].pubkey, authority.pubkey());
+        assert!(ix.accounts[3].is_signer && ix.accounts[3].is_writable);
+        assert!(!ix.accounts[4].is_writable);
+    }
+
+    #[test]
+    fn build_set_xpool_daily_cap_has_correct_accounts_and_mut_flags() {
+        let operator = Keypair::new();
+        let ix = build_set_xpool_daily_cap(10_000_000_000, &operator.pubkey());
+
+        assert_eq!(ix.program_id, PROGRAM_ID);
+        assert_eq!(ix.accounts.len(), 3);
+        let (xpool_pda, _) = pda::xpool_pda();
+        let (xpool_daily_pda, _) = pda::xpool_daily_pda();
+        assert_eq!(ix.accounts[0].pubkey, xpool_pda);
+        assert!(!ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, xpool_daily_pda);
+        assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, operator.pubkey());
+        assert!(ix.accounts[2].is_signer && !ix.accounts[2].is_writable);
+    }
+
+    #[test]
     fn build_lock_xtranche_has_correct_accounts_and_mut_flags() {
         let cranker = Keypair::new();
         let cert = full_cert();
@@ -982,20 +1064,23 @@ mod tests {
         let ix = build_lock_xtranche(cert, [0u8; 65], &cranker.pubkey());
 
         assert_eq!(ix.program_id, PROGRAM_ID);
-        // 3 accounts: xmatch, pool, cranker (permissionless fee payer).
-        assert_eq!(ix.accounts.len(), 3, "lock_xtranche must have 3 accounts");
+        // 4 accounts: xmatch, pool, daily_window, cranker (permissionless fee payer).
+        assert_eq!(ix.accounts.len(), 4, "lock_xtranche must have 4 accounts");
         let (xmatch_pda, _) = pda::xmatch_pda(&match_id);
         let (xpool_pda, _) = pda::xpool_pda();
+        let (xpool_daily_pda, _) = pda::xpool_daily_pda();
         assert_eq!(ix.accounts[0].pubkey, xmatch_pda);
         assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
         assert_eq!(ix.accounts[1].pubkey, xpool_pda);
         assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, xpool_daily_pda);
+        assert!(ix.accounts[2].is_writable && !ix.accounts[2].is_signer);
         // Cranker is a permissionless writable signer (fee payer), NOT the operator.
         assert!(
-            ix.accounts[2].is_signer && ix.accounts[2].is_writable,
+            ix.accounts[3].is_signer && ix.accounts[3].is_writable,
             "cranker is a writable signer (fee payer)"
         );
-        assert_eq!(ix.accounts[2].pubkey, cranker.pubkey());
+        assert_eq!(ix.accounts[3].pubkey, cranker.pubkey());
     }
 
     fn full_cert() -> MatchLiveCertArg {

@@ -3452,7 +3452,8 @@ mod tests {
 
     #[test]
     fn agent_state_rent_constant_matches_solana_rent_default() {
-        let exact = solana_sdk::rent::Rent::default().minimum_balance(shillbot::state::AgentState::SPACE);
+        let exact =
+            solana_sdk::rent::Rent::default().minimum_balance(shillbot::state::AgentState::SPACE);
         assert_eq!(AGENT_STATE_RENT_LAMPORTS, exact);
         assert!(AGENT_STATE_RENT_LAMPORTS <= MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS);
     }
@@ -3545,9 +3546,7 @@ mod tests {
 
         // 4. Sponsor-paid recoupment finalize_task + route_and_recoup passes.
         let fin_tx = transaction(
-            finalize_and_recoup_sponsored_instructions(
-                task, agent, client, treasury, adv, sponsor,
-            ),
+            finalize_and_recoup_sponsored_instructions(task, agent, client, treasury, adv, sponsor),
             &sponsor,
         );
         let fin_req = ValidationRequest {

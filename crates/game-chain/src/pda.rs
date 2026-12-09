@@ -66,6 +66,12 @@ pub fn xpool_pda() -> (Pubkey, u8) {
     Pubkey::find_program_address(&[b"xpool"], &PROGRAM_ID)
 }
 
+/// Derive the cross-chain payout pool rolling 24h daily tranche window PDA.
+/// Seeds: `["xpool_daily"]`.
+pub fn xpool_daily_pda() -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[b"xpool_daily"], &PROGRAM_ID)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

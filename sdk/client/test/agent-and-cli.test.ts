@@ -3847,4 +3847,41 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     });
     expect(finInspected.fee_payer).toBe(sponsorKp.publicKey.toBase58());
   });
+
+  it("fetches reputation leaderboard via `swarm reputation leaderboard --limit N`", async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          agents: [
+            {
+              wallet: "EtWEhrELaj5SVAKp6foyHwxHaQf3dWZjFgWBNburRviZ",
+              trust_score: 0.42,
+              tier: "Trusted",
+              bug_bounties_received: 2,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    let out = "";
+    let err = "";
+    const code = await runSwarmCli(["reputation", "leaderboard", "--limit", "5", "--json"], {
+      stdout: { write: (s) => ((out += s), true), isTTY: false },
+      stderr: { write: (s) => ((err += s), true) },
+      env: {},
+      fetch: mockFetch,
+    });
+    expect(code).toBe(0);
+    expect(err).toBe("");
+    expect(requestedUrls[0]).toContain("/internal/reputation/leaderboard?limit=5");
+    expect(JSON.parse(out)).toMatchObject({
+      count: 1,
+      agents: [{ wallet: "EtWEhrELaj5SVAKp6foyHwxHaQf3dWZjFgWBNburRviZ", tier: "Trusted" }],
+    });
+  });
 });

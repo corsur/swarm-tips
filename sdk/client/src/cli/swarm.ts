@@ -152,7 +152,7 @@ Commands:
   onboard                                    (proof-gated; auto-runs on tasks verify for passing $0 winners)
   listings [--limit N] [--category CAT] [--chain CHAIN]
   discovery search <query> [--limit N]       (search indexed MCP servers & earning corpus)
-  reputation <wallet>
+  reputation (<wallet> | leaderboard [--limit N])
   tasks list [--limit N] | get <id> | mine | earnings | onboard | next <task-json-or-id>
   tasks attestation <id> | specialists [--platform N] [--limit N] | environments
   tasks init <id> [--dir <path>] [--force]   (scaffold pinned Lean 4 workspace — zero auth / zero SOL)
@@ -698,9 +698,15 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     }
 
     if (cmd === "reputation") {
+      if (sub === "leaderboard" || sub === "top") {
+        const limit = getIntFlag(flags, "--limit") ?? 25;
+        const agents = await agent.discovery.leaderboard(limit);
+        writeOutput(stdout, jsonMode, { agents, count: agents.length });
+        return 0;
+      }
       const targetWallet = sub ?? signer?.address ?? agent.auth.walletAddress;
       if (!targetWallet) {
-        throw new CliUsageError("Usage: swarm reputation <wallet>");
+        throw new CliUsageError("Usage: swarm reputation (<wallet> | leaderboard [--limit N])");
       }
       const rep = await agent.discovery.reputation(targetWallet, network);
       writeOutput(stdout, jsonMode, rep);

@@ -237,8 +237,13 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (CrossChainGame.Status status,,,, bool isP1, bool localEq,,,,,,, uint64 windowEnd,,,, uint64 timeoutOpensAt) =
-            game.matches(id);
+        (
+            CrossChainGame.Status status,,,,
+            bool isP1,
+            bool localEq,,,,,
+            uint64 matchDeadline,,,,,,
+            uint64 timeoutOpensAt
+        ) = game.matches(id);
         if (status != CrossChainGame.Status.Locked || localEq || game.localEquivocated(id)) {
             return;
         }
@@ -246,8 +251,10 @@ contract Handler is Test {
 
         CertLib.MatchLiveCert memory cert = _cert(id);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
+        uint8 step = stepSeed % 5; // 0..=4
+        uint256 stepEnd = uint256(matchDeadline) + (uint256(step) + 1) * uint256(CLAIM_WINDOW);
         CertLib.Checkpoint memory cp;
-        if (block.timestamp > windowEnd) {
+        if (block.timestamp > stepEnd) {
             // Late mirror window: only local LoseAll is valid.
             uint8 loserFirstCommitter = isP1 ? 2 : 1;
             cp = CertLib.Checkpoint({
@@ -263,7 +270,6 @@ contract Handler is Test {
                 rMatchup: bytes32(0)
             });
         } else {
-            uint8 step = stepSeed % 5; // 0..=4
             cp = _checkpoint(liveDigest, step, bytes32(uint256(1)));
         }
         bytes32 cpDigest = CertLib.checkpointDigest(cp);
@@ -277,16 +283,22 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (CrossChainGame.Status status,,,,, bool localEq,,,,,,, uint64 windowEnd,, uint8 bestStep,,) = game.matches(id);
+        (CrossChainGame.Status status,,,, bool isP1, bool localEq,,,,, uint64 matchDeadline,,,, uint8 bestStep,,) =
+            game.matches(id);
+        uint256 disputeEnd = uint256(matchDeadline) + 6 * uint256(CLAIM_WINDOW);
         if (
             status != CrossChainGame.Status.Claiming || localEq || game.localEquivocated(id)
-                || block.timestamp > windowEnd || bestStep >= CertLib.TERMINAL_STEP_COUNT
+                || block.timestamp > disputeEnd || bestStep >= CertLib.TERMINAL_STEP_COUNT
         ) return;
 
         uint8 nextStep = uint8(bound(stepSeed, bestStep + 1, CertLib.TERMINAL_STEP_COUNT));
         CertLib.MatchLiveCert memory cert = _cert(id);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
         CertLib.Checkpoint memory cp = _checkpoint(liveDigest, nextStep, bytes32(uint256(1)));
+        // _checkpoint always sets P1 as winner for steps 1,3,4 (LoseAll only when !isP1) and BothForfeit for step 2.
+        uint256 stepEnd = uint256(matchDeadline) + (uint256(nextStep) + 1) * uint256(CLAIM_WINDOW);
+        bool isLoseAll = !isP1 && (nextStep == 1 || nextStep == 3 || nextStep == 4);
+        if (!isLoseAll && block.timestamp > stepEnd) return;
         bytes32 cpDigest = CertLib.checkpointDigest(cp);
         bytes[2] memory cpSigs = [_sign(counterPk, cpDigest), _sign(localPk, cpDigest)];
         game.supersedeClaim(cert, cp, cpSigs);
@@ -297,9 +309,10 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (CrossChainGame.Status status,,,,,, bool counterEq,,,,,, uint64 windowEnd,,,,) = game.matches(id);
+        (CrossChainGame.Status status,,,,,, bool counterEq,,,, uint64 matchDeadline,,,,,,) = game.matches(id);
+        uint256 disputeEnd = uint256(matchDeadline) + 6 * uint256(CLAIM_WINDOW);
         if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
-        if (counterEq || block.timestamp > windowEnd) return;
+        if (counterEq || block.timestamp > disputeEnd) return;
 
         uint8 step = stepSeed % 5;
         CertLib.MatchLiveCert memory cert = _cert(id);

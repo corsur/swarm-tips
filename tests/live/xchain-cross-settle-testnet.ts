@@ -491,11 +491,16 @@ function ocForAbi(o: OutcomeCert) {
       // ---- lock both tranches (PERMISSIONLESS: the operator's match-live sig
       // authorizes; a non-operator cranker submits + pays the fee) ----
       // Solana: cranker = player, NOT the operator — proves the lock is permissionless.
+      const xpoolDailyPda = PublicKey.findProgramAddressSync(
+        [Buffer.from("xpool_daily")],
+        PROGRAM_ID
+      )[0];
       await m
         .lockXtranche(toCertArg(cert), signSol(operator, liveDigest))
         .accounts({
           xmatch: xmatchPda,
           pool: xpoolPda,
+          dailyWindow: xpoolDailyPda,
           cranker: player.publicKey,
         })
         .signers([player])
