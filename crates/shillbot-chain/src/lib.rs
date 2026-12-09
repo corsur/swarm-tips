@@ -1583,18 +1583,17 @@ pub fn validate(
         }
     }
     if expected.action == Action::Verify {
-        if is_sponsored {
-            if onboarding_ext_pos.is_none()
+        if is_sponsored
+            && (onboarding_ext_pos.is_none()
                 || onboarding_adv_pos.is_none()
                 || preceding_claim_pos.is_none()
                 || preceding_submit_pos.is_none()
                 || payout_routing != 1
-                || !is_attested_verify
-            {
-                return Err(ValidationError::Rejected(
-                    "sponsored verify is only permitted for a complete zero-extraction atomic onboarding M2 bundle".into(),
-                ));
-            }
+                || !is_attested_verify)
+        {
+            return Err(ValidationError::Rejected(
+                "sponsored verify is only permitted for a complete zero-extraction atomic onboarding M2 bundle".into(),
+            ));
         }
         if is_attested_verify {
             if !secp_indices.is_empty() || !switchboard_indices.is_empty() {
@@ -3455,7 +3454,9 @@ mod tests {
         let exact =
             solana_sdk::rent::Rent::default().minimum_balance(shillbot::state::AgentState::SPACE);
         assert_eq!(AGENT_STATE_RENT_LAMPORTS, exact);
-        assert!(AGENT_STATE_RENT_LAMPORTS <= MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS);
+        const {
+            assert!(AGENT_STATE_RENT_LAMPORTS <= MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS);
+        }
     }
 
     #[test]
