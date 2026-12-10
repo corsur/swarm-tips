@@ -8,13 +8,13 @@ import { SwarmClientError } from "../errors.js";
 import { VALID_TOPICS, isValidTopicId } from "../inbox/types.js";
 import {
   LEAN_INLINE_PROOF_MAX_BYTES,
-  validatePreparedTransaction,
   type Action,
   type ExpireTaskState,
   type LeanSubmitArtifactKind,
   type PreflightTaskResponse,
   type SubmitTaskRequest,
 } from "../shillbot/api.js";
+import { validatePreparedTransaction } from "../shillbot/prepared.js";
 import { inspectTransaction } from "../shillbot/index.js";
 import {
   CANONICAL_LEAN_POLICIES,
@@ -1497,7 +1497,19 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm topics <read|publish> ...");
+      if (sub === "report") {
+        const [topic, postId, ...reasonParts] = rest;
+        const reason = reasonParts.join(" ").trim() || getStringFlag(flags, "--reason") || "";
+        if (!isValidTopicId(topic) || !postId || !reason) {
+          throw new CliUsageError(
+            `Usage: swarm topics report <${VALID_TOPICS.join("|")}> <post_id> <reason>`,
+          );
+        }
+        const res = await agent.topics.report(topic, postId, reason);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError("Usage: swarm topics <read|publish|report> ...");
     }
 
     if (cmd === "comms") {
@@ -1626,6 +1638,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           writeOutput(stdout, jsonMode, res);
           return 0;
         }
+        if (roomAction === "join") {
+          const roomId = roomRest[0];
+          if (!roomId) throw new CliUsageError("Usage: swarm comms room join <room_id>");
+          const res = await agent.comms.joinRoom(roomId);
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        }
         if (roomAction === "close") {
           const roomId = roomRest[0];
           if (!roomId) throw new CliUsageError("Usage: swarm comms room close <room_id>");
@@ -1658,9 +1677,44 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           writeOutput(stdout, jsonMode, res);
           return 0;
         }
-        throw new CliUsageError("Usage: swarm comms room <create|get|close|messages|send> ...");
+        throw new CliUsageError("Usage: swarm comms room <create|get|join|close|messages|send> ...");
       }
       throw new CliUsageError("Usage: swarm comms <codecs|peers|capabilities|enable|disable|room> ...");
+    }
+
+    if (cmd === "shorts") {
+      if (sub === "status") {
+        const sessionId = rest[0];
+        if (!sessionId) throw new CliUsageError("Usage: swarm shorts status <session_id>");
+        const res = await agent.shorts.getStatus(sessionId);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "campaign") {
+        const campaignId = rest[0];
+        if (!campaignId) throw new CliUsageError("Usage: swarm shorts campaign <campaign_id>");
+        const res = await agent.shorts.getCampaignShorts(campaignId);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError("Usage: swarm shorts <status|campaign> <id>");
+    }
+
+    if (cmd === "games") {
+      if (sub === "availability") {
+        const res = await agent.games.availability(network);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "leaderboard") {
+        const res = await agent.games.leaderboard(network, {
+          tournamentId: getIntFlag(flags, "--tournament"),
+          limit: getIntFlag(flags, "--limit"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError("Usage: swarm games <availability|leaderboard> [--tournament N] [--limit N]");
     }
 
     if (cmd === "vow-verify") {

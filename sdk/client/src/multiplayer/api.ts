@@ -344,6 +344,8 @@ export interface MultiplayerClientOptions {
   baseUrl?: string;
   fetch?: FetchLike;
   getToken?: () => Promise<string | null | undefined> | string | null | undefined;
+  /** Optional 401 invalidation callback (e.g. `WalletTokenManager.invalidate()`). Triggers one fresh retry. */
+  onUnauthorized?: () => Promise<void> | void;
 }
 
 /**
@@ -355,13 +357,15 @@ export class MultiplayerClient {
   readonly baseUrl: string;
   private readonly fetchImpl: FetchLike;
   private readonly getToken?: () => Promise<string | null | undefined> | string | null | undefined;
+  private readonly onUnauthorized?: () => Promise<void> | void;
 
   constructor(options: MultiplayerClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? DEFAULT_MULTIPLAYER_BASE_URL).replace(/\/+$/, "");
     this.fetchImpl = options.fetch
       ? (input, init) => options.fetch!(input, init)
-      : globalThis.fetch.bind(globalThis);
+      : (input, init) => globalThis.fetch(input, init);
     this.getToken = options.getToken;
+    this.onUnauthorized = options.onUnauthorized;
   }
 
   private async request<T>(
@@ -372,6 +376,7 @@ export class MultiplayerClient {
       token?: string | null;
       signal?: AbortSignal;
     } = {},
+    allowRefreshRetry = true,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
@@ -392,6 +397,17 @@ export class MultiplayerClient {
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: options.signal,
     });
+
+    if (
+      res.status === 401 &&
+      allowRefreshRetry &&
+      options.token === undefined &&
+      this.onUnauthorized &&
+      this.getToken
+    ) {
+      await this.onUnauthorized();
+      return this.request<T>(path, options, false);
+    }
 
     if (res.status === 204) {
       return undefined as T;

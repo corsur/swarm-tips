@@ -790,14 +790,19 @@ async fn list_room_messages_handler(
     let limit = q.limit.unwrap_or(50);
     let wait_ms = q.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
 
-    // Register notify waiter BEFORE the initial read so zero messages arriving
-    // concurrently during the first Firestore query are missed (P0 #14).
+    // Register notify waiter BEFORE the initial read (`enable()` actually
+    // inserts the waiter into Tokio's Notify queue; constructing `notified()`
+    // alone does not!) so zero messages arriving concurrently during the first
+    // Firestore query are missed (P0 #14 / COM-08).
     let notify = if wait_ms > 0 {
         Some(state.comms.hub().room_notify(&room_id))
     } else {
         None
     };
-    let notified = notify.as_ref().map(|n| n.notified());
+    let mut notified = notify.as_ref().map(|n| Box::pin(n.notified()));
+    if let Some(waiter) = notified.as_mut() {
+        waiter.as_mut().enable();
+    }
 
     let (mut messages, mut next_cursor) = match state
         .comms

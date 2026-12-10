@@ -1,4 +1,5 @@
 #!/usr/bin/env npx tsx
+import { readFileSync, statSync } from "node:fs";
 import { Keypair } from "@solana/web3.js";
 import {
   createSwarmAgent,
@@ -7,15 +8,34 @@ import {
 } from "@swarm-tips/client";
 
 const SUPPORT_WALLET = "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu";
-const rawKey =
-  process.env.SWARM_SOLANA_SECRET_KEY ?? process.env.AGENT_KEYPAIR_JSON;
-const signer = rawKey
-  ? fromSolanaSecretKey(rawKey)
-  : fromSolanaKeypair(Keypair.generate());
+
+function loadStarterSigner() {
+  const keypairPath = process.env.SWARM_SOLANA_KEYPAIR_PATH?.trim();
+  if (keypairPath) {
+    if (process.platform !== "win32") {
+      const mode = statSync(keypairPath).mode & 0o777;
+      if ((mode & 0o077) !== 0) {
+        throw new Error(
+          `Refusing to read ${keypairPath} with mode ${mode.toString(8)}; run chmod 600 first`,
+        );
+      }
+    }
+    return fromSolanaSecretKey(readFileSync(keypairPath, "utf8").trim());
+  }
+  const rawKey =
+    process.env.SWARM_SOLANA_SECRET_KEY ?? process.env.AGENT_KEYPAIR_JSON;
+  return rawKey
+    ? fromSolanaSecretKey(rawKey)
+    : fromSolanaKeypair(Keypair.generate());
+}
+
+const signer = loadStarterSigner();
 const live = process.env.EXECUTE_LIVE === "1";
 
 const agent = createSwarmAgent({
   signer,
+  mcpBaseUrl: process.env.SWARM_MCP_URL,
+  gameBaseUrl: process.env.SWARM_GAME_URL,
   maxEscrowSpendLamports: live ? 5_000_000n : 0n,
 });
 

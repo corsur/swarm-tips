@@ -472,9 +472,12 @@ def verify_tx(
 
     is_verify = action in ("verify", "verify_task", "verify_task_attested")
     is_finalize = action in ("finalize", "finalize_task")
+    # P1-15: Switchboard/Secp256k1 companions are devnet-only (`verify_task`),
+    # never permitted on mainnet or alongside `verify_task_attested`.
+    allow_switchboard = is_verify and network == "devnet"
     allowed = (
         {SHILLBOT_ID, COMPUTE_BUDGET_ID}
-        | ({SWITCHBOARD_IDS[network], SECP256K1_ID} if is_verify else set())
+        | ({SWITCHBOARD_IDS[network], SECP256K1_ID} if allow_switchboard else set())
         | ({EXTENSION_CREDIT_PROGRAM_ID} if is_finalize else set())
     )
     for prog_id, _, _ in ixs:
@@ -506,6 +509,13 @@ def verify_tx(
 
     primary_idx, primary_name, primary_accts, primary_data = lifecycle[0]
     companions = [entry for entry in decoded_shillbot if entry is not lifecycle[0]]
+
+    if primary_name == "verify_task_attested":
+        for prog_id, _, _ in ixs:
+            if prog_id in (SWITCHBOARD_IDS[network], SECP256K1_ID):
+                raise TransactionMismatchError(
+                    f"Switchboard/Secp256k1 program {prog_id} is forbidden on verify_task_attested"
+                )
 
     verify_authority_and_shape(
         primary_name,

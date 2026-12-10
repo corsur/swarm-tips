@@ -124,13 +124,31 @@ for (const src of sources) {
   const rawSchemas = src.spec.components?.schemas ?? {};
   const renameMap = new Map();
 
-  for (const [name, schema] of Object.entries(rawSchemas)) {
-    const normalizedCandidate = JSON.stringify(sortDeep(schema));
-    if (mergedSchemas.has(name)) {
+  // Fixed-point rename resolution: if schema B is renamed because it differs
+  // from an already-merged schema, any schema A referencing B also changes once
+  // rewritten and must be renamed if A collides with an already-merged schema.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, schema] of Object.entries(rawSchemas)) {
+      if (renameMap.has(name)) continue;
+      if (!mergedSchemas.has(name)) continue;
+      const candidate = rewriteRefsAndSecurity(deepClone(schema), renameMap);
+      const normalizedCandidate = JSON.stringify(sortDeep(candidate));
       const existing = JSON.stringify(sortDeep(mergedSchemas.get(name)));
       if (existing !== normalizedCandidate) {
-        const prefixed = `${src.prefix}${name}`;
+        let prefixed = `${src.prefix}${name}`;
+        let suffix = 2;
+        while (
+          mergedSchemas.has(prefixed) ||
+          Object.prototype.hasOwnProperty.call(rawSchemas, prefixed) ||
+          [...renameMap.values()].includes(prefixed)
+        ) {
+          prefixed = `${src.prefix}${name}${suffix}`;
+          suffix += 1;
+        }
         renameMap.set(name, prefixed);
+        changed = true;
       }
     }
   }
@@ -138,6 +156,16 @@ for (const src of sources) {
   for (const [name, schema] of Object.entries(rawSchemas)) {
     const finalName = renameMap.get(name) ?? name;
     const rewritten = rewriteRefsAndSecurity(deepClone(schema), renameMap);
+    if (mergedSchemas.has(finalName)) {
+      const existing = JSON.stringify(sortDeep(mergedSchemas.get(finalName)));
+      const next = JSON.stringify(sortDeep(rewritten));
+      if (existing !== next) {
+        throw new Error(
+          `OpenAPI schema collision on '${finalName}' while merging ${src.serverUrl}`
+        );
+      }
+      continue;
+    }
     mergedSchemas.set(finalName, rewritten);
   }
 

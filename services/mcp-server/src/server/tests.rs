@@ -2121,6 +2121,7 @@ fn build_test_mcp_instance(
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
+        oracle_authority_pubkey: None,
         jwt_secret: None,
     });
     SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm)
@@ -2707,6 +2708,7 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
+        oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);

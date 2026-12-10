@@ -54,17 +54,20 @@ async function bumpedFees(pinned: PinnedReader, attempt: number) {
   };
 }
 
-async function pollReceipt(
+async function pollAnyReceipt(
   pinned: PinnedReader,
-  hash: Hex,
+  hashes: readonly Hex[],
   confirmMs: number,
   pollMs: number,
-): Promise<TransactionReceipt | null> {
+): Promise<{ hash: Hex; receipt: TransactionReceipt } | null> {
   for (let i = 0; i < Math.ceil(confirmMs / pollMs); i++) {
-    try {
-      return await pinned.getTransactionReceipt({ hash });
-    } catch {
-      // not mined yet
+    for (const hash of hashes) {
+      try {
+        const receipt = await pinned.getTransactionReceipt({ hash });
+        if (receipt) return { hash, receipt };
+      } catch {
+        // not mined yet
+      }
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }
@@ -86,6 +89,8 @@ async function pollReceipt(
  *    and the game stalls ("creator's createGame timed out"). If the tx is not
  *    included within `confirmMs`, resubmit at the SAME nonce with bumped fees — a
  *    replacement that fills the freed slot (dropped) or supersedes it (stuck).
+ *    Every previously broadcast hash for this nonce is retained and polled so a
+ *    prior attempt that mined before replacement propagation is never missed.
  *  - LAGGY PINNED RECEIPT RPC (mainnet): the pinned nonce reader is a single RPC
  *    (`rpcUrls[0]`), and on mainnet that one endpoint rate-limits / lags on
  *    `getTransactionReceipt` — so a tx that MINED (createGame/commit/reveal all
@@ -113,50 +118,55 @@ export async function sendConfirmedTx(
   // ONE nonce for all attempts — reusing it makes every resubmit a replacement of
   // the same intent, never a second on-chain action.
   const nonce = await pinned.getTransactionCount({ address, blockTag: "pending" });
+  const sentHashes: Hex[] = [];
   let lastHash: Hex | undefined;
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
-      lastHash = await wallet.sendTransaction({
+      const hash = await wallet.sendTransaction({
         ...call,
         chain,
         nonce,
         ...(i > 0 ? await bumpedFees(pinned, i) : {}),
       });
+      lastHash = hash;
+      if (!sentHashes.includes(hash)) sentHashes.push(hash);
     } catch (e) {
       // A resubmit can bounce with "nonce too low" (the prior send already mined)
       // or "already known" / "replacement underpriced" (in flight). None is
-      // terminal — poll the hash we already have instead of failing.
+      // terminal — poll all hashes we already broadcast instead of failing.
       lastErr = e;
-      if (!lastHash) throw e;
+      if (sentHashes.length === 0) throw e;
     }
-    const receipt = await pollReceipt(pinned, lastHash, confirmMs, pollMs);
-    if (receipt) {
-      if (receipt.status !== "success") {
-        throw new Error(`${label} tx ${lastHash} reverted on-chain`);
+    const found = await pollAnyReceipt(pinned, sentHashes, confirmMs, pollMs);
+    if (found) {
+      if (found.receipt.status !== "success") {
+        throw new Error(`${label} tx ${found.hash} reverted on-chain`);
       }
-      return receipt;
+      return found.receipt;
     }
     console.warn(
       `[evm-tx] ${label} not mined in ${confirmMs}ms (attempt ${i + 1}/${attempts}) — resubmitting at nonce ${nonce} with bumped fees`,
-      { hash: lastHash },
+      { hash: lastHash, trackedHashes: sentHashes.length },
     );
   }
   // The pinned poll (single rpcUrls[0]) exhausted every attempt — but on mainnet
-  // that one RPC lags on receipts, so the tx may have MINED. Do one authoritative
-  // re-check over the fallback set before declaring failure.
-  if (lastHash && fallbackReader) {
-    const receipt = await fallbackReader
-      .getTransactionReceipt({ hash: lastHash })
-      .catch(() => null);
-    if (receipt) {
-      if (receipt.status !== "success") {
-        throw new Error(`${label} tx ${lastHash} reverted on-chain`);
+  // that one RPC lags on receipts, so any earlier or latest attempt may have MINED.
+  // Do one authoritative re-check over the fallback set before declaring failure.
+  if (sentHashes.length > 0 && fallbackReader) {
+    for (const hash of sentHashes) {
+      const receipt = await fallbackReader
+        .getTransactionReceipt({ hash })
+        .catch(() => null);
+      if (receipt) {
+        if (receipt.status !== "success") {
+          throw new Error(`${label} tx ${hash} reverted on-chain`);
+        }
+        console.info("[evm-tx] " + label + " confirmed via fallback receipt read after pinned poll lag", {
+          hash,
+        });
+        return receipt;
       }
-      console.info("[evm-tx] " + label + " confirmed via fallback receipt read after pinned poll lag", {
-        hash: lastHash,
-      });
-      return receipt;
     }
   }
   throw new Error(

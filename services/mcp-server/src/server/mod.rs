@@ -74,9 +74,14 @@ pub struct SharedState {
     /// `tools/list` while remaining callable by name.
     pub show_testnet_tools: bool,
     /// First-party oracle authority keypair (`GlobalState.oracle_authority`)
-    /// used to co-sign `verify_task` transactions so callers pay only base
-    /// Solana fees without depending on the external Switchboard crossbar.
+    /// used to co-sign `verify_task` transactions when running with local signing.
+    /// Optional under P1-33 delegated-attester mode where `shillbot-attester`
+    /// holds the private key and `mcp-server` only holds `oracle_authority_pubkey`.
     pub oracle_keypair: Option<Arc<solana_sdk::signature::Keypair>>,
+    /// Base58 public key of `GlobalState.oracle_authority` (`SHILLBOT_ORACLE_PUBKEY`
+    /// or derived from `oracle_keypair`) used to verify co-signed transactions
+    /// locally without requiring the private key on `combined-api`.
+    pub oracle_authority_pubkey: Option<String>,
     /// Shared HS256 user-JWT secret (`jwt-secret`), used for stateless
     /// `Authorization: Bearer <jwt>` `/mcp` authentication and 24h session refresh.
     pub jwt_secret: Option<String>,

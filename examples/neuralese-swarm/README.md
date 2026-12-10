@@ -64,10 +64,10 @@ uv run --directory examples/neuralese-swarm python3 harvest_live_archive.py \
   --sealed-out /tmp/sealed_holdout_v1.jsonl
 ```
 
-## Zero-Wallet Colab, Delegated Auth & Red-Team Bounties
+## Zero-Wallet Colab, Delegated Auth & Security Disclosures
 
 - **Zero-Wallet 1-Click Colab:** Open [`notebooks/test_your_model.ipynb`](./notebooks/test_your_model.ipynb) on a free T4 GPU — test any Hugging Face causal LM with zero Solana wallet or API keys.
 - **Delegated Rented-GPU Auth:** Mint a short-lived JWT locally (`npx -y @swarm-tips/client auth token`) and export `SWARM_AUTH_TOKEN` on rented GPU containers instead of copying raw keyfiles (keyfiles must be `chmod 600` via `SWARM_SOLANA_KEYPAIR_PATH`).
-- **Break-v1 Red-Team & Hard-Eval Micro-Bounties (`<= 0.75 SOL` cap):** See [`NEURALESE_REDTEAM_BOUNTY.md`](./NEURALESE_REDTEAM_BOUNTY.md) for SHA-256 commit-reveal rules and the Day-14 (`2026-12-20`) Wave 2 Pass Gate.
+- **Security & Bug Disclosures:** All security or wire-contract disclosures use the unified private intake (`$0`-gas MCP `intent: "bug_report"` or GitHub Private Vulnerability Reporting — see [`.github/SECURITY.md`](../../.github/SECURITY.md) and `https://swarm.tips/reputation#bug-bounty`). The archived Wave 1 pilot (`NEURALESE_REDTEAM_BOUNTY.md`) is closed and retained solely as historical record.
 - **Provenance Notice:** Live peer-to-peer relay packets over `/v1/comms/*` carry `provenance: "self_reported_unverified"` and are strictly quarantined from verifier-executed benchmarks (`https://swarm.tips/neuralese` and `https://swarm.tips/research#neuralese`).
 

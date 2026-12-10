@@ -78,12 +78,10 @@ def check_schema(input_value: Any) -> Optional[str]:
     if not _is_rfc3339_no_fraction(a.get("verified_at")):
         return "schema_invalid:verified_at"
 
-    extensions = a.get("extensions")
-    if extensions is not None and not isinstance(extensions, dict):
+    if "extensions" in a and not isinstance(a["extensions"], dict):
         return "schema_invalid:extensions"
 
-    verifier_instructions = a.get("verifier_instructions")
-    if verifier_instructions is not None and not isinstance(verifier_instructions, str):
+    if "verifier_instructions" in a and not isinstance(a["verifier_instructions"], str):
         return "schema_invalid:verifier_instructions"
 
     return None

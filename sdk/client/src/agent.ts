@@ -47,9 +47,7 @@ import {
   ShillbotApiClient,
   estimateSolanaNetworkFeeLamports,
   normalizeEvmChainId,
-  signBroadcastPreparedTransaction,
   validatePreparedEvmCall,
-  validatePreparedTransaction,
   type Action,
   type BuildVerifyResponse,
   type CampaignListResponse,
@@ -70,6 +68,10 @@ import {
   type UploadLeanArtifactOptions,
   type UploadLeanArtifactResult,
 } from "./shillbot/api.js";
+import {
+  signBroadcastPreparedTransaction,
+  validatePreparedTransaction,
+} from "./shillbot/prepared.js";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
   SHILLBOT_PROGRAM_ID,
@@ -473,6 +475,7 @@ export class SwarmAgent {
     getCapabilities: () => Promise<LatentCapabilitiesDoc>;
     createRoom: (input: CreateSwarmRoomInput) => Promise<SwarmRoomDoc>;
     getRoom: (roomId: string) => Promise<SwarmRoomDoc>;
+    joinRoom: (roomId: string) => Promise<SwarmRoomDoc>;
     addMember: (roomId: string, member: RoomMember) => Promise<SwarmRoomDoc>;
     closeRoom: (roomId: string) => Promise<SwarmRoomDoc>;
     sendText: (roomId: string, input: SendRoomTextInput) => Promise<RoomSendReceipt>;
@@ -564,6 +567,7 @@ export class SwarmAgent {
       baseUrl: this.mcpUrl,
       fetchFn: this.fetchImpl as typeof fetch,
       getToken,
+      onUnauthorized,
     });
 
     this.gameClient = new CoordinationGameApiClient({
@@ -578,6 +582,7 @@ export class SwarmAgent {
       baseUrl: this.gameUrl,
       fetch: this.fetchImpl,
       getToken,
+      onUnauthorized,
     });
     this.multiplayer = this.multiplayerClient;
 
@@ -816,6 +821,7 @@ export class SwarmAgent {
       getCapabilities: () => self.commsClient.getLatentCapabilities(),
       createRoom: (input) => self.commsClient.createRoom(input),
       getRoom: (roomId) => self.commsClient.getRoom(roomId),
+      joinRoom: (roomId) => self.commsClient.joinRoom(roomId),
       addMember: (roomId, member) => self.commsClient.addRoomMember(roomId, member),
       closeRoom: (roomId) => self.commsClient.closeRoom(roomId),
       sendText: (roomId, input) => self.commsClient.sendRoomText(roomId, input),

@@ -176,21 +176,12 @@ pub fn ipv6_is_non_global(ip: Ipv6Addr) -> bool {
         return ipv4_is_non_global(mapped);
     }
     let s = ip.segments();
-    // IPv4-compatible `::a.b.c.d`
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+    // Strict IANA global unicast allowlist: reject everything outside `2000::/3`
+    // (covers loopback, unspecified, multicast, ULA `fc00::/7`, link-local `fe80::/10`,
+    // deprecated site-local `fec0::/10`, NAT64 `64:ff9b::/96`, IPv4-compatible `::/96`,
+    // IPv4-translated `::ffff:0:0:0/96`, discard `100::/64`, and all reserved space).
+    if (s[0] & 0xe000) != 0x2000 {
         return true;
-    }
-    // NAT64 well-known prefix `64:ff9b::/96` and local-use `64:ff9b:1::/48`
-    if s[0] == 0x0064 && s[1] == 0xff9b {
-        let embedded = Ipv4Addr::new(
-            (s[6] >> 8) as u8,
-            (s[6] & 0xff) as u8,
-            (s[7] >> 8) as u8,
-            (s[7] & 0xff) as u8,
-        );
-        if s[2] != 0 || s[3] != 0 || s[4] != 0 || s[5] != 0 || ipv4_is_non_global(embedded) {
-            return true;
-        }
     }
     // 6to4 `2002::/16` embeds IPv4 in `s[1..=2]`
     if s[0] == 0x2002 {
@@ -204,13 +195,7 @@ pub fn ipv6_is_non_global(ip: Ipv6Addr) -> bool {
             return true;
         }
     }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
-        || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // 100::/64 discard
-        || (s[0] == 0x2001 && s[1] == 0x0000) // 2001::/32 Teredo
+    (s[0] == 0x2001 && s[1] == 0x0000) // 2001::/32 Teredo
         || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // 2001:2::/48 benchmarking
         || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
         || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010) // 2001:10::/28 ORCHID
@@ -410,6 +395,7 @@ pub mod reqwest_client {
         user_agent: Option<&str>,
     ) -> Result<reqwest::Client, SafeFetchError> {
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(policy.connect_timeout)
             .timeout(policy.total_timeout);
