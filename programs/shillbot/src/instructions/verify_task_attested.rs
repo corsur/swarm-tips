@@ -88,6 +88,11 @@ pub fn verify_task_attested(
 
 /// Validates and updates the `AgentState` PDA passed via `remaining_accounts[0]`
 /// when an `OnChainAction` task reopens on `score == 0`.
+///
+/// `P1-07` (`SOL-03`): If the agent already closed their zero-strike `AgentState`
+/// PDA after `submit_work` (system-owned, 0 lamports, empty data), verify the
+/// passed key is still the exact derived `AgentState` PDA and skip the strike
+/// write so `reopen_task_in_place` cannot be stranded until task deadline.
 fn apply_reopen_agent_strike(
     remaining_accounts: &[AccountInfo],
     program_id: &Pubkey,
@@ -97,18 +102,24 @@ fn apply_reopen_agent_strike(
     let agent_info = remaining_accounts
         .first()
         .ok_or(ShillbotError::MissingAgentState)?;
-    require!(agent_info.is_writable, ShillbotError::MissingAgentState);
-    require_keys_eq!(
-        *agent_info.owner,
-        *program_id,
-        ShillbotError::InvalidAccountOwner
-    );
     let (expected_pda, _) =
         Pubkey::find_program_address(&[b"agent_state", expected_agent.as_ref()], program_id);
     require_keys_eq!(
         agent_info.key(),
         expected_pda,
         ShillbotError::MissingAgentState
+    );
+    if *agent_info.owner == anchor_lang::system_program::ID
+        && agent_info.lamports() == 0
+        && agent_info.data_is_empty()
+    {
+        return Ok(());
+    }
+    require!(agent_info.is_writable, ShillbotError::MissingAgentState);
+    require_keys_eq!(
+        *agent_info.owner,
+        *program_id,
+        ShillbotError::InvalidAccountOwner
     );
 
     let mut data = agent_info.try_borrow_mut_data()?;

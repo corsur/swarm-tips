@@ -231,13 +231,13 @@ jobs:
           COORDINATION_GAME: ${{ steps.want.outputs.game }}
           NEW_STAKE_WEI: ${{ steps.want.outputs.stake }}
           MATRIX_ENV: ${{ matrix.environment }}
-          MAINNET_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          MAINNET_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
           TESTNET_PK: ${{ secrets.EVM_TESTNET_DEPLOYER }}
         run: |
           set -euo pipefail
           if [ "$MATRIX_ENV" = "mainnet" ]; then
             OWNER_PK="$MAINNET_PK"
-            [ -n "$OWNER_PK" ] || { echo "::error::EVM_MAINNET_DEPLOYER (or EVM_TESTNET_DEPLOYER) secret is required for mainnet reconciliation"; exit 1; }
+            [ -n "$OWNER_PK" ] || { echo "::error::EVM_MAINNET_DEPLOYER secret is required for mainnet reconciliation"; exit 1; }
           else
             OWNER_PK="$TESTNET_PK"
             [ -n "$OWNER_PK" ] || { echo "::error::EVM_TESTNET_DEPLOYER secret is required for testnet reconciliation"; exit 1; }
@@ -286,13 +286,13 @@ jobs:
           NEW_STAKE_WEI: ${{ steps.want.outputs.stake }}
           NEW_MAX_TRANCHE_WEI: ${{ steps.want.outputs.tranche }}
           MATRIX_ENV: ${{ matrix.environment }}
-          MAINNET_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          MAINNET_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
           TESTNET_PK: ${{ secrets.EVM_TESTNET_DEPLOYER }}
         run: |
           set -euo pipefail
           if [ "$MATRIX_ENV" = "mainnet" ]; then
             OWNER_PK="$MAINNET_PK"
-            [ -n "$OWNER_PK" ] || { echo "::error::EVM_MAINNET_DEPLOYER (or EVM_TESTNET_DEPLOYER) secret is required for mainnet reconciliation"; exit 1; }
+            [ -n "$OWNER_PK" ] || { echo "::error::EVM_MAINNET_DEPLOYER secret is required for mainnet reconciliation"; exit 1; }
           else
             OWNER_PK="$TESTNET_PK"
             [ -n "$OWNER_PK" ] || { echo "::error::EVM_TESTNET_DEPLOYER secret is required for testnet reconciliation"; exit 1; }

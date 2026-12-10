@@ -355,6 +355,52 @@ contract CoordinationGameV4EscrowTest is Test {
         assertEq(game.withdrawable(alice), 1 ether, "alice's escrow is untouched");
     }
 
+    /// P1-10 (EVM-03): A compromised hot session key must NEVER be able to drain
+    /// accumulated `withdrawable[player]` balances (winnings, cancelled-game refunds,
+    /// or prior deposits) beyond the wallet-approved `sessionMaxSpendWei` budget.
+    function test_P1_10_sessionKeyCannotDrainWithdrawableBeyondSpendCap() public {
+        uint256 gas = 0.0003 ether;
+        // Alice starts with 1 ETH already sitting in withdrawable (e.g. prior winnings).
+        vm.prank(alice);
+        game.deposit{value: 1 ether}();
+
+        // Alice opens a fresh session depositing exactly ONE stake (STAKE).
+        vm.prank(alice);
+        game.openSessionAndDeposit{value: gas + STAKE}(sessionKey, _expiry(), gas);
+        assertEq(game.sessionMaxSpendWei(alice), STAKE);
+        assertEq(game.sessionSpentWei(alice), 0);
+
+        // Game 1: session key spends the authorized STAKE -> succeeds.
+        bytes32 g1 = keccak256("g-p1-10-1");
+        bytes32 mc1 = _commitment(g1);
+        vm.prank(sessionKey);
+        game.createGame(g1, mc1, _opSig(g1, mc1, alice), alice);
+        assertEq(game.sessionSpentWei(alice), STAKE);
+
+        // Game 2: compromised session key tries to drain Alice's remaining 1 ETH
+        // from `withdrawable[alice]` -> MUST revert SessionSpendCapExceeded!
+        bytes32 g2 = keccak256("g-p1-10-2");
+        bytes32 mc2 = _commitment(g2);
+        vm.prank(sessionKey);
+        vm.expectRevert(CoordinationGameV4.SessionSpendCapExceeded.selector);
+        game.createGame(g2, mc2, _opSig(g2, mc2, alice), alice);
+        assertEq(game.withdrawable(alice), 1 ether, "Alice's prior balance is untouched");
+
+        // Wallet itself (msg.sender == alice) is NEVER capped and can spend or withdraw freely.
+        vm.prank(alice);
+        game.createGame(g2, mc2, _opSig(g2, mc2, alice), alice);
+        assertEq(game.withdrawable(alice), 1 ether - STAKE);
+
+        // Wallet can also explicitly raise the session cap via setSessionSpendCap.
+        vm.prank(alice);
+        game.setSessionSpendCap(STAKE);
+        bytes32 g3 = keccak256("g-p1-10-3");
+        bytes32 mc3 = _commitment(g3);
+        vm.prank(sessionKey);
+        game.createGame(g3, mc3, _opSig(g3, mc3, alice), alice);
+        assertEq(game.withdrawable(alice), 1 ether - 2 * STAKE);
+    }
+
     /// Destructure the public `games` getter. Kept in one place so a struct
     /// change breaks compilation here rather than silently shifting a field.
     function _game(bytes32 gameId)

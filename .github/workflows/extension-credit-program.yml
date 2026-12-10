@@ -218,7 +218,7 @@ jobs:
       contents: read
       id-token: write # Workload Identity Federation for the GCP secret read below
     concurrency:
-      group: extension-credit-deploy-mainnet
+      group: solana-deploy-mainnet
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7

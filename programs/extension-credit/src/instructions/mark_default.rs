@@ -21,6 +21,16 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     let advance_lamports = ctx.accounts.advance.advance_lamports;
     let recouped_lamports = ctx.accounts.advance.recouped_lamports;
 
+    // SOL-02: When routed earnings already in the vault cover 100% of the
+    // remaining principal, there is no default — require `route_and_recoup` +
+    // `close_advance` instead of emitting a spurious `AdvanceDefaulted` event.
+    let outstanding = advance_lamports.saturating_sub(recouped_lamports);
+    let available = balance.saturating_sub(rent_floor);
+    require!(
+        available < outstanding,
+        ExtensionCreditError::AlreadyFullyRecouped
+    );
+
     // Checks + split plan via Aeneas-extracted `extension-credit-core`,
     // cross-checked against `protocol-math`.
     let plan = extension_credit_core::plan_mark_default(

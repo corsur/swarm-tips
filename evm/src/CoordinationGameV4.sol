@@ -147,6 +147,7 @@ contract CoordinationGameV4 is
     event GameCancelled(bytes32 indexed gameId, address indexed player1, uint256 amount);
     event SessionAuthorized(address indexed player, address indexed sessionKey, uint64 expiry);
     event SessionRevoked(address indexed player);
+    event SessionSpendCapUpdated(address indexed player, uint256 maxSpendWei);
 
     event Deposited(address indexed player, uint256 amount);
 
@@ -162,6 +163,7 @@ contract CoordinationGameV4 is
     error BadOutcome();
     error BadConfig();
     error BadSession();
+    error SessionSpendCapExceeded();
 
     /// @dev Implementation constructor. Locks the implementation so it can
     ///      never be initialized directly: an uninitialized implementation is
@@ -399,10 +401,23 @@ contract CoordinationGameV4 is
             delete sessionOwner[prevKey];
         }
         delete sessions[msg.sender];
+        delete sessionMaxSpendWei[msg.sender];
+        delete sessionSpentWei[msg.sender];
         unchecked {
             sessionNonce[msg.sender]++;
         }
         emit SessionRevoked(msg.sender);
+    }
+
+    /// @notice Explicitly set the cumulative wei budget the caller's active
+    ///         session key may debit from `withdrawable[msg.sender]` (`P1-10`).
+    ///         Callable ONLY by the player wallet itself (`msg.sender`), never
+    ///         by a session key. Resets `sessionSpentWei` to 0 so the new cap
+    ///         bounds future debits cleanly.
+    function setSessionSpendCap(uint256 maxSpendWei) external {
+        sessionMaxSpendWei[msg.sender] = maxSpendWei;
+        sessionSpentWei[msg.sender] = 0;
+        emit SessionSpendCapUpdated(msg.sender, maxSpendWei);
     }
 
     /// @notice Register `sessionKey` as the caller's delegate until `expiry` AND
@@ -455,6 +470,9 @@ contract CoordinationGameV4 is
         uint256 staked = msg.value - gasAmount; // checked above
         if (staked > 0) {
             _credit(msg.sender, staked);
+            // P1-10: Cap session-key spending strictly to the explicitly escrowed stake.
+            sessionMaxSpendWei[msg.sender] = staked;
+            emit SessionSpendCapUpdated(msg.sender, staked);
             emit Deposited(msg.sender, staked);
         }
 
@@ -486,6 +504,10 @@ contract CoordinationGameV4 is
         }
         sessions[player] = SessionAuth(sessionKey, expiry);
         sessionOwner[sessionKey] = player;
+        // P1-10: Fresh sessions start with zero pull-payment spend authority until
+        // funded via `openSessionAndDeposit`, `deposit`, or `setSessionSpendCap`.
+        sessionMaxSpendWei[player] = 0;
+        sessionSpentWei[player] = 0;
         unchecked {
             sessionNonce[player]++;
         }
@@ -520,9 +542,18 @@ contract CoordinationGameV4 is
 
     /// @notice Pre-fund your escrow balance. The same ledger settlement credits,
     ///         so a player may also just leave winnings in place and re-stake.
+    ///         If an active session key exists, top up its spend cap by `msg.value`
+    ///         so explicit wallet deposits remain spendable by the active session
+    ///         while winnings/refunds never expand session spend authority (`P1-10`).
     function deposit() external payable {
         if (msg.value == 0) revert BadStake();
         _credit(msg.sender, msg.value);
+        SessionAuth storage s = sessions[msg.sender];
+        if (s.sessionKey != address(0) && block.timestamp < s.expiry) {
+            uint256 nextCap = sessionMaxSpendWei[msg.sender] + msg.value;
+            sessionMaxSpendWei[msg.sender] = nextCap;
+            emit SessionSpendCapUpdated(msg.sender, nextCap);
+        }
         emit Deposited(msg.sender, msg.value);
     }
 
@@ -540,6 +571,14 @@ contract CoordinationGameV4 is
         if (msg.value != 0) revert BadStake();
         uint256 bal = withdrawable[player];
         if (bal < amount) revert BadStake();
+        // P1-10 (EVM-03): Bound hot session-key debits against `withdrawable[player]`
+        // to the wallet's explicit spend cap so a compromised localStorage session key
+        // cannot drain accumulated winnings or cancelled-game refunds.
+        if (msg.sender != player) {
+            uint256 nextSpent = sessionSpentWei[player] + amount;
+            if (nextSpent > sessionMaxSpendWei[player]) revert SessionSpendCapExceeded();
+            sessionSpentWei[player] = nextSpent;
+        }
         // Storage-only debit; no external call, so no reentrancy surface and no
         // CEI ordering concern. Checked arithmetic — `bal >= amount` above.
         withdrawable[player] = bal - amount;
@@ -822,6 +861,14 @@ contract CoordinationGameV4 is
     /// gameId => seasonId snapshotted at `createGame` (appended at slot 58, MED-13).
     mapping(bytes32 => uint256) public gameSeasonId;
 
+    /// player wallet => cumulative wei budget authorized for its active session key
+    /// to debit from `withdrawable[player]` (`P1-10` / `EVM-03`, slot 59).
+    mapping(address => uint256) public sessionMaxSpendWei;
+
+    /// player wallet => cumulative wei debited from `withdrawable[player]` by its
+    /// active session key (`P1-10` / `EVM-03`, slot 60).
+    mapping(address => uint256) public sessionSpentWei;
+
     /// @dev Reserved storage gap for future UUPS upgrades.
-    uint256[49] private __gap;
+    uint256[47] private __gap;
 }
