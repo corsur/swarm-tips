@@ -465,7 +465,6 @@ impl ArchiveSink for GcsArchiveSink {
         gzip_bytes: Bytes,
     ) -> BoxFuture<'a, Result<(), ArchiveError>> {
         Box::pin(async move {
-            let token = self.fetch_access_token().await?;
             let endpoint = format!(
                 "{}/upload/storage/v1/b/{}/o",
                 self.gcs_base_url, self.bucket
@@ -477,7 +476,19 @@ impl ArchiveSink for GcsArchiveSink {
                 .append_pair("name", object_name);
 
             let mut last_err: Option<ArchiveError> = None;
-            for attempt in 0..2 {
+            for attempt in 0..3u32 {
+                let token = match self.fetch_access_token().await {
+                    Ok(t) => t,
+                    Err(err) => {
+                        if attempt < 2 {
+                            last_err = Some(err);
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1)))
+                                .await;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
                 let resp = self
                     .client
                     .post(url.clone())
@@ -496,12 +507,21 @@ impl ArchiveSink for GcsArchiveSink {
                         let err = ArchiveError::Storage(format!(
                             "GCS upload `{object_name}` returned HTTP {status}: {snippet}"
                         ));
-                        if attempt == 0
+                        if status == reqwest::StatusCode::UNAUTHORIZED
+                            && self.access_token_override.is_none()
+                            && attempt < 2
+                        {
+                            crate::blob::invalidate_gcp_metadata_access_token_cache().await;
+                            last_err = Some(err);
+                            continue;
+                        }
+                        if attempt < 2
                             && (status.is_server_error()
                                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
                         {
                             last_err = Some(err);
-                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1)))
+                                .await;
                             continue;
                         }
                         return Err(err);
@@ -510,9 +530,10 @@ impl ArchiveSink for GcsArchiveSink {
                         let err = ArchiveError::Unavailable(format!(
                             "GCS upload `{object_name}` transport error: {e}"
                         ));
-                        if attempt == 0 {
+                        if attempt < 2 {
                             last_err = Some(err);
-                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1)))
+                                .await;
                             continue;
                         }
                         return Err(err);
@@ -530,7 +551,6 @@ impl ArchiveSink for GcsArchiveSink {
         dst_object: &'a str,
     ) -> BoxFuture<'a, Result<BlobCopyOutcome, ArchiveError>> {
         Box::pin(async move {
-            let token = self.fetch_access_token().await?;
             let encoded_src = encode_gcs_object_segment(src_object);
             let encoded_dst = encode_gcs_object_segment(dst_object);
             let base = format!(
@@ -542,64 +562,116 @@ impl ArchiveSink for GcsArchiveSink {
                 encoded_dst
             );
 
-            let mut rewrite_token: Option<String> = None;
-            for _ in 0..MAX_GCS_REWRITE_STEPS {
-                let mut url = url::Url::parse(&base)
-                    .map_err(|e| ArchiveError::Storage(format!("invalid GCS rewrite URL: {e}")))?;
-                {
-                    let mut qp = url.query_pairs_mut();
-                    qp.append_pair("ifGenerationMatch", "0");
-                    if let Some(ref rt) = rewrite_token {
-                        qp.append_pair("rewriteToken", rt);
+            let mut last_err: Option<ArchiveError> = None;
+            for attempt in 0..2u32 {
+                let token = match self.fetch_access_token().await {
+                    Ok(t) => t,
+                    Err(err) => {
+                        if attempt == 0 {
+                            last_err = Some(err);
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+                let mut rewrite_token: Option<String> = None;
+                let mut retry_outer = false;
+                for _ in 0..MAX_GCS_REWRITE_STEPS {
+                    let mut url = url::Url::parse(&base).map_err(|e| {
+                        ArchiveError::Storage(format!("invalid GCS rewrite URL: {e}"))
+                    })?;
+                    {
+                        let mut qp = url.query_pairs_mut();
+                        qp.append_pair("ifGenerationMatch", "0");
+                        if let Some(ref rt) = rewrite_token {
+                            qp.append_pair("rewriteToken", rt);
+                        }
+                    }
+                    let resp = match self
+                        .client
+                        .post(url)
+                        .bearer_auth(&token)
+                        .header("Content-Length", "0")
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let err = ArchiveError::Unavailable(format!(
+                                "GCS rewriteTo transport error: {e}"
+                            ));
+                            if attempt == 0 {
+                                last_err = Some(err);
+                                retry_outer = true;
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    };
+
+                    let status = resp.status();
+                    if status == reqwest::StatusCode::PRECONDITION_FAILED {
+                        return Ok(BlobCopyOutcome::AlreadyExists);
+                    }
+                    if status == reqwest::StatusCode::UNAUTHORIZED
+                        && self.access_token_override.is_none()
+                        && attempt == 0
+                    {
+                        crate::blob::invalidate_gcp_metadata_access_token_cache().await;
+                        last_err = Some(ArchiveError::Storage(format!(
+                            "GCS rewriteTo `{dst_object}` returned HTTP 401"
+                        )));
+                        retry_outer = true;
+                        break;
+                    }
+                    if !status.is_success() {
+                        let body = resp.text().await.unwrap_or_default();
+                        let snippet: String = body.chars().take(240).collect();
+                        let err = ArchiveError::Storage(format!(
+                            "GCS rewriteTo `{dst_object}` returned HTTP {status}: {snippet}"
+                        ));
+                        if attempt == 0
+                            && (status.is_server_error()
+                                || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                        {
+                            last_err = Some(err);
+                            retry_outer = true;
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    let payload: serde_json::Value = resp.json().await.map_err(|e| {
+                        ArchiveError::Storage(format!("decode rewriteTo JSON: {e}"))
+                    })?;
+                    if payload
+                        .get("done")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        return Ok(BlobCopyOutcome::Copied);
+                    }
+                    rewrite_token = payload
+                        .get("rewriteToken")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    if rewrite_token.is_none() {
+                        return Err(ArchiveError::Storage(
+                            "GCS rewriteTo returned done=false without rewriteToken".into(),
+                        ));
                     }
                 }
-                let resp = self
-                    .client
-                    .post(url)
-                    .bearer_auth(&token)
-                    .header("Content-Length", "0")
-                    .timeout(Duration::from_secs(10))
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        ArchiveError::Unavailable(format!("GCS rewriteTo transport error: {e}"))
-                    })?;
-
-                let status = resp.status();
-                if status == reqwest::StatusCode::PRECONDITION_FAILED {
-                    return Ok(BlobCopyOutcome::AlreadyExists);
+                if retry_outer {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
                 }
-                if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
-                    let snippet: String = body.chars().take(240).collect();
-                    return Err(ArchiveError::Storage(format!(
-                        "GCS rewriteTo `{dst_object}` returned HTTP {status}: {snippet}"
-                    )));
-                }
-                let payload: serde_json::Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| ArchiveError::Storage(format!("decode rewriteTo JSON: {e}")))?;
-                if payload
-                    .get("done")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    return Ok(BlobCopyOutcome::Copied);
-                }
-                rewrite_token = payload
-                    .get("rewriteToken")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                if rewrite_token.is_none() {
-                    return Err(ArchiveError::Storage(
-                        "GCS rewriteTo returned done=false without rewriteToken".into(),
-                    ));
-                }
+                return Err(ArchiveError::Storage(
+                    "GCS rewriteTo exceeded max pagination steps".into(),
+                ));
             }
-            Err(ArchiveError::Storage(
-                "GCS rewriteTo exceeded max pagination steps".into(),
-            ))
+            Err(last_err
+                .unwrap_or_else(|| ArchiveError::Storage("GCS rewriteTo retry exhausted".into())))
         })
     }
 }

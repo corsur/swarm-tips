@@ -1,0 +1,262 @@
+{
+  "version": 1,
+  "default_policy": "deny",
+  "promotion_rule": "Default-deny: cash SOL bug bounties are OFF for every new or modified contract, program, crate, or service until an internal blind adversarial audit + automated invariant suite completes and the founder explicitly promotes the component to `in_scope`.",
+  "components": [
+    {
+      "id": "shillbot-solana",
+      "name": "Shillbot Solana Escrow & Lean 4 Verification",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
+      "networks": [
+        "solana:mainnet"
+      ],
+      "paths": [
+        "programs/shillbot",
+        "crates/shillbot-core",
+        "crates/shillbot-chain",
+        "crates/protocol-math",
+        "crates/lean-check",
+        "crates/proof-registry"
+      ],
+      "approved_by": "corsur",
+      "approved_at": "2026-12-10",
+      "audit_commit": "6d828587daa31a657384fe941dda0b023c9230ef",
+      "required_checks": [
+        "shillbot-program.yml",
+        "proof-registry-ci.yml",
+        "rust-aeneas-extract.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Live Solana Mainnet escrow, VOW v1 OnChainAction, and Lean 4 Policies v1-v8."
+    },
+    {
+      "id": "coordination-game-solana",
+      "name": "Coordination Game & Cross-Chain Float (Solana)",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
+      "networks": [
+        "solana:mainnet"
+      ],
+      "paths": [
+        "programs/coordination-game",
+        "crates/xchain-core",
+        "crates/game-chain"
+      ],
+      "approved_by": "corsur",
+      "approved_at": "2026-12-10",
+      "audit_commit": "cac239fd87f6698080d094d25bf4263835543b07",
+      "required_checks": [
+        "coordination-game.yml",
+        "rust-aeneas-extract.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Live Solana Mainnet Coordination Game, fixed global 7-epoch xchain schedule, and XPoolDailyWindow PDA."
+    },
+    {
+      "id": "coordination-game-evm",
+      "name": "Coordination Game & Cross-Chain Float (EVM Mainnets)",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
+      "networks": [
+        "eip155:8453",
+        "eip155:1"
+      ],
+      "paths": [
+        "evm/src/CoordinationGame.sol",
+        "evm/src/CoordinationGameV4.sol",
+        "evm/src/CrossChainGame.sol",
+        "evm/src/SeasonPot.sol",
+        "evm/src/CertLib.sol",
+        "evm/src/VerifyLib.sol",
+        "evm/src/base"
+      ],
+      "approved_by": "corsur",
+      "approved_at": "2026-12-10",
+      "audit_commit": "cac239fd87f6698080d094d25bf4263835543b07",
+      "required_checks": [
+        "evm-ci.yml",
+        "solidity-verity-extract.yml"
+      ],
+      "notes": "Live Base & Ethereum Mainnet proxies; CrossChainGame.sol hardened with fixed 7-epoch schedule."
+    },
+    {
+      "id": "mcp-server-and-reputation",
+      "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
+      "networks": [
+        "solana:mainnet",
+        "eip155:8453",
+        "eip155:1"
+      ],
+      "paths": [
+        "services/mcp-server",
+        "services/eigentrust",
+        "crates/api-transport",
+        "crates/chain-core",
+        "crates/chain-registry",
+        "crates/evm-chain",
+        "crates/game-api-client",
+        "crates/reputation-indexer",
+        "crates/safe-http-fetch",
+        "crates/shared"
+      ],
+      "approved_by": "corsur",
+      "approved_at": "2026-12-10",
+      "audit_commit": "6d828587daa31a657384fe941dda0b023c9230ef",
+      "required_checks": [
+        "mcp-server.yml",
+        "eigentrust.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph."
+    },
+    {
+      "id": "sdk-client",
+      "name": "Unified Client SDK & CLI (@swarm-tips/client)",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
+      "networks": [
+        "solana:mainnet",
+        "eip155:8453",
+        "eip155:1"
+      ],
+      "paths": [
+        "sdk/client"
+      ],
+      "approved_by": "corsur",
+      "approved_at": "2026-12-10",
+      "audit_commit": "6d828587daa31a657384fe941dda0b023c9230ef",
+      "required_checks": [
+        "mcp-server.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, and signing safety."
+    },
+    {
+      "id": "shillbot-escrow-evm",
+      "name": "ShillbotEscrow.sol (Base Sepolia Pre-Audit)",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [
+        "eip155:84532"
+      ],
+      "paths": [
+        "evm/src/ShillbotEscrow.sol"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "evm-ci.yml",
+        "solidity-verity-extract.yml"
+      ],
+      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Cash bounties OFF until pre-mainnet blind internal audit completes and founder promotes to in_scope."
+    },
+    {
+      "id": "extension-programs-solana",
+      "name": "Extension Registry & Extension Credit Programs",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [
+        "solana:devnet"
+      ],
+      "paths": [
+        "programs/extension-registry",
+        "programs/extension-credit",
+        "crates/extension-credit-core"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "extension-registry-program.yml",
+        "extension-credit-program.yml"
+      ],
+      "notes": "Cash bounties OFF until internal blind audit completes and founder explicitly promotes to in_scope."
+    },
+    {
+      "id": "swarm-comms-neuralese",
+      "name": "Universal Neuralese Wire Protocol (swarm-comms)",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "crates/swarm-comms"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "xtask-guards.yml",
+        "neuralese-parity.yml"
+      ],
+      "notes": "Experimental latent tensor wire protocol (<5 organic external peers). Cash bounties OFF until internal audit + organic usage + founder promotion."
+    },
+    {
+      "id": "vow-verifier-py",
+      "name": "Python VOW v1 Reference Verifier",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "sdk/vow-verifier-py"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "xtask-guards.yml"
+      ],
+      "notes": "Reference verifier; cash bounties OFF unless promoted by founder."
+    },
+    {
+      "id": "examples",
+      "name": "Runnable Examples & Experimental Workers",
+      "status": "out_of_scope",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "examples/neuralese-swarm",
+        "examples/python-safe-recipe",
+        "examples/swarm-agent-starter"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "xtask-guards.yml"
+      ],
+      "notes": "Examples and ML companion demos are permanently excluded from cash SOL bug bounties (badge-only provenance weight 0.0)."
+    },
+    {
+      "id": "internal-tooling",
+      "name": "Repo Internal Build & Verification Tooling (xtask)",
+      "status": "out_of_scope",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "doc",
+      "networks": [],
+      "paths": [
+        "crates/xtask"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "xtask-guards.yml"
+      ],
+      "notes": "Internal CI/developer tooling is out of scope for cash SOL bounties."
+    }
+  ]
+}
