@@ -524,7 +524,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_onboard",
-        description = "[EARN][STATE] Retired standalone upfront SOL advance: zero-extraction $0-SOL onboarding is bundled atomically into shillbot_verify_task (1,517,280 lamports exact AgentState rent + sponsor-paid fees, 0 extractable SOL, recouped at finalize). Submit platforms 10/11 at $0 gas, then call shillbot_verify_task once passed.",
+        description = "[EARN][STATE] Retired standalone upfront SOL advance: zero-extraction $0-SOL onboarding is bundled atomically into shillbot_verify_task (exact live AgentState rent ~561,350 lamports + sponsor-paid fees, 0 extractable SOL, recouped at finalize). Submit platforms 10/11 at $0 gas, then call shillbot_verify_task once passed.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_onboard(

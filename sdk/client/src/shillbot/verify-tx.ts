@@ -751,6 +751,7 @@ export function verifyBuiltTransaction(
   const shillbotId = SHILLBOT_PROGRAM_ID.toBase58();
   const extensionCreditId = EXTENSION_CREDIT_PROGRAM_ID.toBase58();
   const extensionRegistryId = EXTENSION_REGISTRY_PROGRAM_ID.toBase58();
+  const systemProgramId = "11111111111111111111111111111111";
   const alwaysAllowed = new Set<string>([
     shillbotId,
     ComputeBudgetProgram.programId.toBase58(),
@@ -758,7 +759,7 @@ export function verifyBuiltTransaction(
       ? [SWITCHBOARD_PROGRAM_IDS.devnet, Secp256k1Program.programId.toBase58()]
       : []),
     ...(isFinalizeContext ? [extensionCreditId] : []),
-    ...(isVerifyContext ? [extensionRegistryId, extensionCreditId] : []),
+    ...(isVerifyContext ? [extensionRegistryId, extensionCreditId, systemProgramId] : []),
     ...(expected.allowedProgramIds ?? []),
   ]);
   const unrelated = inspected.instructions.find(
@@ -815,22 +816,32 @@ export function verifyBuiltTransaction(
   const creditIxs = inspected.instructions
     .map((ix, txIndex) => ({ ix, txIndex }))
     .filter((entry) => entry.ix.program_id === extensionCreditId);
+  const systemIxs = inspected.instructions
+    .map((ix, txIndex) => ({ ix, txIndex }))
+    .filter((entry) => entry.ix.program_id === systemProgramId);
 
-  // Validate optional zero-extraction atomic onboarding prefix on `verify_task_attested` (`P0-02`):
-  // `[submit_extension(sponsor, wallet, bond>=1M), open_advance(sponsor, wallet, <=1.6M)]`
+  // Validate optional zero-extraction atomic onboarding prefix (and optional excess-recoup suffix)
+  // on `verify_task_attested` (`P0-02`):
+  //   Prefix: `[submit_extension(sponsor, wallet, bond>=1M), open_advance(sponsor, wallet, <=1.6M)]`
+  //   Optional suffix (when `advanceLamports > liveAgentStateRent`):
+  //     `[SystemProgram.transfer(wallet -> advancePda, 0 < excess < advanceLamports),
+  //       extension_credit::route_and_recoup(advancePda, sponsor, wallet)]`
   let atomicOnboardAdvancePda: PublicKey | undefined;
   let atomicOnboardAdvTxIndex: number | undefined;
+  if (systemIxs.length > 0 && (registryIxs.length === 0 || creditIxs.length === 0)) {
+    throw txMismatch(operation, `Unexpected program ${systemProgramId}`);
+  }
   if (registryIxs.length > 0 || (creditIxs.length > 0 && !isFinalizeContext)) {
     if (!isVerifyContext || primary.spec.name !== "verify_task_attested") {
       throw txMismatch(
         operation,
-        "extension-registry/extension-credit onboarding companions are only permitted on M2 verify_task_attested bundles",
+        "extension-registry/extension-credit/system onboarding companions are only permitted on M2 verify_task_attested bundles",
       );
     }
-    if (registryIxs.length !== 1 || creditIxs.length !== 1) {
+    if (registryIxs.length !== 1 || (creditIxs.length !== 1 && creditIxs.length !== 2)) {
       throw txMismatch(
         operation,
-        "Atomic onboarding verify bundle requires exact 1 submit_extension and 1 open_advance instruction",
+        "Atomic onboarding verify bundle requires exact 1 submit_extension and 1 open_advance (plus optional trailing route_and_recoup)",
       );
     }
     if (inspected.fee_payer === expected.wallet) {
@@ -861,7 +872,6 @@ export function verifyBuiltTransaction(
       throw txMismatch(operation, "submit_extension bond_lamports is below minimum bond");
     }
     const expectedExtPda = extensionPda(sponsorKey, expected.wallet).toBase58();
-    const systemProgramId = "11111111111111111111111111111111";
     if (
       extIx.accounts.length !== 4 ||
       extIx.accounts[0] !== expectedExtPda ||
@@ -902,6 +912,60 @@ export function verifyBuiltTransaction(
         `expected.payoutTo (${expectedPayoutPubkey.toBase58()}) differs from atomic onboarding Advance PDA (${derivedAdvPk.toBase58()})`,
       );
     }
+
+    // Validate optional trailing excess-recoupment pair (`[SystemProgram.transfer, route_and_recoup]`).
+    if (systemIxs.length > 0 || creditIxs.length === 2) {
+      if (systemIxs.length !== 1 || creditIxs.length !== 2) {
+        throw txMismatch(
+          operation,
+          "Atomic onboarding excess sweep requires exact 1 SystemProgram.transfer paired with 1 trailing route_and_recoup",
+        );
+      }
+      const { ix: sysIx, txIndex: sysTxIndex } = systemIxs[0];
+      const { ix: recoupIx, txIndex: recoupTxIndex } = creditIxs[1];
+      if (sysTxIndex !== primary.txIndex + 1 || recoupTxIndex !== sysTxIndex + 1) {
+        throw txMismatch(
+          operation,
+          "Atomic onboarding excess sweep [transfer, route_and_recoup] must immediately follow verify_task_attested",
+        );
+      }
+      const sysData = Buffer.from(sysIx.data_base64, "base64");
+      if (sysData.length !== 12 || sysData.readUInt32LE(0) !== 2) {
+        throw txMismatch(operation, "Atomic onboarding SystemProgram instruction must be SystemProgram.transfer");
+      }
+      const sweepLamports = new DataView(sysData.buffer, sysData.byteOffset + 4, 8).getBigUint64(0, true);
+      if (sweepLamports === 0n || sweepLamports >= advanceLamports) {
+        throw txMismatch(
+          operation,
+          `Atomic onboarding excess sweep lamports ${sweepLamports} must be in 1..${advanceLamports - 1n}`,
+        );
+      }
+      if (
+        sysIx.accounts.length !== 2 ||
+        sysIx.accounts[0] !== expected.wallet ||
+        sysIx.accounts[1] !== derivedAdvPk.toBase58()
+      ) {
+        throw txMismatch(
+          operation,
+          "Atomic onboarding excess transfer must move lamports strictly from agent wallet to Advance PDA",
+        );
+      }
+      const recoupData = Buffer.from(recoupIx.data_base64, "base64");
+      if (
+        recoupData.length !== 8 ||
+        !recoupData.equals(routeAndRecoupDiscriminator()) ||
+        recoupIx.accounts.length !== 3 ||
+        recoupIx.accounts[0] !== derivedAdvPk.toBase58() ||
+        recoupIx.accounts[1] !== sponsorKey ||
+        recoupIx.accounts[2] !== expected.wallet
+      ) {
+        throw txMismatch(
+          operation,
+          "Atomic onboarding trailing route_and_recoup accounts/data do not match canonical onboarding tuple",
+        );
+      }
+    }
+
     atomicOnboardAdvancePda = derivedAdvPk;
     atomicOnboardAdvTxIndex = advTxIndex;
   }

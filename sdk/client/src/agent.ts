@@ -95,8 +95,8 @@ export type SwarmNetwork = "mainnet" | "devnet";
 /** Default EVM gas price ceiling (`maxFeePerGas` = 50 gwei). */
 export const DEFAULT_MAX_NETWORK_FEE_WEI = 50_000_000_000n;
 
-/** Recoupable SOL advance (`1_517_280` lamports = exact `AgentState` rent, `0` extractable SOL) bundled atomically into zero-extraction `build-verify` onboarding. */
-export const ONBOARD_ADVANCE_LAMPORTS = 1_517_280;
+/** On-chain `extension-credit` advance floor (`1_000_000` lamports); any surplus above live `AgentState` rent (`561,350` lamports) is immediately recouped to the sponsor inside the same atomic `build-verify` transaction so `0` liquid SOL is extractable. */
+export const ONBOARD_ADVANCE_LAMPORTS = 1_000_000;
 
 /** Minimum SOL balance (`0.00255 SOL` = `2_550_000` lamports) required for self-paid `AgentState` initialization + lifecycle fees. */
 export const MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS = 2_550_000;

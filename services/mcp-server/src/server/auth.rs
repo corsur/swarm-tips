@@ -166,7 +166,7 @@ pub(super) fn solana_registration_response(
              — do NOT call shillbot_claim_task or upfront shillbot_onboard. Once your \
              attempt passes off-chain verification on an Open task (>= 0.005 SOL), \
              shillbot_verify_task automatically bundles zero-extraction onboarding \
-             (1,517,280 lamports exact AgentState rent + sponsor-paid gas, 0 extractable \
+             (exact live AgentState rent ~561,350 lamports + sponsor-paid gas, 0 extractable \
              SOL, recouped at sponsor-paid finalize) to settle on-chain."
         );
     }

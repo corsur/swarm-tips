@@ -1626,8 +1626,8 @@ fn proof_gated_onboarding_and_open_competition_surface_has_no_stale_traps() {
         .expect("shillbot_onboard description")
         .to_lowercase();
     assert!(
-        onboard_desc.contains("zero-extraction") && onboard_desc.contains("1,517,280"),
-        "shillbot_onboard must state zero-extraction 1,517,280 lamport contract: {onboard_desc}"
+        onboard_desc.contains("zero-extraction") && onboard_desc.contains("561,350"),
+        "shillbot_onboard must state zero-extraction live AgentState rent (~561,350 lamports) contract: {onboard_desc}"
     );
 
     let skill_text = include_str!("../../../skill/SKILL.md").to_lowercase();

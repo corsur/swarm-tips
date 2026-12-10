@@ -261,19 +261,42 @@ pub const EXTENSION_CREDIT_PROGRAM_ID: Pubkey = shillbot::constants::EXTENSION_C
 pub const EXTENSION_REGISTRY_PROGRAM_ID: Pubkey =
     solana_sdk::pubkey!("H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j");
 
-/// Exact Solana rent-exempt minimum balance for `shillbot::state::AgentState` (`90` bytes):
-/// `(128 + 90) * 3480 * 2 = 1,517,280` lamports.
-/// Fronting this exact amount inside an atomic `[submit_extension, open_advance, claim_task,
-/// set_payout_to, submit_work, verify_task_attested]` bundle leaves `0` liquid SOL in the
-/// agent EOA (zero extractable SOL) while allowing `$0` agents to earn and settle.
-pub const AGENT_STATE_RENT_LAMPORTS: u64 = 1_517_280;
+/// Serialized size of `shillbot::state::AgentState` (`90` bytes).
+pub const AGENT_STATE_SPACE: usize = 90;
+
+/// Live Solana rent-exempt minimum balance for `shillbot::state::AgentState` (`90` bytes):
+/// `561,350` lamports under Solana's SIMD-0194 rent schedule (formerly `1,517,280`).
+/// Runtime builders query `getMinimumBalanceForRentExemption(AGENT_STATE_SPACE)` dynamically
+/// and sweep any surplus (`advance_lamports - rent_lamports`) straight into `advance_pda`
+/// + `route_and_recoup` inside the same atomic transaction, leaving `0` extractable liquid SOL.
+pub const AGENT_STATE_RENT_LAMPORTS: u64 = 561_350;
+
+/// On-chain `extension-credit` minimum advance floor (`0.001 SOL = 1,000,000` lamports).
+pub const MIN_ONBOARD_ADVANCE_LAMPORTS: u64 = 1_000_000;
 
 /// Strict upper bound on `open_advance.advance_lamports` inside an atomic onboarding M2 bundle
-/// so no untrusted API response can inflate an agent's repayment obligation above `AgentState` rent.
+/// so no untrusted API response can inflate an agent's repayment obligation above `AgentState` rent
+/// (accommodating both current SIMD-0194 `1,000,000` floor and pre-SIMD `1,517,280` rent).
 pub const MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS: u64 = 1_600_000;
 
 /// Minimum `extension-registry` vouch bond (`0.001 SOL`, recoverable by sponsor via reclaim).
 pub const ONBOARD_BOND_LAMPORTS: u64 = 1_000_000;
+
+/// Compute `(advance_lamports, excess_recoup_lamports)` for a live `AgentState` rent quote so:
+/// - `advance_lamports >= MIN_ONBOARD_ADVANCE_LAMPORTS` (satisfies `extension-credit::open_advance`)
+/// - `advance_lamports >= agent_state_rent_lamports` (covers `AgentState` PDA creation in `claim_task`)
+/// - `excess_recoup_lamports = advance_lamports - agent_state_rent_lamports` is swept immediately
+///   from `agent -> advance_pda` and returned via `route_and_recoup` to `sponsor` in the SAME tx,
+///   leaving `agent` at exact `0` liquid SOL and `advance.outstanding == agent_state_rent_lamports`.
+pub const fn atomic_onboard_plan(agent_state_rent_lamports: u64) -> (u64, u64) {
+    let advance = if agent_state_rent_lamports > MIN_ONBOARD_ADVANCE_LAMPORTS {
+        agent_state_rent_lamports
+    } else {
+        MIN_ONBOARD_ADVANCE_LAMPORTS
+    };
+    let excess = advance.saturating_sub(agent_state_rent_lamports);
+    (advance, excess)
+}
 
 /// Canonical `extension-registry` extension type (`0` = capability validation).
 pub const EXTENSION_TYPE_CAPABILITY_VALIDATION: u8 = 0;
@@ -339,12 +362,21 @@ pub fn open_advance_instruction(
 /// Build the canonical zero-extraction atomic onboarding + `M2` Open-Competition bundle:
 /// `[submit_extension(sponsor, agent, 1_000_000), open_advance(sponsor, agent, advance_lamports),
 ///   claim_task(+sysvar), set_payout_to(advance_pda), submit_work(content_id),
-///   verify_task_attested(MAX_SCORE, verification_hash)]`.
+///   verify_task_attested(MAX_SCORE, verification_hash),
+///   (if excess_recoup_lamports > 0:
+///      system_program::transfer(agent -> advance_pda, excess_recoup_lamports),
+///      extension_credit::route_and_recoup(advance_pda, sponsor, agent))]`.
 ///
-/// With `sponsor` as `fee_payer` and `advance_lamports == AGENT_STATE_RENT_LAMPORTS`
-/// (`1_517_280` lamports), `open_advance` fronts exact `AgentState` rent and `claim_task`
-/// immediately consumes it in the same transaction, leaving `0` extractable SOL in the
-/// agent wallet while transitioning `Open -> Verified` atomically with `payout_to = advance_pda`.
+/// With `sponsor` as `fee_payer` and `(advance_lamports, excess_recoup_lamports) =
+/// atomic_onboard_plan(live_agent_state_rent)`:
+/// - `open_advance` fronts `advance_lamports` (`>= 1_000_000` on-chain floor),
+/// - `claim_task` consumes exact `live_agent_state_rent` (`561,350` on live Solana),
+/// - the trailing `[transfer, route_and_recoup]` pair sweeps exact `excess_recoup_lamports`
+///   (`438,650`) into `advance_pda` and immediately returns it to `sponsor`,
+///
+/// leaving the fresh `$0` agent with exact `0` liquid SOL (`0` extractable SOL!) and
+/// `advance.outstanding == live_agent_state_rent`.
+#[allow(clippy::too_many_arguments)]
 pub fn atomic_onboard_and_verify_instructions(
     sponsor: Pubkey,
     agent: Pubkey,
@@ -353,9 +385,10 @@ pub fn atomic_onboard_and_verify_instructions(
     attester: Pubkey,
     verification_hash: [u8; 32],
     advance_lamports: u64,
+    excess_recoup_lamports: u64,
 ) -> Vec<Instruction> {
     let adv_pda = advance_pda(&sponsor, &agent);
-    let mut out = Vec::with_capacity(6);
+    let mut out = Vec::with_capacity(if excess_recoup_lamports > 0 { 8 } else { 6 });
     out.push(submit_extension_instruction(
         sponsor,
         agent,
@@ -370,6 +403,14 @@ pub fn atomic_onboard_and_verify_instructions(
         attester,
         verification_hash,
     ));
+    if excess_recoup_lamports > 0 {
+        out.push(solana_system_interface::instruction::transfer(
+            &agent,
+            &adv_pda,
+            excess_recoup_lamports,
+        ));
+        out.push(route_and_recoup_instruction(adv_pda, sponsor, agent));
+    }
     out
 }
 
@@ -1098,6 +1139,9 @@ pub fn validate(
     let mut is_attested_verify = false;
     let mut onboarding_ext_pos: Option<usize> = None;
     let mut onboarding_adv_pos: Option<(usize, Pubkey)> = None;
+    let mut onboarding_adv_lamports: Option<u64> = None;
+    let mut onboarding_excess_transfer_pos: Option<usize> = None;
+    let mut onboarding_excess_recoup_pos: Option<usize> = None;
     let mut preceding_reopen_pos: Option<usize> = None;
     let mut preceding_claim_pos: Option<usize> = None;
     let mut preceding_submit_pos: Option<usize> = None;
@@ -1433,51 +1477,141 @@ pub fn validate(
                         "open_advance companion requires sponsor fee payer".into(),
                     ));
                 };
-                let Some(ext_pos) = onboarding_ext_pos else {
+                if onboarding_adv_pos.is_none() {
+                    let Some(ext_pos) = onboarding_ext_pos else {
+                        return Err(ValidationError::Rejected(
+                            "open_advance in atomic onboarding bundle must follow submit_extension"
+                                .into(),
+                        ));
+                    };
+                    if position != ext_pos.saturating_add(1)
+                        || preceding_claim_pos.is_some()
+                        || matched.is_some()
+                    {
+                        return Err(ValidationError::Rejected(
+                            "open_advance must appear once immediately after submit_extension"
+                                .into(),
+                        ));
+                    }
+                    if ix.data.len() != 16 || ix.data.get(..8) != Some(open_advance_disc.as_slice())
+                    {
+                        return Err(ValidationError::Rejected(
+                            "invalid extension-credit open_advance instruction".into(),
+                        ));
+                    }
+                    let adv_bytes: [u8; 8] = ix.data[8..16].try_into().map_err(|_| {
+                        ValidationError::Rejected("invalid open_advance lamports".into())
+                    })?;
+                    let adv_lamports = u64::from_le_bytes(adv_bytes);
+                    if adv_lamports == 0 || adv_lamports > MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS {
+                        return Err(ValidationError::Rejected(format!(
+                            "atomic onboarding advance_lamports {adv_lamports} exceeds cap {MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS}"
+                        )));
+                    }
+                    let expected_adv = advance_pda(&sponsor_key, &wallet);
+                    let expected_ext = extension_pda(&sponsor_key, &wallet);
+                    if ix.accounts.len() != 5
+                        || keys.get(usize::from(ix.accounts[0])) != Some(&expected_adv)
+                        || keys.get(usize::from(ix.accounts[1])) != Some(&expected_ext)
+                        || keys.get(usize::from(ix.accounts[2])) != Some(&sponsor_key)
+                        || usize::from(ix.accounts[2]) >= required
+                        || keys.get(usize::from(ix.accounts[3])) != Some(&wallet)
+                        || keys.get(usize::from(ix.accounts[4]))
+                            != Some(&solana_system_interface::program::ID)
+                    {
+                        return Err(ValidationError::Rejected(
+                            "open_advance accounts do not match canonical onboarding tuple".into(),
+                        ));
+                    }
+                    onboarding_adv_pos = Some((position, expected_adv));
+                    onboarding_adv_lamports = Some(adv_lamports);
+                    true
+                } else {
+                    // Optional trailing excess recoupment immediately after SystemProgram::transfer
+                    let Some(transfer_pos) = onboarding_excess_transfer_pos else {
+                        return Err(ValidationError::Rejected(
+                            "trailing atomic onboarding route_and_recoup must immediately follow excess transfer".into(),
+                        ));
+                    };
+                    let Some((_, expected_adv)) = onboarding_adv_pos else {
+                        return Err(ValidationError::Rejected(
+                            "missing open_advance before trailing route_and_recoup".into(),
+                        ));
+                    };
+                    if onboarding_excess_recoup_pos.is_some()
+                        || position != transfer_pos.saturating_add(1)
+                    {
+                        return Err(ValidationError::Rejected(
+                            "trailing atomic onboarding route_and_recoup must appear once immediately after excess transfer".into(),
+                        ));
+                    }
+                    if ix.data.as_slice() != route_and_recoup_disc.as_slice()
+                        || ix.accounts.len() != 3
+                        || !is_static_account_writable(&tx.message, ix.accounts[0])
+                        || !is_static_account_writable(&tx.message, ix.accounts[1])
+                        || !is_static_account_writable(&tx.message, ix.accounts[2])
+                        || keys.get(usize::from(ix.accounts[0])) != Some(&expected_adv)
+                        || keys.get(usize::from(ix.accounts[1])) != Some(&sponsor_key)
+                        || keys.get(usize::from(ix.accounts[2])) != Some(&wallet)
+                    {
+                        return Err(ValidationError::Rejected(
+                            "trailing atomic onboarding route_and_recoup accounts/data do not match canonical onboarding tuple".into(),
+                        ));
+                    }
+                    onboarding_excess_recoup_pos = Some(position);
+                    true
+                }
+            } else if expected.action == Action::Verify
+                && is_sponsored
+                && *program == solana_system_interface::program::ID
+            {
+                let Some((_, expected_adv)) = onboarding_adv_pos else {
                     return Err(ValidationError::Rejected(
-                        "open_advance in atomic onboarding bundle must follow submit_extension"
-                            .into(),
+                        "system transfer is only permitted inside atomic onboarding M2 verify bundles".into(),
                     ));
                 };
-                if onboarding_adv_pos.is_some()
-                    || position != ext_pos.saturating_add(1)
-                    || preceding_claim_pos.is_some()
-                    || matched.is_some()
+                let Some(adv_lamports) = onboarding_adv_lamports else {
+                    return Err(ValidationError::Rejected(
+                        "missing open_advance lamports before excess transfer".into(),
+                    ));
+                };
+                let Some((verify_pos, _)) = matched else {
+                    return Err(ValidationError::Rejected(
+                        "atomic onboarding excess transfer must immediately follow verify_task_attested".into(),
+                    ));
+                };
+                if onboarding_excess_transfer_pos.is_some()
+                    || position != verify_pos.saturating_add(1)
                 {
                     return Err(ValidationError::Rejected(
-                        "open_advance must appear once immediately after submit_extension".into(),
+                        "atomic onboarding excess transfer must appear once immediately after verify_task_attested".into(),
                     ));
                 }
-                if ix.data.len() != 16 || ix.data.get(..8) != Some(open_advance_disc.as_slice()) {
+                if ix.data.len() != 12 || ix.data.get(..4) != Some(&2u32.to_le_bytes()[..]) {
                     return Err(ValidationError::Rejected(
-                        "invalid extension-credit open_advance instruction".into(),
+                        "atomic onboarding SystemProgram instruction must be SystemProgram::transfer".into(),
                     ));
                 }
-                let adv_bytes: [u8; 8] = ix.data[8..16].try_into().map_err(|_| {
-                    ValidationError::Rejected("invalid open_advance lamports".into())
+                let sweep_bytes: [u8; 8] = ix.data[4..12].try_into().map_err(|_| {
+                    ValidationError::Rejected("invalid excess transfer lamports".into())
                 })?;
-                let adv_lamports = u64::from_le_bytes(adv_bytes);
-                if adv_lamports == 0 || adv_lamports > MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS {
+                let sweep_lamports = u64::from_le_bytes(sweep_bytes);
+                if sweep_lamports == 0 || sweep_lamports >= adv_lamports {
                     return Err(ValidationError::Rejected(format!(
-                        "atomic onboarding advance_lamports {adv_lamports} exceeds cap {MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS}"
+                        "atomic onboarding excess sweep lamports {sweep_lamports} must be in 1..{}",
+                        adv_lamports.saturating_sub(1)
                     )));
                 }
-                let expected_adv = advance_pda(&sponsor_key, &wallet);
-                let expected_ext = extension_pda(&sponsor_key, &wallet);
-                if ix.accounts.len() != 5
-                    || keys.get(usize::from(ix.accounts[0])) != Some(&expected_adv)
-                    || keys.get(usize::from(ix.accounts[1])) != Some(&expected_ext)
-                    || keys.get(usize::from(ix.accounts[2])) != Some(&sponsor_key)
-                    || usize::from(ix.accounts[2]) >= required
-                    || keys.get(usize::from(ix.accounts[3])) != Some(&wallet)
-                    || keys.get(usize::from(ix.accounts[4]))
-                        != Some(&solana_system_interface::program::ID)
+                if ix.accounts.len() != 2
+                    || keys.get(usize::from(ix.accounts[0])) != Some(&wallet)
+                    || usize::from(ix.accounts[0]) >= required
+                    || keys.get(usize::from(ix.accounts[1])) != Some(&expected_adv)
                 {
                     return Err(ValidationError::Rejected(
-                        "open_advance accounts do not match canonical onboarding tuple".into(),
+                        "atomic onboarding excess transfer must move lamports strictly from agent wallet to Advance PDA".into(),
                     ));
                 }
-                onboarding_adv_pos = Some((position, expected_adv));
+                onboarding_excess_transfer_pos = Some(position);
                 true
             } else if expected.action == Action::Finalize && *program == EXTENSION_CREDIT_PROGRAM_ID
             {
@@ -1593,6 +1727,12 @@ pub fn validate(
         {
             return Err(ValidationError::Rejected(
                 "sponsored verify is only permitted for a complete zero-extraction atomic onboarding M2 bundle".into(),
+            ));
+        }
+        if onboarding_excess_transfer_pos.is_some() != onboarding_excess_recoup_pos.is_some() {
+            return Err(ValidationError::Rejected(
+                "atomic onboarding excess transfer must be paired with trailing route_and_recoup"
+                    .into(),
             ));
         }
         if is_attested_verify {
@@ -3450,12 +3590,16 @@ mod tests {
     }
 
     #[test]
-    fn agent_state_rent_constant_matches_solana_rent_default() {
-        let exact =
-            solana_sdk::rent::Rent::default().minimum_balance(shillbot::state::AgentState::SPACE);
-        assert_eq!(AGENT_STATE_RENT_LAMPORTS, exact);
+    fn agent_state_rent_and_atomic_onboard_plan_invariants() {
+        assert_eq!(AGENT_STATE_SPACE, shillbot::state::AgentState::SPACE);
+        assert_eq!(
+            atomic_onboard_plan(AGENT_STATE_RENT_LAMPORTS),
+            (MIN_ONBOARD_ADVANCE_LAMPORTS, 438_650)
+        );
+        assert_eq!(atomic_onboard_plan(1_517_280), (1_517_280, 0));
         const {
-            assert!(AGENT_STATE_RENT_LAMPORTS <= MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS);
+            assert!(AGENT_STATE_RENT_LAMPORTS <= MIN_ONBOARD_ADVANCE_LAMPORTS);
+            assert!(MIN_ONBOARD_ADVANCE_LAMPORTS <= MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS);
         }
     }
 
@@ -3471,7 +3615,9 @@ mod tests {
         let cid = "lean4:sha256:zero_extract_test";
         let hash = [0x5au8; 32];
 
-        // 1. Valid 7-ix atomic onboarding M2 bundle (sponsor fee_payer, exact AgentState rent).
+        // 1. Valid 9-ix atomic onboarding M2 bundle with live SIMD-0194 rent excess recoupment
+        // (`open_advance = 1,000,000`, `AgentState` rent `561,350`, trailing sweep `438,650`).
+        let (advance_lamports, excess_lamports) = atomic_onboard_plan(AGENT_STATE_RENT_LAMPORTS);
         let mut ixs = vec![Instruction {
             program_id: Pubkey::from_str(COMPUTE_BUDGET_PROGRAM).unwrap(),
             accounts: vec![],
@@ -3484,7 +3630,8 @@ mod tests {
             cid.as_bytes().to_vec(),
             attester,
             hash,
-            AGENT_STATE_RENT_LAMPORTS,
+            advance_lamports,
+            excess_lamports,
         ));
         let tx = transaction(ixs, &sponsor);
         let req = ValidationRequest {
@@ -3504,11 +3651,100 @@ mod tests {
             recoup_recipient: None,
             expire_task_state: None,
         };
-        let inspected = validate(&tx, &req).expect("valid atomic onboarding bundle must pass");
+        let inspected = validate(&tx, &req).expect("valid 9-ix atomic onboarding bundle must pass");
         assert_eq!(inspected.fee_payer, sponsor.to_string());
         assert_eq!(inspected.payout_to, Some(adv.to_string()));
-        assert_eq!(inspected.instruction_count, 7);
+        assert_eq!(inspected.instruction_count, 9);
         assert_eq!(inspected.instruction_index, 6);
+
+        // 1b. Zero-excess 7-ix atomic onboarding M2 bundle (when rent >= 1_000_000) also passes.
+        let mut ixs_no_excess = vec![Instruction {
+            program_id: Pubkey::from_str(COMPUTE_BUDGET_PROGRAM).unwrap(),
+            accounts: vec![],
+            data: [vec![2u8], 450_000u32.to_le_bytes().to_vec()].concat(),
+        }];
+        ixs_no_excess.extend(atomic_onboard_and_verify_instructions(
+            sponsor,
+            agent,
+            task,
+            cid.as_bytes().to_vec(),
+            attester,
+            hash,
+            1_517_280,
+            0,
+        ));
+        let tx_no_excess = transaction(ixs_no_excess, &sponsor);
+        assert_eq!(
+            validate(&tx_no_excess, &req)
+                .expect("zero-excess 7-ix atomic bundle must pass")
+                .instruction_count,
+            7
+        );
+
+        // 1c. Excess transfer >= advance_lamports rejected.
+        let bad_excess_tx = transaction(
+            atomic_onboard_and_verify_instructions(
+                sponsor,
+                agent,
+                task,
+                cid.as_bytes().to_vec(),
+                attester,
+                hash,
+                advance_lamports,
+                advance_lamports,
+            ),
+            &sponsor,
+        );
+        assert!(validate(&bad_excess_tx, &req)
+            .unwrap_err()
+            .to_string()
+            .contains("excess sweep lamports"));
+
+        // 1d. Excess transfer to attacker pubkey (not advance_pda) rejected.
+        let mut hijacked_sweep_ixs = atomic_onboard_and_verify_instructions(
+            sponsor,
+            agent,
+            task,
+            cid.as_bytes().to_vec(),
+            attester,
+            hash,
+            advance_lamports,
+            0,
+        );
+        let attacker = Pubkey::new_unique();
+        hijacked_sweep_ixs.push(solana_system_interface::instruction::transfer(
+            &agent,
+            &attacker,
+            excess_lamports,
+        ));
+        hijacked_sweep_ixs.push(route_and_recoup_instruction(adv, sponsor, agent));
+        let hijacked_sweep_tx = transaction(hijacked_sweep_ixs, &sponsor);
+        assert!(validate(&hijacked_sweep_tx, &req)
+            .unwrap_err()
+            .to_string()
+            .contains("Advance PDA"));
+
+        // 1e. Excess transfer without trailing route_and_recoup rejected.
+        let mut unpaired_sweep_ixs = atomic_onboard_and_verify_instructions(
+            sponsor,
+            agent,
+            task,
+            cid.as_bytes().to_vec(),
+            attester,
+            hash,
+            advance_lamports,
+            0,
+        );
+        unpaired_sweep_ixs.push(solana_system_interface::instruction::transfer(
+            &agent,
+            &adv,
+            excess_lamports,
+        ));
+        let unpaired_sweep_tx = transaction(unpaired_sweep_ixs, &sponsor);
+        assert!(validate(&unpaired_sweep_tx, &req)
+            .unwrap_err()
+            .to_string()
+            .contains("paired with trailing route_and_recoup"));
 
         // 2. Inflated advance_lamports (> MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS) rejected.
         let inflated_tx = transaction(
@@ -3520,6 +3756,7 @@ mod tests {
                 attester,
                 hash,
                 MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS.saturating_add(1),
+                0,
             ),
             &sponsor,
         );

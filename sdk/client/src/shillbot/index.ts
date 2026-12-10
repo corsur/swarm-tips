@@ -46,8 +46,12 @@ export const EXTENSION_CREDIT_PROGRAM_ID = new PublicKey(
 export const EXTENSION_REGISTRY_PROGRAM_ID = new PublicKey(
   "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j"
 );
-/** Exact Solana rent-exempt balance for `AgentState` (90 bytes): 1,517,280 lamports (zero extractable SOL). */
-export const AGENT_STATE_RENT_LAMPORTS = 1_517_280n;
+/** Serialized byte size of `shillbot::state::AgentState`. */
+export const AGENT_STATE_SPACE = 90;
+/** Live Solana rent-exempt balance for `AgentState` (90 bytes): 561,350 lamports under SIMD-0194. */
+export const AGENT_STATE_RENT_LAMPORTS = 561_350n;
+/** On-chain `extension-credit` minimum advance floor (`0.001 SOL`). */
+export const MIN_ONBOARD_ADVANCE_LAMPORTS = 1_000_000n;
 /** Strict upper bound on `open_advance.advance_lamports` inside an atomic onboarding M2 bundle. */
 export const MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS = 1_600_000n;
 /** Minimum `extension-registry` vouch bond (`0.001 SOL`). */

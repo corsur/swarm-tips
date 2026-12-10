@@ -2483,8 +2483,8 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
     expect(pyFinOk.status).toBe(0);
   });
 
-  it("auto-onboards an underfunded Solana wallet (1,517,280 exact AgentState rent advance) and verifies on-chain Advance PDA on Mainnet", async () => {
-    expect(ONBOARD_ADVANCE_LAMPORTS).toBe(1_517_280);
+  it("auto-onboards an underfunded Solana wallet (1,000,000 advance floor with live rent recoup) and verifies on-chain Advance PDA on Mainnet", async () => {
+    expect(ONBOARD_ADVANCE_LAMPORTS).toBe(1_000_000);
     expect(MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS).toBe(2_550_000);
 
     const agentKp = Keypair.generate();
@@ -2699,7 +2699,7 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
       expect(JSON.parse(onboardOut)).toEqual({
         onboarded: true,
         wallet: solKp.publicKey.toBase58(),
-        advance_lamports: 1_517_280,
+        advance_lamports: 1_000_000,
       });
 
       const evmJwt = makeJwt(expectedEvmAddress, Math.floor(Date.now() / 1000) + 3600);
@@ -3774,8 +3774,136 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
       return Buffer.from(vtx.serialize()).toString("base64");
     };
 
-    const validAtomicTx = buildAtomicVerifyB64(AGENT_STATE_RENT_LAMPORTS, advPk);
-    const inspected = verifyBuiltTransaction(validAtomicTx, {
+    const buildAtomicVerifyB64WithSweep = (
+      advanceLamports: bigint,
+      payoutTarget: PublicKey,
+      excessLamports: bigint,
+      sweepTarget: PublicKey = advPk,
+      includeRecoup = true,
+    ): string => {
+      const advData = Buffer.alloc(16);
+      openAdvanceDiscriminator().copy(advData, 0);
+      advData.writeBigUInt64LE(advanceLamports, 8);
+      const extData = Buffer.alloc(17);
+      submitExtensionDiscriminator().copy(extData, 0);
+      extData[8] = 0;
+      extData.writeBigUInt64LE(ONBOARD_BOND_LAMPORTS, 9);
+      const payoutData = Buffer.concat([
+        shillbotInstructionDiscriminator("set_payout_to"),
+        payoutTarget.toBuffer(),
+      ]);
+      const cidBuf = Buffer.from("lean4:sha256:zero_extract", "utf8");
+      const subData = Buffer.alloc(12 + cidBuf.length);
+      shillbotInstructionDiscriminator("submit_work").copy(subData, 0);
+      subData.writeUInt32LE(cidBuf.length, 8);
+      cidBuf.copy(subData, 12);
+      const verData = Buffer.alloc(48);
+      shillbotInstructionDiscriminator("verify_task_attested").copy(verData, 0);
+      verData.writeBigUInt64LE(1_000_000n, 8);
+      verData.fill(0x5a, 16, 48);
+
+      const ixs: TransactionInstruction[] = [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 450_000 }),
+        new TransactionInstruction({
+          programId: EXTENSION_REGISTRY_PROGRAM_ID,
+          keys: [
+            { pubkey: extPk, isSigner: false, isWritable: true },
+            { pubkey: sponsorKp.publicKey, isSigner: true, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: false, isWritable: false },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+          ],
+          data: extData,
+        }),
+        new TransactionInstruction({
+          programId: EXTENSION_CREDIT_PROGRAM_ID,
+          keys: [
+            { pubkey: advPk, isSigner: false, isWritable: true },
+            { pubkey: extPk, isSigner: false, isWritable: false },
+            { pubkey: sponsorKp.publicKey, isSigner: true, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: false, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+          ],
+          data: advData,
+        }),
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: globalPk, isSigner: false, isWritable: false },
+            { pubkey: agentStatePk, isSigner: false, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: true, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+            { pubkey: SYSVAR_INSTRUCTIONS_PUBKEY, isSigner: false, isWritable: false },
+          ],
+          data: shillbotInstructionDiscriminator("claim_task"),
+        }),
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: true, isWritable: false },
+          ],
+          data: payoutData,
+        }),
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: globalPk, isSigner: false, isWritable: false },
+            { pubkey: agentStatePk, isSigner: false, isWritable: true },
+            { pubkey: agentKp.publicKey, isSigner: true, isWritable: false },
+          ],
+          data: subData,
+        }),
+        new TransactionInstruction({
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: taskPk, isSigner: false, isWritable: true },
+            { pubkey: globalPk, isSigner: false, isWritable: false },
+            { pubkey: attesterKp.publicKey, isSigner: true, isWritable: false },
+          ],
+          data: verData,
+        }),
+      ];
+      if (excessLamports > 0n) {
+        ixs.push(
+          SystemProgram.transfer({
+            fromPubkey: agentKp.publicKey,
+            toPubkey: sweepTarget,
+            lamports: Number(excessLamports),
+          }),
+        );
+        if (includeRecoup) {
+          ixs.push(
+            new TransactionInstruction({
+              programId: EXTENSION_CREDIT_PROGRAM_ID,
+              keys: [
+                { pubkey: advPk, isSigner: false, isWritable: true },
+                { pubkey: sponsorKp.publicKey, isSigner: false, isWritable: true },
+                { pubkey: agentKp.publicKey, isSigner: false, isWritable: true },
+              ],
+              data: routeAndRecoupDiscriminator(),
+            }),
+          );
+        }
+      }
+      const msg = new TransactionMessage({
+        payerKey: sponsorKp.publicKey,
+        recentBlockhash: blockhash,
+        instructions: ixs,
+      }).compileToV0Message();
+      const vtx = new VersionedTransaction(msg);
+      vtx.sign([sponsorKp, attesterKp]);
+      return Buffer.from(vtx.serialize()).toString("base64");
+    };
+
+    // Valid 9-ix live SIMD-0194 atomic bundle (`open_advance = 1_000_000`, `excess = 438_650`)
+    const validSweptAtomicTx = buildAtomicVerifyB64WithSweep(
+      1_000_000n,
+      advPk,
+      1_000_000n - AGENT_STATE_RENT_LAMPORTS,
+    );
+    const inspected = verifyBuiltTransaction(validSweptAtomicTx, {
       action: "verify",
       network: "mainnet",
       wallet: agentKp.publicKey.toBase58(),
@@ -3785,6 +3913,65 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
       contentId: "lean4:sha256:zero_extract",
     });
     expect(inspected.fee_payer).toBe(sponsorKp.publicKey.toBase58());
+    expect(inspected.instructions.length).toBe(9);
+
+    // Valid 7-ix zero-excess atomic bundle also passes.
+    const validAtomicTx = buildAtomicVerifyB64(1_517_280n, advPk);
+    expect(
+      verifyBuiltTransaction(validAtomicTx, {
+        action: "verify",
+        network: "mainnet",
+        wallet: agentKp.publicKey.toBase58(),
+        taskPda: taskPk.toBase58(),
+        payoutTo: advPk.toBase58(),
+        oracleAuthority: attesterKp.publicKey.toBase58(),
+        contentId: "lean4:sha256:zero_extract",
+      }).instructions.length,
+    ).toBe(7);
+
+    // Excess sweep >= advanceLamports must fail closed.
+    const badExcessTx = buildAtomicVerifyB64WithSweep(1_000_000n, advPk, 1_000_000n);
+    expect(() =>
+      verifyBuiltTransaction(badExcessTx, {
+        action: "verify",
+        network: "mainnet",
+        wallet: agentKp.publicKey.toBase58(),
+        taskPda: taskPk.toBase58(),
+      }),
+    ).toThrow(/excess sweep lamports/);
+
+    // Excess sweep to attacker pubkey (not Advance PDA) must fail closed.
+    const hijackedSweepTx = buildAtomicVerifyB64WithSweep(
+      1_000_000n,
+      advPk,
+      438_650n,
+      Keypair.generate().publicKey,
+    );
+    expect(() =>
+      verifyBuiltTransaction(hijackedSweepTx, {
+        action: "verify",
+        network: "mainnet",
+        wallet: agentKp.publicKey.toBase58(),
+        taskPda: taskPk.toBase58(),
+      }),
+    ).toThrow(/Advance PDA/);
+
+    // Excess sweep without paired route_and_recoup must fail closed.
+    const unpairedSweepTx = buildAtomicVerifyB64WithSweep(
+      1_000_000n,
+      advPk,
+      438_650n,
+      advPk,
+      false,
+    );
+    expect(() =>
+      verifyBuiltTransaction(unpairedSweepTx, {
+        action: "verify",
+        network: "mainnet",
+        wallet: agentKp.publicKey.toBase58(),
+        taskPda: taskPk.toBase58(),
+      }),
+    ).toThrow(/paired with 1 trailing route_and_recoup/);
 
     // Inflated advance (> MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS) must fail closed.
     const inflatedTx = buildAtomicVerifyB64(MAX_ATOMIC_ONBOARD_ADVANCE_LAMPORTS + 1n, advPk);
@@ -3798,7 +3985,7 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     ).toThrow(/exceeds cap/);
 
     // Hijacked set_payout_to destination must fail closed even without explicit payoutTo.
-    const hijackedTx = buildAtomicVerifyB64(AGENT_STATE_RENT_LAMPORTS, Keypair.generate().publicKey);
+    const hijackedTx = buildAtomicVerifyB64(1_000_000n, Keypair.generate().publicKey);
     expect(() =>
       verifyBuiltTransaction(hijackedTx, {
         action: "verify",
