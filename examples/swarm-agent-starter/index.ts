@@ -36,8 +36,8 @@ const live = process.env.EXECUTE_LIVE === "1";
 
 const agent = createSwarmAgent({
   signer,
-  mcpBaseUrl: process.env.SWARM_MCP_URL,
-  gameBaseUrl: process.env.SWARM_GAME_URL,
+  mcpUrl: process.env.SWARM_MCP_URL,
+  gameUrl: process.env.SWARM_GAME_URL,
   maxEscrowSpendLamports: live ? 5_000_000n : 0n,
 });
 
