@@ -1,0 +1,550 @@
+//! Default-deny bug-bounty scope registry validator and `.github/SECURITY.md` synchronizer.
+//!
+//! Enforces that:
+//! 1. `policies/bounty-scope.json` uses `default_policy: "deny"`.
+//! 2. Every top-level component under `programs/`, `evm/src/`, `services/`, `crates/`, `sdk/`,
+//!    and `examples/` is explicitly registered (new contracts/crates cannot silently enter scope).
+//! 3. Any component marked `status: "in_scope"` carries explicit founder approval metadata
+//!    (`approved_by`, `approved_at`, 40-char hex `audit_commit`, non-empty `required_checks`
+//!    pointing to real `.github/workflows/*.yml` files) and `cash_bounty_eligible: true`.
+//! 4. Any `pre_audit` or `out_of_scope` component strictly has `cash_bounty_eligible: false`.
+//! 5. No path under `examples/` may ever be marked `in_scope`.
+//! 6. `.github/SECURITY.md` stays byte-synced with the rendered scope tables.
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub const BOUNTY_SCOPE_REL_PATH: &str = "policies/bounty-scope.json";
+pub const SECURITY_MD_REL_PATH: &str = ".github/SECURITY.md";
+pub const BEGIN_MARKER: &str = "<!-- BEGIN:BOUNTY-SCOPE -->";
+pub const END_MARKER: &str = "<!-- END:BOUNTY-SCOPE -->";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeStatus {
+    InScope,
+    PreAudit,
+    OutOfScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BountyScopePolicy {
+    pub version: u32,
+    pub default_policy: String,
+    pub promotion_rule: String,
+    pub components: Vec<BountyComponent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BountyComponent {
+    pub id: String,
+    pub name: String,
+    pub status: ScopeStatus,
+    pub cash_bounty_eligible: bool,
+    pub eigentrust_scope: String,
+    pub networks: Vec<String>,
+    pub paths: Vec<String>,
+    pub approved_by: Option<String>,
+    pub approved_at: Option<String>,
+    pub audit_commit: Option<String>,
+    pub required_checks: Vec<String>,
+    pub notes: String,
+}
+
+pub fn load_bounty_scope(repo_root: &Path) -> Result<BountyScopePolicy> {
+    let path = repo_root.join(BOUNTY_SCOPE_REL_PATH);
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let policy: BountyScopePolicy = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    Ok(policy)
+}
+
+fn is_valid_slug(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        && !id.starts_with('-')
+        && !id.ends_with('-')
+}
+
+fn is_valid_sha40(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_iso_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn collect_required_repo_entries(repo_root: &Path) -> Result<BTreeSet<String>> {
+    let mut required = BTreeSet::new();
+
+    for dir_name in ["programs", "services", "crates", "sdk", "examples"] {
+        let dir = repo_root.join(dir_name);
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                required.insert(format!("{dir_name}/{name}"));
+            }
+        }
+    }
+
+    let evm_src = repo_root.join("evm/src");
+    if evm_src.is_dir() {
+        for entry in std::fs::read_dir(&evm_src)
+            .with_context(|| format!("failed to read {}", evm_src.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let ft = entry.file_type()?;
+            if ft.is_dir() || name.ends_with(".sol") {
+                required.insert(format!("evm/src/{name}"));
+            }
+        }
+    }
+
+    Ok(required)
+}
+
+pub fn validate_bounty_scope(repo_root: &Path, policy: &BountyScopePolicy) -> Result<()> {
+    ensure!(
+        policy.version == 1,
+        "bounty-scope.json version must be 1, got {}",
+        policy.version
+    );
+    ensure!(
+        policy.default_policy == "deny",
+        "bounty-scope.json default_policy must be \"deny\", got {:?}",
+        policy.default_policy
+    );
+    ensure!(
+        !policy.promotion_rule.trim().is_empty(),
+        "bounty-scope.json promotion_rule must not be empty"
+    );
+    ensure!(
+        !policy.components.is_empty(),
+        "bounty-scope.json must declare at least one component"
+    );
+
+    let workflows_dir = repo_root.join(".github/workflows");
+    let mut seen_ids = BTreeSet::new();
+    let mut path_owners: BTreeMap<String, String> = BTreeMap::new();
+
+    for comp in &policy.components {
+        ensure!(
+            is_valid_slug(&comp.id),
+            "invalid component id {:?} (must be lowercase [a-z0-9-])",
+            comp.id
+        );
+        ensure!(
+            seen_ids.insert(comp.id.clone()),
+            "duplicate component id {:?}",
+            comp.id
+        );
+        ensure!(
+            !comp.name.trim().is_empty(),
+            "component {:?} must have a non-empty name",
+            comp.id
+        );
+        ensure!(
+            !comp.paths.is_empty(),
+            "component {:?} must declare at least one path",
+            comp.id
+        );
+        ensure!(
+            matches!(
+                comp.eigentrust_scope.as_str(),
+                "prod_code" | "example" | "doc"
+            ),
+            "component {:?} has invalid eigentrust_scope {:?}",
+            comp.id,
+            comp.eigentrust_scope
+        );
+        ensure!(
+            !comp.required_checks.is_empty(),
+            "component {:?} must list at least one required_checks workflow",
+            comp.id
+        );
+        for wf in &comp.required_checks {
+            let wf_path = workflows_dir.join(wf);
+            ensure!(
+                wf_path.is_file(),
+                "component {:?} references missing workflow .github/workflows/{}",
+                comp.id,
+                wf
+            );
+        }
+
+        for rel in &comp.paths {
+            let normalized = rel.trim_end_matches('/').to_string();
+            ensure!(
+                !normalized.is_empty()
+                    && !normalized.starts_with('/')
+                    && !normalized.contains(".."),
+                "component {:?} has invalid repo path {:?}",
+                comp.id,
+                rel
+            );
+            let full = repo_root.join(&normalized);
+            ensure!(
+                full.exists(),
+                "component {:?} references nonexistent path {:?}",
+                comp.id,
+                normalized
+            );
+            if let Some(prev) = path_owners.insert(normalized.clone(), comp.id.clone()) {
+                bail!(
+                    "path {:?} is claimed by multiple components ({:?} and {:?})",
+                    normalized,
+                    prev,
+                    comp.id
+                );
+            }
+            if normalized.starts_with("examples/") {
+                ensure!(
+                    comp.status == ScopeStatus::OutOfScope,
+                    "path {:?} under examples/ must be out_of_scope (got {:?})",
+                    normalized,
+                    comp.status
+                );
+            }
+        }
+
+        match comp.status {
+            ScopeStatus::InScope => {
+                ensure!(
+                    comp.cash_bounty_eligible,
+                    "in_scope component {:?} must set cash_bounty_eligible = true",
+                    comp.id
+                );
+                ensure!(
+                    comp.eigentrust_scope == "prod_code",
+                    "in_scope component {:?} must set eigentrust_scope = \"prod_code\"",
+                    comp.id
+                );
+                let approved_by = comp
+                    .approved_by
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "in_scope component {:?} requires non-empty approved_by (founder sign-off)",
+                            comp.id
+                        )
+                    })?;
+                ensure!(
+                    approved_by.len() <= 64,
+                    "component {:?} approved_by is too long",
+                    comp.id
+                );
+                let approved_at = comp.approved_at.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "in_scope component {:?} requires approved_at (YYYY-MM-DD)",
+                        comp.id
+                    )
+                })?;
+                ensure!(
+                    is_valid_iso_date(approved_at),
+                    "in_scope component {:?} approved_at must be YYYY-MM-DD, got {:?}",
+                    comp.id,
+                    approved_at
+                );
+                let audit_commit = comp.audit_commit.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "in_scope component {:?} requires 40-hex audit_commit",
+                        comp.id
+                    )
+                })?;
+                ensure!(
+                    is_valid_sha40(audit_commit),
+                    "in_scope component {:?} audit_commit must be 40-char lowercase hex SHA, got {:?}",
+                    comp.id,
+                    audit_commit
+                );
+            }
+            ScopeStatus::PreAudit | ScopeStatus::OutOfScope => {
+                ensure!(
+                    !comp.cash_bounty_eligible,
+                    "{:?} component {:?} MUST set cash_bounty_eligible = false (bounties are default-deny until promoted to in_scope)",
+                    comp.status,
+                    comp.id
+                );
+            }
+        }
+    }
+
+    let required_entries = collect_required_repo_entries(repo_root)?;
+    let mut missing = Vec::new();
+    for entry in required_entries {
+        if !path_owners.contains_key(&entry) {
+            missing.push(entry);
+        }
+    }
+    ensure!(
+        missing.is_empty(),
+        "unregistered component(s) missing from {BOUNTY_SCOPE_REL_PATH} (new contracts/programs/services/crates/examples must be explicitly registered as `pre_audit` or `out_of_scope` first): {missing:#?}"
+    );
+
+    Ok(())
+}
+
+pub fn render_security_md_scope_block(policy: &BountyScopePolicy) -> String {
+    let mut out = String::new();
+    out.push_str(BEGIN_MARKER);
+    out.push('\n');
+    out.push_str(
+        "<!-- Generated by `cargo xtask sync-bounty-scope` from `policies/bounty-scope.json`. Do not edit manually. -->\n\n",
+    );
+    out.push_str(
+        "**Default policy: DENY.** Only components explicitly listed as **`in_scope`** below (promoted after internal blind adversarial audit + founder approval) are eligible for cash SOL bug bounties. Everything marked **`pre_audit`**, **`out_of_scope`**, or unlisted is **not eligible for cash SOL bounties** (`0 SOL`).\n\n",
+    );
+
+    out.push_str("### In Scope (Cash SOL Bounty Eligible)\n\n");
+    out.push_str("| Component ID | Paths | Networks | Approved | Audit Baseline |\n");
+    out.push_str("|---|---|---|---|---|\n");
+    for comp in policy
+        .components
+        .iter()
+        .filter(|c| c.status == ScopeStatus::InScope)
+    {
+        let paths = comp
+            .paths
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let nets = if comp.networks.is_empty() {
+            "—".to_string()
+        } else {
+            comp.networks
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let approved = format!(
+            "{} ({})",
+            comp.approved_by.as_deref().unwrap_or("—"),
+            comp.approved_at.as_deref().unwrap_or("—")
+        );
+        let short_sha = comp
+            .audit_commit
+            .as_deref()
+            .map(|s| &s[..s.len().min(8)])
+            .unwrap_or("—");
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} | `{}` |\n",
+            comp.id, paths, nets, approved, short_sha
+        ));
+    }
+
+    out.push_str("\n### Pre-Audit (Not Eligible for Cash SOL Bounties Yet)\n\n");
+    out.push_str("| Component ID | Paths | Notes |\n");
+    out.push_str("|---|---|---|\n");
+    for comp in policy
+        .components
+        .iter()
+        .filter(|c| c.status == ScopeStatus::PreAudit)
+    {
+        let paths = comp
+            .paths
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("| `{}` | {} | {} |\n", comp.id, paths, comp.notes));
+    }
+
+    out.push_str("\n### Out of Scope (No Cash Bounties)\n\n");
+    out.push_str("| Component ID | Paths | Notes |\n");
+    out.push_str("|---|---|---|\n");
+    for comp in policy
+        .components
+        .iter()
+        .filter(|c| c.status == ScopeStatus::OutOfScope)
+    {
+        let paths = comp
+            .paths
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("| `{}` | {} | {} |\n", comp.id, paths, comp.notes));
+    }
+
+    out.push('\n');
+    out.push_str(END_MARKER);
+    out
+}
+
+pub fn replace_marked_block(existing: &str, rendered_block: &str) -> Result<String> {
+    let start = existing.find(BEGIN_MARKER).ok_or_else(|| {
+        anyhow::anyhow!("{SECURITY_MD_REL_PATH} missing start marker `{BEGIN_MARKER}`")
+    })?;
+    let end_rel = existing[start..].find(END_MARKER).ok_or_else(|| {
+        anyhow::anyhow!("{SECURITY_MD_REL_PATH} missing end marker `{END_MARKER}`")
+    })?;
+    let end = start + end_rel + END_MARKER.len();
+    let mut updated = String::with_capacity(existing.len() + rendered_block.len());
+    updated.push_str(&existing[..start]);
+    updated.push_str(rendered_block);
+    updated.push_str(&existing[end..]);
+    Ok(updated)
+}
+
+pub fn run_sync_bounty_scope(repo_root: &Path, check_only: bool) -> Result<()> {
+    let policy = load_bounty_scope(repo_root)?;
+    validate_bounty_scope(repo_root, &policy)?;
+
+    let security_path = repo_root.join(SECURITY_MD_REL_PATH);
+    let existing = std::fs::read_to_string(&security_path)
+        .with_context(|| format!("failed to read {}", security_path.display()))?;
+    let rendered = render_security_md_scope_block(&policy);
+    let expected = replace_marked_block(&existing, &rendered)?;
+
+    if check_only {
+        ensure!(
+            existing == expected,
+            "{SECURITY_MD_REL_PATH} is out of sync with {BOUNTY_SCOPE_REL_PATH}; run `cargo run --locked -p xtask -- sync-bounty-scope`"
+        );
+        println!(
+            "OK: {} ({} components) and {} are valid and in sync.",
+            BOUNTY_SCOPE_REL_PATH,
+            policy.components.len(),
+            SECURITY_MD_REL_PATH
+        );
+        return Ok(());
+    }
+
+    if existing != expected {
+        std::fs::write(&security_path, expected)
+            .with_context(|| format!("failed to write {}", security_path.display()))?;
+        println!(
+            "Updated {} from {} ({} components).",
+            SECURITY_MD_REL_PATH,
+            BOUNTY_SCOPE_REL_PATH,
+            policy.components.len()
+        );
+    } else {
+        println!(
+            "{} already up to date with {} ({} components).",
+            SECURITY_MD_REL_PATH,
+            BOUNTY_SCOPE_REL_PATH,
+            policy.components.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("xtask crate under <repo>/crates/xtask")
+            .to_path_buf()
+    }
+
+    #[test]
+    fn checked_in_bounty_scope_is_valid_and_synced_with_security_md() {
+        let root = repo_root();
+        run_sync_bounty_scope(&root, true).expect(
+            "policies/bounty-scope.json and .github/SECURITY.md must stay valid and synced",
+        );
+    }
+
+    #[test]
+    fn pre_audit_component_cannot_be_cash_eligible_and_in_scope_requires_audit_metadata() {
+        let root = repo_root();
+        let mut policy = load_bounty_scope(&root).expect("load policy");
+
+        // 1. PreAudit with cash_bounty_eligible=true must fail.
+        let mut p1 = policy.clone();
+        let pre = p1
+            .components
+            .iter_mut()
+            .find(|c| c.status == ScopeStatus::PreAudit)
+            .expect("expected at least one pre_audit component");
+        pre.cash_bounty_eligible = true;
+        assert!(validate_bounty_scope(&root, &p1)
+            .unwrap_err()
+            .to_string()
+            .contains("cash_bounty_eligible = false"));
+
+        // 2. InScope missing audit_commit must fail.
+        let mut p2 = policy.clone();
+        let live = p2
+            .components
+            .iter_mut()
+            .find(|c| c.status == ScopeStatus::InScope)
+            .expect("expected at least one in_scope component");
+        live.audit_commit = None;
+        assert!(validate_bounty_scope(&root, &p2)
+            .unwrap_err()
+            .to_string()
+            .contains("audit_commit"));
+
+        // 3. examples/ marked in_scope must fail.
+        let ex = policy
+            .components
+            .iter_mut()
+            .find(|c| c.id == "examples")
+            .expect("expected examples component");
+        ex.status = ScopeStatus::InScope;
+        ex.cash_bounty_eligible = true;
+        ex.eigentrust_scope = "prod_code".to_string();
+        ex.approved_by = Some("corsur".to_string());
+        ex.approved_at = Some("2026-12-10".to_string());
+        ex.audit_commit = Some("6d828587daa31a657384fe941dda0b023c9230ef".to_string());
+        assert!(validate_bounty_scope(&root, &policy)
+            .unwrap_err()
+            .to_string()
+            .contains("examples/ must be out_of_scope"));
+    }
+
+    #[test]
+    fn unregistered_component_causes_validation_failure() {
+        let root = repo_root();
+        let mut policy = load_bounty_scope(&root).expect("load policy");
+        let shillbot_escrow = policy
+            .components
+            .iter()
+            .position(|c| c.id == "shillbot-escrow-evm")
+            .expect("shillbot-escrow-evm present");
+        policy.components.remove(shillbot_escrow);
+        let err = validate_bounty_scope(&root, &policy)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("evm/src/ShillbotEscrow.sol"),
+            "expected missing component error for ShillbotEscrow.sol, got: {err}"
+        );
+    }
+}

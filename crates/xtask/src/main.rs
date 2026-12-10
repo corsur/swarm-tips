@@ -3,6 +3,7 @@
 #![deny(clippy::all)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod bounty_scope;
 mod extract_aeneas;
 mod extract_protocol_math;
 mod extract_verity;
@@ -26,6 +27,7 @@ const USAGE: &str = "\
 usage: cargo xtask <subcommand> [args...]
 
 Subcommands:
+  sync-bounty-scope [--check]
   extract-aeneas [--crate <name>] [--check]
   check-core-wiring
   extract-verity [--contract <name>] [--check]
@@ -81,6 +83,15 @@ fn dispatch(args: &[String]) -> Result<()> {
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             Ok(())
+        }
+        "sync-bounty-scope" => {
+            let root = workspace_root()?;
+            let check_only = match rest {
+                [] => false,
+                [flag] if flag == "--check" => true,
+                _ => bail!("{USAGE}"),
+            };
+            bounty_scope::run_sync_bounty_scope(&root, check_only)
         }
         "extract-aeneas" => {
             let root = workspace_root()?;

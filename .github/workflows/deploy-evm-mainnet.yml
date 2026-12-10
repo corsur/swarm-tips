@@ -52,13 +52,16 @@ jobs:
     runs-on: ubuntu-latest
     environment: mainnet
     steps:
-      - name: Verify branch and confirmation phrase
+      - uses: actions/checkout@v7
+
+      - name: Verify branch, confirmation phrase, and bounty-scope audit promotion
         env:
           INPUT_CONFIRM: ${{ github.event.inputs.confirm }}
           INPUT_CONTRACT: ${{ github.event.inputs.contract }}
           INPUT_NETWORK: ${{ github.event.inputs.network }}
           CURRENT_REF: ${{ github.ref }}
         run: |
+          set -euo pipefail
           if [ "$CURRENT_REF" != "refs/heads/main" ]; then
             echo "::error::mainnet deployments are restricted to refs/heads/main (got '$CURRENT_REF')"
             exit 1
@@ -66,6 +69,32 @@ jobs:
           if [ "$INPUT_CONFIRM" != "DEPLOY-MAINNET" ]; then
             echo "::error::confirmation phrase mismatch — type exactly DEPLOY-MAINNET to proceed"
             exit 1
+          fi
+          # Fresh mainnet deployments require the component to be explicitly promoted
+          # from `pre_audit` -> `in_scope` in policies/bounty-scope.json after internal
+          # audit. In-place UUPS security upgrades (`*-upgrade`) remain permitted on
+          # already-live proxies.
+          case "$INPUT_CONTRACT" in
+            shillbot)
+              SCOPE_ID="shillbot-escrow-evm"
+              ;;
+            crosschain|coordination|coordinationv4)
+              SCOPE_ID="coordination-game-evm"
+              ;;
+            *-upgrade)
+              SCOPE_ID=""
+              ;;
+            *)
+              echo "::error::unrecognized contract '$INPUT_CONTRACT'"
+              exit 1
+              ;;
+          esac
+          if [ -n "$SCOPE_ID" ]; then
+            STATUS=$(jq -r --arg id "$SCOPE_ID" '.components[] | select(.id == $id) | .status' policies/bounty-scope.json)
+            if [ "$STATUS" != "in_scope" ]; then
+              echo "::error::cannot deploy fresh mainnet contract '$INPUT_CONTRACT' while component '$SCOPE_ID' has status '$STATUS' in policies/bounty-scope.json (complete internal audit and promote to in_scope first)"
+              exit 1
+            fi
           fi
           echo "Confirmed mainnet deploy: $INPUT_CONTRACT → $INPUT_NETWORK on $CURRENT_REF"
 
@@ -76,8 +105,8 @@ jobs:
     with:
       contract: ${{ github.event.inputs.contract }}
       network: ${{ github.event.inputs.network }}
-    secrets:
-      # Strict key isolation: mainnet deploys require the dedicated EVM_MAINNET_DEPLOYER
-      # secret and NEVER fall back to EVM_TESTNET_DEPLOYER.
-      EVM_MAINNET_DEPLOYER: ${{ secrets.EVM_MAINNET_DEPLOYER }}
-      EVM_MAINNET_RPC_URL: ${{ secrets.EVM_MAINNET_RPC_URL }}
+    # Inherit so `EVM_MAINNET_DEPLOYER` and `EVM_MAINNET_RPC_URL` work whether
+    # configured inside the `mainnet` GitHub Environment or at repo scope.
+    # `_deploy-evm.yml` strictly isolates deploy-mainnet to `environment: mainnet`
+    # and never falls back to `EVM_TESTNET_DEPLOYER`.
+    secrets: inherit
