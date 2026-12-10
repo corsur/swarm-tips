@@ -16,7 +16,9 @@ function loadStarterSigner() {
       const mode = statSync(keypairPath).mode & 0o777;
       if ((mode & 0o077) !== 0) {
         throw new Error(
-          `Refusing to read ${keypairPath} with mode ${mode.toString(8)}; run chmod 600 first`,
+          `Refusing to read ${keypairPath} with mode ${mode.toString(
+            8
+          )}; run chmod 600 first`
         );
       }
     }
