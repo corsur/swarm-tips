@@ -246,32 +246,108 @@ impl GcsLatentBlobStorage {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedGcpToken {
+    token: String,
+    expires_at: std::time::Instant,
+}
+
+static GCP_METADATA_TOKEN_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Option<CachedGcpToken>>> =
+    std::sync::OnceLock::new();
+
+fn gcp_token_cache() -> &'static tokio::sync::RwLock<Option<CachedGcpToken>> {
+    GCP_METADATA_TOKEN_CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+pub(crate) async fn invalidate_gcp_metadata_access_token_cache() {
+    *gcp_token_cache().write().await = None;
+}
+
 pub(crate) async fn fetch_gcp_metadata_access_token(
     client: &reqwest::Client,
 ) -> Result<String, BlobError> {
-    let resp = client
-        .get(GCP_METADATA_TOKEN_URL)
-        .header("Metadata-Flavor", "Google")
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| BlobError::Unavailable(format!("GCP metadata token failed: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(BlobError::Unavailable(format!(
-            "GCP metadata token returned HTTP {}",
-            resp.status()
-        )));
+    fetch_gcp_metadata_access_token_from(client, GCP_METADATA_TOKEN_URL, gcp_token_cache()).await
+}
+
+async fn fetch_gcp_metadata_access_token_from(
+    client: &reqwest::Client,
+    url: &str,
+    cache: &tokio::sync::RwLock<Option<CachedGcpToken>>,
+) -> Result<String, BlobError> {
+    {
+        let guard = cache.read().await;
+        if let Some(ref cached) = *guard {
+            if std::time::Instant::now() < cached.expires_at {
+                return Ok(cached.token.clone());
+            }
+        }
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| BlobError::Internal(format!("decode GCP token JSON: {e}")))?;
-    body.get("access_token")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| BlobError::Internal("missing access_token in metadata response".into()))
+
+    let mut last_err: Option<BlobError> = None;
+    for attempt in 0..3u32 {
+        // Send `Connection: close` so reqwest never reuses a stale keep-alive
+        // socket closed by Cloud Run's metadata server between idle flush ticks.
+        let resp = client
+            .get(url)
+            .header("Metadata-Flavor", "Google")
+            .header("Connection", "close")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                let body: serde_json::Value = r
+                    .json()
+                    .await
+                    .map_err(|e| BlobError::Internal(format!("decode GCP token JSON: {e}")))?;
+                let token = body
+                    .get("access_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        BlobError::Internal("missing access_token in metadata response".into())
+                    })?;
+                let expires_in = body
+                    .get("expires_in")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(3600);
+                let ttl_secs = expires_in.saturating_sub(120).clamp(30, 3300);
+                *cache.write().await = Some(CachedGcpToken {
+                    token: token.clone(),
+                    expires_at: std::time::Instant::now() + Duration::from_secs(ttl_secs),
+                });
+                return Ok(token);
+            }
+            Ok(r) => {
+                let status = r.status();
+                let err =
+                    BlobError::Unavailable(format!("GCP metadata token returned HTTP {status}"));
+                if attempt < 2
+                    && (status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(e) => {
+                let err = BlobError::Unavailable(format!("GCP metadata token failed: {e}"));
+                if attempt < 2 {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| BlobError::Unavailable("GCP metadata token retry exhausted".into())))
 }
 
 impl LatentBlobStorage for GcsLatentBlobStorage {
@@ -555,5 +631,45 @@ mod tests {
             collected.extend_from_slice(&chunk);
         }
         assert_eq!(collected.len(), 128);
+    }
+
+    #[tokio::test]
+    async fn gcp_metadata_token_retries_transient_503_and_caches_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .and(header("Metadata-Flavor", "Google"))
+            .and(header("Connection", "close"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .and(header("Metadata-Flavor", "Google"))
+            .and(header("Connection", "close"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok_cached_123",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let cache = tokio::sync::RwLock::new(None);
+        let url = format!("{}/token", server.uri());
+
+        // First call recovers from transient 503 and populates cache.
+        let tok1 = fetch_gcp_metadata_access_token_from(&client, &url, &cache)
+            .await
+            .unwrap();
+        assert_eq!(tok1, "tok_cached_123");
+
+        // Second call hits cache (wiremock `expect(1)` proves no second 200 fetch).
+        let tok2 = fetch_gcp_metadata_access_token_from(&client, &url, &cache)
+            .await
+            .unwrap();
+        assert_eq!(tok2, "tok_cached_123");
     }
 }
