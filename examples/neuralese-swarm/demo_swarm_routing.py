@@ -415,7 +415,7 @@ def run_same_family_swarm(
                 blob_bytes, hdr_sha = coord_client.download_latent_blob(payload["blob_path"])
                 assert hdr_sha == payload["tensor_sha256"], "x-latent-sha256 header mismatch"
             else:
-                blob_bytes = fetch_peer_direct_blob(payload["peer_direct_uri"])
+                blob_bytes = fetch_peer_direct_blob(payload["peer_direct_uri"], allow_local=True)
             delivered_envelopes.append(
                 (fname, blob_bytes, payload["tensor_sha256"], payload["shape"])
             )

@@ -273,6 +273,8 @@ export interface SwarmCommsClientOpts {
   fetchFn?: typeof fetch;
   /** Unified stateless Bearer JWT provider (`typ: "user"`, `aud: [..., "mcp"]`). */
   getToken?: () => Promise<string | undefined> | string | undefined;
+  /** Optional 401 invalidation callback (e.g. `WalletTokenManager.invalidate()`). Triggers one fresh retry. */
+  onUnauthorized?: () => Promise<void> | void;
   /** Optional legacy `X-Inbox-Session` provider (never sent together with Bearer). */
   getInboxSession?: () => Promise<string | undefined> | string | undefined;
 }
@@ -609,16 +611,22 @@ async function parseJson<T>(res: Response): Promise<T> {
   return (text ? JSON.parse(text) : {}) as T;
 }
 
+const LATENT_BLOB_PATH_RE = /^\/v1\/comms\/latent\/[A-Za-z0-9_-]{1,128}\/blob$/;
+
 export class SwarmCommsClient {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
   private readonly getToken?: SwarmCommsClientOpts["getToken"];
+  private readonly onUnauthorized?: SwarmCommsClientOpts["onUnauthorized"];
   private readonly getInboxSession?: SwarmCommsClientOpts["getInboxSession"];
 
   constructor(opts: SwarmCommsClientOpts = {}) {
     this.baseUrl = (opts.baseUrl ?? "https://mcp.swarm.tips").replace(/\/+$/, "");
-    this.fetchFn = opts.fetchFn ?? fetch;
+    this.fetchFn = opts.fetchFn
+      ? (input, init) => opts.fetchFn!(input, init)
+      : (input, init) => globalThis.fetch(input, init);
     this.getToken = opts.getToken;
+    this.onUnauthorized = opts.onUnauthorized;
     this.getInboxSession = opts.getInboxSession;
   }
 
@@ -699,6 +707,14 @@ export class SwarmCommsClient {
     return this.authedJson<SwarmRoomDoc>(
       `/v1/comms/rooms/${encodeURIComponent(roomId)}`,
       { method: "GET" }
+    );
+  }
+
+  /** Accept a pending room invitation (`POST /v1/comms/rooms/{id}/join`) before receiving live pushes. */
+  async joinRoom(roomId: string): Promise<SwarmRoomDoc> {
+    return this.authedJson<SwarmRoomDoc>(
+      `/v1/comms/rooms/${encodeURIComponent(roomId)}/join`,
+      { method: "POST" }
     );
   }
 
@@ -816,14 +832,19 @@ export class SwarmCommsClient {
     packetIdOrBlobPath: string,
     expectedSha256?: string
   ): Promise<{ bytes: Uint8Array; sha256: string; header: ValidatedSafetensorsHeader }> {
-    const path = packetIdOrBlobPath.startsWith("/v1/comms/latent/")
-      ? packetIdOrBlobPath
-      : `/v1/comms/latent/${encodeURIComponent(packetIdOrBlobPath)}/blob`;
-    const headers = await this.authHeaders(false);
-    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
-      method: "GET",
-      headers,
-    });
+    let path: string;
+    if (packetIdOrBlobPath.startsWith("/")) {
+      if (!LATENT_BLOB_PATH_RE.test(packetIdOrBlobPath)) {
+        throw new InboxApiError(0, `invalid latent blob_path: ${packetIdOrBlobPath}`);
+      }
+      path = packetIdOrBlobPath;
+    } else {
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(packetIdOrBlobPath)) {
+        throw new InboxApiError(0, `invalid latent packet_id: ${packetIdOrBlobPath}`);
+      }
+      path = `/v1/comms/latent/${packetIdOrBlobPath}/blob`;
+    }
+    const res = await this.authedFetch(path, { method: "GET" }, false);
     if (!res.ok) {
       const text = await res.text().catch(() => res.statusText);
       throw new InboxApiError(res.status, text || res.statusText);
@@ -863,15 +884,29 @@ export class SwarmCommsClient {
     );
   }
 
-  private async authedJson<T>(
+  private async authedFetch(
     path: string,
-    init: { method: string; body?: string }
-  ): Promise<T> {
-    const headers = await this.authHeaders(init.body !== undefined);
+    init: { method: string; body?: string },
+    hasJsonBody: boolean,
+    allowRefreshRetry = true
+  ): Promise<Response> {
+    const headers = await this.authHeaders(hasJsonBody);
     const res = await this.fetchFn(`${this.baseUrl}${path}`, {
       ...init,
       headers,
     });
+    if (res.status === 401 && allowRefreshRetry && this.onUnauthorized && this.getToken) {
+      await this.onUnauthorized();
+      return this.authedFetch(path, init, hasJsonBody, false);
+    }
+    return res;
+  }
+
+  private async authedJson<T>(
+    path: string,
+    init: { method: string; body?: string }
+  ): Promise<T> {
+    const res = await this.authedFetch(path, init, init.body !== undefined);
     return parseJson<T>(res);
   }
 }

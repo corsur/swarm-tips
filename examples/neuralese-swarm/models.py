@@ -84,33 +84,53 @@ def file_sha256(path: str | Path) -> str:
     return h.hexdigest()
 
 
+DEFAULT_MAX_ARTIFACT_BYTES = 512 * 1024 * 1024  # 512 MiB ceiling
+
+
 def ensure_verified_artifact(
     url: str,
     expected_sha256: str,
     filename: str,
     cache_dir: Path = DEFAULT_CACHE_DIR,
+    max_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
 ) -> Path:
     """Download a `.safetensors` artifact into `cache_dir` and fail-closed on SHA-256 mismatch."""
+    from urllib.parse import urlparse
+
     expected = expected_sha256.strip().lower()
     if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
         raise ValueError(f"invalid expected_sha256: {expected_sha256!r}")
 
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(f"artifact url must be HTTPS without userinfo: {url!r}")
+
+    safe_name = Path(filename).name
+    if not safe_name or safe_name in (".", "..") or safe_name != filename:
+        raise ValueError(f"invalid artifact filename: {filename!r}")
+
     cache_dir.mkdir(parents=True, exist_ok=True)
-    target = cache_dir / filename
+    target = cache_dir / safe_name
     if target.exists():
         actual = file_sha256(target)
         if actual == expected:
             return target
         target.unlink()
 
-    with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=f".{filename}.", delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=f".{safe_name}.", delete=False) as tmp:
         tmp_path = Path(tmp.name)
         hasher = hashlib.sha256()
+        total = 0
         try:
-            with httpx.Client(timeout=300.0, follow_redirects=True) as client:
+            with httpx.Client(timeout=300.0, follow_redirects=False) as client:
                 with client.stream("GET", url) as resp:
                     resp.raise_for_status()
                     for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(
+                                f"artifact {url} exceeded max_bytes ceiling ({max_bytes})"
+                            )
                         tmp.write(chunk)
                         hasher.update(chunk)
         except Exception:

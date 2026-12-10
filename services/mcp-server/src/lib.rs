@@ -303,6 +303,15 @@ pub async fn initialize_with_dependencies(
         orchestrator = orchestrator.with_transport(Arc::clone(transport));
     }
     let oracle_keypair = load_oracle_keypair(&cfg.gcp_project_id).await;
+    let oracle_authority_pubkey = oracle_keypair
+        .as_ref()
+        .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
+        .or_else(|| {
+            std::env::var("SHILLBOT_ORACLE_PUBKEY")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
     let mcp_session_binding = Arc::clone(&session_binding);
     let shared = Arc::new(SharedState {
         orchestrator: orchestrator.clone(),
@@ -320,6 +329,7 @@ pub async fn initialize_with_dependencies(
         inbox_seed_wallets,
         show_testnet_tools,
         oracle_keypair: oracle_keypair.clone(),
+        oracle_authority_pubkey: oracle_authority_pubkey.clone(),
         jwt_secret: game_jwt_secret.clone(),
     });
 
@@ -350,6 +360,7 @@ pub async fn initialize_with_dependencies(
         orchestrator,
         jwt_secret: game_jwt_secret,
         oracle_keypair,
+        oracle_authority_pubkey,
         rpc_client,
         rpc_url_mainnet: rpc_url_mainnet.clone(),
         rpc_url_devnet: rpc_url_devnet.clone(),
@@ -573,6 +584,7 @@ async fn build_discovery_state(
 #[derive(Clone)]
 struct BuildVerifyState {
     oracle_keypair: Option<Arc<solana_sdk::signature::Keypair>>,
+    oracle_authority_pubkey: Option<String>,
     orchestrator: OrchestratorProxy,
     jwt_secret: Option<String>,
     rpc_client: reqwest::Client,
@@ -1901,15 +1913,35 @@ const BUILD_VERIFY_CORS: [(&str, &str); 3] = [
     ),
 ];
 
+fn build_verify_error(
+    status: axum::http::StatusCode,
+    code: &str,
+    message: &str,
+    retryable: bool,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        status,
+        BUILD_VERIFY_CORS,
+        axum::Json(serde_json::json!({
+            "error": code,
+            "message": message,
+            "retryable": retryable,
+        })),
+    )
+        .into_response()
+}
+
 /// Readiness probe for `/internal/build-verify-tx` (GET): reports whether the
-/// first-party `oracle_authority` keypair is loaded and what its pubkey is.
+/// first-party `oracle_authority` keypair (local co-sign) or delegated attester
+/// public key (`SHILLBOT_ORACLE_PUBKEY`) is configured.
 async fn build_verify_tx_ready_handler(state: BuildVerifyState) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use solana_sdk::signer::Signer;
 
-    match state.oracle_keypair.as_ref() {
-        Some(kp) => (
+    if let Some(kp) = state.oracle_keypair.as_ref() {
+        return (
             StatusCode::OK,
             BUILD_VERIFY_CORS,
             axum::Json(serde_json::json!({
@@ -1918,18 +1950,30 @@ async fn build_verify_tx_ready_handler(state: BuildVerifyState) -> axum::respons
                 "oracle_authority": kp.pubkey().to_string(),
             })),
         )
-            .into_response(),
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
+            .into_response();
+    }
+    if let Some(pubkey) = state.oracle_authority_pubkey.as_deref() {
+        return (
+            StatusCode::OK,
             BUILD_VERIFY_CORS,
             axum::Json(serde_json::json!({
-                "ready": false,
-                "mode": "unconfigured",
-                "oracle_authority": serde_json::Value::Null,
+                "ready": true,
+                "mode": "delegated_attester",
+                "oracle_authority": pubkey,
             })),
         )
-            .into_response(),
+            .into_response();
     }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        BUILD_VERIFY_CORS,
+        axum::Json(serde_json::json!({
+            "ready": false,
+            "mode": "unconfigured",
+            "oracle_authority": serde_json::Value::Null,
+        })),
+    )
+        .into_response()
 }
 
 fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
@@ -1951,8 +1995,9 @@ fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
 /// Requires `Authorization: Bearer <user_jwt>` (`aud: "mcp"`, `typ: "user"`),
 /// enforces `jwt.wallet == payer`, forwards the caller's Bearer token to
 /// `shillbot-api` (`POST /tasks/{id}/build-verify`), co-signs the `verify_task`
-/// transaction with `oracle_authority`, validates the resulting transaction
-/// with `shillbot_chain::validate_base64`, and returns
+/// transaction (or consumes a `shillbot-attester` pre-cosigned transaction under
+/// P1-33 delegated mode), validates the resulting transaction with
+/// `shillbot_chain::validate_base64`, and returns
 /// `{ transaction, task_pda, transaction_intent }`.
 async fn build_verify_tx_handler(
     headers: axum::http::HeaderMap,
@@ -1963,30 +2008,30 @@ async fn build_verify_tx_handler(
     use axum::response::IntoResponse;
 
     let Some(token) = extract_bearer_token(&headers) else {
-        return (
+        return build_verify_error(
             StatusCode::UNAUTHORIZED,
-            BUILD_VERIFY_CORS,
+            "unauthorized",
             "missing or invalid Authorization: Bearer header",
-        )
-            .into_response();
+            false,
+        );
     };
     let Some(jwt_secret) = state.jwt_secret.as_deref() else {
-        return (
+        return build_verify_error(
             StatusCode::UNAUTHORIZED,
-            BUILD_VERIFY_CORS,
+            "unauthorized",
             "JWT verification unavailable",
-        )
-            .into_response();
+            false,
+        );
     };
     let verified_wallet = match crate::jwt::verify_user_jwt(token, jwt_secret, "mcp") {
         Ok(w) => w,
         Err(_) => {
-            return (
+            return build_verify_error(
                 StatusCode::UNAUTHORIZED,
-                BUILD_VERIFY_CORS,
+                "unauthorized",
                 "invalid or expired user Bearer token",
-            )
-                .into_response();
+                false,
+            );
         }
     };
 
@@ -2000,21 +2045,21 @@ async fn build_verify_tx_handler(
     let task_id = get_trimmed("task_id");
     let payer = get_trimmed("payer");
     if task_id.is_empty() || payer.is_empty() {
-        return (
+        return build_verify_error(
             StatusCode::BAD_REQUEST,
-            BUILD_VERIFY_CORS,
+            "invalid_request",
             "missing required fields: task_id and payer",
-        )
-            .into_response();
+            false,
+        );
     }
 
     if !crate::jwt::wallets_match(&verified_wallet, &payer) {
-        return (
+        return build_verify_error(
             StatusCode::FORBIDDEN,
-            BUILD_VERIFY_CORS,
+            "forbidden",
             "authenticated wallet does not match payer",
-        )
-            .into_response();
+            false,
+        );
     }
 
     let opt_task_pda = match body.get("task_pda") {
@@ -2022,12 +2067,12 @@ async fn build_verify_tx_handler(
         Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => Some(s.to_string()),
             None => {
-                return (
+                return build_verify_error(
                     StatusCode::BAD_REQUEST,
-                    BUILD_VERIFY_CORS,
+                    "invalid_request",
                     "task_pda must be a non-empty string when provided",
-                )
-                    .into_response();
+                    false,
+                );
             }
         },
     };
@@ -2036,12 +2081,12 @@ async fn build_verify_tx_handler(
         Some(v) => match v.as_u64() {
             Some(s) => Some(s),
             None => {
-                return (
+                return build_verify_error(
                     StatusCode::BAD_REQUEST,
-                    BUILD_VERIFY_CORS,
+                    "invalid_request",
                     "score must be an unsigned integer when provided",
-                )
-                    .into_response();
+                    false,
+                );
             }
         },
     };
@@ -2050,12 +2095,12 @@ async fn build_verify_tx_handler(
         Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => Some(s.to_string()),
             None => {
-                return (
+                return build_verify_error(
                     StatusCode::BAD_REQUEST,
-                    BUILD_VERIFY_CORS,
+                    "invalid_request",
                     "hash must be a non-empty hex string when provided",
-                )
-                    .into_response();
+                    false,
+                );
             }
         },
     };
@@ -2065,12 +2110,12 @@ async fn build_verify_tx_handler(
         Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => Some(s.to_string()),
             None => {
-                return (
+                return build_verify_error(
                     StatusCode::BAD_REQUEST,
-                    BUILD_VERIFY_CORS,
+                    "invalid_request",
                     "attempt_id must be a non-empty string when provided",
-                )
-                    .into_response();
+                    false,
+                );
             }
         },
     };
@@ -2083,24 +2128,30 @@ async fn build_verify_tx_handler(
             }
             Some("devnet") => ("devnet", state.rpc_url_devnet.as_str(), Some("devnet")),
             _ => {
-                return (
+                return build_verify_error(
                     StatusCode::BAD_REQUEST,
-                    BUILD_VERIFY_CORS,
+                    "invalid_request",
                     "network must be 'mainnet' or 'devnet'",
-                )
-                    .into_response();
+                    false,
+                );
             }
         },
     };
 
-    let Some(oracle_kp) = state.oracle_keypair.as_ref() else {
-        return (
+    let expected_oracle = state.oracle_authority_pubkey.clone().or_else(|| {
+        state
+            .oracle_keypair
+            .as_ref()
+            .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
+    });
+    if expected_oracle.is_none() {
+        return build_verify_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            BUILD_VERIFY_CORS,
+            "oracle_signer_unconfigured",
             "oracle signer not configured",
-        )
-            .into_response();
-    };
+            true,
+        );
+    }
 
     let client = state.orchestrator.authenticated(token.to_owned());
     let vdata = match client
@@ -2115,43 +2166,43 @@ async fn build_verify_tx_handler(
                 error = %e,
                 "build-verify-tx: failed to fetch authoritative verification data"
             );
-            return (
+            return build_verify_error(
                 StatusCode::BAD_GATEWAY,
-                BUILD_VERIFY_CORS,
+                "upstream_error",
                 "failed to validate verification data against shillbot-api",
-            )
-                .into_response();
+                true,
+            );
         }
     };
 
     if let Some(ref caller_task_pda) = opt_task_pda {
         if vdata.task_pda != *caller_task_pda {
-            return (
+            return build_verify_error(
                 StatusCode::BAD_REQUEST,
-                BUILD_VERIFY_CORS,
+                "task_pda_mismatch",
                 "task_pda does not match authoritative task state",
-            )
-                .into_response();
+                false,
+            );
         }
     }
     if let Some(caller_score) = opt_score {
         if vdata.composite_score != caller_score {
-            return (
+            return build_verify_error(
                 StatusCode::BAD_REQUEST,
-                BUILD_VERIFY_CORS,
+                "verification_data_mismatch",
                 "score or hash does not match authoritative verification data",
-            )
-                .into_response();
+                false,
+            );
         }
     }
     if let Some(ref caller_hash) = opt_hash {
         if !vdata.verification_hash.eq_ignore_ascii_case(caller_hash) {
-            return (
+            return build_verify_error(
                 StatusCode::BAD_REQUEST,
-                BUILD_VERIFY_CORS,
+                "verification_data_mismatch",
                 "score or hash does not match authoritative verification data",
-            )
-                .into_response();
+                false,
+            );
         }
     }
 
@@ -2191,7 +2242,7 @@ async fn build_verify_tx_handler(
 
     let tx = if let Some(attester_tx) = pre_cosigned_tx.filter(|s| !s.trim().is_empty()) {
         attester_tx
-    } else {
+    } else if let Some(oracle_kp) = state.oracle_keypair.as_ref() {
         match solana_tx::build_co_signed_verify_tx(
             &state.rpc_client,
             rpc_url,
@@ -2211,14 +2262,21 @@ async fn build_verify_tx_handler(
                     error = %e,
                     "co-signed build_verify_tx failed"
                 );
-                return (
+                return build_verify_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    BUILD_VERIFY_CORS,
+                    "transaction_builder_failed",
                     "transaction builder failed",
-                )
-                    .into_response();
+                    true,
+                );
             }
         }
+    } else {
+        return build_verify_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attester_cosign_missing",
+            "shillbot-api did not return a co-signed transaction and local oracle_keypair is disabled",
+            true,
+        );
     };
 
     let fee_payer = match shillbot_chain::fee_payer_base64(&tx) {
@@ -2229,16 +2287,15 @@ async fn build_verify_tx_handler(
                 error = %e,
                 "build-verify-tx: failed to read fee payer from built transaction"
             );
-            return (
+            return build_verify_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                BUILD_VERIFY_CORS,
+                "transaction_validation_failed",
                 "transaction validation failed",
-            )
-                .into_response();
+                false,
+            );
         }
     };
     let sponsor = (fee_payer != payer).then_some(fee_payer);
-    let expected_oracle = Some(solana_sdk::signer::Signer::pubkey(oracle_kp.as_ref()).to_string());
     let require_payout_routing = verified_score > 0 && required_payout_to.is_some();
     let allowed_payout_to = (verified_score > 0).then_some(required_payout_to).flatten();
     let validation_req = shillbot_chain::ValidationRequest {
@@ -2266,12 +2323,12 @@ async fn build_verify_tx_handler(
                 error = %e,
                 "build-verify-tx: built transaction failed local shillbot_chain validation"
             );
-            return (
+            return build_verify_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                BUILD_VERIFY_CORS,
+                "transaction_validation_failed",
                 "transaction validation failed",
-            )
-                .into_response();
+                false,
+            );
         }
     };
 
@@ -2424,6 +2481,7 @@ mod readiness_tests {
         let payer = payer_kp.pubkey().to_string();
         let state = super::BuildVerifyState {
             oracle_keypair: Some(std::sync::Arc::new(solana_sdk::signature::Keypair::new())),
+            oracle_authority_pubkey: None,
             orchestrator: crate::OrchestratorProxy::new(
                 "http://127.0.0.1:1".to_string(),
                 "http://127.0.0.1:1".to_string(),
@@ -2435,7 +2493,7 @@ mod readiness_tests {
         };
         let body = serde_json::json!({ "task_id": "t1", "payer": payer });
 
-        // 1. Missing Authorization header -> 401 + CORS
+        // 1. Missing Authorization header -> 401 + CORS + canonical JSON envelope
         let resp = super::build_verify_tx_handler(
             axum::http::HeaderMap::new(),
             axum::Json(body.clone()),
@@ -2447,6 +2505,14 @@ mod readiness_tests {
             resp.headers()["access-control-allow-origin"],
             axum::http::HeaderValue::from_static("*")
         );
+        let err_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_body["error"], "unauthorized");
+        assert!(err_body["message"].is_string());
 
         // 2. Forged/internal svc token -> 401 (C7 separation)
         let verified = crate::session_binding::VerifiedWallet::new_for_test(&payer);
@@ -2463,6 +2529,7 @@ mod readiness_tests {
         let bob = solana_sdk::signature::Keypair::new().pubkey().to_string();
         let state = super::BuildVerifyState {
             oracle_keypair: Some(std::sync::Arc::new(solana_sdk::signature::Keypair::new())),
+            oracle_authority_pubkey: None,
             orchestrator: crate::OrchestratorProxy::new(
                 "http://127.0.0.1:1".to_string(),
                 "http://127.0.0.1:1".to_string(),
@@ -2496,6 +2563,7 @@ mod readiness_tests {
         let payer = "11111111111111111111111111111111";
         let state = super::BuildVerifyState {
             oracle_keypair: None,
+            oracle_authority_pubkey: None,
             orchestrator: crate::OrchestratorProxy::new(
                 "http://127.0.0.1:1".to_string(),
                 "http://127.0.0.1:1".to_string(),
@@ -2519,6 +2587,103 @@ mod readiness_tests {
             super::build_verify_tx_handler(bearer_headers(&user_jwt), axum::Json(body), state)
                 .await;
         assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn build_verify_tx_handler_delegated_attester_mode_succeeds_without_private_key() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let orchestrator_mock = MockServer::start().await;
+        let rpc_mock = MockServer::start().await;
+        let oracle_kp = std::sync::Arc::new(solana_sdk::signature::Keypair::new());
+        let payer_kp = solana_sdk::signature::Keypair::new();
+        let payer = payer_kp.pubkey().to_string();
+        let task_pda = solana_sdk::pubkey::Pubkey::new_unique().to_string();
+        let recent_bh = solana_sdk::hash::Hash::new_unique().to_string();
+
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "context": { "slot": 1 },
+                    "value": { "blockhash": recent_bh, "lastValidBlockHeight": 100 }
+                }
+            })))
+            .mount(&rpc_mock)
+            .await;
+
+        let attester_tx = crate::solana_tx::build_co_signed_verify_tx(
+            &reqwest::Client::new(),
+            &rpc_mock.uri(),
+            &payer,
+            &task_pda,
+            1_000_000,
+            &"cd".repeat(32),
+            None,
+            &oracle_kp,
+        )
+        .await
+        .unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/tasks/delegated-t1/build-verify"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "task_id": "delegated-t1",
+                "task_pda": task_pda,
+                "composite_score": 1_000_000,
+                "verification_hash": "cd".repeat(32),
+                "global_state": solana_sdk::pubkey::Pubkey::new_unique().to_string(),
+                "switchboard_feed": oracle_kp.pubkey().to_string(),
+                "co_signed_transaction": attester_tx,
+            })))
+            .mount(&orchestrator_mock)
+            .await;
+
+        // No private oracle_keypair on mcp-server — only public key (P1-33)!
+        let state = super::BuildVerifyState {
+            oracle_keypair: None,
+            oracle_authority_pubkey: Some(oracle_kp.pubkey().to_string()),
+            orchestrator: crate::OrchestratorProxy::new(
+                orchestrator_mock.uri(),
+                orchestrator_mock.uri(),
+            ),
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            rpc_client: reqwest::Client::new(),
+            rpc_url_mainnet: rpc_mock.uri(),
+            rpc_url_devnet: rpc_mock.uri(),
+        };
+
+        // Readiness probe reports ready in delegated_attester mode.
+        let ready_resp = super::build_verify_tx_ready_handler(state.clone()).await;
+        assert_eq!(ready_resp.status(), axum::http::StatusCode::OK);
+        let ready_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ready_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ready_json["ready"], true);
+        assert_eq!(ready_json["mode"], "delegated_attester");
+
+        let user_jwt = crate::jwt::mint_user_jwt_for_test(
+            &payer,
+            TEST_JWT_SECRET,
+            &["shillbot", "game", "mcp"],
+            future_exp(),
+        );
+        let resp = super::build_verify_tx_handler(
+            bearer_headers(&user_jwt),
+            axum::Json(serde_json::json!({
+                "task_id": "delegated-t1",
+                "payer": payer,
+            })),
+            state,
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2578,6 +2743,7 @@ mod readiness_tests {
 
         let state = super::BuildVerifyState {
             oracle_keypair: Some(oracle_kp),
+            oracle_authority_pubkey: None,
             orchestrator: crate::OrchestratorProxy::new(
                 orchestrator_mock.uri(),
                 orchestrator_mock.uri(),
@@ -2721,6 +2887,7 @@ mod readiness_tests {
 
         let state = super::BuildVerifyState {
             oracle_keypair: Some(oracle_kp),
+            oracle_authority_pubkey: None,
             orchestrator: crate::OrchestratorProxy::new(
                 orchestrator_mock.uri(),
                 orchestrator_mock.uri(),
@@ -3443,6 +3610,7 @@ mod readiness_tests {
 
         let state = super::BuildVerifyState {
             oracle_keypair: Some(std::sync::Arc::clone(&oracle_kp)),
+            oracle_authority_pubkey: None,
             orchestrator: crate::OrchestratorProxy::new(
                 orchestrator_mock.uri(),
                 orchestrator_mock.uri(),

@@ -85,24 +85,49 @@ impl SwarmTipsMcp {
             .tournament_id
             .unwrap_or_else(|| default_tournament_id(None));
 
-        let agent_state = crate::solana_reads::read_agent_state(
-            &self.state.rpc_client,
-            &self.state.solana_rpc_url,
-            &target_wallet,
-        )
-        .await
-        .map_err(|e| to_mcp_error(&e))?;
+        let is_evm_wallet = target_wallet.starts_with("0x")
+            || target_wallet.starts_with("0X")
+            || target_wallet.starts_with("eip155:");
+        let normalized_rep_wallet = if is_evm_wallet {
+            target_wallet.to_ascii_lowercase()
+        } else {
+            target_wallet.clone()
+        };
+
+        let agent_state = if is_evm_wallet {
+            None
+        } else {
+            crate::solana_reads::read_agent_state(
+                &self.state.rpc_client,
+                &self.state.solana_rpc_url,
+                &target_wallet,
+            )
+            .await
+            .map_err(|e| to_mcp_error(&e))?
+        };
 
         let shillbot_input = build_shillbot_trust_input(agent_state.as_ref());
 
         // credit_web (B2): delegate-aware on-demand extension-credit web-position,
-        // cached for 60s per RPC URL.
-        let credit_web = self.read_credit_web_input(&target_wallet).await;
+        // cached for 60s per RPC URL (Solana-only program).
+        let credit_web = if is_evm_wallet {
+            None
+        } else {
+            self.read_credit_web_input(&target_wallet).await
+        };
 
         // eigentrust (WS2): settlement-graph record from Firestore
         // agent_reputation/{wallet}, recomputed event-driven on settlement.
         let eigentrust_record = match self.state.discovery.as_ref() {
-            Some(d) => crate::reputation::get_agent_reputation(&d.db, &target_wallet).await,
+            Some(d) => {
+                let direct =
+                    crate::reputation::get_agent_reputation(&d.db, &normalized_rep_wallet).await;
+                if direct.is_some() || normalized_rep_wallet == target_wallet {
+                    direct
+                } else {
+                    crate::reputation::get_agent_reputation(&d.db, &target_wallet).await
+                }
+            }
             None => None,
         };
 

@@ -1,22 +1,24 @@
 import { Buffer } from "buffer";
-import {
-  ComputeBudgetProgram,
-  Connection,
-  Secp256k1Program,
-  type BlockhashWithExpiryBlockHeight,
-} from "@solana/web3.js";
 import { HttpClient, type FetchLike, type HttpClientOptions } from "../http.js";
 import { SwarmClientError, errorMessage } from "../errors.js";
 import {
-  EXTENSION_CREDIT_PROGRAM_ID,
-  signAndBroadcast,
+  COMPUTE_BUDGET_PROGRAM_ID_STR,
+  EXTENSION_CREDIT_PROGRAM_ID_STR,
+  SECP256K1_PROGRAM_ID_STR,
   type Action,
+  type ExpireTaskState,
+  type PreparedTransactionExpectation,
   type TransactionInspection,
   type TransactionIntent,
-  type WalletSignCallback,
-} from "./index.js";
+} from "./types.js";
 
-export type { Action } from "./index.js";
+export type {
+  Action,
+  ExpireTaskState,
+  PreparedTransactionExpectation,
+  TransactionInspection,
+  TransactionIntent,
+} from "./types.js";
 
 export interface PreparedTransactionResponse {
   message?: string;
@@ -1317,53 +1319,6 @@ export class ShillbotApiClient {
   }
 }
 
-import {
-  MAX_COMPUTE_UNIT_LIMIT,
-  MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
-  SHILLBOT_INSTRUCTION_SPECS,
-  deriveAdvancePda,
-  validateComputeBudgetInstruction,
-  validateComputeBudgetInstructions,
-  verifyBuiltTransaction,
-  type AuthoritySlotRule,
-  type ExpireTaskState,
-  type ShillbotInstructionName,
-  type ShillbotInstructionSpec,
-  type VerifyBuiltTransactionExpectation,
-} from "./verify-tx.js";
-
-export {
-  EXTENSION_CREDIT_PROGRAM_ID,
-  MAX_COMPUTE_UNIT_LIMIT,
-  MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
-  SHILLBOT_INSTRUCTION_SPECS,
-  deriveAdvancePda,
-  validateComputeBudgetInstruction,
-  validateComputeBudgetInstructions,
-  verifyBuiltTransaction,
-  type AuthoritySlotRule,
-  type ExpireTaskState,
-  type ShillbotInstructionName,
-  type ShillbotInstructionSpec,
-  type VerifyBuiltTransactionExpectation,
-};
-
-export interface PreparedTransactionExpectation {
-  action: Action;
-  network: "mainnet" | "devnet";
-  wallet: string;
-  taskPda?: string;
-  feePayer?: string;
-  sponsor?: string;
-  payoutTo?: string;
-  expireTaskState?: ExpireTaskState;
-  oracleAuthority?: string;
-  escrowLamports?: bigint;
-  contentId?: string;
-  maxComputeUnitPriceMicroLamports?: bigint;
-  allowedProgramIds?: string[];
-}
-
 const SWITCHBOARD_PROGRAM_IDS = {
   mainnet: "SBondMDrcV3K4kxZR1HNVT7osZxAHVHgYXL5Ze1oMUv",
   devnet: "Aio4gaXjXzJNVLtzwtNVmSqGKpANtXhybbkhtAC94ji2",
@@ -1897,7 +1852,7 @@ export function estimateSolanaNetworkFeeLamports(
   wallet: string,
 ): bigint {
   if (inspected.fee_payer !== wallet) return 0n;
-  const computeBudgetId = ComputeBudgetProgram.programId.toBase58();
+  const computeBudgetId = COMPUTE_BUDGET_PROGRAM_ID_STR;
   let computeUnitLimit: bigint | undefined;
   let microLamportsPerCu = 0n;
   let additionalFeeLamports = 0n;
@@ -1948,24 +1903,12 @@ export function permittedPreparedProgramIds(
   network: "mainnet" | "devnet",
 ): string[] {
   if (action === "verify" && network === "devnet") {
-    return [SWITCHBOARD_PROGRAM_IDS.devnet, Secp256k1Program.programId.toBase58()];
+    return [SWITCHBOARD_PROGRAM_IDS.devnet, SECP256K1_PROGRAM_ID_STR];
   }
   if (action === "finalize") {
-    return [EXTENSION_CREDIT_PROGRAM_ID.toBase58()];
+    return [EXTENSION_CREDIT_PROGRAM_ID_STR];
   }
   return [];
-}
-
-/**
- * Fail-closed local validation for a server-prepared Shillbot transaction.
- * The network is an explicit part of the expectation; callers must construct
- * their Connection for that same network before signing.
- */
-export function validatePreparedTransaction(
-  encoded: string,
-  expected: PreparedTransactionExpectation,
-): TransactionInspection {
-  return verifyBuiltTransaction(encoded, expected, "shillbot.validatePreparedTransaction");
 }
 
 export interface BuildOnChainActionProofRefParams {
@@ -2055,40 +1998,4 @@ export function buildOnChainActionProofRef(params: BuildOnChainActionProofRefPar
     .replace(/\//g, "_")
     .replace(/=+$/g, "");
   return `${caip2}:${normalizedTxId}:${params.index}:sig:${b64url}`;
-}
-
-export async function signBroadcastPreparedTransaction(input: {
-  connection: Connection;
-  transaction: string;
-  expected: PreparedTransactionExpectation;
-  sign: WalletSignCallback;
-  confirmation?: BlockhashWithExpiryBlockHeight;
-  timeoutMs?: number;
-  setTimeout?: typeof globalThis.setTimeout;
-  clearTimeout?: typeof globalThis.clearTimeout;
-}): Promise<string> {
-  validatePreparedTransaction(input.transaction, input.expected);
-  const timeoutMs = input.timeoutMs ?? 60_000;
-  let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      signAndBroadcast(input.connection, input.transaction, input.sign, input.confirmation),
-      new Promise<never>((_, reject) => {
-        timeout = (input.setTimeout ?? globalThis.setTimeout)(
-          () =>
-            reject(
-              new SwarmClientError({
-                code: "TIMEOUT",
-                operation: "shillbot.signBroadcastPreparedTransaction",
-                message: `Transaction did not confirm within ${timeoutMs}ms`,
-                retryable: true,
-              }),
-            ),
-          timeoutMs,
-        );
-      }),
-    ]);
-  } finally {
-    if (timeout !== undefined) (input.clearTimeout ?? globalThis.clearTimeout)(timeout);
-  }
 }

@@ -1656,7 +1656,15 @@ fn proof_gated_onboarding_and_open_competition_surface_has_no_stale_traps() {
 
     let card = crate::openapi::agent_card_json();
     let card_text = card.to_string().to_lowercase();
-    for needle in ["onboard gaslessly", "0.0031 sol", "3,100,000"] {
+    for needle in [
+        "onboard gaslessly",
+        "0.0031 sol",
+        "3,100,000",
+        "swarm court",
+        "daily lineup",
+        "swarm station",
+        "policies v1–v6",
+    ] {
         assert!(
             !card_text.contains(needle),
             "agent_card_json leaked stale phrase `{needle}`: {card_text}"

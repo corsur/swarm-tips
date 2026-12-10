@@ -546,7 +546,7 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
       "```bash",
       "lake exe cache get && lake build Check",
       "# Export `Check`'s `swarm_verify_guard` theorem with built-in leanexport and compress with zstd:",
-      "$(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst",
+      "lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst",
       "```",
       "",
       "## 2. Local Export Validation (Zero SOL, Before Uploading)",
@@ -566,6 +566,7 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
       "",
     );
   } else if (isExportKernel) {
+    const buildCmd = spec.mathlib_rev ? "lake exe cache get && lake build Check" : "lake build Check";
     lines.push(
       "",
       "## 1. Local Build & Export (`lean4export`)",
@@ -573,7 +574,7 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
       `Policy \`v${spec.lean_policy}\` (\`export-kernel\`) verifies exported proof terms directly across independent Lean 4 kernels (${kernelsLabel}) with zero untrusted code execution on the verifier. Keep \`TargetStatement.lean\` and \`Check.lean\` unchanged so \`swarm_verify_guard\` has the exact type \`SwarmVerifyTarget.statementProp\`.`,
       "",
       "```bash",
-      "lake exe cache get && lake build Check",
+      buildCmd,
       "# Export `Check`'s `swarm_verify_guard` theorem with lean4export and compress with zstd:",
       "lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst",
       "```",
@@ -595,12 +596,13 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
       "",
     );
   } else {
+    const buildCmd = spec.mathlib_rev ? "lake exe cache get && lake build" : "lake build";
     lines.push(
       "",
       "## 1. Local Build (Optional)",
       "",
       "```bash",
-      "lake exe cache get && lake build",
+      buildCmd,
       "```",
       "",
       "## 2. Remote Compile Dry-Run (Zero SOL)",

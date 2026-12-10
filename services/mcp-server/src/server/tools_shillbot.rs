@@ -693,9 +693,14 @@ impl SwarmTipsMcp {
 
         let expected_oracle = self
             .state
-            .oracle_keypair
-            .as_ref()
-            .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
+            .oracle_authority_pubkey
+            .clone()
+            .or_else(|| {
+                self.state
+                    .oracle_keypair
+                    .as_ref()
+                    .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
+            })
             .unwrap_or_else(|| vdata.switchboard_feed.clone());
         let mut result = serde_json::json!({
             "action": "verify",
@@ -919,11 +924,12 @@ impl SwarmTipsMcp {
         let network = parse_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
         let rpc_url = self.rpc_url_for_network(network);
-        let oracle_pubkey = self
-            .state
-            .oracle_keypair
-            .as_ref()
-            .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string());
+        let oracle_pubkey = self.state.oracle_authority_pubkey.clone().or_else(|| {
+            self.state
+                .oracle_keypair
+                .as_ref()
+                .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
+        });
         let result = execute_shillbot_submit_tx(
             &orchestrator,
             &self.state.rpc_client,

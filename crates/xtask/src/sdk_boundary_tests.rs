@@ -121,7 +121,8 @@ fn neuralese_ml_companion_uses_canonical_auth_and_security_conventions() {
         "SWARM_MCP_URL",
         "SWARM_GAME_URL",
         "0o077",
-        "^[0-9a-f]{64}$",
+        r"\A[0-9a-f]{64}\Z",
+        "fullmatch(",
     ] {
         assert!(
             proto.contains(required),

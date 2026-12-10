@@ -89,7 +89,8 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
     expect(files["Solution.lean"]).toContain("proof only");
     expect(files["Solution.lean"]).toContain("import TargetStatement");
     expect(files["Solution.lean"]).toContain("theorem proof : statementProp := by\n  sorry\n");
-    expect(files["README.md"]).toContain("lake exe cache get && lake build");
+    expect(files["README.md"]).toContain("lake build");
+    expect(files["README.md"]).not.toContain("lake exe cache get");
     expect(files["README.md"]).toContain(
       "npx -y @swarm-tips/client tasks check camp1:p1 Solution.lean --compile",
     );

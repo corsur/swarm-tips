@@ -46,23 +46,14 @@ export {
 
 export {
   LEAN_INLINE_PROOF_MAX_BYTES,
-  MAX_COMPUTE_UNIT_LIMIT,
-  MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
   SHILLBOT_ESCROW_DEPLOYMENTS,
   SHILLBOT_EVM_SELECTORS,
-  SHILLBOT_INSTRUCTION_SPECS,
   buildOnChainActionProofRef,
-  deriveAdvancePda,
   estimateSolanaNetworkFeeLamports,
   formatOnChainActionAttributionMessage,
   normalizeEvmChainId,
   uploadLeanArtifactToSignedUrl,
-  validateComputeBudgetInstruction,
-  validateComputeBudgetInstructions,
   validatePreparedEvmCall,
-  validatePreparedTransaction,
-  verifyBuiltTransaction,
-  type AuthoritySlotRule,
   type BuildOnChainActionProofRefParams,
   type BuildVerifyOptions,
   type BuildVerifyResponse,
@@ -87,8 +78,6 @@ export {
   type ProofMetrics,
   type ProofsLeaderboardEntry,
   type ProofsResponse,
-  type ShillbotInstructionName,
-  type ShillbotInstructionSpec,
   type SubmitOpenCompetitionAttemptRequest,
   type SubmitTaskRequest,
   type SubmitTaskResponse,
@@ -100,8 +89,23 @@ export {
   type ValidatedEvmCall,
   type VerificationDataResponse,
   type VerifiedProofRecord,
-  type VerifyBuiltTransactionExpectation,
 } from "./shillbot/api.js";
+
+export {
+  MAX_COMPUTE_UNIT_LIMIT,
+  MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
+  SHILLBOT_INSTRUCTION_SPECS,
+  deriveAdvancePda,
+  signBroadcastPreparedTransaction,
+  validateComputeBudgetInstruction,
+  validateComputeBudgetInstructions,
+  validatePreparedTransaction,
+  verifyBuiltTransaction,
+  type AuthoritySlotRule,
+  type ShillbotInstructionName,
+  type ShillbotInstructionSpec,
+  type VerifyBuiltTransactionExpectation,
+} from "./shillbot/prepared.js";
 
 export {
   ADVANCE_ACCOUNT_SPACE,

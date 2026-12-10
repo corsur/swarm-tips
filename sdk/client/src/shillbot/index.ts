@@ -881,11 +881,15 @@ export {
   MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
   SHILLBOT_INSTRUCTION_SPECS,
   deriveAdvancePda,
+  signBroadcastPreparedTransaction,
   validateComputeBudgetInstruction,
   validateComputeBudgetInstructions,
+  validatePreparedTransaction,
   verifyBuiltTransaction,
   type AuthoritySlotRule,
+  type ExpireTaskState,
+  type PreparedTransactionExpectation,
   type ShillbotInstructionName,
   type ShillbotInstructionSpec,
   type VerifyBuiltTransactionExpectation,
-} from "./verify-tx.js";
+} from "./prepared.js";

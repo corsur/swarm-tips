@@ -46,7 +46,7 @@ from wire_contract import (
 
 DEFAULT_COMMS_URL = os.environ.get("SWARM_MCP_URL") or "https://mcp.swarm.tips"
 DEFAULT_AUTH_URL = os.environ.get("SWARM_GAME_URL") or "https://api.coordination.game"
-_NONCE_64_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_NONCE_64_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ALLOWED_WIRE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -110,7 +110,7 @@ def _authenticate_signing_key(
         )
         ch.raise_for_status()
         nonce = ch.json().get("nonce", "")
-        if not isinstance(nonce, str) or not _NONCE_64_HEX_RE.match(nonce):
+        if not isinstance(nonce, str) or not _NONCE_64_HEX_RE.fullmatch(nonce):
             raise LatentSecurityError(
                 f"auth challenge returned invalid non-64-hex nonce (len={len(str(nonce))})"
             )
@@ -563,13 +563,66 @@ class SwarmCommsClient:
         return r.json()
 
     def download_latent_blob(self, blob_path: str) -> tuple[bytes, str | None]:
-        r = self._http.get(f"{self.base_url}{blob_path}")
-        r.raise_for_status()
-        return r.content, r.headers.get("x-latent-sha256")
+        if not re.fullmatch(r"/v1/comms/latent/[A-Za-z0-9_-]{1,128}/blob", blob_path):
+            raise LatentSecurityError(f"invalid latent blob_path: {blob_path!r}")
+        chunks = bytearray()
+        with self._http.stream("GET", f"{self.base_url}{blob_path}", follow_redirects=False) as r:
+            r.raise_for_status()
+            for chunk in r.iter_bytes(chunk_size=65536):
+                chunks.extend(chunk)
+                if len(chunks) > MAX_LATENT_PACKET_BYTES:
+                    raise LatentSecurityError(
+                        f"latent blob exceeded {MAX_LATENT_PACKET_BYTES} byte limit"
+                    )
+            return bytes(chunks), r.headers.get("x-latent-sha256")
 
 
-def fetch_peer_direct_blob(uri: str) -> bytes:
-    with httpx.Client(timeout=15.0) as client:
-        r = client.get(uri)
-        r.raise_for_status()
-        return r.content
+_DNS_REBIND_SUFFIXES = (".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me")
+
+
+def _validate_peer_direct_uri(uri: str, *, allow_local: bool = False) -> None:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(uri)
+    host = (parsed.hostname or "").strip().lower()
+    if not host or parsed.username or parsed.password:
+        raise LatentSecurityError(f"peer_direct_uri invalid or contains userinfo: {uri!r}")
+    if not allow_local:
+        if parsed.scheme != "https":
+            raise LatentSecurityError(f"peer_direct_uri requires https: {uri!r}")
+        if host in ("localhost", "localhost.localdomain") or host.endswith(_DNS_REBIND_SUFFIXES):
+            raise LatentSecurityError(f"peer_direct_uri forbidden host: {host!r}")
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise LatentSecurityError(f"peer_direct_uri DNS resolution failed for {host!r}: {exc}") from exc
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            ip = ipaddress.ip_address(sockaddr[0])
+            if not ip.is_global:
+                raise LatentSecurityError(
+                    f"peer_direct_uri resolved to non-global IP {ip} for host {host!r}"
+                )
+    elif parsed.scheme not in ("http", "https"):
+        raise LatentSecurityError(f"peer_direct_uri unsupported scheme: {parsed.scheme!r}")
+
+
+def fetch_peer_direct_blob(
+    uri: str,
+    *,
+    max_bytes: int = MAX_LATENT_PACKET_BYTES,
+    allow_local: bool = False,
+) -> bytes:
+    _validate_peer_direct_uri(uri, allow_local=allow_local)
+    chunks = bytearray()
+    with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+        with client.stream("GET", uri) as r:
+            r.raise_for_status()
+            for chunk in r.iter_bytes(chunk_size=65536):
+                chunks.extend(chunk)
+                if len(chunks) > max_bytes:
+                    raise LatentSecurityError(
+                        f"peer_direct blob exceeded {max_bytes} byte limit"
+                    )
+    return bytes(chunks)

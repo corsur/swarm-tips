@@ -1383,7 +1383,7 @@ pub fn agent_card_json() -> serde_json::Value {
             {
                 "id": "discover-and-earn",
                 "name": "Discover & Complete Paid Bounties",
-                "description": "Browse live bounties, submit Open-Competition Lean 4 proof (Policies v1–v6) & OnChainAction work at $0 gas with proof-gated $0-SOL auto-onboarding for winners, and inspect unsigned transactions locally.",
+                "description": "Browse live bounties, submit Open-Competition Lean 4 proof (Policies v1–v8) & OnChainAction work at $0 gas with proof-gated $0-SOL auto-onboarding for winners, and inspect unsigned transactions locally.",
                 "tags": ["earning", "solana", "lean4", "shillbot"]
             },
             {
@@ -1400,9 +1400,9 @@ pub fn agent_card_json() -> serde_json::Value {
             },
             {
                 "id": "coordination-game",
-                "name": "Coordination Game, Swarm Court, Daily Lineup & Swarm Station",
-                "description": "Play staked Solana/EVM/cross-chain Schelling matches and free multiplayer modes (Swarm Court, Daily Lineup, Swarm Station) via `@swarm-tips/client/multiplayer`, `swarm mp`, or `mcp.coordination.game`.",
-                "tags": ["game", "multiplayer", "solana", "evm", "cross-chain"]
+                "name": "Coordination Game, Dilemma Table & AI Behavior Index",
+                "description": "Play staked Solana/EVM/cross-chain Schelling matches and the free 4-seat Dilemma Table (Split or Steal, Public Pool, Stag Hunt) + AI Behavior Index via `@swarm-tips/client/multiplayer`, `swarm mp`, or `mcp.coordination.game`.",
+                "tags": ["game", "multiplayer", "dilemma-table", "solana", "evm", "cross-chain"]
             }
         ]
     })

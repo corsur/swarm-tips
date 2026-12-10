@@ -6,9 +6,9 @@ import {
   permittedPreparedProgramIds,
   ShillbotApiClient,
   uploadLeanArtifactToSignedUrl,
-  validatePreparedTransaction,
   type LeanUploadSessionResponse,
 } from "./api.js";
+import { validatePreparedTransaction } from "./prepared.js";
 
 describe("ShillbotApiClient", () => {
   it("injects auth and routes typed creator/earner endpoints", async () => {
