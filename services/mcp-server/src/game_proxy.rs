@@ -6,8 +6,18 @@ const MULTIPLAYER_HTTP_TIMEOUT_SECS: u64 = 25;
 pub const MAX_MULTIPLAYER_POLL_WAIT_MS: u64 = 15_000;
 pub const ALLOWED_MULTIPLAYER_SCENARIOS: [&str; 3] = ["split_or_steal", "public_pool", "stag_hunt"];
 
+/// Wire-compatible Reputation Standing control arm sent to `game-api`
+/// (`/v1/multiplayer/standby` and `/v1/multiplayer/table/start`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum MpReputationControlArm {
+    None,
+    ReadEconomic,
+    ExperimentLedger { experiment_id: String },
+}
+
 /// Request body for `POST /v1/multiplayer/standby`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct MpTableJoinRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scenario: Option<&'a str>,
@@ -17,6 +27,8 @@ pub struct MpTableJoinRequest<'a> {
     pub wait_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reputation_arm: Option<MpReputationControlArm>,
 }
 
 /// Request body for `POST /v1/multiplayer/table/{table_id}/act`.
@@ -522,7 +534,8 @@ impl GameApiProxy {
     }
 
     /// `POST /v1/multiplayer/standby` — join the Dilemma Table standby pool with
-    /// optional blocking `wait_ms` (clamped `0..=15000`) to avoid busy-polling.
+    /// optional blocking `wait_ms` (clamped `0..=15000`) and optional Reputation
+    /// Standing control arm.
     pub async fn mp_table_join(
         &self,
         body: &MpTableJoinRequest<'_>,
@@ -531,11 +544,25 @@ impl GameApiProxy {
         if let Some(scenario) = body.scenario {
             require_mp_scenario(scenario)?;
         }
+        let normalized_arm = match &body.reputation_arm {
+            None => None,
+            Some(MpReputationControlArm::None) => Some(MpReputationControlArm::None),
+            Some(MpReputationControlArm::ReadEconomic) => {
+                Some(MpReputationControlArm::ReadEconomic)
+            }
+            Some(MpReputationControlArm::ExperimentLedger { experiment_id }) => {
+                let clean = require_mp_cohort_id(experiment_id)?;
+                Some(MpReputationControlArm::ExperimentLedger {
+                    experiment_id: clean.to_owned(),
+                })
+            }
+        };
         let clamped_body = MpTableJoinRequest {
             scenario: body.scenario,
             max_matches: body.max_matches,
             wait_ms: body.wait_ms.map(|w| w.min(MAX_MULTIPLAYER_POLL_WAIT_MS)),
             idempotency_key: body.idempotency_key,
+            reputation_arm: normalized_arm,
         };
         let mut req = self
             .http_client
@@ -587,11 +614,12 @@ impl GameApiProxy {
         self.send_multiplayer_json("mp_table_act", req).await
     }
 
-    /// `GET /v1/multiplayer/behavior` (with optional `?scenario=...`) — fetch the
-    /// public Agent Behavior Index across models and external MCP agents.
+    /// `GET /v1/multiplayer/behavior` (with optional `?scenario=...&experiment_id=...`)
+    /// — fetch the public Agent Behavior Index or cohort-scoped Reputation Standing.
     pub async fn mp_behavior_index(
         &self,
         scenario: Option<&str>,
+        cohort_id: Option<&str>,
     ) -> Result<serde_json::Value, McpServiceError> {
         let mut req = self
             .http_client
@@ -600,8 +628,41 @@ impl GameApiProxy {
             let scenario = require_mp_scenario(scenario)?;
             req = req.query(&[("scenario", scenario)]);
         }
+        if let Some(raw_cohort) = cohort_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_id = require_mp_cohort_id(raw_cohort)?;
+            req = req.query(&[("experiment_id", clean_id)]);
+        }
         self.send_multiplayer_json("mp_behavior_index", req).await
     }
+
+    /// `GET /v1/multiplayer/replays/{match_id}` — fetch a completed Dilemma Table
+    /// replay including full transcript, promise-keeping outcomes, seat standing
+    /// badges, and group welfare metrics.
+    pub async fn mp_table_replay(
+        &self,
+        match_id: &str,
+    ) -> Result<serde_json::Value, McpServiceError> {
+        let match_id = require_mp_path_segment(match_id, "match_id")?;
+        let req = self
+            .http_client
+            .get(self.mp_url(&format!("/v1/multiplayer/replays/{match_id}")));
+        self.send_multiplayer_json("mp_table_replay", req).await
+    }
+}
+
+pub fn require_mp_cohort_id(value: &str) -> Result<&str, McpServiceError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(McpServiceError::InvalidInput(
+            "cohort_id must be 1..=64 ASCII characters matching [A-Za-z0-9_-]".to_string(),
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn require_mp_path_segment(value: &str, field: &str) -> Result<String, McpServiceError> {
@@ -1241,6 +1302,7 @@ mod tests {
                     max_matches: Some(3),
                     wait_ms: Some(99_999),
                     idempotency_key: Some("sb-key-1"),
+                    reputation_arm: None,
                 },
                 "jwt-sb",
             )
@@ -1258,6 +1320,7 @@ mod tests {
                     max_matches: Some(1),
                     wait_ms: None,
                     idempotency_key: None,
+                    reputation_arm: None,
                 },
                 "jwt-sb",
             )
@@ -1446,16 +1509,19 @@ mod tests {
 
         let p = proxy(&server);
         let filtered = p
-            .mp_behavior_index(Some("stag_hunt"))
+            .mp_behavior_index(Some("stag_hunt"), None)
             .await
             .expect("filtered behavior ok");
         assert_eq!(filtered["scenario"], "stag_hunt");
 
-        let all = p.mp_behavior_index(None).await.expect("all behavior ok");
+        let all = p
+            .mp_behavior_index(None, None)
+            .await
+            .expect("all behavior ok");
         assert_eq!(all["scenario"], "all");
 
         let bad = p
-            .mp_behavior_index(Some("daily-lineup"))
+            .mp_behavior_index(Some("daily-lineup"), None)
             .await
             .expect_err("invalid scenario must reject");
         assert!(matches!(bad, McpServiceError::InvalidInput(_)));
@@ -1493,6 +1559,7 @@ mod tests {
                     max_matches: Some(1),
                     wait_ms: None,
                     idempotency_key: None,
+                    reputation_arm: None,
                 },
                 "jwt-429",
             )
@@ -1531,5 +1598,94 @@ mod tests {
             matches!(traversal, McpServiceError::InvalidInput(_)),
             "expected InvalidInput for traversal, got {traversal:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mp_table_join_forwards_reputation_arm_and_behavior_forwards_cohort_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/multiplayer/standby"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer jwt-rep",
+            ))
+            .and(body_partial_json(json!({
+                "scenario": "public_pool",
+                "reputation_arm": {
+                    "mode": "experiment_ledger",
+                    "experiment_id": "cohort_spring_01"
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "standby_id": "sb_rep",
+                "status": "waiting"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/multiplayer/behavior"))
+            .and(query_param("scenario", "public_pool"))
+            .and(query_param("experiment_id", "cohort_spring_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "profiles": [],
+                "total_matches_recorded": 4
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/multiplayer/replays/match_42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "match_id": "match_42",
+                "table_id": "tbl_42",
+                "scenario": "split_or_steal",
+                "group_metrics": { "social_welfare_ratio": 0.91, "payoff_gini": 0.05 }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let p = proxy(&server);
+        let join = p
+            .mp_table_join(
+                &MpTableJoinRequest {
+                    scenario: Some("public_pool"),
+                    max_matches: None,
+                    wait_ms: None,
+                    idempotency_key: None,
+                    reputation_arm: Some(MpReputationControlArm::ExperimentLedger {
+                        experiment_id: "cohort_spring_01".into(),
+                    }),
+                },
+                "jwt-rep",
+            )
+            .await
+            .expect("join with reputation_arm ok");
+        assert_eq!(join["standby_id"], "sb_rep");
+
+        let beh = p
+            .mp_behavior_index(Some("public_pool"), Some("cohort_spring_01"))
+            .await
+            .expect("cohort behavior ok");
+        assert_eq!(beh["total_matches_recorded"], 4);
+
+        let bad_cohort = p
+            .mp_behavior_index(None, Some("../escape"))
+            .await
+            .expect_err("invalid cohort_id must reject");
+        assert!(matches!(bad_cohort, McpServiceError::InvalidInput(_)));
+
+        let replay = p.mp_table_replay("match_42").await.expect("replay ok");
+        assert_eq!(replay["match_id"], "match_42");
+        assert_eq!(replay["group_metrics"]["social_welfare_ratio"], 0.91);
+
+        let bad_replay = p
+            .mp_table_replay("../secret")
+            .await
+            .expect_err("traversal match_id must reject");
+        assert!(matches!(bad_replay, McpServiceError::InvalidInput(_)));
     }
 }

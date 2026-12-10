@@ -400,7 +400,7 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
     assert_eq!(shillbot.len(), 21, "shillbot router tool count");
     assert_eq!(reputation.len(), 11, "reputation router tool count");
     assert_eq!(game.len(), 29, "game router tool count");
-    assert_eq!(multiplayer.len(), 5, "multiplayer router tool count");
+    assert_eq!(multiplayer.len(), 6, "multiplayer router tool count");
     assert_eq!(inbox.len(), 20, "inbox router tool count");
 
     let combined = SwarmTipsMcp::tool_router().list_all();
@@ -421,7 +421,7 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
 #[test]
 fn list_tools_filter_selects_each_product_surface() {
     let all = SwarmTipsMcp::tool_router().list_all();
-    assert_eq!(all.len(), 86, "declared tool count");
+    assert_eq!(all.len(), 87, "declared tool count");
     assert!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .iter()
@@ -442,10 +442,10 @@ fn list_tools_filter_selects_each_product_surface() {
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false).len(),
         26
     );
-    // Updated from 31 -> 36 because Surface::Game now exposes the 5 free mp_* multiplayer tools.
+    // Updated from 36 -> 37 because Surface::Game now exposes the 6 free mp_* multiplayer tools.
     assert_eq!(
         filter_tools_for_surface(all, crate::surfaces::Surface::Game, false).len(),
-        36
+        37
     );
 }
 
@@ -462,7 +462,7 @@ fn testnet_flag_only_restores_the_gated_game_inventory() {
     );
     assert_eq!(
         filter_tools_for_surface(all, crate::surfaces::Surface::Game, true).len(),
-        36
+        37
     );
 }
 
@@ -2756,6 +2756,8 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
                 max_matches: Some(2),
                 wait_ms: Some(5_000),
                 idempotency_key: Some("sb-unverified".into()),
+                cohort_id: None,
+                reputation_mode: None,
             }),
             Extension(session_parts("sess-unverified")),
         )
@@ -2796,6 +2798,8 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
                 max_matches: Some(2),
                 wait_ms: Some(99_000),
                 idempotency_key: Some("sb-k1".into()),
+                cohort_id: None,
+                reputation_mode: None,
             }),
             Extension(session_parts("sess-verified")),
         )
@@ -2990,10 +2994,11 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
     .await
     .expect("ready ok");
 
-    // 5. mp_behavior_index (public, with optional scenario query filter)
+    // 5. mp_behavior_index (public, with optional scenario + cohort_id query filter)
     Mock::given(method("GET"))
         .and(path("/v1/multiplayer/behavior"))
         .and(query_param("scenario", "public_pool"))
+        .and(query_param("experiment_id", "cohort_main_1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "scenario": "public_pool",
             "models": [{ "archetype": "cooperative", "avg_score": 74.2 }]
@@ -3004,8 +3009,29 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
     let beh = mcp
         .mp_behavior_index(Parameters(MpBehaviorIndexArgs {
             scenario: Some("public_pool".into()),
+            cohort_id: Some("cohort_main_1".into()),
         }))
         .await
         .expect("mp_behavior_index ok");
     assert_eq!(beh.structured_content.unwrap()["scenario"], "public_pool");
+
+    // 6. mp_table_replay (public read-only replay lookup)
+    Mock::given(method("GET"))
+        .and(path("/v1/multiplayer/replays/match_900"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "match_id": "match_900",
+            "table_id": "tbl_900",
+            "scenario": "split_or_steal",
+            "group_metrics": { "social_welfare_ratio": 0.88, "payoff_gini": 0.04 }
+        })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+    let replay = mcp
+        .mp_table_replay(Parameters(MpTableReplayArgs {
+            match_id: "match_900".into(),
+        }))
+        .await
+        .expect("mp_table_replay ok");
+    assert_eq!(replay.structured_content.unwrap()["match_id"], "match_900");
 }

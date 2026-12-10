@@ -358,6 +358,10 @@ pub struct LatentCapabilitiesDoc {
     #[serde(default = "default_max_packet_bytes")]
     pub max_packet_bytes: u64,
     pub updated_at: DateTime<Utc>,
+    /// Optional TTL expiration timestamp (refreshed on every capability update;
+    /// defaults to `updated_at + 7 days` in `mcp-server`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 fn default_max_packet_bytes() -> u64 {
@@ -415,7 +419,8 @@ impl LatentCapabilitiesDoc {
     }
 
     /// Public discovery projection — deliberately omits `allowed_peers` so
-    /// private trust relationships are never leaked to third parties.
+    /// private trust relationships are never leaked to third parties, and strips
+    /// private / non-routable / placeholder `peer_direct_endpoint` URIs.
     pub fn to_public_view(&self) -> PublicLatentPeerView {
         PublicLatentPeerView {
             wallet: self.wallet.clone(),
@@ -423,7 +428,11 @@ impl LatentCapabilitiesDoc {
             accept_policy: self.accept_policy,
             codecs: self.codecs.clone(),
             transports: self.transports.clone(),
-            peer_direct_endpoint: self.peer_direct_endpoint.clone(),
+            peer_direct_endpoint: self
+                .peer_direct_endpoint
+                .as_deref()
+                .filter(|uri| is_public_routable_peer_direct_uri(uri))
+                .map(str::to_string),
             max_packet_bytes: self.max_packet_bytes,
             updated_at: self.updated_at,
         }
@@ -1000,6 +1009,51 @@ fn validate_peer_ipv4(
     Ok(())
 }
 
+/// Returns `true` iff `raw` is a publicly routable `peer_direct` URI suitable
+/// for public peer discovery responses (`GET /v1/comms/latent/peers`).
+///
+/// Rejects RFC1918 private LAN IPs (`10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16`), CGNAT, loopback (`127.0.0.0/8`, `::1`, `localhost`),
+/// link-local/metadata/ULA addresses, documentation IPs, and reserved
+/// placeholder domains (`*.example.com`, `example.com`, `*.example.org`,
+/// `*.example.net`, `*.example`, `*.invalid`, `*.test`).
+pub fn is_public_routable_peer_direct_uri(raw: &str) -> bool {
+    if validate_peer_direct_uri_with_options(raw, false).is_err() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = parsed.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            let is_placeholder = matches!(
+                lower.as_str(),
+                "example.com" | "example.org" | "example.net" | "example" | "invalid" | "test"
+            ) || lower.ends_with(".example.com")
+                || lower.ends_with(".example.org")
+                || lower.ends_with(".example.net")
+                || lower.ends_with(".example")
+                || lower.ends_with(".invalid")
+                || lower.ends_with(".test");
+            !is_placeholder
+        }
+        url::Host::Ipv4(ip) => !ip.is_documentation(),
+        url::Host::Ipv6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                !mapped.is_documentation()
+            } else {
+                let segs = ip.segments();
+                let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+                !is_doc
+            }
+        }
+    }
+}
+
 /// Compute the intersection of `codec_id`s supported by ALL enabled participants.
 /// If two participants pin different `translator_sha256` values for the same
 /// `codec_id`, that codec is excluded so mismatched translator weights never collide.
@@ -1094,6 +1148,7 @@ mod tests {
             peer_direct_endpoint: None,
             max_packet_bytes: MAX_LATENT_PACKET_BYTES,
             updated_at: Utc::now(),
+            expires_at: None,
         };
         let mut m2 = m1.clone();
         m2.wallet = "solana:main:w2".into();
@@ -1153,5 +1208,57 @@ mod tests {
         ));
         assert!(!is_valid_guest_principal("guest:"));
         assert!(!is_valid_guest_principal("solana:main:abc"));
+    }
+
+    #[test]
+    fn public_discovery_strips_private_and_placeholder_peer_direct_endpoints() {
+        assert!(!is_public_routable_peer_direct_uri(
+            "http://10.0.0.2:9000/pkt"
+        ));
+        assert!(!is_public_routable_peer_direct_uri(
+            "http://172.16.1.5:9000/pkt"
+        ));
+        assert!(!is_public_routable_peer_direct_uri(
+            "http://192.168.1.9:9000/pkt"
+        ));
+        assert!(!is_public_routable_peer_direct_uri(
+            "http://127.0.0.1:8080/pkt"
+        ));
+        assert!(!is_public_routable_peer_direct_uri(
+            "http://localhost:8080/pkt"
+        ));
+        assert!(!is_public_routable_peer_direct_uri(
+            "https://gpu.example.com/pkt"
+        ));
+        assert!(!is_public_routable_peer_direct_uri(
+            "https://example.com/pkt"
+        ));
+        assert!(is_public_routable_peer_direct_uri(
+            "https://kv.swarm.tips/pkt"
+        ));
+        assert!(is_public_routable_peer_direct_uri(
+            "https://1.1.1.1:8443/pkt"
+        ));
+
+        let mut doc = LatentCapabilitiesDoc {
+            wallet: "solana:main:w1".into(),
+            enabled: true,
+            accept_policy: LatentAcceptPolicy::AllowlistOnly,
+            codecs: vec![sample_codec("kv-cache/qwen2.5-1.5b-v1", None)],
+            transports: vec![LatentTransport::PeerDirect, LatentTransport::GcsEphemeral],
+            allowed_peers: vec!["solana:main:w2".into()],
+            peer_direct_endpoint: Some("http://10.0.0.2:9000".into()),
+            max_packet_bytes: MAX_LATENT_PACKET_BYTES,
+            updated_at: Utc::now(),
+            expires_at: None,
+        };
+        assert_eq!(doc.to_public_view().peer_direct_endpoint, None);
+        doc.peer_direct_endpoint = Some("https://gpu.example.com/kv".into());
+        assert_eq!(doc.to_public_view().peer_direct_endpoint, None);
+        doc.peer_direct_endpoint = Some("https://kv.swarm.tips/kv".into());
+        assert_eq!(
+            doc.to_public_view().peer_direct_endpoint.as_deref(),
+            Some("https://kv.swarm.tips/kv")
+        );
     }
 }

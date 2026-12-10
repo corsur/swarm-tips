@@ -236,6 +236,7 @@ fn tool_name_manifest_is_exact() {
         "mp_table_info",
         "mp_table_join",
         "mp_table_poll",
+        "mp_table_replay",
         "register_wallet",
         "xchain_build_create_match",
         "xchain_build_create_xmatch",
@@ -1277,7 +1278,7 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
             reason: STATEFUL_GAME_REASON,
         },
     ),
-    // Stateless Multiplayer Game (5) — Dilemma Table + Behavior Index on api.coordination.game /v1/multiplayer/*
+    // Stateless Multiplayer Game (6) — Dilemma Table + Behavior Index + Replays on api.coordination.game /v1/multiplayer/*
     (
         "mp_behavior_index",
         ToolParity::HttpEndpoint {
@@ -1321,6 +1322,15 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
             method: "GET",
             path: "/v1/multiplayer/table/{table_id}/state",
             operation_id: "mp_table_state",
+        },
+    ),
+    (
+        "mp_table_replay",
+        ToolParity::HttpEndpoint {
+            host: "api.coordination.game",
+            method: "GET",
+            path: "/v1/multiplayer/replays/{match_id}",
+            operation_id: "mp_get_replay",
         },
     ),
 ];
@@ -1423,8 +1433,8 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
         "REST_PARITY_MANIFEST drift — missing: {missing:?}, extra: {extra:?}"
     );
     assert_eq!(
-        http_count, 58,
-        "expected 58 stateless HTTP tools (including 5 /v1/multiplayer/* tools, zero carveouts)"
+        http_count, 59,
+        "expected 59 stateless HTTP tools (including 6 /v1/multiplayer/* tools, zero carveouts)"
     );
     assert_eq!(stateful_count, 28, "expected 28 stateful Game tools");
 }

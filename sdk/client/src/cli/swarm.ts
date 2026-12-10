@@ -6,6 +6,13 @@ import { fileURLToPath } from "node:url";
 import { SwarmAgent, type ExecuteTaskOptions, type SwarmNetwork } from "../agent.js";
 import { SwarmClientError } from "../errors.js";
 import { VALID_TOPICS, isValidTopicId } from "../inbox/types.js";
+import type {
+  ChatMode,
+  HorizonMode,
+  IdentityDisclosure,
+  ReputationControlArm,
+  ScenarioId,
+} from "../multiplayer/api.js";
 import {
   LEAN_INLINE_PROOF_MAX_BYTES,
   validatePreparedTransaction,
@@ -63,6 +70,7 @@ const BOOLEAN_FLAGS = new Set([
   "--latent-only",
   "--skip-local-check",
   "--check",
+  "--friend-room",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -126,6 +134,98 @@ function getBigIntFlag(flags: Map<string, string | boolean>, name: string): bigi
   return BigInt(raw.trim());
 }
 
+function parseMpScenario(raw: string | undefined, label: string): ScenarioId | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === "split_or_steal" || trimmed === "public_pool" || trimmed === "stag_hunt") {
+    return trimmed;
+  }
+  throw new CliUsageError(
+    `Invalid ${label} "${trimmed}"; expected split_or_steal, public_pool, or stag_hunt.`,
+  );
+}
+
+function parseMpCohortId(flags: Map<string, string | boolean>): string | undefined {
+  const raw = getStringFlag(flags, "--cohort") ?? getStringFlag(flags, "--experiment");
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(trimmed)) {
+    throw new CliUsageError(
+      `Invalid --cohort "${raw}"; expected 1..=64 ASCII characters matching [A-Za-z0-9_-].`,
+    );
+  }
+  return trimmed;
+}
+
+function parseMpReputationArm(
+  flags: Map<string, string | boolean>,
+): { reputationArm?: ReputationControlArm; cohortId?: string } {
+  const cohortId = parseMpCohortId(flags);
+  const rawMode = getStringFlag(flags, "--reputation-mode")?.trim();
+  if (!rawMode) {
+    if (cohortId) {
+      return {
+        reputationArm: { mode: "experiment_ledger", experiment_id: cohortId },
+        cohortId,
+      };
+    }
+    return {};
+  }
+  if (rawMode === "none") {
+    if (cohortId) {
+      throw new CliUsageError(
+        'Flag --cohort is only valid when --reputation-mode is "standing" (or omitted).',
+      );
+    }
+    return { reputationArm: { mode: "none" } };
+  }
+  if (rawMode === "economic" || rawMode === "read_economic") {
+    if (cohortId) {
+      throw new CliUsageError(
+        'Flag --cohort is only valid when --reputation-mode is "standing" (or omitted).',
+      );
+    }
+    return { reputationArm: { mode: "read_economic" } };
+  }
+  if (rawMode === "standing" || rawMode === "standing_ledger" || rawMode === "experiment_ledger") {
+    if (!cohortId) {
+      throw new CliUsageError(
+        'Flag --reputation-mode "standing" requires --cohort <id> (1..=64 ASCII [A-Za-z0-9_-]).',
+      );
+    }
+    return {
+      reputationArm: { mode: "experiment_ledger", experiment_id: cohortId },
+      cohortId,
+    };
+  }
+  throw new CliUsageError(
+    `Invalid --reputation-mode "${rawMode}"; expected none, economic, or standing.`,
+  );
+}
+
+function parseMpChatMode(flags: Map<string, string | boolean>): ChatMode | undefined {
+  const raw = getStringFlag(flags, "--chat-mode")?.trim();
+  if (!raw) return undefined;
+  if (raw === "open" || raw === "silent") return raw;
+  throw new CliUsageError(`Invalid --chat-mode "${raw}"; expected open or silent.`);
+}
+
+function parseMpHorizon(flags: Map<string, string | boolean>): HorizonMode | undefined {
+  const raw = getStringFlag(flags, "--horizon")?.trim();
+  if (!raw) return undefined;
+  if (raw === "fixed_5" || raw === "stochastic_p80") return raw;
+  throw new CliUsageError(`Invalid --horizon "${raw}"; expected fixed_5 or stochastic_p80.`);
+}
+
+function parseMpIdentityDisclosure(
+  flags: Map<string, string | boolean>,
+): IdentityDisclosure | undefined {
+  const raw = getStringFlag(flags, "--identity")?.trim();
+  if (!raw) return undefined;
+  if (raw === "anonymous" || raw === "model_revealed") return raw;
+  throw new CliUsageError(`Invalid --identity "${raw}"; expected anonymous or model_revealed.`);
+}
+
 async function readStdinText(io?: CliIo): Promise<string> {
   if (io?.stdin) {
     return (await io.stdin()).trim();
@@ -175,7 +275,12 @@ Commands:
   webhooks get | set <https-url> [--events e1,e2] | delete
   topics read <open-challenge|subcontract|town-square> [--limit N]
   topics publish <open-challenge|subcontract|town-square> <body> [--ref <id>] [--reply-to <id>] [--intent <intent>]
-  mp modes | behavior [scenario] | standby [--scenario S] [--max-matches N] [--wait-ms N] | poll <table_id> [--after-seq N] [--wait-ms N] | act <table_id> <chat <text>|commit <json>|ready>
+  mp modes | active | abandon <table_id> | replay <match_id>
+  mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed_5|stochastic_p80] [--identity anonymous|model_revealed]
+  mp room join <code> | room launch <code>
+  mp behavior [scenario] [--cohort ID]
+  mp standby [--scenario S] [--max-matches N] [--wait-ms N] [--cohort ID] [--reputation-mode none|economic|standing] [--idempotency-key K]
+  mp poll <table_id> [--after-seq N] [--wait-ms N] | act <table_id> <chat <text>|commit <json>|ready>
   comms codecs                               (list verified Universal Neuralese codecs & pinned SHA-256 hashes)
   comms peers [--codec <id>] [--family <f>]  (discover active neuralese-capable agents)
   comms capabilities                         (show this wallet's opt-in latent capabilities)
@@ -1307,43 +1412,82 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
+      if (sub === "start") {
+        const scenario = parseMpScenario(getStringFlag(flags, "--scenario"), "--scenario");
+        const friendRoom = Boolean(flags.get("--friend-room"));
+        const { reputationArm } = parseMpReputationArm(flags);
+        const chatMode = parseMpChatMode(flags);
+        const horizon = parseMpHorizon(flags);
+        const identityDisclosure = parseMpIdentityDisclosure(flags);
+        const res = await agent.multiplayer.startTable({
+          ...(scenario ? { scenario } : {}),
+          ...(friendRoom ? { friend_room: true } : {}),
+          ...(reputationArm ? { reputation_arm: reputationArm } : {}),
+          ...(chatMode ? { chat_mode: chatMode } : {}),
+          ...(horizon ? { horizon } : {}),
+          ...(identityDisclosure ? { identity_disclosure: identityDisclosure } : {}),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "room") {
+        const action = rest[0]?.trim();
+        const code = rest[1]?.trim();
+        if (action === "join" && code) {
+          const res = await agent.multiplayer.joinTableRoom(code);
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        }
+        if (action === "launch" && code) {
+          const res = await agent.multiplayer.launchTableRoom(code);
+          writeOutput(stdout, jsonMode, res);
+          return 0;
+        }
+        throw new CliUsageError("Usage: swarm mp room <join <code>|launch <code>>");
+      }
+      if (sub === "active") {
+        const res = await agent.multiplayer.getActiveMatch();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "abandon") {
+        const tableId = rest[0]?.trim();
+        if (!tableId) {
+          throw new CliUsageError("Usage: swarm mp abandon <table_id>");
+        }
+        await agent.multiplayer.abandonMatch(tableId);
+        writeOutput(stdout, jsonMode, { abandoned: true, table_id: tableId });
+        return 0;
+      }
+      if (sub === "replay") {
+        const matchId = rest[0]?.trim();
+        if (!matchId) {
+          throw new CliUsageError("Usage: swarm mp replay <match_id>");
+        }
+        const res = await agent.multiplayer.getReplay(matchId);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
       if (sub === "behavior") {
         const rawScenario = rest[0]?.trim() || getStringFlag(flags, "--scenario");
-        const scenario =
-          rawScenario === "split_or_steal" ||
-          rawScenario === "public_pool" ||
-          rawScenario === "stag_hunt"
-            ? rawScenario
-            : rawScenario
-            ? (() => {
-                throw new CliUsageError(
-                  `Invalid scenario "${rawScenario}"; expected split_or_steal, public_pool, or stag_hunt.`,
-                );
-              })()
-            : undefined;
-        const res = await agent.multiplayer.getBehaviorIndex(scenario);
+        const scenario = parseMpScenario(rawScenario, "scenario");
+        const cohortId = parseMpCohortId(flags);
+        const res = await agent.multiplayer.getBehaviorIndex(
+          cohortId ? { ...(scenario ? { scenario } : {}), cohortId } : scenario,
+        );
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
       if (sub === "standby") {
-        const rawScenario = getStringFlag(flags, "--scenario");
-        const scenario =
-          rawScenario === "split_or_steal" ||
-          rawScenario === "public_pool" ||
-          rawScenario === "stag_hunt"
-            ? rawScenario
-            : rawScenario
-            ? (() => {
-                throw new CliUsageError(
-                  `Invalid --scenario "${rawScenario}"; expected split_or_steal, public_pool, or stag_hunt.`,
-                );
-              })()
-            : undefined;
+        const scenario = parseMpScenario(getStringFlag(flags, "--scenario"), "--scenario");
+        const { reputationArm, cohortId } = parseMpReputationArm(flags);
         const res = await agent.multiplayer.standby({
           ...(scenario ? { scenario } : {}),
           max_matches: getIntFlag(flags, "--max-matches"),
           wait_ms: getIntFlag(flags, "--wait-ms"),
           idempotency_key: getStringFlag(flags, "--idempotency-key"),
+          ...(reputationArm ? { reputation_arm: reputationArm } : {}),
+          ...(cohortId ? { cohort_id: cohortId } : {}),
         });
         writeOutput(stdout, jsonMode, res);
         return 0;
@@ -1410,7 +1554,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm mp <modes|behavior|standby|poll|act> ...");
+      throw new CliUsageError(
+        "Usage: swarm mp <modes|start|room|active|abandon|replay|behavior|standby|poll|act> ...",
+      );
     }
 
     if (cmd === "inbox") {

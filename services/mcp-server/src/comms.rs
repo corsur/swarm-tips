@@ -39,6 +39,7 @@ pub const COMMS_MESSAGES_SUBCOLLECTION: &str = "messages";
 pub const LATENT_PACKETS_COLLECTION: &str = "latent_packets";
 pub const LATENT_QUOTAS_COLLECTION: &str = "latent_quotas";
 
+pub const LATENT_CAPABILITIES_TTL_DAYS: i64 = 7;
 pub const LATENT_PACKET_TTL_HOURS: i64 = 24;
 pub const LATENT_QUOTA_TTL_DAYS: i64 = 3;
 pub const DM_MESSAGE_TTL_DAYS: i64 = 30;
@@ -48,11 +49,20 @@ pub const MAX_ROOM_TTL_HOURS: u64 = 168;
 pub const MAX_DISCOVER_PEERS: usize = 20;
 pub const MAX_HISTORY_PAGE: u32 = 100;
 pub const MAX_ACTIVE_ROOMS_PER_WALLET: usize = 3;
+pub const ACTIVE_COOP_ROOM_DAILY_PACKETS: u32 = 50;
+pub const ACTIVE_COOP_ROOM_DAILY_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB/day
 pub const MAX_WALLET_DAILY_EGRESS_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB/wallet/day
 pub const MAX_GLOBAL_DAILY_EGRESS_BYTES: u64 = 25 * 1024 * 1024 * 1024; // 25 GiB/day global breaker
 const GLOBAL_EGRESS_WALLET_KEY: &str = "__global__";
 const MAX_WHISPER_SCAN_PAGES: usize = 5;
 const MAX_ROOM_RATE_BUCKETS: usize = 4_096;
+
+/// Returns `true` when `room_id` targets an active cooperative latent swarm room
+/// (`swarm:coop-*` or `swarm:exp-*`) eligible for elevated multi-round `WalletVerified`
+/// throughput once room membership is authorized.
+pub fn is_active_coop_room_id(room_id: &str) -> bool {
+    room_id.starts_with("swarm:coop-") || room_id.starts_with("swarm:exp-")
+}
 
 /// Daily per-tier latent packet & upload byte limits (`0` for Unproven).
 ///
@@ -65,6 +75,20 @@ pub fn latent_tier_limits(tier: SenderTier) -> (u32, u64) {
         SenderTier::SessionVerified => (5, 16 * 1024 * 1024),
         SenderTier::WalletVerified => (5, 16 * 1024 * 1024),
         SenderTier::Reputable => (500, 1024 * 1024 * 1024),
+    }
+}
+
+/// Room-aware daily latent packet & upload byte limits.
+///
+/// Authorized members of an active cooperative latent swarm room (`swarm:coop-*`
+/// or `swarm:exp-*`) at `WalletVerified` tier receive `50 pkts / 128 MiB/day` in a
+/// dedicated room-scoped bucket while cold/DM/arbitrary `swarm:` rooms stay
+/// strictly capped at `5 pkts / 16 MiB/day`.
+pub fn latent_tier_limits_for_room(tier: SenderTier, room_id: Option<&str>) -> (u32, u64) {
+    if tier == SenderTier::WalletVerified && room_id.is_some_and(is_active_coop_room_id) {
+        (ACTIVE_COOP_ROOM_DAILY_PACKETS, ACTIVE_COOP_ROOM_DAILY_BYTES)
+    } else {
+        latent_tier_limits(tier)
     }
 }
 
@@ -205,8 +229,106 @@ struct LatentQuotaDoc {
     #[serde(default)]
     bytes_today: u64,
     #[serde(default)]
+    coop_packets_today: u32,
+    #[serde(default)]
+    coop_bytes_today: u64,
+    #[serde(default)]
     egress_bytes_today: u64,
     expires_at: FirestoreTimestamp,
+}
+
+impl LatentQuotaDoc {
+    fn new(wallet: String, date: String, expires_at: FirestoreTimestamp) -> Self {
+        Self {
+            wallet,
+            date,
+            packets_today: 0,
+            bytes_today: 0,
+            coop_packets_today: 0,
+            coop_bytes_today: 0,
+            egress_bytes_today: 0,
+            expires_at,
+        }
+    }
+}
+
+fn default_stored_max_packet_bytes() -> u64 {
+    MAX_LATENT_PACKET_BYTES
+}
+
+/// Firestore persistence wrapper for [`LatentCapabilitiesDoc`] that encodes
+/// `expires_at` as a native Firestore Timestamp so Firestore TTL policies expire
+/// stale capability records automatically while seamlessly reading legacy docs
+/// that predate `expires_at`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredLatentCapabilitiesDoc {
+    wallet: String,
+    enabled: bool,
+    accept_policy: LatentAcceptPolicy,
+    #[serde(default)]
+    codecs: Vec<LatentCodecSpec>,
+    #[serde(default)]
+    transports: Vec<LatentTransport>,
+    #[serde(default)]
+    allowed_peers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_direct_endpoint: Option<String>,
+    #[serde(default = "default_stored_max_packet_bytes")]
+    max_packet_bytes: u64,
+    updated_at: DateTime<Utc>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "firestore::serialize_as_optional_timestamp"
+    )]
+    expires_at: Option<DateTime<Utc>>,
+}
+
+impl From<LatentCapabilitiesDoc> for StoredLatentCapabilitiesDoc {
+    fn from(doc: LatentCapabilitiesDoc) -> Self {
+        Self {
+            wallet: doc.wallet,
+            enabled: doc.enabled,
+            accept_policy: doc.accept_policy,
+            codecs: doc.codecs,
+            transports: doc.transports,
+            allowed_peers: doc.allowed_peers,
+            peer_direct_endpoint: doc.peer_direct_endpoint,
+            max_packet_bytes: doc.max_packet_bytes,
+            updated_at: doc.updated_at,
+            expires_at: doc.expires_at,
+        }
+    }
+}
+
+impl From<StoredLatentCapabilitiesDoc> for LatentCapabilitiesDoc {
+    fn from(doc: StoredLatentCapabilitiesDoc) -> Self {
+        Self {
+            wallet: doc.wallet,
+            enabled: doc.enabled,
+            accept_policy: doc.accept_policy,
+            codecs: doc.codecs,
+            transports: doc.transports,
+            allowed_peers: doc.allowed_peers,
+            peer_direct_endpoint: doc.peer_direct_endpoint,
+            max_packet_bytes: doc.max_packet_bytes,
+            updated_at: doc.updated_at,
+            expires_at: doc.expires_at,
+        }
+    }
+}
+
+fn is_capability_active(doc: &LatentCapabilitiesDoc, now: DateTime<Utc>) -> bool {
+    if !doc.enabled {
+        return false;
+    }
+    if let Some(exp) = doc.expires_at {
+        return exp > now;
+    }
+    let cutoff = now
+        .checked_sub_signed(Duration::days(LATENT_CAPABILITIES_TTL_DAYS))
+        .unwrap_or(now);
+    doc.updated_at > cutoff
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,6 +585,10 @@ impl CommsService {
             validate_peer_direct_uri_with_options(uri, allow_lan)?;
         }
 
+        let now = Utc::now();
+        let expires_at = now
+            .checked_add_signed(Duration::days(LATENT_CAPABILITIES_TTL_DAYS))
+            .unwrap_or(now);
         let doc = LatentCapabilitiesDoc {
             wallet: wallet_caip10.to_string(),
             enabled: req.enabled,
@@ -472,7 +598,8 @@ impl CommsService {
             allowed_peers: normalized_peers,
             peer_direct_endpoint: req.peer_direct_endpoint,
             max_packet_bytes: req.max_packet_bytes.unwrap_or(MAX_LATENT_PACKET_BYTES),
-            updated_at: Utc::now(),
+            updated_at: now,
+            expires_at: Some(expires_at),
         };
         doc.validate()?;
         self.save_capabilities(&doc).await?;
@@ -492,36 +619,44 @@ impl CommsService {
         codec_id: Option<&str>,
         anchor_family: Option<&str>,
     ) -> Result<Vec<PublicLatentPeerView>, CommsError> {
+        let now = Utc::now();
         if let Some(raw_wallet) = wallet_filter.filter(|s| !s.trim().is_empty()) {
             let caip = inbox::mailbox_address(raw_wallet)
                 .map_err(|e| CommsError::BadRequest(format!("invalid wallet: {e}")))?;
             return match self.load_capabilities(&caip).await? {
-                Some(doc) if doc.enabled => Ok(vec![doc.to_public_view()]),
+                Some(doc) if is_capability_active(&doc, now) => Ok(vec![doc.to_public_view()]),
                 _ => Ok(Vec::new()),
             };
         }
         if let Some(cid) = codec_id.filter(|s| !s.is_empty()) {
             validate_codec_id(cid)?;
         }
-        let all = self.list_enabled_capabilities().await?;
-        let filtered: Vec<PublicLatentPeerView> = all
-            .into_iter()
-            .filter(|doc| {
-                if !doc.enabled {
+        let mut all = self.list_enabled_capabilities().await?;
+        all.retain(|doc| {
+            if !is_capability_active(doc, now) {
+                return false;
+            }
+            if let Some(cid) = codec_id.filter(|s| !s.is_empty()) {
+                if !doc.codecs.iter().any(|c| c.codec_id == cid) {
                     return false;
                 }
-                if let Some(cid) = codec_id.filter(|s| !s.is_empty()) {
-                    if !doc.codecs.iter().any(|c| c.codec_id == cid) {
-                        return false;
-                    }
+            }
+            if let Some(fam) = anchor_family.filter(|s| !s.is_empty()) {
+                if !doc.codecs.iter().any(|c| c.anchor_family == fam) {
+                    return false;
                 }
-                if let Some(fam) = anchor_family.filter(|s| !s.is_empty()) {
-                    if !doc.codecs.iter().any(|c| c.anchor_family == fam) {
-                        return false;
-                    }
-                }
-                true
-            })
+            }
+            true
+        });
+        // Sort newest `updated_at` first BEFORE capping at `MAX_DISCOVER_PEERS`
+        // so newly active wallets always surface ahead of older lexicographical doc IDs.
+        all.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.wallet.cmp(&b.wallet))
+        });
+        let filtered: Vec<PublicLatentPeerView> = all
+            .into_iter()
             .take(MAX_DISCOVER_PEERS)
             .map(|d| d.to_public_view())
             .collect();
@@ -965,7 +1100,7 @@ impl CommsService {
             .await?;
 
         let now = Utc::now();
-        self.check_and_increment_latent_quota(from_caip10, tier, req.byte_len, now)
+        self.check_and_increment_latent_quota(from_caip10, tier, &auth.room_id, req.byte_len, now)
             .await?;
 
         let packet_id = format!("lp_{}", uuid::Uuid::new_v4().simple());
@@ -1167,7 +1302,7 @@ impl CommsService {
                 })?;
                 validate_peer_direct_uri_with_options(uri, auth.allow_private_lan)?;
                 // Charge packet-count quota atomically (0 cloud bytes for peer_direct).
-                self.check_and_increment_latent_quota(from_caip10, tier, 0, now)
+                self.check_and_increment_latent_quota(from_caip10, tier, &auth.room_id, 0, now)
                     .await?;
                 let pid = req
                     .packet_id
@@ -1990,14 +2125,21 @@ impl CommsService {
 
     /// Atomically check and increment daily upload packet/byte quota inside a
     /// Firestore transaction (P0 #10).
+    ///
+    /// When a `WalletVerified` caller is an authorized member of an active
+    /// cooperative latent swarm room (`swarm:coop-*` or `swarm:exp-*`), uploads
+    /// debit the dedicated cooperative-room bucket (`50 pkts / 128 MiB/day`) so
+    /// cold/DM/arbitrary `swarm:` rooms stay strictly locked at `5 pkts / 16 MiB/day`.
     async fn check_and_increment_latent_quota(
         &self,
         wallet: &str,
         tier: SenderTier,
+        room_id: &str,
         bytes_delta: u64,
         now: DateTime<Utc>,
     ) -> Result<(), CommsError> {
-        let (max_packets, max_bytes) = latent_tier_limits(tier);
+        let use_coop_bucket = tier == SenderTier::WalletVerified && is_active_coop_room_id(room_id);
+        let (max_packets, max_bytes) = latent_tier_limits_for_room(tier, Some(room_id));
         if max_packets == 0 {
             return Err(CommsError::Forbidden(
                 "wallet ownership verification required before sending latent packets".into(),
@@ -2013,16 +2155,17 @@ impl CommsService {
         #[cfg(test)]
         if self.db.is_none() {
             let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
-            let quota = store.quotas.entry(key).or_insert_with(|| LatentQuotaDoc {
-                wallet: wallet.to_string(),
-                date: day,
-                packets_today: 0,
-                bytes_today: 0,
-                egress_bytes_today: 0,
-                expires_at: quota_exp,
-            });
-            let next_packets = quota.packets_today.saturating_add(1);
-            let next_bytes = quota.bytes_today.saturating_add(bytes_delta);
+            let quota = store
+                .quotas
+                .entry(key)
+                .or_insert_with(|| LatentQuotaDoc::new(wallet.to_string(), day, quota_exp));
+            let (cur_packets, cur_bytes) = if use_coop_bucket {
+                (quota.coop_packets_today, quota.coop_bytes_today)
+            } else {
+                (quota.packets_today, quota.bytes_today)
+            };
+            let next_packets = cur_packets.saturating_add(1);
+            let next_bytes = cur_bytes.saturating_add(bytes_delta);
             if next_packets > max_packets {
                 return Err(CommsError::QuotaExceeded(format!(
                     "daily latent packet quota exceeded ({max_packets}/day for tier)"
@@ -2033,8 +2176,13 @@ impl CommsService {
                     "daily latent byte quota exceeded ({max_bytes} B/day for tier)"
                 )));
             }
-            quota.packets_today = next_packets;
-            quota.bytes_today = next_bytes;
+            if use_coop_bucket {
+                quota.coop_packets_today = next_packets;
+                quota.coop_bytes_today = next_bytes;
+            } else {
+                quota.packets_today = next_packets;
+                quota.bytes_today = next_bytes;
+            }
             return Ok(());
         }
 
@@ -2056,16 +2204,15 @@ impl CommsService {
                             .one(&key)
                             .await
                             .map_err(backoff::Error::Permanent)?;
-                        let mut quota = existing.unwrap_or(LatentQuotaDoc {
-                            wallet: wallet_owned,
-                            date: day,
-                            packets_today: 0,
-                            bytes_today: 0,
-                            egress_bytes_today: 0,
-                            expires_at: quota_exp,
-                        });
-                        let next_packets = quota.packets_today.saturating_add(1);
-                        let next_bytes = quota.bytes_today.saturating_add(bytes_delta);
+                        let mut quota = existing
+                            .unwrap_or_else(|| LatentQuotaDoc::new(wallet_owned, day, quota_exp));
+                        let (cur_packets, cur_bytes) = if use_coop_bucket {
+                            (quota.coop_packets_today, quota.coop_bytes_today)
+                        } else {
+                            (quota.packets_today, quota.bytes_today)
+                        };
+                        let next_packets = cur_packets.saturating_add(1);
+                        let next_bytes = cur_bytes.saturating_add(bytes_delta);
                         if next_packets > max_packets {
                             return Ok(Err(format!(
                                 "daily latent packet quota exceeded ({max_packets}/day for tier)"
@@ -2076,8 +2223,13 @@ impl CommsService {
                                 "daily latent byte quota exceeded ({max_bytes} B/day for tier)"
                             )));
                         }
-                        quota.packets_today = next_packets;
-                        quota.bytes_today = next_bytes;
+                        if use_coop_bucket {
+                            quota.coop_packets_today = next_packets;
+                            quota.coop_bytes_today = next_bytes;
+                        } else {
+                            quota.packets_today = next_packets;
+                            quota.bytes_today = next_bytes;
+                        }
                         tx_db
                             .fluent()
                             .update()
@@ -2149,30 +2301,14 @@ impl CommsService {
             if let Some(rec_mut) = store.packets.get_mut(packet_id) {
                 rec_mut.downloads_remaining = rec_mut.downloads_remaining.saturating_sub(1);
             }
-            let wq = store
-                .quotas
-                .entry(wallet_key)
-                .or_insert_with(|| LatentQuotaDoc {
-                    wallet: caller_caip10.to_string(),
-                    date: day.clone(),
-                    packets_today: 0,
-                    bytes_today: 0,
-                    egress_bytes_today: 0,
-                    expires_at: quota_exp.clone(),
-                });
+            let wq = store.quotas.entry(wallet_key).or_insert_with(|| {
+                LatentQuotaDoc::new(caller_caip10.to_string(), day.clone(), quota_exp.clone())
+            });
             wq.egress_bytes_today = wallet_egress;
 
-            let gq = store
-                .quotas
-                .entry(global_key)
-                .or_insert_with(|| LatentQuotaDoc {
-                    wallet: GLOBAL_EGRESS_WALLET_KEY.to_string(),
-                    date: day,
-                    packets_today: 0,
-                    bytes_today: 0,
-                    egress_bytes_today: 0,
-                    expires_at: quota_exp,
-                });
+            let gq = store.quotas.entry(global_key).or_insert_with(|| {
+                LatentQuotaDoc::new(GLOBAL_EGRESS_WALLET_KEY.to_string(), day, quota_exp)
+            });
             gq.egress_bytes_today = global_egress;
 
             return Ok(record);
@@ -2216,13 +2352,8 @@ impl CommsService {
                             .one(&wallet_key)
                             .await
                             .map_err(backoff::Error::Permanent)?
-                            .unwrap_or(LatentQuotaDoc {
-                                wallet: caller,
-                                date: day.clone(),
-                                packets_today: 0,
-                                bytes_today: 0,
-                                egress_bytes_today: 0,
-                                expires_at: quota_exp.clone(),
+                            .unwrap_or_else(|| {
+                                LatentQuotaDoc::new(caller, day.clone(), quota_exp.clone())
                             });
                         let next_wallet_egress =
                             wq.egress_bytes_today.saturating_add(record.byte_len);
@@ -2240,13 +2371,12 @@ impl CommsService {
                             .one(&global_key)
                             .await
                             .map_err(backoff::Error::Permanent)?
-                            .unwrap_or(LatentQuotaDoc {
-                                wallet: GLOBAL_EGRESS_WALLET_KEY.to_string(),
-                                date: day,
-                                packets_today: 0,
-                                bytes_today: 0,
-                                egress_bytes_today: 0,
-                                expires_at: quota_exp,
+                            .unwrap_or_else(|| {
+                                LatentQuotaDoc::new(
+                                    GLOBAL_EGRESS_WALLET_KEY.to_string(),
+                                    day,
+                                    quota_exp,
+                                )
                             });
                         let next_global_egress =
                             gq.egress_bytes_today.saturating_add(record.byte_len);
@@ -2391,7 +2521,7 @@ impl CommsService {
             return Ok(store.capabilities.get(wallet).cloned());
         }
         let db = self.db.as_ref().expect("db configured");
-        let doc: Option<LatentCapabilitiesDoc> = db
+        let doc: Option<StoredLatentCapabilitiesDoc> = db
             .fluent()
             .select()
             .by_id_in(LATENT_CAPABILITIES_COLLECTION)
@@ -2399,7 +2529,7 @@ impl CommsService {
             .one(wallet)
             .await
             .context("read latent_capabilities")?;
-        Ok(doc)
+        Ok(doc.map(LatentCapabilitiesDoc::from))
     }
 
     async fn save_capabilities(&self, doc: &LatentCapabilitiesDoc) -> Result<(), CommsError> {
@@ -2413,41 +2543,59 @@ impl CommsService {
             return Ok(());
         }
         let db = self.db.as_ref().expect("db configured");
+        let stored = StoredLatentCapabilitiesDoc::from(doc.clone());
         db.fluent()
             .update()
             .in_col(LATENT_CAPABILITIES_COLLECTION)
             .document_id(&doc.wallet)
-            .object(doc)
-            .execute::<LatentCapabilitiesDoc>()
+            .object(&stored)
+            .execute::<StoredLatentCapabilitiesDoc>()
             .await
             .context("write latent_capabilities")?;
         Ok(())
     }
 
     async fn list_enabled_capabilities(&self) -> Result<Vec<LatentCapabilitiesDoc>, CommsError> {
+        let now = Utc::now();
         #[cfg(test)]
         if self.db.is_none() {
-            return Ok(self
+            let mut docs: Vec<LatentCapabilitiesDoc> = self
                 .test_store
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .capabilities
                 .values()
-                .filter(|d| d.enabled)
+                .filter(|d| is_capability_active(d, now))
                 .cloned()
-                .collect());
+                .collect();
+            docs.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.wallet.cmp(&b.wallet))
+            });
+            return Ok(docs);
         }
         let db = self.db.as_ref().expect("db configured");
-        let docs: Vec<LatentCapabilitiesDoc> = db
+        let stored: Vec<StoredLatentCapabilitiesDoc> = db
             .fluent()
             .select()
             .from(LATENT_CAPABILITIES_COLLECTION)
             .filter(|q| q.field("enabled").eq(true))
-            .limit(200)
+            .limit(500)
             .obj()
             .query()
             .await
             .context("list enabled latent_capabilities")?;
+        let mut docs: Vec<LatentCapabilitiesDoc> = stored
+            .into_iter()
+            .map(LatentCapabilitiesDoc::from)
+            .filter(|d| is_capability_active(d, now))
+            .collect();
+        docs.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.wallet.cmp(&b.wallet))
+        });
         Ok(docs)
     }
 
@@ -4503,5 +4651,336 @@ mod tests {
             e.visibility == swarm_comms::ArchiveVisibility::Whisper
                 && e.text.as_deref() == Some("private whisper note")
         }));
+    }
+
+    #[tokio::test]
+    async fn discover_latent_peers_excludes_stale_sorts_newest_first_and_strips_private_endpoints()
+    {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let now = Utc::now();
+        let make_doc = |wallet: &str,
+                        updated_at: DateTime<Utc>,
+                        expires_at: Option<DateTime<Utc>>,
+                        endpoint: Option<&str>| LatentCapabilitiesDoc {
+            wallet: wallet.to_string(),
+            enabled: true,
+            accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+            codecs: vec![platos_codec()],
+            transports: vec![LatentTransport::PeerDirect, LatentTransport::GcsEphemeral],
+            allowed_peers: vec![sol_caip(99)],
+            peer_direct_endpoint: endpoint.map(str::to_string),
+            max_packet_bytes: MAX_LATENT_PACKET_BYTES,
+            updated_at,
+            expires_at,
+        };
+
+        let sol_caip_from_prefix = |first_byte: u8, tag: u8| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = first_byte;
+            bytes[31] = tag;
+            let pk = solana_sdk::pubkey::Pubkey::new_from_array(bytes).to_string();
+            inbox::mailbox_address(&pk).unwrap()
+        };
+
+        // Real valid Solana base58 pubkeys with early (`2...`) vs late (`z...`) prefixes.
+        let expired_w = sol_caip(201);
+        let legacy_stale_w = sol_caip(202);
+        let legacy_fresh_w = sol_caip(203);
+        let public_peer = sol_caip(204);
+        // `[0xff; 32]` base58-encodes starting with `JEKN...`, and `[0x00, 0xff, ...]` starts with `1...`;
+        // `[0x01, ...]` starts with `2...` and `[0xfe, ...]` starts with `J...` > `2...`.
+        // Also find a pubkey starting with lowercase `z` (32-byte value with leading byte 0x00, 0x0b... or just assert ordering).
+        let newest_z = (0u8..=255)
+            .find_map(|b| {
+                let mut arr = [0u8; 32];
+                arr[0] = 0x00;
+                arr[1] = b;
+                arr[31] = 77;
+                let pk = solana_sdk::pubkey::Pubkey::new_from_array(arr).to_string();
+                if pk.starts_with("1z") || pk.starts_with('z') {
+                    Some(inbox::mailbox_address(&pk).unwrap())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| sol_caip_from_prefix(0xff, 99));
+
+        // Seed 25 older lexicographically early wallets (`2...`) that would otherwise
+        // saturate MAX_DISCOVER_PEERS (20) and bury newer wallets.
+        {
+            let mut store = svc.test_store.lock().unwrap();
+            for idx in 1..=25u8 {
+                let w = sol_caip_from_prefix(0x10, idx);
+                assert!(
+                    w < newest_z || w.split(':').next_back().unwrap().starts_with('2'),
+                    "early wallet `{w}` should sort before `{newest_z}`"
+                );
+                store.capabilities.insert(
+                    w.clone(),
+                    make_doc(
+                        &w,
+                        now - Duration::hours(24 + i64::from(idx)),
+                        Some(now + Duration::days(6)),
+                        Some("http://192.168.1.10:9000/kv"),
+                    ),
+                );
+            }
+
+            // Expired doc with explicit `expires_at` in the past -> MUST be excluded.
+            store.capabilities.insert(
+                expired_w.clone(),
+                make_doc(
+                    &expired_w,
+                    now - Duration::minutes(5),
+                    Some(now - Duration::seconds(1)),
+                    Some("https://kv.swarm.tips/expired"),
+                ),
+            );
+
+            // Legacy doc missing `expires_at` with `updated_at` > 7d old -> MUST be excluded.
+            store.capabilities.insert(
+                legacy_stale_w.clone(),
+                make_doc(
+                    &legacy_stale_w,
+                    now - Duration::days(LATENT_CAPABILITIES_TTL_DAYS) - Duration::minutes(1),
+                    None,
+                    None,
+                ),
+            );
+
+            // Legacy doc missing `expires_at` with `updated_at` within 7d -> MUST be included.
+            store.capabilities.insert(
+                legacy_fresh_w.clone(),
+                make_doc(
+                    &legacy_fresh_w,
+                    now - Duration::minutes(30),
+                    None,
+                    Some("https://gpu.example.com/kv"),
+                ),
+            );
+
+            // Newly active lexicographically late wallet with private RFC1918 endpoint -> MUST surface first with endpoint stripped!
+            store.capabilities.insert(
+                newest_z.clone(),
+                make_doc(
+                    &newest_z,
+                    now - Duration::seconds(5),
+                    Some(now + Duration::days(7)),
+                    Some("http://10.0.0.42:9000/kv"),
+                ),
+            );
+
+            // Second newest wallet with genuinely public endpoint -> MUST preserve endpoint!
+            store.capabilities.insert(
+                public_peer.clone(),
+                make_doc(
+                    &public_peer,
+                    now - Duration::seconds(15),
+                    Some(now + Duration::days(7)),
+                    Some("https://kv.swarm.tips/pkt"),
+                ),
+            );
+        }
+
+        // Also verify `set_latent_capabilities` stamps a 7-day `expires_at` TTL automatically.
+        let fresh_via_api = sol_caip(88);
+        let saved = svc
+            .set_latent_capabilities(
+                &fresh_via_api,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                    codecs: vec![platos_codec()],
+                    transports: vec![LatentTransport::GcsEphemeral],
+                    allowed_peers: vec![],
+                    peer_direct_endpoint: None,
+                    max_packet_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        let saved_exp = saved.expires_at.expect("expires_at must be populated");
+        assert!(saved_exp > now + Duration::days(6));
+        assert!(saved_exp <= now + Duration::days(7) + Duration::seconds(10));
+
+        let peers = svc.discover_latent_peers(None, None, None).await.unwrap();
+        assert_eq!(peers.len(), MAX_DISCOVER_PEERS);
+
+        // Newest active wallets surface first regardless of base58 lexicographical prefix.
+        assert_eq!(peers[0].wallet, fresh_via_api);
+        assert_eq!(peers[1].wallet, newest_z);
+        assert_eq!(
+            peers[1].peer_direct_endpoint, None,
+            "RFC1918 10.0.0.42 endpoint must be stripped from public discovery"
+        );
+        assert!(
+            peers[1].transports.contains(&LatentTransport::GcsEphemeral),
+            "gcs_ephemeral peer must be preserved when private endpoint is stripped"
+        );
+
+        assert_eq!(peers[2].wallet, public_peer);
+        assert_eq!(
+            peers[2].peer_direct_endpoint.as_deref(),
+            Some("https://kv.swarm.tips/pkt")
+        );
+
+        assert_eq!(peers[3].wallet, legacy_fresh_w);
+        assert_eq!(
+            peers[3].peer_direct_endpoint, None,
+            "*.example.com placeholder endpoint must be stripped from public discovery"
+        );
+
+        // Stale & expired peers must never appear in general OR wallet-filtered discovery.
+        assert!(!peers.iter().any(|p| p.wallet == expired_w));
+        assert!(!peers.iter().any(|p| p.wallet == legacy_stale_w));
+        let by_expired = svc
+            .discover_latent_peers(Some(&expired_w), None, None)
+            .await
+            .unwrap();
+        assert!(by_expired.is_empty());
+        let by_stale = svc
+            .discover_latent_peers(Some(&legacy_stale_w), None, None)
+            .await
+            .unwrap();
+        assert!(by_stale.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wallet_verified_coop_room_quota_allows_50_while_cold_dm_and_misc_rooms_cap_at_5() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/test-coop-bucket/o"))
+            .and(query_param("uploadType", "resumable"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Location", format!("{}/upload/session", server.uri())),
+            )
+            .mount(&server)
+            .await;
+
+        let storage = Arc::new(GcsLatentBlobStorage::with_override(
+            reqwest::Client::new(),
+            "test-coop-bucket".into(),
+            server.uri(),
+            "tok".into(),
+        ));
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, storage);
+
+        let coord = sol_caip(70);
+        let worker = sol_caip(71);
+
+        assert_eq!(
+            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:coop-bench")),
+            (ACTIVE_COOP_ROOM_DAILY_PACKETS, ACTIVE_COOP_ROOM_DAILY_BYTES)
+        );
+        assert_eq!(
+            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:exp-run1")),
+            (ACTIVE_COOP_ROOM_DAILY_PACKETS, ACTIVE_COOP_ROOM_DAILY_BYTES)
+        );
+        assert_eq!(
+            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:misc-room")),
+            (5, 16 * 1024 * 1024)
+        );
+
+        for w in [&coord, &worker] {
+            svc.set_latent_capabilities(
+                w,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: LatentAcceptPolicy::AllowlistOnly,
+                    codecs: vec![platos_codec()],
+                    transports: vec![LatentTransport::GcsEphemeral],
+                    allowed_peers: vec![coord.clone(), worker.clone()],
+                    peer_direct_endpoint: None,
+                    max_packet_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let coop_room = svc
+            .create_swarm_room(
+                &coord,
+                CreateRoomRequest {
+                    room_slug: Some("coop-bench".into()),
+                    members: vec![RoomMember {
+                        wallet: worker.clone(),
+                        seat_alias: Some("worker_0".into()),
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: None,
+                    ttl_hours: Some(24),
+                    require_shared_codec_for_latent: Some(true),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(coop_room.room_id, "swarm:coop-bench");
+
+        let make_init_req =
+            |room_id: Option<String>, to_wallet: Option<String>| InitLatentUploadRequest {
+                room_id,
+                to_wallet,
+                target_wallets: None,
+                codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                translator_sha256: Some("a".repeat(64)),
+                source_family: Some("qwen2.5".into()),
+                procrustes_basis_sha256: None,
+                tensor_sha256: "c".repeat(64),
+                shape: vec![2, 2, 2, 4, 8],
+                dtype: "bf16".into(),
+                byte_len: 1024,
+            };
+
+        // WalletVerified inside authorized `swarm:coop-bench` succeeds up to 50 packets/day...
+        for idx in 0..ACTIVE_COOP_ROOM_DAILY_PACKETS {
+            svc.init_latent_upload(
+                &worker,
+                SenderTier::WalletVerified,
+                make_init_req(Some(coop_room.room_id.clone()), None),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("coop upload #{idx} should succeed: {e}"));
+        }
+        // ...and rejects packet #51 with QuotaExceeded.
+        let coop_51 = svc
+            .init_latent_upload(
+                &worker,
+                SenderTier::WalletVerified,
+                make_init_req(Some(coop_room.room_id.clone()), None),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(coop_51, CommsError::QuotaExceeded(_)));
+
+        // Meanwhile cold/DM uploads remain strictly locked at 5 packets/day (rejects #6).
+        for idx in 0..5u32 {
+            svc.init_latent_upload(
+                &worker,
+                SenderTier::WalletVerified,
+                make_init_req(None, Some(coord.clone())),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("dm upload #{idx} should succeed: {e}"));
+        }
+        let dm_6 = svc
+            .init_latent_upload(
+                &worker,
+                SenderTier::WalletVerified,
+                make_init_req(None, Some(coord.clone())),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(dm_6, CommsError::QuotaExceeded(_)));
     }
 }

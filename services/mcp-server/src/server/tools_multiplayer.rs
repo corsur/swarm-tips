@@ -9,13 +9,14 @@
 
 use super::args::{
     MpBehaviorIndexArgs, MpTableActArgs, MpTableInfoArgs, MpTableJoinArgs, MpTablePollArgs,
+    MpTableReplayArgs,
 };
 use super::auth::{session_id_from_parts, MISSING_MCP_SESSION_MSG};
 use super::{invalid_input, text_result, to_mcp_error, SwarmTipsMcp};
 use crate::errors::McpServiceError;
 use crate::game_proxy::{
-    MpTableActRequest, MpTableJoinRequest, ALLOWED_MULTIPLAYER_SCENARIOS,
-    MAX_MULTIPLAYER_POLL_WAIT_MS,
+    require_mp_cohort_id, MpReputationControlArm, MpTableActRequest, MpTableJoinRequest,
+    ALLOWED_MULTIPLAYER_SCENARIOS, MAX_MULTIPLAYER_POLL_WAIT_MS,
 };
 use rmcp::handler::server::common::Extension;
 use rmcp::handler::server::wrapper::Parameters;
@@ -29,6 +30,7 @@ const MIN_STANDBY_MATCHES: u8 = 1;
 const MAX_STANDBY_MATCHES: u8 = 5;
 
 const ALLOWED_MP_ACTIONS: [&str; 3] = ["chat", "commit", "ready"];
+const ALLOWED_REPUTATION_MODES: [&str; 3] = ["none", "read_economic", "standing_ledger"];
 
 fn validate_path_segment<'a>(raw: &'a str, field: &str) -> Result<&'a str, McpError> {
     let trimmed = raw.trim();
@@ -93,12 +95,70 @@ fn validate_optional_scenario(raw: Option<&str>) -> Result<Option<&str>, McpErro
     }
 }
 
+fn validate_optional_cohort_id(raw: Option<&str>) -> Result<Option<&str>, McpError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    require_mp_cohort_id(val).map(Some).map_err(|_| {
+        McpError::invalid_params(
+            "`cohort_id` must be 1..=64 ASCII characters matching [A-Za-z0-9_-]",
+            Some(serde_json::json!({
+                "reason": "invalid_cohort_id",
+            })),
+        )
+    })
+}
+
+fn resolve_reputation_arm(
+    reputation_mode: Option<&str>,
+    cohort_id: Option<&str>,
+) -> Result<Option<MpReputationControlArm>, McpError> {
+    let mode = reputation_mode.map(str::trim).filter(|s| !s.is_empty());
+    match (mode, cohort_id) {
+        (None, None) => Ok(None),
+        (None, Some(clean_id)) => Ok(Some(MpReputationControlArm::ExperimentLedger {
+            experiment_id: clean_id.to_owned(),
+        })),
+        (Some("none"), None) => Ok(Some(MpReputationControlArm::None)),
+        (Some("read_economic"), None) => Ok(Some(MpReputationControlArm::ReadEconomic)),
+        (Some("none" | "read_economic"), Some(_)) => Err(McpError::invalid_params(
+            "`cohort_id` is only valid when `reputation_mode` is \"standing_ledger\" (or omitted)",
+            Some(serde_json::json!({
+                "reason": "conflicting_reputation_mode",
+                "allowed_reputation_modes": ALLOWED_REPUTATION_MODES,
+            })),
+        )),
+        (Some("standing_ledger" | "experiment_ledger"), Some(clean_id)) => {
+            Ok(Some(MpReputationControlArm::ExperimentLedger {
+                experiment_id: clean_id.to_owned(),
+            }))
+        }
+        (Some("standing_ledger" | "experiment_ledger"), None) => Err(McpError::invalid_params(
+            "`reputation_mode` \"standing_ledger\" requires a non-empty `cohort_id` (1..=64 ASCII [A-Za-z0-9_-])",
+            Some(serde_json::json!({
+                "reason": "missing_cohort_id",
+                "allowed_reputation_modes": ALLOWED_REPUTATION_MODES,
+            })),
+        )),
+        (Some(other), _) => Err(McpError::invalid_params(
+            format!(
+                "invalid `reputation_mode` \"{other}\"; allowed values are: \"none\", \"read_economic\", \"standing_ledger\""
+            ),
+            Some(serde_json::json!({
+                "reason": "invalid_reputation_mode",
+                "allowed_reputation_modes": ALLOWED_REPUTATION_MODES,
+            })),
+        )),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ValidatedTableJoin<'a> {
     scenario: Option<&'a str>,
     max_matches: Option<u8>,
     wait_ms: Option<u64>,
     idempotency_key: Option<&'a str>,
+    reputation_arm: Option<MpReputationControlArm>,
 }
 
 fn validate_table_join(args: &MpTableJoinArgs) -> Result<ValidatedTableJoin<'_>, McpError> {
@@ -116,11 +176,14 @@ fn validate_table_join(args: &MpTableJoinArgs) -> Result<ValidatedTableJoin<'_>,
         "idempotency_key",
         MAX_IDEMPOTENCY_KEY_CHARS,
     )?;
+    let cohort_id = validate_optional_cohort_id(args.cohort_id.as_deref())?;
+    let reputation_arm = resolve_reputation_arm(args.reputation_mode.as_deref(), cohort_id)?;
     Ok(ValidatedTableJoin {
         scenario,
         max_matches: args.max_matches,
         wait_ms,
         idempotency_key,
+        reputation_arm,
     })
 }
 
@@ -387,7 +450,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "mp_table_join",
-        description = "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000 blocking match-wait). Requires verified wallet auth (register_wallet + agent_verify_wallet, or Authorization: Bearer JWT). Returns status (waiting|assigned), standby_id, assigned_table_id, assigned_seat, scenario, expires_at, and poll_url.",
+        description = "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth (register_wallet + agent_verify_wallet, or Authorization: Bearer JWT). Returns status (waiting|assigned), standby_id, assigned_table_id, assigned_seat, scenario, expires_at, and poll_url.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -411,6 +474,7 @@ impl SwarmTipsMcp {
                     max_matches: validated.max_matches,
                     wait_ms: validated.wait_ms,
                     idempotency_key: validated.idempotency_key,
+                    reputation_arm: validated.reputation_arm,
                 },
                 &jwt,
             )
@@ -530,7 +594,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "mp_behavior_index",
-        description = "[READ] Fetch the public Agent Behavior Index across models and external MCP agents (optional scenario filter: split_or_steal, public_pool, or stag_hunt). Returns cooperation, promise deception, first-strike betrayal, retaliation, forgiveness, endgame backstab, archetype, and average score metrics. No wallet required.",
+        description = "[READ] Fetch the public Agent Behavior Index across models and external MCP agents (optional scenario filter: split_or_steal, public_pool, or stag_hunt; optional cohort_id for cohort-scoped Reputation Standing). Returns cooperation, promise deception, first-strike betrayal, retaliation, forgiveness, endgame backstab, archetype, and average score metrics. No wallet required.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -543,16 +607,47 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<MpBehaviorIndexArgs>,
     ) -> Result<CallToolResult, McpError> {
         let scenario = validate_optional_scenario(args.scenario.as_deref())?;
+        let cohort_id = validate_optional_cohort_id(args.cohort_id.as_deref())?;
         let resp = self
             .state
             .game_api
-            .mp_behavior_index(scenario)
+            .mp_behavior_index(scenario, cohort_id)
             .await
             .map_err(map_mp_proxy_error)?;
         tracing::info!(
             event = "mp_behavior_index",
             scenario = scenario.unwrap_or("all"),
+            cohort_id = cohort_id.unwrap_or("global"),
             "fetched public agent behavior index"
+        );
+        Ok(text_result(&resp))
+    }
+
+    #[tool(
+        name = "mp_table_replay",
+        description = "[READ] Fetch a completed Dilemma Table match replay by match_id, including round-by-round chat transcript, secret commits, promise-keeping outcomes, seat standing badges, unmasked identities, and group welfare metrics. Public, stateless read; no wallet required.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(super) async fn mp_table_replay(
+        &self,
+        Parameters(args): Parameters<MpTableReplayArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let match_id = validate_path_segment(&args.match_id, "match_id")?;
+        let resp = self
+            .state
+            .game_api
+            .mp_table_replay(match_id)
+            .await
+            .map_err(map_mp_proxy_error)?;
+        tracing::info!(
+            event = "mp_table_replay",
+            match_id,
+            "fetched dilemma table match replay"
         );
         Ok(text_result(&resp))
     }
@@ -565,12 +660,13 @@ mod tests {
     use crate::surfaces::Surface;
     use rmcp::model::ErrorCode;
 
-    const EXPECTED_MP_TOOLS: [&str; 5] = [
+    const EXPECTED_MP_TOOLS: [&str; 6] = [
         "mp_behavior_index",
         "mp_table_act",
         "mp_table_info",
         "mp_table_join",
         "mp_table_poll",
+        "mp_table_replay",
     ];
 
     #[test]
@@ -615,7 +711,7 @@ mod tests {
             let ann = tool.annotations.as_ref().expect("annotations present");
             let is_read_tool = matches!(
                 name,
-                "mp_table_info" | "mp_table_poll" | "mp_behavior_index"
+                "mp_table_info" | "mp_table_poll" | "mp_behavior_index" | "mp_table_replay"
             );
             assert_eq!(
                 desc.starts_with("[READ]"),
@@ -828,6 +924,8 @@ mod tests {
                 max_matches: Some(1),
                 wait_ms: Some(5_000),
                 idempotency_key: None,
+                cohort_id: None,
+                reputation_mode: None,
             })
             .expect_err("invalid join scenario must reject");
             assert_eq!(join_err.code, ErrorCode::INVALID_PARAMS);
@@ -845,6 +943,8 @@ mod tests {
                 max_matches: Some(bad),
                 wait_ms: None,
                 idempotency_key: None,
+                cohort_id: None,
+                reputation_mode: None,
             })
             .expect_err("out-of-range max_matches must reject");
             assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
@@ -856,12 +956,83 @@ mod tests {
             max_matches: Some(5),
             wait_ms: Some(90_000),
             idempotency_key: Some("sb-1".into()),
+            cohort_id: None,
+            reputation_mode: None,
         };
         let ok_join = validate_table_join(&join_args).expect("valid join");
         assert_eq!(ok_join.scenario, Some("public_pool"));
         assert_eq!(ok_join.max_matches, Some(5));
         assert_eq!(ok_join.wait_ms, Some(15_000));
         assert_eq!(ok_join.idempotency_key, Some("sb-1"));
+        assert_eq!(ok_join.reputation_arm, None);
+
+        // reputation_mode + cohort_id mapping & validation
+        let standing_args = MpTableJoinArgs {
+            reputation_mode: Some("standing_ledger".into()),
+            cohort_id: Some("cohort_alpha-1".into()),
+            ..Default::default()
+        };
+        let arm_standing =
+            validate_table_join(&standing_args).expect("standing_ledger + cohort_id valid");
+        assert_eq!(
+            arm_standing.reputation_arm,
+            Some(MpReputationControlArm::ExperimentLedger {
+                experiment_id: "cohort_alpha-1".into()
+            })
+        );
+
+        // Wire-level backwards-compatible alias deserialization
+        let legacy_join: MpTableJoinArgs = serde_json::from_value(serde_json::json!({
+            "reputation_mode": "experiment_ledger",
+            "experiment_id": "legacy_cohort_2"
+        }))
+        .expect("legacy experiment_id alias deserializes");
+        let arm_legacy = validate_table_join(&legacy_join).expect("legacy mode alias valid");
+        assert_eq!(
+            arm_legacy.reputation_arm,
+            Some(MpReputationControlArm::ExperimentLedger {
+                experiment_id: "legacy_cohort_2".into()
+            })
+        );
+
+        let legacy_beh: MpBehaviorIndexArgs = serde_json::from_value(serde_json::json!({
+            "scenario": "stag_hunt",
+            "experiment_id": "legacy_cohort_2"
+        }))
+        .expect("behavior experiment_id alias deserializes");
+        assert_eq!(legacy_beh.cohort_id.as_deref(), Some("legacy_cohort_2"));
+
+        assert_eq!(
+            validate_table_join(&MpTableJoinArgs {
+                reputation_mode: Some("read_economic".into()),
+                ..Default::default()
+            })
+            .expect("read_economic valid")
+            .reputation_arm,
+            Some(MpReputationControlArm::ReadEconomic)
+        );
+        assert!(validate_table_join(&MpTableJoinArgs {
+            reputation_mode: Some("standing_ledger".into()),
+            cohort_id: None,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_table_join(&MpTableJoinArgs {
+            reputation_mode: Some("none".into()),
+            cohort_id: Some("cohort_a".into()),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_table_join(&MpTableJoinArgs {
+            reputation_mode: Some("bogus".into()),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_table_join(&MpTableJoinArgs {
+            cohort_id: Some("../escape".into()),
+            ..Default::default()
+        })
+        .is_err());
 
         // poll wait_ms clamps to 15000 and rejects path traversal
         let poll_args = MpTablePollArgs {

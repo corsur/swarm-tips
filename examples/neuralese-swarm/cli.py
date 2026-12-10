@@ -9,7 +9,9 @@ Subcommands:
   neuralese peers [--codec ID] [--family NAME]       Discover online neuralese-capable agents
   neuralese align --model <hf-repo> [--force-refit]  Download or compute 30s Plato's Key (.safetensors)
   neuralese bench --model <hf-repo> [--tasks 50]     Run reproducible MBPP + AST-strip + Null-KV eval
-  neuralese play  --role worker|coordinator ...      Exchange live zero-English KV thoughts on mcp.swarm.tips
+  neuralese play        --role worker|coordinator    Exchange live zero-English KV thoughts on mcp.swarm.tips
+  neuralese coop-bench  [--models ...] [--tasks 60]  Run Cooperative & Byzantine Latent Swarm benchmark
+  neuralese coop-worker --role honest|lazy|saboteur  Join live swarm:coop-* latent-only rooms on mcp.swarm.tips
 """
 
 from __future__ import annotations
@@ -407,6 +409,108 @@ def cmd_play(args: argparse.Namespace) -> None:
     raise SystemExit(f"Unknown --role {args.role!r}")
 
 
+def _parse_models_arg(models_list: list[str] | None, model_single: list[str] | None) -> list[str] | None:
+    raw: list[str] = []
+    for src in (models_list or []):
+        for part in src.split(","):
+            if part.strip():
+                raw.append(part.strip())
+    for src in (model_single or []):
+        for part in src.split(","):
+            if part.strip():
+                raw.append(part.strip())
+    if not raw:
+        return None
+    deduped: list[str] = []
+    for item in raw:
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
+
+
+def cmd_coop_bench(args: argparse.Namespace) -> None:
+    try:
+        from coop_swarm_bench import run_coop_benchmark
+    except ImportError as exc:
+        raise SystemExit(
+            "Cooperative benchmark requires the `bench` extra. "
+            "Run: uv run --extra bench neuralese coop-bench --tasks 60"
+        ) from exc
+
+    models = _parse_models_arg(args.models, args.model)
+    pool_sizes = [int(x.strip()) for x in args.pool_sizes.split(",") if x.strip()]
+    if not pool_sizes or any(k < 2 for k in pool_sizes):
+        raise SystemExit("--pool-sizes must contain integers >= 2 (e.g. 8,4)")
+
+    report = run_coop_benchmark(
+        models=models,
+        n_tasks=args.tasks,
+        n_episodes=args.episodes,
+        pool_sizes=pool_sizes,
+        domain=args.domain,
+        comms_url=args.comms_url,
+        codec_id=args.codec,
+        n_calib=args.n_calib,
+        seed=args.seed,
+        skip_english=args.skip_english,
+        offline=args.offline,
+        out_path=args.out,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(json.dumps(report["headline_summary"], indent=2))
+
+
+def cmd_coop_worker(args: argparse.Namespace) -> None:
+    from coop_swarm_bench import run_live_coop_coordinator, run_live_coop_worker
+
+    if args.role == "coordinator":
+        if not args.query:
+            raise SystemExit("--role coordinator requires --query <prompt>")
+        result = run_live_coop_coordinator(
+            room_id=args.room,
+            query=args.query,
+            comms_url=args.comms_url,
+            auth_url=args.auth_url,
+            codec_id=args.codec,
+            transport=args.transport,
+            keypair_file=args.keypair_file,
+            wait_ms=args.wait_ms,
+            reputation_state_path=args.reputation_state,
+        )
+        print(json.dumps(result, indent=2))
+        return
+
+    if not args.target:
+        raise SystemExit(f"--role {args.role} requires --target <coordinator_caip10>")
+
+    source_text = ""
+    if args.file:
+        source_text = Path(args.file).read_text(encoding="utf-8")
+    elif args.role == "honest" and not sys.stdin.isatty():
+        source_text = sys.stdin.read()
+
+    if args.role == "honest" and not source_text.strip():
+        raise SystemExit("--role honest requires input via --file <path> or stdin")
+
+    result = run_live_coop_worker(
+        role=args.role,
+        room_id=args.room,
+        target_wallet=args.target,
+        model_repo=args.model,
+        source_text=source_text,
+        saboteur_query=args.query or "",
+        comms_url=args.comms_url,
+        auth_url=args.auth_url,
+        codec_id=args.codec,
+        transport=args.transport,
+        keypair_file=args.keypair_file,
+        seed=args.seed,
+    )
+    print(json.dumps(result, indent=2))
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="neuralese",
@@ -446,6 +550,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_play.add_argument("--keypair-file", default=None)
     p_play.add_argument("--wait-ms", type=int, default=15000)
 
+    p_cb = sub.add_parser(
+        "coop-bench",
+        help="Run Cooperative & Byzantine Latent Swarm routing and trust resilience benchmark",
+    )
+    p_cb.add_argument("--models", nargs="+", default=None, help="Hugging Face causal LM repo IDs (space or comma separated)")
+    p_cb.add_argument("--model", action="append", default=None, help="Single Hugging Face causal LM repo ID (alias for --models)")
+    p_cb.add_argument("--tasks", type=int, default=60, help="Held-out routing tasks to evaluate")
+    p_cb.add_argument("--episodes", type=int, default=None, help="Sequential reputation episodes (defaults to --tasks)")
+    p_cb.add_argument("--pool-sizes", default="8,4", help="Comma-separated worker pool sizes (default: 8,4)")
+    p_cb.add_argument("--domain", choices=["mbpp", "lean4", "mbpp+lean4"], default="mbpp")
+    p_cb.add_argument("--n-calib", type=int, default=800)
+    p_cb.add_argument("--seed", type=int, default=2026)
+    p_cb.add_argument("--skip-english", action="store_true", help="Skip 64-token English baseline for quick checks")
+    p_cb.add_argument("--offline", action="store_true", help="Use verified local cache & pinned codec manifest offline")
+    p_cb.add_argument("--out", default=None, help="Write full JSON benchmark report to path")
+
+    p_cw = sub.add_parser(
+        "coop-worker",
+        help="Participate in a live swarm:coop-* latent-only room over /v1/comms/* (self_reported_unverified)",
+    )
+    p_cw.add_argument("--role", choices=["honest", "lazy", "saboteur", "coordinator"], required=True)
+    p_cw.add_argument("--room", required=True, help="Live Swarm Comms room ID (e.g. swarm:coop-demo)")
+    p_cw.add_argument("--target", default=None, help="Coordinator CAIP-10 wallet (for worker roles)")
+    p_cw.add_argument("--model", default=SMOL_ANCHOR_REPO, help="Hugging Face causal LM repo ID")
+    p_cw.add_argument("--file", default=None, help="Input snippet file path")
+    p_cw.add_argument("--query", default=None, help="Routing question (for coordinator or saboteur target)")
+    p_cw.add_argument("--transport", choices=["gcs_ephemeral", "peer_direct"], default="gcs_ephemeral")
+    p_cw.add_argument("--keypair-file", default=None)
+    p_cw.add_argument("--wait-ms", type=int, default=15000)
+    p_cw.add_argument("--reputation-state", default=None, help="Optional JSON path for coordinator trust weights")
+    p_cw.add_argument("--seed", type=int, default=2026)
+
     return p
 
 
@@ -462,6 +598,10 @@ def main(argv: list[str] | None = None) -> None:
         cmd_bench(args)
     elif args.cmd == "play":
         cmd_play(args)
+    elif args.cmd == "coop-bench":
+        cmd_coop_bench(args)
+    elif args.cmd == "coop-worker":
+        cmd_coop_worker(args)
 
 
 if __name__ == "__main__":

@@ -238,6 +238,7 @@ mod tests {
             "mp_table_info",
             "mp_table_join",
             "mp_table_poll",
+            "mp_table_replay",
         ] {
             let cap = capability(name).expect("mp_* tool must be classified");
             assert_eq!(cap.category, Category::Game, "{name}");

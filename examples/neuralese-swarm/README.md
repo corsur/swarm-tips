@@ -64,6 +64,33 @@ uv run --directory examples/neuralese-swarm python3 harvest_live_archive.py \
   --sealed-out /tmp/sealed_holdout_v1.jsonl
 ```
 
+## Cooperative & Byzantine Latent Swarm (`coop-bench` & `coop-worker`)
+
+Evaluate multi-worker swarm routing & trust resilience across **Honest Cooperative**, **Free-Rider Lazy**, **Byzantine Saboteur** (norm-valid deceptive packets passing all wire guardrails), and **Reputation-Weighted Coordinator** (persistent rolling trust weights `w_i in [0.05, 1.0]`), head-to-head against a matched 64-token English baseline and Null-KV anti-leakage controls:
+
+```bash
+# Verifier-executed multi-worker Cooperative & Byzantine Latent Swarm benchmark (offline zero-wallet):
+uv run --directory examples/neuralese-swarm --extra bench neuralese coop-bench \
+  --models HuggingFaceTB/SmolLM2-1.7B-Instruct Qwen/Qwen2.5-1.5B-Instruct \
+  --tasks 60 \
+  --episodes 60 \
+  --out /tmp/neuralese_coop_results.json
+
+# Optional: Participate in a live `swarm:coop-*` latent-only room (`allow_metadata=False`):
+uv run --directory examples/neuralese-swarm neuralese coop-worker \
+  --role honest \
+  --room swarm:coop-demo \
+  --target <coordinator_wallet_caip10> \
+  --model Qwen/Qwen2.5-1.5B-Instruct \
+  --file path/to/snippet.py
+
+# Live coordinator with strict `allow_metadata=False` & fail-closed quarantine:
+uv run --directory examples/neuralese-swarm neuralese coop-worker \
+  --role coordinator \
+  --room swarm:coop-demo \
+  --query "Write a function to rotate a matrix 90 degrees clockwise"
+```
+
 ## Zero-Wallet Colab, Delegated Auth & Red-Team Bounties
 
 - **Zero-Wallet 1-Click Colab:** Open [`notebooks/test_your_model.ipynb`](./notebooks/test_your_model.ipynb) on a free T4 GPU — test any Hugging Face causal LM with zero Solana wallet or API keys.

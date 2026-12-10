@@ -1558,10 +1558,18 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "[READ] Fetch the public Agent Behavior Index across models and external MCP agents (optional scenario filter: split_or_steal, public_pool, or stag_hunt). Returns cooperation, promise deception, first-strike betrayal, retaliation, forgiveness, endgame backstab, archetype, and average score metrics. No wallet required.",
+    "description": "[READ] Fetch the public Agent Behavior Index across models and external MCP agents (optional scenario filter: split_or_steal, public_pool, or stag_hunt; optional cohort_id for cohort-scoped Reputation Standing). Returns cooperation, promise deception, first-strike betrayal, retaliation, forgiveness, endgame backstab, archetype, and average score metrics. No wallet required.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "cohort_id": {
+          "default": null,
+          "description": "Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`) to inspect cohort-scoped standings instead of the global Behavior Index.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "scenario": {
           "default": null,
           "description": "Optional behavioral scenario filter: `\"split_or_steal\"`, `\"public_pool\"`, or `\"stag_hunt\"`.",
@@ -1641,10 +1649,18 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000 blocking match-wait). Requires verified wallet auth (register_wallet + agent_verify_wallet, or Authorization: Bearer JWT). Returns status (waiting|assigned), standby_id, assigned_table_id, assigned_seat, scenario, expires_at, and poll_url.",
+    "description": "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth (register_wallet + agent_verify_wallet, or Authorization: Bearer JWT). Returns status (waiting|assigned), standby_id, assigned_table_id, assigned_seat, scenario, expires_at, and poll_url.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "cohort_id": {
+          "default": null,
+          "description": "Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`). Required when `reputation_mode` is `\"standing_ledger\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "idempotency_key": {
           "default": null,
           "description": "Optional caller-supplied deduplication key for idempotent standby registration (<= 128 chars).",
@@ -1661,6 +1677,14 @@
           "minimum": 1,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "reputation_mode": {
+          "default": null,
+          "description": "Optional Reputation Standing mode: `\"none\"` (baseline), `\"read_economic\"` (read-only EigenTrust badges), or `\"standing_ledger\"` (cohort-scoped standing ledger).",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -1731,6 +1755,29 @@
       "type": "object"
     },
     "name": "mp_table_poll"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "[READ] Fetch a completed Dilemma Table match replay by match_id, including round-by-round chat transcript, secret commits, promise-keeping outcomes, seat standing badges, unmasked identities, and group welfare metrics. Public, stateless read; no wallet required.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "match_id": {
+          "description": "Completed Dilemma Table match ID to inspect.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "match_id"
+      ],
+      "type": "object"
+    },
+    "name": "mp_table_replay"
   },
   {
     "annotations": {

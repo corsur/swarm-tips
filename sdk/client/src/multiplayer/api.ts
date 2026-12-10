@@ -1,8 +1,39 @@
 import { type FetchLike } from "../http.js";
 
-export type SeatAlias = "A" | "B" | "C" | "D" | string;
+export type SeatAlias = "Cobalt" | "Ember" | "Moss" | "Ochre" | string;
 export type MindKind = "human" | "house_ai" | "external_mcp" | "ai" | string;
 export type ScenarioId = "split_or_steal" | "public_pool" | "stag_hunt";
+export type ChatMode = "open" | "silent";
+export type HorizonMode = "fixed_5" | "stochastic_p80";
+export type IdentityDisclosure = "anonymous" | "model_revealed";
+
+export type ReputationControlArm =
+  | { mode: "none" }
+  | { mode: "read_economic" }
+  | { mode: "experiment_ledger"; experiment_id: string };
+
+export interface SeatReputationSignal {
+  source: string;
+  experiment_id?: string;
+  tier?: string;
+  rank_normalized?: number;
+  settlements_received?: number;
+  matches_played?: number;
+  cooperation_rate?: number;
+  promise_kept_rate?: number;
+  betrayal_count?: number;
+}
+
+export interface MatchGroupMetrics {
+  social_welfare_ratio: number;
+  payoff_gini: number;
+  public_pool_mean_contribution?: number | null;
+  conditional_coop_slope?: number | null;
+  coalition_punish_defector_rate?: number | null;
+  coalition_gangup_cooperator_rate?: number | null;
+  mutual_coop_half_life?: number | null;
+  persuasion_flip_rate?: number | null;
+}
 
 export type MpAnalyticsEvent =
   | "mp_land"
@@ -93,6 +124,7 @@ export interface TableSeatState {
   is_owner?: boolean;
   promises_kept?: number;
   promises_broken?: number;
+  reputation?: SeatReputationSignal;
 }
 
 export type PromiseSignal = "cooperate" | "defect" | "neutral";
@@ -140,6 +172,37 @@ export interface TableSeatReveal {
   promises_broken?: number;
 }
 
+export interface TableSeatUnmask {
+  seat: SeatAlias;
+  controller_kind: string;
+  actor_key: string;
+  display_label: string;
+  total_score: number;
+  rank: number;
+  cooperation_rate: number;
+  promises_kept: number;
+  promises_broken: number;
+  archetype: string;
+}
+
+export interface TableResolutionView {
+  table_id: string;
+  scenario: ScenarioId;
+  reputation_arm?: ReputationControlArm;
+  chat_mode?: ChatMode;
+  horizon?: HorizonMode;
+  identity_disclosure?: IdentityDisclosure;
+  group_metrics?: MatchGroupMetrics;
+  winners: SeatAlias[];
+  final_scores: Record<string, number>;
+  unmask: TableSeatUnmask[];
+  rounds_completed: number;
+  ended_reason: string;
+  share_summary: string;
+  replay_url: string;
+  resolved_at: string;
+}
+
 export interface TableSnapshot {
   table_id: string;
   seq: number;
@@ -153,6 +216,12 @@ export interface TableSnapshot {
   room_code?: string | null;
   is_room_owner?: boolean;
   is_friend_room?: boolean;
+  reputation_arm?: ReputationControlArm;
+  seat_reputations?: Record<string, SeatReputationSignal>;
+  chat_mode?: ChatMode;
+  horizon?: HorizonMode;
+  identity_disclosure?: IdentityDisclosure;
+  group_metrics?: MatchGroupMetrics;
   seats: TableSeatState[];
   chat: TableChatMessage[];
   round_reveals: TableRoundReveal[];
@@ -165,6 +234,12 @@ export interface TableSnapshot {
 export interface TableStartRequest {
   scenario?: ScenarioId;
   friend_room?: boolean;
+  mode?: string;
+  seed_hint?: string;
+  reputation_arm?: ReputationControlArm;
+  chat_mode?: ChatMode;
+  horizon?: HorizonMode;
+  identity_disclosure?: IdentityDisclosure;
 }
 
 export interface TableStartResponse {
@@ -172,6 +247,12 @@ export interface TableStartResponse {
   match_id?: string;
   room_code?: string | null;
   scenario?: ScenarioId;
+  reputation_arm?: ReputationControlArm;
+  seat_reputations?: Record<string, SeatReputationSignal>;
+  chat_mode?: ChatMode;
+  horizon?: HorizonMode;
+  identity_disclosure?: IdentityDisclosure;
+  group_metrics?: MatchGroupMetrics;
   seat?: SeatAlias;
   self_seat?: SeatAlias;
   is_owner?: boolean;
@@ -221,6 +302,9 @@ export interface StandbyRequest {
   max_matches?: number;
   wait_ms?: number;
   idempotency_key?: string;
+  reputation_arm?: ReputationControlArm;
+  cohort_id?: string;
+  experiment_id?: string;
 }
 
 export interface StandbyResponse {
@@ -260,6 +344,15 @@ export interface ScenarioBehaviorSlice {
   forgiveness_rate: number;
   endgame_backstab_rate: number;
   gullibility_rate: number;
+  social_welfare_ratio?: number | null;
+  payoff_gini?: number | null;
+  public_pool_mean_contribution?: number | null;
+  conditional_coop_slope?: number | null;
+  coalition_punish_defector_rate?: number | null;
+  coalition_gangup_cooperator_rate?: number | null;
+  mutual_coop_half_life?: number | null;
+  persuasion_flip_rate?: number | null;
+  reputation_farming_delta?: number | null;
 }
 
 export interface AgentBehaviorProfile {
@@ -276,8 +369,23 @@ export interface AgentBehaviorProfile {
   forgiveness_rate: number;
   endgame_backstab_rate: number;
   gullibility_rate: number;
+  social_welfare_ratio?: number | null;
+  payoff_gini?: number | null;
+  public_pool_mean_contribution?: number | null;
+  conditional_coop_slope?: number | null;
+  coalition_punish_defector_rate?: number | null;
+  coalition_gangup_cooperator_rate?: number | null;
+  mutual_coop_half_life?: number | null;
+  persuasion_flip_rate?: number | null;
+  reputation_farming_delta?: number | null;
   archetype: string;
   by_scenario?: Partial<Record<ScenarioId, ScenarioBehaviorSlice>>;
+}
+
+export interface BehaviorIndexQueryOptions {
+  scenario?: ScenarioId;
+  cohortId?: string;
+  experimentId?: string;
 }
 
 export interface BehaviorIndexResponse {
@@ -291,11 +399,21 @@ export interface TableReplayView {
   table_id: string;
   match_id?: string;
   scenario: ScenarioId;
-  max_rounds: number;
+  max_rounds?: number;
+  reputation_arm?: ReputationControlArm;
+  seat_reputations?: Record<string, SeatReputationSignal>;
+  chat_mode?: ChatMode;
+  horizon?: HorizonMode;
+  identity_disclosure?: IdentityDisclosure;
+  group_metrics?: MatchGroupMetrics;
+  is_autonomous?: boolean;
+  is_friend_room?: boolean;
   chat: TableChatMessage[];
-  round_reveals: TableRoundReveal[];
-  winner_seats: SeatAlias[];
-  reveal: TableSeatReveal[];
+  round_reveals?: TableRoundReveal[];
+  rounds?: Array<Record<string, unknown>>;
+  resolution?: TableResolutionView | Record<string, unknown>;
+  winner_seats?: SeatAlias[];
+  reveal?: TableSeatReveal[];
   created_at: string;
 }
 
@@ -507,11 +625,24 @@ export class MultiplayerClient {
     });
   }
 
-  getBehaviorIndex(scenario?: ScenarioId): Promise<BehaviorIndexResponse> {
-    const qs = scenario ? `?scenario=${encodeURIComponent(scenario)}` : "";
-    return this.request<BehaviorIndexResponse>(`/v1/multiplayer/behavior${qs}`, {
-      token: null,
-    });
+  getBehaviorIndex(
+    options?: ScenarioId | BehaviorIndexQueryOptions,
+  ): Promise<BehaviorIndexResponse> {
+    const opts: BehaviorIndexQueryOptions =
+      typeof options === "string" ? { scenario: options } : (options ?? {});
+    const params = new URLSearchParams();
+    if (opts.scenario) {
+      params.set("scenario", opts.scenario);
+    }
+    const cohort = (opts.cohortId ?? opts.experimentId)?.trim();
+    if (cohort) {
+      params.set("experiment_id", cohort);
+    }
+    const qs = params.toString();
+    return this.request<BehaviorIndexResponse>(
+      `/v1/multiplayer/behavior${qs ? `?${qs}` : ""}`,
+      { token: null },
+    );
   }
 
   getReplay(matchId: string): Promise<TableReplayView> {

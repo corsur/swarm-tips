@@ -982,6 +982,12 @@ pub struct MpTableJoinArgs {
     /// Optional caller-supplied deduplication key for idempotent standby registration (<= 128 chars).
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`). Required when `reputation_mode` is `"standing_ledger"`.
+    #[serde(default, alias = "experiment_id")]
+    pub cohort_id: Option<String>,
+    /// Optional Reputation Standing mode: `"none"` (baseline), `"read_economic"` (read-only EigenTrust badges), or `"standing_ledger"` (cohort-scoped standing ledger).
+    #[serde(default)]
+    pub reputation_mode: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
@@ -1018,4 +1024,13 @@ pub struct MpBehaviorIndexArgs {
     /// Optional behavioral scenario filter: `"split_or_steal"`, `"public_pool"`, or `"stag_hunt"`.
     #[serde(default)]
     pub scenario: Option<String>,
+    /// Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`) to inspect cohort-scoped standings instead of the global Behavior Index.
+    #[serde(default, alias = "experiment_id")]
+    pub cohort_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct MpTableReplayArgs {
+    /// Completed Dilemma Table match ID to inspect.
+    pub match_id: String,
 }

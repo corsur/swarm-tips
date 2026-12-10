@@ -47,11 +47,11 @@ pub use safetensors::{
     MAX_SAFETENSORS_METADATA_KEYS, SAFETENSORS_HEADER_MAX_BYTES,
 };
 pub use types::{
-    canonical_dm_room_id, intersect_shared_codecs, is_valid_guest_principal,
-    validate_client_msg_id, validate_codec_id, validate_dtype, validate_exact_refs,
-    validate_peer_direct_uri, validate_peer_direct_uri_with_options, validate_room_id,
-    validate_seat_alias, validate_sha256_hex, validate_shape, CommsModality, CommsPayload,
-    CommsValidationError, LatentAcceptPolicy, LatentCapabilitiesDoc, LatentCodecSpec,
+    canonical_dm_room_id, intersect_shared_codecs, is_public_routable_peer_direct_uri,
+    is_valid_guest_principal, validate_client_msg_id, validate_codec_id, validate_dtype,
+    validate_exact_refs, validate_peer_direct_uri, validate_peer_direct_uri_with_options,
+    validate_room_id, validate_seat_alias, validate_sha256_hex, validate_shape, CommsModality,
+    CommsPayload, CommsValidationError, LatentAcceptPolicy, LatentCapabilitiesDoc, LatentCodecSpec,
     LatentPacketEnvelope, LatentProvenance, LatentTransport, MemberRole, PublicLatentPeerView,
     RoomAccessGate, RoomKind, RoomMember, RoomMessage, RoomPolicy, DEFAULT_GAME_MAX_TEXT_BYTES,
     MAX_ALLOWED_PEERS, MAX_CLIENT_MSG_ID_BYTES, MAX_CODECS_PER_AGENT, MAX_CONTROL_ENVELOPE_BYTES,
