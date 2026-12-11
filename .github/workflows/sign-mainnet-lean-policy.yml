@@ -94,7 +94,7 @@ jobs:
             echo "Skipping trivial-closure attack for capped verified-frontier-benchmark '${SLUG}'."
             exit 0
           fi
-          npx tsx scripts/e2e/redteam-lean-statement.ts --task="${SLUG}" --trivial-closure-only
+          npx --yes tsx@4.23.15 scripts/e2e/redteam-lean-statement.ts --task="${SLUG}" --trivial-closure-only
 
       - name: Run live cross-model adversarial red-team (xAI Grok, if configured)
         env:
@@ -111,7 +111,7 @@ jobs:
             echo "XAI_API_KEY secret not set in corsur/swarm-tips; relying on committed dual-family red-team attestations enforced by sign-mainnet-policy.ts."
             exit 0
           fi
-          npx tsx scripts/e2e/redteam-lean-statement.ts --task="${SLUG}" --provider=xai --iterations=3 --attacks=cheat,disprove,prove
+          npx --yes tsx@4.23.15 scripts/e2e/redteam-lean-statement.ts --task="${SLUG}" --provider=xai --iterations=3 --attacks=cheat,disprove,prove
 
       - name: Mint Ed25519 signed Mainnet policy attestation
         env:
