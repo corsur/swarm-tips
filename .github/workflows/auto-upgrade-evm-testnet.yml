@@ -25,9 +25,18 @@ on:
     workflows: ['EVM Contracts']
     types: [completed]
     branches: [main]
-  # Manual escape hatch: re-run the upgrade without pushing a contract change
-  # (e.g. after rotating the proxy variable, or to recover a failed broadcast).
+  # Manual escape hatch / gated Mainnet UUPS upgrade trigger.
   workflow_dispatch:
+    inputs:
+      contract:
+        description: 'Which upgradeable proxy to upgrade on manual dispatch'
+        required: true
+        type: choice
+        default: coordinationv4
+        options:
+          - coordinationv4
+          - crosschain
+          - both
 
 permissions:
   contents: read
@@ -42,7 +51,7 @@ jobs:
     # runs whose head branch happens to be named `main`. Require `event == 'push'`
     # on this exact repository's `main` branch and a green conclusion so an
     # untrusted fork PR can never reach `head_sha` checkout or mainnet secrets,
-    # while preserving automatic mainnet upgrades on every push to `main`.
+    # while preserving automatic testnet upgrades on every push to `main`.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'push' &&
@@ -68,12 +77,30 @@ jobs:
         id: diff
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CONTRACT: ${{ github.event.inputs.contract }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "xchain_changed=true" >> "$GITHUB_OUTPUT"
-            echo "manual dispatch — upgrading regardless of the diff"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "${INPUT_CONTRACT:-coordinationv4}" in
+              coordinationv4)
+                echo "changed=true" >> "$GITHUB_OUTPUT"
+                echo "xchain_changed=false" >> "$GITHUB_OUTPUT"
+                ;;
+              crosschain)
+                echo "changed=false" >> "$GITHUB_OUTPUT"
+                echo "xchain_changed=true" >> "$GITHUB_OUTPUT"
+                ;;
+              both)
+                echo "changed=true" >> "$GITHUB_OUTPUT"
+                echo "xchain_changed=true" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "::error::unexpected contract input '$INPUT_CONTRACT'"
+                exit 1
+                ;;
+            esac
+            echo "manual dispatch (${INPUT_CONTRACT:-coordinationv4}) — upgrading selected proxy"
             exit 0
           fi
           # EVM Contracts also runs for chain-registry, policy and fixture
