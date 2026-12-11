@@ -1424,11 +1424,16 @@ async function runUnitTests(): Promise<void> {
     };
     assert.throws(
       () =>
-        signMainnetPolicyEntry(pnpSignEntry, singleProviderPolicy, testSeedHex, {
-          now: fixedNow,
-          ttlDays: 30,
-          pinnedSignerPubkey: testPubkey,
-        }),
+        signMainnetPolicyEntry(
+          pnpSignEntry,
+          singleProviderPolicy,
+          testSeedHex,
+          {
+            now: fixedNow,
+            ttlDays: 30,
+            pinnedSignerPubkey: testPubkey,
+          }
+        ),
       /\[SIGNER GUARD\].*Dual-family adversarial review required/
     );
 
@@ -1440,7 +1445,8 @@ async function runUnitTests(): Promise<void> {
         [pnpSignEntry.name]: {
           ...singleProviderPolicy.entries[pnpSignEntry.name],
           redteam: [
-            ...(singleProviderPolicy.entries[pnpSignEntry.name].redteam as any[]),
+            ...(singleProviderPolicy.entries[pnpSignEntry.name]
+              .redteam as any[]),
             {
               passed: true,
               statement_sha256: sha256Hex(pnpSignEntry.statement),
@@ -1469,9 +1475,21 @@ async function runUnitTests(): Promise<void> {
     // Trivial-closure attack candidates cover prove, cheat (vacuity), and disprove
     const trivialCandidates = buildTrivialClosureCandidates();
     assert.equal(trivialCandidates.length, 4);
-    assert.ok(trivialCandidates.some((c) => c.attack === "prove" && c.proof.includes("theorem proof")));
-    assert.ok(trivialCandidates.some((c) => c.attack === "cheat" && c.proof.includes("exfalso")));
-    assert.ok(trivialCandidates.some((c) => c.attack === "disprove" && c.proof.includes("theorem disproof")));
+    assert.ok(
+      trivialCandidates.some(
+        (c) => c.attack === "prove" && c.proof.includes("theorem proof")
+      )
+    );
+    assert.ok(
+      trivialCandidates.some(
+        (c) => c.attack === "cheat" && c.proof.includes("exfalso")
+      )
+    );
+    assert.ok(
+      trivialCandidates.some(
+        (c) => c.attack === "disprove" && c.proof.includes("theorem disproof")
+      )
+    );
 
     // Unsigned dual-family entry rejected when requireSignedAttestation=true
     const unsignedPolicy: MainnetPolicyManifest = {

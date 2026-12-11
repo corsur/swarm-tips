@@ -92,7 +92,13 @@ export function selectLatestValidRedteamAttestation(
     const distinctProviders = new Set(valid.map((att) => att.provider));
     if (distinctProviders.size < REQUIRED_DISTINCT_REDTEAM_PROVIDERS) {
       throw new Error(
-        `[SIGNER GUARD] Dual-family adversarial review required for '${pol.status}' (sha256=${statementSha256}): found ${distinctProviders.size} distinct provider(s) [${[...distinctProviders].join(", ")}], need >= ${REQUIRED_DISTINCT_REDTEAM_PROVIDERS} (e.g. antigravity + xai)`
+        `[SIGNER GUARD] Dual-family adversarial review required for '${
+          pol.status
+        }' (sha256=${statementSha256}): found ${
+          distinctProviders.size
+        } distinct provider(s) [${[...distinctProviders].join(
+          ", "
+        )}], need >= ${REQUIRED_DISTINCT_REDTEAM_PROVIDERS} (e.g. antigravity + xai)`
       );
     }
   }
