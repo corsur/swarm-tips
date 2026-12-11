@@ -354,3 +354,66 @@ fn swarm_comms_wire_contract_json_is_present_and_synced() {
         "sdk/client/src/inbox/comms.ts must stay aligned with policies/swarm-comms-contract.json (BF16/F16/F32 only)"
     );
 }
+
+#[test]
+fn github_workflows_pin_third_party_actions_and_installers() {
+    let wf_dir = repo_root().join(".github/workflows");
+    let mut violations = Vec::new();
+    let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
+        .expect("read .github/workflows")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("yml" | "yaml")))
+        .collect();
+    entries.sort();
+    assert!(!entries.is_empty(), "expected workflow files");
+
+    for path in entries {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(&path).expect("read workflow");
+        for (idx, raw_line) in src.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(after) = trimmed
+                .strip_prefix("uses:")
+                .or_else(|| trimmed.strip_prefix("- uses:"))
+            {
+                let spec = after.split('#').next().unwrap_or("").trim();
+                if spec.starts_with("./") {
+                    continue;
+                }
+                let pinned = spec
+                    .rsplit_once('@')
+                    .map(|(_, r)| {
+                        r.len() == 40 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    })
+                    .unwrap_or(false);
+                if !pinned {
+                    violations.push(format!("{name}:{line_no}: unpinned uses: `{spec}`"));
+                }
+            }
+            if trimmed.contains("pnpm dlx tsx ") || trimmed.contains("npx tsx ") {
+                violations.push(format!(
+                    "{name}:{line_no}: unpinned tsx invocation (pin `tsx@<version>`)"
+                ));
+            }
+            if (trimmed.contains("curl ")
+                && (trimmed.contains("| sh") || trimmed.contains("| bash")))
+                || trimmed.contains("sh -c \"$(curl ")
+            {
+                violations.push(format!(
+                    "{name}:{line_no}: unverified curl-to-shell pipe (verify sha256sum before executing)"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "CI supply-chain guardrail violations (P1-38):\n{}",
+        violations.join("\n")
+    );
+}

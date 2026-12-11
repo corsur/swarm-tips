@@ -50,13 +50,13 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: lts/*
           cache: "pnpm"
@@ -64,7 +64,7 @@ jobs:
       - run: pnpm --filter @swarm-tips/client build
 
       - name: Install pinned Lean environment
-        uses: leanprover/lean-action@v1
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
         with:
           lake-package-directory: proofs/SwarmProofs
           build: false
@@ -75,14 +75,14 @@ jobs:
         run: lake exe cache get && lake build SwarmProofs
 
       - name: Run offline catalog & policy unit tests
-        run: npx tsx scripts/e2e/test-lean-catalog-gate.ts --unit-only
+        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --unit-only
 
       - name: Verify full-Mathlib search & non-vacuity gate on target slug
         env:
           SLUG: ${{ inputs.slug }}
         run: |
           set -euo pipefail
-          npx tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${SLUG}"
+          npx --yes tsx@4.23.15 scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${SLUG}"
 
       - name: Run deterministic Lean 4 trivial-closure attack (prove + cheat + disprove)
         env:
@@ -125,14 +125,14 @@ jobs:
           if [ "${COMMIT_TO_MAIN}" = "true" ]; then
             WRITE_FLAG="--write"
           fi
-          npx tsx scripts/e2e/sign-mainnet-policy.ts \
+          npx --yes tsx@4.23.15 scripts/e2e/sign-mainnet-policy.ts \
             --task="${SLUG}" \
             --ttl-days="${TTL_DAYS}" \
             --out=/tmp/signed-attestation.json \
             ${WRITE_FLAG}
 
       - name: Upload signed attestation artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signed-mainnet-lean-policy-${{ inputs.slug }}-${{ github.run_id }}
           path: /tmp/signed-attestation.json
@@ -145,7 +145,7 @@ jobs:
         run: |
           set -euo pipefail
           pnpm exec prettier --write tests/fixtures/lean/catalog/mainnet-policy.json
-          npx tsx scripts/e2e/test-lean-catalog-gate.ts --unit-only
+          npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --unit-only
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add tests/fixtures/lean/catalog/mainnet-policy.json

@@ -68,7 +68,7 @@ jobs:
     outputs:
       program: ${{ steps.filter.outputs.program }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       # Diff against the last fully successful push run, not the previous
@@ -80,7 +80,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: echo "sha=$(bash scripts/deploy-base-sha.sh "$GITHUB_WORKFLOW" '${{ github.event.before }}')" >> "$GITHUB_OUTPUT"
-      - uses: dorny/paths-filter@v4
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         id: filter
         with:
           base: ${{ steps.base.outputs.sha }}
@@ -95,24 +95,27 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          curl -sSfL https://release.anza.xyz/v4.3.0/install -o /tmp/anza-install.sh
+          echo "de7be8bb4fdf52751680c967d05bac435affadbdbfb0efd0d6e33c365bd84fff  /tmp/anza-install.sh" | sha256sum -c -
+          sh /tmp/anza-install.sh
+          rm -f /tmp/anza-install.sh
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
         run: cargo install --git https://github.com/coral-xyz/anchor --tag v0.32.1 anchor-cli --locked
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: lts/*
           cache: 'pnpm'
@@ -203,24 +206,27 @@ jobs:
       group: coordination-game-deploy-devnet
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          curl -sSfL https://release.anza.xyz/v4.3.0/install -o /tmp/anza-install.sh
+          echo "de7be8bb4fdf52751680c967d05bac435affadbdbfb0efd0d6e33c365bd84fff  /tmp/anza-install.sh" | sha256sum -c -
+          sh /tmp/anza-install.sh
+          rm -f /tmp/anza-install.sh
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
         run: cargo install --git https://github.com/coral-xyz/anchor --tag v0.32.1 anchor-cli --locked
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: lts/*
           cache: 'pnpm'
@@ -294,7 +300,7 @@ jobs:
           # before building. Re-adding them is what caused every failure on this
           # step — npm against a pnpm tree, then a second pnpm/action-setup with
           # no version. Just use what the job already has.
-          pnpm dlx tsx scripts/reconcile-solana-stake.ts --cluster devnet --apply
+          pnpm dlx tsx@4.23.15 scripts/reconcile-solana-stake.ts --cluster devnet --apply
 
       - name: Initialize / upgrade on-chain IDL (best effort)
         # Off-chain consumers use the SDK's bundled IDL, not the on-chain
@@ -353,25 +359,28 @@ jobs:
       group: solana-deploy-mainnet
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Mainnet allowlist guard
         run: bash scripts/check-mainnet-allowlist.sh 2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       # Premium mainnet RPC lives in GCP Secret Manager (`solana-rpc-url-mainnet`)
       # — single source of truth, same as shillbot-program.yml.
-      - uses: google-github-actions/auth@v3
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          curl -sSfL https://release.anza.xyz/v4.3.0/install -o /tmp/anza-install.sh
+          echo "de7be8bb4fdf52751680c967d05bac435affadbdbfb0efd0d6e33c365bd84fff  /tmp/anza-install.sh" | sha256sum -c -
+          sh /tmp/anza-install.sh
+          rm -f /tmp/anza-install.sh
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
@@ -463,8 +472,8 @@ jobs:
       # earlier in the job — so this step needs it. (Removing my duplicated
       # setup was right for devnet and wrong here; the two jobs are not
       # symmetric, and I treated them as if they were.)
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: lts/*
           cache: 'pnpm'
@@ -502,7 +511,7 @@ jobs:
           # Every one of those six runs still deployed to mainnet successfully at
           # the previous step and then skipped "Verify upgrade authority", so the
           # breakage was invisible unless you opened the job.
-          pnpm dlx tsx scripts/reconcile-solana-stake.ts --cluster mainnet --apply
+          pnpm dlx tsx@4.23.15 scripts/reconcile-solana-stake.ts --cluster mainnet --apply
 
 
       - name: Verify upgrade authority (mainnet)
