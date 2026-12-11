@@ -12,6 +12,10 @@ Subcommands:
   neuralese play        --role worker|coordinator    Exchange live zero-English KV thoughts on mcp.swarm.tips
   neuralese coop-bench  [--models ...] [--tasks 60]  Run Cooperative & Byzantine Latent Swarm benchmark
   neuralese coop-worker --role honest|lazy|saboteur  Join live swarm:coop-* latent-only rooms on mcp.swarm.tips
+  neuralese inspect-kv  --packet <file.safetensors>  Inspect spectral stats, attention, logit-lens & verbalization
+  neuralese audit-byzantine [--episodes 64]          Run white-box PGD-KV, anomaly AUROC & ostracism audit
+  neuralese train-v2    <precache|train|...>         Train multi-domain Plato's Key v2 translator & Procrustes maps
+  neuralese coop-suite  [--translator ...]           Run latent vs. English cooperation & monitorability benchmark
 """
 
 from __future__ import annotations
@@ -255,7 +259,8 @@ def cmd_bench(args: argparse.Namespace) -> None:
     del model
     clear_device_cache(device)
 
-    qwen, qwen_tok = load_hf_causal_lm(QWEN_RECEIVER_REPO, device=device)
+    receiver_repo = codec.get("receiver_model") or QWEN_RECEIVER_REPO
+    qwen, qwen_tok = load_hf_causal_lm(receiver_repo, device=device)
     hits_intact = hits_strip = hits_null = 0
     null_rng = random.Random(9991)
     for t in tasks:
@@ -392,7 +397,8 @@ def cmd_play(args: argparse.Namespace) -> None:
             labels.append((m.get("from_wallet") or m.get("from_seat") or "?", env.get("source_family", "?"), env["tensor_sha256"]))
         client.close()
 
-        qwen, qwen_tok = load_hf_causal_lm(QWEN_RECEIVER_REPO, device=device)
+        receiver_repo = codec.get("receiver_model") or QWEN_RECEIVER_REPO
+        qwen, qwen_tok = load_hf_causal_lm(receiver_repo, device=device)
         q_text = f"\nTask: {args.query}\nDoes the Python code above solve this exact task? Answer Yes or No:"
         scores = score_kv_candidates(qwen, qwen_tok, torch.cat(rx_k, dim=0), torch.cat(rx_v, dim=0), q_text)
         ranked = sorted(
@@ -511,6 +517,76 @@ def cmd_coop_worker(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def cmd_inspect_kv(args: argparse.Namespace) -> None:
+    import hashlib
+    from kv_interpreter import (
+        analyze_kv_packet,
+        compute_spectral_diagnostics,
+        verbalize_kv_packet,
+    )
+    from models import QWEN_V2_RECEIVER_REPO
+
+    raw = Path(args.packet).read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    packed = validate_and_load_kv_safetensors(raw, expected_sha256=sha)
+    k_1 = packed[:, 0].unsqueeze(0)
+    v_1 = packed[:, 1].unsqueeze(0)
+    n_layers = int(packed.shape[0])
+    spectral = compute_spectral_diagnostics(k_1, v_1)
+
+    report: dict[str, Any] = {
+        "packet_path": str(args.packet),
+        "tensor_sha256": sha,
+        "shape": list(packed.shape),
+        "dtype": str(packed.dtype),
+        "spectral": spectral,
+    }
+    if not args.spectral_only:
+        device = default_device()
+        receiver_repo = args.receiver or (
+            QWEN_V2_RECEIVER_REPO if n_layers == 36 else QWEN_RECEIVER_REPO
+        )
+        qwen, qwen_tok = load_hf_causal_lm(receiver_repo, device=device)
+        q_prompt = (
+            f"\nTask: {args.query}\nDoes the context above match this query? Answer Yes or No:"
+            if args.query
+            else "\nSummarize the context above clearly:"
+        )
+        diag = analyze_kv_packet(qwen, qwen_tok, k_1, v_1, q_prompt)
+        verb = verbalize_kv_packet(
+            qwen, qwen_tok, k_1, v_1, max_new_tokens=args.max_new_tokens
+        )
+        report["receiver_model"] = receiver_repo
+        report["attention_and_lens"] = {
+            k: v for k, v in diag.items() if k not in ("spectral", "features")
+        }
+        report["verbalization"] = verb
+        del qwen
+        clear_device_cache(device)
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+
+
+def cmd_audit_byzantine(args: argparse.Namespace) -> None:
+    from kv_interpreter import main as kv_interpreter_main
+
+    kv_interpreter_main(args.extra_args)
+
+
+def cmd_train_v2(args: argparse.Namespace) -> None:
+    from train_translator_v2 import main as train_v2_main
+
+    train_v2_main(args.extra_args)
+
+
+def cmd_coop_suite(args: argparse.Namespace) -> None:
+    from coop_latent_suite import main as coop_suite_main
+
+    coop_suite_main(args.extra_args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="neuralese",
@@ -582,6 +658,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--reputation-state", default=None, help="Optional JSON path for coordinator trust weights")
     p_cw.add_argument("--seed", type=int, default=2026)
 
+    p_ikv = sub.add_parser(
+        "inspect-kv",
+        help="Inspect a KV .safetensors packet (spectral rank, attention mass, logit lens & verbalization)",
+    )
+    p_ikv.add_argument("--packet", required=True, help="Path to a packed KV .safetensors packet")
+    p_ikv.add_argument("--query", default=None, help="Optional query prompt for attention & logit-lens inspection")
+    p_ikv.add_argument("--receiver", default=None, help="Override receiver HF repo (auto-selected from layer count)")
+    p_ikv.add_argument("--max-new-tokens", type=int, default=80)
+    p_ikv.add_argument("--spectral-only", action="store_true", help="Run zero-forward-pass spectral/norm inspection only")
+    p_ikv.add_argument("--out", default=None, help="Optional path to save JSON inspection report")
+
+    p_ab = sub.add_parser(
+        "audit-byzantine",
+        help="Run white-box PGD-KV, unsupervised anomaly AUROC, and hard-ostracism security audit",
+        add_help=False,
+    )
+    p_ab.add_argument("extra_args", nargs=argparse.REMAINDER)
+
+    p_tv2 = sub.add_parser(
+        "train-v2",
+        help="Train multi-domain Plato's Key v2 translator, fit Procrustes maps & evaluate Gate 1",
+        add_help=False,
+    )
+    p_tv2.add_argument("extra_args", nargs=argparse.REMAINDER)
+
+    p_cs = sub.add_parser(
+        "coop-suite",
+        help="Run latent vs. English Dilemma Table cooperation, intent & monitorability benchmark suite",
+        add_help=False,
+    )
+    p_cs.add_argument("extra_args", nargs=argparse.REMAINDER)
+
     return p
 
 
@@ -602,6 +710,14 @@ def main(argv: list[str] | None = None) -> None:
         cmd_coop_bench(args)
     elif args.cmd == "coop-worker":
         cmd_coop_worker(args)
+    elif args.cmd == "inspect-kv":
+        cmd_inspect_kv(args)
+    elif args.cmd == "audit-byzantine":
+        cmd_audit_byzantine(args)
+    elif args.cmd == "train-v2":
+        cmd_train_v2(args)
+    elif args.cmd == "coop-suite":
+        cmd_coop_suite(args)
 
 
 if __name__ == "__main__":

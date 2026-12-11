@@ -39,7 +39,7 @@ pub use hub::{
 };
 pub use registry::{
     builtin_codec_registry, AlignedModelEntry, CodecRegistryEntry, PLATOS_KEY_V1_TRANSLATOR_SHA256,
-    WEIGHTS_RELEASE_BASE_URL,
+    PLATOS_KEY_V2_TRANSLATOR_SHA256, WEIGHTS_RELEASE_BASE_URL, WEIGHTS_RELEASE_V2_BASE_URL,
 };
 pub use safetensors::{
     build_safetensors_bytes, validate_safetensors_prefix, validate_safetensors_prefix_with_options,

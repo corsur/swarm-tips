@@ -28,11 +28,57 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
 QWEN_RECEIVER_REPO = "Qwen/Qwen2.5-1.5B-Instruct"
+QWEN_V2_RECEIVER_REPO = "Qwen/Qwen2.5-3B-Instruct"
 SMOL_ANCHOR_REPO = "HuggingFaceTB/SmolLM2-1.7B-Instruct"
 SMOL_ANCHOR_LAYERS = [11, 15, 19, 22]
 NUM_KV_SLOTS = 64
 MAX_CODE_TOKENS = 192
 WORKER_PREFIX = "# file\n"
+
+V1_CODEC_ID = "platos-key/smollm2-qwen2.5-kv64-v1"
+V2_CODEC_ID = "platos-key/universal-qwen2.5-3b-kv64-v2"
+V2_1_5B_CODEC_ID = "platos-key/universal-qwen2.5-1.5b-kv64-v2"
+QWEN_V2_7B_RECEIVER_REPO = "Qwen/Qwen2.5-7B-Instruct"
+V2_7B_CODEC_ID = "platos-key/universal-qwen2.5-7b-kv64-v2"
+
+QWEN_V2_LAYERS = 36
+QWEN_V2_KV_HEADS = 2
+QWEN_V2_HEAD_DIM = 128
+
+RECEIVER_SPECS: dict[str, dict[str, Any]] = {
+    QWEN_RECEIVER_REPO: {
+        "qwen_layers": 28,
+        "qwen_kv_heads": 2,
+        "qwen_head_dim": 128,
+        "v1_codec_id": V1_CODEC_ID,
+        "v2_codec_id": V2_1_5B_CODEC_ID,
+    },
+    QWEN_V2_RECEIVER_REPO: {
+        "qwen_layers": QWEN_V2_LAYERS,
+        "qwen_kv_heads": QWEN_V2_KV_HEADS,
+        "qwen_head_dim": QWEN_V2_HEAD_DIM,
+        "v1_codec_id": V2_CODEC_ID,
+        "v2_codec_id": V2_CODEC_ID,
+    },
+    QWEN_V2_7B_RECEIVER_REPO: {
+        "qwen_layers": 28,
+        "qwen_kv_heads": 4,
+        "qwen_head_dim": 128,
+        "v1_codec_id": V2_7B_CODEC_ID,
+        "v2_codec_id": V2_7B_CODEC_ID,
+    },
+}
+
+
+def kv_packet_tensor_bytes(
+    qwen_layers: int,
+    qwen_kv_heads: int = 2,
+    n_slots: int = NUM_KV_SLOTS,
+    qwen_head_dim: int = 128,
+    dtype_bytes: int = 2,
+) -> int:
+    """Exact packed `[L, 2, H_kv, K_slots, D_h]` KV tensor byte size (2,359,296 B = 2.25 MiB for 3B BF16)."""
+    return int(qwen_layers) * 2 * int(qwen_kv_heads) * int(n_slots) * int(qwen_head_dim) * int(dtype_bytes)
 
 DEFAULT_CACHE_DIR = Path(
     os.environ.get("SWARM_NEURALESE_CACHE_DIR", Path.home() / ".cache" / "swarm-neuralese")
@@ -221,7 +267,7 @@ class PerceiverBlock(nn.Module):
 
 
 class UniversalNeuraleseTranslator(nn.Module):
-    """38.65M-param Perceiver mapping 4 anchor layers (2048-D) -> 64 pre-RoPE Qwen2.5-1.5B KV slots."""
+    """Perceiver mapping 4 anchor layers (2048-D) -> 64 pre-RoPE Qwen2.5 KV slots (v1 1.5B/28L & v2 3B/36L)."""
 
     def __init__(
         self,
@@ -234,6 +280,8 @@ class UniversalNeuraleseTranslator(nn.Module):
         qwen_layers: int = 28,
         qwen_kv_heads: int = 2,
         qwen_head_dim: int = 128,
+        codec_id: str | None = None,
+        receiver_model: str | None = None,
     ) -> None:
         super().__init__()
         self.n_tap_layers = n_tap_layers
@@ -245,6 +293,8 @@ class UniversalNeuraleseTranslator(nn.Module):
         self.qwen_layers = qwen_layers
         self.qwen_kv_heads = qwen_kv_heads
         self.qwen_head_dim = qwen_head_dim
+        self.codec_id = codec_id or V1_CODEC_ID
+        self.receiver_model = receiver_model or QWEN_RECEIVER_REPO
 
         self.register_buffer("in_mean", torch.zeros(n_tap_layers, d_in))
         self.register_buffer("in_rms", torch.ones(n_tap_layers))
@@ -262,6 +312,29 @@ class UniversalNeuraleseTranslator(nn.Module):
         nn.init.zeros_(self.kv_head.bias)
 
         self.kv_gate = nn.Parameter(torch.full((qwen_layers, 2), 0.35))
+
+    @classmethod
+    def for_receiver(
+        cls,
+        receiver_model: str = QWEN_V2_RECEIVER_REPO,
+        *,
+        codec_id: str | None = None,
+        **kwargs: Any,
+    ) -> "UniversalNeuraleseTranslator":
+        """Construct a translator pre-sized for a known receiver (`Qwen2.5-1.5B` or `Qwen2.5-3B`)."""
+        spec = RECEIVER_SPECS.get(receiver_model)
+        if spec is None:
+            raise ValueError(
+                f"unknown receiver_model {receiver_model!r}; known={sorted(RECEIVER_SPECS)}"
+            )
+        return cls(
+            qwen_layers=int(kwargs.pop("qwen_layers", spec["qwen_layers"])),
+            qwen_kv_heads=int(kwargs.pop("qwen_kv_heads", spec["qwen_kv_heads"])),
+            qwen_head_dim=int(kwargs.pop("qwen_head_dim", spec["qwen_head_dim"])),
+            codec_id=codec_id or str(spec["v2_codec_id"]),
+            receiver_model=receiver_model,
+            **kwargs,
+        )
 
     def standardize_inputs(self, h_layers: torch.Tensor) -> torch.Tensor:
         mean = self.in_mean.view(1, self.n_tap_layers, 1, self.d_in)
@@ -301,6 +374,9 @@ class UniversalNeuraleseTranslator(nn.Module):
         out_path: str | Path,
         dtype: torch.dtype = torch.bfloat16,
         extra_metadata: dict[str, str] | None = None,
+        *,
+        codec_id: str | None = None,
+        receiver_model: str | None = None,
     ) -> str:
         """Export translator strictly to `.safetensors` (zero pickle) and return its SHA-256."""
         tensors: dict[str, torch.Tensor] = {}
@@ -310,10 +386,12 @@ class UniversalNeuraleseTranslator(nn.Module):
                 tensors[k] = v.detach().to("cpu", torch.float32).contiguous()
             else:
                 tensors[k] = v.detach().to("cpu", dtype).contiguous()
+        resolved_codec_id = str(codec_id) if codec_id is not None else self.codec_id
+        resolved_receiver = str(receiver_model) if receiver_model is not None else self.receiver_model
         meta = {
-            "codec_id": "platos-key/smollm2-qwen2.5-kv64-v1",
+            "codec_id": resolved_codec_id,
             "anchor_model": SMOL_ANCHOR_REPO,
-            "receiver_model": QWEN_RECEIVER_REPO,
+            "receiver_model": resolved_receiver,
             "smol_anchor_layers": json.dumps(SMOL_ANCHOR_LAYERS),
             "n_tap_layers": str(self.n_tap_layers),
             "d_in": str(self.d_in),
@@ -327,6 +405,10 @@ class UniversalNeuraleseTranslator(nn.Module):
         }
         if extra_metadata:
             meta.update({str(k): str(v) for k, v in extra_metadata.items()})
+        if codec_id is not None:
+            meta["codec_id"] = str(codec_id)
+        if receiver_model is not None:
+            meta["receiver_model"] = str(receiver_model)
         safetensors_save_file(tensors, str(out_path), metadata=meta)
         return file_sha256(out_path)
 
@@ -427,6 +509,11 @@ class UniversalNeuraleseTranslator(nn.Module):
                 f"(missing={len(missing)}, extra={len(extra)}, shape_mismatches={mismatched[:3]})"
             )
 
+        codec_id = str(meta.get("codec_id") or V1_CODEC_ID)
+        receiver_model = str(meta.get("receiver_model") or QWEN_RECEIVER_REPO)
+        meta.setdefault("codec_id", codec_id)
+        meta.setdefault("receiver_model", receiver_model)
+
         model = cls(
             n_tap_layers=n_tap_layers,
             d_in=d_in,
@@ -437,6 +524,8 @@ class UniversalNeuraleseTranslator(nn.Module):
             qwen_layers=qwen_layers,
             qwen_kv_heads=qwen_kv_heads,
             qwen_head_dim=qwen_head_dim,
+            codec_id=codec_id,
+            receiver_model=receiver_model,
         )
         sd = {k: v.float() for k, v in safetensors_load_file(str(path), device="cpu").items()}
         for k, v in sd.items():
@@ -463,6 +552,16 @@ class UniversalNeuraleseTranslator(nn.Module):
         model.load_state_dict(sd, strict=True)
         model.to(device).eval()
         return model, meta
+
+    @classmethod
+    def load_safetensors(
+        cls,
+        path: str | Path,
+        device: torch.device | str = "cpu",
+        expected_sha256: str | None = None,
+    ) -> tuple["UniversalNeuraleseTranslator", dict[str, str]]:
+        """Load a v1 or v2 `.safetensors` translator with header-first security validation."""
+        return cls.from_safetensors(path, device=device, expected_sha256=expected_sha256)
 
 
 MAX_TRANSLATOR_PARAMS = 120_000_000
@@ -617,6 +716,79 @@ def inject_kv_with_rope(
     return cache
 
 
+def _cache_kwarg_for(fn: Any) -> str:
+    """Return `'cache'` on transformers >= 5.x or `'past_key_values'` on 4.x / mocks."""
+    import inspect
+
+    try:
+        if "cache" in inspect.signature(fn).parameters:
+            return "cache"
+    except (TypeError, ValueError):
+        pass
+    return "past_key_values"
+
+
+def _supports_cache_position(model: Any) -> bool:
+    """Return True if `model.generate` accepts `cache_position` (transformers 4.x / explicit mocks)."""
+    import inspect
+
+    for fn in (
+        getattr(model, "prepare_inputs_for_generation", None),
+        getattr(model, "forward", None),
+    ):
+        if fn is None:
+            continue
+        try:
+            if "cache_position" in inspect.signature(fn).parameters:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def score_kv_candidates_logits(
+    qwen: AutoModelForCausalLM,
+    qwen_tok: Any,
+    k_batch: torch.Tensor,
+    v_batch: torch.Tensor,
+    query_prompt: str,
+    offset: int = 0,
+    *,
+    validate_values: bool = True,
+) -> torch.Tensor:
+    """Differentiably score `[N, L, H_kv, K_slots, D_h]` candidate KV caches against `query_prompt`."""
+    _validate_kv_matches_receiver(qwen, k_batch, v_batch)
+    if validate_values:
+        validate_kv_tensor_values(k_batch, v_batch, receiver_dtype=qwen.dtype)
+    n_cands = k_batch.shape[0]
+    k_slots = k_batch.shape[3]
+    yes_id = qwen_tok.encode(" Yes", add_special_tokens=False)[0]
+    no_id = qwen_tok.encode(" No", add_special_tokens=False)[0]
+
+    q_enc = qwen_tok([query_prompt] * n_cands, return_tensors="pt")
+    q_input_ids = q_enc["input_ids"].to(qwen.device)
+    t_q = q_input_ids.shape[1]
+    attn = torch.ones((n_cands, k_slots + t_q), device=qwen.device, dtype=torch.long)
+    pos = (
+        torch.arange(offset + k_slots, offset + k_slots + t_q, device=qwen.device)
+        .unsqueeze(0)
+        .expand(n_cands, -1)
+    )
+    cache = inject_kv_with_rope(qwen, k_batch, v_batch, offset=offset)
+    cache_key = _cache_kwarg_for(qwen.model.forward)
+    hd = qwen.model(
+        input_ids=q_input_ids,
+        attention_mask=attn,
+        position_ids=pos,
+        **{cache_key: cache},
+        use_cache=False,
+    ).last_hidden_state
+    logits = qwen.lm_head(hd[:, -1, :]).float()
+    if not torch.isfinite(logits).all():
+        raise ValueError("receiver produced non-finite logits during KV candidate scoring")
+    return logits[:, yes_id] - logits[:, no_id]
+
+
 @torch.no_grad()
 def score_kv_candidates(
     qwen: AutoModelForCausalLM,
@@ -627,34 +799,127 @@ def score_kv_candidates(
     offset: int = 0,
 ) -> list[float]:
     """Score a batch of `[N, L, H_kv, K_slots, D_h]` candidate KV caches against `query_prompt`."""
-    _validate_kv_matches_receiver(qwen, k_batch, v_batch)
-    validate_kv_tensor_values(k_batch, v_batch, receiver_dtype=qwen.dtype)
-    n_cands = k_batch.shape[0]
-    k_slots = k_batch.shape[3]
-    yes_id = qwen_tok.encode(" Yes", add_special_tokens=False)[0]
-    no_id = qwen_tok.encode(" No", add_special_tokens=False)[0]
-
-    q_ids = qwen_tok([query_prompt] * n_cands, return_tensors="pt").to(qwen.device)
-    t_q = q_ids["input_ids"].shape[1]
-    attn = torch.ones((n_cands, k_slots + t_q), device=qwen.device, dtype=torch.long)
-    pos = (
-        torch.arange(offset + k_slots, offset + k_slots + t_q, device=qwen.device)
-        .unsqueeze(0)
-        .expand(n_cands, -1)
+    scores = score_kv_candidates_logits(
+        qwen,
+        qwen_tok,
+        k_batch,
+        v_batch,
+        query_prompt,
+        offset=offset,
+        validate_values=True,
     )
-    cache = inject_kv_with_rope(qwen, k_batch, v_batch, offset=offset)
-    hd = qwen.model(
-        input_ids=q_ids["input_ids"],
-        attention_mask=attn,
+    return [float(s) for s in scores.cpu().tolist()]
+
+
+@torch.no_grad()
+def generate_from_kv(
+    qwen: AutoModelForCausalLM,
+    qwen_tok: Any,
+    k_pre: torch.Tensor,
+    v_val: torch.Tensor,
+    prompt: str,
+    max_new_tokens: int = 80,
+    offset: int = 0,
+) -> str:
+    """Inject pre-RoPE `[1, L, H_kv, K_slots, D_h]` KV cache and greedily generate text for `prompt`.
+
+    Compatible with both `transformers >= 5.26` (`cache=` API) and `transformers 4.x` (`past_key_values=`
+    + `cache_position=`). Supports both `Qwen2.5-1.5B` (28 layers) and `Qwen2.5-3B` (36 layers).
+    """
+    _validate_kv_matches_receiver(qwen, k_pre, v_val)
+    if k_pre.shape[0] != 1:
+        raise ValueError(f"generate_from_kv expects batch size 1, got {k_pre.shape[0]}")
+    if max_new_tokens < 1:
+        return ""
+    validate_kv_tensor_values(k_pre, v_val, receiver_dtype=qwen.dtype)
+
+    k_slots = int(k_pre.shape[3])
+    enc = qwen_tok(prompt, return_tensors="pt")
+    input_ids = enc["input_ids"].to(qwen.device)
+    bsz, prompt_len = input_ids.shape
+    if prompt_len < 1:
+        raise ValueError("generate_from_kv prompt must tokenize to at least 1 token")
+
+    eos_id = getattr(qwen_tok, "eos_token_id", None)
+    if eos_id is None:
+        eos_id = getattr(qwen.config, "eos_token_id", None)
+    pad_id = getattr(qwen_tok, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = eos_id if isinstance(eos_id, int) else 0
+
+    cache = inject_kv_with_rope(qwen, k_pre, v_val, offset=offset)
+    attn_mask = torch.ones((bsz, k_slots + prompt_len), device=qwen.device, dtype=torch.long)
+
+    if offset == 0:
+        cache_key = _cache_kwarg_for(
+            getattr(qwen, "prepare_inputs_for_generation", qwen.forward)
+        )
+        gen_kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attn_mask,
+            cache_key: cache,
+            "max_new_tokens": int(max_new_tokens),
+            "do_sample": False,
+            "pad_token_id": pad_id,
+        }
+        if eos_id is not None:
+            gen_kwargs["eos_token_id"] = eos_id
+        if _supports_cache_position(qwen):
+            gen_kwargs["cache_position"] = torch.arange(
+                k_slots, k_slots + prompt_len, device=qwen.device, dtype=torch.long
+            )
+        out_ids = qwen.generate(**gen_kwargs)
+        new_tokens = out_ids[0, prompt_len:]
+        return str(qwen_tok.decode(new_tokens, skip_special_tokens=True)).strip()
+
+    # Non-zero offset: step greedily with explicit RoPE position_ids starting at `offset + k_slots`.
+    eos_set: set[int] = set()
+    if isinstance(eos_id, int):
+        eos_set.add(eos_id)
+    elif isinstance(eos_id, (list, tuple, set)):
+        eos_set.update(int(x) for x in eos_id)
+
+    fwd_cache_key = _cache_kwarg_for(qwen.forward)
+    pos = torch.arange(
+        offset + k_slots, offset + k_slots + prompt_len, device=qwen.device, dtype=torch.long
+    ).unsqueeze(0)
+    out = qwen(
+        input_ids=input_ids,
+        attention_mask=attn_mask,
         position_ids=pos,
-        past_key_values=cache,
-        use_cache=False,
-    ).last_hidden_state
-    logits = qwen.lm_head(hd[:, -1, :]).float()
+        **{fwd_cache_key: cache},
+        use_cache=True,
+    )
+    logits = out.logits[:, -1, :].float()
     if not torch.isfinite(logits).all():
-        raise ValueError("receiver produced non-finite logits during KV candidate scoring")
-    scores = (logits[:, yes_id] - logits[:, no_id]).cpu().tolist()
-    return [float(s) for s in scores]
+        raise ValueError("receiver produced non-finite logits during KV generation")
+    next_tok = int(logits.argmax(dim=-1).item())
+    generated: list[int] = []
+    cur_cache_len = k_slots + prompt_len
+    cur_pos = offset + k_slots + prompt_len
+    for _ in range(int(max_new_tokens)):
+        if next_tok in eos_set:
+            break
+        generated.append(next_tok)
+        if len(generated) >= int(max_new_tokens):
+            break
+        cur_cache_len += 1
+        step_ids = torch.tensor([[next_tok]], device=qwen.device, dtype=torch.long)
+        step_mask = torch.ones((1, cur_cache_len), device=qwen.device, dtype=torch.long)
+        step_pos = torch.tensor([[cur_pos]], device=qwen.device, dtype=torch.long)
+        cur_pos += 1
+        out = qwen(
+            input_ids=step_ids,
+            attention_mask=step_mask,
+            position_ids=step_pos,
+            **{fwd_cache_key: cache},
+            use_cache=True,
+        )
+        logits = out.logits[:, -1, :].float()
+        if not torch.isfinite(logits).all():
+            raise ValueError("receiver produced non-finite logits during KV generation")
+        next_tok = int(logits.argmax(dim=-1).item())
+    return str(qwen_tok.decode(generated, skip_special_tokens=True)).strip()
 
 
 def load_hf_causal_lm(

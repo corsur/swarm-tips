@@ -34,13 +34,16 @@ neuralese = "cli:main"
 [tool.setuptools]
 py-modules = [
     "cli",
+    "coop_latent_suite",
     "coop_swarm_bench",
     "demo_swarm_routing",
     "eval_neuralese_matrix",
     "harvest_live_archive",
+    "kv_interpreter",
     "models",
     "platos_key",
     "protocol",
+    "train_translator_v2",
     "wire_contract",
 ]
 

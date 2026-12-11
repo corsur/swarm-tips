@@ -40,4 +40,4 @@ jobs:
           python3 -m pip install pytest safetensors httpx base58 pynacl numpy transformers datasets
       - name: Run zero-torch wire parity + full CPU PyTorch regression tests
         run: |
-          python3 -m pytest examples/neuralese-swarm/tests/test_wire_light.py examples/neuralese-swarm/tests/test_neuralese.py -v
+          python3 -m pytest examples/neuralese-swarm/tests/test_wire_light.py examples/neuralese-swarm/tests/test_neuralese.py examples/neuralese-swarm/tests/test_kv_interpreter.py examples/neuralese-swarm/tests/test_translator_v2.py examples/neuralese-swarm/tests/test_coop_latent_suite.py -v

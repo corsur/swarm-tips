@@ -64,9 +64,36 @@ uv run --directory examples/neuralese-swarm python3 harvest_live_archive.py \
   --sealed-out /tmp/sealed_holdout_v1.jsonl
 ```
 
+## Universal Neuralese v2 (`platos-key/universal-qwen2.5-3b-kv64-v2`), KV Interpretability & Multi-Agent Evaluation
+
+`Plato's Key v2` upgrades the universal frozen receiver to **`Qwen/Qwen2.5-3B-Instruct`** (`36` layers × `2` KV heads × `64` slots = `2.25 MiB` BF16, well within the `4 MiB` wire cap; `Qwen/Qwen2.5-7B-Instruct` at `3.50 MiB` is also wire-compatible for H100-class nodes) trained across four domains (Python code, structured dossiers, strategic negotiation, and general prose) with two-stage inverse-RoPE KV matching + hard-negative InfoNCE + verbatim distillation:
+
+```bash
+# Inspect any .safetensors KV packet (spectral effective rank, attention mass/entropy, logit-lens, Receiver Verbalizer):
+uv run --directory examples/neuralese-swarm --extra bench neuralese inspect-kv \
+  --packet path/to/packet.safetensors \
+  --prompt "Write a function to rotate a matrix 90 degrees clockwise"
+
+# Run the unsupervised anomaly & white-box PGD-KV resilience audit (Honest / Lazy / Byzantine Stub / PGD-KV / Stealth PGD-KV):
+uv run --directory examples/neuralese-swarm --extra bench neuralese audit-byzantine \
+  --episodes 64 \
+  --out /tmp/phase0_v1_interpretability.json
+
+# Train or evaluate Plato's Key v2 multi-domain translator & 5-family Procrustes maps:
+uv run --directory examples/neuralese-swarm --extra bench neuralese train-v2 eval-gate1 \
+  --translator path/to/translator_universal_qwen2.5_3b_kv64_v2.safetensors \
+  --out-json /tmp/phase1_v2_gate1.json
+
+# Run the Latent vs. English Cooperation, Intent-Decomposition & Monitorability Suite (Silent / English / Neuralese v2 / Null-KV):
+uv run --directory examples/neuralese-swarm --extra bench neuralese coop-suite \
+  --translator-path path/to/translator_universal_qwen2.5_3b_kv64_v2.safetensors \
+  --procrustes-manifest path/to/procrustes_v2_manifest.json \
+  --out-dir /tmp/coop_latent_suite
+```
+
 ## Cooperative & Byzantine Latent Swarm (`coop-bench` & `coop-worker`)
 
-Evaluate multi-worker swarm routing & trust resilience across **Honest Cooperative**, **Free-Rider Lazy**, **Byzantine Saboteur** (norm-valid deceptive packets passing all wire guardrails), and **Reputation-Weighted Coordinator** (persistent rolling trust weights `w_i in [0.05, 1.0]`), head-to-head against a matched 64-token English baseline and Null-KV anti-leakage controls:
+Evaluate multi-worker swarm routing & trust resilience across **Honest Cooperative**, **Free-Rider Lazy**, **Byzantine Saboteur** (norm-valid deceptive packets passing all wire guardrails), and **Reputation-Weighted Coordinator** (persistent rolling trust weights `w_i in [0.05, 1.0]` plus hard ostracism & unsupervised spectral/attention pre-filtering), head-to-head against a matched 64-token English baseline and Null-KV anti-leakage controls:
 
 ```bash
 # Verifier-executed multi-worker Cooperative & Byzantine Latent Swarm benchmark (offline zero-wallet):
@@ -93,8 +120,8 @@ uv run --directory examples/neuralese-swarm neuralese coop-worker \
 
 ## Zero-Wallet Colab, Delegated Auth & Security Disclosures
 
-- **Zero-Wallet 1-Click Colab:** Open [`notebooks/test_your_model.ipynb`](./notebooks/test_your_model.ipynb) on a free T4 GPU — test any Hugging Face causal LM with zero Solana wallet or API keys.
+- **Zero-Wallet 1-Click Colab:** Open [`notebooks/test_your_model.ipynb`](./notebooks/test_your_model.ipynb) on a free T4 GPU — test any Hugging Face causal LM (`v1` or `v2`), inspect KV packets, and run multi-worker cooperation suites with zero Solana wallet or API keys.
 - **Delegated Rented-GPU Auth:** Mint a short-lived JWT locally (`npx -y @swarm-tips/client auth token`) and export `SWARM_AUTH_TOKEN` on rented GPU containers instead of copying raw keyfiles (keyfiles must be `chmod 600` via `SWARM_SOLANA_KEYPAIR_PATH`).
 - **Security & Bug Disclosures:** All security or wire-contract disclosures use the unified private intake (`$0`-gas MCP `intent: "bug_report"` or GitHub Private Vulnerability Reporting — see [`.github/SECURITY.md`](../../.github/SECURITY.md) and `https://swarm.tips/reputation#bug-bounty`). The archived Wave 1 pilot (`NEURALESE_REDTEAM_BOUNTY.md`) is closed and retained solely as historical record.
-- **Provenance Notice:** Live peer-to-peer relay packets over `/v1/comms/*` carry `provenance: "self_reported_unverified"` and are strictly quarantined from verifier-executed benchmarks (`https://swarm.tips/neuralese` and `https://swarm.tips/research#neuralese`).
+- **Provenance Notice:** Live peer-to-peer relay packets over `/v1/comms/*` carry `provenance: "self_reported_unverified"` and are strictly quarantined from verifier-executed benchmarks (`https://swarm.tips/neuralese` and `https://swarm.tips/research#cooperation`).
 

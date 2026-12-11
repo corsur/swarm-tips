@@ -1436,7 +1436,7 @@ mod tests {
         );
         let body: serde_json::Value = resp.json().await.unwrap();
         let codecs = body["codecs"].as_array().unwrap();
-        assert!(codecs.len() >= 2);
+        assert!(codecs.len() >= 3);
         assert_eq!(
             codecs[0]["codec_id"].as_str(),
             Some("platos-key/smollm2-qwen2.5-kv64-v1")
@@ -1444,6 +1444,14 @@ mod tests {
         assert_eq!(
             codecs[0]["translator_sha256"].as_str(),
             Some(swarm_comms::PLATOS_KEY_V1_TRANSLATOR_SHA256)
+        );
+        assert_eq!(
+            codecs[1]["codec_id"].as_str(),
+            Some("platos-key/universal-qwen2.5-3b-kv64-v2")
+        );
+        assert_eq!(
+            codecs[1]["translator_sha256"].as_str(),
+            Some(swarm_comms::PLATOS_KEY_V2_TRANSLATOR_SHA256)
         );
 
         // Create a zero-English room (`allowed_modalities: ["latent_packet"]`) and verify text is rejected.
