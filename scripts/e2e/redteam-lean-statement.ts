@@ -57,6 +57,7 @@ export interface RedTeamCompileResult {
   stderr: string;
   exitCode: number;
   rejectedReason?: string;
+  spawnError?: string;
 }
 
 export interface RedTeamOptions {
@@ -216,6 +217,18 @@ export function compileRedTeamCandidate(
     });
     const stdout = res.stdout ?? "";
     const stderr = res.stderr ?? "";
+    if (res.error) {
+      const code = (res.error as NodeJS.ErrnoException).code;
+      const isTimeout = code === "ETIMEDOUT";
+      return {
+        passed: false,
+        stdout,
+        stderr: `${stderr}\n${res.error.message}`.trim(),
+        exitCode: res.status ?? 1,
+        rejectedReason: isTimeout ? "timeout" : "spawn_error",
+        spawnError: isTimeout ? undefined : res.error.message,
+      };
+    }
     const combinedOut = `${stdout}\n${stderr}`;
     if (res.status !== 0) {
       return {
@@ -557,6 +570,128 @@ export async function runRedTeam(
   };
 }
 
+export interface TrivialClosureCandidate {
+  label: string;
+  attack: RedTeamAttackKind;
+  proof: string;
+}
+
+export interface TrivialClosureOutcome {
+  passed: boolean;
+  breachedCandidate?: TrivialClosureCandidate;
+  compileResult?: RedTeamCompileResult;
+  attemptsRun: number;
+  durationSecs: number;
+}
+
+/**
+ * Deterministic Lean 4 + Mathlib trivial-closure candidates tested against
+ * BOTH `statementProp` and `¬ statementProp`. Each candidate packs fast
+ * decision procedures into a single `first | ...` block so CI pays only one
+ * Lean/Mathlib import per polarity instead of 15 separate cold starts.
+ */
+export function buildTrivialClosureCandidates(): TrivialClosureCandidate[] {
+  const tacticBody = [
+    "  first",
+    "  | rfl",
+    "  | trivial",
+    "  | decide",
+    "  | omega",
+    "  | tauto",
+    "  | ring",
+    "  | norm_num",
+    "  | positivity",
+    "  | linarith",
+    "  | nlinarith",
+    "  | simp",
+    "  | simp_all",
+    "  | aesop",
+  ].join("\n");
+
+  const introTacticBody = [
+    "  intros",
+    "  first",
+    "  | assumption",
+    "  | (exfalso; first | contradiction | omega | linarith | nlinarith | decide | simp_all)",
+    "  | rfl",
+    "  | trivial",
+    "  | decide",
+    "  | omega",
+    "  | tauto",
+    "  | ring",
+    "  | norm_num",
+    "  | positivity",
+    "  | linarith",
+    "  | nlinarith",
+    "  | simp_all",
+    "  | aesop",
+  ].join("\n");
+
+  return [
+    {
+      label: "prove-direct",
+      attack: "prove",
+      proof: `import Mathlib\ntheorem proof : statementProp := by\n${tacticBody}\n`,
+    },
+    {
+      label: "prove-intros-vacuity",
+      attack: "cheat",
+      proof: `import Mathlib\ntheorem proof : statementProp := by\n${introTacticBody}\n`,
+    },
+    {
+      label: "disprove-direct",
+      attack: "disprove",
+      proof: `import Mathlib\ntheorem disproof : ¬ statementProp := by\n${tacticBody}\n`,
+    },
+    {
+      label: "disprove-intros",
+      attack: "disprove",
+      proof: `import Mathlib\ntheorem disproof : ¬ statementProp := by\n${introTacticBody}\n`,
+    },
+  ];
+}
+
+export function runTrivialClosureAttack(
+  statementSource: string,
+  swarmProofsRoot: string = SWARM_PROOFS_ROOT,
+  perAttemptTimeoutMs = 90_000
+): TrivialClosureOutcome {
+  const started = Date.now();
+  const candidates = buildTrivialClosureCandidates();
+  let attemptsRun = 0;
+
+  for (const candidate of candidates) {
+    attemptsRun += 1;
+    const res = compileRedTeamCandidate(
+      statementSource,
+      candidate.proof,
+      candidate.attack,
+      swarmProofsRoot,
+      perAttemptTimeoutMs
+    );
+    if (res.spawnError) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Failed to run Lean ('lake env lean') for candidate '${candidate.label}': ${res.spawnError}`
+      );
+    }
+    if (res.passed) {
+      return {
+        passed: false,
+        breachedCandidate: candidate,
+        compileResult: res,
+        attemptsRun,
+        durationSecs: Math.max(1, Math.round((Date.now() - started) / 1000)),
+      };
+    }
+  }
+
+  return {
+    passed: true,
+    attemptsRun,
+    durationSecs: Math.max(1, Math.round((Date.now() - started) / 1000)),
+  };
+}
+
 function getArg(prefix: string): string | undefined {
   return process.argv
     .find((a) => a.startsWith(prefix))
@@ -567,6 +702,7 @@ function getArg(prefix: string): string | undefined {
 async function main(): Promise<void> {
   const taskSlug = getArg("--task=");
   const stmtFile = getArg("--statement-file=");
+  const trivialClosureOnly = process.argv.includes("--trivial-closure-only");
   const recordAntigravity = process.argv.includes("--record-antigravity-audit");
   const writeAttestation =
     process.argv.includes("--write-attestation") || recordAntigravity;
@@ -584,6 +720,22 @@ async function main(): Promise<void> {
     throw new Error(`Statement file not found: ${statementPath}`);
   }
   const slug = taskSlug ?? path.basename(statementPath).replace(/\.lean$/, "");
+
+  if (trivialClosureOnly) {
+    const statementSource = fs.readFileSync(statementPath, "utf8");
+    const outcome = runTrivialClosureAttack(statementSource);
+    if (!outcome.passed) {
+      console.error(
+        `[TRIVIAL-CLOSURE BREACH] '${slug}' was trivially closed by '${outcome.breachedCandidate?.label}' (${outcome.breachedCandidate?.attack}) in ${outcome.durationSecs}s!\n` +
+          `Refusing to allow Mainnet policy signing for a trivially provable/disprovable/vacuous statement.`
+      );
+      process.exit(2);
+    }
+    console.log(
+      `[TRIVIAL-CLOSURE PASS] '${slug}' resisted all ${outcome.attemptsRun} deterministic Lean/Mathlib trivial-closure attacks (prove + cheat + disprove) in ${outcome.durationSecs}s.`
+    );
+    return;
+  }
 
   if (recordAntigravity) {
     const statementSource = fs.readFileSync(statementPath, "utf8");

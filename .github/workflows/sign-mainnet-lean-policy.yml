@@ -84,6 +84,35 @@ jobs:
           set -euo pipefail
           npx tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${SLUG}"
 
+      - name: Run deterministic Lean 4 trivial-closure attack (prove + cheat + disprove)
+        env:
+          SLUG: ${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          STATUS="$(jq -r --arg s "${SLUG}" '.entries[$s].status // ""' tests/fixtures/lean/catalog/mainnet-policy.json)"
+          if [ "${STATUS}" = "verified-frontier-benchmark" ]; then
+            echo "Skipping trivial-closure attack for capped verified-frontier-benchmark '${SLUG}'."
+            exit 0
+          fi
+          npx tsx scripts/e2e/redteam-lean-statement.ts --task="${SLUG}" --trivial-closure-only
+
+      - name: Run live cross-model adversarial red-team (xAI Grok, if configured)
+        env:
+          SLUG: ${{ inputs.slug }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          STATUS="$(jq -r --arg s "${SLUG}" '.entries[$s].status // ""' tests/fixtures/lean/catalog/mainnet-policy.json)"
+          if [ "${STATUS}" = "verified-frontier-benchmark" ]; then
+            echo "Skipping live red-team for capped verified-frontier-benchmark '${SLUG}'."
+            exit 0
+          fi
+          if [ -z "${XAI_API_KEY}" ]; then
+            echo "XAI_API_KEY secret not set in corsur/swarm-tips; relying on committed dual-family red-team attestations enforced by sign-mainnet-policy.ts."
+            exit 0
+          fi
+          npx tsx scripts/e2e/redteam-lean-statement.ts --task="${SLUG}" --provider=xai --iterations=3 --attacks=cheat,disprove,prove
+
       - name: Mint Ed25519 signed Mainnet policy attestation
         env:
           SLUG: ${{ inputs.slug }}

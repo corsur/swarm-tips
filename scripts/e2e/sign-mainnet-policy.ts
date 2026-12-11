@@ -47,6 +47,8 @@ import {
   verifySignedPolicyAttestation,
 } from "./lean-policy-attestation";
 
+export const REQUIRED_DISTINCT_REDTEAM_PROVIDERS = 2;
+
 export function selectLatestValidRedteamAttestation(
   pol: MainnetPolicyEntry,
   statementSha256: string,
@@ -82,6 +84,19 @@ export function selectLatestValidRedteamAttestation(
       `[SIGNER GUARD] No valid web-literature-checked red-team attestation found for sha256=${statementSha256}`
     );
   }
+
+  // Require independent dual-family adversarial review (>= 2 distinct providers)
+  // for all open-problem and novel-unpublished Mainnet bounties so no single
+  // model family can rubber-stamp its own statement before SOL is escrowed.
+  if (pol.status !== "verified-frontier-benchmark") {
+    const distinctProviders = new Set(valid.map((att) => att.provider));
+    if (distinctProviders.size < REQUIRED_DISTINCT_REDTEAM_PROVIDERS) {
+      throw new Error(
+        `[SIGNER GUARD] Dual-family adversarial review required for '${pol.status}' (sha256=${statementSha256}): found ${distinctProviders.size} distinct provider(s) [${[...distinctProviders].join(", ")}], need >= ${REQUIRED_DISTINCT_REDTEAM_PROVIDERS} (e.g. antigravity + xai)`
+      );
+    }
+  }
+
   valid.sort((a, b) => Date.parse(b.tested_at) - Date.parse(a.tested_at));
   return valid[0];
 }

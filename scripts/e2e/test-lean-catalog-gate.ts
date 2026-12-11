@@ -56,6 +56,7 @@ import {
   verifyStatementElaborates,
 } from "./seed-lean-catalog";
 import {
+  buildTrivialClosureCandidates,
   checkAxiomOutputIsStandard,
   compileRedTeamCandidate,
   extractLeanCodeBlock,
@@ -1396,7 +1397,83 @@ async function runUnitTests(): Promise<void> {
     const realPolicy = loadMainnetPolicy();
     const fixedNow = new Date("2026-12-01T12:00:00Z");
 
-    // Unsigned entry rejected when requireSignedAttestation=true
+    // Single-provider attestation rejected by dual-family signer guardrail
+    const singleProviderPolicy: MainnetPolicyManifest = {
+      ...realPolicy,
+      entries: {
+        ...realPolicy.entries,
+        [pnpSignEntry.name]: {
+          ...realPolicy.entries[pnpSignEntry.name],
+          literature_checked: "2026-12-01",
+          redteam: [
+            {
+              passed: true,
+              statement_sha256: sha256Hex(pnpSignEntry.statement),
+              provider: "antigravity",
+              model: "antigravity-lean-redteam",
+              iterations: 10,
+              duration_secs: 240,
+              tested_at: "2026-12-01T09:00:00Z",
+              attacks: ["cheat", "disprove", "prove"],
+              web_literature_checked: true,
+            },
+          ],
+          signed_attestation: undefined,
+        },
+      },
+    };
+    assert.throws(
+      () =>
+        signMainnetPolicyEntry(pnpSignEntry, singleProviderPolicy, testSeedHex, {
+          now: fixedNow,
+          ttlDays: 30,
+          pinnedSignerPubkey: testPubkey,
+        }),
+      /\[SIGNER GUARD\].*Dual-family adversarial review required/
+    );
+
+    // Duplicate same-provider attestations also rejected
+    const dupProviderPolicy: MainnetPolicyManifest = {
+      ...singleProviderPolicy,
+      entries: {
+        ...singleProviderPolicy.entries,
+        [pnpSignEntry.name]: {
+          ...singleProviderPolicy.entries[pnpSignEntry.name],
+          redteam: [
+            ...(singleProviderPolicy.entries[pnpSignEntry.name].redteam as any[]),
+            {
+              passed: true,
+              statement_sha256: sha256Hex(pnpSignEntry.statement),
+              provider: "antigravity",
+              model: "antigravity-lean-redteam-2",
+              iterations: 12,
+              duration_secs: 260,
+              tested_at: "2026-12-01T09:30:00Z",
+              attacks: ["cheat", "disprove", "prove"],
+              web_literature_checked: true,
+            },
+          ],
+        },
+      },
+    };
+    assert.throws(
+      () =>
+        signMainnetPolicyEntry(pnpSignEntry, dupProviderPolicy, testSeedHex, {
+          now: fixedNow,
+          ttlDays: 30,
+          pinnedSignerPubkey: testPubkey,
+        }),
+      /\[SIGNER GUARD\].*Dual-family adversarial review required/
+    );
+
+    // Trivial-closure attack candidates cover prove, cheat (vacuity), and disprove
+    const trivialCandidates = buildTrivialClosureCandidates();
+    assert.equal(trivialCandidates.length, 4);
+    assert.ok(trivialCandidates.some((c) => c.attack === "prove" && c.proof.includes("theorem proof")));
+    assert.ok(trivialCandidates.some((c) => c.attack === "cheat" && c.proof.includes("exfalso")));
+    assert.ok(trivialCandidates.some((c) => c.attack === "disprove" && c.proof.includes("theorem disproof")));
+
+    // Unsigned dual-family entry rejected when requireSignedAttestation=true
     const unsignedPolicy: MainnetPolicyManifest = {
       ...realPolicy,
       entries: {
@@ -1413,6 +1490,17 @@ async function runUnitTests(): Promise<void> {
               iterations: 10,
               duration_secs: 240,
               tested_at: "2026-12-01T09:00:00Z",
+              attacks: ["cheat", "disprove", "prove"],
+              web_literature_checked: true,
+            },
+            {
+              passed: true,
+              statement_sha256: sha256Hex(pnpSignEntry.statement),
+              provider: "xai",
+              model: "grok-4",
+              iterations: 5,
+              duration_secs: 180,
+              tested_at: "2026-12-01T10:00:00Z",
               attacks: ["cheat", "disprove", "prove"],
               web_literature_checked: true,
             },
