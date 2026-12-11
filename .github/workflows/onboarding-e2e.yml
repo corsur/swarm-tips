@@ -35,31 +35,34 @@ jobs:
       contents: read
       id-token: write # Workload Identity for the premium-RPC secret read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Authenticate to GCP
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
       - name: Install Solana CLI
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          curl -sSfL https://release.anza.xyz/v4.3.0/install -o /tmp/anza-install.sh
+          echo "de7be8bb4fdf52751680c967d05bac435affadbdbfb0efd0d6e33c365bd84fff  /tmp/anza-install.sh" | sha256sum -c -
+          sh /tmp/anza-install.sh
+          rm -f /tmp/anza-install.sh
           echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 
       - name: Install Anchor CLI
         run: cargo install --git https://github.com/coral-xyz/anchor --tag v0.32.1 anchor-cli --locked
 
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: lts/*
           cache: "pnpm"
@@ -93,7 +96,7 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$DEVNET_RPC"
-          DEVNET_RPC="$DEVNET_RPC" npx tsx scripts/e2e/zero-funds-onboarding-devnet.ts
+          DEVNET_RPC="$DEVNET_RPC" npx --yes tsx@4.23.15 scripts/e2e/zero-funds-onboarding-devnet.ts
         env:
           GCP_PROJECT_ID: coordination-game-prod
 
