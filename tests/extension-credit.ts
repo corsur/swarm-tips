@@ -252,7 +252,7 @@ describe("extension-credit", () => {
     );
   });
 
-  it("mark_default caps the backer at the outstanding principal; the excess goes to the recipient", async () => {
+  it("SOL-02: mark_default is rejected when vault balance covers outstanding principal; route_and_recoup pays backer + excess to recipient", async () => {
     const recipient = Keypair.generate();
     const extension = await vouchFor(recipient.publicKey);
     const [advance] = advancePda(
@@ -279,10 +279,36 @@ describe("extension-credit", () => {
     const toRecipient = available - toBacker;
     assert.isAbove(toRecipient, 0);
 
+    // Backer cannot emit a spurious AdvanceDefaulted event when vault funds
+    // already cover the entire outstanding principal (SOL-02).
+    try {
+      await program.methods
+        .markDefault()
+        .accountsPartial({
+          advance,
+          backer: backerKp.publicKey,
+          recipient: recipient.publicKey,
+        })
+        .signers([backerKp])
+        .rpc();
+      assert.fail("expected AlreadyFullyRecouped");
+    } catch (e) {
+      if ((e as Error)?.name === "AssertionError") throw e;
+      assert.include(`${e}`, "AlreadyFullyRecouped");
+    }
+
     const backerBefore = await bal(backerKp.publicKey);
     const recipientBefore = await bal(recipient.publicKey);
     await program.methods
-      .markDefault()
+      .routeAndRecoup()
+      .accountsPartial({
+        advance,
+        backer: backerKp.publicKey,
+        recipient: recipient.publicKey,
+      })
+      .rpc();
+    await program.methods
+      .closeAdvance()
       .accountsPartial({
         advance,
         backer: backerKp.publicKey,

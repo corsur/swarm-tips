@@ -653,8 +653,9 @@ describe("shillbot-attested (bankrun)", () => {
           .accountsPartial({
             task: taskPda,
             globalState: globalPda,
-            switchboardFeed: DUMMY_SWITCHBOARD_FEED,
+            switchboardFeed: authority.publicKey,
           })
+          .signers([authority])
           .rpc(),
         /VerificationKindMismatch/
       );

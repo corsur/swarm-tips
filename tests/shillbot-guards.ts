@@ -908,7 +908,7 @@ describe("shillbot-guards (bankrun, discrete)", () => {
       await handle.runtime.warpTo(sub.submittedAt.toNumber() + 65);
 
       const hash = Array.from({ length: 32 }, (_, i) => i + 1);
-      // (g1) Legacy non-signer Switchboard feed rejected.
+      // (g1) Legacy non-signer Switchboard feed rejected at Signer<'info> / tx signature layer (P1-08).
       await expectErr(
         ctx.rt.program.methods
           .verifyTask(new BN(MAX_SCORE), hash as never)
@@ -918,10 +918,10 @@ describe("shillbot-guards (bankrun, discrete)", () => {
             switchboardFeed: DUMMY_SWITCHBOARD_FEED,
           })
           .rpc(),
-        /OracleAuthorityMismatch/
+        /Signature verification failed|AccountNotSigner|3010|0xbc2|OracleAuthorityMismatch/
       );
 
-      // (g2) Authorized oracle pubkey passed WITHOUT signing (payer = client) rejected!
+      // (g2) Authorized oracle pubkey passed WITHOUT signing (payer = client) rejected by Anchor Signer<'info> (P1-08)!
       const unsignedOracleIx = await ctx.rt.program.methods
         .verifyTask(new BN(MAX_SCORE), hash as never)
         .accountsPartial({
@@ -938,7 +938,7 @@ describe("shillbot-guards (bankrun, discrete)", () => {
       unsignedTx.sign(client);
       await expectErr(
         handle.context.banksClient.processTransaction(unsignedTx),
-        /OracleAuthorityMismatch|6026|0x178a/
+        /AccountNotSigner|3010|0xbc2|OracleAuthorityMismatch|6026|0x178a/
       );
 
       // (g3) Imposter signer rejected.

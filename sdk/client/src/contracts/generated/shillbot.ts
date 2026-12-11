@@ -2168,9 +2168,9 @@ export type Shillbot = {
           "name": "switchboardFeed",
           "docs": [
             "Required oracle signer (`GlobalState.oracle_authority` or `GlobalState.authority`).",
-            "Field name retained as `switchboard_feed` for Anchor IDL backwards compatibility.",
-            "or `global_state.authority`."
-          ]
+            "Field name retained as `switchboard_feed` for Anchor IDL backwards compatibility."
+          ],
+          "signer": true
         }
       ],
       "args": [
