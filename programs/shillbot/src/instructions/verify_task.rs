@@ -26,7 +26,7 @@ pub fn verify_task(
     let global = &ctx.accounts.global_state;
     // Checks + reopen/payout/state plan via `shillbot-core`.
     let oracle_authorized_and_signed =
-        is_authorized_oracle_account(global, &ctx.accounts.switchboard_feed)
+        is_authorized_oracle_pubkey(global, &ctx.accounts.switchboard_feed.key())
             && ctx.accounts.switchboard_feed.is_signer;
     let plan = shillbot_core::plan_verify_oracle(
         task.to_core_state(),
@@ -167,13 +167,6 @@ pub(crate) fn commit_verify_plan(
     Ok(())
 }
 
-/// True when the oracle slot carries `GlobalState.oracle_authority` or
-/// `GlobalState.authority` (first-party co-signed verification replacing the
-/// deprecated Switchboard pull feed).
-fn is_authorized_oracle_account(global: &GlobalState, account: &AccountInfo) -> bool {
-    is_authorized_oracle_pubkey(global, &account.key())
-}
-
 fn is_authorized_oracle_pubkey(global: &GlobalState, key: &Pubkey) -> bool {
     *key != Pubkey::default() && (*key == global.oracle_authority || *key == global.authority)
 }
@@ -212,9 +205,7 @@ pub struct VerifyTask<'info> {
     pub global_state: Account<'info, GlobalState>,
     /// Required oracle signer (`GlobalState.oracle_authority` or `GlobalState.authority`).
     /// Field name retained as `switchboard_feed` for Anchor IDL backwards compatibility.
-    /// CHECK: Validated as an active signer matching `global_state.oracle_authority`
-    /// or `global_state.authority`.
-    pub switchboard_feed: AccountInfo<'info>,
+    pub switchboard_feed: Signer<'info>,
 }
 
 #[cfg(test)]

@@ -242,7 +242,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: mainnet
     concurrency:
-      group: evm-deploy-${{ inputs.network }}
+      group: evm-signer-${{ inputs.network }}
       cancel-in-progress: false
     defaults:
       run:
@@ -271,17 +271,19 @@ jobs:
           case "$INPUT_NETWORK" in
             base)
               echo "CAIP2=eip155:8453" >> "$GITHUB_ENV"
+              echo "EXPECTED_CHAIN_ID=8453" >> "$GITHUB_ENV"
               echo "IS_MAINNET=true" >> "$GITHUB_ENV"
               echo "XCHAIN_STAKE_WEI=2700000000000000" >> "$GITHUB_ENV"                 # 0.0005 ETH (low launch stake)
               echo "XCHAIN_MAX_TRANCHE_WEI=5400000000000000" >> "$GITHUB_ENV"          # 0.001 ETH (2× stake)
-              echo "XCHAIN_DAILY_TRANCHE_CAP_WEI=54000000000000000" >> "$GITHUB_ENV"   # 0.01 ETH (~10 matches/day)
+              echo "XCHAIN_DAILY_TRANCHE_CAP_WEI=5400000000000000" >> "$GITHUB_ENV"   # 0.01 ETH (~10 matches/day)
               ;;
             ethereum)
               echo "CAIP2=eip155:1" >> "$GITHUB_ENV"
+              echo "EXPECTED_CHAIN_ID=1" >> "$GITHUB_ENV"
               echo "IS_MAINNET=true" >> "$GITHUB_ENV"
               echo "XCHAIN_STAKE_WEI=2700000000000000" >> "$GITHUB_ENV"                 # 0.0025 ETH (~$4 anchor == 0.05 SOL)
               echo "XCHAIN_MAX_TRANCHE_WEI=5400000000000000" >> "$GITHUB_ENV"           # 0.005 ETH (2× stake)
-              echo "XCHAIN_DAILY_TRANCHE_CAP_WEI=54000000000000000" >> "$GITHUB_ENV"    # 0.05 ETH (~10 matches/day)
+              echo "XCHAIN_DAILY_TRANCHE_CAP_WEI=5400000000000000" >> "$GITHUB_ENV"    # 0.05 ETH (~10 matches/day)
               ;;
             *)
               echo "::error::unexpected mainnet '$INPUT_NETWORK' (expected base | ethereum)"
@@ -289,7 +291,7 @@ jobs:
               ;;
           esac
 
-      - name: Validate mainnet deployer key and select RPC target
+      - name: Validate mainnet deployer key, RPC target, and chain ID
         # Mainnet job strictly uses EVM_MAINNET_DEPLOYER and never touches EVM_TESTNET_DEPLOYER.
         # Fail loudly if EVM_MAINNET_DEPLOYER is unset; keep DEPLOYER_PK step-scoped (never GITHUB_ENV).
         env:
@@ -304,7 +306,13 @@ jobs:
           if [ -n "$EVM_MAINNET_RPC_URL" ]; then
             echo "::add-mask::$EVM_MAINNET_RPC_URL"
           fi
-          echo "RPC_TARGET=${EVM_MAINNET_RPC_URL:-$INPUT_NETWORK}" >> "$GITHUB_ENV"
+          RPC_TARGET="${EVM_MAINNET_RPC_URL:-$INPUT_NETWORK}"
+          GOT_CHAIN_ID="$(cast chain-id --rpc-url "$RPC_TARGET")"
+          if [ "$GOT_CHAIN_ID" != "$EXPECTED_CHAIN_ID" ]; then
+            echo "::error::RPC_TARGET chain-id ($GOT_CHAIN_ID) != expected $EXPECTED_CHAIN_ID for $INPUT_NETWORK"
+            exit 1
+          fi
+          echo "RPC_TARGET=$RPC_TARGET" >> "$GITHUB_ENV"
 
       - name: Derive chain tag
         # chainTag = keccak256(CAIP-2 string bytes) — byte-identical to the registry's

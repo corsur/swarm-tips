@@ -960,6 +960,10 @@ fn apply_settlement_transfers<'info>(
     // finalized (P2-03, matching same-chain utils.rs & resolve_timeout.rs so
     // post-finalization settles cannot inflate eligibility or strand lamports).
     if !tournament.finalized {
+        tournament.game_count = tournament
+            .game_count
+            .checked_add(1)
+            .ok_or(CoordinationError::ArithmeticOverflow)?;
         player_profile.update_after_game(plan.local_player_won, xmatch.tournament_id)?;
     }
 
@@ -1164,10 +1168,19 @@ pub struct SettleXMatch<'info> {
 
 /// Terminal match whose stake/tranche have been distributed: reclaim rent.
 /// Permissionless; rent returns to the recorded player.
+///
+/// `P1-06` (`SOL-01`): Gated on `now >= match_deadline` so a settled/refunded
+/// `match_id` PDA cannot be closed and re-created before its signed quote/cert
+/// deadline expires.
 pub fn close_xmatch(ctx: Context<CloseXMatch>) -> Result<()> {
     require!(
         xchain_core::can_close_xmatch(ctx.accounts.xmatch.status.to_core()),
         CoordinationError::XInvalidStatus
+    );
+    let now = Clock::get()?.unix_timestamp;
+    require!(
+        now >= ctx.accounts.xmatch.match_deadline,
+        CoordinationError::XDeadlineNotReached
     );
     Ok(())
 }

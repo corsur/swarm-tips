@@ -84,14 +84,14 @@ jobs:
           # whose upgrade failed is retried by the next green commit.
           BASE="$(bash scripts/deploy-base-sha.sh auto-upgrade-evm-testnet.yml HEAD^ workflow_run)"
           if git diff --name-only "$BASE" HEAD \
-             | grep -Eq '^evm/(src/CoordinationGameV4\.sol|src/base/|src/CertLib\.sol|src/SeasonPot\.sol|script/UpgradeCoordinationGameV4\.s\.sol)'; then
+             | grep -Eq '^evm/(src/CoordinationGameV4\.sol|src/base/|src/CertLib\.sol|src/VerifyLib\.sol|src/SeasonPot\.sol|script/UpgradeCoordinationGameV4\.s\.sol)'; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "no CoordinationGameV4 source change — skipping upgrade"
           fi
           if git diff --name-only "$BASE" HEAD \
-             | grep -Eq '^evm/(src/CrossChainGame\.sol|src/base/|src/CertLib\.sol|script/UpgradeCrossChainGame\.s\.sol)'; then
+             | grep -Eq '^evm/(src/CrossChainGame\.sol|src/base/|src/CertLib\.sol|src/VerifyLib\.sol|script/UpgradeCrossChainGame\.s\.sol)'; then
             echo "xchain_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "xchain_changed=false" >> "$GITHUB_OUTPUT"
@@ -110,15 +110,13 @@ jobs:
       # Mainnet secrets are NOT passed to the testnet leg.
 
   upgrade-mainnet:
-    # Base Sepolia succeeded on the same commit -> upgrade the mainnet proxies,
-    # Base first, then Ethereum (max-parallel 1, fail-fast).
+    # P1-39 (EVM-02): Mainnet UUPS upgrades MUST be explicitly triggered via
+    # manual `workflow_dispatch` (with `mainnet` environment reviewers / Safe
+    # governance), NEVER automatically on `workflow_run` push to `main`.
     needs: [guard, upgrade]
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        github.event.workflow_run.head_branch == 'main')) &&
+      github.event_name == 'workflow_dispatch' &&
       needs.guard.outputs.changed == 'true' &&
       needs.upgrade.result == 'success'
     runs-on: ubuntu-latest
@@ -127,7 +125,7 @@ jobs:
       contents: read
       id-token: write # Workload Identity Federation for the RPC secret read
     concurrency:
-      group: evm-mainnet-upgrade-${{ matrix.network }}
+      group: evm-signer-${{ matrix.network }}
       cancel-in-progress: false
     strategy:
       max-parallel: 1
@@ -180,11 +178,11 @@ jobs:
 
       - name: Pre-flight (proxy, owner, snapshot)
         env:
-          # Shared deployer key (`EVM_MAINNET_DEPLOYER` if set, otherwise `EVM_TESTNET_DEPLOYER`).
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          # P1-39: Strictly require EVM_MAINNET_DEPLOYER (never fall back to EVM_TESTNET_DEPLOYER).
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: |
           set -euo pipefail
-          test -n "$DEPLOYER_PK" || { echo "::error::EVM_MAINNET_DEPLOYER (or EVM_TESTNET_DEPLOYER) secret is required for mainnet upgrade"; exit 1; }
+          test -n "$DEPLOYER_PK" || { echo "::error::EVM_MAINNET_DEPLOYER secret is required for mainnet upgrade"; exit 1; }
           test -n "$V4_PROXY" || { echo "::error::${{ matrix.proxy_var }} repo variable is unset"; exit 1; }
           test "$(cast codesize "$V4_PROXY" --rpc-url "$RPC")" -gt 0 || { echo "::error::no code at $V4_PROXY"; exit 1; }
           DEPLOYER="$(cast wallet address --private-key "$DEPLOYER_PK")"
@@ -197,12 +195,12 @@ jobs:
 
       - name: Simulate upgrade against live state (no broadcast)
         env:
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: forge script script/UpgradeCoordinationGameV4.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK"
 
       - name: Broadcast upgrade
         env:
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: forge script script/UpgradeCoordinationGameV4.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK" --broadcast --slow
 
       - name: Verify implementation moved and state is intact
@@ -229,13 +227,11 @@ jobs:
       EVM_TESTNET_DEPLOYER: ${{ secrets.EVM_TESTNET_DEPLOYER }}
 
   upgrade-xchain-mainnet:
+    # P1-39 (EVM-02): Manual workflow_dispatch only — never auto-upgrade Mainnet on push.
     needs: [guard, upgrade-xchain]
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        github.event.workflow_run.head_branch == 'main')) &&
+      github.event_name == 'workflow_dispatch' &&
       needs.guard.outputs.xchain_changed == 'true' &&
       needs.upgrade-xchain.result == 'success'
     runs-on: ubuntu-latest
@@ -244,7 +240,7 @@ jobs:
       contents: read
       id-token: write
     concurrency:
-      group: evm-mainnet-upgrade-${{ matrix.network }}
+      group: evm-signer-${{ matrix.network }}
       cancel-in-progress: false
     strategy:
       max-parallel: 1
@@ -297,11 +293,11 @@ jobs:
 
       - name: Pre-flight (proxy, owner, snapshot)
         env:
-          # Shared deployer key (`EVM_MAINNET_DEPLOYER` if set, otherwise `EVM_TESTNET_DEPLOYER`).
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          # P1-39: Strictly require EVM_MAINNET_DEPLOYER (never fall back to EVM_TESTNET_DEPLOYER).
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: |
           set -euo pipefail
-          test -n "$DEPLOYER_PK" || { echo "::error::EVM_MAINNET_DEPLOYER (or EVM_TESTNET_DEPLOYER) secret is required for mainnet upgrade"; exit 1; }
+          test -n "$DEPLOYER_PK" || { echo "::error::EVM_MAINNET_DEPLOYER secret is required for mainnet upgrade"; exit 1; }
           test -n "$XCHAIN_PROXY" || { echo "::error::${{ matrix.proxy_var }} repo variable is unset"; exit 1; }
           test "$(cast codesize "$XCHAIN_PROXY" --rpc-url "$RPC")" -gt 0 || { echo "::error::no code at $XCHAIN_PROXY"; exit 1; }
           DEPLOYER="$(cast wallet address --private-key "$DEPLOYER_PK")"
@@ -314,12 +310,12 @@ jobs:
 
       - name: Simulate upgrade against live state (no broadcast)
         env:
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: forge script script/UpgradeCrossChainGame.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK"
 
       - name: Broadcast upgrade
         env:
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: forge script script/UpgradeCrossChainGame.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK" --broadcast --slow
 
       - name: Verify implementation moved and state is intact
