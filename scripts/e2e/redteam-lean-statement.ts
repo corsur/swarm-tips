@@ -592,6 +592,7 @@ export interface TrivialClosureOutcome {
  */
 export function buildTrivialClosureCandidates(): TrivialClosureCandidate[] {
   const tacticBody = [
+    "  try unfold statementProp",
     "  first",
     "  | rfl",
     "  | trivial",
@@ -609,10 +610,11 @@ export function buildTrivialClosureCandidates(): TrivialClosureCandidate[] {
   ].join("\n");
 
   const introTacticBody = [
+    "  try unfold statementProp",
     "  intros",
     "  first",
     "  | assumption",
-    "  | (exfalso; first | contradiction | omega | linarith | nlinarith | decide | simp_all)",
+    "  | (exfalso; first | contradiction | omega | norm_num | linarith | nlinarith | decide | simp_all)",
     "  | rfl",
     "  | trivial",
     "  | decide",
@@ -621,6 +623,23 @@ export function buildTrivialClosureCandidates(): TrivialClosureCandidate[] {
     "  | ring",
     "  | norm_num",
     "  | positivity",
+    "  | linarith",
+    "  | nlinarith",
+    "  | simp_all",
+    "  | aesop",
+  ].join("\n");
+
+  const disproveIntroBody = [
+    "  try unfold statementProp",
+    "  try push_neg",
+    "  intros",
+    "  first",
+    "  | assumption",
+    "  | (exfalso; first | contradiction | omega | norm_num | linarith | nlinarith | decide | simp_all)",
+    "  | decide",
+    "  | omega",
+    "  | norm_num",
+    "  | tauto",
     "  | linarith",
     "  | nlinarith",
     "  | simp_all",
@@ -646,7 +665,7 @@ export function buildTrivialClosureCandidates(): TrivialClosureCandidate[] {
     {
       label: "disprove-intros",
       attack: "disprove",
-      proof: `import Mathlib\ntheorem disproof : ¬ statementProp := by\n${introTacticBody}\n`,
+      proof: `import Mathlib\ntheorem disproof : ¬ statementProp := by\n${disproveIntroBody}\n`,
     },
   ];
 }
