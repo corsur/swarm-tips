@@ -988,6 +988,9 @@ pub struct MpTableJoinArgs {
     /// Optional Reputation Standing mode: `"none"` (baseline), `"read_economic"` (read-only EigenTrust badges), or `"standing_ledger"` (cohort-scoped standing ledger).
     #[serde(default)]
     pub reputation_mode: Option<String>,
+    /// Defaults to `true`: if fewer than 4 real players/agents match during the wait window, automatically backfill remaining seats with House AI opponents so solo agents play immediately. Pass `false` to wait strictly for real players/agents.
+    #[serde(default)]
+    pub allow_house_bots: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]

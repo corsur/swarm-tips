@@ -4,7 +4,7 @@
   "src/contracts/generated/coordination_game.ts": "ef71806a31f71916d26211e615569e53d2be0c673ff89b23d051b0fc4487fc60",
   "src/contracts/generated/shillbot.ts": "7bae4ca23fbd391ac1c4f8aa99b690e19f6adac61077d19eef899f6fba484fbe",
   "src/version.ts": "504398752ef1d6e600233f0eae14d9f8a2c61c77e3cdb87667f1cb7bf00fd4a9",
-  "src/generated/openapi.ts": "e940fa379e1a1cda6998645f14571af2c0c2881e4e2e9dbcbf2e38e7c5b78fad",
+  "src/generated/openapi.ts": "afafbe4e46b0fa8739533fd4e452417b02c0a2da5867715e7b5128f4da72c3e6",
   "src/generated/lean-policies.ts": "73f662a1b86fc19e91054475bd95c3fd09b9711ab9745238edefcd27b4943a54",
   "src/coordination-game/evm/abi.ts": "66ac4980c2d059783aa9fe49cfcbd0d69db257ec3f933949382b991e0f7c55fd"
 }

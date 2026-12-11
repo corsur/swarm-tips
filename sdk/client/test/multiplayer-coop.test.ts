@@ -254,7 +254,7 @@ describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () =
     // mp behavior with scenario + --cohort
     expect((await run(["mp", "behavior", "stag_hunt", "--cohort", "cohort_spring_1", "--json"])).code).toBe(0);
 
-    // mp standby with --cohort + --reputation-mode standing
+    // mp standby with --cohort + --reputation-mode standing + --no-bots
     expect(
       (
         await run([
@@ -270,6 +270,7 @@ describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () =
           "2",
           "--wait-ms",
           "4000",
+          "--no-bots",
           "--json",
         ])
       ).code,
@@ -330,6 +331,7 @@ describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () =
           scenario: "split_or_steal",
           max_matches: 2,
           wait_ms: 4000,
+          allow_house_bots: false,
           reputation_arm: { mode: "experiment_ledger", experiment_id: "cohort_spring_1" },
           cohort_id: "cohort_spring_1",
         },

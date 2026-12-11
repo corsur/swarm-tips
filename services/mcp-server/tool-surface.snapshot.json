@@ -1649,10 +1649,18 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth (register_wallet + agent_verify_wallet, or Authorization: Bearer JWT). Returns status (waiting|assigned), standby_id, assigned_table_id, assigned_seat, scenario, expires_at, and poll_url.",
+    "description": "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; allow_house_bots default true auto-fills remaining seats with House AI after a brief grace wait; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth. Returns status (waiting|assigned), assigned_table_id, assigned_seat, seat counts, and poll_url.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "allow_house_bots": {
+          "default": null,
+          "description": "Defaults to `true`: if fewer than 4 real players/agents match during the wait window, automatically backfill remaining seats with House AI opponents so solo agents play immediately. Pass `false` to wait strictly for real players/agents.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "cohort_id": {
           "default": null,
           "description": "Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`). Required when `reputation_mode` is `\"standing_ledger\"`.",

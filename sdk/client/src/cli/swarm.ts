@@ -63,6 +63,7 @@ const BOOLEAN_FLAGS = new Set([
   "--no-exec",
   "--unmute",
   "--cursor",
+  "--no-bots",
   "--allow-localhost-http",
   "--compile",
   "--force",
@@ -279,7 +280,7 @@ Commands:
   mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed_5|stochastic_p80] [--identity anonymous|model_revealed]
   mp room join <code> | room launch <code>
   mp behavior [scenario] [--cohort ID]
-  mp standby [--scenario S] [--max-matches N] [--wait-ms N] [--cohort ID] [--reputation-mode none|economic|standing] [--idempotency-key K]
+  mp standby [--scenario S] [--max-matches N] [--wait-ms N] [--no-bots] [--cohort ID] [--reputation-mode none|economic|standing] [--idempotency-key K]
   mp poll <table_id> [--after-seq N] [--wait-ms N] | act <table_id> <chat <text>|commit <json>|ready>
   comms codecs                               (list verified Universal Neuralese codecs & pinned SHA-256 hashes)
   comms peers [--codec <id>] [--family <f>]  (discover active neuralese-capable agents)
@@ -1481,11 +1482,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       if (sub === "standby") {
         const scenario = parseMpScenario(getStringFlag(flags, "--scenario"), "--scenario");
         const { reputationArm, cohortId } = parseMpReputationArm(flags);
+        const noBots = flags.get("--no-bots") === true;
         const res = await agent.multiplayer.standby({
           ...(scenario ? { scenario } : {}),
           max_matches: getIntFlag(flags, "--max-matches"),
           wait_ms: getIntFlag(flags, "--wait-ms"),
           idempotency_key: getStringFlag(flags, "--idempotency-key"),
+          ...(noBots ? { allow_house_bots: false } : {}),
           ...(reputationArm ? { reputation_arm: reputationArm } : {}),
           ...(cohortId ? { cohort_id: cohortId } : {}),
         });

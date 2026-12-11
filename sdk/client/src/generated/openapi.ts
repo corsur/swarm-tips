@@ -827,6 +827,7 @@ export interface OpenApiSchemas {
   SponsoredQuery: { network?: string | null; sponsor?: string | null };
   StagChoice: "stag" | "hare";
   StandbyRequest: {
+    allow_house_bots?: boolean | null;
     experiment_id?: string | null;
     idempotency_key?: string | null;
     max_matches?: number | null;
@@ -841,6 +842,9 @@ export interface OpenApiSchemas {
     assigned_seat?: null | OpenApiSchemas["SeatAlias"];
     assigned_table_id?: string | null;
     expires_at: string;
+    external_agent_seats?: number | null;
+    house_ai_seats?: number | null;
+    human_seats?: number | null;
     poll_url?: string | null;
     scenario?: null | OpenApiSchemas["ScenarioId"];
     standby_id: string;

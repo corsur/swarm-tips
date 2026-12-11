@@ -29,6 +29,8 @@ pub struct MpTableJoinRequest<'a> {
     pub idempotency_key: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reputation_arm: Option<MpReputationControlArm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_house_bots: Option<bool>,
 }
 
 /// Request body for `POST /v1/multiplayer/table/{table_id}/act`.
@@ -563,6 +565,7 @@ impl GameApiProxy {
             wait_ms: body.wait_ms.map(|w| w.min(MAX_MULTIPLAYER_POLL_WAIT_MS)),
             idempotency_key: body.idempotency_key,
             reputation_arm: normalized_arm,
+            allow_house_bots: body.allow_house_bots,
         };
         let mut req = self
             .http_client
@@ -1303,6 +1306,7 @@ mod tests {
                     wait_ms: Some(99_999),
                     idempotency_key: Some("sb-key-1"),
                     reputation_arm: None,
+                    allow_house_bots: None,
                 },
                 "jwt-sb",
             )
@@ -1321,6 +1325,7 @@ mod tests {
                     wait_ms: None,
                     idempotency_key: None,
                     reputation_arm: None,
+                    allow_house_bots: None,
                 },
                 "jwt-sb",
             )
@@ -1560,6 +1565,7 @@ mod tests {
                     wait_ms: None,
                     idempotency_key: None,
                     reputation_arm: None,
+                    allow_house_bots: None,
                 },
                 "jwt-429",
             )
@@ -1611,6 +1617,7 @@ mod tests {
             ))
             .and(body_partial_json(json!({
                 "scenario": "public_pool",
+                "allow_house_bots": false,
                 "reputation_arm": {
                     "mode": "experiment_ledger",
                     "experiment_id": "cohort_spring_01"
@@ -1659,6 +1666,7 @@ mod tests {
                     reputation_arm: Some(MpReputationControlArm::ExperimentLedger {
                         experiment_id: "cohort_spring_01".into(),
                     }),
+                    allow_house_bots: Some(false),
                 },
                 "jwt-rep",
             )

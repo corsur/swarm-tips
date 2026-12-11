@@ -159,6 +159,7 @@ struct ValidatedTableJoin<'a> {
     wait_ms: Option<u64>,
     idempotency_key: Option<&'a str>,
     reputation_arm: Option<MpReputationControlArm>,
+    allow_house_bots: Option<bool>,
 }
 
 fn validate_table_join(args: &MpTableJoinArgs) -> Result<ValidatedTableJoin<'_>, McpError> {
@@ -184,6 +185,7 @@ fn validate_table_join(args: &MpTableJoinArgs) -> Result<ValidatedTableJoin<'_>,
         wait_ms,
         idempotency_key,
         reputation_arm,
+        allow_house_bots: args.allow_house_bots,
     })
 }
 
@@ -450,7 +452,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "mp_table_join",
-        description = "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth (register_wallet + agent_verify_wallet, or Authorization: Bearer JWT). Returns status (waiting|assigned), standby_id, assigned_table_id, assigned_seat, scenario, expires_at, and poll_url.",
+        description = "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; allow_house_bots default true auto-fills remaining seats with House AI after a brief grace wait; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth. Returns status (waiting|assigned), assigned_table_id, assigned_seat, seat counts, and poll_url.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -475,6 +477,7 @@ impl SwarmTipsMcp {
                     wait_ms: validated.wait_ms,
                     idempotency_key: validated.idempotency_key,
                     reputation_arm: validated.reputation_arm,
+                    allow_house_bots: validated.allow_house_bots,
                 },
                 &jwt,
             )
@@ -486,6 +489,7 @@ impl SwarmTipsMcp {
             scenario = validated.scenario.unwrap_or("any"),
             max_matches = validated.max_matches,
             wait_ms = validated.wait_ms,
+            allow_house_bots = validated.allow_house_bots,
             "joined dilemma table standby pool"
         );
         Ok(text_result(&resp))
@@ -926,6 +930,7 @@ mod tests {
                 idempotency_key: None,
                 cohort_id: None,
                 reputation_mode: None,
+                allow_house_bots: None,
             })
             .expect_err("invalid join scenario must reject");
             assert_eq!(join_err.code, ErrorCode::INVALID_PARAMS);
@@ -945,12 +950,13 @@ mod tests {
                 idempotency_key: None,
                 cohort_id: None,
                 reputation_mode: None,
+                allow_house_bots: None,
             })
             .expect_err("out-of-range max_matches must reject");
             assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         }
 
-        // valid join clamps wait_ms to 15000
+        // valid join clamps wait_ms to 15000 and preserves allow_house_bots
         let join_args = MpTableJoinArgs {
             scenario: Some("public_pool".into()),
             max_matches: Some(5),
@@ -958,6 +964,7 @@ mod tests {
             idempotency_key: Some("sb-1".into()),
             cohort_id: None,
             reputation_mode: None,
+            allow_house_bots: Some(false),
         };
         let ok_join = validate_table_join(&join_args).expect("valid join");
         assert_eq!(ok_join.scenario, Some("public_pool"));
@@ -965,6 +972,7 @@ mod tests {
         assert_eq!(ok_join.wait_ms, Some(15_000));
         assert_eq!(ok_join.idempotency_key, Some("sb-1"));
         assert_eq!(ok_join.reputation_arm, None);
+        assert_eq!(ok_join.allow_house_bots, Some(false));
 
         // reputation_mode + cohort_id mapping & validation
         let standing_args = MpTableJoinArgs {
