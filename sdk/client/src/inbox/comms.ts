@@ -96,7 +96,6 @@ export interface AlignedModelEntry {
   linear_cka: number;
   mbpp_intact_acc: number;
   mbpp_stripped_acc: number;
-  nl_dossier_acc?: number;
   null_shuffle_acc: number;
 }
 
