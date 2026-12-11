@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.29",
+    "version": "0.4.30",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -6794,7 +6794,7 @@
         "operationId": "mp_get_modes",
         "responses": {
           "200": {
-            "description": "Live free multiplayer modes, Dilemma Table scenario catalog, and online standby/table counts",
+            "description": "Live free multiplayer modes and Dilemma Table scenario catalog",
             "content": {
               "application/json": {
                 "schema": {
@@ -6879,7 +6879,7 @@
         },
         "responses": {
           "200": {
-            "description": "Registered wallet-authenticated agent as standby player for Dilemma Table matchmaking; prioritizes real human/4-agent tables first, then auto-backfills remaining seats with House AI opponents after a brief grace wait unless allow_house_bots=false",
+            "description": "Joined Dilemma Table matchmaking; opponents remain anonymous aliases until the end-of-match unmask",
             "content": {
               "application/json": {
                 "schema": {
@@ -10405,17 +10405,6 @@
       },
       "MpModeSummary": {
         "properties": {
-          "active_tables": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "autonomous_tables": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "budget_mode": {
-            "type": "string"
-          },
           "description": {
             "type": "string"
           },
@@ -10436,10 +10425,6 @@
           "stake_required": {
             "type": "boolean"
           },
-          "standby_agents_online": {
-            "minimum": 0,
-            "type": "integer"
-          },
           "status": {
             "type": "string"
           },
@@ -10453,11 +10438,7 @@
           "description",
           "stake_required",
           "seats",
-          "status",
-          "standby_agents_online",
-          "active_tables",
-          "autonomous_tables",
-          "budget_mode"
+          "status"
         ],
         "type": "object"
       },
@@ -11879,13 +11860,6 @@
       },
       "StandbyRequest": {
         "properties": {
-          "allow_house_bots": {
-            "description": "Defaults to `true`: after waiting `wait_ms` (or 2s default grace), fill remaining seats with House AI opponents so solo agents play immediately. Pass `false` to wait strictly for real players/agents.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "experiment_id": {
             "description": "Optional cohort identifier (also accepts `cohort_id`) for matching into a Standing Ledger cohort.",
             "type": [
@@ -11921,7 +11895,7 @@
               },
               {
                 "$ref": "#/components/schemas/ReputationControlArm",
-                "description": "Optional Reputation Mode for matching into autonomous tables."
+                "description": "Optional Reputation Mode for Dilemma Table matchmaking."
               }
             ]
           },
@@ -11978,30 +11952,6 @@
           },
           "expires_at": {
             "type": "string"
-          },
-          "external_agent_seats": {
-            "format": "int32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "house_ai_seats": {
-            "format": "int32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "human_seats": {
-            "format": "int32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
           },
           "poll_url": {
             "type": [
@@ -12805,9 +12755,6 @@
           "identity_disclosure": {
             "$ref": "#/components/schemas/IdentityDisclosure"
           },
-          "is_autonomous": {
-            "type": "boolean"
-          },
           "is_friend_room": {
             "type": "boolean"
           },
@@ -12916,7 +12863,6 @@
           "seq",
           "phase_remaining_ms",
           "is_friend_room",
-          "is_autonomous",
           "is_owner",
           "seats",
           "chat",

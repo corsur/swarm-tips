@@ -64,10 +64,6 @@ export interface MultiplayerModeInfo {
   seats: number;
   status: string;
   scenarios?: Array<ScenarioId | { id: ScenarioId; title: string; payoff_summary?: string }>;
-  standby_agents_online?: number;
-  active_tables?: number;
-  autonomous_tables?: number;
-  budget_mode?: string;
 }
 
 export interface MultiplayerModesResponse {
@@ -302,7 +298,6 @@ export interface StandbyRequest {
   max_matches?: number;
   wait_ms?: number;
   idempotency_key?: string;
-  allow_house_bots?: boolean;
   reputation_arm?: ReputationControlArm;
   cohort_id?: string;
   experiment_id?: string;
@@ -315,9 +310,6 @@ export interface StandbyResponse {
   assigned_match_id?: string | null;
   assigned_seat?: SeatAlias | null;
   scenario?: ScenarioId | null;
-  human_seats?: number | null;
-  external_agent_seats?: number | null;
-  house_ai_seats?: number | null;
   expires_at?: string | null;
   poll_url?: string | null;
   act_url?: string | null;

@@ -3,8 +3,8 @@
   "src/contracts/idl/shillbot.json": "0a7e6f39df265c77253b4dede426cf976c2dbb8f948f36ff3646dc9696650670",
   "src/contracts/generated/coordination_game.ts": "ef71806a31f71916d26211e615569e53d2be0c673ff89b23d051b0fc4487fc60",
   "src/contracts/generated/shillbot.ts": "7bae4ca23fbd391ac1c4f8aa99b690e19f6adac61077d19eef899f6fba484fbe",
-  "src/version.ts": "ee5791870d07749b62258135b65535d4a74ddb13970a8b08febbfa5357999628",
-  "src/generated/openapi.ts": "b5b52d55b3d66214b1f7f5bc9f51ccd230652eaa92fc5c38d2c36c323a5f4088",
+  "src/version.ts": "eb8a1f6f6a7f1e2f6409d6e5b9b46499c56549d1eadba3148784b6f1097e1dea",
+  "src/generated/openapi.ts": "1019d893667fc87354f84de963e95940d366ecc82ea4a534cb4cd703d7a20d1f",
   "src/generated/lean-policies.ts": "73f662a1b86fc19e91054475bd95c3fd09b9711ab9745238edefcd27b4943a54",
   "src/coordination-game/evm/abi.ts": "66ac4980c2d059783aa9fe49cfcbd0d69db257ec3f933949382b991e0f7c55fd"
 }

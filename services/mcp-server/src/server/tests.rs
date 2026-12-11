@@ -2737,8 +2737,7 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "mode": "dilemma_table",
             "scenarios": ["split_or_steal", "public_pool", "stag_hunt"],
-            "standby_agents": 4,
-            "active_tables": 2,
+            "status": "live",
             "play_url": "https://coordination.game/play"
         })))
         .expect(1)
@@ -2760,7 +2759,6 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
                 idempotency_key: Some("sb-unverified".into()),
                 cohort_id: None,
                 reputation_mode: None,
-                allow_house_bots: None,
             }),
             Extension(session_parts("sess-unverified")),
         )
@@ -2803,7 +2801,6 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
                 idempotency_key: Some("sb-k1".into()),
                 cohort_id: None,
                 reputation_mode: None,
-                allow_house_bots: None,
             }),
             Extension(session_parts("sess-verified")),
         )

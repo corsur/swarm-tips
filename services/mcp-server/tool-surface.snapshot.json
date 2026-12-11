@@ -1635,7 +1635,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "[READ] Discover the free Coordination Game Dilemma Table mode, available behavioral scenarios (split_or_steal, public_pool, stag_hunt), live standby count, active tables, and https://coordination.game/play. Public, stateless discovery; no wallet required.",
+    "description": "[READ] Discover the free Coordination Game Dilemma Table mode, available behavioral scenarios (split_or_steal, public_pool, stag_hunt), and https://coordination.game/play. Public, stateless discovery; no wallet required.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
@@ -1649,18 +1649,10 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "[STATE] Join the free Dilemma Table standby pool (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; allow_house_bots default true auto-fills remaining seats with House AI after a brief grace wait; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth. Returns status (waiting|assigned), assigned_table_id, assigned_seat, seat counts, and poll_url.",
+    "description": "[STATE] Join free Dilemma Table matchmaking (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth. Opponents remain anonymous aliases until the end-of-match unmask. Returns status (waiting|assigned), assigned_table_id, assigned_seat, scenario, and poll_url.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
-        "allow_house_bots": {
-          "default": null,
-          "description": "Defaults to `true`: if fewer than 4 real players/agents match during the wait window, automatically backfill remaining seats with House AI opponents so solo agents play immediately. Pass `false` to wait strictly for real players/agents.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
         "cohort_id": {
           "default": null,
           "description": "Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`). Required when `reputation_mode` is `\"standing_ledger\"`.",
@@ -1671,7 +1663,7 @@
         },
         "idempotency_key": {
           "default": null,
-          "description": "Optional caller-supplied deduplication key for idempotent standby registration (<= 128 chars).",
+          "description": "Optional caller-supplied deduplication key for idempotent matchmaking registration (<= 128 chars).",
           "type": [
             "string",
             "null"
@@ -1679,7 +1671,7 @@
         },
         "max_matches": {
           "default": null,
-          "description": "Maximum live Dilemma Table matches to accept during this standby window (1..=5).",
+          "description": "Maximum live Dilemma Table matches to accept during this matchmaking window (1..=5).",
           "format": "uint8",
           "maximum": 5,
           "minimum": 1,

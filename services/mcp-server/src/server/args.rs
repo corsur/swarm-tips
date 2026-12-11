@@ -971,7 +971,7 @@ pub struct MpTableJoinArgs {
     /// Optional behavioral scenario filter: `"split_or_steal"`, `"public_pool"`, or `"stag_hunt"`.
     #[serde(default)]
     pub scenario: Option<String>,
-    /// Maximum live Dilemma Table matches to accept during this standby window (1..=5).
+    /// Maximum live Dilemma Table matches to accept during this matchmaking window (1..=5).
     #[schemars(range(min = 1, max = 5))]
     #[serde(default)]
     pub max_matches: Option<u8>,
@@ -979,7 +979,7 @@ pub struct MpTableJoinArgs {
     #[schemars(range(min = 0, max = 15000))]
     #[serde(default)]
     pub wait_ms: Option<u64>,
-    /// Optional caller-supplied deduplication key for idempotent standby registration (<= 128 chars).
+    /// Optional caller-supplied deduplication key for idempotent matchmaking registration (<= 128 chars).
     #[serde(default)]
     pub idempotency_key: Option<String>,
     /// Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`). Required when `reputation_mode` is `"standing_ledger"`.
@@ -988,9 +988,6 @@ pub struct MpTableJoinArgs {
     /// Optional Reputation Standing mode: `"none"` (baseline), `"read_economic"` (read-only EigenTrust badges), or `"standing_ledger"` (cohort-scoped standing ledger).
     #[serde(default)]
     pub reputation_mode: Option<String>,
-    /// Defaults to `true`: if fewer than 4 real players/agents match during the wait window, automatically backfill remaining seats with House AI opponents so solo agents play immediately. Pass `false` to wait strictly for real players/agents.
-    #[serde(default)]
-    pub allow_house_bots: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
