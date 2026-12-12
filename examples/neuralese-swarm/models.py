@@ -205,22 +205,45 @@ def ensure_verified_artifact(
             return target
         target.unlink()
 
+    from urllib.parse import urljoin
+
+    def _validate_https_hop(hop_url: str) -> str:
+        p = urlparse(hop_url)
+        if p.scheme != "https" or not p.hostname or p.username or p.password:
+            raise ValueError(f"artifact url must be HTTPS without userinfo: {hop_url!r}")
+        host = p.hostname.lower().rstrip(".")
+        if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+            raise ValueError(f"artifact url points to forbidden local host: {hop_url!r}")
+        return hop_url
+
+    current_url = _validate_https_hop(url)
+
     with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=f".{safe_name}.", delete=False) as tmp:
         tmp_path = Path(tmp.name)
         hasher = hashlib.sha256()
         total = 0
         try:
             with httpx.Client(timeout=300.0, follow_redirects=False) as client:
-                with client.stream("GET", url) as resp:
-                    resp.raise_for_status()
-                    for chunk in resp.iter_bytes(chunk_size=1 << 20):
-                        total += len(chunk)
-                        if total > max_bytes:
-                            raise ValueError(
-                                f"artifact {url} exceeded max_bytes ceiling ({max_bytes})"
-                            )
-                        tmp.write(chunk)
-                        hasher.update(chunk)
+                for _hop in range(6):
+                    with client.stream("GET", current_url) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location")
+                            if not loc:
+                                resp.raise_for_status()
+                            current_url = _validate_https_hop(urljoin(current_url, loc))
+                            continue
+                        resp.raise_for_status()
+                        for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise ValueError(
+                                    f"artifact {url} exceeded max_bytes ceiling ({max_bytes})"
+                                )
+                            tmp.write(chunk)
+                            hasher.update(chunk)
+                        break
+                else:
+                    raise ValueError(f"too many redirects downloading artifact: {url!r}")
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
