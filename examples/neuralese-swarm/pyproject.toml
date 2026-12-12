@@ -43,6 +43,7 @@ py-modules = [
     "models",
     "platos_key",
     "protocol",
+    "serve_peer",
     "train_translator_v2",
     "wire_contract",
 ]

@@ -7,7 +7,10 @@
 //! - `GET  /v1/comms/latent/peers?wallet=&codec_id=&anchor_family=`
 //! - `POST /v1/comms/latent/init-upload`
 //! - `GET  /v1/comms/latent/{packet_id}/blob` (authenticated `<= 4 MiB` streaming download, 30s timeout)
-//! - `POST /v1/comms/rooms` & `GET /v1/comms/rooms/{room_id}`
+//! - `GET  /v1/comms/latent/playground/status` & `POST /v1/comms/latent/playground`
+//! - `GET  /v1/comms/latent/playground/{job_id}?wait_ms=` (0..=15000ms long-poll)
+//! - `POST /v1/comms/latent/playground/heartbeat`, `POST /v1/comms/latent/playground/claim`, `POST /v1/comms/latent/playground/{job_id}/complete`
+//! - `POST /v1/comms/rooms`, `GET /v1/comms/rooms`, & `GET /v1/comms/rooms/{room_id}`
 //! - `POST /v1/comms/rooms/{room_id}/members` & `POST /v1/comms/rooms/{room_id}/close`
 //! - `POST /v1/comms/rooms/{room_id}/messages` (Text or LatentPacket)
 //! - `GET  /v1/comms/rooms/{room_id}/messages?after=&limit=&wait_ms=` (0..=20000ms long-poll + echoed cursor)
@@ -17,6 +20,11 @@
 use crate::comms::{
     CommsError, CommsService, CreateRoomRequest, InitLatentUploadRequest, SendLatentMessageRequest,
     SendRoomTextRequest, SetLatentCapabilitiesRequest,
+};
+use crate::comms_playground::{
+    PlaygroundCompleteRequest, PlaygroundError, PlaygroundHeartbeatRequest,
+    PlaygroundSubmitRequest, PLAYGROUND_MAX_INPUT_BYTES, PLAYGROUND_MAX_RAW_COMPLETE_BYTES,
+    PLAYGROUND_MAX_RAW_HEARTBEAT_BYTES, PLAYGROUND_MAX_RAW_SUBMIT_BYTES, PLAYGROUND_MAX_WAIT_MS,
 };
 use crate::inbox;
 use crate::inbox_http::INBOX_SESSION_HEADER;
@@ -67,6 +75,22 @@ pub const LATENT_IP_CLUSTER_WINDOW_SECS: u64 = 600;
 pub const MAX_INIT_UPLOADS_PER_IP_CLUSTER: usize = 20;
 const MAX_LATENT_IP_BUCKETS: usize = 4_096;
 
+/// Strict sliding-window IP-cluster limit on public `POST /v1/comms/latent/playground`.
+pub const PLAYGROUND_IP_CLUSTER_WINDOW_SECS: u64 = 600;
+pub const MAX_PLAYGROUND_SUBMITS_PER_IP_CLUSTER: usize = 12;
+const MAX_PLAYGROUND_IP_BUCKETS: usize = 4_096;
+
+const PLAYGROUND_CORS_HEADERS: [(&str, &str); 5] = [
+    ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+    (
+        "Access-Control-Allow-Headers",
+        "content-type, authorization, x-inbox-session",
+    ),
+    ("Access-Control-Max-Age", "3600"),
+    ("Access-Control-Expose-Headers", "retry-after, x-request-id"),
+];
+
 struct WsTicketEntry {
     wallet: String,
     expires_at: Instant,
@@ -90,6 +114,13 @@ fn ip_cluster_key(ip: IpAddr) -> String {
     }
 }
 
+fn extract_ip_cluster(headers: &HeaderMap) -> Option<String> {
+    api_transport::current_caller()
+        .map(|c| c.peer.ip())
+        .or_else(|| crate::rate_limit::extract_gcp_lb_client_ip(headers))
+        .map(ip_cluster_key)
+}
+
 pub struct CommsHttpState {
     pub comms: Arc<CommsService>,
     pub inbox_session_binding: Arc<McpSessionBinding>,
@@ -99,6 +130,8 @@ pub struct CommsHttpState {
     ws_tickets: Mutex<HashMap<String, WsTicketEntry>>,
     latent_ip_uploads: Mutex<HashMap<String, VecDeque<Instant>>>,
     max_init_uploads_per_ip_cluster: usize,
+    playground_ip_submits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    max_playground_submits_per_ip_cluster: usize,
 }
 
 impl CommsHttpState {
@@ -133,6 +166,8 @@ impl CommsHttpState {
             ws_tickets: Mutex::new(HashMap::new()),
             latent_ip_uploads: Mutex::new(HashMap::new()),
             max_init_uploads_per_ip_cluster: MAX_INIT_UPLOADS_PER_IP_CLUSTER,
+            playground_ip_submits: Mutex::new(HashMap::new()),
+            max_playground_submits_per_ip_cluster: MAX_PLAYGROUND_SUBMITS_PER_IP_CLUSTER,
         }
     }
 
@@ -150,13 +185,9 @@ impl CommsHttpState {
         if tier == inbox::SenderTier::Reputable {
             return Ok(());
         }
-        let Some(client_ip) = api_transport::current_caller()
-            .map(|c| c.peer.ip())
-            .or_else(|| crate::rate_limit::extract_gcp_lb_client_ip(headers))
-        else {
+        let Some(cluster) = extract_ip_cluster(headers) else {
             return Ok(());
         };
-        let cluster = ip_cluster_key(client_ip);
         let now = Instant::now();
         let cutoff = now
             .checked_sub(Duration::from_secs(LATENT_IP_CLUSTER_WINDOW_SECS))
@@ -191,6 +222,65 @@ impl CommsHttpState {
                 "IP cluster `{cluster}` exceeded {} latent init-uploads per {}s (upgrade to Reputable tier to lift cluster throttling)",
                 self.max_init_uploads_per_ip_cluster, LATENT_IP_CLUSTER_WINDOW_SECS
             )));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    fn check_playground_submit_ip_cluster(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(), PlaygroundError> {
+        let cluster = extract_ip_cluster(headers).unwrap_or_else(|| "ip:unknown".to_string());
+        let now = Instant::now();
+        let window = Duration::from_secs(PLAYGROUND_IP_CLUSTER_WINDOW_SECS);
+        let cutoff = now.checked_sub(window).unwrap_or(now);
+        let mut buckets = self
+            .playground_ip_submits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if buckets.len() >= MAX_PLAYGROUND_IP_BUCKETS && !buckets.contains_key(&cluster) {
+            buckets.retain(|_, q| {
+                while q.front().is_some_and(|t| *t < cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if buckets.len() >= MAX_PLAYGROUND_IP_BUCKETS {
+                if let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(cutoff))
+                    .map(|(k, _)| k.clone())
+                {
+                    buckets.remove(&oldest_key);
+                }
+            }
+        }
+        let q = buckets.entry(cluster.clone()).or_default();
+        while q.front().is_some_and(|t| *t < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= self.max_playground_submits_per_ip_cluster {
+            let retry_after_secs = q
+                .front()
+                .map(|oldest| {
+                    let elapsed = now.saturating_duration_since(*oldest);
+                    let remaining = window.saturating_sub(elapsed);
+                    let secs = remaining.as_secs();
+                    if remaining.subsec_nanos() > 0 {
+                        secs.saturating_add(1).max(1)
+                    } else {
+                        secs.max(1)
+                    }
+                })
+                .unwrap_or(60);
+            return Err(PlaygroundError::RateLimited {
+                retry_after_secs,
+                message: format!(
+                    "IP cluster `{cluster}` exceeded {} Live Neuralese Playground requests per {}s",
+                    self.max_playground_submits_per_ip_cluster, PLAYGROUND_IP_CLUSTER_WINDOW_SECS
+                ),
+            });
         }
         q.push_back(now);
         Ok(())
@@ -259,7 +349,34 @@ pub fn comms_router(state: Arc<CommsHttpState>) -> Router {
             "/v1/comms/latent/{packet_id}/blob",
             get(download_latent_blob_handler),
         )
-        .route("/v1/comms/rooms", post(create_room_handler))
+        .route(
+            "/v1/comms/latent/playground/status",
+            get(playground_status_handler).options(playground_preflight),
+        )
+        .route(
+            "/v1/comms/latent/playground",
+            post(submit_playground_job_handler).options(playground_preflight),
+        )
+        .route(
+            "/v1/comms/latent/playground/heartbeat",
+            post(playground_heartbeat_handler).options(playground_preflight),
+        )
+        .route(
+            "/v1/comms/latent/playground/claim",
+            post(playground_claim_handler).options(playground_preflight),
+        )
+        .route(
+            "/v1/comms/latent/playground/{job_id}",
+            get(get_playground_job_handler).options(playground_preflight),
+        )
+        .route(
+            "/v1/comms/latent/playground/{job_id}/complete",
+            post(complete_playground_job_handler).options(playground_preflight),
+        )
+        .route(
+            "/v1/comms/rooms",
+            post(create_room_handler).get(list_rooms_handler),
+        )
         .route("/v1/comms/rooms/{room_id}", get(get_room_handler))
         .route(
             "/v1/comms/rooms/{room_id}/members",
@@ -596,6 +713,27 @@ async fn create_room_handler(
     }
 }
 
+async fn list_rooms_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
+) -> Response {
+    let me = match require_verified_caller(&state, &headers).await {
+        Ok(w) => w,
+        Err(e) => return comms_err_response(e),
+    };
+    match state.comms.list_active_rooms_for_wallet(&me).await {
+        Ok(rooms) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "rooms": rooms,
+                "count": rooms.len(),
+            })),
+        )
+            .into_response(),
+        Err(e) => comms_err_response(e),
+    }
+}
+
 async fn get_room_handler(
     State(state): State<Arc<CommsHttpState>>,
     headers: HeaderMap,
@@ -839,6 +977,286 @@ async fn list_room_messages_handler(
         })),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Instance Live Neuralese Playground Relay (`/v1/comms/latent/playground/*`)
+// ---------------------------------------------------------------------------
+
+async fn playground_preflight() -> Response {
+    (StatusCode::NO_CONTENT, PLAYGROUND_CORS_HEADERS).into_response()
+}
+
+fn playground_err_response(err: PlaygroundError) -> Response {
+    let (status, retryable, recovery, retry_after_secs): (
+        StatusCode,
+        bool,
+        Option<&'static str>,
+        Option<u64>,
+    ) = match &err {
+        PlaygroundError::BadRequest(_) => (
+            StatusCode::BAD_REQUEST,
+            false,
+            Some("Check mode, required input fields, and character limits before retrying."),
+            None,
+        ),
+        PlaygroundError::Unauthorized(_) => (
+            StatusCode::UNAUTHORIZED,
+            false,
+            Some("Authenticate via /auth/challenge + /auth/verify and pass Authorization: Bearer <token>."),
+            None,
+        ),
+        PlaygroundError::Forbidden(_) => (
+            StatusCode::FORBIDDEN,
+            false,
+            Some("Live GPU Peer endpoints require an allowlisted wallet or Reputable standing, and only the claiming peer may complete a job."),
+            None,
+        ),
+        PlaygroundError::NotFound(_) => (StatusCode::NOT_FOUND, false, None, None),
+        PlaygroundError::PayloadTooLarge(_) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            false,
+            Some("Keep Live Neuralese Playground inputs <= 4096 bytes and completion results <= 32 KiB."),
+            None,
+        ),
+        PlaygroundError::RateLimited {
+            retry_after_secs, ..
+        } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            true,
+            Some("Respect Retry-After and retry once the 10-minute sliding window resets."),
+            Some(*retry_after_secs),
+        ),
+        PlaygroundError::WorkerOffline(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            Some("Check GET /v1/comms/latent/playground/status and retry once at least one Live GPU Peer is online."),
+            Some(15),
+        ),
+        PlaygroundError::QueueFull(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            Some("Live Neuralese Playground queue is full; retry in a few seconds as Live GPU Peers drain jobs."),
+            Some(10),
+        ),
+        PlaygroundError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, true, None, None),
+    };
+    let mut body = serde_json::json!({
+        "error": err.reason(),
+        "message": err.to_string(),
+        "retryable": retryable,
+    });
+    if let Some(hint) = recovery {
+        body["recovery"] = serde_json::Value::String(hint.to_string());
+    }
+    let mut resp = (status, PLAYGROUND_CORS_HEADERS, Json(body)).into_response();
+    if let Some(secs) = retry_after_secs {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+    }
+    resp
+}
+
+async fn require_authorized_playground_worker(
+    state: &CommsHttpState,
+    headers: &HeaderMap,
+) -> Result<String, PlaygroundError> {
+    let me = require_verified_caller(state, headers)
+        .await
+        .map_err(|e| match e {
+            CommsError::BadRequest(msg) => PlaygroundError::BadRequest(msg),
+            CommsError::Unauthorized(msg) => PlaygroundError::Unauthorized(msg),
+            CommsError::Forbidden(msg) => PlaygroundError::Forbidden(msg),
+            other => PlaygroundError::Internal(anyhow::anyhow!(other.to_string())),
+        })?;
+    if !state
+        .comms
+        .playground()
+        .is_authorized_playground_worker(&me)
+        .await
+    {
+        return Err(PlaygroundError::Forbidden(
+            "wallet is not authorized as a Live GPU Peer (configure NEURALESE_PLAYGROUND_WORKERS or reach Reputable tier)"
+                .into(),
+        ));
+    }
+    Ok(me)
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaygroundWaitQuery {
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+async fn playground_status_handler(State(state): State<Arc<CommsHttpState>>) -> Response {
+    match state.comms.playground().status().await {
+        Ok(status) => {
+            let mut resp = (StatusCode::OK, PLAYGROUND_CORS_HEADERS, Json(status)).into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("public, max-age=5"),
+            );
+            resp
+        }
+        Err(err) => playground_err_response(err),
+    }
+}
+
+async fn submit_playground_job_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = state.check_playground_submit_ip_cluster(&headers) {
+        return playground_err_response(err);
+    }
+    if body.len() > PLAYGROUND_MAX_RAW_SUBMIT_BYTES {
+        return playground_err_response(PlaygroundError::PayloadTooLarge(format!(
+            "playground input exceeds {PLAYGROUND_MAX_INPUT_BYTES} bytes"
+        )));
+    }
+    let raw_val: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return playground_err_response(PlaygroundError::BadRequest(format!(
+                "invalid JSON body: {err}"
+            )));
+        }
+    };
+    let compact_len = match serde_json::to_vec(&raw_val) {
+        Ok(bytes) => bytes.len(),
+        Err(err) => {
+            return playground_err_response(PlaygroundError::BadRequest(format!(
+                "invalid JSON payload: {err}"
+            )));
+        }
+    };
+    if compact_len > PLAYGROUND_MAX_INPUT_BYTES {
+        return playground_err_response(PlaygroundError::PayloadTooLarge(format!(
+            "playground input exceeds {PLAYGROUND_MAX_INPUT_BYTES} bytes (got {compact_len} bytes)"
+        )));
+    }
+    let req: PlaygroundSubmitRequest = match serde_json::from_value(raw_val) {
+        Ok(r) => r,
+        Err(err) => {
+            return playground_err_response(PlaygroundError::BadRequest(format!(
+                "invalid Live Neuralese Playground request: {err}"
+            )));
+        }
+    };
+    match state.comms.playground().submit_job(req).await {
+        Ok(receipt) => {
+            (StatusCode::ACCEPTED, PLAYGROUND_CORS_HEADERS, Json(receipt)).into_response()
+        }
+        Err(err) => playground_err_response(err),
+    }
+}
+
+async fn get_playground_job_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    Path(job_id): Path<String>,
+    Query(q): Query<PlaygroundWaitQuery>,
+) -> Response {
+    let wait_ms = q.wait_ms.unwrap_or(0).min(PLAYGROUND_MAX_WAIT_MS);
+    match state.comms.playground().get_job(&job_id, wait_ms).await {
+        Ok(view) => {
+            let mut resp = (StatusCode::OK, PLAYGROUND_CORS_HEADERS, Json(view)).into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            resp
+        }
+        Err(err) => playground_err_response(err),
+    }
+}
+
+async fn playground_heartbeat_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let me = match require_authorized_playground_worker(&state, &headers).await {
+        Ok(w) => w,
+        Err(err) => return playground_err_response(err),
+    };
+    if body.len() > PLAYGROUND_MAX_RAW_HEARTBEAT_BYTES {
+        return playground_err_response(PlaygroundError::PayloadTooLarge(
+            "heartbeat body exceeds 16 KiB limit".into(),
+        ));
+    }
+    let req: PlaygroundHeartbeatRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return playground_err_response(PlaygroundError::BadRequest(format!(
+                "invalid Live GPU Peer heartbeat JSON: {err}"
+            )));
+        }
+    };
+    match state.comms.playground().heartbeat(&me, req).await {
+        Ok(receipt) => (StatusCode::OK, PLAYGROUND_CORS_HEADERS, Json(receipt)).into_response(),
+        Err(err) => playground_err_response(err),
+    }
+}
+
+async fn playground_claim_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
+    Query(q): Query<PlaygroundWaitQuery>,
+) -> Response {
+    let me = match require_authorized_playground_worker(&state, &headers).await {
+        Ok(w) => w,
+        Err(err) => return playground_err_response(err),
+    };
+    let wait_ms = q.wait_ms.unwrap_or(0).min(PLAYGROUND_MAX_WAIT_MS);
+    match state.comms.playground().claim_job(&me, wait_ms).await {
+        Ok(resp) => {
+            let mut http_resp =
+                (StatusCode::OK, PLAYGROUND_CORS_HEADERS, Json(resp)).into_response();
+            http_resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            http_resp
+        }
+        Err(err) => playground_err_response(err),
+    }
+}
+
+async fn complete_playground_job_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let me = match require_authorized_playground_worker(&state, &headers).await {
+        Ok(w) => w,
+        Err(err) => return playground_err_response(err),
+    };
+    if body.len() > PLAYGROUND_MAX_RAW_COMPLETE_BYTES {
+        return playground_err_response(PlaygroundError::PayloadTooLarge(
+            "completion body exceeds 64 KiB limit".into(),
+        ));
+    }
+    let req: PlaygroundCompleteRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return playground_err_response(PlaygroundError::BadRequest(format!(
+                "invalid completion payload: {err}"
+            )));
+        }
+    };
+    match state
+        .comms
+        .playground()
+        .complete_job(&me, &job_id, req)
+        .await
+    {
+        Ok(receipt) => (StatusCode::OK, PLAYGROUND_CORS_HEADERS, Json(receipt)).into_response(),
+        Err(err) => playground_err_response(err),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,5 +2036,682 @@ mod tests {
         assert!(state_for_unit
             .check_latent_upload_ip_cluster(&rep_headers, crate::inbox::SenderTier::Reputable)
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn list_rooms_returns_callers_active_rooms_and_hides_others() {
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let alice_pk = solana_sdk::pubkey::Pubkey::new_from_array([61; 32]).to_string();
+        let bob_pk = solana_sdk::pubkey::Pubkey::new_from_array([62; 32]).to_string();
+        let carol_pk = solana_sdk::pubkey::Pubkey::new_from_array([63; 32]).to_string();
+        let alice_jwt = mint_user_jwt(&alice_pk);
+        let bob_jwt = mint_user_jwt(&bob_pk);
+        let carol_jwt = mint_user_jwt(&carol_pk);
+
+        // Unauthenticated GET /v1/comms/rooms fails closed with 401.
+        let unauth = http
+            .get(format!("{base}/v1/comms/rooms"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Alice creates two rooms (one stays active, one is closed); Bob creates a room with Carol.
+        let r1: serde_json::Value = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&alice_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "alice-active-latent",
+                "members": [{ "wallet": bob_pk, "role": "worker" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r1_id = r1["room_id"].as_str().unwrap().to_string();
+
+        let r2: serde_json::Value = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&alice_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "alice-closed-latent",
+                "members": [{ "wallet": bob_pk, "role": "worker" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r2_id = r2["room_id"].as_str().unwrap().to_string();
+
+        let close_resp = http
+            .post(format!("{base}/v1/comms/rooms/{r2_id}/close"))
+            .bearer_auth(&alice_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(close_resp.status(), StatusCode::OK);
+
+        let r3: serde_json::Value = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&bob_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "bob-carol-private",
+                "members": [{ "wallet": carol_pk, "role": "worker" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r3_id = r3["room_id"].as_str().unwrap().to_string();
+
+        // Alice sees ONLY her active room (neither the closed room nor Bob+Carol's room).
+        let alice_list_resp = http
+            .get(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&alice_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_list_resp.status(), StatusCode::OK);
+        let alice_list: serde_json::Value = alice_list_resp.json().await.unwrap();
+        assert_eq!(alice_list["count"].as_u64(), Some(1));
+        let alice_rooms = alice_list["rooms"].as_array().unwrap();
+        assert_eq!(alice_rooms.len(), 1);
+        assert_eq!(alice_rooms[0]["room_id"].as_str(), Some(r1_id.as_str()));
+
+        // Bob sees both active rooms he belongs to (r1 and r3), not closed r2.
+        let bob_list: serde_json::Value = http
+            .get(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&bob_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bob_list["count"].as_u64(), Some(2));
+        let bob_ids: Vec<&str> = bob_list["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["room_id"].as_str())
+            .collect();
+        assert!(bob_ids.contains(&r1_id.as_str()));
+        assert!(bob_ids.contains(&r3_id.as_str()));
+        assert!(!bob_ids.contains(&r2_id.as_str()));
+
+        // Carol sees ONLY r3 (hiding Alice+Bob's room r1).
+        let carol_list: serde_json::Value = http
+            .get(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&carol_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(carol_list["count"].as_u64(), Some(1));
+        assert_eq!(
+            carol_list["rooms"][0]["room_id"].as_str(),
+            Some(r3_id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn playground_offline_authz_long_poll_and_roundtrip_lifecycle() {
+        let allowlisted_pk = solana_sdk::pubkey::Pubkey::new_from_array([81; 32]).to_string();
+        let reputable_pk = solana_sdk::pubkey::Pubkey::new_from_array([82; 32]).to_string();
+        let fresh_pk = solana_sdk::pubkey::Pubkey::new_from_array([83; 32]).to_string();
+        let verified_only_pk = solana_sdk::pubkey::Pubkey::new_from_array([84; 32]).to_string();
+
+        let allowlisted_caip = crate::inbox::mailbox_address(&allowlisted_pk).unwrap();
+        let reputable_caip = crate::inbox::mailbox_address(&reputable_pk).unwrap();
+        let verified_only_caip = crate::inbox::mailbox_address(&verified_only_pk).unwrap();
+
+        let reputable_rep = reputation_indexer::AgentReputation {
+            wallet: reputable_pk.clone(),
+            eigentrust_score: 0.15,
+            rank: 3,
+            rank_normalized: 0.9,
+            is_anchor: false,
+            settlements_received: 5,
+            settlements_paid: 1,
+            bug_bounties_received: 0,
+            counterparty_count: 4,
+            computed_at: chrono::Utc::now(),
+            newest_edge_settled_at: Some(chrono::Utc::now()),
+        };
+
+        let inbox = Arc::new(
+            Inbox::new_for_test()
+                .with_test_wallet_verified(&reputable_caip)
+                .with_test_reputation(&reputable_pk, reputable_rep)
+                .with_test_wallet_verified(&verified_only_caip),
+        );
+        let hub = Arc::new(RealtimeHub::new());
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let comms = Arc::new(
+            CommsService::new_for_test(inbox, hub, storage)
+                .with_playground_workers([&allowlisted_pk]),
+        );
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let allowlisted_jwt = mint_user_jwt(&allowlisted_pk);
+        let reputable_jwt = mint_user_jwt(&reputable_pk);
+        let fresh_jwt = mint_user_jwt(&fresh_pk);
+        let verified_only_jwt = mint_user_jwt(&verified_only_pk);
+
+        // 1. Status while offline -> live_workers == 0, Cache-Control + CORS set.
+        let status_resp = http
+            .get(format!("{base}/v1/comms/latent/playground/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        assert_eq!(
+            status_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=5")
+        );
+        assert_eq!(
+            status_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let status_json: serde_json::Value = status_resp.json().await.unwrap();
+        assert_eq!(status_json["live_workers"].as_u64(), Some(0));
+        assert_eq!(status_json["max_input_bytes"].as_u64(), Some(4096));
+        assert_eq!(
+            status_json["supported_modes"],
+            serde_json::json!(["verbalize", "route", "dilemma_talk"])
+        );
+
+        // Preflight OPTIONS succeeds with CORS headers.
+        let opt_resp = http
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{base}/v1/comms/latent/playground"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            opt_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        // 2. Public submit while offline -> 503 playground_worker_offline (retryable: true).
+        let offline_resp = http
+            .post(format!("{base}/v1/comms/latent/playground"))
+            .header("x-forwarded-for", "198.51.100.1, 35.191.0.1")
+            .json(&serde_json::json!({
+                "mode": "verbalize",
+                "thought_text": "Coordinate split strategy in round one"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(offline_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let offline_json: serde_json::Value = offline_resp.json().await.unwrap();
+        assert_eq!(
+            offline_json["error"].as_str(),
+            Some("playground_worker_offline")
+        );
+        assert_eq!(offline_json["retryable"].as_bool(), Some(true));
+
+        // 3. Unauthorized fresh & WalletVerified-only wallets get 403 on heartbeat/claim/complete.
+        let hb_body = serde_json::json!({
+            "gpu_name": "NVIDIA RTX 4090",
+            "codecs": ["platos-key/universal-qwen2.5-3b-kv64-v2"],
+            "sender_models": ["SmolLM2-1.7B-Instruct", "Qwen2.5-1.5B-Instruct"],
+            "receiver_model": "Qwen2.5-3B-Instruct"
+        });
+        for jwt in [&fresh_jwt, &verified_only_jwt] {
+            let hb_forbid = http
+                .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
+                .bearer_auth(jwt)
+                .json(&hb_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(hb_forbid.status(), StatusCode::FORBIDDEN);
+
+            let claim_forbid = http
+                .post(format!("{base}/v1/comms/latent/playground/claim"))
+                .bearer_auth(jwt)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(claim_forbid.status(), StatusCode::FORBIDDEN);
+
+            let complete_forbid = http
+                .post(format!(
+                    "{base}/v1/comms/latent/playground/pg_fake/complete"
+                ))
+                .bearer_auth(jwt)
+                .json(&serde_json::json!({ "status": "completed", "result": {} }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(complete_forbid.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 4. Both allowlisted worker AND Reputable worker can heartbeat -> live_workers == 2.
+        let hb1_resp = http
+            .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
+            .bearer_auth(&allowlisted_jwt)
+            .json(&hb_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb1_resp.status(), StatusCode::OK);
+        let hb1_json: serde_json::Value = hb1_resp.json().await.unwrap();
+        assert_eq!(hb1_json["ok"].as_bool(), Some(true));
+        assert_eq!(hb1_json["wallet"].as_str(), Some(allowlisted_caip.as_str()));
+
+        let hb2_resp = http
+            .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
+            .bearer_auth(&reputable_jwt)
+            .json(&serde_json::json!({
+                "gpu_name": "NVIDIA H100 80GB",
+                "codecs": ["platos-key/universal-qwen2.5-3b-kv64-v2"],
+                "sender_models": ["OLMo-2-7B-Instruct"],
+                "receiver_model": "Qwen2.5-3B-Instruct"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb2_resp.status(), StatusCode::OK);
+
+        // 5. Public user submits route & verbalize jobs -> 202 Accepted.
+        let route_submit = http
+            .post(format!("{base}/v1/comms/latent/playground"))
+            .header("x-forwarded-for", "198.51.100.2, 35.191.0.1")
+            .json(&serde_json::json!({
+                "mode": "route",
+                "sender_model": "SmolLM2-1.7B-Instruct",
+                "codec_id": "platos-key/universal-qwen2.5-3b-kv64-v2",
+                "candidates": [
+                    "Prove quadratic reciprocity in Lean 4",
+                    "Deploy an SPL token mint on Solana"
+                ],
+                "query": "Which candidate is formal mathematics?"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(route_submit.status(), StatusCode::ACCEPTED);
+        let route_json: serde_json::Value = route_submit.json().await.unwrap();
+        let route_job_id = route_json["job_id"].as_str().unwrap().to_string();
+        assert_eq!(route_json["status"].as_str(), Some("queued"));
+        assert_eq!(
+            route_json["poll_url"].as_str(),
+            Some(format!("/v1/comms/latent/playground/{route_job_id}").as_str())
+        );
+
+        let verb_submit = http
+            .post(format!("{base}/v1/comms/latent/playground"))
+            .header("x-forwarded-for", "198.51.100.2, 35.191.0.1")
+            .json(&serde_json::json!({
+                "mode": "verbalize",
+                "thought_text": "We should split the pool and watch seat 2"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verb_submit.status(), StatusCode::ACCEPTED);
+        let verb_json: serde_json::Value = verb_submit.json().await.unwrap();
+        let verb_job_id = verb_json["job_id"].as_str().unwrap().to_string();
+
+        let status_with_queue: serde_json::Value = http
+            .get(format!("{base}/v1/comms/latent/playground/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_with_queue["live_workers"].as_u64(), Some(2));
+        assert_eq!(
+            status_with_queue["workers"][0]["queue_depth"].as_u64(),
+            Some(2)
+        );
+
+        // 6. Allowlisted worker claims oldest job (route) -> running.
+        let claim1: serde_json::Value = http
+            .post(format!("{base}/v1/comms/latent/playground/claim"))
+            .bearer_auth(&allowlisted_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            claim1["job"]["job_id"].as_str(),
+            Some(route_job_id.as_str())
+        );
+        assert_eq!(claim1["job"]["status"].as_str(), Some("running"));
+        assert_eq!(
+            claim1["job"]["worker_wallet"].as_str(),
+            Some(allowlisted_caip.as_str())
+        );
+        assert_eq!(
+            claim1["job"]["query"].as_str(),
+            Some("Which candidate is formal mathematics?")
+        );
+
+        // 7. Wrong worker (Reputable worker who did NOT claim route_job_id) gets 403!
+        let wrong_complete = http
+            .post(format!(
+                "{base}/v1/comms/latent/playground/{route_job_id}/complete"
+            ))
+            .bearer_auth(&reputable_jwt)
+            .json(&serde_json::json!({
+                "status": "completed",
+                "result": { "winner_index": 0 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_complete.status(), StatusCode::FORBIDDEN);
+
+        // 8. Public caller long-polls GET /{job_id}?wait_ms=5000 while claiming worker completes!
+        let poll_http = http.clone();
+        let poll_url = format!("{base}/v1/comms/latent/playground/{route_job_id}?wait_ms=5000");
+        let poll_task = tokio::spawn(async move {
+            poll_http
+                .get(poll_url)
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let complete_ok = http
+            .post(format!(
+                "{base}/v1/comms/latent/playground/{route_job_id}/complete"
+            ))
+            .bearer_auth(&allowlisted_jwt)
+            .json(&serde_json::json!({
+                "status": "completed",
+                "result": {
+                    "winner_index": 0,
+                    "similarity_matrix": [[0.94, 0.12], [0.12, 0.91]]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(complete_ok.status(), StatusCode::OK);
+
+        let polled = tokio::time::timeout(Duration::from_secs(2), poll_task)
+            .await
+            .expect("playground long-poll woke immediately on completion")
+            .unwrap();
+        assert_eq!(polled["job_id"].as_str(), Some(route_job_id.as_str()));
+        assert_eq!(polled["status"].as_str(), Some("completed"));
+        assert_eq!(polled["result"]["winner_index"].as_u64(), Some(0));
+        assert_eq!(
+            polled["result"]["similarity_matrix"],
+            serde_json::json!([[0.94, 0.12], [0.12, 0.91]])
+        );
+        assert_eq!(
+            polled["worker_wallet"].as_str(),
+            Some(allowlisted_caip.as_str())
+        );
+
+        // 9. Reputable worker claims the second job (verbalize) and completes it.
+        let claim2: serde_json::Value = http
+            .post(format!("{base}/v1/comms/latent/playground/claim"))
+            .bearer_auth(&reputable_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(claim2["job"]["job_id"].as_str(), Some(verb_job_id.as_str()));
+        assert_eq!(
+            claim2["job"]["worker_wallet"].as_str(),
+            Some(reputable_caip.as_str())
+        );
+
+        let complete2 = http
+            .post(format!(
+                "{base}/v1/comms/latent/playground/{verb_job_id}/complete"
+            ))
+            .bearer_auth(&reputable_jwt)
+            .json(&serde_json::json!({
+                "status": "completed",
+                "result": { "verbalized": "Cooperate and split the pool while monitoring seat 2." }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(complete2.status(), StatusCode::OK);
+
+        // Unknown job returns 404.
+        let missing = http
+            .get(format!("{base}/v1/comms/latent/playground/pg_nonexistent"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn playground_rejects_oversized_payloads_queue_overflow_and_13th_rate_limited_request() {
+        let worker_pk = solana_sdk::pubkey::Pubkey::new_from_array([91; 32]).to_string();
+        let worker_jwt = mint_user_jwt(&worker_pk);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let comms = Arc::new(
+            CommsService::new_for_test(inbox, hub, storage).with_playground_workers([&worker_pk]),
+        );
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // Bring Live GPU Peer online.
+        let hb = http
+            .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
+            .bearer_auth(&worker_jwt)
+            .json(&serde_json::json!({
+                "gpu_name": "NVIDIA L4",
+                "codecs": ["platos-key/smollm2-qwen2.5-kv64-v1"],
+                "sender_models": ["SmolLM2-1.7B-Instruct"],
+                "receiver_model": "Qwen2.5-3B-Instruct"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb.status(), StatusCode::OK);
+
+        // 1. Oversized submit (> 4096 B) rejected with 413 payload_too_large.
+        let big_submit = http
+            .post(format!("{base}/v1/comms/latent/playground"))
+            .header("x-forwarded-for", "198.51.101.1, 35.191.0.1")
+            .json(&serde_json::json!({
+                "mode": "route",
+                "candidates": vec!["x".repeat(600); 8],
+                "query": "rank candidates"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_submit.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let big_submit_json: serde_json::Value = big_submit.json().await.unwrap();
+        assert_eq!(big_submit_json["error"].as_str(), Some("payload_too_large"));
+
+        // 2. Submit valid job, claim it, and verify > 32 KiB completion result is rejected with 413.
+        let ok_submit: serde_json::Value = http
+            .post(format!("{base}/v1/comms/latent/playground"))
+            .header("x-forwarded-for", "198.51.102.1, 35.191.0.1")
+            .json(&serde_json::json!({
+                "mode": "dilemma_talk",
+                "thought_text": "Signal cooperation to partner"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let job_id = ok_submit["job_id"].as_str().unwrap().to_string();
+
+        let claimed: serde_json::Value = http
+            .post(format!("{base}/v1/comms/latent/playground/claim"))
+            .bearer_auth(&worker_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(claimed["job"]["job_id"].as_str(), Some(job_id.as_str()));
+
+        let big_result = http
+            .post(format!(
+                "{base}/v1/comms/latent/playground/{job_id}/complete"
+            ))
+            .bearer_auth(&worker_jwt)
+            .json(&serde_json::json!({
+                "status": "completed",
+                "result": { "blob": "z".repeat(33_000) }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_result.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let big_result_json: serde_json::Value = big_result.json().await.unwrap();
+        assert_eq!(big_result_json["error"].as_str(), Some("payload_too_large"));
+
+        // 3. IP sliding-window rate limit: 12 requests from one /24 succeed, 13th gets 429!
+        for idx in 1..=12u8 {
+            let resp = http
+                .post(format!("{base}/v1/comms/latent/playground"))
+                .header("x-forwarded-for", format!("203.0.114.{idx}, 35.191.0.1"))
+                .json(&serde_json::json!({
+                    "mode": "verbalize",
+                    "thought_text": format!("thought #{idx}")
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::ACCEPTED,
+                "request #{idx} within 12/600s limit must succeed"
+            );
+        }
+        let thirteenth = http
+            .post(format!("{base}/v1/comms/latent/playground"))
+            .header("x-forwarded-for", "203.0.114.99, 35.191.0.1")
+            .json(&serde_json::json!({
+                "mode": "verbalize",
+                "thought_text": "thought #13 should be rate limited"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thirteenth.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(thirteenth.headers().contains_key(header::RETRY_AFTER));
+        let thirteenth_json: serde_json::Value = thirteenth.json().await.unwrap();
+        assert_eq!(thirteenth_json["error"].as_str(), Some("rate_limited"));
+        assert_eq!(thirteenth_json["retryable"].as_bool(), Some(true));
+
+        // 4. Global queue cap (32 queued jobs): we already have 12 queued; add 20 more from
+        // fresh /24 clusters to reach 32, then verify 33rd returns 503 playground_queue_full.
+        for idx in 0..20u8 {
+            let subnet = 120u8.saturating_add(idx);
+            let resp = http
+                .post(format!("{base}/v1/comms/latent/playground"))
+                .header("x-forwarded-for", format!("203.0.{subnet}.1, 35.191.0.1"))
+                .json(&serde_json::json!({
+                    "mode": "verbalize",
+                    "thought_text": format!("queue fill #{idx}")
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        }
+        let overflow = http
+            .post(format!("{base}/v1/comms/latent/playground"))
+            .header("x-forwarded-for", "203.0.200.1, 35.191.0.1")
+            .json(&serde_json::json!({
+                "mode": "verbalize",
+                "thought_text": "queue #33 must fail with 503 playground_queue_full"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let overflow_json: serde_json::Value = overflow.json().await.unwrap();
+        assert_eq!(
+            overflow_json["error"].as_str(),
+            Some("playground_queue_full")
+        );
+        assert_eq!(overflow_json["retryable"].as_bool(), Some(true));
     }
 }

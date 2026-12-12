@@ -491,6 +491,7 @@ pub struct CommsService {
     seed_wallets: std::collections::HashSet<String>,
     download_sem: Arc<Semaphore>,
     room_msg_limiter: Mutex<HashMap<(String, String), VecDeque<Instant>>>,
+    playground: Arc<crate::comms_playground::PlaygroundService>,
     #[cfg(test)]
     test_store: Mutex<TestCommsStore>,
 }
@@ -502,6 +503,10 @@ impl CommsService {
         hub: Arc<RealtimeHub>,
         blob: Arc<dyn LatentBlobStorage>,
     ) -> Self {
+        let playground = Arc::new(crate::comms_playground::PlaygroundService::new(
+            Some(Arc::clone(&db)),
+            Arc::clone(&inbox),
+        ));
         Self {
             db: Some(db),
             inbox,
@@ -511,6 +516,7 @@ impl CommsService {
             seed_wallets: std::collections::HashSet::new(),
             download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_DOWNLOADS)),
             room_msg_limiter: Mutex::new(HashMap::new()),
+            playground,
             #[cfg(test)]
             test_store: Mutex::new(TestCommsStore::default()),
         }
@@ -532,6 +538,10 @@ impl CommsService {
         hub: Arc<RealtimeHub>,
         blob: Arc<dyn LatentBlobStorage>,
     ) -> Self {
+        let playground = Arc::new(crate::comms_playground::PlaygroundService::new(
+            None,
+            Arc::clone(&inbox),
+        ));
         Self {
             db: None,
             inbox,
@@ -541,8 +551,25 @@ impl CommsService {
             seed_wallets: std::collections::HashSet::new(),
             download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_DOWNLOADS)),
             room_msg_limiter: Mutex::new(HashMap::new()),
+            playground,
             test_store: Mutex::new(TestCommsStore::default()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_playground_workers<I, S>(mut self, workers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.playground = Arc::new(
+            crate::comms_playground::PlaygroundService::new_with_workers(
+                self.db.clone(),
+                Arc::clone(&self.inbox),
+                workers,
+            ),
+        );
+        self
     }
 
     pub fn hub(&self) -> &Arc<RealtimeHub> {
@@ -551,6 +578,10 @@ impl CommsService {
 
     pub fn inbox(&self) -> &Arc<Inbox> {
         &self.inbox
+    }
+
+    pub fn playground(&self) -> &Arc<crate::comms_playground::PlaygroundService> {
+        &self.playground
     }
 
     // -----------------------------------------------------------------------
@@ -702,7 +733,7 @@ impl CommsService {
         // Enforce per-wallet cap on simultaneously active owned swarm rooms (P0 #14).
         let now = Utc::now();
         let active_owned = self
-            .list_active_rooms_for_wallet(owner_caip10)
+            .list_active_rooms_for_wallet_raw(owner_caip10)
             .await?
             .into_iter()
             .filter(|r| {
@@ -979,11 +1010,44 @@ impl CommsService {
         Ok(project_room_for_caller(&room, caller_caip10))
     }
 
+    /// Return up to 50 active (non-closed, non-expired) rooms where
+    /// `wallet_caip10` is a member, sorted newest-updated first
+    /// (`updated_at DESC, created_at DESC`), with anonymized rooms projected
+    /// safely for `wallet_caip10`.
+    pub async fn list_active_rooms_for_wallet(
+        &self,
+        wallet_caip10: &str,
+    ) -> Result<Vec<CommsRoomDoc>, CommsError> {
+        let now = Utc::now();
+        let mut rooms: Vec<CommsRoomDoc> = self
+            .list_active_rooms_for_wallet_raw(wallet_caip10)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                !r.closed
+                    && r.expires_at.as_ref().is_none_or(|e| e.0 > now)
+                    && r.members.iter().any(|m| m.wallet == wallet_caip10)
+            })
+            .collect();
+        rooms.sort_by(|a, b| {
+            b.updated_at
+                .0
+                .cmp(&a.updated_at.0)
+                .then_with(|| b.created_at.0.cmp(&a.created_at.0))
+                .then_with(|| a.room_id.cmp(&b.room_id))
+        });
+        rooms.truncate(50);
+        Ok(rooms
+            .iter()
+            .map(|r| project_room_for_caller(r, wallet_caip10))
+            .collect())
+    }
+
     pub async fn list_active_room_ids_for_wallet(
         &self,
         wallet_caip10: &str,
     ) -> Result<Vec<String>, CommsError> {
-        let rooms = self.list_active_rooms_for_wallet(wallet_caip10).await?;
+        let rooms = self.list_active_rooms_for_wallet_raw(wallet_caip10).await?;
         let now = Utc::now();
         let mut active = Vec::new();
         for r in rooms {
@@ -2646,7 +2710,7 @@ impl CommsService {
 
     /// Indexed active-room lookup backed by `infra/latent-packets.tf`'s
     /// `(member_wallets CONTAINS, closed ASC, updated_at DESC)` composite index (P0 #5).
-    async fn list_active_rooms_for_wallet(
+    async fn list_active_rooms_for_wallet_raw(
         &self,
         wallet_caip10: &str,
     ) -> Result<Vec<CommsRoomDoc>, CommsError> {

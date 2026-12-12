@@ -4,7 +4,15 @@ import {
   buildSafetensorsBytes,
   sha256Hex,
   validateSafetensorsBytes,
-} from "./comms.js";
+  type ListSwarmRoomsResponse,
+  type NeuralesePlaygroundJob,
+  type NeuralesePlaygroundStatus,
+  type PlaygroundClaimResponse,
+  type PlaygroundCompleteResponse,
+  type PlaygroundWorkerHeartbeatResponse,
+  type SubmitPlaygroundJobResponse,
+} from "../comms/index.js";
+import { InboxApiError } from "./index.js";
 
 describe("SwarmCommsClient & safetensors integrity", () => {
   it("builds and validates safetensors payloads and rejects tampered SHA-256 or HTML", () => {
@@ -296,5 +304,333 @@ describe("SwarmCommsClient & safetensors integrity", () => {
     expect(roomDoc.room_id).toBe("swarm:telepathy");
     expect(roomDoc.policy.allowed_modalities).toEqual(["latent_packet"]);
     expect(errBuf).toEqual([]);
+  });
+
+  it("lists caller active Latent Rooms via authenticated listRooms()", async () => {
+    const calls: Array<{ url: string; method?: string; headers?: HeadersInit }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, method: init?.method, headers: init?.headers });
+      if (url === "https://mcp.test/v1/comms/rooms" && init?.method === "GET") {
+        const payload: ListSwarmRoomsResponse = {
+          count: 2,
+          rooms: [
+            {
+              room_id: "swarm:alpha-room",
+              kind: "swarm",
+              owner_wallet: "solana:mainnet:coord",
+              members: [
+                { wallet: "solana:mainnet:coord", role: "coordinator" },
+                { wallet: "solana:mainnet:peer1", role: "worker" },
+              ],
+              shared_codecs: ["platos-key/smollm2-qwen2.5-kv64-v1"],
+              closed: false,
+              updated_at: "2026-12-12T10:00:00Z",
+            },
+            {
+              room_id: "swarm:beta-room",
+              kind: "swarm",
+              owner_wallet: "solana:mainnet:coord",
+              members: [{ wallet: "solana:mainnet:coord", role: "coordinator" }],
+              shared_codecs: [],
+              closed: false,
+              updated_at: "2026-12-12T09:00:00Z",
+            },
+          ],
+        };
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const comms = new SwarmCommsClient({
+      baseUrl: "https://mcp.test",
+      fetchFn: mockFetch as unknown as typeof fetch,
+      getToken: () => "jwt-rooms-token",
+    });
+
+    const listed = await comms.listRooms();
+    expect(listed.count).toBe(2);
+    expect(listed.rooms.map((r) => r.room_id)).toEqual([
+      "swarm:alpha-room",
+      "swarm:beta-room",
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("GET");
+    expect((calls[0].headers as Record<string, string>).Authorization).toBe(
+      "Bearer jwt-rooms-token",
+    );
+  });
+
+  it("supports public Live Neuralese Playground status, submit, and long-poll get without auth", async () => {
+    const calls: Array<{
+      url: string;
+      method?: string;
+      headers?: HeadersInit;
+      body?: string;
+    }> = [];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, headers: init?.headers, body });
+
+      if (url === "https://mcp.test/v1/comms/latent/playground/status" && init?.method === "GET") {
+        const status: NeuralesePlaygroundStatus = {
+          live_workers: 1,
+          queued_jobs: 0,
+          workers: [
+            {
+              wallet: "solana:mainnet:gpuPeer111",
+              gpu_name: "NVIDIA RTX 4090",
+              codecs: ["platos-key/smollm2-qwen2.5-kv64-v1"],
+              sender_models: ["HuggingFaceTB/SmolLM2-1.7B-Instruct"],
+              receiver_model: "Qwen/Qwen2.5-1.5B-Instruct",
+              last_seen_at: "2026-12-12T10:00:00Z",
+              expires_at: "2026-12-12T10:02:00Z",
+              queue_depth: 0,
+            },
+          ],
+          max_input_bytes: 4096,
+          supported_modes: ["verbalize", "route", "dilemma_talk"],
+        };
+        return new Response(JSON.stringify(status), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url === "https://mcp.test/v1/comms/latent/playground" && init?.method === "POST") {
+        const parsed = JSON.parse(body ?? "{}") as { mode?: string; thought_text?: string };
+        if (parsed.thought_text === "__offline__") {
+          return new Response(
+            JSON.stringify({
+              error: "playground_worker_offline",
+              message: "no Live GPU Peer is currently online",
+              retryable: true,
+            }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const submitted: SubmitPlaygroundJobResponse = {
+          job_id: "pg_abc123",
+          status: "queued",
+          poll_url: "/v1/comms/latent/playground/pg_abc123",
+        };
+        return new Response(JSON.stringify(submitted), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url === "https://mcp.test/v1/comms/latent/playground/pg_abc123" && init?.method === "GET") {
+        const queued: NeuralesePlaygroundJob = {
+          job_id: "pg_abc123",
+          status: "queued",
+          mode: "verbalize",
+          created_at: "2026-12-12T10:00:01Z",
+        };
+        return new Response(JSON.stringify(queued), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (
+        url === "https://mcp.test/v1/comms/latent/playground/pg_abc123?wait_ms=12000" &&
+        init?.method === "GET"
+      ) {
+        const done: NeuralesePlaygroundJob = {
+          job_id: "pg_abc123",
+          status: "completed",
+          mode: "verbalize",
+          created_at: "2026-12-12T10:00:01Z",
+          claimed_at: "2026-12-12T10:00:02Z",
+          completed_at: "2026-12-12T10:00:03Z",
+          worker_wallet: "solana:mainnet:gpuPeer111",
+          result: { verbalization: "Decoded latent thought", latency_ms: 412 },
+        };
+        return new Response(JSON.stringify(done), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      return new Response("not found", { status: 404 });
+    });
+
+    // Public client: NO getToken and NO getInboxSession configured.
+    const publicComms = new SwarmCommsClient({
+      baseUrl: "https://mcp.test",
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+
+    const status = await publicComms.getPlaygroundStatus();
+    expect(status.live_workers).toBe(1);
+    expect(status.workers[0].gpu_name).toBe("NVIDIA RTX 4090");
+    expect(status.supported_modes).toEqual(["verbalize", "route", "dilemma_talk"]);
+    expect(calls[0].headers).toBeUndefined();
+
+    const submitted = await publicComms.submitPlaygroundJob({
+      mode: "verbalize",
+      sender_model: "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+      codec_id: "platos-key/smollm2-qwen2.5-kv64-v1",
+      thought_text: "Coordinate silently without leaking text tokens.",
+    });
+    expect(submitted).toEqual({
+      job_id: "pg_abc123",
+      status: "queued",
+      poll_url: "/v1/comms/latent/playground/pg_abc123",
+    });
+    const submitHeaders = calls[1].headers as Record<string, string>;
+    expect(submitHeaders["Content-Type"]).toBe("application/json");
+    expect(submitHeaders.Authorization).toBeUndefined();
+    expect(JSON.parse(calls[1].body ?? "{}")).toEqual({
+      mode: "verbalize",
+      sender_model: "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+      codec_id: "platos-key/smollm2-qwen2.5-kv64-v1",
+      thought_text: "Coordinate silently without leaking text tokens.",
+    });
+
+    const jobImmediate = await publicComms.getPlaygroundJob("pg_abc123");
+    expect(jobImmediate.status).toBe("queued");
+
+    const jobPolled = await publicComms.getPlaygroundJob("pg_abc123", { waitMs: 12000 });
+    expect(jobPolled.status).toBe("completed");
+    expect(jobPolled.worker_wallet).toBe("solana:mainnet:gpuPeer111");
+    expect(jobPolled.result).toEqual({
+      verbalization: "Decoded latent thought",
+      latency_ms: 412,
+    });
+
+    await expect(
+      publicComms.submitPlaygroundJob({
+        mode: "verbalize",
+        thought_text: "__offline__",
+      }),
+    ).rejects.toMatchObject({
+      name: "InboxApiError",
+      status: 503,
+    });
+    try {
+      await publicComms.submitPlaygroundJob({
+        mode: "verbalize",
+        thought_text: "__offline__",
+      });
+    } catch (err) {
+      expect(err).toBeInstanceOf(InboxApiError);
+    }
+  });
+
+  it("supports authenticated Live GPU Peer heartbeat, claim, and complete lifecycle", async () => {
+    const calls: Array<{
+      url: string;
+      method?: string;
+      headers?: HeadersInit;
+      body?: string;
+    }> = [];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method: init?.method, headers: init?.headers, body });
+
+      if (url === "https://mcp.test/v1/comms/latent/playground/heartbeat" && init?.method === "POST") {
+        const hb: PlaygroundWorkerHeartbeatResponse = {
+          ok: true,
+          wallet: "solana:mainnet:gpuPeer111",
+          expires_at: "2026-12-12T10:02:00Z",
+        };
+        return new Response(JSON.stringify(hb), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url === "https://mcp.test/v1/comms/latent/playground/claim?wait_ms=5000" && init?.method === "POST") {
+        const claim: PlaygroundClaimResponse = {
+          job: {
+            job_id: "pg_route42",
+            status: "running",
+            mode: "route",
+            candidates: ["Option A", "Option B"],
+            query: "Pick the safest path",
+            created_at: "2026-12-12T10:00:01Z",
+            claimed_at: "2026-12-12T10:00:02Z",
+            worker_wallet: "solana:mainnet:gpuPeer111",
+          },
+        };
+        return new Response(JSON.stringify(claim), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url === "https://mcp.test/v1/comms/latent/playground/claim" && init?.method === "POST") {
+        const empty: PlaygroundClaimResponse = { job: null };
+        return new Response(JSON.stringify(empty), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (
+        url === "https://mcp.test/v1/comms/latent/playground/pg_route42/complete" &&
+        init?.method === "POST"
+      ) {
+        const done: PlaygroundCompleteResponse = {
+          ok: true,
+          job_id: "pg_route42",
+          status: "completed",
+          worker_wallet: "solana:mainnet:gpuPeer111",
+          completed_at: "2026-12-12T10:00:03Z",
+        };
+        return new Response(JSON.stringify(done), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      return new Response("not found", { status: 404 });
+    });
+
+    const workerComms = new SwarmCommsClient({
+      baseUrl: "https://mcp.test",
+      fetchFn: mockFetch as unknown as typeof fetch,
+      getToken: () => "jwt-gpu-peer",
+    });
+
+    const hb = await workerComms.playgroundHeartbeat({
+      gpu_name: "NVIDIA RTX 4090",
+      codecs: ["platos-key/smollm2-qwen2.5-kv64-v1"],
+      sender_models: ["HuggingFaceTB/SmolLM2-1.7B-Instruct"],
+      receiver_model: "Qwen/Qwen2.5-1.5B-Instruct",
+    });
+    expect(hb.ok).toBe(true);
+    expect(hb.wallet).toBe("solana:mainnet:gpuPeer111");
+    expect((calls[0].headers as Record<string, string>).Authorization).toBe("Bearer jwt-gpu-peer");
+
+    const claimed = await workerComms.playgroundClaim({ waitMs: 5000 });
+    expect(claimed.job?.job_id).toBe("pg_route42");
+    expect(claimed.job?.mode).toBe("route");
+    expect(claimed.job?.candidates).toEqual(["Option A", "Option B"]);
+
+    const emptyClaim = await workerComms.playgroundClaim();
+    expect(emptyClaim.job).toBeNull();
+
+    const completed = await workerComms.playgroundComplete("pg_route42", {
+      status: "completed",
+      result: { best_index: 0, scores: [0.91, 0.24] },
+    });
+    expect(completed.ok).toBe(true);
+    expect(completed.job_id).toBe("pg_route42");
+    expect(completed.status).toBe("completed");
+    expect(JSON.parse(calls[3].body ?? "{}")).toEqual({
+      status: "completed",
+      result: { best_index: 0, scores: [0.91, 0.24] },
+    });
   });
 });
