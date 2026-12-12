@@ -778,17 +778,30 @@ def test_poll_agent_rooms_decodes_valid_rejects_anomalous_and_respects_zero_engl
             },
         ],
         "swarm:mixed-2": [
-            # Valid external packet in mixed room (using server `msg_id` + `policy.allowed_modalities`)
+            # Valid external packet in mixed room (using server `msg_id`, top-level `target_wallets`, `packet_id` fallback, and `policy.allowed_modalities`)
             {
                 "msg_id": "m_mixed_1",
                 "from_wallet": ext_wallet,
+                "target_wallets": [peer_caip],
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "packet_id": "good_1",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_good,
+                },
+            },
+            # Message targeting a different wallet -> must be skipped
+            {
+                "msg_id": "m_other_target",
+                "from_wallet": ext_wallet,
+                "target_wallets": ["solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:OtherPeer777"],
                 "payload": {
                     "modality": "latent_packet",
                     "transport": "gcs_ephemeral",
                     "blob_path": "/v1/comms/latent/good_1/blob",
                     "codec_id": V2_CODEC_ID,
                     "tensor_sha256": sha_good,
-                    "target_wallets": [peer_caip],
                 },
             },
         ],
@@ -800,6 +813,7 @@ def test_poll_agent_rooms_decodes_valid_rejects_anomalous_and_respects_zero_engl
 
     by_id = {e["message_id"]: e for e in events}
     assert "m_self" not in by_id
+    assert "m_other_target" not in by_id
     assert by_id["m_good"]["status"] == "replied"
     assert by_id["m_good"]["sent_text_reply"] is False
     assert by_id["m_anom"]["status"] == "rejected"
@@ -838,10 +852,17 @@ def test_run_peer_daemon_loop_and_cli_serve_peer_parsing() -> None:
         engine,
         enable_playground=True,
         enable_agent_rooms=True,
+        accept_policy="room_members_only",
+        allowed_peers=["5nFDehrqPaLNL26xk9fGEEcNG7D9k5xRohqvPDRk8DJX"],
         max_jobs=2,
         claim_wait_ms=10,
     )
     assert summary["capability_refreshes"] == 1
+    assert summary["accept_policy"] == "room_members_only"
+    assert summary["allowed_peers_count"] == 1
+    assert client.capabilities_calls[0]["allowed_peers"] == [
+        "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:5nFDehrqPaLNL26xk9fGEEcNG7D9k5xRohqvPDRk8DJX"
+    ]
     assert summary["heartbeats"] >= 1
     assert summary["jobs_completed"] == 1
     assert summary["jobs_failed"] == 1
@@ -867,6 +888,10 @@ def test_run_peer_daemon_loop_and_cli_serve_peer_parsing() -> None:
             "/tmp/proc.json",
             "--gpu-label",
             "NVIDIA H100 80GB HBM3",
+            "--accept-policy",
+            "allowlist_only",
+            "--allowed-peers",
+            "5nFDehrqPaLNL26xk9fGEEcNG7D9k5xRohqvPDRk8DJX",
             "--no-agent-rooms",
             "--no-playground",
             "--duration-secs",
@@ -878,6 +903,8 @@ def test_run_peer_daemon_loop_and_cli_serve_peer_parsing() -> None:
     assert parsed.receiver == GPT_OSS_120B_RECEIVER_REPO
     assert parsed.sender_models == ["Qwen/Qwen4-35B-A3B-FP8", "google/gemma-4-31B-it"]
     assert parsed.gpu_label == "NVIDIA H100 80GB HBM3"
+    assert parsed.accept_policy == "allowlist_only"
+    assert parsed.allowed_peers == ["5nFDehrqPaLNL26xk9fGEEcNG7D9k5xRohqvPDRk8DJX"]
     assert parsed.no_agent_rooms is True
     assert parsed.no_playground is True
     assert parsed.duration_secs == 120.0

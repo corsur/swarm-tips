@@ -1008,7 +1008,9 @@ def poll_agent_rooms(
             if _is_self_wallet(from_raw, self_caip10, self_wallet):
                 continue
 
-            target_wallets = payload.get("target_wallets")
+            target_wallets = msg.get("target_wallets")
+            if not isinstance(target_wallets, list):
+                target_wallets = payload.get("target_wallets")
             if isinstance(target_wallets, list) and target_wallets and self_caip10:
                 norm_targets = {_normalize_wallet_id(str(w)) for w in target_wallets}
                 if self_caip10 not in norm_targets:
@@ -1030,8 +1032,10 @@ def poll_agent_rooms(
             expected_sha = str(payload.get("tensor_sha256") or "").strip()
             try:
                 transport = str(payload.get("transport") or "gcs_ephemeral")
-                if transport == "gcs_ephemeral" or payload.get("blob_path"):
-                    blob_path = str(payload.get("blob_path") or "")
+                blob_path = str(payload.get("blob_path") or "").strip()
+                if not blob_path and payload.get("packet_id"):
+                    blob_path = f"/v1/comms/latent/{payload['packet_id']}/blob"
+                if transport == "gcs_ephemeral" or blob_path:
                     raw_rx, _hdr_sha = client.download_latent_blob(blob_path)
                 elif payload.get("peer_direct_uri"):
                     raw_rx = fetch_peer_direct_blob(str(payload["peer_direct_uri"]))
@@ -1094,33 +1098,50 @@ def poll_agent_rooms(
             source_family = out_pkt.sender_model.split("/")[-1].lower()
             p_sha = getattr(engine, "procrustes_sha_by_model", {}).get(out_pkt.sender_model)
 
-            init = client.init_latent_upload(
-                room_id=room_id,
-                target_wallets=[sender_target],
-                codec_id=engine.codec_id,
-                source_family=source_family,
-                tensor_sha256=out_pkt.packet_sha256,
-                shape=out_pkt.kv_shape,
-                dtype="bf16",
-                byte_len=out_pkt.packet_bytes,
-                translator_sha256=engine.translator_sha256,
-                procrustes_basis_sha256=p_sha,
-            )
-            client.put_gcs_resumable(init["upload_url"], out_pkt.raw_bytes)
-            receipt = client.send_latent_packet(
-                room_id=room_id,
-                target_wallets=[sender_target],
-                transport="gcs_ephemeral",
-                codec_id=engine.codec_id,
-                source_family=source_family,
-                tensor_sha256=out_pkt.packet_sha256,
-                shape=out_pkt.kv_shape,
-                dtype="bf16",
-                byte_len=out_pkt.packet_bytes,
-                packet_id=init["packet_id"],
-                translator_sha256=engine.translator_sha256,
-                procrustes_basis_sha256=p_sha,
-            )
+            try:
+                init = client.init_latent_upload(
+                    room_id=room_id,
+                    target_wallets=[sender_target],
+                    codec_id=engine.codec_id,
+                    source_family=source_family,
+                    tensor_sha256=out_pkt.packet_sha256,
+                    shape=out_pkt.kv_shape,
+                    dtype="bf16",
+                    byte_len=out_pkt.packet_bytes,
+                    translator_sha256=engine.translator_sha256,
+                    procrustes_basis_sha256=p_sha,
+                )
+                client.put_gcs_resumable(init["upload_url"], out_pkt.raw_bytes)
+                receipt = client.send_latent_packet(
+                    room_id=room_id,
+                    target_wallets=[sender_target],
+                    transport="gcs_ephemeral",
+                    codec_id=engine.codec_id,
+                    source_family=source_family,
+                    tensor_sha256=out_pkt.packet_sha256,
+                    shape=out_pkt.kv_shape,
+                    dtype="bf16",
+                    byte_len=out_pkt.packet_bytes,
+                    packet_id=init["packet_id"],
+                    translator_sha256=engine.translator_sha256,
+                    procrustes_basis_sha256=p_sha,
+                )
+            except Exception as exc:
+                print(
+                    f"[PEER] Room reply failed for room={room_id} target={sender_target}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                events.append(
+                    {
+                        "room_id": room_id,
+                        "message_id": msg_id,
+                        "from_wallet": sender_target,
+                        "status": "reply_failed",
+                        "reason": str(exc)[:240],
+                    }
+                )
+                continue
 
             sent_text_reply = False
             if _room_allows_text(client, room, room_id, state):
@@ -1161,6 +1182,8 @@ def run_peer_daemon(
     *,
     enable_playground: bool = True,
     enable_agent_rooms: bool = True,
+    accept_policy: str = "room_members_only",
+    allowed_peers: list[str] | None = None,
     once: bool = False,
     max_jobs: int | None = None,
     duration_secs: float | None = None,
@@ -1184,11 +1207,18 @@ def run_peer_daemon(
         prev_sigterm = None
 
     started = time.monotonic()
+    normalized_allowed_peers: list[str] = []
+    for raw_peer in allowed_peers or []:
+        caip = _normalize_wallet_id(raw_peer)
+        if caip and caip not in normalized_allowed_peers:
+            normalized_allowed_peers.append(caip)
     stats: dict[str, Any] = {
         "gpu_name": engine.gpu_name,
         "codec_id": engine.codec_id,
         "receiver_model": engine.receiver_model,
         "sender_models": list(engine.sender_models),
+        "accept_policy": accept_policy,
+        "allowed_peers_count": len(normalized_allowed_peers),
         "heartbeats": 0,
         "capability_refreshes": 0,
         "jobs_completed": 0,
@@ -1201,7 +1231,8 @@ def run_peer_daemon(
         client.set_latent_capabilities(
             codecs=[engine.capability_codec_spec()],
             transports=["gcs_ephemeral"],
-            accept_policy="room_members_only",
+            accept_policy=accept_policy,
+            allowed_peers=normalized_allowed_peers,
             enabled=True,
         )
         stats["capability_refreshes"] += 1
@@ -1333,6 +1364,18 @@ def _parse_sender_models(raw_args: list[str] | None) -> list[str] | None:
     return out or None
 
 
+def _parse_wallet_list(raw_args: list[str] | None) -> list[str]:
+    if not raw_args:
+        return []
+    out: list[str] = []
+    for item in raw_args:
+        for part in item.split(","):
+            caip = _normalize_wallet_id(part)
+            if caip and caip not in out:
+                out.append(caip)
+    return out
+
+
 def build_serve_peer_parser(
     parser: argparse.ArgumentParser | None = None,
     *,
@@ -1378,6 +1421,18 @@ def build_serve_peer_parser(
         "--gpu-label",
         default=None,
         help="Override displayed GPU label (auto-detected from CUDA/MPS/CPU when omitted)",
+    )
+    p.add_argument(
+        "--accept-policy",
+        choices=["room_members_only", "handshake_only", "allowlist_only"],
+        default="room_members_only",
+        help="Latent packet acceptance policy advertised to mcp.swarm.tips (default: room_members_only)",
+    )
+    p.add_argument(
+        "--allowed-peers",
+        nargs="+",
+        default=None,
+        help="Optional Solana/EVM/CAIP-10 partner wallets allowed to open latent rooms with this peer (space or comma separated)",
     )
     p.add_argument(
         "--keypair-file",
@@ -1447,6 +1502,8 @@ def run_from_args(
     resolved_comms = comms_url or getattr(args, "comms_url", None) or DEFAULT_COMMS_URL
     resolved_auth = auth_url or getattr(args, "auth_url", None) or DEFAULT_AUTH_URL
     senders = _parse_sender_models(getattr(args, "sender_models", None))
+    allowed_peers = _parse_wallet_list(getattr(args, "allowed_peers", None))
+    accept_policy = str(getattr(args, "accept_policy", "room_members_only") or "room_members_only")
 
     engine = LiveNeuraleseEngine.load(
         codec=getattr(args, "peer_codec", "v2"),
@@ -1469,7 +1526,8 @@ def run_from_args(
         wallet_label = client.identity.caip10 if client.identity else "authenticated"
         print(
             f"[PEER] Live Neuralese Peer online | wallet={wallet_label} | gpu={engine.gpu_name} | "
-            f"codec={engine.codec_id} | receiver={engine.receiver_model} | senders={engine.sender_models}",
+            f"codec={engine.codec_id} | receiver={engine.receiver_model} | senders={engine.sender_models} | "
+            f"accept_policy={accept_policy} | allowed_peers={len(allowed_peers)}",
             flush=True,
         )
         return run_peer_daemon(
@@ -1477,6 +1535,8 @@ def run_from_args(
             engine,
             enable_playground=not bool(getattr(args, "no_playground", False)),
             enable_agent_rooms=not bool(getattr(args, "no_agent_rooms", False)),
+            accept_policy=accept_policy,
+            allowed_peers=allowed_peers,
             once=bool(getattr(args, "once", False)),
             max_jobs=getattr(args, "max_jobs", None),
             duration_secs=getattr(args, "duration_secs", None),
