@@ -50,7 +50,7 @@ bm25 = "2.3"
 futures-util = "0.3"
 solana-sdk = "2.2"
 bs58 = "0.5"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 rand = "0.8"
 sha2 = "0.10"
 hmac = "0.12"
