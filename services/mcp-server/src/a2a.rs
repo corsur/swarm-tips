@@ -583,7 +583,6 @@ mod tests {
             consecutive_failures: 0,
             disabled_at: None,
             active: true,
-            events: Vec::new(),
             last_delivery_at: None,
             pending_delivery_id: String::new(),
             created_at: firestore::FirestoreTimestamp(chrono::Utc::now()),
