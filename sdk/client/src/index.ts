@@ -12,6 +12,7 @@ export {
   SwarmAgent,
   createSwarmAgent,
   extractCreateEscrowLamports,
+  resolveEncodedTx,
   type ExecuteTaskOptions,
   type ExecutedTaskResult,
   type NextTaskAction,
@@ -164,6 +165,7 @@ export {
   type RoomMessage,
   type RoomMessagePayload,
   type RoomMessagesPage,
+  type RoomPolicy,
   type RoomSendReceipt,
   type SendRoomLatentInput,
   type SendRoomTextInput,
@@ -267,6 +269,7 @@ export {
 } from "./shorts/index.js";
 
 export type {
+  SenderReputationSummary,
   WebhookConfig,
   WebhookDeleteResult,
   WebhookRegistrationResult,

@@ -1463,3 +1463,112 @@ async fn ws_listener_closes_on_idle_timeout_and_replace_cancels_prior() {
     assert!(!manager.ws_sinks.read().await.contains_key(&wallet));
     assert!(!manager.ws_cancel_tokens.read().await.contains_key(&wallet));
 }
+
+#[tokio::test]
+async fn f4_1_unverified_register_wallet_does_not_plant_blank_shell_blocking_verified_restore() {
+    use solana_sdk::{signature::Keypair, signer::Signer};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "context": { "slot": 1 },
+                "value": 1_000_000_000u64
+            },
+            "id": 1
+        })))
+        .mount(&rpc)
+        .await;
+
+    let victim = Keypair::new().pubkey().to_string();
+    let manager = GameSessionManager::new_for_test("http://127.0.0.1:9".into(), rpc.uri());
+
+    // Attacker calls register_wallet({ pubkey: victim }) without ownership proof.
+    let (returned_wallet, balance) = manager
+        .register_wallet_with_verification(&victim, false)
+        .await
+        .expect("unverified register_wallet still validates pubkey and returns balance");
+    assert_eq!(returned_wallet, victim);
+    assert_eq!(balance, 1_000_000_000);
+
+    // Crucial F4-1 invariant: NO blank shell was planted in `sessions` or `tx_builders`,
+    // so `is_registered(victim)` remains false and cannot block Firestore restore when
+    // the real verified victim arrives on this pod.
+    assert!(
+        !manager.is_registered(&victim).await,
+        "unverified register_wallet must NOT mark wallet as registered in memory"
+    );
+    assert!(!manager.sessions.read().await.contains_key(&victim));
+    assert!(!manager.tx_builders.read().await.contains_key(&victim));
+
+    // When the verified victim arrives, hydration runs and registers the in-memory session.
+    let (verified_wallet, verified_balance) = manager
+        .register_wallet_with_verification(&victim, true)
+        .await
+        .expect("verified register_wallet succeeds");
+    assert_eq!(verified_wallet, victim);
+    assert_eq!(verified_balance, 1_000_000_000);
+    assert!(manager.is_registered(&victim).await);
+}
+
+#[tokio::test]
+async fn f4_6_evm_preimage_rejects_traversal_and_malformed_game_ids_and_wallets() {
+    let manager =
+        GameSessionManager::new_for_test("http://127.0.0.1:9".into(), "http://127.0.0.1:9".into());
+    let valid_wallet = "0xabcdef0123456789abcdef0123456789abcdef01";
+    let valid_game_id = format!("0x{}", "11".repeat(32));
+
+    assert!(GameSessionManager::validate_evm_game_id(&valid_game_id).is_ok());
+    assert!(manager
+        .store_evm_preimage(valid_wallet, &valid_game_id, [0x22u8; 32])
+        .await
+        .is_ok());
+    assert!(manager
+        .load_evm_preimage(valid_wallet, &valid_game_id)
+        .await
+        .is_ok());
+
+    let oversized = format!("0x{}", "a".repeat(200));
+    for bad_game_id in [
+        "",
+        "..",
+        ".",
+        "../other_collection/secret",
+        "a/b",
+        "a\\b",
+        "game..id",
+        "game id",
+        "game\nid",
+        oversized.as_str(),
+    ] {
+        assert!(
+            GameSessionManager::validate_evm_game_id(bad_game_id).is_err(),
+            "expected validate_evm_game_id to reject {bad_game_id:?}"
+        );
+        assert!(
+            manager
+                .store_evm_preimage(valid_wallet, bad_game_id, [0x22u8; 32])
+                .await
+                .is_err(),
+            "store_evm_preimage must reject {bad_game_id:?}"
+        );
+        assert!(
+            manager
+                .load_evm_preimage(valid_wallet, bad_game_id)
+                .await
+                .is_err(),
+            "load_evm_preimage must reject {bad_game_id:?}"
+        );
+    }
+
+    assert!(
+        manager
+            .load_evm_preimage("../other/doc", &valid_game_id)
+            .await
+            .is_err(),
+        "load_evm_preimage must reject traversal wallet"
+    );
+}

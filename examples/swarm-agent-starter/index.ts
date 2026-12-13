@@ -1,5 +1,5 @@
 #!/usr/bin/env npx tsx
-import { readFileSync, statSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { Keypair } from "@solana/web3.js";
 import {
   createSwarmAgent,
@@ -12,8 +12,14 @@ const SUPPORT_WALLET = "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu";
 function loadStarterSigner() {
   const keypairPath = process.env.SWARM_SOLANA_KEYPAIR_PATH?.trim();
   if (keypairPath) {
+    const st = lstatSync(keypairPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(
+        `Refusing to read ${keypairPath}: keypair path must be a regular non-symlink file`
+      );
+    }
     if (process.platform !== "win32") {
-      const mode = statSync(keypairPath).mode & 0o777;
+      const mode = st.mode & 0o777;
       if ((mode & 0o077) !== 0) {
         throw new Error(
           `Refusing to read ${keypairPath} with mode ${mode.toString(
@@ -46,7 +52,6 @@ async function main(): Promise<void> {
     process.argv.find((a) => a.startsWith("--mode="))?.split("=")[1] ??
     "discover";
   await agent.auth.authenticate();
-  if (live) await agent.tasks.onboard().catch(() => undefined);
 
   const { tasks } = await agent.tasks.listAvailable<Record<string, unknown>>(
     50
@@ -69,7 +74,7 @@ async function main(): Promise<void> {
     )}`;
     console.log("LeanProof target:", details.task_id, contentId.slice(0, 44));
     if (live) {
-      await agent.tasks.claimAndExecute(id);
+      // Platform 10/11 Open Competition Lean tasks are $0-gas direct submit (never claim-first).
       console.log(
         await agent.tasks.submitAndExecute(id, contentId, {
           extra: { proof_lean: proof },

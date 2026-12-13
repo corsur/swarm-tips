@@ -32,6 +32,7 @@ import {
   classifyMathlibProbeSlice,
   fetchSettledMainnetIndex,
   findUnbakedSwarmDefsImports,
+  getRpcUrl,
   hasExistentialUniversalStructure,
   inlineSwarmProofsImportsForCompat,
   isStrictFvEnvEnabled,
@@ -59,6 +60,7 @@ import {
 } from "./seed-lean-catalog";
 import {
   buildBaselineElaborationHarness,
+  buildRedTeamHarnessFile,
   buildTrivialClosureCandidates,
   checkAxiomOutputIsStandard,
   compileRedTeamCandidate,
@@ -1981,12 +1983,84 @@ async function runUnitTests(): Promise<void> {
         /TRIVIAL-CLOSURE INFRA ERROR.*Lake root does not exist/
       );
 
-      // 17b. Baseline elaboration harness checks _root_.statementProp and _root_.True
+      // 17a-v6. Policy v6 (v4.35.0) MUST fail closed when missing or mismatched toolchain (never fall back to v4.33.0-rc2)
+      const v6Stmt =
+        "-- @lean-policy: 6\nimport Mathlib\ndef statementProp : Prop := ∀ n : Nat, n = n\n";
+      const fakeV6RootGood = path.join(tmpBase, "fake-v6-good");
+      const fakeV6RootWrong = path.join(tmpBase, "fake-v6-wrong");
+      const fakeV6RootMissingTc = path.join(tmpBase, "fake-v6-no-tc");
+      fs.mkdirSync(fakeV6RootGood, { recursive: true });
+      fs.mkdirSync(fakeV6RootWrong, { recursive: true });
+      fs.mkdirSync(fakeV6RootMissingTc, { recursive: true });
+      fs.writeFileSync(
+        path.join(fakeV6RootGood, "lean-toolchain"),
+        "leanprover/lean4:v4.35.0\n"
+      );
+      fs.writeFileSync(
+        path.join(fakeV6RootWrong, "lean-toolchain"),
+        "leanprover/lean4:v4.33.0-rc2\n"
+      );
+      assert.throws(
+        () => resolveRedTeamLakeRoot(v6Stmt, { env: {} }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*SWARM_POLICY_V6_LAKE_ROOT/
+      );
+      assert.throws(
+        () =>
+          resolveRedTeamLakeRoot(v6Stmt, {
+            env: { SWARM_POLICY_V6_LAKE_ROOT: fakeV6RootMissingTc },
+          }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*missing lean-toolchain/
+      );
+      assert.throws(
+        () =>
+          resolveRedTeamLakeRoot(v6Stmt, {
+            env: { SWARM_POLICY_V6_LAKE_ROOT: fakeV6RootWrong },
+          }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*toolchain mismatch.*v4\.35\.0/
+      );
+      assert.equal(
+        resolveRedTeamLakeRoot(v6Stmt, {
+          env: { SWARM_POLICY_V6_LAKE_ROOT: fakeV6RootGood },
+        }),
+        path.resolve(fakeV6RootGood)
+      );
+
+      // 17b. Baseline elaboration & red-team harnesses qualify @_root_.statementProp (E4-5)
       const harness = buildBaselineElaborationHarness(
         "def statementProp : Prop := True\n"
       );
       assert.ok(harness.includes("example : Prop := @_root_.statementProp"));
       assert.ok(harness.includes("example : _root_.True := _root_.True.intro"));
+      const rtProve = buildRedTeamHarnessFile(
+        "def statementProp : Prop := True\n",
+        "theorem proof : statementProp := trivial\n",
+        "prove"
+      );
+      assert.ok(rtProve.includes("example : @_root_.statementProp := proof"));
+      const rtDisprove = buildRedTeamHarnessFile(
+        "def statementProp : Prop := False\n",
+        "theorem disproof : ¬ statementProp := id\n",
+        "disprove"
+      );
+      assert.ok(
+        rtDisprove.includes("example : ¬ (@_root_.statementProp) := disproof")
+      );
+
+      // 17c. getRpcUrl falls back cleanly when env vars or secret reader return empty string (F13-7)
+      assert.equal(
+        getRpcUrl(true, {
+          env: { SOLANA_RPC_URL: "", MAINNET_RPC: "" },
+          secretReader: () => "",
+        }),
+        "https://api.mainnet-beta.solana.com"
+      );
+      assert.equal(
+        getRpcUrl(false, {
+          env: { DEVNET_RPC: "", SOLANA_RPC_URL: "" },
+          secretReader: () => "",
+        }),
+        "https://api.devnet.solana.com"
+      );
 
       // Deterministic mock `lake` binary simulating `lake env lean <file>`
       const mockLakeJs = path.join(tmpBase, "mock-lake.cjs");

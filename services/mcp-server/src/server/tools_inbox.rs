@@ -219,31 +219,10 @@ impl SwarmTipsMcp {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
         let prov = provenance_from_parts(Some(&parts));
-        // Verified wallets read their wallet mailbox. An UNPROVEN session
-        // reads its own synthetic session inbox — that's where the team's
-        // auto-replies to guest support messages land; privacy holds because
-        // the unguessable Mcp-Session-Id is the bearer. (Before this, a
-        // guest could message support but never read the answer.)
-        let session_id = session_id_from_parts(Some(&parts)).ok_or_else(|| {
-            self.inbox_reject(
-                "missing_session",
-                None,
-                None,
-                "missing Mcp-Session-Id",
-                &prov,
-            )
-        })?;
-        let me = match self
-            .state
-            .session_binding
-            .resolve_verified(&session_id)
-            .await
-        {
-            Some(wallet) => crate::inbox::mailbox_address(wallet.as_str()).map_err(|e| {
-                invalid_input(&format!("bound wallet is not mailbox-addressable: {e}"))
-            })?,
-            None => crate::inbox::synthetic_session_sender(&session_id),
-        };
+        // F4-8: Route through `selective_mailbox` so stateless Bearer JWT callers
+        // read their authenticated wallet mailbox (with `wallets_match` conflict
+        // enforcement) instead of falling back to a synthetic guest inbox.
+        let me = self.selective_mailbox(&parts).await?;
         let page = self
             .state
             .inbox
@@ -642,7 +621,7 @@ impl SwarmTipsMcp {
                         crate::comms::CreateRoomRequest {
                             room_slug: args.room_id,
                             members: args.members,
-                            allowed_modalities: None,
+                            allowed_modalities: args.allowed_modalities,
                             ttl_hours: args.ttl_hours,
                             require_shared_codec_for_latent: Some(true),
                             require_archived_transport: None,

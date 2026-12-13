@@ -36,12 +36,18 @@ async function expectErr(
   pattern: RegExp,
   when: string
 ): Promise<void> {
+  let failed = false;
+  let caught: unknown;
   try {
     await p;
-    assert.fail(`expected ${pattern} ${when}, got success`);
   } catch (e: unknown) {
-    assert.match(String(e), pattern, `wrong error ${when}`);
+    failed = true;
+    caught = e;
   }
+  if (!failed) {
+    assert.fail(`expected ${pattern} ${when}, got success`);
+  }
+  assert.match(String(caught), pattern, `wrong error ${when}`);
 }
 
 /** Gate `t < deadline` (e.g. challenge_task): live at deadline−1, dead at the

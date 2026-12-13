@@ -662,10 +662,10 @@ contract CrossChainGameTest is Test {
         _fund(id, true);
         _lock(id, tranche);
 
-        // Shrink maxClaimWindowSecs to the floor (60), far below the locked cert's
-        // claimWindowSecs (CLAIM_WINDOW=3600).
+        // Shrink maxClaimWindowSecs to the valid floor above 2*SKEW (1801), still
+        // far below the locked cert's claimWindowSecs (CLAIM_WINDOW=3600).
         vm.prank(owner);
-        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 60, SKEW);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 2 * SKEW + 1, SKEW);
 
         CertLib.MatchLiveCert memory cert = _cert(id, true, tranche);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
@@ -899,11 +899,11 @@ contract CrossChainGameTest is Test {
         uint256 matchDeadline = block.timestamp + 2 days; // _fund used this
         uint256 snapshotOpensAt = matchDeadline + 7 * CLAIM_WINDOW + 2 * SKEW;
 
-        // Owner shrinks window + skew to the floor (60) AFTER the lock.
+        // Owner shrinks window + skew to the minimum valid values (121, 60) AFTER the lock.
         vm.prank(owner);
-        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 60, 60);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 121, 60);
 
-        // A non-snapshotted opensAt would be matchDeadline + 7*60 + 2*60 = +540; warp
+        // A non-snapshotted opensAt would be matchDeadline + 7*121 + 2*60 = +967; warp
         // past that but before the snapshot (matchDeadline + 7*3600 + 1800) — the
         // snapshot still gates the refund.
         vm.warp(matchDeadline + 1000);
@@ -1752,6 +1752,140 @@ contract CrossChainGameTest is Test {
         CertLib.Checkpoint memory cp4Late = _checkpoint(CertLib.matchLiveDigest(certS4Late), 4, 1, 0, 1);
         vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
         game.openClaim(certS4Late, cp4Late, _liveSigs(certS4Late), _cpSigs(cp4Late));
+    }
+
+    /// W2-CRIT-1 (E1-1 / E1-3 / F2-1 / F2-2 / F3-1) regression:
+    /// Split lock window gives the operator/watchtower an exclusive mirror-lock
+    /// grace window `(fundDeadline - 2*S, fundDeadline]` (even past `quoteValidUntil`),
+    /// while non-operators are cut off at `fundDeadline - 2*S` and `refundNoCert`
+    /// remains gated strictly after `fundDeadline + 2*S`.
+    function test_W2_CRIT1_splitLockWindow_operatorGraceAndRefundParity() public {
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 fundDeadline = nowTs + 3600;
+        uint64 matchDeadline = nowTs + 7200;
+
+        // (a) Non-operator rejected inside (fundDeadline - 2*S, fundDeadline], accepted at exact boundary.
+        bytes32 idNonOp = keccak256("w2-crit1-non-op");
+        _fundWithDeadlines(idNonOp, true, fundDeadline, matchDeadline);
+
+        vm.warp(fundDeadline - 2 * SKEW + 1);
+        CertLib.MatchLiveCert memory certLateNonOp =
+            _certMd(idNonOp, true, STAKE, fundDeadline - 2 * SKEW + 1, matchDeadline);
+        certLateNonOp.quoteMaxAgeSecs = 60;
+        vm.prank(player);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.lockTranche(certLateNonOp, _sign(operatorPk, CertLib.matchLiveDigest(certLateNonOp)));
+
+        // Non-operator succeeds at exact `fundDeadline - 2*S` with fresh quote <= fundDeadline.
+        bytes32 idNonOpBoundary = keccak256("w2-crit1-non-op-boundary");
+        vm.warp(nowTs);
+        _fundWithDeadlines(idNonOpBoundary, true, fundDeadline, matchDeadline);
+        vm.warp(fundDeadline - 2 * SKEW);
+        CertLib.MatchLiveCert memory certBoundary =
+            _certMd(idNonOpBoundary, true, STAKE, fundDeadline - 2 * SKEW, matchDeadline);
+        certBoundary.quoteMaxAgeSecs = 60;
+        vm.prank(makeAddr("thirdPartyCranker"));
+        game.lockTranche(certBoundary, _sign(operatorPk, CertLib.matchLiveDigest(certBoundary)));
+        assertEq(uint8(_status(idNonOpBoundary)), uint8(CrossChainGame.Status.Locked));
+
+        // (b) Operator (`operatorSigner`) succeeds inside (fundDeadline - 2*S, fundDeadline]
+        //     EVEN AFTER `quoteValidUntil` has expired, AND `settle()` succeeds afterward!
+        bytes32 idOpGrace = keccak256("w2-crit1-op-grace");
+        vm.warp(nowTs);
+        _fundWithDeadlines(idOpGrace, true, fundDeadline, matchDeadline);
+        CertLib.MatchLiveCert memory certExpiredQuote = _certMd(idOpGrace, true, STAKE, nowTs, matchDeadline);
+        certExpiredQuote.quoteMaxAgeSecs = 60; // quoteValidUntil = nowTs + 60 << fundDeadline
+        bytes memory opSig = _sign(operatorPk, CertLib.matchLiveDigest(certExpiredQuote));
+
+        vm.warp(fundDeadline); // exact fundDeadline, well past quoteValidUntil and fundDeadline - 2*S
+        vm.prank(operatorSigner);
+        game.lockTranche(certExpiredQuote, opSig);
+        assertEq(uint8(_status(idOpGrace)), uint8(CrossChainGame.Status.Locked));
+
+        // Subsequent settle() on that operator-mirror-locked match MUST succeed (not revert StaleQuote).
+        bytes32 liveDigest = CertLib.matchLiveDigest(certExpiredQuote);
+        CertLib.OutcomeCert memory oc = _outcome(idOpGrace, liveDigest, CertLib.HETERO_P2_WINS);
+        game.settle(certExpiredQuote, oc, _liveSigs(certExpiredQuote), _ocSigs(oc));
+        assertEq(uint8(_status(idOpGrace)), uint8(CrossChainGame.Status.Settled));
+
+        // Owner can also execute mirror-lock inside the exclusive grace window, and openClaim() succeeds.
+        bytes32 idOwnerGrace = keccak256("w2-crit1-owner-grace");
+        vm.warp(nowTs);
+        _fundWithDeadlines(idOwnerGrace, true, fundDeadline, matchDeadline);
+        CertLib.MatchLiveCert memory certOwnerGrace = _certMd(idOwnerGrace, true, STAKE, nowTs, matchDeadline);
+        certOwnerGrace.quoteMaxAgeSecs = 60;
+        vm.warp(fundDeadline - 2 * SKEW + 1);
+        vm.prank(owner);
+        game.lockTranche(certOwnerGrace, _sign(operatorPk, CertLib.matchLiveDigest(certOwnerGrace)));
+        assertEq(uint8(_status(idOwnerGrace)), uint8(CrossChainGame.Status.Locked));
+        CertLib.Checkpoint memory cp1 = _checkpoint(CertLib.matchLiveDigest(certOwnerGrace), 1, 255, 255, 1);
+        game.openClaim(certOwnerGrace, cp1, _liveSigs(certOwnerGrace), _cpSigs(cp1));
+        assertEq(uint8(_status(idOwnerGrace)), uint8(CrossChainGame.Status.Claiming));
+
+        // (c) Operator rejected strictly after `fundDeadline`.
+        bytes32 idOpAfter = keccak256("w2-crit1-op-after");
+        vm.warp(nowTs);
+        _fundWithDeadlines(idOpAfter, true, fundDeadline, matchDeadline);
+        CertLib.MatchLiveCert memory certAfter = _certMd(idOpAfter, true, STAKE, nowTs, matchDeadline);
+        vm.warp(fundDeadline + 1);
+        vm.prank(operatorSigner);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.lockTranche(certAfter, _sign(operatorPk, CertLib.matchLiveDigest(certAfter)));
+
+        // (d) refundNoCert rejected up to `fundDeadline + 2*S`, succeeds at `+1`.
+        vm.warp(fundDeadline + 2 * SKEW);
+        vm.expectRevert(CrossChainGame.DeadlineNotReached.selector);
+        game.refundNoCert(idOpAfter);
+
+        vm.warp(fundDeadline + 2 * SKEW + 1);
+        game.refundNoCert(idOpAfter);
+        assertEq(uint8(_status(idOpAfter)), uint8(CrossChainGame.Status.RefundedNoCert));
+    }
+
+    /// F3-5: `_validateConfig` rejects `maxClaimWindowSecs <= 2 * skewMarginSecs`
+    /// on both `initialize` and `setConfig` so `lockTranche` can never be silently bricked.
+    function test_F3_5_validateConfig_rejectsMaxClaimWindowNotExceedingTwoSkew() public {
+        // Equal to 2 * SKEW -> rejected in setConfig.
+        vm.prank(owner);
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 2 * SKEW, SKEW);
+
+        // Strictly less than 2 * SKEW -> rejected in setConfig.
+        vm.prank(owner);
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 2 * SKEW - 1, SKEW);
+
+        // Equal to 2 * SKEW -> rejected in initialize.
+        bytes memory badInit = abi.encodeCall(
+            CrossChainGame.initialize,
+            (CHAIN_TAG, owner, operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 2 * SKEW, SKEW)
+        );
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
+        new ERC1967Proxy(address(impl), badInit);
+
+        // 2 * SKEW + 1 -> accepted.
+        vm.prank(owner);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 2 * SKEW + 1, SKEW);
+        assertEq(game.maxClaimWindowSecs(), 2 * SKEW + 1);
+    }
+
+    /// F3-7: `proveLocalEquivocation` rejects duplicate submission once recorded.
+    function test_F3_7_proveLocalEquivocation_rejectsDuplicateSubmission() public {
+        bytes32 id = keccak256("f3-7-local-eq-idem");
+        _fund(id, true);
+        _lock(id, STAKE);
+        CertLib.MatchLiveCert memory cert = _cert(id, true, STAKE);
+        bytes32 ld = CertLib.matchLiveDigest(cert);
+        CertLib.Checkpoint memory cpA = _checkpoint(ld, 1, 255, 255, 1);
+        CertLib.Checkpoint memory cpB = _checkpoint(ld, 1, 255, 255, 2);
+        bytes memory sigA = _sign(localSessionPk, CertLib.checkpointDigest(cpA));
+        bytes memory sigB = _sign(localSessionPk, CertLib.checkpointDigest(cpB));
+
+        game.proveLocalEquivocation(id, cpA, cpB, sigA, sigB);
+        assertTrue(game.localEquivocated(id));
+
+        vm.expectRevert(CrossChainGame.InvalidStatus.selector);
+        game.proveLocalEquivocation(id, cpA, cpB, sigA, sigB);
     }
 }
 

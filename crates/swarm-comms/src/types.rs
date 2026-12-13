@@ -975,31 +975,56 @@ pub fn validate_peer_direct_uri_with_options(
             }
         }
         url::Host::Ipv4(ip) => validate_peer_ipv4(ip, allow_private_lan)?,
-        url::Host::Ipv6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                validate_peer_ipv4(mapped, allow_private_lan)?;
-            } else {
-                let segs = ip.segments();
-                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-                let is_aws_meta = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-                if ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_multicast()
-                    || is_link_local
-                    || is_aws_meta
-                {
-                    return Err(CommsValidationError::InvalidPeerUri(format!(
-                        "forbidden loopback/link-local/metadata IPv6 `{ip}` in peer_direct_uri"
-                    )));
-                }
-                if is_ula && !allow_private_lan {
-                    return Err(CommsValidationError::InvalidPeerUri(format!(
-                        "private IPv6 ULA `{ip}` requires AllowlistOnly peer consent"
-                    )));
-                }
-            }
+        url::Host::Ipv6(ip) => validate_peer_ipv6(ip, allow_private_lan)?,
+    }
+    Ok(())
+}
+
+fn validate_peer_ipv6(
+    ip: std::net::Ipv6Addr,
+    allow_private_lan: bool,
+) -> Result<(), CommsValidationError> {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return validate_peer_ipv4(mapped, allow_private_lan);
+    }
+    let segs = ip.segments();
+    let is_aws_meta = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    if is_aws_meta {
+        return Err(CommsValidationError::InvalidPeerUri(format!(
+            "forbidden cloud metadata IPv6 `{ip}` in peer_direct_uri"
+        )));
+    }
+    // Unique Local Addresses (`fc00::/7`) are permitted ONLY when the peer
+    // opted into private LAN endpoints (`AllowlistOnly`).
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    if is_ula {
+        if allow_private_lan {
+            return Ok(());
         }
+        return Err(CommsValidationError::InvalidPeerUri(format!(
+            "private IPv6 ULA `{ip}` requires AllowlistOnly peer consent"
+        )));
+    }
+    // Strict IANA global unicast allowlist (`2000::/3`). Rejects loopback
+    // (`::1`), unspecified (`::`), IPv4-compatible (`::/96`), IPv4-translated
+    // (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), discard
+    // (`100::/64`), link-local (`fe80::/10`), deprecated site-local
+    // (`fec0::/10`), multicast (`ff00::/8`), and all reserved/unallocated space.
+    let is_global_unicast = (segs[0] & 0xe000) == 0x2000;
+    // Reject special-purpose, tunneling, and documentation sub-blocks inside `2000::/3`:
+    // - `2001:0000::/23`: IETF protocol assignments (Teredo `2001::/32`,
+    //   benchmarking `2001:2::/48`, ORCHID `2001:10::/28`, ORCHIDv2 `2001:20::/28`, etc.)
+    // - `2001:0db8::/32`: documentation (RFC 3849)
+    // - `2002::/16`: 6to4 (embeds arbitrary IPv4, deprecated RFC 7526)
+    // - `3fff::/20`: documentation (RFC 9637)
+    let is_special_global = (segs[0] == 0x2001
+        && ((segs[1] & 0xfe00) == 0x0000 || segs[1] == 0x0db8))
+        || segs[0] == 0x2002
+        || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000);
+    if !is_global_unicast || is_special_global {
+        return Err(CommsValidationError::InvalidPeerUri(format!(
+            "forbidden non-global/special-purpose IPv6 `{ip}` in peer_direct_uri"
+        )));
     }
     Ok(())
 }
@@ -1011,6 +1036,10 @@ fn validate_peer_ipv4(
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
     let is_alibaba_meta = octets == [100, 100, 100, 200];
+    let is_ietf_or_reserved = (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || octets[0] >= 240;
     if ip.is_loopback()
         || ip.is_link_local()
         || ip.is_unspecified()
@@ -1018,6 +1047,7 @@ fn validate_peer_ipv4(
         || ip.is_multicast()
         || octets[0] == 0
         || is_alibaba_meta
+        || is_ietf_or_reserved
     {
         return Err(CommsValidationError::InvalidPeerUri(format!(
             "forbidden loopback/link-local/metadata IP `{ip}` in peer_direct_uri"
@@ -1320,5 +1350,80 @@ mod tests {
 
         env.source_family = Some("covert prompt injection payload".into());
         assert!(env.validate().is_err());
+    }
+
+    #[test]
+    fn f2_7_peer_direct_uri_ipv6_global_unicast_allowlist_blocks_tunnel_and_reserved_ranges() {
+        let unconditionally_blocked = [
+            // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+            "https://[64:ff9b::169.254.169.254]/kv",
+            "https://[64:ff9b::127.0.0.1]/kv",
+            "https://[64:ff9b:1::10.0.0.1]/kv",
+            // Deprecated IPv4-compatible (::/96) & IPv4-translated (::ffff:0:0:0/96)
+            "https://[::127.0.0.1]/kv",
+            "https://[::169.254.169.254]/kv",
+            "https://[::ffff:0:127.0.0.1]/kv",
+            // 6to4 (2002::/16)
+            "https://[2002:a9fe:a9fe::1]/kv",
+            "https://[2002:7f00:0001::1]/kv",
+            // Teredo (2001::/32), benchmarking (2001:2::/48), ORCHID (2001:10::/28, 2001:20::/28)
+            "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/kv",
+            "https://[2001:2::1]/kv",
+            "https://[2001:10::1]/kv",
+            "https://[2001:20::1]/kv",
+            // Documentation (2001:db8::/32, 3fff::/20)
+            "https://[2001:db8::1]/kv",
+            "https://[3fff::1]/kv",
+            // Discard (100::/64), site-local (fec0::/10), link-local (fe80::/10), AWS IMDSv6
+            "https://[100::1]/kv",
+            "https://[fec0::1]/kv",
+            "https://[fe80::1]/kv",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            // Non-2000::/3 reserved/unallocated space
+            "https://[4000::1]/kv",
+            "https://[ff02::1]/kv",
+        ];
+
+        for uri in unconditionally_blocked {
+            assert!(
+                validate_peer_direct_uri_with_options(uri, false).is_err(),
+                "must reject {uri} when allow_private_lan=false"
+            );
+            assert!(
+                validate_peer_direct_uri_with_options(uri, true).is_err(),
+                "must reject {uri} even when allow_private_lan=true"
+            );
+            assert!(
+                !is_public_routable_peer_direct_uri(uri),
+                "must not consider {uri} publicly routable"
+            );
+        }
+
+        // ULA (fc00::/7 minus AWS IMDS) is allowed ONLY with AllowlistOnly private LAN consent.
+        assert!(
+            validate_peer_direct_uri_with_options("https://[fd12:3456:789a::1]/kv", true).is_ok()
+        );
+        assert!(
+            validate_peer_direct_uri_with_options("https://[fd12:3456:789a::1]/kv", false).is_err()
+        );
+        assert!(!is_public_routable_peer_direct_uri(
+            "https://[fd12:3456:789a::1]/kv"
+        ));
+
+        // Legitimate IANA global unicast IPv6 endpoints continue to pass.
+        for valid in [
+            "https://[2606:4700:4700::1111]:8443/kv",
+            "https://[2001:4860:4860::8888]/kv",
+            "https://[2a00:1450:4001:800::200e]/kv",
+        ] {
+            assert!(
+                validate_peer_direct_uri_with_options(valid, false).is_ok(),
+                "valid global unicast {valid} must be accepted"
+            );
+            assert!(
+                is_public_routable_peer_direct_uri(valid),
+                "valid global unicast {valid} must be publicly routable"
+            );
+        }
     }
 }

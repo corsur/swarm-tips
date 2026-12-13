@@ -47,15 +47,21 @@ describe("harness/retry-read (devnet read-after-write)", () => {
   });
 
   it("readWhenVisible surfaces the underlying error once attempts are exhausted", async () => {
+    let failed = false;
+    let caught: unknown;
     try {
       await readWhenVisible(flakyReader(10, ["never"]), {
         attempts: 3,
         delayMs: 1,
       });
-      assert.fail("expected the missing-account error to surface");
-    } catch (e) {
-      assert.match(String(e), /does not exist/);
+    } catch (e: unknown) {
+      failed = true;
+      caught = e;
     }
+    if (!failed) {
+      assert.fail("expected the missing-account error to surface");
+    }
+    assert.match(String(caught), /does not exist/);
   });
 
   it("readWhenAdvanced retries past a stale pre-tx status", async () => {

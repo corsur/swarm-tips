@@ -54,8 +54,13 @@ from models import (
     MAX_KV_VALUE_SLOT_L2_NORM_FP16,
     NUM_KV_SLOTS,
     QWEN_RECEIVER_REPO,
+    QWEN_V2_LAYERS,
+    QWEN_V2_RECEIVER_REPO,
+    RECEIVER_SPECS,
     SMOL_ANCHOR_LAYERS,
     SMOL_ANCHOR_REPO,
+    V1_CODEC_ID,
+    V2_CODEC_ID,
     UniversalNeuraleseTranslator,
     clear_device_cache,
     default_device,
@@ -1063,17 +1068,62 @@ def evaluate_coop_from_scores(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_receiver_repo(
+    codec: dict[str, Any] | None = None,
+    codec_id: str | None = None,
+    *,
+    n_layers: int | None = None,
+) -> str:
+    """Resolve the frozen receiver HF repo for a codec manifest, codec_id, or KV layer count."""
+    if isinstance(codec, dict):
+        explicit = codec.get("receiver_model")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        if n_layers is None:
+            kv_shape = codec.get("kv_shape")
+            if isinstance(kv_shape, (list, tuple)) and kv_shape:
+                try:
+                    n_layers = int(kv_shape[0])
+                except (TypeError, ValueError):
+                    pass
+
+    raw_cid = str(codec_id or (codec.get("codec_id") if isinstance(codec, dict) else "") or "").strip()
+    if raw_cid == "v2":
+        raw_cid = V2_CODEC_ID
+    elif raw_cid == "v1":
+        raw_cid = V1_CODEC_ID
+    if raw_cid:
+        for repo, spec in RECEIVER_SPECS.items():
+            if raw_cid in (
+                spec.get("v1_codec_id"),
+                spec.get("v2_codec_id"),
+                spec.get("v3_codec_id"),
+            ):
+                return repo
+
+    if n_layers == QWEN_V2_LAYERS:
+        return QWEN_V2_RECEIVER_REPO
+    return QWEN_RECEIVER_REPO
+
+
 def resolve_codec_manifest(
     comms_url: str = DEFAULT_COMMS_URL,
     codec_id: str = DEFAULT_CODEC_ID,
     offline: bool = False,
 ) -> dict[str, Any]:
-    """Fetch official codec manifest or fall back cleanly to pinned v1 constants when offline."""
+    """Fetch official codec manifest or fall back cleanly to pinned constants when offline."""
+    resolved_id = (
+        V2_CODEC_ID
+        if codec_id.strip() == "v2"
+        else V1_CODEC_ID
+        if codec_id.strip() == "v1"
+        else codec_id.strip()
+    )
     if not offline:
         try:
             reg = list_official_codecs(comms_url)
             for c in reg.get("codecs", []):
-                if c.get("codec_id") == codec_id:
+                if c.get("codec_id") == resolved_id:
                     return c
         except Exception:
             pass
@@ -1086,11 +1136,20 @@ def resolve_codec_manifest(
         }
         for repo, sha in PINNED_PROCRUSTES_SHAS.items()
     ]
+    receiver_repo = _resolve_receiver_repo(None, resolved_id)
+    spec = RECEIVER_SPECS.get(receiver_repo, {})
+    kv_shape = [
+        int(spec.get("qwen_layers", DEFAULT_KV_SHAPE[0])),
+        2,
+        int(spec.get("qwen_kv_heads", DEFAULT_KV_SHAPE[2])),
+        int(spec.get("default_n_slots", NUM_KV_SLOTS)),
+        int(spec.get("qwen_head_dim", DEFAULT_KV_SHAPE[4])),
+    ]
     return {
-        "codec_id": codec_id,
-        "receiver_model": QWEN_RECEIVER_REPO,
+        "codec_id": resolved_id,
+        "receiver_model": receiver_repo,
         "anchor_model": SMOL_ANCHOR_REPO,
-        "kv_shape": list(DEFAULT_KV_SHAPE),
+        "kv_shape": kv_shape,
         "translator_url": f"{WEIGHTS_RELEASE_BASE_URL}/{PINNED_TRANSLATOR_FILENAME}",
         "translator_sha256": PINNED_TRANSLATOR_SHA256,
         "aligned_models": aligned,
@@ -1395,8 +1454,9 @@ def _run_domain_suite(
         del model
         clear_device_cache(device)
 
-    print(f"[COOP-{domain.upper()}] Scoring all conditions on frozen {QWEN_RECEIVER_REPO} coordinator...", flush=True)
-    qwen, qwen_tok = load_hf_causal_lm(QWEN_RECEIVER_REPO, device=device)
+    receiver_repo = _resolve_receiver_repo(codec, codec.get("codec_id"))
+    print(f"[COOP-{domain.upper()}] Scoring all conditions on frozen {receiver_repo} coordinator...", flush=True)
+    qwen, qwen_tok = load_hf_causal_lm(receiver_repo, device=device)
     qwen_tok.padding_side = "left"
 
     n_layers = int(qwen.config.num_hidden_layers)
@@ -1704,8 +1764,8 @@ def run_coop_benchmark(
         "hardware": hw_label,
         "seed": seed,
         "codec": {
-            "codec_id": codec_id,
-            "receiver_model": QWEN_RECEIVER_REPO,
+            "codec_id": codec.get("codec_id", codec_id),
+            "receiver_model": _resolve_receiver_repo(codec, codec_id),
             "anchor_model": SMOL_ANCHOR_REPO,
             "anchor_layers": list(SMOL_ANCHOR_LAYERS),
             "kv_slots": NUM_KV_SLOTS,
@@ -1882,6 +1942,7 @@ def run_live_coop_coordinator(
     auth_token: str | None = None,
     wait_ms: int = 15000,
     reputation_state_path: str | Path | None = None,
+    allow_peer_direct: bool = False,
 ) -> dict[str, Any]:
     """Receive, fail-closed validate (`allow_metadata=False`), and score packets in a live `swarm:coop-*` room.
 
@@ -1899,10 +1960,12 @@ def run_live_coop_coordinator(
         auth_token=auth_token,
     )
     client = SwarmCommsClient(comms_url, ident.jwt)
+    if getattr(client, "identity", None) is None and hasattr(client, "identity"):
+        client.identity = ident
     try:
         codec_spec = {
-            "codec_id": codec_id,
-            "anchor_family": "qwen2.5",
+            "codec_id": codec.get("codec_id", codec_id),
+            "anchor_family": codec.get("anchor_family", "qwen2.5"),
             "kv_shape": kv_shape,
             "dtypes": ["bf16"],
             "rope_mode": "pre_rope",
@@ -1927,10 +1990,28 @@ def run_live_coop_coordinator(
             fam = str(env.get("source_family", "unknown"))
             sha = str(env.get("tensor_sha256", ""))
             try:
-                if env["transport"] == "gcs_ephemeral":
-                    raw_rx, _ = client.download_latent_blob(env["blob_path"])
+                pkt_transport = str(env.get("transport") or "").strip()
+                blob_path = str(env.get("blob_path") or "").strip()
+                if not blob_path and env.get("packet_id"):
+                    blob_path = f"/v1/comms/latent/{str(env['packet_id']).strip()}/blob"
+                if pkt_transport == "peer_direct" or (env.get("peer_direct_uri") and not blob_path):
+                    if not allow_peer_direct:
+                        raise LatentSecurityError(
+                            "peer_direct_uri disabled by default; use gcs_ephemeral transport "
+                            "(pass --allow-peer-direct to opt in)"
+                        )
+                    peer_uri = str(env.get("peer_direct_uri") or "").strip()
+                    if not peer_uri:
+                        raise LatentSecurityError("peer_direct latent_packet missing peer_direct_uri")
+                    raw_rx = fetch_peer_direct_blob(peer_uri)
+                elif pkt_transport in ("", "gcs_ephemeral"):
+                    if not blob_path:
+                        raise LatentSecurityError("gcs_ephemeral latent_packet missing blob_path")
+                    raw_rx, _ = client.download_latent_blob(blob_path)
                 else:
-                    raw_rx = fetch_peer_direct_blob(env["peer_direct_uri"])
+                    raise LatentSecurityError(
+                        f"unsupported latent transport {pkt_transport!r}; only 'gcs_ephemeral' is permitted"
+                    )
                 tensor_rx = validate_and_load_kv_safetensors(
                     raw_rx,
                     sha,
@@ -1961,7 +2042,9 @@ def run_live_coop_coordinator(
             "quarantined": quarantined,
         }
 
-    qwen, qwen_tok = load_hf_causal_lm(QWEN_RECEIVER_REPO, device=device)
+    rx_layers = int(rx_k[0].shape[1]) if rx_k and rx_k[0].ndim >= 2 else (int(kv_shape[0]) if kv_shape else None)
+    receiver_repo = _resolve_receiver_repo(codec, codec_id, n_layers=rx_layers)
+    qwen, qwen_tok = load_hf_causal_lm(receiver_repo, device=device)
     q_text = _kv_query_prompt(query, domain="mbpp")
     raw_scores = score_kv_candidates(qwen, qwen_tok, torch.cat(rx_k, dim=0), torch.cat(rx_v, dim=0), q_text)
     del qwen

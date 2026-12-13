@@ -401,6 +401,31 @@ contract CoordinationGameV4EscrowTest is Test {
         assertEq(game.withdrawable(alice), 1 ether - 2 * STAKE);
     }
 
+    /// F3-6: Calling `deposit()` when an active session has `sessionMaxSpendWei`
+    /// set to `type(uint256).max` (or near it) must saturate cleanly at
+    /// `type(uint256).max` instead of reverting with arithmetic overflow.
+    function test_F3_6_depositSaturatesSessionMaxSpendWeiAtUint256Max() public {
+        vm.prank(alice);
+        game.openSession(sessionKey, _expiry());
+
+        vm.prank(alice);
+        game.setSessionSpendCap(type(uint256).max);
+        assertEq(game.sessionMaxSpendWei(alice), type(uint256).max);
+
+        vm.prank(alice);
+        game.deposit{value: STAKE}();
+        assertEq(game.withdrawable(alice), STAKE, "deposit credited to withdrawable");
+        assertEq(game.sessionMaxSpendWei(alice), type(uint256).max, "cap saturated at uint256.max");
+
+        // Near-max cap also saturates instead of overflowing.
+        vm.prank(alice);
+        game.setSessionSpendCap(type(uint256).max - 1);
+        vm.prank(alice);
+        game.deposit{value: STAKE}();
+        assertEq(game.withdrawable(alice), 2 * STAKE);
+        assertEq(game.sessionMaxSpendWei(alice), type(uint256).max, "near-max cap saturated at uint256.max");
+    }
+
     /// Destructure the public `games` getter. Kept in one place so a struct
     /// change breaks compilation here rather than silently shifting a field.
     function _game(bytes32 gameId)

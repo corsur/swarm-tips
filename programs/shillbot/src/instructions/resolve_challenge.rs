@@ -26,13 +26,19 @@ pub fn resolve_challenge(ctx: Context<ResolveChallenge>, challenger_won: bool) -
         now,
     )
     .map_err(|err| error!(ShillbotError::from(err)))?;
-    if !challenger_won {
+    // F1-1 & F1-5: validate recipient against the combined total agent payout
+    // (`escrow_to_agent + bond_to_agent`) and skip completely when total is 0.
+    let agent_payout = plan.escrow_to_agent.saturating_add(plan.bond_to_agent);
+    let payout_target = if !challenger_won && agent_payout > 0 {
         crate::instructions::finalize_task::validate_payout_recipient(
             &ctx.accounts.agent,
             task,
             ctx.remaining_accounts,
-        )?;
-    }
+            agent_payout,
+        )?
+    } else {
+        crate::instructions::finalize_task::ResolvedPayoutTarget::Agent
+    };
     let task_agent = task.agent;
     let task_id = task.task_id;
     let composite_score = task.composite_score;
@@ -45,6 +51,14 @@ pub fn resolve_challenge(ctx: Context<ResolveChallenge>, challenger_won: bool) -
     // Interactions: execute planned escrow & bond transfers.
     let task_info = task.to_account_info();
     let challenge_info = challenge.to_account_info();
+    let agent_dest = match payout_target {
+        crate::instructions::finalize_task::ResolvedPayoutTarget::Agent => {
+            ctx.accounts.agent.to_account_info()
+        }
+        crate::instructions::finalize_task::ResolvedPayoutTarget::TreasuryFallback => {
+            ctx.accounts.treasury.to_account_info()
+        }
+    };
     if plan.should_update_agent_stats {
         crate::instructions::finalize_task::update_agent_stats(
             ctx.remaining_accounts,
@@ -55,11 +69,7 @@ pub fn resolve_challenge(ctx: Context<ResolveChallenge>, challenger_won: bool) -
         )?;
     }
     if plan.escrow_to_agent > 0 {
-        transfer_lamports(
-            &task_info,
-            &ctx.accounts.agent.to_account_info(),
-            plan.escrow_to_agent,
-        )?;
+        transfer_lamports(&task_info, &agent_dest, plan.escrow_to_agent)?;
     }
     if plan.escrow_to_treasury > 0 {
         transfer_lamports(
@@ -82,14 +92,10 @@ pub fn resolve_challenge(ctx: Context<ResolveChallenge>, challenger_won: bool) -
             plan.bond_to_challenger,
         )?;
     }
-    if plan.bond_to_agent > 0 || (!challenger_won && plan.bond_slashed > 0) {
-        transfer_lamports(
-            &challenge_info,
-            &ctx.accounts.agent.to_account_info(),
-            plan.bond_to_agent,
-        )?;
+    if plan.bond_to_agent > 0 {
+        transfer_lamports(&challenge_info, &agent_dest, plan.bond_to_agent)?;
     }
-    if plan.bond_to_treasury > 0 || (!challenger_won && plan.bond_slashed > 0) {
+    if plan.bond_to_treasury > 0 {
         transfer_lamports(
             &challenge_info,
             &ctx.accounts.treasury.to_account_info(),

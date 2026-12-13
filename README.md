@@ -265,16 +265,16 @@ Anyone can challenge a verified task during the 24-hour challenge window by post
 
 ## Deployment
 
-All deploys go through CI (GitHub Actions); local mainnet deploys are forbidden. Triggers are per-program (canonical detail: [MAINNET_DEPLOY.md](./MAINNET_DEPLOY.md)):
+All deploys go through CI (GitHub Actions); local mainnet deploys are forbidden. All four Solana programs run staged `test → deploy-devnet → deploy-mainnet` on merges to `main` (path-filtered, gated by `.github/mainnet-auto-deploy.yml`), plus `main`-only manual dispatch (canonical detail: [MAINNET_DEPLOY.md](./MAINNET_DEPLOY.md)):
 
 | Program | Devnet | Mainnet |
 |---|---|---|
-| `coordination_game` | manual dispatch | **auto on merge to `main`** (after tests) + manual dispatch |
-| `shillbot` | **auto on merge to `main`** | **auto on merge to `main`**, staged behind the devnet deploy, + manual dispatch |
-| `extension_registry` | manual dispatch | manual dispatch |
-| `extension_credit` | manual dispatch | no mainnet job (devnet-only) |
+| `coordination_game` | **auto on merge to `main`** (after tests) + `main`-only manual dispatch | **auto on merge to `main`**, staged behind devnet, + `main`-only manual dispatch |
+| `shillbot` | **auto on merge to `main`** (after tests) + `main`-only manual dispatch | **auto on merge to `main`**, staged behind devnet, + `main`-only manual dispatch |
+| `extension_registry` | **auto on merge to `main`** (after tests) + `main`-only manual dispatch | **auto on merge to `main`**, staged behind devnet, + `main`-only manual dispatch |
+| `extension_credit` | **auto on merge to `main`** (after tests) + `main`-only manual dispatch | **auto on merge to `main`**, staged behind devnet, + `main`-only manual dispatch |
 
-EVM contracts deploy via `deploy-evm-testnet.yml` / `deploy-evm-mainnet.yml` (manual dispatch) with Foundry scripts in `evm/script/`; `auto-upgrade-evm-testnet.yml` additionally auto-upgrades the testnet V4 proxy after a green `EVM Contracts` CI run on `main`.
+EVM contracts deploy via `deploy-evm-testnet.yml` / `deploy-evm-mainnet.yml` (`main`-only manual dispatch) with Foundry scripts in `evm/script/`; `auto-upgrade-evm-testnet.yml` auto-upgrades the Base Sepolia testnet `CoordinationGameV4` and `CrossChainGame` proxies after a green `EVM Contracts` push run on `main`, while Mainnet UUPS upgrades require explicit `main`-only `workflow_dispatch` with `environment: mainnet` and `EVM_MAINNET_DEPLOYER`.
 
 ## Code Standards
 

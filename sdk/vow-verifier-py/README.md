@@ -28,7 +28,11 @@ For non-Shillbot protocols, supply your own `ProtocolHandler`:
 ```python
 from vow_verifier import ProtocolHandler, verify_v1
 
-my_protocol = ProtocolHandler(decode=my_decoder, resolve_state=my_resolver)
+my_protocol = ProtocolHandler(
+    decode=my_decoder,
+    resolve_state=my_resolver,
+    valid_states=my_valid_states,
+)
 verify_v1(attestation, my_protocol, rpc)
 ```
 

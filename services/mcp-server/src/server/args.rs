@@ -657,6 +657,9 @@ pub struct XchainBuildRefundXmatchArgs {
     pub match_payload: serde_json::Value,
     /// "timeout" (default) or "nocert".
     pub kind: Option<String>,
+    /// Optional cluster selector (`true` = mainnet, `false` = devnet). Inferred from match legs when omitted.
+    #[serde(default)]
+    pub is_mainnet: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
@@ -919,6 +922,9 @@ pub struct AgentManageSwarmRoomArgs {
     pub members: Vec<swarm_comms::RoomMember>,
     /// Member to add for add_member.
     pub member: Option<swarm_comms::RoomMember>,
+    /// Allowed modalities for create (text | latent_packet | protocol_event).
+    #[serde(default)]
+    pub allowed_modalities: Option<Vec<swarm_comms::CommsModality>>,
     /// TTL hours (1..=168, default 24).
     pub ttl_hours: Option<u64>,
 }

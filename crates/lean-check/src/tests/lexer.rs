@@ -647,3 +647,74 @@ fn med07_simproc_declare_syntax_cat_unconditional_and_non_modifier_same_line_fai
         valid_let_in.find("prefix").unwrap()
     ));
 }
+
+#[test]
+fn f2_3_guillemet_opaque_identifiers_and_let_in_command_prefix_bypasses_fail_closed() {
+    use crate::lexer::is_in_two_stage_command_position;
+
+    let stmt = "def statementProp : Prop := True";
+
+    // 1. French-guillemet delimiter/attribute/comment/keyword smuggling MUST all fail closed:
+    for bad_proof in [
+        "def «(» := 0 notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def «[» := 0 prefix:65 \"!\" => Not\ntheorem proof : statementProp := trivial",
+        "@[deprecated «]», init foo]\ndef x : Nat := 0\ntheorem proof : statementProp := trivial",
+        "def «/-» := 0\naxiom bad : False\ndef «-/» := 0\ntheorem proof : statementProp := bad.elim",
+        "def «by» := 0\ndef x := «by» notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def «fun» := 0\ndef x := «fun» export Foo (bar)\ntheorem proof : statementProp := trivial",
+        "def «!» := 0\ndef x := «!» notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def «:=» := 0\ndef x := «:=» notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def «» := 0\ntheorem proof : statementProp := trivial",
+    ] {
+        let r = req(stmt, bad_proof, CheckMode::SelfContained);
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Fail { .. }),
+            "guillemet bypass MUST fail precheck_two_stage: `{bad_proof}`"
+        );
+        assert!(
+            check_proof_source(stmt, 1, bad_proof).is_err(),
+            "guillemet bypass MUST fail check_proof_source: `{bad_proof}`"
+        );
+    }
+
+    // 2. Closed or command-interrupted `let ... in` prefixes MUST NOT exempt trailing commands:
+    for bad_let_bypass in [
+        "def x := (let y := 0 in y) set_option pp.all true in notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def x := let y := 0 in y set_option pp.all true in notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def x := (let y := 0 in y) open Nat in notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def x := let y := 0 in y #check Nat in notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def x := let y := 0 in y in notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def x := let y := 0 set_option pp.all true in notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "def x := (let y := 0) in prefix:65 \"!\" => Not\ntheorem proof : statementProp := trivial",
+    ] {
+        let r = req(stmt, bad_let_bypass, CheckMode::SelfContained);
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Fail { .. }),
+            "let...in command bypass MUST fail precheck_two_stage: `{bad_let_bypass}`"
+        );
+        assert!(
+            check_proof_source(stmt, 1, bad_let_bypass).is_err(),
+            "let...in command bypass MUST fail check_proof_source: `{bad_let_bypass}`"
+        );
+    }
+
+    // Direct `is_in_two_stage_command_position` verification:
+    let bypass_line = "def x := (let y := 0 in y) set_option pp.all true in notation \"foo\" => 1";
+    assert!(is_in_two_stage_command_position(
+        bypass_line,
+        bypass_line.find("notation").unwrap()
+    ));
+
+    // 3. Legitimate nested/chained `let ... in` expressions and benign guillemet names remain allowed:
+    for ok_proof in [
+        "def helper (prefix : Nat) : Nat := let x := (let y := 1 in y) in prefix + x\ntheorem proof : statementProp := trivial",
+        "def helper (prefix : Nat) : Nat := let x := 0 in let y := 1 in prefix + x + y\ntheorem proof : statementProp := trivial",
+        "def «helper name» : Nat := 1\ntheorem proof : statementProp := trivial",
+    ] {
+        let r = req(stmt, ok_proof, CheckMode::SelfContained);
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Proceed(_)),
+            "valid proof MUST pass: `{ok_proof}`"
+        );
+    }
+}

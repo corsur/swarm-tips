@@ -2251,8 +2251,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main() -> None:
-    args = _build_cli_parser().parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = _build_cli_parser().parse_args(argv)
     run_phase0_audit(
         models=args.models,
         n_episodes=args.episodes,

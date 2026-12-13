@@ -188,16 +188,33 @@ class MatchWs {
     }, 25_000);
   }
 
-  static connect(gameApi: string, jwt: string): Promise<MatchWs> {
+  static async connect(gameApi: string, jwt: string): Promise<MatchWs> {
     const Ctor = (globalThis as unknown as { WebSocket: WsCtor }).WebSocket;
     assert(
       Ctor,
       "global WebSocket unavailable — need Node >= 20 with WebSocket"
     );
+    const ticketRes = await fetch(
+      `${gameApi.replace(/\/$/, "")}/ws-ticket`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${jwt}` },
+      }
+    );
+    if (!ticketRes.ok) {
+      throw new Error(
+        `/ws-ticket -> HTTP ${ticketRes.status}: ${await ticketRes.text()}`
+      );
+    }
+    const body = (await ticketRes.json()) as { ticket?: string };
+    const ticket = typeof body.ticket === "string" ? body.ticket.trim() : "";
+    if (!ticket) {
+      throw new Error("/ws-ticket returned an empty ticket");
+    }
     const url = `${gameApi
       .replace(/^http:\/\//, "ws://")
       .replace(/^https:\/\//, "wss://")
-      .replace(/\/$/, "")}/ws?token=${jwt}`;
+      .replace(/\/$/, "")}/ws?ticket=${encodeURIComponent(ticket)}`;
     const ws = new Ctor(url);
     return new Promise((resolve, reject) => {
       ws.onopen = () => resolve(new MatchWs(ws));

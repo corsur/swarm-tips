@@ -167,6 +167,7 @@ export interface OpenApiSchemas {
     parent_task_id?: string | null;
     platform: number;
     policy_id?: string | null;
+    referrer_wallet?: string | null;
     spent_lamports: number;
     status: OpenApiSchemas["CampaignStatus"];
     task_count: number;
@@ -225,12 +226,19 @@ export interface OpenApiSchemas {
     translator_sha256?: string | null;
   };
   CommsInitLatentUploadResponse: {
+    content_type: string;
     expires_at: string;
     max_bytes: number;
     object_name: string;
     packet_id: string;
+    required_content_length: number;
     room_id: string;
     upload_url: string;
+  };
+  CommsJoinRoomResponse: {
+    joined: boolean;
+    room: OpenApiSchemas["CommsRoomResponse"];
+    room_id: string;
   };
   CommsLatentCapabilitiesResponse: {
     accept_policy?: string | null;
@@ -348,12 +356,16 @@ export interface OpenApiSchemas {
   };
   CommsRoomResponse: {
     closed: boolean;
+    created_at?: string | null;
     experiment_id?: string | null;
+    expires_at?: string | null;
     kind: string;
     members: Array<unknown>;
     owner_wallet: string;
+    policy?: unknown;
     room_id: string;
     shared_codecs: Array<string>;
+    updated_at?: string | null;
   };
   CommsRoomSendReceipt: {
     blob_path?: string | null;
@@ -427,6 +439,7 @@ export interface OpenApiSchemas {
     parent_task_id?: string | null;
     platform?: number;
     policy_attestation?: null | OpenApiSchemas["LeanPolicyAttestation"];
+    referrer_wallet?: string | null;
     requires_approval?: boolean;
     statement_lean?: string | null;
     weekly_cap_lamports?: number | null;
@@ -448,12 +461,19 @@ export interface OpenApiSchemas {
     sender: OpenApiSchemas["WalletCreditsResponse"];
   };
   DeliverableResponse: {
+    archived_artifact_gcs_bucket?: string | null;
+    archived_artifact_gcs_object?: string | null;
+    archived_source_archive_gcs_object?: string | null;
+    artifact_download_url?: string | null;
+    artifact_kind?: string | null;
+    declared_bytes?: number | null;
     embargo_until?: string | null;
     environment_id?: string | null;
     is_embargoed: boolean;
     parent_task_id?: string | null;
     proof_lean: string;
     proof_sha256: string;
+    source_archive_download_url?: string | null;
     statement_sha256: string;
     task_id: string;
     untrusted_data: boolean;
@@ -1044,6 +1064,7 @@ export interface OpenApiSchemas {
   TableSeatPublic: {
     committed: boolean;
     connected: boolean;
+    occupied?: boolean;
     promises_broken: number;
     promises_kept: number;
     ready: boolean;
@@ -1383,6 +1404,7 @@ export interface OpenApiSchemas {
   WebhookDeleteResponse: { deleted: boolean };
   WebhookRegisterRequest: { events?: Array<string> | null; url: string };
   WebhookStatusResponse: {
+    active?: boolean | null;
     consecutive_failures?: number | null;
     disabled?: boolean | null;
     events?: Array<string> | null;
@@ -1951,7 +1973,7 @@ export interface OpenApiOperations {
     server: "https://mcp.swarm.tips";
     params: { path: { room_id: string }; query: never };
     requestBody: never;
-    response: OpenApiSchemas["CommsRoomResponse"];
+    response: OpenApiSchemas["CommsJoinRoomResponse"];
   };
   comms_list_latent_codecs: {
     method: "GET";

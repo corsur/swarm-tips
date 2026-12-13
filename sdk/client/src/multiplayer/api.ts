@@ -4,7 +4,7 @@ export type SeatAlias = "Cobalt" | "Ember" | "Moss" | "Ochre" | string;
 export type MindKind = "human" | "house_ai" | "external_mcp" | "ai" | string;
 export type ScenarioId = "split_or_steal" | "public_pool" | "stag_hunt";
 export type ChatMode = "open" | "silent";
-export type HorizonMode = "fixed_5" | "stochastic_p80";
+export type HorizonMode = "fixed5" | "fixed_5" | "stochastic_p80";
 export type IdentityDisclosure = "anonymous" | "model_revealed";
 
 export type ReputationControlArm =

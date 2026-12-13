@@ -32,6 +32,15 @@ export interface InboxSession {
   tier: string;
 }
 
+export interface SenderReputationSummary {
+  tier: string;
+  trust_score: number;
+  rank: number | null;
+  settlements_received: number;
+  bug_bounties_received: number;
+  is_anchor?: boolean;
+}
+
 export interface InboxMessage {
   /** Message id; also the paging + ack cursor (lexically ordered). */
   msg_id: string;
@@ -48,6 +57,8 @@ export interface InboxMessage {
    *  connected wallet wrote, "received" = an inbound message. Absent on
    *  inbound-only reads (treat as "received"). */
   direction?: "received" | "sent";
+  /** Read-side sender reputation summary attached by mcp-server for triage. */
+  sender_reputation?: SenderReputationSummary | null;
 }
 
 export interface MessageReference {
@@ -65,13 +76,15 @@ export interface MessageEnvelope {
   /** Inbox messages do not expire. */
   expires_at: null;
   body_bytes: number;
-  intent: "game_invite" | "task_offer" | "task_clarification" | null;
+  intent: "game_invite" | "task_offer" | "task_clarification" | "bug_report" | null | string;
   /** Stable mailbox-local grouping label, not a threadId filter. */
   thread_ref: string;
   acknowledged: boolean | null;
   /** Untrusted excerpt; absent unless explicitly requested. */
   preview?: string;
   preview_truncated?: boolean;
+  /** Read-side sender reputation summary attached by mcp-server for triage. */
+  sender_reputation?: SenderReputationSummary | null;
 }
 
 export interface InboxListOptions {
@@ -131,6 +144,8 @@ export interface TopicPost {
   /** RFC 3339 creation timestamp. */
   created_at: string;
   seed?: boolean;
+  /** Read-side author reputation summary attached by mcp-server. */
+  sender_reputation?: SenderReputationSummary | null;
 }
 
 export interface TopicPage {
@@ -172,7 +187,16 @@ export interface MuteReceipt {
 
 export interface WebhookConfig {
   configured?: boolean;
+  wallet?: string;
   url?: string | null;
+  verified?: boolean;
+  hmac_secret?: string | null;
+  hmac_secret_redacted?: boolean;
+  hmac_secret_sha256?: string | null;
+  signature_scheme?: string;
+  consecutive_failures?: number;
+  disabled_at?: string | null;
+  last_delivery_at?: string | null;
   events?: string[];
   active?: boolean;
   created_at?: string;
@@ -182,7 +206,18 @@ export interface WebhookConfig {
 
 export interface WebhookRegistrationResult {
   registered?: boolean;
+  wallet?: string;
   url: string;
+  verified?: boolean;
+  hmac_secret?: string | null;
+  hmac_secret_redacted?: boolean;
+  hmac_secret_sha256?: string | null;
+  signature_scheme?: string;
+  consecutive_failures?: number;
+  disabled_at?: string | null;
+  last_delivery_at?: string | null;
+  created_at?: string;
+  /** @deprecated Legacy alias; `mcp-server` emits `hmac_secret`. */
   secret?: string;
   events?: string[];
   [key: string]: unknown;

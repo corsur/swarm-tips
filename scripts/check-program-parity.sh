@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Regression test for the 2026-05-09 devnet gameplay E2E sweep RCA.
 #
-# The on-chain coordination-game, shillbot, and extension-credit programs must
-# stay in parity between mainnet and devnet. Rather than comparing raw
-# ProgramData account `space` (which never shrinks across upgrades and produces
-# false positives when newer sBPFv3 binaries are ~100 KiB more compact than
-# legacy sBPFv0 binaries), we fetch the 64-byte ELF header at ProgramData
-# offset 45 via JSON-RPC `dataSlice` and compare:
+# The on-chain coordination-game, shillbot, extension-credit, and
+# extension-registry programs must stay in parity between mainnet and devnet.
+# Rather than comparing raw ProgramData account `space` (which never shrinks
+# across upgrades and produces false positives when newer sBPFv3 binaries are
+# ~100 KiB more compact than legacy sBPFv0 binaries), we fetch the 64-byte ELF
+# header at ProgramData offset 45 via JSON-RPC `dataSlice` and compare:
 #   1. sBPF ISA version (`e_flags`: v0 vs v3) — devnet must never trail mainnet
 #      on sBPF version, and a newer sBPF ISA on devnet is ahead (WARN, not FAIL).
 #   2. Actual deployed ELF size (`e_shoff + e_shentsize * e_shnum`) within a
@@ -21,38 +21,59 @@ PROGRAMS=(
   "coordination_game:2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P:16384"
   "shillbot:2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi:256"
   "extension_credit:Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh:256"
+  "extension_registry:H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j:256"
 )
 
 drift_count=0
 
 # Reads little-endian unsigned integers from the 64-byte ELF header at offset 45
 # of the ProgramData account and prints "<elf_bytes> <sbpf_version> <space>".
+# Fails closed (returns empty output + stderr diagnostic) on RPC error,
+# base64 decode failure, or corrupt/non-ELF header bytes.
 program_elf_info() {
   local network=$1
   local program=$2
   local rpc
   if [[ $network == "mainnet-beta" ]]; then
-    rpc="https://api.mainnet-beta.solana.com"
+    rpc="${SOLANA_RPC_URL_MAINNET:-https://api.mainnet-beta.solana.com}"
   else
-    rpc="https://api.devnet.solana.com"
+    rpc="${SOLANA_RPC_URL_DEVNET:-https://api.devnet.solana.com}"
   fi
 
-  local pd
-  pd=$(curl -s -X POST -H "Content-Type: application/json" \
+  local pd_resp pd
+  if ! pd_resp=$(curl -fsS --max-time 20 -X POST -H "Content-Type: application/json" \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getAccountInfo\",\"params\":[\"$program\",{\"encoding\":\"jsonParsed\"}]}" \
-    "$rpc" | jq -r '.result.value.data.parsed.info.programData // empty')
+    "$rpc"); then
+    echo "FAIL: $program on $network: getAccountInfo RPC request failed" >&2
+    echo ""
+    return
+  fi
+  if ! pd=$(printf '%s' "$pd_resp" | jq -er '.result.value.data.parsed.info.programData // empty' 2>/dev/null); then
+    echo "FAIL: $program on $network: invalid JSON or missing programData address" >&2
+    echo ""
+    return
+  fi
   if [[ -z $pd ]]; then
     echo ""
     return
   fi
 
   local acct_json space b64
-  acct_json=$(curl -s -X POST -H "Content-Type: application/json" \
+  if ! acct_json=$(curl -fsS --max-time 20 -X POST -H "Content-Type: application/json" \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getAccountInfo\",\"params\":[\"$pd\",{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":45,\"length\":64}}]}" \
-    "$rpc")
-  space=$(printf '%s' "$acct_json" | jq -r '.result.value.space // empty')
-  b64=$(printf '%s' "$acct_json" | jq -r '.result.value.data[0] // empty')
-  if [[ -z $space || -z $b64 ]]; then
+    "$rpc"); then
+    echo "FAIL: $program on $network: ProgramData ($pd) RPC request failed" >&2
+    echo ""
+    return
+  fi
+  if ! space=$(printf '%s' "$acct_json" | jq -er '.result.value.space // empty' 2>/dev/null) || \
+     ! b64=$(printf '%s' "$acct_json" | jq -er '.result.value.data[0] // empty' 2>/dev/null); then
+    echo "FAIL: $program on $network: ProgramData ($pd) missing space or base64 payload" >&2
+    echo ""
+    return
+  fi
+  if [[ -z $space || -z $b64 || ! $space =~ ^[0-9]+$ ]]; then
+    echo "FAIL: $program on $network: malformed ProgramData space/payload" >&2
     echo ""
     return
   fi
@@ -63,10 +84,19 @@ program_elf_info() {
   #   48..51: e_flags (u32 LE -> sBPF version)
   #   58..59: e_shentsize (u16 LE)
   #   60..61: e_shnum (u16 LE)
+  # Fail closed on base64 decode errors or non-ELF headers (never fall back to
+  # raw ProgramData space with sbpf=0, which masked decode failures on both legs).
+  local decoded_bytes
+  if ! decoded_bytes="$(printf '%s' "$b64" | base64 -d | od -An -tu1 -v | tr -s ' \n' ' ')"; then
+    echo "FAIL: $program on $network: base64/ELF header decode failed" >&2
+    echo ""
+    return
+  fi
   local -a bytes
-  read -r -a bytes <<<"$(printf '%s' "$b64" | base64 -d 2>/dev/null | od -An -tu1 -v | tr -s ' \n' ' ')"
+  read -r -a bytes <<<"$decoded_bytes"
   if (( ${#bytes[@]} < 64 )) || (( bytes[0] != 127 || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70 )); then
-    echo "$space 0 $space"
+    echo "FAIL: $program on $network: invalid or truncated ELF64 header (got ${#bytes[@]} bytes)" >&2
+    echo ""
     return
   fi
 
@@ -80,6 +110,11 @@ program_elf_info() {
   e_shentsize=$(( bytes[58] + bytes[59] * 256 ))
   e_shnum=$(( bytes[60] + bytes[61] * 256 ))
   elf_len=$(( e_shoff + e_shentsize * e_shnum ))
+  if (( elf_len <= 0 || elf_len > space )); then
+    echo "FAIL: $program on $network: implausible ELF length $elf_len (space=$space)" >&2
+    echo ""
+    return
+  fi
   echo "$elf_len $e_flags $space"
 }
 

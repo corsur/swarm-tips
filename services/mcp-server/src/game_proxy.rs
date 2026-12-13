@@ -383,9 +383,10 @@ impl GameApiProxy {
         wallet: &str,
         match_id: &str,
         kind: &str,
+        is_mainnet: Option<bool>,
     ) -> Result<serde_json::Value, McpServiceError> {
         self.client
-            .xqueue_build_sol_refund(wallet, match_id, kind)
+            .xqueue_build_sol_refund(wallet, match_id, kind, is_mainnet)
             .await
             .map_err(map_game_api_error)
     }
@@ -1078,13 +1079,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_sol_refund_threads_match_id_and_kind() {
+    async fn build_sol_refund_threads_match_id_kind_and_is_mainnet() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/internal/xqueue/build-sol-refund"))
-            .and(body_partial_json(
-                json!({ "wallet": "So1Wallet", "match_id": "0xm", "kind": "timeout" }),
-            ))
+            .and(body_partial_json(json!({
+                "wallet": "So1Wallet",
+                "match_id": "0xm",
+                "kind": "timeout",
+                "is_mainnet": true,
+            })))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!({ "action": "refund_xmatch_timeout" })),
@@ -1094,7 +1098,7 @@ mod tests {
             .await;
 
         let resp = proxy(&server)
-            .xqueue_build_sol_refund("So1Wallet", "0xm", "timeout")
+            .xqueue_build_sol_refund("So1Wallet", "0xm", "timeout", Some(true))
             .await
             .expect("ok");
         assert_eq!(resp["action"], "refund_xmatch_timeout");

@@ -336,7 +336,54 @@ describe("SDK & CLI Large/Multi-File/Export Lean Uploads (Phases 2 & 3)", () => 
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean);
-      expect(entries).toEqual(["Solution.lean", "Sub/Helper.lean", "lakefile.toml"]);
+      expect(entries).toEqual(["Sub/Helper.lean", "Submission.lean"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("E4-4: packLeanProjectToTarZst packs a scaffoldLeanWorkspace directory matching shillbot-lean-runner large.rs rules", async () => {
+    const { scaffoldLeanWorkspace } = await import("../src/cli/lean-init.js");
+    const { packLeanProjectToTarZst } = await import("../src/cli/lean-upload.js");
+    const root = mkdtempSync(resolve(tmpdir(), "swarm-e4-4-"));
+    try {
+      const wsDir = join(root, "ws");
+      scaffoldLeanWorkspace(
+        {
+          task_id: "camp2:e4-4",
+          state: "open",
+          platform: 10,
+          lean_policy: 2,
+          statement_lean: "def statementProp : Prop := 1 + 1 = 2\n",
+        },
+        "camp2:e4-4",
+        wsDir,
+      );
+      mkdirSync(join(wsDir, "Helpers"), { recursive: true });
+      writeFileSync(join(wsDir, "Helpers", "Lemma.lean"), "theorem aux : True := trivial\n");
+      mkdirSync(join(wsDir, ".lake"), { recursive: true });
+      writeFileSync(join(wsDir, ".lake", "cache.olean"), "bin");
+      writeFileSync(join(wsDir, "notes.txt"), "non-lean file must be excluded");
+
+      const packed = packLeanProjectToTarZst(wsDir);
+      try {
+        const listed = spawnSync("tar", ["--zstd", "-tf", packed.archivePath], { encoding: "utf8" });
+        expect(listed.status).toBe(0);
+        const entries = listed.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean);
+
+        // Solution.lean -> Submission.lean; reserved/config/non-.lean files excluded.
+        expect(entries).toEqual(["Helpers/Lemma.lean", "Submission.lean"]);
+        const extracted = spawnSync("tar", ["--zstd", "-xOf", packed.archivePath, "Submission.lean"], {
+          encoding: "utf8",
+        });
+        expect(extracted.status).toBe(0);
+        expect(extracted.stdout).toContain("statementProp");
+      } finally {
+        packed.cleanup();
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

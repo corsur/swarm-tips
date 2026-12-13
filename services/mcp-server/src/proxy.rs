@@ -1638,11 +1638,11 @@ impl OrchestratorProxy {
         let status = response.status();
 
         // x402 v2: a 402 response carries the payment requirements in the
-        // `Payment-Required` header (base64-encoded JSON), with an empty body.
-        // We surface them to the agent in the same `payment_details` shape the
-        // tool's wrapper uses, so the MCP `generate_video` contract is stable.
+        // `Payment-Required` header (base64-encoded JSON), and on rejected
+        // payments may also carry an error reason in the decoded header or
+        // HTTP response body. Surface failure reasons instead of swallowing them.
         if status.as_u16() == 402 {
-            return parse_payment_required_response(response).await;
+            return parse_payment_required_response(response, tx_signature.is_some()).await;
         }
 
         let body: serde_json::Value = response
@@ -1698,12 +1698,9 @@ impl OrchestratorProxy {
 }
 
 /// Build the JSON body for `POST /shorts/create-crypto`. Always includes the
-/// prompt; conditionally includes the URL when present.
+/// prompt (which may be empty on URL-only calls); conditionally includes the
+/// URL when present.
 fn build_create_short_body(prompt: &str, url: Option<&str>) -> serde_json::Value {
-    debug_assert!(
-        !prompt.is_empty(),
-        "prompt must be non-empty by handler validation"
-    );
     let mut body = serde_json::json!({ "prompt": prompt });
     if let Some(u) = url {
         body["url"] = serde_json::Value::String(u.to_string());
@@ -1741,53 +1738,131 @@ fn log_create_short_request_failure(
     McpServiceError::OrchestratorError(format!("request failed: {e} ({chain})"))
 }
 
+/// Extract a human-readable upstream x402 rejection reason from an HTTP 402
+/// response body (JSON error fields or plain text).
+fn extract_x402_reason_from_body(raw_body: &str) -> Option<String> {
+    let trimmed = raw_body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        for key in ["error", "invalidReason", "reason", "detail", "message"] {
+            if let Some(s) = val.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Extract a human-readable failure reason embedded inside a decoded x402 v2
+/// `Payment-Required` JSON payload (spec field `error`, or `invalidReason` / `reason`).
+fn extract_x402_reason_from_details(details: &serde_json::Value) -> Option<String> {
+    for key in ["error", "invalidReason", "reason"] {
+        if let Some(s) = details.get(key).and_then(|v| v.as_str()).map(str::trim) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Parse an x402 v2 `402 Payment Required` response. The v2 protocol carries
 /// the requirements in the `Payment-Required` response header (base64-encoded
-/// JSON) with an empty body. Returns the canonical `payment_required` JSON
-/// envelope so the MCP `generate_video` tool surface stays stable.
+/// JSON), and rejected payment attempts may also carry a failure reason in the
+/// decoded `Payment-Required` JSON (`error` / `invalidReason`) and/or the HTTP
+/// response body.
+///
+/// - When `payment_attempted` is `false` (initial quote request), returns the
+///   canonical `payment_required` JSON envelope (plus `upstream_error` if any
+///   reason was provided).
+/// - When `payment_attempted` is `true` (a `Payment-Signature` was supplied
+///   and still got 402), returns `Err(McpServiceError::OrchestratorError)` with
+///   the exact upstream failure reason instead of silently swallowing it as a
+///   fresh payment quote.
 async fn parse_payment_required_response(
     response: reqwest::Response,
+    payment_attempted: bool,
 ) -> Result<serde_json::Value, McpServiceError> {
-    let header = response
-        .headers()
-        .get("payment-required")
-        .ok_or_else(|| {
-            McpServiceError::OrchestratorError(
-                "402 response missing Payment-Required header (expected x402 v2 shape)".to_string(),
-            )
-        })?
-        .to_str()
-        .map_err(|e| {
-            McpServiceError::OrchestratorError(format!(
-                "Payment-Required header is not valid UTF-8: {e}"
-            ))
-        })?
-        .to_string();
-    debug_assert!(
-        !header.is_empty(),
-        "Payment-Required header must be non-empty"
-    );
+    let header_opt = match response.headers().get("payment-required") {
+        Some(raw) => Some(
+            raw.to_str()
+                .map_err(|e| {
+                    McpServiceError::OrchestratorError(format!(
+                        "Payment-Required header is not valid UTF-8: {e}"
+                    ))
+                })?
+                .trim()
+                .to_string(),
+        ),
+        None => None,
+    };
+
+    let raw_body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    let body_reason = extract_x402_reason_from_body(&raw_body);
+
+    let Some(header) = header_opt.filter(|h| !h.is_empty()) else {
+        let base = "402 response missing Payment-Required header (expected x402 v2 shape)";
+        return Err(McpServiceError::OrchestratorError(match body_reason {
+            Some(reason) => format!("{base}: {reason}"),
+            None => base.to_string(),
+        }));
+    };
 
     use base64::Engine;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(&header)
         .map_err(|e| {
-            McpServiceError::OrchestratorError(format!(
-                "Payment-Required header is not valid base64: {e}"
-            ))
+            McpServiceError::OrchestratorError(match &body_reason {
+                Some(reason) => {
+                    format!("Payment-Required header is not valid base64: {e} (upstream: {reason})")
+                }
+                None => format!("Payment-Required header is not valid base64: {e}"),
+            })
         })?;
     let payment_details: serde_json::Value = serde_json::from_slice(&decoded).map_err(|e| {
-        McpServiceError::OrchestratorError(format!("Payment-Required body is not valid JSON: {e}"))
+        McpServiceError::OrchestratorError(match &body_reason {
+            Some(reason) => {
+                format!("Payment-Required body is not valid JSON: {e} (upstream: {reason})")
+            }
+            None => format!("Payment-Required body is not valid JSON: {e}"),
+        })
     })?;
+
+    let details_reason = extract_x402_reason_from_details(&payment_details);
+    let failure_reason = match (details_reason, body_reason) {
+        (Some(d), Some(b)) if d != b => Some(format!("{d} ({b})")),
+        (Some(d), _) => Some(d),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    if payment_attempted {
+        let reason = failure_reason
+            .unwrap_or_else(|| "x402 payment signature was rejected by upstream".to_string());
+        return Err(McpServiceError::OrchestratorError(format!(
+            "status 402 Payment Required (payment rejected): {reason}"
+        )));
+    }
+
     // Postcondition: the returned envelope always carries the payment_required marker.
-    Ok(serde_json::json!({
+    let mut envelope = serde_json::json!({
         "status": "payment_required",
         // No hardcoded amount: the authoritative price arrives dynamically in
         // payment_details, and restating it here meant a price change silently
         // left the agent-facing instruction wrong.
         "instructions": "Pay the amount shown in payment_details to the address below, then call generate_video again with your tx_signature (a base64-encoded x402 v2 PaymentPayload).",
         "payment_details": payment_details,
-    }))
+    });
+    if let Some(reason) = failure_reason {
+        envelope["upstream_error"] = serde_json::Value::String(reason);
+    }
+    Ok(envelope)
 }
 
 #[cfg(test)]

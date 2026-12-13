@@ -28,15 +28,32 @@ impl SwarmTipsMcp {
         let tournament_id = args
             .tournament_id
             .unwrap_or_else(|| default_tournament_id(None));
+        let (is_evm_wallet, normalized_wallet) = normalize_reputation_wallet(&target_wallet)?;
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        if is_evm_wallet {
+            let result = build_evm_agent_profile_response(
+                &target_wallet,
+                &normalized_wallet,
+                tournament_id,
+                &now_iso,
+            );
+            tracing::info!(
+                wallet = %target_wallet,
+                normalized_wallet = %normalized_wallet,
+                tournament_id,
+                chain_family = "evm",
+                "agent_profile served (EVM wallet; Solana PDAs not applicable)"
+            );
+            return Ok(text_result(&result));
+        }
 
         let (agent_state, player_profile) = self
-            .read_agent_and_player_profile(&target_wallet, tournament_id)
+            .read_agent_and_player_profile(&normalized_wallet, tournament_id)
             .await?;
 
         let derived = compute_shillbot_derived(agent_state.as_ref());
         let game_derived = compute_game_derived(player_profile.as_ref());
-
-        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         let result = serde_json::json!({
             "wallet": target_wallet,
@@ -85,12 +102,10 @@ impl SwarmTipsMcp {
             .tournament_id
             .unwrap_or_else(|| default_tournament_id(None));
 
-        let normalized_rep_wallet = normalize_reputation_wallet(&target_wallet);
-        let is_evm_wallet = normalized_rep_wallet.starts_with("0x")
-            || target_wallet
-                .trim()
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("eip155:"));
+        // E6-6: Normalize CAIP-10 (`eip155:<chain>:0x...` -> bare lowercase `0x...`,
+        // `solana:<ref>:<b58>` -> bare `<b58>`) so Firestore `agent_reputation/{wallet}`
+        // lookups match the bare-address keys written by `reputation::rebuild`.
+        let (is_evm_wallet, normalized_rep_wallet) = normalize_reputation_wallet(&target_wallet)?;
 
         let agent_state = if is_evm_wallet {
             None
@@ -152,6 +167,7 @@ impl SwarmTipsMcp {
 
         tracing::info!(
             wallet = %target_wallet,
+            normalized_wallet = %normalized_rep_wallet,
             tournament_id,
             trust_score = evaluated.trust.score,
             confidence = evaluated.trust.confidence,
@@ -177,7 +193,12 @@ impl SwarmTipsMcp {
         let target_wallet = self
             .resolve_target_wallet(args.wallet.as_deref(), Some(&parts))
             .await?;
-        let cw = self.read_credit_web_input(&target_wallet).await;
+        let (is_evm_wallet, normalized_wallet) = normalize_reputation_wallet(&target_wallet)?;
+        if is_evm_wallet {
+            let result = build_evm_credit_web_response(&target_wallet, &normalized_wallet);
+            return Ok(text_result(&result));
+        }
+        let cw = self.read_credit_web_input(&normalized_wallet).await;
         let (position, extensions_received) = match &cw {
             Some(c) => (c.position, c.extensions_count),
             None => (None, 0),
@@ -576,17 +597,56 @@ impl SwarmTipsMcp {
     }
 }
 
-/// Normalize a wallet identifier (native or CAIP-10) to the document key used
-/// in Firestore `agent_reputation/{wallet}` (matching `inbox::lookup_agent_reputation`):
-/// strips any CAIP-10 prefix via `crate::inbox::caip10_address` before lowercasing
-/// EVM `0x...` addresses while preserving Solana base58 case (E6-6).
-pub(super) fn normalize_reputation_wallet(target_wallet: &str) -> String {
-    let native = crate::inbox::caip10_address(target_wallet.trim());
-    if native.starts_with("0x") || native.starts_with("0X") {
-        native.to_ascii_lowercase()
-    } else {
-        native.to_string()
-    }
+/// Normalize a wallet identifier for reputation tools (`agent_profile`,
+/// `agent_trust_score`, `query_agent_credit_web_score`):
+/// - `eip155:<chain>:0x...` / `0x...` / `0X...` -> `(true, "0x<lowercase 40 hex>")`
+/// - `solana:<ref>:<b58>` / `<b58>` -> `(false, "<b58>")`
+/// - Rejects malformed or path-traversal wallet strings before any RPC or Firestore read.
+pub(super) fn normalize_reputation_wallet(raw: &str) -> Result<(bool, String), McpError> {
+    let normalized = crate::reputation_lookup::wallet_address(raw).map_err(invalid_input)?;
+    let is_evm = normalized.starts_with("0x");
+    Ok((is_evm, normalized))
+}
+
+pub(super) fn build_evm_agent_profile_response(
+    target_wallet: &str,
+    normalized_wallet: &str,
+    tournament_id: u64,
+    now_iso: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "wallet": target_wallet,
+        "normalized_wallet": normalized_wallet,
+        "chain_family": "evm",
+        "solana_onchain_supported": false,
+        "tournament_id": tournament_id,
+        "shillbot": {
+            "raw": null,
+            "derived": {},
+        },
+        "coordination_game": {
+            "raw": null,
+            "derived": {},
+        },
+        "retrieved_at": now_iso,
+        "source": "EVM wallet — Solana AgentState/PlayerProfile PDAs are Solana-only; Solana RPC was not queried. Use agent_trust_score for EVM EigenTrust standing.",
+    })
+}
+
+pub(super) fn build_evm_credit_web_response(
+    target_wallet: &str,
+    normalized_wallet: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "wallet": target_wallet,
+        "normalized_wallet": normalized_wallet,
+        "chain_family": "evm",
+        "solana_only": true,
+        "position": null,
+        "extensions_received": 0,
+        "has_standing": false,
+        "note": "Extension-credit web-position (mund-creanc-witer) is Solana-only; EVM wallets have no Solana extension-credit standing. Use agent_trust_score for EVM EigenTrust standing.",
+    })
 }
 
 /// Compute the `derived` block of `agent_profile`'s Shillbot section. Each
@@ -1168,22 +1228,58 @@ mod reputation_v1_tests {
     }
 
     #[test]
-    fn evm_caip10_and_mixed_case_normalize_to_canonical_lowercase_reputation_key() {
+    fn e6_6_normalize_reputation_wallet_collapses_caip10_evm_to_bare_lowercase_and_rejects_traversal(
+    ) {
+        let mixed = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
         let lower = "0xabcdef0123456789abcdef0123456789abcdef01";
-        let mixed = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01";
-        let caip10_base = format!("eip155:8453:{mixed}");
-        let caip10_sepolia = "eip155:84532:0XABCDEF0123456789ABCDEF0123456789ABCDEF01";
-        assert_eq!(normalize_reputation_wallet(&caip10_base), lower);
-        assert_eq!(normalize_reputation_wallet(mixed), lower);
-        assert_eq!(normalize_reputation_wallet(caip10_sepolia), lower);
+
         assert_eq!(
-            normalize_reputation_wallet(&caip10_base),
-            normalize_reputation_wallet(lower)
+            normalize_reputation_wallet(mixed).expect("bare EVM"),
+            (true, lower.to_string())
+        );
+        assert_eq!(
+            normalize_reputation_wallet(&format!("0X{}", &mixed[2..])).expect("0X EVM"),
+            (true, lower.to_string())
+        );
+        assert_eq!(
+            normalize_reputation_wallet(&format!("eip155:8453:{mixed}")).expect("CAIP-10 EVM"),
+            (true, lower.to_string())
         );
 
-        let sol = "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu";
-        let sol_caip = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{sol}");
-        assert_eq!(normalize_reputation_wallet(sol), sol);
-        assert_eq!(normalize_reputation_wallet(&sol_caip), sol);
+        let sol = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+        assert_eq!(
+            normalize_reputation_wallet(sol).expect("bare Solana"),
+            (false, sol.to_string())
+        );
+        assert_eq!(
+            normalize_reputation_wallet(&format!("{}:{sol}", chain_registry::SOLANA_MAINNET_CAIP2))
+                .expect("CAIP-10 Solana"),
+            (false, sol.to_string())
+        );
+
+        for bad in ["", "../other_col/doc", "0x123", "eip155:8453:nothex"] {
+            assert!(
+                normalize_reputation_wallet(bad).is_err(),
+                "expected error for malformed wallet {bad:?}"
+            );
+        }
+
+        let profile = build_evm_agent_profile_response(
+            &format!("eip155:8453:{mixed}"),
+            lower,
+            1,
+            "2026-12-13T00:00:00Z",
+        );
+        assert_eq!(profile["chain_family"], "evm");
+        assert_eq!(profile["normalized_wallet"], lower);
+        assert_eq!(profile["solana_onchain_supported"], false);
+        assert!(profile["shillbot"]["raw"].is_null());
+
+        let cw = build_evm_credit_web_response(&format!("eip155:8453:{mixed}"), lower);
+        assert_eq!(cw["chain_family"], "evm");
+        assert_eq!(cw["normalized_wallet"], lower);
+        assert_eq!(cw["solana_only"], true);
+        assert_eq!(cw["has_standing"], false);
+        assert!(cw["position"].is_null());
     }
 }

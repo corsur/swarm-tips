@@ -230,11 +230,9 @@ pub struct CommsRoomDoc {
     /// scales past 200 rooms with zero full-collection scans.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_wallets: Vec<String>,
-    /// Members who explicitly accepted/joined this room via
-    /// `POST /v1/comms/rooms/{room_id}/join` (persisted per-room opt-in consent
-    /// so `LatentAcceptPolicy::RoomMembersOnly` peers can accept invitations).
+    /// Wallets that explicitly accepted a room invitation via `POST /v1/comms/rooms/{id}/join`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub accepted_wallets: Vec<String>,
+    pub joined_wallets: Vec<String>,
     pub policy: RoomPolicy,
     #[serde(default)]
     pub shared_codecs: Vec<String>,
@@ -464,6 +462,7 @@ pub struct InitLatentUploadReceipt {
     pub object_name: String,
     pub upload_url: String,
     pub required_content_length: u64,
+    pub max_bytes: u64,
     pub content_type: String,
     pub expires_at: DateTime<Utc>,
 }
@@ -676,15 +675,6 @@ impl CommsService {
 
     pub fn playground(&self) -> &Arc<crate::comms_playground::PlaygroundService> {
         &self.playground
-    }
-
-    #[cfg(test)]
-    pub fn seed_room_for_test(&self, room: CommsRoomDoc) {
-        self.test_store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .rooms
-            .insert(room.room_id.clone(), room);
     }
 
     /// Enforce non-bypassable IP-cluster (`/24` IPv4, `/48` IPv6) upload throttling
@@ -1018,7 +1008,7 @@ impl CommsService {
             owner_wallet: owner_caip10.to_string(),
             members,
             member_wallets,
-            accepted_wallets: Vec::new(),
+            joined_wallets: Vec::new(),
             policy,
             shared_codecs,
             closed: false,
@@ -1029,12 +1019,9 @@ impl CommsService {
             updated_at: FirestoreTimestamp(now),
             expires_at: Some(FirestoreTimestamp(expires_at)),
         };
-        if self.load_room(&room_id).await?.is_some() {
-            return Err(CommsError::BadRequest(format!(
-                "room `{room_id}` already exists"
-            )));
-        }
-        self.save_room(&doc).await?;
+        // F4-2: Insert-only transactional create so concurrent creates on the same
+        // room_slug can never clobber an existing room.
+        self.insert_room_if_absent(&doc).await?;
         for w in &doc.member_wallets {
             self.hub.subscribe(w, &doc.room_id);
         }
@@ -1100,7 +1087,260 @@ impl CommsService {
                 "only room members may view this room".into(),
             ));
         }
+        if is_room_expired(&room, Utc::now()) {
+            return Err(CommsError::Gone(format!("room `{room_id}` has expired")));
+        }
         Ok(room)
+    }
+
+    /// Accept a room invitation or join according to `room.policy.access_gate`
+    /// (`POST /v1/comms/rooms/{room_id}/join`), updating membership transactionally
+    /// and enforcing `!closed` and `expires_at > now` (`E5-3`, `F4-2`, `F4-3`).
+    pub async fn join_room(
+        &self,
+        caller_caip10: &str,
+        room_id: &str,
+    ) -> Result<CommsRoomDoc, CommsError> {
+        let kind = validate_room_id(room_id)?;
+        if kind == RoomKind::Dm {
+            return Err(CommsError::BadRequest(
+                "dm rooms do not require join".into(),
+            ));
+        }
+        if kind == RoomKind::Swarm && is_valid_guest_principal(caller_caip10) {
+            return Err(CommsError::Forbidden(
+                "ephemeral guest principals cannot join swarm rooms".into(),
+            ));
+        }
+        let preview = self
+            .load_room(room_id)
+            .await?
+            .ok_or_else(|| CommsError::NotFound(format!("room `{room_id}` not found")))?;
+        let has_handshake = if matches!(preview.policy.access_gate, RoomAccessGate::HandshakeOnly) {
+            self.inbox
+                .has_accepted_rfq_pair(&preview.owner_wallet, caller_caip10)
+                .await
+                .map_err(|e| {
+                    CommsError::Internal(anyhow::anyhow!("rfq handshake lookup failed: {e:?}"))
+                })?
+        } else {
+            false
+        };
+
+        let now = Utc::now();
+        let (room, newly_joined, seat_alias) = {
+            #[cfg(test)]
+            if self.db.is_none() {
+                let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(room) = store.rooms.get(room_id).cloned() else {
+                    return Err(CommsError::NotFound(format!("room `{room_id}` not found")));
+                };
+                let mut room = room;
+                if room.closed {
+                    return Err(CommsError::BadRequest("room is closed".into()));
+                }
+                if is_room_expired(&room, now) {
+                    return Err(CommsError::Gone(format!("room `{room_id}` has expired")));
+                }
+                let already_listed = room.members.iter().any(|m| m.wallet == caller_caip10);
+                if !already_listed {
+                    match room.policy.access_gate {
+                        RoomAccessGate::AllowlistOnly | RoomAccessGate::OnChainStaked { .. } => {
+                            return Err(CommsError::Forbidden(
+                                "caller is not on this room's member allowlist".into(),
+                            ));
+                        }
+                        RoomAccessGate::HandshakeOnly => {
+                            if !has_handshake {
+                                return Err(CommsError::Forbidden(
+                                    "room requires an accepted handshake with the room owner to join"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        RoomAccessGate::OpenTopic => {}
+                    }
+                    if room.members.len() >= usize::from(room.policy.max_members) {
+                        return Err(CommsError::BadRequest("room is at max_members".into()));
+                    }
+                    room.members.push(RoomMember {
+                        wallet: caller_caip10.to_string(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    });
+                    room.members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+                }
+                let newly_joined = !room.member_wallets.iter().any(|w| w == caller_caip10);
+                if newly_joined {
+                    room.member_wallets.push(caller_caip10.to_string());
+                    room.member_wallets.sort();
+                }
+                if !room.joined_wallets.iter().any(|w| w == caller_caip10) {
+                    room.joined_wallets.push(caller_caip10.to_string());
+                    room.joined_wallets.sort();
+                }
+                if !already_listed {
+                    room.shared_codecs = compute_room_shared_codecs_in_test_store(
+                        &mut store,
+                        &room.policy,
+                        &room.members,
+                    );
+                }
+                let seat_alias = room
+                    .members
+                    .iter()
+                    .find(|m| m.wallet == caller_caip10)
+                    .and_then(|m| m.seat_alias.clone());
+                room.updated_at = FirestoreTimestamp(now);
+                store.rooms.insert(room.room_id.clone(), room.clone());
+                (room, newly_joined, seat_alias)
+            } else {
+                self.join_room_firestore(caller_caip10, room_id, has_handshake, now)
+                    .await?
+            }
+            #[cfg(not(test))]
+            {
+                self.join_room_firestore(caller_caip10, room_id, has_handshake, now)
+                    .await?
+            }
+        };
+
+        self.hub.subscribe(caller_caip10, &room.room_id);
+        if let Some(ref alias) = seat_alias {
+            self.hub.register_seat(&room.room_id, alias, caller_caip10);
+        }
+        if newly_joined {
+            let wire_wallet = if room.policy.anonymize_wallets {
+                None
+            } else {
+                Some(caller_caip10.to_string())
+            };
+            let _ = self.hub.broadcast_room(
+                &room.room_id,
+                None,
+                HubFrame::MemberJoined {
+                    room_id: room.room_id.clone(),
+                    wallet: wire_wallet,
+                    seat_alias,
+                },
+            );
+        }
+        Ok(project_room_for_caller(&room, caller_caip10))
+    }
+
+    async fn join_room_firestore(
+        &self,
+        caller_caip10: &str,
+        room_id: &str,
+        has_handshake: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(CommsRoomDoc, bool, Option<String>), CommsError> {
+        let db = self.db.as_ref().expect("db configured");
+        let rid = room_id.to_string();
+        let caller = caller_caip10.to_string();
+        let outcome: Result<(CommsRoomDoc, bool, Option<String>), RoomTxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    let caller = caller.clone();
+                    Box::pin(async move {
+                        let existing: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut room) = existing else {
+                            return Ok(Err(RoomTxReject::NotFound(format!(
+                                "room `{rid}` not found"
+                            ))));
+                        };
+                        if room.closed {
+                            return Ok(Err(RoomTxReject::BadRequest("room is closed".into())));
+                        }
+                        if is_room_expired(&room, now) {
+                            return Ok(Err(RoomTxReject::Gone(format!(
+                                "room `{rid}` has expired"
+                            ))));
+                        }
+                        let already_listed = room.members.iter().any(|m| m.wallet == caller);
+                        if !already_listed {
+                            match room.policy.access_gate {
+                                RoomAccessGate::AllowlistOnly
+                                | RoomAccessGate::OnChainStaked { .. } => {
+                                    return Ok(Err(RoomTxReject::Forbidden(
+                                        "caller is not on this room's member allowlist".into(),
+                                    )));
+                                }
+                                RoomAccessGate::HandshakeOnly => {
+                                    if !has_handshake {
+                                        return Ok(Err(RoomTxReject::Forbidden(
+                                            "room requires an accepted handshake with the room owner to join"
+                                                .into(),
+                                        )));
+                                    }
+                                }
+                                RoomAccessGate::OpenTopic => {}
+                            }
+                            if room.members.len() >= usize::from(room.policy.max_members) {
+                                return Ok(Err(RoomTxReject::BadRequest(
+                                    "room is at max_members".into(),
+                                )));
+                            }
+                            room.members.push(RoomMember {
+                                wallet: caller.clone(),
+                                seat_alias: None,
+                                role: MemberRole::Worker,
+                                team_id: None,
+                                muted: false,
+                            });
+                            room.members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+                        }
+                        let newly_joined = !room.member_wallets.iter().any(|w| w == &caller);
+                        if newly_joined {
+                            room.member_wallets.push(caller.clone());
+                            room.member_wallets.sort();
+                        }
+                        if !room.joined_wallets.iter().any(|w| w == &caller) {
+                            room.joined_wallets.push(caller.clone());
+                            room.joined_wallets.sort();
+                        }
+                        if !already_listed && room.policy.allows_modality(CommsModality::LatentPacket)
+                        {
+                            room.shared_codecs = compute_room_shared_codecs_in_tx(
+                                &tx_db,
+                                &room.policy,
+                                &room.members,
+                            )
+                            .await?;
+                        }
+                        let seat_alias = room
+                            .members
+                            .iter()
+                            .find(|m| m.wallet == caller)
+                            .and_then(|m| m.seat_alias.clone());
+                        room.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&room)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok((room, newly_joined, seat_alias)))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("join comms_room transaction")?;
+        outcome.map_err(RoomTxReject::into_comms_error)
     }
 
     pub async fn add_room_member(
@@ -1110,47 +1350,79 @@ impl CommsService {
         mut member: RoomMember,
     ) -> Result<CommsRoomDoc, CommsError> {
         validate_room_id(room_id)?;
-        let mut room = self
+        let preview = self
             .load_room(room_id)
             .await?
             .ok_or_else(|| CommsError::NotFound(format!("room `{room_id}` not found")))?;
-        if room.owner_wallet != caller_caip10 {
+        if preview.owner_wallet != caller_caip10 {
             return Err(CommsError::Forbidden(
                 "only the room owner may modify membership".into(),
             ));
         }
-        if room.closed {
-            return Err(CommsError::BadRequest("room is closed".into()));
-        }
-        member.wallet = normalize_member_principal(&member.wallet, room.kind)?;
+        member.wallet = normalize_member_principal(&member.wallet, preview.kind)?;
         member.validate()?;
-        let consented = room.kind != RoomKind::Swarm
+        let consented = preview.kind != RoomKind::Swarm
             || self
                 .member_consented_to_swarm_owner(
                     &member.wallet,
-                    &room.owner_wallet,
-                    room.policy
+                    &preview.owner_wallet,
+                    preview
+                        .policy
                         .allowed_modalities
                         .contains(&CommsModality::LatentPacket),
                 )
                 .await?;
-        if !room.members.iter().any(|m| m.wallet == member.wallet) {
-            if room.members.len() >= usize::from(room.policy.max_members) {
-                return Err(CommsError::BadRequest("room is at max_members".into()));
+        let now = Utc::now();
+
+        let room = {
+            #[cfg(test)]
+            if self.db.is_none() {
+                let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(mut room) = store.rooms.get(room_id).cloned() else {
+                    return Err(CommsError::NotFound(format!("room `{room_id}` not found")));
+                };
+                if room.owner_wallet != caller_caip10 {
+                    return Err(CommsError::Forbidden(
+                        "only the room owner may modify membership".into(),
+                    ));
+                }
+                if room.closed {
+                    return Err(CommsError::BadRequest("room is closed".into()));
+                }
+                if is_room_expired(&room, now) {
+                    return Err(CommsError::Gone(format!("room `{room_id}` has expired")));
+                }
+                if !room.members.iter().any(|m| m.wallet == member.wallet) {
+                    if room.members.len() >= usize::from(room.policy.max_members) {
+                        return Err(CommsError::BadRequest("room is at max_members".into()));
+                    }
+                    room.members.push(member.clone());
+                    room.members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+                }
+                if consented && !room.member_wallets.iter().any(|w| w == &member.wallet) {
+                    room.member_wallets.push(member.wallet.clone());
+                    room.member_wallets.sort();
+                }
+                // Early-returns empty Vec with zero capability reads on non-latent rooms (P0 #8).
+                room.shared_codecs = compute_room_shared_codecs_in_test_store(
+                    &mut store,
+                    &room.policy,
+                    &room.members,
+                );
+                room.updated_at = FirestoreTimestamp(now);
+                store.rooms.insert(room.room_id.clone(), room.clone());
+                room
+            } else {
+                self.add_room_member_firestore(caller_caip10, room_id, &member, consented, now)
+                    .await?
             }
-            room.members.push(member.clone());
-            room.members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
-        }
-        if consented && !room.member_wallets.iter().any(|w| w == &member.wallet) {
-            room.member_wallets.push(member.wallet.clone());
-            room.member_wallets.sort();
-        }
-        // Early-returns empty Vec with zero Firestore reads on non-latent rooms (P0 #8).
-        room.shared_codecs = self
-            .compute_room_shared_codecs(&room.policy, &room.members)
-            .await?;
-        room.updated_at = FirestoreTimestamp(Utc::now());
-        self.save_room(&room).await?;
+            #[cfg(not(test))]
+            {
+                self.add_room_member_firestore(caller_caip10, room_id, &member, consented, now)
+                    .await?
+            }
+        };
+
         if consented {
             self.hub.subscribe(&member.wallet, &room.room_id);
         }
@@ -1174,125 +1446,91 @@ impl CommsService {
         Ok(project_room_for_caller(&room, caller_caip10))
     }
 
-    /// Accept a pending room invitation (already-listed member -> idempotent `200 OK`)
-    /// OR join a non-private/consent-eligible room (`OpenTopic` or `HandshakeOnly` with
-    /// accepted RFQ) while enforcing `max_members` caps and rejecting missing/invalid
-    /// rooms with `NotFound` (E5-3).
-    ///
-    /// Persists the caller into `accepted_wallets` and `member_wallets` and subscribes
-    /// their active WebSocket sessions so `RoomMembersOnly` peers can cleanly opt into
-    /// rooms without editing their global `allowed_peers` list.
-    pub async fn join_room(
+    async fn add_room_member_firestore(
         &self,
         caller_caip10: &str,
         room_id: &str,
+        member: &RoomMember,
+        consented: bool,
+        now: DateTime<Utc>,
     ) -> Result<CommsRoomDoc, CommsError> {
-        if is_valid_guest_principal(caller_caip10) {
-            return Err(CommsError::Forbidden(
-                "ephemeral guest principals cannot join swarm rooms".into(),
-            ));
-        }
-        validate_room_id(room_id)
-            .map_err(|_| CommsError::NotFound(format!("room `{room_id}` not found")))?;
-        let mut room = self
-            .load_room(room_id)
-            .await?
-            .ok_or_else(|| CommsError::NotFound(format!("room `{room_id}` not found")))?;
-        let now = Utc::now();
-        if room.closed {
-            return Err(CommsError::BadRequest("room is closed".into()));
-        }
-        if room.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
-            return Err(CommsError::Gone("room has expired".into()));
-        }
-
-        let caller_norm = normalize_member_principal(caller_caip10, room.kind)?;
-        let existing_member = room
-            .members
-            .iter()
-            .find(|m| m.wallet == caller_norm)
-            .cloned();
-        let mut changed = false;
-        let seat_alias = if let Some(member) = existing_member {
-            if !room.accepted_wallets.iter().any(|w| w == &caller_norm) {
-                room.accepted_wallets.push(caller_norm.clone());
-                room.accepted_wallets.sort();
-                changed = true;
-            }
-            if !room.member_wallets.iter().any(|w| w == &caller_norm) {
-                room.member_wallets.push(caller_norm.clone());
-                room.member_wallets.sort();
-                changed = true;
-            }
-            member.seat_alias
-        } else {
-            let eligible = match room.policy.access_gate {
-                RoomAccessGate::OpenTopic => true,
-                RoomAccessGate::HandshakeOnly => self
-                    .inbox
-                    .has_accepted_rfq_pair(&room.owner_wallet, &caller_norm)
-                    .await
-                    .map_err(|e| {
-                        CommsError::Internal(anyhow::anyhow!("rfq consent lookup failed: {e:?}"))
-                    })?,
-                RoomAccessGate::AllowlistOnly | RoomAccessGate::OnChainStaked { .. } => false,
-            };
-            if !eligible {
-                return Err(CommsError::Forbidden(
-                    "caller is not invited to this private room".into(),
-                ));
-            }
-            if room.members.len() >= usize::from(room.policy.max_members) {
-                return Err(CommsError::BadRequest("room is at max_members".into()));
-            }
-            let new_member = RoomMember {
-                wallet: caller_norm.clone(),
-                seat_alias: None,
-                role: MemberRole::Worker,
-                team_id: None,
-                muted: false,
-            };
-            new_member.validate()?;
-            room.members.push(new_member);
-            room.members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
-            if !room.member_wallets.iter().any(|w| w == &caller_norm) {
-                room.member_wallets.push(caller_norm.clone());
-                room.member_wallets.sort();
-            }
-            if !room.accepted_wallets.iter().any(|w| w == &caller_norm) {
-                room.accepted_wallets.push(caller_norm.clone());
-                room.accepted_wallets.sort();
-            }
-            room.shared_codecs = self
-                .compute_room_shared_codecs(&room.policy, &room.members)
-                .await?;
-            changed = true;
-            None
-        };
-
-        if changed {
-            room.updated_at = FirestoreTimestamp(now);
-            self.save_room(&room).await?;
-            let wire_wallet = if room.policy.anonymize_wallets {
-                None
-            } else {
-                Some(caller_norm.clone())
-            };
-            let _ = self.hub.broadcast_room(
-                &room.room_id,
-                None,
-                HubFrame::MemberJoined {
-                    room_id: room.room_id.clone(),
-                    wallet: wire_wallet,
-                    seat_alias: seat_alias.clone(),
+        let db = self.db.as_ref().expect("db configured");
+        let rid = room_id.to_string();
+        let caller = caller_caip10.to_string();
+        let member_owned = member.clone();
+        let outcome: Result<CommsRoomDoc, RoomTxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    let caller = caller.clone();
+                    let member_owned = member_owned.clone();
+                    Box::pin(async move {
+                        let existing: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut room) = existing else {
+                            return Ok(Err(RoomTxReject::NotFound(format!(
+                                "room `{rid}` not found"
+                            ))));
+                        };
+                        if room.owner_wallet != caller {
+                            return Ok(Err(RoomTxReject::Forbidden(
+                                "only the room owner may modify membership".into(),
+                            )));
+                        }
+                        if room.closed {
+                            return Ok(Err(RoomTxReject::BadRequest("room is closed".into())));
+                        }
+                        if is_room_expired(&room, now) {
+                            return Ok(Err(RoomTxReject::Gone(format!(
+                                "room `{rid}` has expired"
+                            ))));
+                        }
+                        if !room.members.iter().any(|m| m.wallet == member_owned.wallet) {
+                            if room.members.len() >= usize::from(room.policy.max_members) {
+                                return Ok(Err(RoomTxReject::BadRequest(
+                                    "room is at max_members".into(),
+                                )));
+                            }
+                            room.members.push(member_owned.clone());
+                            room.members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+                        }
+                        if consented
+                            && !room
+                                .member_wallets
+                                .iter()
+                                .any(|w| w == &member_owned.wallet)
+                        {
+                            room.member_wallets.push(member_owned.wallet.clone());
+                            room.member_wallets.sort();
+                        }
+                        // Early-returns empty Vec with zero Firestore reads on non-latent rooms (P0 #8).
+                        room.shared_codecs =
+                            compute_room_shared_codecs_in_tx(&tx_db, &room.policy, &room.members)
+                                .await?;
+                        room.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&room)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok(room))
+                    })
                 },
-            );
-        }
-        self.hub.subscribe(&caller_norm, &room.room_id);
-        if let Some(ref alias) = seat_alias {
-            self.hub.register_seat(&room.room_id, alias, &caller_norm);
-        }
-        Ok(project_room_for_caller(&room, &caller_norm))
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("add comms_room member transaction")?;
+        outcome.map_err(RoomTxReject::into_comms_error)
     }
 
     pub async fn close_room(
@@ -1301,20 +1539,88 @@ impl CommsService {
         room_id: &str,
     ) -> Result<CommsRoomDoc, CommsError> {
         validate_room_id(room_id)?;
-        let mut room = self
-            .load_room(room_id)
-            .await?
-            .ok_or_else(|| CommsError::NotFound(format!("room `{room_id}` not found")))?;
-        if room.owner_wallet != caller_caip10 {
-            return Err(CommsError::Forbidden(
-                "only the room owner may close this room".into(),
-            ));
-        }
-        room.closed = true;
-        room.updated_at = FirestoreTimestamp(Utc::now());
-        self.save_room(&room).await?;
+        let now = Utc::now();
+        let room = {
+            #[cfg(test)]
+            if self.db.is_none() {
+                let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(room) = store.rooms.get_mut(room_id) else {
+                    return Err(CommsError::NotFound(format!("room `{room_id}` not found")));
+                };
+                if room.owner_wallet != caller_caip10 {
+                    return Err(CommsError::Forbidden(
+                        "only the room owner may close this room".into(),
+                    ));
+                }
+                room.closed = true;
+                room.updated_at = FirestoreTimestamp(now);
+                room.clone()
+            } else {
+                self.close_room_firestore(caller_caip10, room_id, now)
+                    .await?
+            }
+            #[cfg(not(test))]
+            {
+                self.close_room_firestore(caller_caip10, room_id, now)
+                    .await?
+            }
+        };
         self.hub.clear_room_seats(&room.room_id);
         Ok(project_room_for_caller(&room, caller_caip10))
+    }
+
+    async fn close_room_firestore(
+        &self,
+        caller_caip10: &str,
+        room_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CommsRoomDoc, CommsError> {
+        let db = self.db.as_ref().expect("db configured");
+        let rid = room_id.to_string();
+        let caller = caller_caip10.to_string();
+        let outcome: Result<CommsRoomDoc, RoomTxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    let caller = caller.clone();
+                    Box::pin(async move {
+                        let existing: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut room) = existing else {
+                            return Ok(Err(RoomTxReject::NotFound(format!(
+                                "room `{rid}` not found"
+                            ))));
+                        };
+                        if room.owner_wallet != caller {
+                            return Ok(Err(RoomTxReject::Forbidden(
+                                "only the room owner may close this room".into(),
+                            )));
+                        }
+                        room.closed = true;
+                        room.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&room)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok(room))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("close comms_room transaction")?;
+        outcome.map_err(RoomTxReject::into_comms_error)
     }
 
     fn is_reserved_cohort_admin(&self, wallet_caip10: &str) -> bool {
@@ -1335,13 +1641,13 @@ impl CommsService {
         let mut rooms: Vec<CommsRoomDoc> = Vec::with_capacity(candidates.len());
         for r in candidates {
             if r.closed
-                || r.expires_at.as_ref().is_some_and(|e| e.0 <= now)
+                || is_room_expired(&r, now)
                 || !r.members.iter().any(|m| m.wallet == wallet_caip10)
             {
                 continue;
             }
             if r.kind == RoomKind::Swarm
-                && !r.accepted_wallets.iter().any(|w| w == wallet_caip10)
+                && !r.joined_wallets.iter().any(|w| w == wallet_caip10)
                 && !self
                     .member_consented_to_swarm_owner(
                         wallet_caip10,
@@ -1378,11 +1684,11 @@ impl CommsService {
         let now = Utc::now();
         let mut active = Vec::new();
         for r in rooms {
-            if r.closed || r.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
+            if r.closed || is_room_expired(&r, now) {
                 continue;
             }
             if r.kind == RoomKind::Swarm
-                && !r.accepted_wallets.iter().any(|w| w == wallet_caip10)
+                && !r.joined_wallets.iter().any(|w| w == wallet_caip10)
                 && !self
                     .member_consented_to_swarm_owner(
                         wallet_caip10,
@@ -1571,6 +1877,7 @@ impl CommsService {
             object_name,
             upload_url,
             required_content_length: req.byte_len,
+            max_bytes: req.byte_len,
             content_type: "application/octet-stream".to_string(),
             expires_at,
         })
@@ -1599,6 +1906,9 @@ impl CommsService {
             return Err(CommsError::BadRequest(format!(
                 "byte_len must be in {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
             )));
+        }
+        if let Some(ref pid) = req.packet_id {
+            validate_packet_id(pid)?;
         }
         if let Some(ref refs) = req.exact_refs {
             validate_exact_refs(refs)?;
@@ -1643,6 +1953,7 @@ impl CommsService {
                         "gcs_ephemeral send requires packet_id from init_upload".into(),
                     )
                 })?;
+                validate_packet_id(pid)?;
                 let record = self
                     .load_packet_record(pid)
                     .await?
@@ -2214,6 +2525,7 @@ impl CommsService {
         caller_caip10: &str,
         packet_id: &str,
     ) -> Result<OpenedLatentBlob, CommsError> {
+        validate_packet_id(packet_id)?;
         let now = Utc::now();
         let record = self
             .authorize_and_debit_blob_download(caller_caip10, packet_id, now)
@@ -2283,9 +2595,9 @@ impl CommsService {
             recipients,
             latent_only,
             room_owner,
-            room_accepted_wallets,
             experiment_id,
             distinct_member_count,
+            room_joined_wallets,
         ) = match room_kind {
             RoomKind::Dm => {
                 let (a, b) = parse_dm_room_members(&room_id)?;
@@ -2298,7 +2610,7 @@ impl CommsService {
                         "sender is not a member of this dm room".into(),
                     ));
                 };
-                (rec, false, None, Vec::new(), None, 2usize)
+                (rec, false, None, None, 2usize, Vec::new())
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
                 let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
@@ -2330,9 +2642,9 @@ impl CommsService {
                     rec,
                     is_latent_only,
                     Some(room.owner_wallet),
-                    room.accepted_wallets,
                     room.experiment_id.clone(),
                     distinct_members,
+                    room.joined_wallets,
                 )
             }
         };
@@ -2410,7 +2722,7 @@ impl CommsService {
                     RoomKind::Game => true,
                     RoomKind::Swarm => {
                         let owner = room_owner.as_deref();
-                        room_accepted_wallets.iter().any(|w| w == recipient)
+                        room_joined_wallets.iter().any(|w| w == recipient)
                             || caps.allowed_peers.iter().any(|w| w == from_caip10)
                             || owner == Some(recipient.as_str())
                             || owner.is_some_and(|o| caps.allowed_peers.iter().any(|w| w == o))
@@ -2468,8 +2780,26 @@ impl CommsService {
         if self.db.is_none() {
             let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
             let Some(room) = store.rooms.get_mut(room_id) else {
-                return Ok((0, default_exp, false, None, Vec::new()));
+                return Err(CommsError::NotFound(format!("room `{room_id}` not found")));
             };
+            if !room.members.iter().any(|m| m.wallet == from_caip10) {
+                return Err(CommsError::Forbidden(
+                    "only room members may write to this room".into(),
+                ));
+            }
+            if room.closed {
+                return Err(CommsError::BadRequest("room is closed".into()));
+            }
+            if is_room_expired(room, now) {
+                return Err(CommsError::Gone(format!("room `{room_id}` has expired")));
+            }
+            if let Some(max_total) = room.policy.max_total_messages {
+                if room.message_count >= max_total {
+                    return Err(CommsError::QuotaExceeded(format!(
+                        "room reached max_total_messages ({max_total})"
+                    )));
+                }
+            }
             let anonymize = room.policy.anonymize_wallets;
             let seq = if anonymize && is_whisper {
                 // Keep seq = 0 on private whispers in anonymized rooms so non-recipients
@@ -2503,7 +2833,8 @@ impl CommsService {
         let rid = room_id.to_string();
         let from_w = from_caip10.to_string();
         let recs = recipients.to_vec();
-        let out = db
+        type RoomWriteMeta = (u64, DateTime<Utc>, bool, Option<String>, Vec<String>);
+        let out: Result<RoomWriteMeta, RoomTxReject> = db
             .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
                 move |tx_db, tx| {
                     let rid = rid.clone();
@@ -2519,8 +2850,30 @@ impl CommsService {
                             .await
                             .map_err(backoff::Error::Permanent)?;
                         let Some(mut room) = doc else {
-                            return Ok((0, default_exp, false, None, Vec::new()));
+                            return Ok(Err(RoomTxReject::NotFound(format!(
+                                "room `{rid}` not found"
+                            ))));
                         };
+                        if !room.members.iter().any(|m| m.wallet == from_w) {
+                            return Ok(Err(RoomTxReject::Forbidden(
+                                "only room members may write to this room".into(),
+                            )));
+                        }
+                        if room.closed {
+                            return Ok(Err(RoomTxReject::BadRequest("room is closed".into())));
+                        }
+                        if is_room_expired(&room, now) {
+                            return Ok(Err(RoomTxReject::Gone(format!(
+                                "room `{rid}` has expired"
+                            ))));
+                        }
+                        if let Some(max_total) = room.policy.max_total_messages {
+                            if room.message_count >= max_total {
+                                return Ok(Err(RoomTxReject::Quota(format!(
+                                    "room reached max_total_messages ({max_total})"
+                                ))));
+                            }
+                        }
                         let anonymize = room.policy.anonymize_wallets;
                         let seq = if anonymize && is_whisper {
                             0
@@ -2553,7 +2906,7 @@ impl CommsService {
                             .object(&room)
                             .add_to_transaction(tx)
                             .map_err(backoff::Error::Permanent)?;
-                        Ok((seq, exp, anonymize, from_seat, target_seats))
+                        Ok(Ok((seq, exp, anonymize, from_seat, target_seats)))
                     })
                 },
                 firestore::FirestoreTransactionOptions::new()
@@ -2561,7 +2914,7 @@ impl CommsService {
             )
             .await
             .context("update room seq transaction")?;
-        Ok(out)
+        out.map_err(RoomTxReject::into_comms_error)
     }
 
     fn check_room_member_rate(
@@ -2774,6 +3127,7 @@ impl CommsService {
         packet_id: &str,
         now: DateTime<Utc>,
     ) -> Result<LatentPacketRecord, CommsError> {
+        validate_packet_id(packet_id)?;
         let canonical_caller = inbox::canonical_identity_key(caller_caip10);
         let day = now.format("%Y%m%d").to_string();
         let wallet_key = format!("{canonical_caller}:{day}");
@@ -3167,25 +3521,63 @@ impl CommsService {
         Ok(doc)
     }
 
-    async fn save_room(&self, doc: &CommsRoomDoc) -> Result<(), CommsError> {
+    /// Insert a new room only if no document with `doc.room_id` already exists
+    /// (transactional read-then-write inside Firestore / test mutex, `F4-2`).
+    async fn insert_room_if_absent(&self, doc: &CommsRoomDoc) -> Result<(), CommsError> {
         #[cfg(test)]
         if self.db.is_none() {
-            self.test_store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .rooms
-                .insert(doc.room_id.clone(), doc.clone());
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            if store.rooms.contains_key(&doc.room_id) {
+                return Err(CommsError::BadRequest(format!(
+                    "room `{}` already exists",
+                    doc.room_id
+                )));
+            }
+            store.rooms.insert(doc.room_id.clone(), doc.clone());
             return Ok(());
         }
         let db = self.db.as_ref().expect("db configured");
-        db.fluent()
-            .update()
-            .in_col(COMMS_ROOMS_COLLECTION)
-            .document_id(&doc.room_id)
-            .object(doc)
-            .execute::<CommsRoomDoc>()
+        let rid = doc.room_id.clone();
+        let doc_owned = doc.clone();
+        let inserted: bool = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    let doc_owned = doc_owned.clone();
+                    Box::pin(async move {
+                        let existing: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        if existing.is_some() {
+                            return Ok(false);
+                        }
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&doc_owned)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(true)
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
             .await
-            .context("write comms_room")?;
+            .context("insert comms_room transaction")?;
+        if !inserted {
+            return Err(CommsError::BadRequest(format!(
+                "room `{}` already exists",
+                doc.room_id
+            )));
+        }
         Ok(())
     }
 
@@ -3325,6 +3717,7 @@ impl CommsService {
         &self,
         packet_id: &str,
     ) -> Result<Option<LatentPacketRecord>, CommsError> {
+        validate_packet_id(packet_id)?;
         #[cfg(test)]
         if self.db.is_none() {
             return Ok(self
@@ -3382,6 +3775,7 @@ impl CommsService {
         recipients: &[String],
         now: DateTime<Utc>,
     ) -> Result<LatentPacketRecord, CommsError> {
+        validate_packet_id(packet_id)?;
         let downloads_remaining = compute_downloads_remaining(recipients.len());
         #[cfg(test)]
         if self.db.is_none() {
@@ -3543,6 +3937,100 @@ impl PacketCommitReject {
     }
 }
 
+enum RoomTxReject {
+    NotFound(String),
+    Forbidden(String),
+    BadRequest(String),
+    Gone(String),
+    Quota(String),
+}
+
+impl RoomTxReject {
+    fn into_comms_error(self) -> CommsError {
+        match self {
+            Self::NotFound(m) => CommsError::NotFound(m),
+            Self::Forbidden(m) => CommsError::Forbidden(m),
+            Self::BadRequest(m) => CommsError::BadRequest(m),
+            Self::Gone(m) => CommsError::Gone(m),
+            Self::Quota(m) => CommsError::QuotaExceeded(m),
+        }
+    }
+}
+
+fn is_room_expired(room: &CommsRoomDoc, now: DateTime<Utc>) -> bool {
+    room.expires_at.as_ref().is_some_and(|e| e.0 <= now)
+}
+
+/// Validate a latent `packet_id` before any Firestore document lookup (`F4-6`).
+/// Allows only `1..=128` ASCII characters matching `[A-Za-z0-9_-]`, blocking
+/// empty IDs, `/`, `..`, and path-traversal payloads.
+pub fn validate_packet_id(packet_id: &str) -> Result<(), CommsError> {
+    if packet_id.is_empty()
+        || packet_id.len() > 128
+        || !packet_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CommsError::BadRequest(
+            "invalid packet_id: must be 1..=128 ASCII characters matching [A-Za-z0-9_-]".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn compute_room_shared_codecs_in_tx(
+    tx_db: &FirestoreDb,
+    policy: &RoomPolicy,
+    members: &[RoomMember],
+) -> Result<Vec<String>, backoff::Error<firestore::errors::FirestoreError>> {
+    // Early-return with ZERO Firestore reads on non-latent rooms (P0 #8).
+    if !policy.allows_modality(CommsModality::LatentPacket) {
+        return Ok(Vec::new());
+    }
+    let mut docs = Vec::with_capacity(members.len());
+    for m in members {
+        if is_valid_guest_principal(&m.wallet) {
+            return Ok(Vec::new());
+        }
+        let doc: Option<StoredLatentCapabilitiesDoc> = tx_db
+            .fluent()
+            .select()
+            .by_id_in(LATENT_CAPABILITIES_COLLECTION)
+            .obj()
+            .one(&m.wallet)
+            .await
+            .map_err(backoff::Error::Permanent)?;
+        match doc.map(LatentCapabilitiesDoc::from) {
+            Some(c) if c.enabled => docs.push(c),
+            _ => return Ok(Vec::new()),
+        }
+    }
+    Ok(intersect_shared_codecs(&docs))
+}
+
+#[cfg(test)]
+fn compute_room_shared_codecs_in_test_store(
+    store: &mut TestCommsStore,
+    policy: &RoomPolicy,
+    members: &[RoomMember],
+) -> Vec<String> {
+    if !policy.allows_modality(CommsModality::LatentPacket) {
+        return Vec::new();
+    }
+    let mut docs = Vec::with_capacity(members.len());
+    for m in members {
+        if is_valid_guest_principal(&m.wallet) {
+            return Vec::new();
+        }
+        store.capability_reads = store.capability_reads.saturating_add(1);
+        match store.capabilities.get(&m.wallet).cloned() {
+            Some(c) if c.enabled => docs.push(c),
+            _ => return Vec::new(),
+        }
+    }
+    intersect_shared_codecs(&docs)
+}
+
 struct AuthorizedLatentTargets {
     room_id: String,
     room_kind: RoomKind,
@@ -3649,7 +4137,7 @@ pub fn project_room_for_caller(room: &CommsRoomDoc, caller_caip10: &str) -> Comm
     let mut copy = room.clone();
     copy.owner_wallet.clear();
     copy.member_wallets.clear();
-    copy.accepted_wallets.clear();
+    copy.joined_wallets.clear();
     for m in &mut copy.members {
         let is_self = m.wallet == caller_caip10;
         let is_teammate = caller_team.is_some() && m.team_id == caller_team;
@@ -4487,7 +4975,7 @@ mod tests {
                 },
             ],
             member_wallets: vec![p0.clone(), p1.clone(), p2.clone()],
-            accepted_wallets: Vec::new(),
+            joined_wallets: Vec::new(),
             policy: RoomPolicy::default_game_policy(6),
             shared_codecs: Vec::new(),
             closed: false,
@@ -4498,7 +4986,7 @@ mod tests {
             updated_at: FirestoreTimestamp(now),
             expires_at: Some(FirestoreTimestamp(now + Duration::hours(24))),
         };
-        svc.save_room(&game_room).await.unwrap();
+        svc.insert_room_if_absent(&game_room).await.unwrap();
 
         // Layer 1 (Room metadata GET): Cobalt (team 1) must NOT see Ember/Moss wallets or team_id 2!
         let cobalt_view = svc
@@ -6418,5 +6906,254 @@ mod tests {
             matches!(double_commit, CommsError::BadRequest(ref m) if m.contains("already committed")),
             "second commit must be rejected atomically, got {double_commit:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn join_room_enforces_policy_expiry_closed_and_enables_active_room_listing() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let owner = sol_caip(140);
+        let invited = sol_caip(141);
+        let outsider = sol_caip(142);
+
+        let room = svc
+            .create_swarm_room(
+                &owner,
+                CreateRoomRequest {
+                    room_slug: Some("join-flow-room".into()),
+                    members: vec![RoomMember {
+                        wallet: invited.clone(),
+                        seat_alias: Some("worker-1".into()),
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::Text]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Duplicate slug must be rejected insert-only (F4-2).
+        let dup = svc
+            .create_swarm_room(
+                &owner,
+                CreateRoomRequest {
+                    room_slug: Some("join-flow-room".into()),
+                    members: vec![RoomMember {
+                        wallet: invited.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::Text]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(dup, CommsError::BadRequest(_)));
+
+        // Before joining, unconsented invited member does not see room in active listings.
+        assert!(svc
+            .list_active_rooms_for_wallet(&invited)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Outsider cannot join AllowlistOnly room.
+        let denied = svc.join_room(&outsider, &room.room_id).await.unwrap_err();
+        assert!(matches!(denied, CommsError::Forbidden(_)));
+
+        // Invited member accepts invitation via join_room.
+        let joined = svc.join_room(&invited, &room.room_id).await.unwrap();
+        assert!(joined.member_wallets.contains(&invited));
+        assert!(joined.joined_wallets.contains(&invited));
+
+        // Now invited member sees room in active listings and WS initial rooms.
+        let active = svc.list_active_rooms_for_wallet(&invited).await.unwrap();
+        assert!(active.iter().any(|r| r.room_id == room.room_id));
+        let ws_ids = svc.list_active_room_ids_for_wallet(&invited).await.unwrap();
+        assert!(ws_ids.contains(&room.room_id));
+
+        // Closed room rejects join_room and prepare_room_write_meta.
+        svc.close_room(&owner, &room.room_id).await.unwrap();
+        let closed_join = svc.join_room(&invited, &room.room_id).await.unwrap_err();
+        assert!(matches!(closed_join, CommsError::BadRequest(_)));
+        let closed_meta = svc
+            .prepare_room_write_meta(
+                &room.room_id,
+                RoomKind::Swarm,
+                &owner,
+                std::slice::from_ref(&invited),
+                false,
+                Utc::now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(closed_meta, CommsError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn expired_room_is_rejected_on_read_write_ws_add_member_and_join() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let owner = sol_caip(145);
+        let peer = sol_caip(146);
+        let extra = sol_caip(147);
+
+        let room = svc
+            .create_swarm_room(
+                &owner,
+                CreateRoomRequest {
+                    room_slug: Some("expiring-room".into()),
+                    members: vec![RoomMember {
+                        wallet: peer.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::Text]),
+                    ttl_hours: Some(1),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Enforce max_total_messages inside prepare_room_write_meta (F4-2).
+        {
+            let mut store = svc.test_store.lock().unwrap();
+            let r = store.rooms.get_mut(&room.room_id).unwrap();
+            r.policy.max_total_messages = Some(1);
+        }
+        svc.send_room_text(
+            &owner,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "msg 1".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let cap_err = svc
+            .prepare_room_write_meta(
+                &room.room_id,
+                RoomKind::Swarm,
+                &owner,
+                std::slice::from_ref(&peer),
+                false,
+                Utc::now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(cap_err, CommsError::QuotaExceeded(_)));
+
+        // Expire the room in test_store (F4-3).
+        {
+            let mut store = svc.test_store.lock().unwrap();
+            let r = store.rooms.get_mut(&room.room_id).unwrap();
+            r.policy.max_total_messages = None;
+            r.expires_at = Some(FirestoreTimestamp(Utc::now() - Duration::seconds(5)));
+        }
+
+        assert!(matches!(
+            svc.get_room_for_member(&owner, &room.room_id)
+                .await
+                .unwrap_err(),
+            CommsError::Gone(_)
+        ));
+        assert!(matches!(
+            svc.authorize_ws_subscribe(&owner, &room.room_id)
+                .await
+                .unwrap_err(),
+            CommsError::Gone(_)
+        ));
+        assert!(matches!(
+            svc.join_room(&peer, &room.room_id).await.unwrap_err(),
+            CommsError::Gone(_)
+        ));
+        assert!(matches!(
+            svc.add_room_member(
+                &owner,
+                &room.room_id,
+                RoomMember {
+                    wallet: extra,
+                    seat_alias: None,
+                    role: MemberRole::Worker,
+                    team_id: None,
+                    muted: false,
+                }
+            )
+            .await
+            .unwrap_err(),
+            CommsError::Gone(_)
+        ));
+        assert!(matches!(
+            svc.prepare_room_write_meta(
+                &room.room_id,
+                RoomKind::Swarm,
+                &owner,
+                std::slice::from_ref(&peer),
+                false,
+                Utc::now(),
+            )
+            .await
+            .unwrap_err(),
+            CommsError::Gone(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn packet_id_validation_blocks_path_traversal_and_receipt_exposes_max_bytes() {
+        assert!(validate_packet_id("lp_0123456789abcdef").is_ok());
+        assert!(validate_packet_id("").is_err());
+        assert!(validate_packet_id("../other_col/doc").is_err());
+        assert!(validate_packet_id("lp_foo/bar").is_err());
+        assert!(validate_packet_id("lp..bad").is_err());
+        assert!(validate_packet_id(&"a".repeat(129)).is_err());
+
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+        let caller = sol_caip(149);
+        let err = svc
+            .open_latent_blob(&caller, "../secret/doc")
+            .await
+            .err()
+            .expect("expected BadRequest");
+        assert!(matches!(err, CommsError::BadRequest(_)));
+
+        let receipt = InitLatentUploadReceipt {
+            packet_id: "lp_test".into(),
+            room_id: "swarm:test".into(),
+            object_name: "latent-packets/lp_test.safetensors".into(),
+            upload_url: "https://storage.googleapis.com/upload/session/1".into(),
+            required_content_length: 2048,
+            max_bytes: 2048,
+            content_type: "application/octet-stream".into(),
+            expires_at: Utc::now(),
+        };
+        let v = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v["max_bytes"], 2048);
+        assert_eq!(v["required_content_length"], 2048);
     }
 }

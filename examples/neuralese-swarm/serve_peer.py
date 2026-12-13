@@ -26,6 +26,7 @@ import platform
 import re
 import signal
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -1136,11 +1137,7 @@ def poll_agent_rooms(
         room_kind = str(room.get("kind") or "").strip().lower()
         is_game_room = room_kind == "game" or room_id.startswith("game:")
         room_allows_text = _room_allows_text(client, room, room_id, state)
-        allow_meta = (
-            room_allows_text
-            and not is_game_room
-            and not room_id.startswith("swarm:coop-")
-        )
+        allow_meta = room_allows_text and not is_game_room
 
         room_aborted = False
         for msg in msgs:
@@ -1588,6 +1585,26 @@ def run_peer_daemon(
 
                 if job is not None:
                     job_id = str(job.get("job_id") or job.get("id") or "")
+                    hb_stop = threading.Event()
+                    lease_hb_interval = max(0.05, min(float(heartbeat_interval_secs), 15.0))
+
+                    def _job_heartbeat_loop() -> None:
+                        while not hb_stop.wait(lease_hb_interval):
+                            try:
+                                _send_heartbeat()
+                            except Exception as hb_exc:
+                                print(
+                                    f"[PEER] In-job heartbeat warning for job {job_id}: {hb_exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+
+                    hb_thread = threading.Thread(
+                        target=_job_heartbeat_loop,
+                        name=f"playground-hb-{job_id[:24]}",
+                        daemon=True,
+                    )
+                    hb_thread.start()
                     try:
                         result = execute_playground_job(engine, job)
                         client.playground_complete(job_id, status="completed", result=result)
@@ -1603,6 +1620,10 @@ def run_peer_daemon(
                                 flush=True,
                             )
                         stats["jobs_failed"] += 1
+                    finally:
+                        hb_stop.set()
+                        hb_thread.join(timeout=2.0)
+                        last_heartbeat = time.monotonic()
 
             now_after = time.monotonic()
             if enable_agent_rooms and (once or (now_after - last_room_poll) >= room_poll_interval_secs):

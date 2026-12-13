@@ -13,6 +13,7 @@
  * claim. The settlement wait below is the whole point of the file.
  */
 import { Keypair, Transaction, VersionedTransaction } from "@solana/web3.js";
+import { verifyBuiltTransaction } from "@swarm-tips/client";
 import { readFileSync } from "fs";
 import { McpClient } from "./mcp-client";
 
@@ -54,19 +55,37 @@ function signBase64(unsigned: string, signer: Keypair): string {
 
 async function signSubmit(
   mcp: McpClient,
-  action: string,
+  action: "claim" | "submit",
   tool: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  taskPda?: string
 ): Promise<unknown> {
   const built = (await mcp.call(tool, args)) as {
     unsigned_tx?: string;
     transaction?: string;
+    task_pda?: string;
   };
   const unsigned = built.unsigned_tx ?? built.transaction;
   if (!unsigned)
     throw new Error(
       `${tool} returned no tx: ${JSON.stringify(built).slice(0, 200)}`
     );
+  const expectedTaskPda =
+    taskPda ?? (typeof built.task_pda === "string" ? built.task_pda : undefined);
+  verifyBuiltTransaction(
+    unsigned,
+    {
+      action,
+      network: NETWORK,
+      wallet,
+      taskPda: expectedTaskPda,
+      contentId:
+        action === "submit" && typeof args.content_id === "string"
+          ? args.content_id
+          : undefined,
+    },
+    `live.shillbotMcpLeanMainnet.${action}`
+  );
   const signed = signBase64(unsigned, agent);
   return mcp.call("shillbot_submit_tx", {
     task_id: args.task_id,
@@ -87,20 +106,37 @@ async function main(): Promise<void> {
   const details = (await mcp.call("shillbot_get_task_details", {
     task_id: TASK_ID,
     network: NETWORK,
-  })) as { platform?: number; state?: string; lean_policy?: number };
+  })) as {
+    platform?: number;
+    state?: string;
+    lean_policy?: number;
+    task_pda?: string;
+  };
   console.log(
     `task → platform ${details.platform} state ${details.state} policy ${details.lean_policy}`
   );
-  await signSubmit(mcp, "claim", "shillbot_claim_task", {
-    task_id: TASK_ID,
-    network: NETWORK,
-  });
+  await signSubmit(
+    mcp,
+    "claim",
+    "shillbot_claim_task",
+    {
+      task_id: TASK_ID,
+      network: NETWORK,
+    },
+    details.task_pda
+  );
   console.log("✓ claim broadcast + confirmed");
-  await signSubmit(mcp, "submit", "shillbot_submit_work", {
-    task_id: TASK_ID,
-    content_id: PROOF_URL,
-    network: NETWORK,
-  });
+  await signSubmit(
+    mcp,
+    "submit",
+    "shillbot_submit_work",
+    {
+      task_id: TASK_ID,
+      content_id: PROOF_URL,
+      network: NETWORK,
+    },
+    details.task_pda
+  );
   console.log("✓ submit_work broadcast + confirmed (proof submitted)");
 
   // The attestation pipeline runs server-side (attest → challenge → finalize).

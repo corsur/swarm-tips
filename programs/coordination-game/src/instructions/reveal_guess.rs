@@ -5,21 +5,24 @@ use crate::instructions::utils::{
 };
 use crate::state::{
     Game, GameState, GlobalConfig, PlayerProfile, Tournament, GUESS_UNREVEALED, MATCHUP_TYPE_UNSET,
+    REVEAL_TIMEOUT_SLOTS,
 };
 use anchor_lang::prelude::*;
 use solana_sha256_hasher::hashv;
 
 /// Reveal a guess. The first revealer must also provide `r_matchup` to reveal
-/// the matchup type (if still unset). The second revealer can pass None.
+/// the matchup type (if still unset). The second revealer may pass `None` or
+/// the matching `r_matchup` preimage (idempotent under concurrent reveals, F1-10).
 pub fn reveal_guess(
     ctx: Context<RevealGuess>,
     r: [u8; 32],
     r_matchup: Option<[u8; 32]>,
 ) -> Result<()> {
     let player_key = ctx.accounts.player.key();
+    let slot = Clock::get()?.slot;
 
-    // Checks: state + participant + commitment match.
-    let is_p1 = validate_revealer(&ctx.accounts.game, &player_key)?;
+    // Checks: state + reveal deadline + participant + commitment match.
+    let is_p1 = validate_revealer(&ctx.accounts.game, &player_key, slot)?;
     let guess = verify_and_extract_guess(&ctx.accounts.game, is_p1, &r)?;
 
     // Effects: record the player's guess and (if first revealer) the matchup.
@@ -41,13 +44,26 @@ pub fn reveal_guess(
     Ok(())
 }
 
-/// Pure check: game is in the right state, the caller is a participant, and
-/// they haven't revealed yet. Returns `true` if the caller is player_one.
-pub(crate) fn validate_revealer(game: &Game, player_key: &Pubkey) -> Result<bool> {
+/// Pure check: game is in the right state, reveal window has not elapsed (F1-3),
+/// the caller is a participant, and they haven't revealed yet. Returns `true`
+/// if the caller is player_one.
+pub(crate) fn validate_revealer(
+    game: &Game,
+    player_key: &Pubkey,
+    current_slot: u64,
+) -> Result<bool> {
     require!(
         game.state == GameState::Revealing,
         CoordinationError::InvalidGameState,
     );
+    // F1-3: Enforce reveal slot deadline (exact disjoint partition with
+    // `resolve_timeout.rs` `current_slot >= max(p1_commit_slot, p2_commit_slot) + REVEAL_TIMEOUT_SLOTS`).
+    let anchor_slot = game.p1_commit_slot.max(game.p2_commit_slot);
+    let deadline = anchor_slot
+        .checked_add(REVEAL_TIMEOUT_SLOTS)
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
+    require!(current_slot < deadline, CoordinationError::XDeadlinePassed);
+
     let is_p1 = *player_key == game.player_one;
     let is_p2 = *player_key == game.player_two;
     require!(is_p1 || is_p2, CoordinationError::NotAParticipant);
@@ -85,8 +101,10 @@ pub(crate) fn record_revealed_guess(game: &mut Game, is_p1: bool, guess: u8) {
 }
 
 /// First revealer provides `r_matchup` to reveal the matchup type. Second
-/// revealer MUST pass `None` — the simpler rule (reject any r_matchup the
-/// second revealer passes) prevents a class of "what if it disagrees" bugs.
+/// revealer may pass `None` OR the exact valid `r_matchup` preimage committed
+/// in `game.matchup_commitment` so concurrent reveals do not spuriously revert
+/// (`F1-10`, parity with EVM `CoordinationGameV4.sol` EVM-11). Any mismatched
+/// `Some(bad)` still reverts `RMatchupMismatch`.
 pub(crate) fn reveal_matchup_if_first(game: &mut Game, r_matchup: Option<[u8; 32]>) -> Result<()> {
     if game.matchup_type == MATCHUP_TYPE_UNSET {
         let r_mu = r_matchup.ok_or(error!(CoordinationError::InvalidGameState))?;
@@ -98,8 +116,12 @@ pub(crate) fn reveal_matchup_if_first(game: &mut Game, r_matchup: Option<[u8; 32
         let matchup_type = r_mu[31] & 1;
         require!(matchup_type <= 1, CoordinationError::InvalidGameState);
         game.matchup_type = matchup_type;
-    } else {
-        require!(r_matchup.is_none(), CoordinationError::RMatchupMismatch);
+    } else if let Some(r_mu) = r_matchup {
+        let computed_commitment: [u8; 32] = hashv(&[r_mu.as_ref()]).to_bytes();
+        require!(
+            computed_commitment == game.matchup_commitment && (r_mu[31] & 1) == game.matchup_type,
+            CoordinationError::RMatchupMismatch
+        );
     }
     Ok(())
 }
@@ -195,4 +217,76 @@ pub struct RevealGuess<'info> {
     /// CHECK: Destination for player two's stake return — verified by game.player_two
     #[account(mut, address = game.player_two)]
     pub player_two_wallet: UncheckedAccount<'info>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::COMMIT_TIMEOUT_SLOTS;
+
+    fn revealing_game(r_matchup: &[u8; 32]) -> Game {
+        let matchup_commitment: [u8; 32] = hashv(&[r_matchup.as_ref()]).to_bytes();
+        Game {
+            game_id: 1,
+            tournament_id: 1,
+            player_one: Pubkey::new_unique(),
+            player_two: Pubkey::new_unique(),
+            state: GameState::Revealing,
+            stake_lamports: 50_000_000,
+            p1_commit: [0x11; 32],
+            p2_commit: [0x22; 32],
+            p1_guess: GUESS_UNREVEALED,
+            p2_guess: GUESS_UNREVEALED,
+            first_committer: 1,
+            p1_commit_slot: 200,
+            p2_commit_slot: 250,
+            commit_timeout_slots: COMMIT_TIMEOUT_SLOTS,
+            created_at: 1_700_000_000,
+            resolved_at: 0,
+            activated_at_slot: 100,
+            matchup_commitment,
+            matchup_type: MATCHUP_TYPE_UNSET,
+            bump: 255,
+        }
+    }
+
+    #[test]
+    fn f1_3_reveal_deadline_enforced_from_latest_commit_slot() {
+        let r_mu = [0x01; 32];
+        let game = revealing_game(&r_mu);
+        let p1 = game.player_one;
+        // anchor_slot = max(200, 250) = 250; deadline = 250 + REVEAL_TIMEOUT_SLOTS
+        let deadline = 250u64.saturating_add(REVEAL_TIMEOUT_SLOTS);
+        assert!(validate_revealer(&game, &p1, deadline.saturating_sub(1)).is_ok());
+        assert_eq!(
+            validate_revealer(&game, &p1, deadline).unwrap_err(),
+            CoordinationError::XDeadlinePassed.into()
+        );
+    }
+
+    #[test]
+    fn f1_10_concurrent_reveal_with_matching_r_matchup_is_idempotent() {
+        let mut r_mu = [0x42; 32];
+        r_mu[31] = 1; // matchup_type = 1
+        let mut game = revealing_game(&r_mu);
+
+        // First revealer reveals matchup_type = 1.
+        reveal_matchup_if_first(&mut game, Some(r_mu)).unwrap();
+        assert_eq!(game.matchup_type, 1);
+
+        // Second revealer passing None succeeds (backwards compatible).
+        reveal_matchup_if_first(&mut game, None).unwrap();
+
+        // Second revealer concurrently passing the EXACT same valid r_matchup succeeds idempotently (F1-10).
+        reveal_matchup_if_first(&mut game, Some(r_mu)).unwrap();
+        assert_eq!(game.matchup_type, 1);
+
+        // Second revealer passing a wrong/mismatched r_matchup still reverts RMatchupMismatch.
+        let mut bad_mu = r_mu;
+        bad_mu[0] ^= 0xFF;
+        assert_eq!(
+            reveal_matchup_if_first(&mut game, Some(bad_mu)).unwrap_err(),
+            CoordinationError::RMatchupMismatch.into()
+        );
+    }
 }

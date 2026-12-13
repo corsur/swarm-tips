@@ -234,12 +234,13 @@ async function mcpReachable(): Promise<boolean> {
   );
 
   if (EXECUTE) {
-    console.log(
+    console.error(
       "\n--execute requested — REFUSED. The real lifecycle spends mainnet SOL from the\n" +
         "authority wallet. Get explicit spend sign-off, then wire the real steps here\n" +
         "(create_task → claim_task → submit_work → verify_task → finalize_task, with an\n" +
         "emergency_return sweep) reusing scripts/ops/crank-verify.ts + crank-finalize.ts."
     );
+    process.exit(1);
   }
   process.exit(c.failures === 0 ? 0 : 1);
 })().catch((e) => {

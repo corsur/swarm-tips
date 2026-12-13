@@ -333,12 +333,18 @@ describe("shillbot-attested (bankrun)", () => {
     p: Promise<unknown>,
     pattern: RegExp
   ): Promise<void> {
+    let failed = false;
+    let caught: unknown;
     try {
       await p;
-      assert.fail(`expected ${pattern}, got success`);
-    } catch (e: any) {
-      assert.match(String(e), pattern);
+    } catch (e: unknown) {
+      failed = true;
+      caught = e;
     }
+    if (!failed) {
+      assert.fail(`expected ${pattern}, got success`);
+    }
+    assert.match(String(caught), pattern);
   }
 
   before(async () => {

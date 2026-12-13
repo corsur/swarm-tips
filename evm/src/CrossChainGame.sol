@@ -276,6 +276,9 @@ contract CrossChainGame is
         if (dailyTrancheCapWei_ < maxTrancheWei_) revert BadConfig();
         if (maxClaimWindowSecs_ < MIN_WINDOW_SECS || maxClaimWindowSecs_ > MAX_WINDOW_SECS) revert BadConfig();
         if (skewMarginSecs_ < MIN_WINDOW_SECS || skewMarginSecs_ > MAX_WINDOW_SECS) revert BadConfig();
+        // F3-5: lockTranche requires `2 * skewMarginSecs < claimWindowSecs <= maxClaimWindowSecs`,
+        // so forbid misconfigurations where no valid claimWindowSecs can exist.
+        if (uint256(maxClaimWindowSecs_) <= 2 * uint256(skewMarginSecs_)) revert BadConfig();
     }
 
     // ---------------------------------------------------------------------
@@ -356,16 +359,28 @@ contract CrossChainGame is
                 || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei
                 || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
-        // Quote freshness anchored at lock time (settle later re-checks vs lockedAt),
-        // and strictly bounded within fundDeadline alongside a 2*skew cross-chain gap
-        // so lockTranche and opposite-leg refundNoCert are mutually disjoint (CRIT-2).
-        uint256 quoteValidUntil = uint256(cert.quoteTimestamp) + cert.quoteMaxAgeSecs;
-        if (quoteValidUntil < block.timestamp) revert StaleQuote();
-        if (
-            block.timestamp > m.fundDeadline
-                || uint256(block.timestamp) + 2 * uint256(skewMarginSecs) > uint256(m.fundDeadline)
-                || quoteValidUntil > m.fundDeadline || block.timestamp >= m.matchDeadline
-        ) revert DeadlinePassed();
+        // Split lock window (W2-CRIT-1 / E1-1 / F2-1 / F3-1):
+        // - Operator/watchtower (`operatorSigner()` or `owner()`) gets an exclusive
+        //   mirror-lock grace window `(fundDeadline - 2*skew, fundDeadline]` up to
+        //   `block.timestamp <= m.fundDeadline`, bypassing `quoteValidUntil` and the
+        //   `2*skew` player buffer so relay lag or quote expiry can never prevent
+        //   mirror-locking the opposite leg before `refundNoCert` opens at `> F + 2*S`.
+        // - Non-operator callers must lock within `block.timestamp <= quoteValidUntil`,
+        //   `quoteValidUntil <= m.fundDeadline`, and `block.timestamp + 2*skew <= m.fundDeadline`.
+        bool isOperator = msg.sender == operatorSigner() || msg.sender == owner();
+        if (isOperator) {
+            if (block.timestamp > m.fundDeadline || block.timestamp >= m.matchDeadline) {
+                revert DeadlinePassed();
+            }
+        } else {
+            uint256 quoteValidUntil = uint256(cert.quoteTimestamp) + cert.quoteMaxAgeSecs;
+            if (quoteValidUntil < block.timestamp) revert StaleQuote();
+            if (
+                block.timestamp > m.fundDeadline
+                    || uint256(block.timestamp) + 2 * uint256(skewMarginSecs) > uint256(m.fundDeadline)
+                    || quoteValidUntil > m.fundDeadline || block.timestamp >= m.matchDeadline
+            ) revert DeadlinePassed();
+        }
         // Only the operator signature is required — the lock precedes the
         // players' match-live session signatures.
         bytes32 liveDigest = cert.matchLiveDigest();
@@ -685,6 +700,7 @@ contract CrossChainGame is
     ) external {
         Match storage m = matches[matchId];
         if (m.status != Status.Locked && m.status != Status.Claiming) revert InvalidStatus();
+        if (m.localEquivocated || localEquivocated[matchId]) revert InvalidStatus();
 
         bytes32 liveDigest = m.matchLiveDigest;
         if (liveDigest == bytes32(0)) revert CertMismatch();
@@ -872,11 +888,15 @@ contract CrossChainGame is
                 || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei || leg.tranche != m.trancheWei
                 || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
-        // Quote freshness: the rate schedule must have been quoted no
-        // earlier than maxAge before the tranche lock anchored the match.
-        if (uint256(cert.quoteTimestamp) + cert.quoteMaxAgeSecs < m.lockedAt) revert StaleQuote();
-
         liveDigest = cert.matchLiveDigest();
+        // Quote freshness: the rate schedule must have been quoted no
+        // earlier than maxAge before the tranche lock anchored the match,
+        // except for the exact digest-pinned cert already accepted by an
+        // operator mirror-lock during the exclusive grace window (W2-CRIT-1).
+        if (liveDigest != m.matchLiveDigest && uint256(cert.quoteTimestamp) + cert.quoteMaxAgeSecs < m.lockedAt) {
+            revert StaleQuote();
+        }
+
         _requireSigner(liveDigest, sigs[0], cert.legA.sessionKey);
         _requireSigner(liveDigest, sigs[1], leg.sessionKey);
         _requireOperatorSig(liveDigest, sigs[2]);

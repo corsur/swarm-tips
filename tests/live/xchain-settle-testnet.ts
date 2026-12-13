@@ -75,8 +75,11 @@ function signEvm(signer: SessionSigner, digest: Uint8Array): `0x${string}` {
   return bytesToHex(out);
 }
 
-function cast(args: string[]): string {
-  return execFileSync("cast", args, { encoding: "utf8" }).trim();
+function cast(args: string[], extraEnv?: NodeJS.ProcessEnv): string {
+  return execFileSync("cast", args, {
+    encoding: "utf8",
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+  }).trim();
 }
 
 /** A read-only `cast call <contract> "<sig>"` returning the first output line. */
@@ -89,17 +92,11 @@ function castCall(sig: string, args: string[] = []): string {
 const castUint = (sig: string): bigint => BigInt(castCall(sig).split(" ")[0]);
 
 function castSend(to: string, extra: string[]): string {
-  return cast([
-    "send",
-    to,
-    ...extra,
-    "--account",
-    "xchain-testnet",
-    "--password",
-    KEYSTORE_PW,
-    "--rpc-url",
-    RPC,
-  ]);
+  // Pass keystore password via ETH_PASSWORD env var (never --password CLI argv).
+  return cast(
+    ["send", to, ...extra, "--account", "xchain-testnet", "--rpc-url", RPC],
+    { ETH_PASSWORD: KEYSTORE_PW }
+  );
 }
 
 const SETTLE_ABI = [

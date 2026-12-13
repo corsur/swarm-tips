@@ -80,7 +80,7 @@ jobs:
             exit 1
           fi
           if [ ! -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/SolidityImport/Import.olean" ] || \
-             [ ! -f "${VERITY_DIR}/.lake/build/bin/verity-import-check" ]; then
+             [ ! -f "${VERITY_DIR}/.lake/build/bin/verity-importer-check" ]; then
             (
               cd "${VERITY_DIR}"
               lake exe cache get || true

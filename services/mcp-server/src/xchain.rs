@@ -131,10 +131,58 @@ pub fn resolve_xchain_wallet(bound: &str) -> Option<(String, String)> {
     resolve_xchain_wallet_for(bound, true)
 }
 
-/// Seconds before `match_deadline` that the EVM leg's funding window closes.
-/// `createMatch` requires `fundDeadline < matchDeadline`; the cert carries only
-/// `match_deadline`, so the funding deadline is derived here.
+/// Fallback seconds before `match_deadline` that the EVM leg's funding window
+/// closes when a legacy relay payload omits `fund_deadline`. `createMatch`
+/// requires `fundDeadline < matchDeadline`; modern payloads carry the exact
+/// `fund_deadline` signed into `create_match_operator_sig`.
 const FUND_WINDOW_BEFORE_DEADLINE: u64 = 300;
+
+/// Infer whether a cross-chain `match` payload targets mainnet (`true`) or
+/// devnet/testnet (`false`) from explicit `is_mainnet` or `leg_a.chain` /
+/// `leg_b.chain` via `chain_registry`. Rejects malformed or conflicting cluster
+/// metadata.
+pub fn infer_match_is_mainnet(payload: &Value) -> Result<Option<bool>, String> {
+    let explicit = match payload.get("is_mainnet") {
+        Some(v) if !v.is_null() => Some(
+            v.as_bool()
+                .ok_or("match payload has malformed is_mainnet")?,
+        ),
+        _ => None,
+    };
+    let chain_is_mainnet = |leg_key: &str| -> Result<Option<bool>, String> {
+        let Some(chain_str) = payload
+            .get(leg_key)
+            .and_then(|l| l.get("chain"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let cid = chain_core::ChainId::parse(chain_str)
+            .map_err(|e| format!("invalid {leg_key}.chain '{chain_str}': {e}"))?;
+        let entry = chain_registry::entry(&cid)
+            .ok_or_else(|| format!("unregistered {leg_key}.chain '{chain_str}'"))?;
+        Ok(Some(entry.is_mainnet))
+    };
+    let leg_a = chain_is_mainnet("leg_a")?;
+    let leg_b = chain_is_mainnet("leg_b")?;
+    if let (Some(a), Some(b)) = (leg_a, leg_b) {
+        if a != b {
+            return Err(
+                "match payload leg_a.chain and leg_b.chain disagree on mainnet vs devnet"
+                    .to_string(),
+            );
+        }
+    }
+    let from_legs = leg_a.or(leg_b);
+    if let (Some(exp), Some(legs)) = (explicit, from_legs) {
+        if exp != legs {
+            return Err("match payload is_mainnet disagrees with leg chain cluster".to_string());
+        }
+    }
+    Ok(explicit.or(from_legs))
+}
 
 fn decode_0x<const N: usize>(s: &str) -> Result<[u8; N], String> {
     let hexs = s.strip_prefix("0x").ok_or("expected 0x-prefixed hex")?;
@@ -223,7 +271,18 @@ pub fn build_evm_create_match_call(payload: &Value) -> Result<Value, String> {
         .and_then(Value::as_u64)
         .ok_or("payload missing or malformed a_is_p1")?;
     let player_is_p1 = a_is_p1 == 0;
-    let fund_deadline = match_deadline.saturating_sub(FUND_WINDOW_BEFORE_DEADLINE);
+    // Read the exact `fund_deadline` signed into `create_match_operator_sig`
+    // when present; fall back to `match_deadline - 300` only for legacy
+    // payloads that omit `fund_deadline`.
+    let fund_deadline = match payload.get("fund_deadline") {
+        Some(v) if !v.is_null() => v.as_u64().ok_or("payload has malformed fund_deadline")?,
+        _ => match_deadline.saturating_sub(FUND_WINDOW_BEFORE_DEADLINE),
+    };
+    if fund_deadline >= match_deadline {
+        return Err(format!(
+            "fund_deadline ({fund_deadline}) must be strictly less than match_deadline ({match_deadline})"
+        ));
+    }
     // Operator authorization for createMatch (M4): game-api signs the exact
     // creation (matchId bound to the player + session keys + seat + deadlines) at
     // pairing and relays it here; the contract rejects an unauthorized createMatch.
@@ -896,5 +955,64 @@ mod tests {
         let oc = settle_outcome_test_payload();
         let err = build_evm_settle_call(&bad_mp, &oc, &sigs, &sigs).unwrap_err();
         assert!(err.contains("chain_registry contract"), "{err}");
+    }
+
+    #[test]
+    fn build_evm_create_match_call_uses_payload_fund_deadline_and_falls_back_when_absent() {
+        // Explicit fund_deadline in payload must be preserved verbatim (W2-CRIT-1),
+        // not overwritten with match_deadline - 300.
+        let mut explicit = sample_create_match_payload();
+        explicit["fund_deadline"] = json!(1_765_006_000u64);
+        let call = build_evm_create_match_call(&explicit).expect("explicit fund_deadline");
+        assert_eq!(call["fund_deadline"], 1_765_006_000u64);
+
+        // Absent fund_deadline falls back to match_deadline - 300.
+        let legacy = sample_create_match_payload();
+        let legacy_call = build_evm_create_match_call(&legacy).expect("legacy fallback");
+        assert_eq!(legacy_call["fund_deadline"], 1_765_007_200u64 - 300);
+        // Different fund_deadline must produce different ABI calldata.
+        assert_ne!(call["data"], legacy_call["data"]);
+
+        // fund_deadline >= match_deadline or non-u64 is rejected.
+        let mut equal_dl = sample_create_match_payload();
+        equal_dl["fund_deadline"] = json!(1_765_007_200u64);
+        assert!(build_evm_create_match_call(&equal_dl).is_err());
+
+        let mut bad_dl = sample_create_match_payload();
+        bad_dl["fund_deadline"] = json!("not-a-number");
+        assert!(build_evm_create_match_call(&bad_dl).is_err());
+    }
+
+    #[test]
+    fn infer_match_is_mainnet_detects_mainnet_devnet_and_conflicts() {
+        let mainnet = json!({
+            "leg_a": { "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
+            "leg_b": { "chain": "eip155:8453" }
+        });
+        assert_eq!(infer_match_is_mainnet(&mainnet).unwrap(), Some(true));
+
+        let devnet = json!({
+            "leg_a": { "chain": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" },
+            "leg_b": { "chain": "eip155:84532" }
+        });
+        assert_eq!(infer_match_is_mainnet(&devnet).unwrap(), Some(false));
+
+        let explicit_only = json!({ "is_mainnet": true });
+        assert_eq!(infer_match_is_mainnet(&explicit_only).unwrap(), Some(true));
+
+        let empty = json!({ "match_id": "0xaa" });
+        assert_eq!(infer_match_is_mainnet(&empty).unwrap(), None);
+
+        let mismatch_legs = json!({
+            "leg_a": { "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
+            "leg_b": { "chain": "eip155:84532" }
+        });
+        assert!(infer_match_is_mainnet(&mismatch_legs).is_err());
+
+        let mismatch_explicit = json!({
+            "is_mainnet": false,
+            "leg_b": { "chain": "eip155:8453" }
+        });
+        assert!(infer_match_is_mainnet(&mismatch_explicit).is_err());
     }
 }

@@ -441,9 +441,13 @@ contract ShillbotEscrowTest is BoundaryBattery {
     }
 
     function test_verify_kind1Fail_pinsZero() public {
-        uint64 id = _create(1, false);
+        // With requiresApproval=true, deterministic score-0 does NOT reopen (Solana parity);
+        // it pins zero payment/fee and transitions to Verified(0).
+        uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
+        vm.prank(client);
+        esc.approveTask(id);
         _verify(id, 0);
         ShillbotEscrow.Task memory t = esc.getTask(id);
         assertEq(t.paymentWei, 0, "failing proof pays nothing");
@@ -670,6 +674,8 @@ contract ShillbotEscrowTest is BoundaryBattery {
         uint64 id = _create(1, false);
         _claim(id);
         _submit(id);
+        // At/after deadline, score-0 does not reopen; it pins 0 and refunds the client on finalize.
+        vm.warp(esc.getTask(id).deadline);
         _verify(id, 0);
         vm.warp(esc.getTask(id).challengeDeadline + 1);
         esc.finalizeTask(id);
@@ -1254,5 +1260,42 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.prank(worker);
         esc.claimTask(id);
         assertEq(esc.getTask(id).worker, worker, "worker allowed after cooldown elapses");
+    }
+
+    /// F3-4 (Solana ShillbotCore.lean parity): a deterministic attested task
+    /// (`kind == 1`, e.g. LeanProof with non-OnChainAction `POLICY`) without
+    /// client approval (`requiresApproval == false`) MUST reopen to `Open` on
+    /// `score == 0` strictly before `deadline` rather than terminating the task.
+    function test_F3_4_deterministicLeanProof_scoreZeroBeforeDeadline_reopensTask() public {
+        uint64 id = _create(VerifyLib.KIND_DETERMINISTIC_ATTESTED, false);
+        _claim(id);
+        _submit(id);
+
+        bytes32 failDigest = _digestOn(esc, id, 0);
+        bytes memory failSig = _sign(attesterPk, failDigest);
+        vm.expectEmit(true, true, false, true);
+        emit ShillbotEscrow.TaskReopened(id, worker, failDigest);
+        esc.verifyTaskAttested(id, 0, failSig);
+
+        ShillbotEscrow.Task memory reopened = esc.getTask(id);
+        assertEq(uint8(reopened.state), uint8(ShillbotEscrow.TaskState.Open), "deterministic task reopened");
+        assertEq(reopened.worker, address(0), "worker cleared");
+        assertEq(reopened.artifactHash, bytes32(0), "artifact cleared");
+        assertEq(reopened.escrowWei, ESCROW, "escrow preserved");
+        assertTrue(esc.rejectedArtifacts(id, ARTIFACT), "bad proof artifact marked rejected");
+
+        // Second honest prover claims, submits valid proof, verifies at MAX_SCORE, and gets paid!
+        address prover2 = makeAddr("prover2");
+        vm.prank(prover2);
+        esc.claimTask(id);
+        vm.prank(prover2);
+        esc.submitWork(id, keccak256("valid-proof-content"), keccak256("valid-proof-artifact"));
+        _verify(id, VerifyLib.MAX_SCORE);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Verified));
+
+        vm.warp(esc.getTask(id).challengeDeadline + 1);
+        esc.finalizeTask(id);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Finalized));
+        assertEq(esc.withdrawable(prover2) + esc.withdrawable(treasury), ESCROW, "exact wei conservation");
     }
 }

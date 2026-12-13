@@ -142,13 +142,30 @@ export interface CreateSwarmRoomInput {
   experiment_id?: string;
 }
 
+export interface RoomPolicy {
+  access_gate?: string;
+  allowed_modalities: CommsModality[];
+  max_members?: number;
+  require_shared_codec_for_latent?: boolean;
+  ttl_secs?: number | null;
+  anonymize_wallets?: boolean;
+  allow_peer_direct_transport?: boolean;
+  max_text_bytes?: number | null;
+  max_messages_per_min?: number | null;
+  max_total_messages?: number | null;
+}
+
 export interface SwarmRoomDoc {
   room_id: string;
   kind: "game" | "swarm" | "dm" | "task";
   owner_wallet: string;
   members: RoomMember[];
+  member_wallets?: string[];
+  policy?: RoomPolicy;
   shared_codecs: string[];
   closed: boolean;
+  next_seq?: number;
+  message_count?: number;
   experiment_id?: string | null;
   created_at?: string;
   updated_at?: string;
@@ -272,7 +289,9 @@ export interface InitLatentUploadReceipt {
   upload_url: string;
   object_name: string;
   expires_at: string;
-  max_bytes: number;
+  required_content_length?: number;
+  content_type?: string;
+  max_bytes?: number;
 }
 
 export type LatentProvenance = "self_reported_unverified" | "verifier_executed";
@@ -1011,10 +1030,20 @@ export class SwarmCommsClient {
   async initLatentUpload(
     input: InitLatentUploadInput
   ): Promise<InitLatentUploadReceipt> {
-    return this.authedJson<InitLatentUploadReceipt>("/v1/comms/latent/init-upload", {
+    const raw = await this.authedJson<InitLatentUploadReceipt>("/v1/comms/latent/init-upload", {
       method: "POST",
       body: JSON.stringify(input),
     });
+    const resolvedLength = raw.required_content_length ?? raw.max_bytes;
+    return {
+      ...raw,
+      ...(resolvedLength !== undefined
+        ? {
+            required_content_length: raw.required_content_length ?? resolvedLength,
+            max_bytes: raw.max_bytes ?? resolvedLength,
+          }
+        : {}),
+    };
   }
 
   /**
@@ -1023,7 +1052,8 @@ export class SwarmCommsClient {
    */
   async uploadLatentSafetensorsBlob(
     uploadUrl: string,
-    bytes: Uint8Array
+    bytes: Uint8Array,
+    opts?: ValidateSafetensorsOptions | boolean
   ): Promise<void> {
     let parsedUrl: URL;
     try {
@@ -1043,12 +1073,11 @@ export class SwarmCommsClient {
         `latent blob upload_url host/protocol (${parsedUrl.protocol}//${host}) is not an authorized HTTPS GCS endpoint`
       );
     }
-    validateSafetensorsBytes(bytes);
+    validateSafetensorsBytes(bytes, undefined, opts);
     const res = await this.fetchFn(uploadUrl, {
       method: "PUT",
       headers: {
         "Content-Type": "application/octet-stream",
-        "Content-Length": String(bytes.byteLength),
       },
       body: bytes as unknown as BodyInit,
     });

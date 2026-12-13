@@ -51,6 +51,8 @@ export interface SeasonResult {
   entitlements: Entitlement[];
   /** Eligible players who scored 0 — they get no leaf, so no proof exists. */
   zeroScored: string[];
+  /** Eligible positive-score players whose truncated payout was 0 wei — omitted so no unclaimable leaf is emitted. */
+  zeroAmount: string[];
 }
 
 const FIXTURE = join(
@@ -63,6 +65,12 @@ const FIXTURE = join(
 
 function hex(b: Uint8Array): string {
   return "0x" + Buffer.from(b).toString("hex");
+}
+
+function canonicalAccountKey(account: string): string {
+  return account.startsWith("0x") || account.startsWith("0X")
+    ? account.toLowerCase()
+    : account;
 }
 
 /** `wins² / games`, integer division. Mirrors `chain_core::game::compute_score`. */
@@ -150,6 +158,25 @@ export function buildSeason(
   accountBytes: (a: string) => Uint8Array
 ): SeasonResult {
   const { minGames } = assertVectorParity();
+  if (potTotal < 0n) {
+    throw new Error(`potTotal must be non-negative (got ${potTotal})`);
+  }
+
+  const seenAccounts = new Set<string>();
+  for (const r of records) {
+    if (r.wins < 0n || r.games < 0n) {
+      throw new Error(
+        `negative record counts for ${r.account}: wins=${r.wins} games=${r.games}`
+      );
+    }
+    const key = canonicalAccountKey(r.account);
+    if (seenAccounts.has(key)) {
+      throw new Error(
+        `duplicate player record for account ${r.account} — deduplicate before building the season tree`
+      );
+    }
+    seenAccounts.add(key);
+  }
 
   const eligible = records
     .filter((r) => r.games >= minGames)
@@ -162,6 +189,7 @@ export function buildSeason(
       totalDistributed: 0n,
       entitlements: [],
       zeroScored: eligible.map((e) => e.account),
+      zeroAmount: [],
     };
   }
 
@@ -172,13 +200,30 @@ export function buildSeason(
     .filter((e) => e.score === 0n)
     .map((e) => e.account);
 
-  const entries = scored.map((e) => ({
+  const computed = scored.map((e) => ({
     account: e.account,
     score: e.score,
     amount: (potTotal * e.score) / totalScore,
   }));
 
-  let leaves = entries.map((e) => leafFor(e.account, e.amount, accountBytes));
+  // Drop 0-wei leaves (e.g. potTotal == 0 or dust truncation below 1 wei) so
+  // unclaimable 0-amount leaves are never emitted into the Merkle tree.
+  const entries = computed.filter((e) => e.amount > 0n);
+  const zeroAmount = computed
+    .filter((e) => e.amount === 0n)
+    .map((e) => e.account);
+
+  if (entries.length === 0) {
+    return {
+      root: hex(new Uint8Array(32)),
+      totalDistributed: 0n,
+      entitlements: [],
+      zeroScored,
+      zeroAmount,
+    };
+  }
+
+  const leaves = entries.map((e) => leafFor(e.account, e.amount, accountBytes));
   const levels: Uint8Array[][] = [leaves];
   while (levels[levels.length - 1].length > 1) {
     const cur = levels[levels.length - 1];
@@ -206,5 +251,6 @@ export function buildSeason(
     totalDistributed: entries.reduce((s, e) => s + e.amount, 0n),
     entitlements: entries.map((e, i) => ({ ...e, proof: proofs[i] })),
     zeroScored,
+    zeroAmount,
   };
 }

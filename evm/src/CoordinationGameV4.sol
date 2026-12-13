@@ -550,7 +550,8 @@ contract CoordinationGameV4 is
         _credit(msg.sender, msg.value);
         SessionAuth storage s = sessions[msg.sender];
         if (s.sessionKey != address(0) && block.timestamp < s.expiry) {
-            uint256 nextCap = sessionMaxSpendWei[msg.sender] + msg.value;
+            uint256 curCap = sessionMaxSpendWei[msg.sender];
+            uint256 nextCap = curCap > type(uint256).max - msg.value ? type(uint256).max : curCap + msg.value;
             sessionMaxSpendWei[msg.sender] = nextCap;
             emit SessionSpendCapUpdated(msg.sender, nextCap);
         }

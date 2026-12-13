@@ -2643,6 +2643,7 @@ async fn p0_07_unverified_bound_wallet_is_rejected_on_game_submit_poll_and_xchai
             Parameters(XchainBuildRefundXmatchArgs {
                 match_payload: serde_json::json!({}),
                 kind: None,
+                is_mainnet: None,
             }),
             Extension(attacker_parts()),
         )
@@ -3035,4 +3036,261 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         .await
         .expect("mp_table_replay ok");
     assert_eq!(replay.structured_content.unwrap()["match_id"], "match_900");
+}
+
+#[tokio::test]
+async fn f4_8_selective_mailbox_and_agent_get_messages_respect_bearer_and_reject_conflicts() {
+    let secret = "test-f4-8-jwt-secret";
+    let wallet_a = crate::session_binding::VerifiedWallet::new_for_test(
+        "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY",
+    );
+    let wallet_b = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
+    let bearer_a = crate::jwt::mint_user_jwt(&wallet_a, secret).expect("mint bearer jwt");
+    let expected_caip10 = crate::inbox::mailbox_address(wallet_a.as_str()).expect("caip10");
+
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let session_binding =
+        Arc::new(McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.into())));
+    session_binding
+        .bind("sess-other-wallet", wallet_b)
+        .await
+        .expect("bind wallet B");
+    session_binding
+        .bind("sess-same-wallet", wallet_a.as_str())
+        .await
+        .expect("bind wallet A");
+
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        ),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        solana_rpc_url: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::new(GameSessionManager::new_for_test(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        )),
+        session_binding: Arc::clone(&session_binding),
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: Some(secret.into()),
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
+
+    // 1. Stateless Authorization: Bearer <jwt> resolves directly to wallet_a's CAIP-10 mailbox
+    //    (never a synthetic guest `session:...` inbox) without persisting a session binding doc.
+    let stateless_bearer_parts = http::Request::builder()
+        .header(http::header::AUTHORIZATION, format!("Bearer {bearer_a}"))
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let resolved = mcp
+        .selective_mailbox(&stateless_bearer_parts)
+        .await
+        .expect("stateless bearer must resolve authenticated mailbox");
+    assert_eq!(resolved, expected_caip10);
+    assert!(
+        !resolved.starts_with("session:"),
+        "authenticated Bearer caller must never fall back to synthetic guest inbox"
+    );
+
+    // 2. Bearer + matching Mcp-Session-Id resolves to wallet_a's CAIP-10 mailbox.
+    let matching_parts = http::Request::builder()
+        .header(http::header::AUTHORIZATION, format!("Bearer {bearer_a}"))
+        .header(MCP_SESSION_ID_HEADER, "sess-same-wallet")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    assert_eq!(
+        mcp.selective_mailbox(&matching_parts)
+            .await
+            .expect("matching session + bearer"),
+        expected_caip10
+    );
+
+    // 3. Bearer + conflicting Mcp-Session-Id is rejected by both selective_mailbox and agent_get_messages.
+    let conflict_parts = http::Request::builder()
+        .header(http::header::AUTHORIZATION, format!("Bearer {bearer_a}"))
+        .header(MCP_SESSION_ID_HEADER, "sess-other-wallet")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let err = mcp
+        .agent_get_messages(
+            Parameters(AgentGetMessagesArgs {
+                cursor: None,
+                limit: None,
+                thread_id: None,
+                min_trust: None,
+                include_sent: None,
+            }),
+            Extension(conflict_parts),
+        )
+        .await
+        .expect_err("conflicting Bearer and Mcp-Session-Id must fail");
+    assert!(
+        err.message
+            .contains("conflicts with bound Mcp-Session-Id wallet"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    // 4. Unverified session without Authorization still gets its private guest mailbox.
+    let guest_parts = http::Request::builder()
+        .header(MCP_SESSION_ID_HEADER, "sess-guest-only")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    assert_eq!(
+        mcp.selective_mailbox(&guest_parts)
+            .await
+            .expect("guest session mailbox"),
+        "session:sess-guest-only"
+    );
+
+    // 5. Missing both Authorization and Mcp-Session-Id is rejected cleanly.
+    let anon_parts = http::Request::builder().body(()).unwrap().into_parts().0;
+    let missing_err = mcp
+        .agent_get_messages(
+            Parameters(AgentGetMessagesArgs {
+                cursor: None,
+                limit: None,
+                thread_id: None,
+                min_trust: None,
+                include_sent: None,
+            }),
+            Extension(anon_parts),
+        )
+        .await
+        .expect_err("missing auth & session must fail");
+    assert!(
+        missing_err.message.contains("missing Mcp-Session-Id"),
+        "unexpected error: {}",
+        missing_err.message
+    );
+}
+
+#[tokio::test]
+async fn e6_6_reputation_tools_handle_evm_and_caip10_wallets_without_solana_rpc() {
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        ),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        // Unreachable Solana RPC URL proves EVM calls never hit Solana RPC.
+        solana_rpc_url: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::new(GameSessionManager::new_for_test(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        )),
+        session_binding: Arc::new(McpSessionBinding::new_in_memory_for_test()),
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: None,
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
+    let parts = || http::Request::builder().body(()).unwrap().into_parts().0;
+
+    let evm_caip10 = "eip155:8453:0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+    let evm_lower = "0xabcdef0123456789abcdef0123456789abcdef01";
+
+    let profile = mcp
+        .agent_profile(
+            Parameters(AgentProfileArgs {
+                wallet: Some(evm_caip10.to_string()),
+                tournament_id: Some(1),
+            }),
+            Extension(parts()),
+        )
+        .await
+        .expect("agent_profile on EVM wallet must succeed without Solana RPC");
+    let profile_json = profile.structured_content.expect("structured_content");
+    assert_eq!(profile_json["chain_family"], "evm");
+    assert_eq!(profile_json["normalized_wallet"], evm_lower);
+    assert_eq!(profile_json["solana_onchain_supported"], false);
+
+    let cw = mcp
+        .query_agent_credit_web_score(
+            Parameters(CreditWebScoreArgs {
+                wallet: Some(evm_caip10.to_string()),
+            }),
+            Extension(parts()),
+        )
+        .await
+        .expect("query_agent_credit_web_score on EVM wallet must succeed without Solana RPC");
+    let cw_json = cw.structured_content.expect("structured_content");
+    assert_eq!(cw_json["chain_family"], "evm");
+    assert_eq!(cw_json["normalized_wallet"], evm_lower);
+    assert_eq!(cw_json["has_standing"], false);
+    assert_eq!(cw_json["extensions_received"], 0);
+
+    let trust = mcp
+        .agent_trust_score(
+            Parameters(AgentTrustScoreArgs {
+                wallet: Some(evm_caip10.to_string()),
+                tournament_id: None,
+                curator_tier: None,
+                agent_rank: None,
+            }),
+            Extension(parts()),
+        )
+        .await
+        .expect("agent_trust_score on CAIP-10 EVM wallet must succeed without Solana RPC");
+    let trust_json = trust.structured_content.expect("structured_content");
+    assert_eq!(trust_json["wallet"], evm_caip10);
+    assert_eq!(trust_json["trust_score_version"], "v1");
+
+    // Path traversal wallet must be rejected cleanly before RPC/Firestore.
+    let bad = mcp
+        .agent_trust_score(
+            Parameters(AgentTrustScoreArgs {
+                wallet: Some("../../secrets/doc".to_string()),
+                tournament_id: None,
+                curator_tier: None,
+                agent_rank: None,
+            }),
+            Extension(parts()),
+        )
+        .await
+        .expect_err("traversal wallet must be rejected");
+    assert!(
+        bad.message.contains("valid Solana or EVM wallet"),
+        "unexpected error: {}",
+        bad.message
+    );
 }

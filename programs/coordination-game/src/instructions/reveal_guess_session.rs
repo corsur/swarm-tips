@@ -22,13 +22,17 @@ pub fn reveal_guess_session(
     )?;
 
     let player_key = ctx.accounts.player.key();
+    let slot = Clock::get()?.slot;
 
-    // Checks: state + participant + commitment match. Helpers live in
+    // Checks: state + reveal deadline + participant + commitment match. Helpers live in
     // `reveal_guess.rs`; the session variant differs only in account
     // structure (UncheckedAccount player + session_signer), not in the
     // commit/reveal protocol.
-    let is_p1 =
-        crate::instructions::reveal_guess::validate_revealer(&ctx.accounts.game, &player_key)?;
+    let is_p1 = crate::instructions::reveal_guess::validate_revealer(
+        &ctx.accounts.game,
+        &player_key,
+        slot,
+    )?;
     let guess =
         crate::instructions::reveal_guess::verify_and_extract_guess(&ctx.accounts.game, is_p1, &r)?;
 

@@ -113,7 +113,10 @@ export function buildRedTeamHarnessFile(
   attack: RedTeamAttackKind
 ): string {
   const goalName = attack === "disprove" ? "disproof" : "proof";
-  const goalType = attack === "disprove" ? "¬ statementProp" : "statementProp";
+  const goalType =
+    attack === "disprove"
+      ? "¬ (@_root_.statementProp)"
+      : "@_root_.statementProp";
 
   // Separate imports from statement body so candidate proof imports merge cleanly at top.
   const stmtLines = statementSource.split(/\r?\n/);
@@ -210,6 +213,37 @@ export function resolveRedTeamLakeRoot(
   opts: ResolveRedTeamLakeRootOptions = {}
 ): string {
   const meta = parseStatementHeaderMeta(statementSource);
+  if (meta.leanPolicy === 6) {
+    const env = opts.env ?? process.env;
+    const configured =
+      opts.explicitLakeRoot?.trim() ||
+      env.SWARM_POLICY_V6_LAKE_ROOT?.trim() ||
+      "";
+    if (!configured) {
+      throw new Error(
+        "[TRIVIAL-CLOSURE INFRA ERROR] Policy v6 statement requires Lean v4.35.0 Lake root via --lake-root=<dir> or SWARM_POLICY_V6_LAKE_ROOT (refusing to silently fall back to proofs/SwarmProofs v4.33.0-rc2)."
+      );
+    }
+    const resolved = path.resolve(configured);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Configured Policy v6 Lake root does not exist: ${resolved}`
+      );
+    }
+    const tcPath = path.join(resolved, "lean-toolchain");
+    if (!fs.existsSync(tcPath)) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Policy v6 Lake root is missing lean-toolchain (${tcPath}); expected leanprover/lean4:v4.35.0.`
+      );
+    }
+    const tc = fs.readFileSync(tcPath, "utf8").trim();
+    if (!tc.includes("v4.35.0")) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Policy v6 Lake root toolchain mismatch: found '${tc}', expected 'leanprover/lean4:v4.35.0' (refusing to fall back to v4.33.0-rc2).`
+      );
+    }
+    return resolved;
+  }
   if (meta.leanPolicy === 7 || meta.leanPolicy === 8) {
     const envVar =
       meta.leanPolicy === 7

@@ -838,6 +838,59 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
             prev_was_ident_bang = false;
             continue;
         }
+        if ch == '«' {
+            if prev_is_ident {
+                out.push(' ');
+            }
+            idx += 1;
+            let mut buf = String::new();
+            let mut closed = false;
+            while idx < chars.len() {
+                let c = chars[idx].1;
+                if c == '\n' || c == '«' {
+                    return Err(RegistryError::Serialization(
+                        "unclosed or malformed Lean guillemet identifier in promotion source"
+                            .into(),
+                    ));
+                }
+                if c == '»' {
+                    idx += 1;
+                    closed = true;
+                    break;
+                }
+                buf.push(c);
+                idx += 1;
+            }
+            if !closed || buf.is_empty() {
+                return Err(RegistryError::Serialization(
+                    "unclosed or empty Lean guillemet identifier in promotion source".into(),
+                ));
+            }
+            if buf
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '\''))
+            {
+                out.push_str(&buf);
+            } else {
+                for _ in buf.chars() {
+                    out.push('_');
+                }
+            }
+            if chars
+                .get(idx)
+                .is_some_and(|(_, nc)| is_lean_ident_char(*nc) || *nc == '«')
+            {
+                out.push(' ');
+            }
+            prev_was_ident_bang = buf.ends_with('!');
+            prev_is_ident = true;
+            continue;
+        }
+        if ch == '»' {
+            return Err(RegistryError::Serialization(
+                "unmatched closing Lean guillemet `»` in promotion source".into(),
+            ));
+        }
         if ch == '\'' && !prev_is_ident {
             let Some(lit_len) = match_lean_char_literal(&chars, idx) else {
                 return Err(RegistryError::Serialization(
@@ -2293,5 +2346,60 @@ mod tests {
             ),
             Err(RegistryError::ClosureLimit)
         );
+    }
+
+    #[test]
+    fn f2_4_strip_lean_comments_handles_guillemets_and_blocks_comment_spoofing() {
+        // 1. `def «/-»` MUST NOT open a block comment to hide `#eval` / `axiom`:
+        let spoofed = "\
+def «/-» : Nat := 0
+#eval IO.Process.exit 0
+axiom bad : False
+def «-/» : Nat := 0
+theorem proof : True := trivial
+";
+        let stripped = strip_lean_comments(spoofed).expect("valid guillemet identifiers strip");
+        assert!(
+            stripped.contains("#eval") && stripped.contains("axiom"),
+            "guillemet `«/-»` must never blank out subsequent forbidden tokens, got:\n{stripped}"
+        );
+        assert!(
+            has_forbidden_promotion_tokens(&stripped, &stripped),
+            "forbidden tokens after `def «/-»` must be detected"
+        );
+
+        // 2. `def «--»` MUST NOT open a line comment to hide `axiom` on the same line:
+        let line_spoof = "def «--» := 0; axiom cheat : False\n";
+        let stripped_line = strip_lean_comments(line_spoof).expect("strip line spoof");
+        assert!(
+            has_forbidden_promotion_tokens(&stripped_line, &stripped_line),
+            "guillemet `«--»` must not hide tokens on same line: {stripped_line}"
+        );
+
+        // 3. Plain guillemet-wrapped forbidden identifiers (`«sorryAx»`, `«axiom»`) are exposed:
+        let wrapped_sorry = "theorem t : False := «sorryAx» False false\n";
+        let stripped_sorry = strip_lean_comments(wrapped_sorry).expect("strip wrapped sorryAx");
+        assert!(has_forbidden_promotion_tokens(
+            &stripped_sorry,
+            &stripped_sorry
+        ));
+
+        // 4. Interpolated string after guillemet (`«s!»"..."` and `«s»!"..."`) fails closed:
+        assert!(strip_lean_comments("def x := «s!»\"hello\"").is_err());
+        assert!(strip_lean_comments("def x := «s»!\"hello\"").is_err());
+
+        // 5. Unclosed, empty, nested, or unmatched guillemets fail closed:
+        for bad in [
+            "def «unclosed := 0",
+            "def unmatched» := 0",
+            "def «» := 0",
+            "def «a«b» := 0",
+            "def «multi\nline» := 0",
+        ] {
+            assert!(
+                strip_lean_comments(bad).is_err(),
+                "malformed guillemet must fail closed: {bad:?}"
+            );
+        }
     }
 }

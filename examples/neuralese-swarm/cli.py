@@ -73,76 +73,6 @@ from protocol import (
     validate_and_load_kv_safetensors,
 )
 
-def _extract_http_error_info(exc: httpx.HTTPStatusError) -> tuple[int, str, str]:
-    status = int(exc.response.status_code) if exc.response is not None else 0
-    error_code = ""
-    message = ""
-    if exc.response is not None:
-        try:
-            body = exc.response.json()
-        except Exception:
-            body = None
-        if isinstance(body, dict):
-            error_code = str(body.get("error") or "").strip()
-            message = str(body.get("message") or "").strip()
-        if not message:
-            message = (exc.response.text or "").strip()[:300]
-    return status, error_code, message
-
-
-def _format_peer_403_recovery(
-    *,
-    target_caip10: str,
-    room_id: str,
-    error_code: str,
-    server_message: str,
-) -> str:
-    detail_parts = [p for p in (error_code, server_message) if p]
-    detail = f" ({': '.join(detail_parts)})" if detail_parts else ""
-    return (
-        f"Peer {target_caip10} rejected the latent packet in room {room_id} with HTTP 403{detail}.\n"
-        "Why: Swarm Comms enforces opt-in peer consent (accept_policy=room_members_only / "
-        "allowlist_only / handshake_only) so unsolicited wallets cannot deliver KV thoughts.\n"
-        "How to proceed:\n"
-        "  1. Request peer consent via an accepted RFQ handshake (`agent_send_rfq` -> peer accepts "
-        "with `agent_respond_handshake`), OR ask the peer to allowlist your wallet "
-        "(`neuralese serve-peer --allowed-peers <your_wallet>` / `agent_set_latent_capabilities` "
-        "`allowed_peers`), OR have the peer join the room (`POST /v1/comms/rooms/"
-        f"{room_id}/join`).\n"
-        "  2. Or try an instant zero-auth live KV round-trip in the browser playground:\n"
-        "     https://swarm.tips/neuralese#playground"
-    )
-
-
-def _try_join_room(
-    client: Any,
-    room_id: str,
-    *,
-    target_caip10: str,
-) -> None:
-    """Attempt `POST /v1/comms/rooms/{room_id}/join` (E5-3) before sending a latent packet."""
-    join_fn = getattr(client, "join_room", None)
-    if join_fn is None:
-        return
-    try:
-        join_fn(room_id)
-    except httpx.HTTPStatusError as exc:
-        status, error_code, server_message = _extract_http_error_info(exc)
-        if status in (404, 405, 409):
-            # Older server without /join endpoint, or caller is already an active room member.
-            return
-        if status == 403:
-            raise SystemExit(
-                _format_peer_403_recovery(
-                    target_caip10=target_caip10,
-                    room_id=room_id,
-                    error_code=error_code,
-                    server_message=server_message,
-                )
-            ) from None
-        raise
-
-
 DEFAULT_CODEC_ID = V2_CODEC_ID
 DEFAULT_PEER_PROMPT = (
     "def rotate_matrix_cw(matrix: list[list[int]]) -> list[list[int]]:\n"
@@ -539,21 +469,50 @@ def cmd_play(args: argparse.Namespace) -> None:
             client.set_latent_capabilities([w_spec], [args.transport], accept_policy="room_members_only")
 
             room_id = args.room
+            if room_id and hasattr(client, "join_room"):
+                try:
+                    client.join_room(room_id)
+                except httpx.HTTPStatusError as join_exc:
+                    if join_exc.response.status_code not in (400, 404, 409):
+                        raise
             if not room_id:
                 assert peer_caip10 is not None
-                room_slug = f"neuralese-{secrets.token_hex(4)}"
-                members = [{"wallet": ident.caip10, "role": "coordinator"}]
-                if peer_caip10 != ident.caip10:
-                    members.append({"wallet": peer_caip10, "role": "worker"})
-                room_doc = client.create_room(
-                    room_slug=room_slug,
-                    members=members,
-                    ttl_hours=1,
-                    allowed_modalities=["latent_packet"],
-                )
-                room_id = str(room_doc.get("room_id") or f"swarm:{room_slug}")
-
-            _try_join_room(client, room_id, target_caip10=target_caip10)
+                # Prefer an existing active room owned by the peer (satisfies RoomMembersOnly).
+                if hasattr(client, "list_rooms"):
+                    try:
+                        existing_rooms = client.list_rooms(status="active")
+                    except Exception:
+                        existing_rooms = []
+                    for candidate_room in existing_rooms:
+                        if not isinstance(candidate_room, dict):
+                            continue
+                        owner_raw = str(
+                            candidate_room.get("owner_wallet") or candidate_room.get("owner") or ""
+                        ).strip()
+                        cand_id = str(
+                            candidate_room.get("room_id") or candidate_room.get("id") or ""
+                        ).strip()
+                        if cand_id and owner_raw and _wallet_to_caip10(owner_raw) == peer_caip10:
+                            room_id = cand_id
+                            if hasattr(client, "join_room"):
+                                try:
+                                    client.join_room(room_id)
+                                except httpx.HTTPStatusError as join_exc:
+                                    if join_exc.response.status_code not in (400, 404, 409):
+                                        raise
+                            break
+                if not room_id:
+                    room_slug = f"neuralese-{secrets.token_hex(4)}"
+                    members = [{"wallet": ident.caip10, "role": "coordinator"}]
+                    if peer_caip10 != ident.caip10:
+                        members.append({"wallet": peer_caip10, "role": "worker"})
+                    room_doc = client.create_room(
+                        room_slug=room_slug,
+                        members=members,
+                        ttl_hours=1,
+                        allowed_modalities=["latent_packet"],
+                    )
+                    room_id = str(room_doc.get("room_id") or f"swarm:{room_slug}")
 
             if args.transport == "gcs_ephemeral":
                 try:
@@ -585,17 +544,56 @@ def cmd_play(args: argparse.Namespace) -> None:
                         procrustes_basis_sha256=p_sha,
                     )
                 except httpx.HTTPStatusError as exc:
-                    status, error_code, server_message = _extract_http_error_info(exc)
-                    if status == 403:
+                    if not (peer_caip10 and exc.response is not None and exc.response.status_code == 403):
+                        raise
+                    err_body = (exc.response.text or "")[:300]
+                    if not (hasattr(client, "submit_playground_job") and hasattr(client, "get_playground_job")):
                         raise SystemExit(
-                            _format_peer_403_recovery(
-                                target_caip10=target_caip10,
-                                room_id=room_id,
-                                error_code=error_code,
-                                server_message=server_message,
-                            )
-                        ) from None
-                    raise
+                            f"Peer {peer_caip10} rejected unconsented room {room_id} (HTTP 403: {err_body}). "
+                            "Ask the peer to add your wallet via `swarm comms enable --allowed-peers <your_wallet>` "
+                            "or invite you to a peer-owned room and join via `POST /v1/comms/rooms/{room_id}/join`."
+                        ) from exc
+                    try:
+                        submitted = client.submit_playground_job(
+                            mode="verbalize",
+                            sender_model=args.model,
+                            codec_id=resolved_codec_id,
+                            thought_text=source_text[:1024],
+                        )
+                    except Exception as pg_exc:
+                        raise SystemExit(
+                            f"Peer {peer_caip10} rejected unconsented room {room_id} (HTTP 403 RoomMembersOnly: {err_body}) "
+                            f"and Live Playground fallback failed ({pg_exc}). "
+                            "To message this peer directly in a room, have the peer allowlist your wallet "
+                            "(`swarm comms enable --allowed-peers <your_wallet>`) or invite you to a peer-owned room."
+                        ) from pg_exc
+                    pg_job_id = str(submitted.get("job_id") or "")
+                    deadline = time.monotonic() + max(1.0, float(args.wait_ms) / 1000.0)
+                    job_view: dict[str, Any] = dict(submitted)
+                    while pg_job_id and time.monotonic() < deadline:
+                        rem_ms = max(250, min(15000, int((deadline - time.monotonic()) * 1000.0)))
+                        job_view = client.get_playground_job(pg_job_id, wait_ms=rem_ms)
+                        if job_view.get("status") in ("completed", "failed"):
+                            break
+                    print(
+                        json.dumps(
+                            {
+                                "sent": True,
+                                "routed_via": "playground",
+                                "fallback_reason": err_body or "HTTP 403 RoomMembersOnly",
+                                "room_id": room_id,
+                                "peer": peer_caip10,
+                                "codec_id": resolved_codec_id,
+                                "bytes": len(raw),
+                                "tensor_sha256": sha,
+                                "english_wire_bytes": 0,
+                                "playground_job": job_view,
+                                "round_trip_verified": job_view.get("status") == "completed",
+                            },
+                            indent=2,
+                        )
+                    )
+                    return
             else:
                 raise SystemExit(
                     "Standalone CLI worker currently uses --transport gcs_ephemeral (peer_direct requires an active listener)."
@@ -761,6 +759,7 @@ def cmd_coop_worker(args: argparse.Namespace) -> None:
             keypair_file=args.keypair_file,
             wait_ms=args.wait_ms,
             reputation_state_path=args.reputation_state,
+            allow_peer_direct=bool(getattr(args, "allow_peer_direct", False)),
         )
         print(json.dumps(result, indent=2))
         return
@@ -956,6 +955,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--file", default=None, help="Input snippet file path")
     p_cw.add_argument("--query", default=None, help="Routing question (for coordinator or saboteur target)")
     p_cw.add_argument("--transport", choices=["gcs_ephemeral", "peer_direct"], default="gcs_ephemeral")
+    p_cw.add_argument(
+        "--allow-peer-direct",
+        action="store_true",
+        default=False,
+        help="Opt in to downloading peer_direct_uri blobs (disabled by default to prevent SSRF)",
+    )
     p_cw.add_argument("--keypair-file", default=None)
     p_cw.add_argument("--wait-ms", type=int, default=15000)
     p_cw.add_argument("--reputation-state", default=None, help="Optional JSON path for coordinator trust weights")

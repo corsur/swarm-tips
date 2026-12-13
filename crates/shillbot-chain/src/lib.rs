@@ -1448,10 +1448,11 @@ pub fn validate(
                 let bond_bytes: [u8; 8] = ix.data[9..17].try_into().map_err(|_| {
                     ValidationError::Rejected("invalid submit_extension bond_lamports".into())
                 })?;
-                if u64::from_le_bytes(bond_bytes) < ONBOARD_BOND_LAMPORTS {
-                    return Err(ValidationError::Rejected(
-                        "submit_extension bond_lamports is below minimum bond".into(),
-                    ));
+                let bond_lamports = u64::from_le_bytes(bond_bytes);
+                if bond_lamports != ONBOARD_BOND_LAMPORTS {
+                    return Err(ValidationError::Rejected(format!(
+                        "submit_extension bond_lamports {bond_lamports} must equal {ONBOARD_BOND_LAMPORTS}"
+                    )));
                 }
                 let expected_ext = extension_pda(&sponsor_key, &wallet);
                 if ix.accounts.len() != 4
@@ -3764,6 +3765,33 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("exceeds cap"));
+
+        // 2b (F2-5). Inflated or under-funded submit_extension bond_lamports (!= ONBOARD_BOND_LAMPORTS) rejected.
+        for bad_bond in [
+            ONBOARD_BOND_LAMPORTS.saturating_sub(1),
+            ONBOARD_BOND_LAMPORTS.saturating_add(1),
+            10_000_000_000,
+        ] {
+            let mut bad_bond_ixs = atomic_onboard_and_verify_instructions(
+                sponsor,
+                agent,
+                task,
+                cid.as_bytes().to_vec(),
+                attester,
+                hash,
+                advance_lamports,
+                excess_lamports,
+            );
+            bad_bond_ixs[0] = submit_extension_instruction(sponsor, agent, bad_bond);
+            let bad_bond_tx = transaction(bad_bond_ixs, &sponsor);
+            assert!(
+                validate(&bad_bond_tx, &req)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("must equal"),
+                "bond_lamports={bad_bond} must be rejected"
+            );
+        }
 
         // 3. Sponsor-paid M2 verify WITHOUT atomic onboarding instructions rejected.
         let bare_sponsored_verify = transaction(

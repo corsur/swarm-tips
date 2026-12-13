@@ -1111,6 +1111,91 @@ mod video_and_attestation_flow_tests {
     }
 
     #[tokio::test]
+    async fn e7_4_create_short_crypto_allows_url_only_and_surfaces_x402_failure_reasons() {
+        let server = MockServer::start().await;
+
+        // 1. URL-only call (empty prompt, non-empty url) must not panic in debug builds.
+        Mock::given(method("POST"))
+            .and(path("/shorts/create-crypto"))
+            .and(body_partial_json(serde_json::json!({
+                "prompt": "",
+                "url": "https://example.com/article",
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "session_id": "sess-url-only", "status": "generating" }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let ok = proxy_for(&server)
+            .create_short_crypto("", Some("https://example.com/article"), None)
+            .await
+            .expect("url-only call must succeed");
+        assert_eq!(ok["session_id"], "sess-url-only");
+
+        // 2. 402 without Payment-Required header surfaces upstream JSON error body.
+        let server_no_hdr = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/shorts/create-crypto"))
+            .respond_with(
+                ResponseTemplate::new(402)
+                    .set_body_json(serde_json::json!({ "error": "facilitator unavailable" })),
+            )
+            .expect(1)
+            .mount(&server_no_hdr)
+            .await;
+
+        let err = proxy_for(&server_no_hdr)
+            .create_short_crypto("p", None, Some("bad-sig"))
+            .await
+            .expect_err("402 without header must fail");
+        match err {
+            McpServiceError::OrchestratorError(msg) => {
+                assert!(msg.contains("Payment-Required"), "got: {msg}");
+                assert!(
+                    msg.contains("facilitator unavailable"),
+                    "must surface upstream body reason: {msg}"
+                );
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+
+        // 3. 402 after submitting Payment-Signature surfaces decoded Payment-Required error + body.
+        let server_rejected = MockServer::start().await;
+        let rejected_details = serde_json::json!({
+            "error": "insufficient_funds",
+            "accepts": [{ "scheme": "exact", "amount": "5000000" }],
+        });
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&rejected_details).expect("encode"));
+        Mock::given(method("POST"))
+            .and(path("/shorts/create-crypto"))
+            .and(header("payment-signature", "submitted-proof"))
+            .respond_with(
+                ResponseTemplate::new(402)
+                    .insert_header("Payment-Required", encoded.as_str())
+                    .set_body_json(serde_json::json!({ "detail": "payer USDC balance below 5.0" })),
+            )
+            .expect(1)
+            .mount(&server_rejected)
+            .await;
+
+        let rej_err = proxy_for(&server_rejected)
+            .create_short_crypto("make a short", None, Some("submitted-proof"))
+            .await
+            .expect_err("402 after Payment-Signature must return error, not silent quote");
+        match rej_err {
+            McpServiceError::OrchestratorError(msg) => {
+                assert!(msg.contains("402"), "got: {msg}");
+                assert!(msg.contains("insufficient_funds"), "got: {msg}");
+                assert!(msg.contains("payer USDC balance below 5.0"), "got: {msg}");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn create_short_crypto_surfaces_server_error_with_status() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))

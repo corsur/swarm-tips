@@ -226,7 +226,7 @@ pub struct MuteThreadResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WebhookRegisterRequest {
     pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<String>>,
 }
 
@@ -235,14 +235,16 @@ pub struct WebhookStatusResponse {
     pub registered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub events: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hmac_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consecutive_failures: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -287,7 +289,7 @@ pub struct TopicReadResponse {
 pub struct TopicReportRequest {
     pub topic_id: String,
     pub post_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -438,6 +440,8 @@ pub struct CommsInitLatentUploadResponse {
     pub object_name: String,
     pub expires_at: String,
     pub max_bytes: u64,
+    pub required_content_length: u64,
+    pub content_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -473,10 +477,25 @@ pub struct CommsRoomResponse {
     pub kind: String,
     pub owner_wallet: String,
     pub members: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<serde_json::Value>,
     pub shared_codecs: Vec<String>,
     pub closed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experiment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsJoinRoomResponse {
+    pub room_id: String,
+    pub joined: bool,
+    pub room: CommsRoomResponse,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -915,7 +934,7 @@ async fn doc_inbox_send() {}
     security(("bearer_jwt" = []), ("inbox_session" = [])),
     request_body = MuteThreadRequest,
     responses(
-        (status = 200, description = "Thread mute state updated (muted: true to mute, muted: false to unmute)", body = MuteThreadResponse),
+        (status = 200, description = "Thread muted (and optionally reported)", body = MuteThreadResponse),
         (status = 400, description = "Invalid thread_id or conflicting auth headers", body = ApiErrorResponse),
         (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse)
     )
@@ -1217,13 +1236,13 @@ async fn doc_comms_rooms_get() {}
     tag = "comms",
     security(("bearer_jwt" = []), ("inbox_session" = [])),
     params(
-        ("room_id" = String, Path, description = "Room identifier")
+        ("room_id" = String, Path, description = "Room identifier (e.g. swarm:my-room)")
     ),
     responses(
-        (status = 200, description = "Room invitation accepted or open room joined; caller subscribed for live pushes", body = CommsRoomResponse),
-        (status = 400, description = "Room closed or at max_members capacity", body = ApiErrorResponse),
+        (status = 200, description = "Caller joined room transactionally and subscribed to live updates", body = CommsJoinRoomResponse),
+        (status = 400, description = "Room is closed or at max_members", body = ApiErrorResponse),
         (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
-        (status = 403, description = "Caller is not invited to this private room", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not permitted by room membership policy", body = ApiErrorResponse),
         (status = 404, description = "Room not found", body = ApiErrorResponse),
         (status = 410, description = "Room has expired", body = ApiErrorResponse)
     )
@@ -1563,6 +1582,7 @@ impl Modify for SwarmSecurityAddon {
             CommsRoomMemberInput,
             CommsCreateRoomRequest,
             CommsRoomResponse,
+            CommsJoinRoomResponse,
             CommsSendRoomMessageRequest,
             CommsRoomSendReceipt,
             CommsRoomMessagesResponse,

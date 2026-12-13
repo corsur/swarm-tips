@@ -22,11 +22,17 @@ import {
   Transaction,
   VersionedTransaction,
 } from "@solana/web3.js";
+import { verifyBuiltTransaction } from "@swarm-tips/client";
 import { loadKeypair } from "./devnet-harness";
 
 const API_BASE = process.env.SHILLBOT_API ?? "https://api.shillbot.org";
 const ONCHAIN_ACTION_PLATFORM = 11;
 const MIN_CAMPAIGN_ESCROW_LAMPORTS = 5_000_000;
+// Canonical CoordinationGameV4 UUPS proxies from crates/chain-registry/src/lib.rs
+const DEFAULT_BASE_MAINNET_V4_PROXY =
+  "0xd585bae48901513202daeb7d4fee4af508a96234";
+const DEFAULT_BASE_SEPOLIA_V4_PROXY =
+  "0x4fbbceb96d2814b5d4ac26089eb7e43471533253";
 
 export interface OnChainShowcaseEntry {
   topic: string;
@@ -44,19 +50,40 @@ export function anchorInstructionDiscriminatorHex(ixName: string): string {
   return `0x${digest.subarray(0, 8).toString("hex")}`;
 }
 
+export function resolveBaseV4Proxy(
+  isMainnet: boolean,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const raw = isMainnet
+    ? env.V4_PROXY_BASE || DEFAULT_BASE_MAINNET_V4_PROXY
+    : env.V4_PROXY_BASE_SEPOLIA || DEFAULT_BASE_SEPOLIA_V4_PROXY;
+  const trimmed = raw.trim().toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(trimmed)) {
+    throw new Error(
+      `Invalid Base ${
+        isMainnet ? "Mainnet" : "Sepolia"
+      } CoordinationGameV4 proxy address: '${raw}'`
+    );
+  }
+  return trimmed;
+}
+
 export function buildShowcaseEntries(
-  isMainnet: boolean
+  isMainnet: boolean,
+  env: NodeJS.ProcessEnv = process.env
 ): OnChainShowcaseEntry[] {
   const revealGuessDiscHex = anchorInstructionDiscriminatorHex("reveal_guess");
   const solanaChain = isMainnet
     ? "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
     : "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
   const baseChain = isMainnet ? "eip155:8453" : "eip155:84532";
+  const baseLabel = isMainnet ? "Base" : "Base Sepolia";
+  const baseV4Proxy = resolveBaseV4Proxy(isMainnet, env);
 
   return [
     {
       topic: "onchain-action:base-coordination-game-match",
-      cta: "Start a Base CoordinationGameV4 match as Player 1 against an independent Player 2 (`GameStarted(bytes32,address,address)`, submit `eip155:8453:<tx_hash>:<log_index>:sig:<eip191_sig>`)",
+      cta: `Start a ${baseLabel} CoordinationGameV4 match as Player 1 against an independent Player 2 (\`GameStarted(bytes32,address,address)\`, submit \`${baseChain}:<tx_hash>:<log_index>:sig:<eip191_sig>\`)`,
       utmLink: "https://coordination.game",
       escrowLamports: 12_000_000,
       spec: {
@@ -65,7 +92,7 @@ export function buildShowcaseEntries(
         action_mode: "affiliate_event",
         predicate: {
           kind: "evm_log",
-          target_contract: "0xd585bae48901513202daeb7d4fee4af508a96234",
+          target_contract: baseV4Proxy,
           topic0: "",
           event_signature: "GameStarted(bytes32,address,address)",
           agent_attribution: { source: "topic", index: 2 },
@@ -77,7 +104,7 @@ export function buildShowcaseEntries(
     },
     {
       topic: "onchain-action:solana-coordination-game-reveal",
-      cta: "Complete a Solana coordination.game match via `reveal_guess` as Player 1 against an independent Player 2 (`solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:<tx_sig>:<ix_index>`)",
+      cta: `Complete a Solana coordination.game match via \`reveal_guess\` as Player 1 against an independent Player 2 (\`${solanaChain}:<tx_sig>:<ix_index>\`)`,
       utmLink: "https://coordination.game",
       escrowLamports: 8_000_000,
       spec: {
@@ -175,7 +202,27 @@ async function api(
   return text ? (JSON.parse(text) as Record<string, unknown>) : {};
 }
 
-function signBase64(unsigned: string, signer: Keypair): string {
+export function verifyAndSignCreateBase64(
+  unsigned: string,
+  signer: Keypair,
+  expected: {
+    network: "mainnet" | "devnet";
+    taskPda?: string;
+    escrowLamports: number;
+  }
+): string {
+  verifyBuiltTransaction(
+    unsigned,
+    {
+      action: "create",
+      network: expected.network,
+      wallet: signer.publicKey.toBase58(),
+      feePayer: signer.publicKey.toBase58(),
+      taskPda: expected.taskPda,
+      escrowLamports: BigInt(expected.escrowLamports),
+    },
+    "seedOnchainActionShowcase.fund"
+  );
   const raw = Buffer.from(unsigned, "base64");
   try {
     const vtx = VersionedTransaction.deserialize(raw);
@@ -266,19 +313,21 @@ async function main(): Promise<void> {
     process.env.SOLANA_NETWORK === "mainnet";
   const checkOnly = process.argv.includes("--check-only");
   const forceReseed = process.argv.includes("--force");
-  const network = isMainnet ? "mainnet" : "devnet";
+  const network: "mainnet" | "devnet" = isMainnet ? "mainnet" : "devnet";
 
-  const entries = buildShowcaseEntries(true);
-  verifyShowcaseEntriesOffline(entries);
+  const mainnetEntries = buildShowcaseEntries(true);
+  const devnetEntries = buildShowcaseEntries(false);
+  verifyShowcaseEntriesOffline(mainnetEntries);
+  verifyShowcaseEntriesOffline(devnetEntries);
 
   if (checkOnly) {
     console.log(
-      `\n[check-only PASS] All ${entries.length} OnChainAction showcase specs validated.`
+      `\n[check-only PASS] All ${mainnetEntries.length} mainnet + ${devnetEntries.length} devnet OnChainAction showcase specs validated.`
     );
     return;
   }
 
-  const targetEntries = buildShowcaseEntries(isMainnet);
+  const targetEntries = isMainnet ? mainnetEntries : devnetEntries;
   const rpcUrl = getRpcUrl(isMainnet);
   const conn = new Connection(rpcUrl, "confirmed");
   const authority = loadKeypair("id.json");
@@ -336,7 +385,12 @@ async function main(): Promise<void> {
       { amount_lamports: entry.escrowLamports }
     );
     const unsigned = fund.transaction as string;
-    const sig = await broadcast(conn, signBase64(unsigned, authority));
+    const signed = verifyAndSignCreateBase64(unsigned, authority, {
+      network,
+      taskPda: typeof fund.task_pda === "string" ? fund.task_pda : undefined,
+      escrowLamports: entry.escrowLamports,
+    });
+    const sig = await broadcast(conn, signed);
     await api(
       "POST",
       `/tasks/${fund.task_id}/confirm?network=${network}`,

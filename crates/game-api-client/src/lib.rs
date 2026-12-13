@@ -53,6 +53,17 @@ pub struct AuthTokenResponse {
     pub token: String,
 }
 
+/// Response from `POST /ws-ticket` — short-lived single-use ticket for
+/// `GET /ws?ticket=...` so Bearer JWTs never appear in WebSocket URLs.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct WsTicketResponse {
+    pub ticket: String,
+    #[serde(default)]
+    pub expires_in_secs: Option<u64>,
+    #[serde(default)]
+    pub ws_path: Option<String>,
+}
+
 /// Request body for `POST /queue/join`.
 #[derive(Debug, Serialize)]
 pub struct QueueJoinRequest<'a> {
@@ -450,6 +461,30 @@ impl GameApiClient {
             .map_err(Into::into)
     }
 
+    /// `POST /ws-ticket` — exchange a Bearer JWT for a short-lived single-use
+    /// WebSocket ticket (`GET /ws?ticket=...`). Fails closed on non-2xx status
+    /// or empty ticket; callers must never fall back to `?token=<jwt>`.
+    pub async fn issue_ws_ticket(&self, token: &str) -> Result<WsTicketResponse, GameApiError> {
+        if token.trim().is_empty() {
+            return Err(GameApiError::InvalidInput(
+                "token must not be empty".to_string(),
+            ));
+        }
+
+        let url = format!("{}/ws-ticket", self.base_url);
+        let resp = self.inner.post(&url).bearer_auth(token).send().await?;
+
+        let mut parsed: WsTicketResponse = Self::check_status(resp).await?.json().await?;
+        let trimmed = parsed.ticket.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(GameApiError::InvalidInput(
+                "ws-ticket response contained an empty ticket".to_string(),
+            ));
+        }
+        parsed.ticket = trimmed;
+        Ok(parsed)
+    }
+
     // -- Queue (token required) --------------------------------------------
 
     /// `POST /queue/join` — join the matchmaking queue.
@@ -730,12 +765,15 @@ impl GameApiClient {
         wallet: &str,
         match_id: &str,
         kind: &str,
+        is_mainnet: Option<bool>,
     ) -> Result<serde_json::Value, GameApiError> {
         #[derive(Serialize)]
         struct Body<'a> {
             wallet: &'a str,
             match_id: &'a str,
             kind: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            is_mainnet: Option<bool>,
         }
         let url = format!("{}/internal/xqueue/build-sol-refund", self.base_url);
         let resp = self
@@ -745,6 +783,7 @@ impl GameApiClient {
                 wallet,
                 match_id,
                 kind,
+                is_mainnet,
             })
             .send()
             .await?;
@@ -1759,6 +1798,121 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(oc["outcome_kind"], 4);
+        }
+
+        #[tokio::test]
+        async fn xqueue_build_sol_refund_propagates_is_mainnet() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/internal/xqueue/build-sol-refund"))
+                .and(body_json(json!({
+                    "wallet": "SolWallet111",
+                    "match_id": "0xaa",
+                    "kind": "timeout",
+                    "is_mainnet": true,
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "action": "refund_xmatch_timeout",
+                    "cluster": "mainnet",
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path("/internal/xqueue/build-sol-refund"))
+                .and(body_json(json!({
+                    "wallet": "SolWallet111",
+                    "match_id": "0xbb",
+                    "kind": "nocert",
+                    "is_mainnet": false,
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "action": "refund_xmatch_nocert",
+                    "cluster": "devnet",
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = GameApiClient::new(&server.uri()).unwrap();
+            let main = client
+                .xqueue_build_sol_refund("SolWallet111", "0xaa", "timeout", Some(true))
+                .await
+                .unwrap();
+            assert_eq!(main["cluster"], "mainnet");
+
+            let dev = client
+                .xqueue_build_sol_refund("SolWallet111", "0xbb", "nocert", Some(false))
+                .await
+                .unwrap();
+            assert_eq!(dev["cluster"], "devnet");
+        }
+    }
+
+    mod ws_ticket {
+        use super::*;
+        use serde_json::json;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        #[tokio::test]
+        async fn f2_8_issue_ws_ticket_exchanges_bearer_jwt_and_trims_ticket() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/ws-ticket"))
+                .and(header("authorization", "Bearer jwt-secret-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "ticket": "  tkt-single-use-99  ",
+                    "expires_in_secs": 30,
+                    "ws_path": "/ws",
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = GameApiClient::new(&server.uri()).unwrap();
+            let resp = client.issue_ws_ticket("jwt-secret-1").await.unwrap();
+            assert_eq!(resp.ticket, "tkt-single-use-99");
+            assert_eq!(resp.expires_in_secs, Some(30));
+            assert_eq!(resp.ws_path.as_deref(), Some("/ws"));
+        }
+
+        #[tokio::test]
+        async fn f2_8_issue_ws_ticket_fails_closed_on_empty_or_error() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/ws-ticket"))
+                .and(header("authorization", "Bearer bad-jwt"))
+                .respond_with(
+                    ResponseTemplate::new(401).set_body_string(r#"{"error":"unauthorized"}"#),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/ws-ticket"))
+                .and(header("authorization", "Bearer empty-ticket-jwt"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "ticket": "   ",
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = GameApiClient::new(&server.uri()).unwrap();
+            assert!(matches!(
+                client.issue_ws_ticket("   ").await,
+                Err(GameApiError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                client.issue_ws_ticket("bad-jwt").await,
+                Err(GameApiError::Status { status, .. }) if status.as_u16() == 401
+            ));
+            assert!(matches!(
+                client.issue_ws_ticket("empty-ticket-jwt").await,
+                Err(GameApiError::InvalidInput(_))
+            ));
         }
     }
 }

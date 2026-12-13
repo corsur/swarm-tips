@@ -1028,7 +1028,7 @@ def run_eval_matrix(args: argparse.Namespace) -> dict[str, Any]:
                 if transport == "gcs_ephemeral":
                     raw_rx, _ = coord_client.download_latent_blob(env["blob_path"])
                 else:
-                    raw_rx = fetch_peer_direct_blob(env["peer_direct_uri"])
+                    raw_rx = fetch_peer_direct_blob(env["peer_direct_uri"], allow_local=True)
                 tensor_rx = validate_and_load_kv_safetensors(raw_rx, env["tensor_sha256"], expected_shape=kv_shape)
                 rx_k.append(tensor_rx[:, 0].unsqueeze(0))
                 rx_v.append(tensor_rx[:, 1].unsqueeze(0))

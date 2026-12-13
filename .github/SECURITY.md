@@ -27,7 +27,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 |---|---|---|---|---|
 | `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` | `solana:mainnet` | corsur (2026-12-10) | `6d828587` |
 | `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-10) | `cac239fd` |
-| `coordination-game-evm` | `evm/src/CoordinationGame.sol`, `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `cac239fd` |
+| `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `cac239fd` |
 | `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `6d828587` |
 | `sdk-client` | `sdk/client` | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `6d828587` |
 
@@ -45,6 +45,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | Component ID | Paths | Notes |
 |---|---|---|
 | `examples` | `examples/neuralese-swarm`, `examples/python-safe-recipe`, `examples/swarm-agent-starter` | Examples and ML companion demos are permanently excluded from cash SOL bug bounties (badge-only provenance weight 0.0). |
+| `coordination-game-evm-legacy-v3` | `evm/src/CoordinationGame.sol` | Legacy immutable v3 contract superseded by UUPS CoordinationGameV4; Base & Ethereum Mainnets cut over to CoordinationGameV4. Excluded from cash SOL bug bounties. |
 | `internal-tooling` | `crates/xtask` | Internal CI/developer tooling is out of scope for cash SOL bounties. |
 
 <!-- END:BOUNTY-SCOPE -->

@@ -109,10 +109,9 @@ fn apply_reopen_agent_strike(
         expected_pda,
         ShillbotError::MissingAgentState
     );
-    // F1-1: Any System-owned `AgentState` PDA (whether 0 lamports, dusted with
-    // lamports, or allocated) is NOT an initialized shillbot `AgentState` account;
-    // skip the strike write so dusting/allocating cannot brick task reopen.
-    if *agent_info.owner == anchor_lang::system_program::ID {
+    // F1-8: Drop `&& agent_info.lamports() == 0` so 1-lamport dust sent to a
+    // closed `AgentState` PDA cannot bypass the closed check and block reopen.
+    if *agent_info.owner == anchor_lang::system_program::ID && agent_info.data_is_empty() {
         return Ok(());
     }
     require!(agent_info.is_writable, ShillbotError::MissingAgentState);
@@ -321,54 +320,56 @@ mod tests {
     }
 
     #[test]
-    fn f1_1_reopen_agent_strike_skips_system_owned_pda_even_with_dust_or_allocated_data() {
+    fn f1_8_closed_agent_state_with_dust_lamports_allows_reopen() {
         let program_id = crate::ID;
-        let agent = Pubkey::new_unique();
-        let (expected_pda, _) =
-            Pubkey::find_program_address(&[b"agent_state", agent.as_ref()], &program_id);
+        let agent_key = Pubkey::new_unique();
+        let (agent_pda, _) =
+            Pubkey::find_program_address(&[b"agent_state", agent_key.as_ref()], &program_id);
         let sys_owner = anchor_lang::system_program::ID;
 
-        // Dusted + 1-byte allocated System-owned PDA must still skip cleanly (not brick reopen).
-        let mut lamports = 1u64;
-        let mut data = vec![0u8; 1];
-        let pda_info = AccountInfo::new(
-            &expected_pda,
+        // Closed AgentState PDA dusted with 1 lamport (still System-owned, empty data).
+        let mut dust_lamports = 1u64;
+        let mut empty_data = vec![];
+        let dusted_pda_info = AccountInfo::new(
+            &agent_pda,
             false,
             false,
-            &mut lamports,
-            &mut data,
+            &mut dust_lamports,
+            &mut empty_data,
             &sys_owner,
             false,
             0,
         );
         assert!(apply_reopen_agent_strike(
-            std::slice::from_ref(&pda_info),
+            std::slice::from_ref(&dusted_pda_info),
             &program_id,
-            &agent,
-            1_000,
+            &agent_key,
+            12_500,
         )
         .is_ok());
 
-        // Wrong owner (neither system_program nor shillbot program) still fails closed.
-        let rogue_owner = Pubkey::new_unique();
-        let mut rogue_lamports = 1u64;
-        let mut rogue_data = vec![];
-        let rogue_info = AccountInfo::new(
-            &expected_pda,
+        // Non-empty System-owned account (not closed) still rejected as InvalidAccountOwner.
+        let mut bad_lamports = 1_000_000u64;
+        let mut bad_data = vec![1u8; 4];
+        let bad_pda_info = AccountInfo::new(
+            &agent_pda,
             false,
             true,
-            &mut rogue_lamports,
-            &mut rogue_data,
-            &rogue_owner,
+            &mut bad_lamports,
+            &mut bad_data,
+            &sys_owner,
             false,
             0,
         );
-        assert!(apply_reopen_agent_strike(
-            std::slice::from_ref(&rogue_info),
-            &program_id,
-            &agent,
-            1_000,
-        )
-        .is_err());
+        assert_eq!(
+            apply_reopen_agent_strike(
+                std::slice::from_ref(&bad_pda_info),
+                &program_id,
+                &agent_key,
+                12_500,
+            )
+            .unwrap_err(),
+            ShillbotError::InvalidAccountOwner.into()
+        );
     }
 }

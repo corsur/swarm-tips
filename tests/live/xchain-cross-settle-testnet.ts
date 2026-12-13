@@ -37,8 +37,11 @@ import {
   type Idl,
 } from "@coral-xyz/anchor";
 import {
+  createPublicClient,
+  createWalletClient,
   encodeAbiParameters,
   encodeFunctionData,
+  http,
   keccak256 as viemKeccak,
   toBytes,
   toHex,
@@ -46,6 +49,7 @@ import {
   bytesToHex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { baseSepolia } from "viem/chains";
 import {
   newSessionSigner,
   signDigest,
@@ -108,16 +112,50 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function cast(args: string[]): string {
   return execFileSync("cast", args, { encoding: "utf8" }).trim();
 }
-function castSend(extra: string[]): void {
-  cast([
-    "send",
-    CONTRACT,
-    ...extra,
-    "--private-key",
-    EVM_KEY,
-    "--rpc-url",
-    EVM_RPC,
-  ]);
+const CREATE_MATCH_ABI = [
+  {
+    type: "function",
+    name: "createMatch",
+    stateMutability: "payable",
+    inputs: [
+      { name: "matchId", type: "bytes32" },
+      { name: "sessionKey", type: "address" },
+      { name: "counterSessionKey", type: "address" },
+      { name: "playerIsP1", type: "bool" },
+      { name: "fundDeadline", type: "uint64" },
+      { name: "matchDeadline", type: "uint64" },
+      { name: "operatorSig", type: "bytes" },
+    ],
+    outputs: [],
+  },
+] as const;
+
+async function evmSend(
+  evmPlayer: ReturnType<typeof privateKeyToAccount>,
+  data: `0x${string}`,
+  value = 0n
+): Promise<void> {
+  // Sign and broadcast in-process via viem so the private key is never exposed in CLI argv.
+  const pub = createPublicClient({
+    chain: baseSepolia,
+    transport: http(EVM_RPC),
+  });
+  const wallet = createWalletClient({
+    account: evmPlayer,
+    chain: baseSepolia,
+    transport: http(EVM_RPC),
+  });
+  const hash = await wallet.sendTransaction({
+    account: evmPlayer,
+    chain: baseSepolia,
+    to: CONTRACT,
+    data,
+    value,
+  });
+  const receipt = await pub.waitForTransactionReceipt({ hash });
+  if (receipt.status !== "success") {
+    throw new Error(`EVM tx reverted: ${hash}`);
+  }
 }
 const castUint = (sig: string): bigint =>
   BigInt(
@@ -437,18 +475,20 @@ function ocForAbi(o: OutcomeCert) {
         )
       );
       const createMatchSig = signEvm(operator, toBytes(createMatchDigest));
-      castSend([
-        "createMatch(bytes32,address,address,bool,uint64,uint64,bytes)",
-        matchIdHex,
-        toHex(legB.address),
-        toHex(legA.address),
-        "false",
-        String(fundDeadline),
-        String(matchDeadline),
-        createMatchSig,
-        "--value",
-        evmStake.toString(),
-      ]);
+      const createMatchData = encodeFunctionData({
+        abi: CREATE_MATCH_ABI,
+        functionName: "createMatch",
+        args: [
+          matchIdHex,
+          toHex(legB.address) as `0x${string}`,
+          toHex(legA.address) as `0x${string}`,
+          false,
+          BigInt(fundDeadline),
+          BigInt(matchDeadline),
+          createMatchSig,
+        ],
+      });
+      await evmSend(evmPlayer, createMatchData, evmStake);
       await poll(
         () => evmStatus(matchIdHex),
         (s) => s === 1,
@@ -505,14 +545,14 @@ function ocForAbi(o: OutcomeCert) {
         })
         .signers([player])
         .rpc();
-      // EVM: lockTranche(cert, operatorSig) — submitted by the cranker (cast key).
+      // EVM: lockTranche(cert, operatorSig) — submitted via viem (no CLI argv key).
       const lockData = encodeFunctionData({
         abi: LOCK_ABI,
         functionName: "lockTranche",
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         args: [certForAbi(cert) as any, signEvm(operator, liveDigest) as any],
       });
-      castSend([lockData]);
+      await evmSend(evmPlayer, lockData);
       await poll(
         () => evmStatus(matchIdHex),
         (s) => s === 2,
@@ -554,7 +594,7 @@ function ocForAbi(o: OutcomeCert) {
           evmOc as any,
         ],
       });
-      castSend([data]);
+      await evmSend(evmPlayer, data);
       await poll(
         () => evmStatus(matchIdHex),
         (s) => s === 4,

@@ -4,7 +4,11 @@ import {
   PublicKey,
   VersionedTransaction,
 } from "@solana/web3.js";
-import { createSwarmAgent, fromSolanaKeypair } from "@swarm-tips/client";
+import {
+  createSwarmAgent,
+  fromSolanaKeypair,
+  verifyBuiltTransaction,
+} from "@swarm-tips/client";
 import { readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
@@ -81,8 +85,23 @@ const EXECUTE = process.argv.includes("--execute");
     console.log("BUILD FAIL", r.status, (await r.text()).slice(0, 300));
     process.exit(1);
   }
+  const built = JSON.parse(await r.text()) as { transaction?: string };
+  if (typeof built.transaction !== "string" || built.transaction.length === 0) {
+    throw new Error("build-verify-tx response missing base64 transaction");
+  }
+  verifyBuiltTransaction(
+    built.transaction,
+    {
+      action: "verify",
+      network: "mainnet",
+      wallet: kp.publicKey.toBase58(),
+      feePayer: kp.publicKey.toBase58(),
+      taskPda: PDA,
+    },
+    "ops.crankVerify"
+  );
   const vtx = VersionedTransaction.deserialize(
-    Buffer.from(JSON.parse(await r.text()).transaction, "base64")
+    Buffer.from(built.transaction, "base64")
   );
   vtx.sign([kp]);
   const sig = await conn.sendRawTransaction(vtx.serialize(), {

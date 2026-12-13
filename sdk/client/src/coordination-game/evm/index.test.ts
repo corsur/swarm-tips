@@ -10,12 +10,14 @@ import {
   buildEvmSettleCall,
   certTupleFromMatchPayload,
   clearEvmGuess,
+  clearEvmSession,
   conservativeBalance,
   CROSS_CHAIN_GAME_ABI,
   deriveResumeState,
   EVM_SESSION_STORAGE_KEY,
   evmGameResult,
   evmSessionAddress,
+  evmSessionStorageKey,
   findCrossChainMatch,
   findEvmMatch,
   generateEvmSessionKey,
@@ -88,29 +90,43 @@ describe("coordination-game EVM", () => {
     expect(getStoredEvmSession(storage, "0xdef", () => 101)).toBeNull();
   });
 
-  it("persists EVM session keys and pending guesses across simulated tab close, migrates legacy sessionStorage keys, and falls back when localStorage throws (P1-5)", () => {
+  it("persists EVM session keys and pending guesses across simulated tab close, migrates legacy sessionStorage keys, isolates wallets, and falls back when localStorage throws (P1-5 / F5-7)", () => {
     const localStorage = new MemoryStorage();
     const sessionStorage = new MemoryStorage();
     const wallet = "0xAbCdEf0000000000000000000000000000001234";
+    const walletB = "0x9999990000000000000000000000000000005678";
+    const scopedKey = `${EVM_SESSION_STORAGE_KEY}:${wallet.toLowerCase()}`;
+    const scopedKeyB = `${EVM_SESSION_STORAGE_KEY}:${walletB.toLowerCase()}`;
     const sessionKey = generateEvmSessionKey();
+    const sessionKeyB = generateEvmSessionKey();
 
     saveSessionKey(sessionKey, wallet, { localStorage, sessionStorage, now: () => 1_000 });
-    expect(localStorage.getItem(EVM_SESSION_STORAGE_KEY)).toBeTruthy();
-    expect(sessionStorage.getItem(EVM_SESSION_STORAGE_KEY)).toBeTruthy();
+    expect(localStorage.getItem(scopedKey)).toBeTruthy();
+    expect(sessionStorage.getItem(scopedKey)).toBeTruthy();
+    // F5-7: saving Wallet B must NOT overwrite Wallet A's scoped session key.
+    saveSessionKey(sessionKeyB, walletB, { localStorage, sessionStorage, now: () => 1_000 });
+    expect(loadSessionKey(wallet, { localStorage, sessionStorage })).toBe(sessionKey);
+    expect(loadSessionKey(walletB, { localStorage, sessionStorage })).toBe(sessionKeyB);
+    expect(localStorage.getItem(scopedKeyB)).toBeTruthy();
+    // Clearing Wallet B leaves Wallet A untouched.
+    clearEvmSession({ localStorage, sessionStorage }, walletB);
+    expect(loadSessionKey(walletB, { localStorage, sessionStorage })).toBeNull();
+    expect(loadSessionKey(wallet, { localStorage, sessionStorage })).toBe(sessionKey);
 
     // Simulate browser tab close + reopen (sessionStorage wiped, localStorage survives; >24h elapsed).
     sessionStorage.values.clear();
-    expect(sessionStorage.getItem(EVM_SESSION_STORAGE_KEY)).toBeNull();
+    expect(sessionStorage.getItem(scopedKey)).toBeNull();
 
     const sevenDaysLater = 1_000 + 7 * 86_400_000;
     expect(
       getStoredEvmSession({ localStorage, sessionStorage }, wallet.toLowerCase(), () => sevenDaysLater),
     ).toBe(sessionKey);
     expect(loadSessionKey(wallet, { localStorage, sessionStorage })).toBe(sessionKey);
-    // Re-mirrored back into the new tab's sessionStorage.
-    expect(sessionStorage.getItem(EVM_SESSION_STORAGE_KEY)).toBeTruthy();
+    // Re-mirrored back into the new tab's sessionStorage under the scoped key.
+    expect(sessionStorage.getItem(scopedKey)).toBeTruthy();
 
-    // Legacy migration: key originally written only to sessionStorage is migrated to localStorage on read.
+    // Legacy migration: key originally written only under global key in sessionStorage is migrated
+    // to scoped localStorage key on read (and NOT exposed to a different wallet).
     const legacyLocal = new MemoryStorage();
     const legacySession = new MemoryStorage();
     const legacyKey = generateEvmSessionKey();
@@ -118,8 +134,9 @@ describe("coordination-game EVM", () => {
       EVM_SESSION_STORAGE_KEY,
       JSON.stringify({ privateKey: legacyKey, createdAt: 500, wallet }),
     );
+    expect(loadSessionKey(walletB, { localStorage: legacyLocal, sessionStorage: legacySession })).toBeNull();
     expect(loadSessionKey(wallet, { localStorage: legacyLocal, sessionStorage: legacySession })).toBe(legacyKey);
-    expect(legacyLocal.getItem(EVM_SESSION_STORAGE_KEY)).toBeTruthy();
+    expect(legacyLocal.getItem(scopedKey)).toBeTruthy();
     legacySession.values.clear();
     expect(loadSessionKey(wallet, { localStorage: legacyLocal, sessionStorage: legacySession })).toBe(legacyKey);
 
@@ -287,6 +304,8 @@ describe("coordination-game EVM", () => {
       expect(sweptExact).toBeGreaterThan(0n);
       expect(currentBalance).toBe(0n);
       expect(loadSessionKey(mainWallet, storagePair)).toBeNull();
+      expect(localStorage.getItem(evmSessionStorageKey(mainWallet))).toBeNull();
+      expect(sessionStorage.getItem(evmSessionStorageKey(mainWallet))).toBeNull();
       expect(localStorage.getItem(EVM_SESSION_STORAGE_KEY)).toBeNull();
       expect(sessionStorage.getItem(EVM_SESSION_STORAGE_KEY)).toBeNull();
       expect(broadcastTxs.at(-1)?.to?.toLowerCase()).toBe(mainWallet.toLowerCase());
