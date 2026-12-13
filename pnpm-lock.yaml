@@ -252,8 +252,8 @@ importers:
         specifier: ^6.0.3
         version: 6.0.3
       js-sha256:
-        specifier: ^0.11.0
-        version: 0.11.1
+        specifier: ^1.1.0
+        version: 1.1.0
     devDependencies:
       '@types/node':
         specifier: ^22.19.15
@@ -2166,6 +2166,9 @@ packages:
 
   js-sha256@0.11.1:
     resolution: {integrity: sha512-o6WSo/LUvY2uC4j7mO50a2ms7E/EAdbP0swigLV+nzHKTTaYnaLIWJ02VdXrsJX0vGedDESQnLsOekr94ryfjg==}
+
+  js-sha256@1.1.0:
+    resolution: {integrity: sha512-1RbCPZbbTi4BuTGrbREOz/AvAuLFcKowsALy9LhBrRMmlTMiNSwA1MwcqYbCFfVg6rvbFwJ/qqJlw8aBz3S9oA==}
 
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
@@ -5990,6 +5993,8 @@ snapshots:
   jose@6.2.11: {}
 
   js-sha256@0.11.1: {}
+
+  js-sha256@1.1.0: {}
 
   js-tokens@4.0.0: {}
 
