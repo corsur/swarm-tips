@@ -22,7 +22,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -74,8 +74,9 @@ jobs:
           else
             npm publish "$package_tarball" --access public --provenance
           fi
-      - name: Verify published npm integrity & manifest alignment
+      - name: Verify published npm integrity & auto-stamp skill/client-manifest.json
         run: |
+          set -euo pipefail
           package_version="$(node --input-type=module -e "import pkg from './sdk/client/package.json' with { type: 'json' }; process.stdout.write(pkg.version)")"
           integrity=""
           shasum=""
@@ -93,16 +94,56 @@ jobs:
             echo "::warning::npm registry is still asynchronously processing @swarm-tips/client@${package_version}; verify dist.integrity/dist.shasum once visible."
             exit 0
           fi
+          attestation_url="$(npm view "@swarm-tips/client@${package_version}" dist.attestations.url 2>/dev/null || true)"
+          source_commit="${GITHUB_SHA}"
+          if [ -n "$attestation_url" ]; then
+            attested_sha="$(node --input-type=module -e "const document = await fetch(process.argv[1]).then((r) => r.json()); for (const a of document.attestations ?? []) { const s = JSON.parse(Buffer.from(a.bundle?.dsseEnvelope?.payload ?? '', 'base64').toString('utf8')); const deps = s.predicate?.buildDefinition?.resolvedDependencies ?? []; const c = deps.find((d) => d.digest?.gitCommit)?.digest?.gitCommit; if (c) { process.stdout.write(c); break; } }" "$attestation_url" 2>/dev/null || true)"
+            if [ -n "$attested_sha" ]; then
+              source_commit="$attested_sha"
+            fi
+          fi
           echo "Published @swarm-tips/client@${package_version}"
           echo "  tarball:   ${tarball_url}"
           echo "  integrity: ${integrity}"
           echo "  shasum:    ${shasum}"
-          echo "  commit:    ${GITHUB_SHA}"
+          echo "  commit:    ${source_commit}"
+
+          git fetch origin main
+          git checkout -B main origin/main
           node --input-type=module -e '
-            import { readFileSync } from "node:fs";
-            const [ver, integrity, shasum, sha] = process.argv.slice(1);
-            const manifest = JSON.parse(readFileSync("skill/client-manifest.json", "utf8"));
-            if (manifest.version !== ver || manifest.integrity !== integrity || manifest.shasum !== shasum) {
-              console.log("::notice::Update skill/client-manifest.json & skill/SKILL.md to", JSON.stringify({ version: ver, integrity, shasum, source_commit: sha }));
+            import { readFileSync, writeFileSync } from "node:fs";
+            const [ver, integrity, shasum, tarball, sha] = process.argv.slice(1);
+            const path = "skill/client-manifest.json";
+            const manifest = JSON.parse(readFileSync(path, "utf8"));
+            if (manifest.version !== ver) {
+              console.log(`main moved to ${manifest.version} (published ${ver}); skipping manifest stamp.`);
+              process.exit(0);
             }
-          ' "$package_version" "$integrity" "$shasum" "$GITHUB_SHA"
+            const next = {
+              ...manifest,
+              version: ver,
+              registry: `https://www.npmjs.com/package/@swarm-tips/client/v/${ver}`,
+              tarball: tarball || `https://registry.npmjs.org/@swarm-tips/client/-/client-${ver}.tgz`,
+              integrity,
+              shasum,
+              provenance: `https://registry.npmjs.org/-/npm/v1/attestations/@swarm-tips%2fclient@${ver}`,
+              source_commit: sha,
+              source: `https://github.com/corsur/swarm-tips/tree/${sha}/sdk/client`,
+              sbom: `https://unpkg.com/@swarm-tips/client@${ver}/SBOM.spdx.json`,
+            };
+            const formatted = `${JSON.stringify(next, null, 2)}\n`;
+            if (readFileSync(path, "utf8") !== formatted) {
+              writeFileSync(path, formatted, "utf8");
+            }
+          ' "$package_version" "$integrity" "$shasum" "$tarball_url" "$source_commit"
+
+          if git diff --quiet -- skill/client-manifest.json; then
+            echo "skill/client-manifest.json already stamped for @swarm-tips/client@${package_version}"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add skill/client-manifest.json
+          git commit -m "chore(release): pin skill/client-manifest.json integrity & source_commit for @swarm-tips/client@${package_version}"
+          git push origin main
