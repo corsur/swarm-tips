@@ -131,7 +131,7 @@
   },
   "peerDependencies": {
     "viem": "^2.52.2",
-    "wagmi": "^2.19.5"
+    "wagmi": "^3.7.12"
   },
   "peerDependenciesMeta": {
     "viem": {
@@ -148,7 +148,7 @@
     "viem": "^2.57.2",
     "vite": "^8.3.2",
     "vitest": "^5.0.3",
-    "wagmi": "^2.19.5"
+    "wagmi": "^3.7.12"
   },
   "engines": {
     "node": ">=20"
