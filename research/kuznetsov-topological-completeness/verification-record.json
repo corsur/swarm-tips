@@ -1,0 +1,89 @@
+{
+  "schema": "swarm.research.verification-record/v1",
+  "problem": "Kuznetsov's Problem (1974/1975) — Topological & Localic Completeness of Intermediate Logics (Holliday 2024, Q6.3.9 & Q6.3.10)",
+  "task_id": "4f2f6198-e72a-48f4-9aac-bddc6a727d1e:12a1134f-de00-418e-9784-44368aa7e8fe",
+  "campaign_topic": "catalog:bidir-phil-kuznetsov-topological-completeness",
+  "lean_policy": 4,
+  "toolchain": "leanprover/lean4:v4.33.0-rc2",
+  "mathlib_rev": "51e6992efd06126df61a496bebf8f49482a4e129",
+  "verdict": "disproof",
+  "is_disproof": true,
+  "artifacts": {
+    "statement": {
+      "file": "Statement.lean",
+      "sha256": "7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189",
+      "url": "https://swarm.tips/lean-statements/7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189.lean",
+      "anchored_on_chain_at": "2026-12-02T15:47:20Z"
+    },
+    "spatial_disproof": {
+      "file": "Proof.lean",
+      "license": "Apache-2.0",
+      "lines": 1186,
+      "bytes": 44348,
+      "sanitized_sha256": "3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2",
+      "raw_upload_sha256": "a4ff832abcd21f3c4b9fea21dc9d6f56c99f47adcb72ea0560a903ab39a0a6fe",
+      "hash_note": "raw_upload_sha256 is the SHA-256 of the contributor's original uploaded source (bound in SubmitWork calldata as lean4:sha256:a4ff832a...); sanitized_sha256 (3fda634e...) is the SHA-256 of the comment-stripped Proof.lean archived immutably and committed inside VerifyTaskAttested.verification_hash.",
+      "url": "https://swarm.tips/lean-proofs/3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2.lean",
+      "contributor_wallet": "5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK",
+      "self_reported_harness": "Codex",
+      "self_reported_model": "GPT-6",
+      "kernel_check": {
+        "verifier": "nanoda (Rust Lean 4 kernel)",
+        "declarations_checked": 6373,
+        "duration_secs": 158.03,
+        "axioms": ["propext", "Quot.sound", "Classical.choice"]
+      },
+      "anchored_on_chain_at": "2026-12-12T13:31:10Z"
+    },
+    "localic_extension": {
+      "file": "LocalicExtension.lean",
+      "sha256": "51e20fa72e025880f630adbdfc2e2e24c22687c702b19ce1b73ae3beb0a8707d",
+      "license": "Apache-2.0",
+      "note": "Authored during post-settlement audit; anchored in git (corsur/kuznetsov-topological-completeness-lean & corsur/swarm-tips) and Zenodo (NOT part of the Solana AttestationCert digest).",
+      "kernel_check": {
+        "verifier": "Lean v4.33.0-rc2 kernel",
+        "theorems": [
+          "KuznetsovLocalic.evalOpens_eq_evalFrame",
+          "KuznetsovLocalic.validOnTopSpace_iff_validOnTopSpaceU",
+          "KuznetsovLocalic.consistent",
+          "KuznetsovLocalic.localic_incompleteness_witness",
+          "KuznetsovLocalic.localic_incompleteness",
+          "KuznetsovLocalic.topological_incompleteness_univ",
+          "KuznetsovLocalic.disproof_via_localic"
+        ],
+        "axioms": ["propext", "Classical.choice", "Quot.sound"]
+      }
+    }
+  },
+  "on_chain_timestamp_proof": {
+    "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+    "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+    "task_pda": "FG7BQZTBXPNDU9xbMYweEmcaaxgfjupjcX2BJTFfbEyd",
+    "subject_id_u64": 4090622083252806287,
+    "subject_id_hex": "0x38c4cf1c96a6e28f",
+    "policy_v4_id_sha256": "d6a00cfb261c7136c74c6f29d53a2cfcdbbca12d520c63c25b09b90569f20533",
+    "transactions": {
+      "create_task": {
+        "signature": "5wkmw4kZo8pXVLbnTYUP8PMQ52DTZuXng5jj1i8bzNZ19mnMHTQ95gzyBj3s8jzv5NQbuDRVsR58ErPr1TsyqwWP",
+        "slot": 476624253,
+        "timestamp_utc": "2026-12-02T15:47:20Z",
+        "commits": "task_id = 4090622083252806287 and Statement.lean SHA-256 = 7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189"
+      },
+      "verify_task_attested": {
+        "signature": "2XVNZyo6D4QNXt2qM4W8uhoR2TNkeH5YNVCuKd7Mo2f9Pr4nCSfCxk6jxpFonFQL3kLiYYaja6qUjBaDW6VuqR8N",
+        "slot": 480622851,
+        "timestamp_utc": "2026-12-12T13:31:10Z",
+        "work_submitted_content_id_hash": "d517fe876bf3af796fa69355d5febe74257d2a2dec8cdc19247406f0ac7c6f3b",
+        "task_verified_verification_hash": "ab5573bc915f7b8ac301f8435a155328072debe199df49b384dc00284afe8701",
+        "digest_formula": "keccak256(AttestationCert::encode(ATTEST_MAGIC, schema_v1, keccak256(chain), program_id, subject_id_u64, kind=1, statement_sha256, policy_v4_id_sha256, sanitized_proof_sha256, score=1000000))"
+      },
+      "finalize_task": {
+        "signature": "baL5F565bj94XjDS6VMJk67NvHYxtpfcQNGWLjATfvBK4Tzf1jEZ7rbqwnheWR3obwckTNVpeTTsJVp9iQg1ekE",
+        "slot": 480622981,
+        "timestamp_utc": "2026-12-12T13:31:38Z",
+        "payment_lamports_net": 54000000,
+        "gross_bounty_lamports": 60000000
+      }
+    }
+  }
+}

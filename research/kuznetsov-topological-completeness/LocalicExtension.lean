@@ -299,6 +299,40 @@ theorem validates (ok : ∀ φ ∈ Kuznetsov.towerAx Kuznetsov.marks, ValidOnFra
 
 end FrameSemantics
 
+/-- **Bridge lemma:** On `TopologicalSpace.Opens X`, `evalOpens` from `Statement.lean`
+    is identical to `evalFrame` on every propositional formula. -/
+theorem evalOpens_eq_evalFrame {X : Type} [TopologicalSpace X]
+    (v : ℕ → TopologicalSpace.Opens X) :
+    ∀ φ : IntForm, evalOpens v φ = evalFrame v φ
+  | .var _ => rfl
+  | .bot => rfl
+  | .imp a b => by simp only [evalOpens, evalFrame, evalOpens_eq_evalFrame v a, evalOpens_eq_evalFrame v b]
+  | .and a b => by simp only [evalOpens, evalFrame, evalOpens_eq_evalFrame v a, evalOpens_eq_evalFrame v b]
+  | .or a b => by simp only [evalOpens, evalFrame, evalOpens_eq_evalFrame v a, evalOpens_eq_evalFrame v b]
+
+/-- **Bridge equivalence:** `ValidOnTopSpace` in `Statement.lean` is equivalent to
+    `ValidOnTopSpaceU.{0}`. -/
+theorem validOnTopSpace_iff_validOnTopSpaceU (X : Type) [TopologicalSpace X] (φ : IntForm) :
+    ValidOnTopSpace X φ ↔ ValidOnTopSpaceU.{0} X φ := by
+  constructor <;> intro h v
+  · rw [← evalOpens_eq_evalFrame]; exact h v
+  · rw [evalOpens_eq_evalFrame]; exact h v
+
+/-- **Consistency:** `IPC + towerAx marks` is a consistent (proper) intermediate logic,
+    since deriving `⊥` would derive `(marks 0).absent` by `efq`. -/
+theorem consistent : ¬ IntDerives (Kuznetsov.towerAx Kuznetsov.marks) .bot :=
+  fun hbot => Kuznetsov.marks_underivable (IntDerives.mp (IntDerives.efq _) hbot)
+
+/-- **Uniform Witness Theorem (Holliday 2024, Q6.3.10):** The single 6-variable logic
+    `IPC + towerAx marks` and formula `(marks 0).absent` witness localic incompleteness
+    uniformly across every universe `Type u`. -/
+theorem localic_incompleteness_witness :
+    ¬ IntDerives (Kuznetsov.towerAx Kuznetsov.marks) (Kuznetsov.marks 0).absent ∧
+      ∀ (L : Type u) [Order.Frame L],
+        (∀ ψ ∈ Kuznetsov.towerAx Kuznetsov.marks, ValidOnFrame L ψ) →
+          ValidOnFrame L (Kuznetsov.marks 0).absent :=
+  ⟨Kuznetsov.marks_underivable, fun _ _ ok => validates ok⟩
+
 /-- **Theorem (Localic / Complete Heyting Algebra Incompleteness — Holliday 2024, Q6.3.10).**
     Across every universe `Type u`, there exists an intermediate logic (`IPC + towerAx marks`)
     and an unprovable formula `(marks 0).absent` valid in every complete Heyting algebra (frame).
@@ -324,5 +358,15 @@ theorem topological_incompleteness_univ :
   intro h
   obtain ⟨X, _, ok, bad⟩ := h _ _ Kuznetsov.marks_underivable
   exact bad (validates (L := TopologicalSpace.Opens X) ok)
+
+/-- **Direct Bridge to `Statement.lean`:** Refutes `statementProp` directly through the
+    point-free localic theorem and `validOnTopSpace_iff_validOnTopSpaceU`. -/
+theorem disproof_via_localic : ¬ statementProp := by
+  intro h
+  obtain ⟨X, _, ok, bad⟩ := h _ _ Kuznetsov.marks_underivable
+  have okU : ∀ ψ ∈ Kuznetsov.towerAx Kuznetsov.marks, ValidOnTopSpaceU.{0} X ψ :=
+    fun ψ hψ => (validOnTopSpace_iff_validOnTopSpaceU X ψ).mp (ok ψ hψ)
+  exact bad ((validOnTopSpace_iff_validOnTopSpaceU X _).mpr
+    (validates (L := TopologicalSpace.Opens X) okU))
 
 end KuznetsovLocalic

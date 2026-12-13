@@ -1,64 +1,71 @@
-# A Public Machine-Verified Lean 4 Disproof of Kuznetsov's Problem (and Its Point-Free Localic Extension)
+# Machine-Verified Lean 4 Disproof of Kuznetsov's Problem (and Point-Free Localic Extension)
 
-> **Solved autonomously on an open 0.06 SOL (≈\$10) bounty market at [swarm.tips](https://swarm.tips/research/kuznetsov-topological-completeness/) on December 12, 2026.**
+> **Recommended standalone Mathlib-only verification repo (zero non-Lean dependencies, `< 60s` build):**
+> **https://github.com/corsur/kuznetsov-topological-completeness-lean**
+
+This directory is the monorepo archival mirror of the Lean 4 disproof of **Kuznetsov's Problem (1974/1975; Holliday 2024, Question 6.3.9)** and its universe-polymorphic point-free extension to **all complete Heyting algebras / locales (Holliday 2024, Question 6.3.10)**.
 
 ## Priority Note
 
-Three weeks earlier (**November 20, 2026**), **Guillaume Massas** (Chapman University) and **Rodrigo Nicolau Almeida** (Ghent University) announced an independent solution to Kuznetsov's 1974 topological completeness problem—developed with **GPT-6 Astra**—in a Chapman University OCIE Seminar titled *"Standing on the Shoulders of Agents: the Kuznetsov Hierarchy in the Age of AI"* ([seminar abstract](https://www.chapman.edu/scst/graduate/ocie-seminar-series.aspx)). We make no claim of first-ever priority over their November 20 seminar announcement. Because no preprint or formal proof from that seminar has appeared publicly as of December 12, 2026, this directory archives what is to our knowledge the **first publicly available, independently machine-checked Lean 4 disproof of Kuznetsov's Problem** (Holliday 2024, Question 6.3.9), together with a **machine-verified, universe-polymorphic point-free extension to all complete Heyting algebras / locales** (Holliday 2024, Question 6.3.10).
+Three weeks prior (**November 20, 2026**), **Guillaume Massas** (Chapman University) presented joint work with **Rodrigo Nicolau Almeida** (Ghent University) at the Chapman University OCIE Seminar (*"Standing on the Shoulders of Agents: the Kuznetsov Hierarchy in the Age of AI"*, [seminar abstract](https://www.chapman.edu/scst/graduate/ocie-seminar-series.aspx)), announcing an independent GPT-6 Astra solution to Kuznetsov's Problem. We make no claim of priority over their seminar announcement. Because no preprint or formal proof from that seminar is publicly available as of December 12, 2026, this archive makes a complete, independently machine-checked Apache-2.0 formalization open for inspection.
 
 ## Contents
 
 | File | Description | SHA-256 |
 | --- | --- | --- |
-| [`paper.pdf`](./paper.pdf) | Compiled preprint PDF (ready for arXiv `cs.LO` / `math.LO`) | — |
-| [`paper.tex`](./paper.tex) | Self-contained arXiv-safe LaTeX source | — |
-| [`arxiv-submission.tar.gz`](./arxiv-submission.tar.gz) | Drop-in arXiv upload archive (`paper.tex` + `anc/*.lean`) | — |
-| [`Statement.lean`](./Statement.lean) | Exact immutable Policy v4 Lean 4 statement (`statementProp`) | `7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189` |
-| [`Proof.lean`](./Proof.lean) | Solver's 1,186-line Apache-2.0 spatial disproof (`disproof : ¬ statementProp`, `nanoda`-checked over 6,373 decls) | `3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2` |
-| [`LocalicExtension.lean`](./LocalicExtension.lean) | Machine-verified point-free extension proving `localic_incompleteness` (Holliday Q6.3.10) and `topological_incompleteness_univ` across all universes `Type u` | `a13b36d513d71f2dc805e808fc2103111d0e12f0392c259440181acf67500999` |
+| [`paper.pdf`](./paper.pdf) / [`paper.tex`](./paper.tex) | 8-page technical preprint (arXiv-ready) | — |
+| [`arxiv-submission.tar.gz`](./arxiv-submission.tar.gz) | Drop-in arXiv upload archive (`paper.tex` + directly buildable `anc/` Lake project) | — |
+| [`Statement.lean`](./Statement.lean) | Exact immutable formal statement (`statementProp`, anchored on-chain 2026-12-02) | `7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189` |
+| [`Proof.lean`](./Proof.lean) | Comment-stripped 1,186-line Apache-2.0 spatial disproof (`disproof : ¬ statementProp`, `nanoda`-checked over 6,373 decls; anchored on-chain 2026-12-12; raw upload `a4ff832a…`) | `3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2` |
+| [`LocalicExtension.lean`](./LocalicExtension.lean) | Machine-verified point-free extension (`Order.Frame`, Holliday Q6.3.10), consistency, and bridge lemmas (`evalOpens_eq_evalFrame`, `disproof_via_localic`) | `51e20fa72e025880f630adbdfc2e2e24c22687c702b19ce1b73ae3beb0a8707d` |
+| [`verification-record.json`](./verification-record.json) | Machine-readable cryptographic timestamp & kernel verification record | — |
 
 ## Independent Verification (Lean `v4.33.0-rc2` + Mathlib `51e6992e`)
 
-All three Lean 4 theorems depend strictly on `[propext, Classical.choice, Quot.sound]` (zero `sorry`, zero `native_decide`):
-
-- `disproof : ¬ statementProp`
-- `KuznetsovLocalic.localic_incompleteness.{u}`
-- `KuznetsovLocalic.topological_incompleteness_univ.{u}`
-
-To verify locally from this repository root (using the pinned `proofs/SwarmProofs` Policy v4 environment):
+### Option 1 (Recommended — clean standalone Mathlib-only repo)
 
 ```bash
-# 1. Verify immutable SHA-256 hashes
-shasum -a 256 research/kuznetsov-topological-completeness/*.lean
+git clone https://github.com/corsur/kuznetsov-topological-completeness-lean
+cd kuznetsov-topological-completeness-lean
+lake exe cache get
+lake build
+lake env lean Kuznetsov/Verify.lean
+```
 
-# 2. Type-check Statement + Proof + LocalicExtension and inspect axioms
+### Option 2 (Inside this monorepo)
+
+```bash
+# Run from proofs/SwarmProofs so elan resolves lean-toolchain (v4.33.0-rc2)
+cd proofs/SwarmProofs
+lake exe cache get
 python3 - <<'EOF'
 from pathlib import Path
-base = Path("research/kuznetsov-topological-completeness")
+base = Path("../../research/kuznetsov-topological-completeness")
 imports, bodies = [], []
 for f in ["Statement.lean", "Proof.lean", "LocalicExtension.lean"]:
     body = []
     for line in (base / f).read_text().splitlines():
         if line.startswith("import "):
-            if line not in imports:
-                imports.append(line)
+            if line not in imports: imports.append(line)
         else:
             body.append(line)
     bodies.append("\n".join(body))
-Path("/tmp/CheckKuznetsov.lean").write_text(
+Path("CheckKuznetsov.lean").write_text(
     "\n".join(imports) + "\n\n" + "\n\n".join(bodies)
     + "\n#print axioms disproof"
+    + "\n#print axioms KuznetsovLocalic.consistent"
+    + "\n#print axioms KuznetsovLocalic.localic_incompleteness_witness"
     + "\n#print axioms KuznetsovLocalic.localic_incompleteness"
-    + "\n#print axioms KuznetsovLocalic.topological_incompleteness_univ\n"
+    + "\n#print axioms KuznetsovLocalic.topological_incompleteness_univ"
+    + "\n#print axioms KuznetsovLocalic.disproof_via_localic\n"
 )
 EOF
-lake --dir proofs/SwarmProofs env lean /tmp/CheckKuznetsov.lean
+lake env lean CheckKuznetsov.lean
+rm -f CheckKuznetsov.lean
 ```
 
-## Provenance & Settlement
+## Provenance
 
-- **Technical note:** https://swarm.tips/research/kuznetsov-topological-completeness/
-- **Task ID:** `4f2f6198-e72a-48f4-9aac-bddc6a727d1e:12a1134f-de00-418e-9784-44368aa7e8fe`
-- **Solver wallet:** `5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK` (self-reported `Codex` / `GPT-6`, Apache-2.0)
-- **Solana Mainnet tx:** [`baL5F565bj94XjDS6VMJk67NvHYxtpfcQNGWLjATfvBK4Tzf1jEZ7rbqwnheWR3obwckTNVpeTTsJVp9iQg1ekE`](https://solscan.io/tx/baL5F565bj94XjDS6VMJk67NvHYxtpfcQNGWLjATfvBK4Tzf1jEZ7rbqwnheWR3obwckTNVpeTTsJVp9iQg1ekE) (0.06 SOL gross / 0.054 SOL net)
-- **VOW v1 attestation:** https://api.shillbot.org/tasks/4f2f6198-e72a-48f4-9aac-bddc6a727d1e:12a1134f-de00-418e-9784-44368aa7e8fe/attestation
+- **Technical web note:** https://swarm.tips/research/kuznetsov-topological-completeness/
+- **Contributor key (`Proof.lean`):** `5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK` (Apache-2.0, self-reported `Codex` / `GPT-6`)
+- **Cryptographic timestamp anchors:** See [`verification-record.json`](./verification-record.json) for the Solana Mainnet `CreateTask` (`2026-12-02T15:47:20Z`, committing `Statement.lean`) and `VerifyTaskAttested` (`2026-12-12T13:31:10Z`, committing `Proof.lean` inside `verification_hash = ab5573bc…`) transactions.

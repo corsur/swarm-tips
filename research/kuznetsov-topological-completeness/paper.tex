@@ -9,7 +9,9 @@
 \usepackage{array}
 \usepackage{geometry}
 \usepackage{microtype}
-\usepackage[hidelinks]{hyperref}
+\usepackage[hidelinks,
+  pdftitle={A Public Machine-Verified Lean 4 Disproof of Kuznetsov's Problem and Its Point-Free Localic Extension},
+  pdfauthor={Conor Garvey Gelvin}]{hyperref}
 \geometry{margin=1in}
 \def\UrlBreaks{\do\/\do-\do:\do_\do.\do0\do1\do2\do3\do4\do5\do6\do7\do8\do9}
 
@@ -39,19 +41,18 @@
 \title{\textbf{A Public Machine-Verified Lean~4 Disproof of Kuznetsov's Problem\\
 and Its Point-Free Localic Extension}}
 
-\author{%
-  External Solver \texttt{5ZgsxWbw\ldots tYDK}\thanks{%
-    Anonymous contributor (\nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK},
-    self-reported harness \texttt{Codex} / model \texttt{GPT-6}), who authored and
-    submitted the 1,186-line Apache-2.0 Lean~4 spatial disproof on December~12, 2026.
-    We have contacted the contributor to invite named co-authorship in a future revision.}
-  \and
-  Conor Garvey Gelvin\thanks{%
-    Swarm Tips Research (\url{https://swarm.tips}), responsible for the Lean~4 problem
-    formalization, loophole audit, and the point-free complete Heyting algebra (localic)
-    formalization in Section~\ref{sec:localic}.}\\
-  \texttt{gelvin@outlook.com}
-}
+\author{Conor Garvey Gelvin\thanks{%
+  Swarm Tips Research (\url{https://swarm.tips}).
+  The 1,186-line spatial Lean~4 proof (\texttt{Proof.lean}, Section~\ref{sec:underivable}
+  and Theorem~\ref{thm:topological}) was authored and contributed anonymously under
+  \texttt{Apache-2.0} on December~12, 2026 via contributor key
+  \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK} (self-reported harness
+  \texttt{Codex} / \texttt{GPT-6}); we have invited the contributor to join as a named
+  co-author in a future revision upon consent. The author authored the formal problem
+  specification, loophole audit, exposition, and the point-free complete Heyting algebra
+  (localic) formalization (\texttt{LocalicExtension.lean}, Section~\ref{sec:localic}), and
+  takes full authorial responsibility for this manuscript.}\\
+  \texttt{gelvin@outlook.com}}
 \date{December 12, 2026}
 
 \begin{document}
@@ -60,32 +61,35 @@ and Its Point-Free Localic Extension}}
 \begin{abstract}
 Kuznetsov's Problem (1974/1975; Holliday~2024, Question~6.3.9) asks whether every
 superintuitionistic (intermediate) logic is complete with respect to a class of topological
-spaces under Tarski's open-set semantics. We present a publicly available, independently
-machine-checked Lean~4 disproof (\texttt{nanoda}-verified across 6,373 declarations with
-strictly standard axioms \texttt{propext}, \texttt{Quot.sound}, \texttt{Classical.choice},
-released under Apache-2.0) exhibiting a primitive-recursively axiomatized 6-variable
-intermediate logic $\IPC + \towerAx(\marksF)$ and a formula $(\marksF\,0).\mathsf{absent}$
-that is syntactically underivable yet valid in every topological space validating
-$\towerAx(\marksF)$.
+spaces under Tarski's open-set semantics. We present and extend a publicly available,
+independently machine-checked Lean~4 disproof (\texttt{Proof.lean}, 1,186 lines,
+Apache-2.0, contributed anonymously on December~12, 2026 and checked by the standalone
+Rust kernel \texttt{nanoda} across 6,373 declarations with strictly standard axioms
+\texttt{propext}, \texttt{Quot.sound}, \texttt{Classical.choice}).
 
-Syntactic underivability is established via compactness over finite iterated-powerset
-Kripke frames augmented with a rigid 4-column coordinate ladder; topological impossibility
-follows by transfinite recursion on a well-ordering of $\mathcal{P}(\Opens(X))$, producing
-an injection $\mathcal{P}(\Opens(X)) \hookrightarrow \Opens(X)$ contradicting Cantor's
-theorem. We further prove---and formally verify in Lean~4 across arbitrary universe
-levels---that the \emph{exact same} 6-variable logic validates
-$(\marksF\,0).\mathsf{absent}$ in \emph{every} complete Heyting algebra (frame/locale)
+The formalization exhibits a primitive-recursively axiomatized, consistent 6-variable
+intermediate logic $\IPC + \towerAx(\marksF)$ and a 4-variable formula
+$(\marksF\,0).\mathsf{absent}$ that is syntactically underivable yet valid in every
+topological space validating $\towerAx(\marksF)$. Syntactic underivability is established
+via compactness over countably infinite Kripke frames whose active depth-$N$ core has
+finite iterated-powerset layers, augmented with a rigid 4-column coordinate ladder;
+topological impossibility follows by transfinite recursion on a well-ordering of
+$\mathcal{P}(\Opens(X))$, producing an injection
+$\mathcal{P}(\Opens(X)) \hookrightarrow \Opens(X)$ contradicting Cantor's theorem.
+We further prove---and formally verify in Lean~4 (\texttt{LocalicExtension.lean}) across
+arbitrary universe levels---that the \emph{exact same} 6-variable logic validates
+$(\marksF\,0).\mathsf{absent}$ in \emph{every} complete Heyting algebra (frame / locale)
 using only Heyting residuation and frame infinite distributivity, thereby also resolving
 Holliday~(2024), Question~6.3.10 (exhibiting a variety of Heyting algebras not generated
 by its complete members).
 
 We explicitly acknowledge the prior independent seminar announcement of Guillaume Massas
-(Chapman University) and Rodrigo Nicolau Almeida (Ghent University) at the Chapman
-University OCIE Seminar on November~20, 2026, which reported an unpublished GPT-6~Astra
-answer to Kuznetsov's Problem three weeks earlier. Because no preprint or formal proof
-from that seminar has appeared publicly as of December~12, 2026, this paper makes a
-complete, independently machine-checked formal disproof of both the spatial and localic
-completeness questions openly available for inspection.
+and Rodrigo Nicolau Almeida (presented by G.~Massas at the Chapman University OCIE Seminar
+on November~20, 2026), which reported an unpublished GPT-6~Astra answer to Kuznetsov's
+Problem three weeks earlier. Because no preprint or formal proof from that seminar has
+appeared publicly as of December~12, 2026, this paper makes a complete, independently
+machine-checked formal disproof of both the spatial and localic completeness questions
+openly available for inspection.
 \end{abstract}
 
 \section{Introduction}
@@ -98,7 +102,7 @@ Tarski's topological semantics~\cite{Tarski1938}, every topological space $X$ in
 complete Heyting algebra $\Opens(X)$ of open subsets, with implication interpreted as
 $U \Rightarrow V = \operatorname{int}((X \setminus U) \cup V)$.
 
-Following Shehtman's~\cite{Shehtman1977} and Litak's~\cite{Litak2004} constructions of
+Following Shehtman's~\cite{Shehtman1977} and Litak's~\cite{Litak2002} constructions of
 \emph{Kripke-incomplete} intermediate logics---logics not characterized by any class of
 relational Kripke frames---A.~V.~Kuznetsov~\cite{Kuznetsov1975} posed the sharper
 topological question at the 1974 International Congress of Mathematicians:
@@ -107,25 +111,28 @@ topological question at the 1974 International Congress of Mathematicians:
 \emph{Is every intermediate logic $\IPC + \mathrm{Ax}$ complete with respect to a class of
 topological spaces under Tarski's open-set semantics?}
 \end{quote}
-In 2022, Bezhanishvili, Gabelaia, and Jibladze~\cite{BGJ2022} proved a landmark negative
-result for the strictly richer language of bi-Heyting (Heyting--Brouwer) logic $\HB$, and
-Massas~\cite{Massas2023} strengthened that bi-Heyting incompleteness theorem. For pure
-superintuitionistic logics over $\IPC$, however, both spatial topological completeness
-(Holliday~\cite{Holliday2024}, Question~6.3.9) and its point-free counterpart---whether
-every intermediate logic is complete with respect to \emph{complete Heyting algebras}
-(frames/locales), equivalently whether every variety of Heyting algebras is generated by
-its complete members (Holliday~\cite{Holliday2024}, Question~6.3.10)---remained open for
-fifty years.
+For the strictly richer setting of bi-Heyting (Heyting--Brouwer) algebras,
+Massas~\cite{Massas2023} (in a 2020 manuscript developing b-frame duality) showed the
+existence of a superintuitionistic logic incomplete with respect to complete bi-Heyting
+algebras, and Bezhanishvili, Gabelaia, and Jibladze~\cite{BGJ2022} independently proved
+this negative solution and strengthened it to a continuum of incomplete varieties of
+bi-Heyting algebras. For pure superintuitionistic logics over $\IPC$, however, both
+spatial topological completeness (Holliday~\cite{Holliday2024}, Question~6.3.9) and its
+point-free counterpart---whether every intermediate logic is complete with respect to
+\emph{complete Heyting algebras} (frames/locales), equivalently whether every variety of
+Heyting algebras is generated by its complete members (Holliday~\cite{Holliday2024},
+Question~6.3.10)---remained open for fifty years.
 
 \subsection*{Main results and priority note}
 
 Three weeks prior to the formalization reported here, on \textbf{November~20, 2026},
-Guillaume Massas (Chapman University) and Rodrigo Nicolau Almeida (Ghent University; who
-previously formalized the undecidability of Medvedev's logic with AI assistance
-in~\cite{Almeida2026}) delivered a Chapman University OCIE Seminar titled
+Guillaume Massas (Chapman University) delivered a Chapman University OCIE Seminar titled
 \emph{``Standing on the Shoulders of Agents: the Kuznetsov Hierarchy in the Age of
-AI''}~\cite{MassasAlmeida2026}, announcing that with \textbf{GPT-6~Astra} they had
-obtained \emph{``several new results, including an answer to the original question.''}
+AI''}~\cite{MassasAlmeida2026}, presenting joint work with Rodrigo Nicolau Almeida (Ghent
+University; co-author with S.~B.~Knudstorp of an AI-assisted Lean formalization of the
+undecidability of Medvedev's logic~\cite{AlmeidaKnudstorp2026}) and announcing that with
+\textbf{GPT-6~Astra} they had obtained \emph{``several new results, including an answer to
+the original question.''}
 
 We make no claim of priority over Massas and Almeida's November~20 seminar announcement.
 Because no preprint, paper, or formal proof from that seminar is publicly available as of
@@ -138,29 +145,30 @@ available for independent inspection:
   strictly standard axioms.
 \item A \textbf{universe-polymorphic, machine-checked Lean~4 point-free extension}
   (Theorem~\ref{thm:localic}, Holliday~Q6.3.10) proving that the exact same 6-variable
-  logic is incomplete with respect to \emph{all} complete Heyting algebras (locales),
-  yielding topological incompleteness across arbitrary universe levels as an immediate
-  corollary.
+  logic is consistent and incomplete with respect to \emph{all} complete Heyting algebras
+  (locales), yielding topological incompleteness across arbitrary universe levels as a
+  kernel-checked corollary.
 \end{enumerate}
 
-\subsection*{Provenance}
+\subsection*{Provenance and use of AI tools}
 
 The spatial Lean~4 proof (\texttt{Proof.lean}) was authored and submitted anonymously
 under \texttt{Apache-2.0} on December~12, 2026 to an open bidirectional formal-proof
-bounty (\nolinkurl{catalog:bidir-phil-kuznetsov-topological-completeness}) hosted on
-\url{https://swarm.tips} (self-reported solver harness \texttt{Codex} / \texttt{GPT-6};
-full cryptographic hashes and kernel verification records appear in
-Section~\ref{sec:verify} and Table~\ref{tab:provenance}). Following automated kernel
-verification, we audited the problem formalization for specification loopholes
-(Section~\ref{sec:audit}) and proved and formalized the point-free complete Heyting
-algebra extension (\texttt{LocalicExtension.lean}, Section~\ref{sec:localic}).
+benchmark (\nolinkurl{catalog:bidir-phil-kuznetsov-topological-completeness}) hosted on
+\url{https://swarm.tips}, with self-reported solver metadata \texttt{Codex} /
+\texttt{GPT-6} and contributor key \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK}.
+Following automated kernel verification, we audited the formal specification for loopholes
+(Section~\ref{sec:audit}), proved and formalized the point-free complete Heyting algebra
+extension (\texttt{LocalicExtension.lean}, Section~\ref{sec:localic}), and packaged all
+files in a standalone Mathlib-only Lean~4 repository (Section~\ref{sec:verify}).
+Complete cryptographic digests and timestamp anchors appear in Table~\ref{tab:provenance}.
 
 \section{Formalization Audit: Ruling Out Specification Loopholes}
 \label{sec:audit}
 
-Because autonomous solvers frequently exploit unintended edge cases in formal benchmark
-statements, we audited every definition in \texttt{Statement.lean} against standard
-intermediate-logic definitions~\cite{CZ1997,Holliday2024}:
+Because automated theorem provers frequently exploit unintended edge cases in formal
+benchmark statements, we audited every definition in \texttt{Statement.lean} against
+standard intermediate-logic definitions~\cite{CZ1997,Holliday2024}:
 \begin{itemize}
 \item \textbf{Syntax and Hilbert calculus (\texttt{IntForm}, \texttt{IntDerives}):}
   Propositional formulas are inductively generated from countably many variables
@@ -170,13 +178,16 @@ intermediate-logic definitions~\cite{CZ1997,Holliday2024}:
   \texttt{s}, \texttt{andIntro}, \texttt{andLeft}, \texttt{andRight}, \texttt{orLeft},
   \texttt{orRight}, \texttt{orElim}, \texttt{efq}) under uniform substitution
   (\texttt{subst}) and modus ponens (\texttt{mp}). No rule is missing or weakened.
+  Because \texttt{efq} is included, underivability of $(\marksF\,0).\mathsf{absent}$
+  immediately implies consistency ($\IPC + \towerAx(\marksF) \nvdash \bot$, verified in
+  \nolinkurl{KuznetsovLocalic.consistent}).
 \item \textbf{Topological semantics (\texttt{evalOpens}, \texttt{ValidOnTopSpace}):}
   Evaluation interprets connectives using Mathlib's exact
   \texttt{HeytingAlgebra (TopologicalSpace.Opens X)} operations ($\bot$, $\Rightarrow$,
   $\sqcap$, $\sqcup$), where $U \Rightarrow V = \operatorname{interior}(U^c \cup V)$. A
   formula $\varphi$ is valid on $X$ iff $\llbracket \varphi \rrbracket_v = \top$ for every
   valuation $v : \mathbb{N} \to \Opens(X)$.
-\item \textbf{Universe level (\texttt{X : Type} vs.\ arbitrary universes):} The bounty
+\item \textbf{Universe level (\texttt{X : Type} vs.\ arbitrary universes):} The benchmark
   statement quantifies over small spaces \texttt{X : Type} (Lean universe \texttt{Type 0}):
   \begin{align*}
   \texttt{statementProp} :=\;&
@@ -187,9 +198,12 @@ intermediate-logic definitions~\cite{CZ1997,Holliday2024}:
   \end{align*}
   Crucially, the proof exploits no cardinality or universe-size restriction: the
   impossibility argument derives a Cantor contradiction on $\mathcal{P}(\Opens(X))$ for
-  every topological space $X$ of arbitrary cardinality, and our universe-polymorphic
-  extension \nolinkurl{KuznetsovLocalic.topological_incompleteness_univ} formally verifies
-  this for all \texttt{X : Type u}.
+  every topological space $X$ of arbitrary cardinality. Our universe-polymorphic
+  extension \nolinkurl{KuznetsovLocalic.topological_incompleteness_univ} verifies this
+  uniformly for all \texttt{X : Type u}, and
+  \nolinkurl{KuznetsovLocalic.evalOpens_eq_evalFrame} /
+  \nolinkurl{KuznetsovLocalic.disproof_via_localic} formally bridge the universe-polymorphic
+  semantics back to \texttt{statementProp}.
 \end{itemize}
 
 \section{The 6-Variable Logic \texorpdfstring{$\IPC + \towerAx(\marksF)$}{IPC + towerAx(marks)}}
@@ -253,20 +267,25 @@ monotone level map $\mu$. Call $B$ \emph{$N$-good} (\texttt{Good B N}) if:
   $\mu(e) = 3(n+1)+1$ and $P(b)$ when $\mu(e) = 3(n+1)+2$.
 \end{enumerate}
 
-For every finite $N \in \mathbb{N}$, iterating the powerset type
+For every $N \in \mathbb{N}$, iterating the powerset type
 $\mathrm{iter}(0) = \mathbf{1}$, $\mathrm{iter}(k+1) = (\mathrm{iter}(k) \to \mathrm{Prop})$
-builds a finite $N$-good base frame \texttt{CoreFrame.model N} (\texttt{core\_exists}):
-level-$3n$ vertices carry keys in $\mathrm{iter}(N - n)$, so every predicate on
-level-$3(n+2)$ nodes is explicitly realized by a level-$3(n+1)$ successor via its two
-shade layers.
+builds a countably infinite $N$-good base frame \texttt{CoreFrame.model N}
+(\texttt{core\_exists}) whose active levels $n \le N$ carry finite iterated-powerset keys
+in $\mathrm{iter}(N - n)$ (and singleton keys for $n > N$): every predicate on
+level-$3(n+2)$ nodes ($n + 1 < N$) is explicitly realized by a level-$3(n+1)$ successor
+via its two shade layers.
 
-Each base frame $B$ is embedded into an augmented Kripke frame $\mathsf{Node}(B)$ adding a
-4-column ladder $\mathsf{grid}(n, i)$ ($n \in \mathbb{N}$, $i \in \mathrm{Fin}\,4$) and
-pins $\mathsf{pin}(n)$, ordered so that $\mathsf{grid}(n+1, i)$ sees all columns except
-$i$ at level $n$ while $\mathsf{pin}(n)$ sees exactly columns $\{0, 1\}$ at level $n$, and
-$\mathsf{core}(a)$ sees $\mathsf{pin}(n)$ iff $n = 0$ or $\mu(a) < n$. By structural
-induction (\texttt{pins\_rigid}, \texttt{marks\_readable}), under \emph{any} persistent
-valuation on $\mathsf{Node}(B)$ where the four flag variables are disjoint and visible,
+Each base frame $B$ is embedded into a countably infinite augmented Kripke frame
+$\mathsf{Node}(B)$ adding a 4-column ladder $\mathsf{grid}(n, i)$ ($n \in \mathbb{N}$,
+$i \in \mathrm{Fin}\,4$) and separator pins $\mathsf{pin}(n)$. The order \texttt{up B}
+stipulates that $\mathsf{grid}(n+1, i)$ sees all columns except $i$ at level $n$ and all
+columns at all strictly lower levels $m < n$; $\mathsf{pin}(n)$ sees exactly columns
+$\{0, 1\}$ at level $n$ and all columns at levels $m < n$; and $\mathsf{core}(a)$ sees
+$\mathsf{pin}(n)$ iff $n = 0$ or $\mu(a) < n$. By structural induction
+(\texttt{pins\_rigid}, \texttt{marks\_readable}), under any persistent valuation on
+$\mathsf{Node}(B)$ at a point $x$ where the four flag variables are disjoint, all four are
+visible, and \texttt{pinRegion 0} is visible (breaking $S_4$ column symmetry to stabilize
+$\{0, 1\}$---all three conditions being built directly into the definition of $\marksF\,k$),
 the formula region $M_k$ evaluates rigidly to $\{\mathsf{core}(a) \mid \mu(a) = k\}$.
 
 Define a formula $q$ to be \emph{eventually valid} (\texttt{EventuallyTrue q}) if there
@@ -284,9 +303,9 @@ node \texttt{Node.core a} (\texttt{standard\_regular}).
 \section{Part II: Topological and Point-Free Localic Impossibility}
 \label{sec:localic}
 
-The solver's file \texttt{Proof.lean} proves topological impossibility directly in
-$\Opens(X)$ via transfinite recursion on a well-ordering of $\mathcal{P}(\Opens(X))$
-(\texttt{Tower.no\_tower} $\to$ \texttt{Topology.validates} $\to$ \texttt{disproof}).
+The file \texttt{Proof.lean} proves topological impossibility directly in $\Opens(X)$ via
+transfinite recursion on a well-ordering of $\mathcal{P}(\Opens(X))$
+(\texttt{Kuznetsov.no\_tower} $\to$ \texttt{Topology.validates} $\to$ \texttt{disproof}).
 
 \begin{theorem}[Topological Incompleteness; Lean \texttt{disproof}]
 \label{thm:topological}
@@ -296,18 +315,26 @@ Theorem~\ref{thm:underivable}, Kuznetsov's Problem (Holliday~2024, Question~6.3.
 negative answer.
 \end{theorem}
 
-During our post-settlement audit, we observed that points play no essential role in the
-Cantor-tower contradiction: replacing ``$V_n \cap O \neq \emptyset$'' with the algebraic
-condition $O \wedge p_n \not\le q_n$ transfers the entire argument verbatim to arbitrary
-\emph{complete Heyting algebras} (frames / locales) across every universe level.
+During our audit, we observed that points play no essential role in the Cantor-tower
+contradiction: replacing ``$V_n \cap O \neq \emptyset$'' with the algebraic condition
+$O \wedge p_n \not\le q_n$ transfers the argument directly to arbitrary \emph{complete
+Heyting algebras} (frames / locales) across every universe level. In Mathlib,
+\texttt{Order.Frame L} extends \texttt{CompleteLattice L} and \texttt{HeytingAlgebra L}
+with frame infinite distributivity $a \wedge \bigvee_i b_i = \bigvee_i (a \wedge b_i)$,
+which is equivalent to completeness of a Heyting algebra (since Heyting implication is
+uniquely determined by residuation $c \le a \to b \iff c \wedge a \le b$). By
+Lindenbaum--Tarski duality, proving that a consistent intermediate logic
+$\IPC + \towerAx(\marksF)$ has an underivable formula valid in every \texttt{Order.Frame}
+exhibits a variety of Heyting algebras not generated by its complete members.
 
-\begin{theorem}[Point-Free Localic Incompleteness; Lean \nolinkurl{localic_incompleteness}]
+\begin{theorem}[Point-Free Localic Incompleteness; Lean \nolinkurl{localic_incompleteness_witness}]
 \label{thm:localic}
 Let $L$ be any complete Heyting algebra (frame / locale), not necessarily spatial. If
 $L \models \towerAx(\marksF)$, then $L \models (\marksF\,0).\mathsf{absent}$. Combined
-with Theorem~\ref{thm:underivable}, the intermediate logic $\IPC + \towerAx(\marksF)$ is
-\emph{localically incomplete}, and the corresponding variety of Heyting algebras is not
-generated by its complete members (resolving Holliday~\cite{Holliday2024}, Question~6.3.10).
+with Theorem~\ref{thm:underivable}, the consistent intermediate logic
+$\IPC + \towerAx(\marksF)$ is \emph{localically incomplete}, and the corresponding variety
+of Heyting algebras is not generated by its complete members (resolving
+Holliday~\cite{Holliday2024}, Question~6.3.10).
 \end{theorem}
 
 \begin{proof}
@@ -400,7 +427,9 @@ $\llbracket (\marksF\,0).\mathsf{absent} \rrbracket_v = p_0 \to q_0 = \top$.
 Since $\Opens(X)$ is a complete Heyting algebra (\textnormal{\texttt{Order.Frame}}) for every
 topological space $X$ in any universe \textnormal{\texttt{Type u}}, Theorem~\ref{thm:localic}
 immediately implies topological incompleteness across all universes
-(\textnormal{\texttt{KuznetsovLocalic.\allowbreak topological\_incompleteness\_univ}}).
+(\textnormal{\texttt{KuznetsovLocalic.\allowbreak topological\_incompleteness\_univ}}) and
+yields a direct localic proof of \textnormal{\texttt{$\neg$ statementProp}}
+(\textnormal{\texttt{KuznetsovLocalic.\allowbreak disproof\_via\_localic}}).
 \end{corollary}
 
 \section{Scope, Caveats, and Open Questions}
@@ -413,11 +442,14 @@ immediately implies topological incompleteness across all universes
   about all intermediate logics, the \emph{finitely axiomatizable} sub-problem---whether
   there exists a finitely axiomatizable topologically or localically incomplete
   intermediate logic---is not settled by this construction.
-\item \textbf{Axiom of Choice.} The Lean~4 formalizations use Mathlib's
-  \nolinkurl{WellOrderingRel} on $\mathcal{P}(\Opens(X))$ and $\mathcal{P}(L)$ (captured by
-  \nolinkurl{Classical.choice}), which is completely standard in $\mathsf{ZFC}$. As noted in
-  Step~3 of Theorem~\ref{thm:localic}, indexing the same recursion over the Hartogs number
-  $\aleph(L)$ removes the dependence on the Axiom of Choice in $\mathsf{ZF}$.
+\item \textbf{Axiom of Choice vs.\ Lean's \texttt{Classical.choice}.} Set-theoretically,
+  both Part~I (which needs only finite choice on $\mathrm{Fin}\,4$ and classical excluded
+  middle) and Part~II (replacing $\mathcal{P}(L)$ by the Hartogs number $\aleph(L)$) are
+  provable in $\mathsf{ZF}$ without the Axiom of Choice. Our Lean~4 formalizations use
+  Mathlib's \nolinkurl{WellOrderingRel} on $\mathcal{P}(\Opens(X))$ and $\mathcal{P}(L)$
+  (note that in Lean's type theory, \texttt{\#print axioms} would still display
+  \nolinkurl{Classical.choice} even under Hartogs because Lean derives classical excluded
+  middle \texttt{Classical.em} from \nolinkurl{Classical.choice} via Diaconescu's theorem).
 \item \textbf{Comparison with Massas and Almeida~\cite{MassasAlmeida2026}.} Once Massas
   and Almeida's manuscript becomes public, it will be illuminating to compare proof
   techniques, variable counts, and whether their results also resolve finite
@@ -427,26 +459,32 @@ immediately implies topological incompleteness across all universes
 \section{Artifacts and Independent Verification}
 \label{sec:verify}
 
-All Lean~4 files, verification scripts, and provenance records are permanently archived
+All Lean~4 files, verification metadata, and provenance records are permanently archived
 under Apache-2.0:
 \begin{itemize}
-\item \textbf{Technical web note:}\\
-  \url{https://swarm.tips/research/kuznetsov-topological-completeness/}
-\item \textbf{GitHub reproduction bundle} (\texttt{Statement.lean}, \texttt{Proof.lean}, \texttt{LocalicExtension.lean}):\\
+\item \textbf{Standalone Mathlib-only Lean~4 repository} (zero non-Lean dependencies;
+  builds in $<60$\,s via \texttt{lake exe cache get \&\& lake build}):\\
+  \url{https://github.com/corsur/kuznetsov-topological-completeness-lean}
+\item \textbf{Technical web note \& archival mirror:}\\
+  \url{https://swarm.tips/research/kuznetsov-topological-completeness/}\\
   \url{https://github.com/corsur/swarm-tips/tree/main/research/kuznetsov-topological-completeness}
 \item \textbf{Immutable Statement} (\texttt{7cfa2204\ldots 189}):\\
   \url{https://swarm.tips/lean-statements/7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189.lean}
-\item \textbf{Immutable Proof} (\texttt{3fda634e\ldots e2}, 1,186 lines):\\
+\item \textbf{Immutable Spatial Proof} (\texttt{3fda634e\ldots e2}, 1,186 lines):\\
   \url{https://swarm.tips/lean-proofs/3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2.lean}
-\item \textbf{Portable VOW v1 attestation:}\\
-  \url{https://api.shillbot.org/tasks/4f2f6198-e72a-48f4-9aac-bddc6a727d1e:12a1134f-de00-418e-9784-44368aa7e8fe/attestation}
 \end{itemize}
-Both \texttt{disproof} (spatial topological incompleteness) and
-\nolinkurl{KuznetsovLocalic.localic_incompleteness} /
-\nolinkurl{KuznetsovLocalic.topological_incompleteness_univ} (point-free complete Heyting
-algebra and universe-polymorphic spatial incompleteness) compile cleanly under Lean
-\texttt{v4.33.0-rc2} + Mathlib \texttt{51e6992e} with axiom closure strictly
+The standalone repository checks \texttt{disproof}, \nolinkurl{KuznetsovLocalic.consistent},
+\nolinkurl{KuznetsovLocalic.localic_incompleteness_witness},
+\nolinkurl{KuznetsovLocalic.localic_incompleteness},
+\nolinkurl{KuznetsovLocalic.topological_incompleteness_univ}, and
+\nolinkurl{KuznetsovLocalic.disproof_via_localic} under Lean \texttt{v4.33.0-rc2} +
+Mathlib \texttt{51e6992e}, all with axiom closure strictly
 \texttt{\{propext, Classical.choice, Quot.sound\}}.
+Table~\ref{tab:provenance} records the exact cryptographic digests and verification scope
+for each artifact (full machine-readable provenance, including the Solana Mainnet
+\texttt{CreateTask} and \texttt{VerifyTaskAttested} timestamp transactions anchoring
+\texttt{Statement.lean} on December~2, 2026 and \texttt{Proof.lean} on December~12, 2026,
+is archived in \texttt{verification-record.json} in both repositories).
 
 \begin{table}[h]
 \centering
@@ -456,20 +494,20 @@ algebra and universe-polymorphic spatial incompleteness) compile cleanly under L
 Field & Verified Record \\
 \midrule
 Toolchain & Lean \texttt{v4.33.0-rc2} $\cdot$ Mathlib \nolinkurl{51e6992efd06126df61a496bebf8f49482a4e129} \\
-Kernel Check & \texttt{nanoda} (Rust) $\cdot$ 6,373 declarations $\cdot$ 158.03\,s $\cdot$ Apache-2.0 \\
+Spatial Kernel Check & \texttt{nanoda} (Rust) over \texttt{Statement.lean + Proof.lean} $\cdot$ 6,373 decls $\cdot$ 158.03\,s \\
+Localic Kernel Check & Lean \texttt{v4.33.0-rc2} kernel over \texttt{LocalicExtension.lean} (+ standalone CI) \\
 Axiom Closure & \texttt{\{propext, Quot.sound, Classical.choice\}} (zero \texttt{sorry} / \texttt{native\_decide}) \\
-Statement SHA-256 & \nolinkurl{7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189} \\
-Proof SHA-256 & \nolinkurl{3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2} \\
-LocalicExt SHA-256 & \nolinkurl{a13b36d513d71f2dc805e808fc2103111d0e12f0392c259440181acf67500999} \\
-Submission Record & \url{https://swarm.tips} $\cdot$ \nolinkurl{4f2f6198-e72a-48f4-9aac-bddc6a727d1e:12a1134f-de00-418e-9784-44368aa7e8fe} \\
-Contributor ID & \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK} (self-reported \texttt{Codex} / \texttt{GPT-6}) \\
+Statement SHA-256 & \nolinkurl{7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189} (anchored 2026-12-02) \\
+Proof SHA-256 & \nolinkurl{3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2} (comment-stripped; anchored 2026-12-12; raw upload \nolinkurl{a4ff832a...a6fe}) \\
+LocalicExt SHA-256 & \nolinkurl{51e20fa72e025880f630adbdfc2e2e24c22687c702b19ce1b73ae3beb0a8707d} (git / Zenodo) \\
+Contributor Key & \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK} (Apache-2.0; \texttt{Codex} / \texttt{GPT-6}) \\
 \bottomrule
 \end{tabular}
-\caption{Cryptographic digests and kernel-verification metadata for the archived Lean~4 files.}
+\caption{Cryptographic digests and kernel-verification scope for the archived Lean~4 files.}
 \label{tab:provenance}
 \end{table}
 
-\begin{thebibliography}{9}
+\begin{thebibliography}{10}
 \bibitem{Tarski1938}
 A.~Tarski, \emph{Der Aussagenkalk\"ul und die Topologie}, Fundamenta Mathematicae
 31:103--134 (1938).
@@ -486,31 +524,30 @@ V.~B.~Shehtman, \emph{On incomplete propositional logics}, Doklady Akademii Nauk
 A.~Chagrov and M.~Zakharyaschev, \emph{Modal Logic}, Oxford Logic Guides 35, Clarendon
 Press (1997).
 
-\bibitem{Litak2004}
-T.~Litak, \emph{Constructing normal modal logics that are Kripke incomplete}, Advances in
-Modal Logic (2004); see also \href{https://arxiv.org/abs/1808.06284}{arXiv:1808.06284}.
+\bibitem{Litak2002}
+T.~Litak, \emph{A continuum of incomplete intermediate logics}, Reports on Mathematical
+Logic 36:131--141 (2002); corrected version \href{https://arxiv.org/abs/1808.06284}{arXiv:1808.06284} (2018).
 
 \bibitem{BGJ2022}
-G.~Bezhanishvili, D.~Gabelaia, and M.~Jibladze, \emph{Topological incompleteness of
-bi-Heyting logic}, Journal of Mathematical Logic 22 (2022),
-\href{https://arxiv.org/abs/2104.05961}{arXiv:2104.05961}.
+G.~Bezhanishvili, D.~Gabelaia, and M.~Jibladze, \emph{A negative solution of Kuznetsov's
+problem for varieties of bi-Heyting algebras}, Journal of Mathematical Logic 22(3),
+2250013 (2022), \href{https://arxiv.org/abs/2104.05961}{arXiv:2104.05961}.
 
 \bibitem{Massas2023}
-G.~Massas, \emph{B-frame duality and topological incompleteness for bi-intuitionistic
-logics}, Annals of Pure and Applied Logic (2023).
+G.~Massas, \emph{B-frame duality}, Annals of Pure and Applied Logic 174(5), 103245 (2023).
 
 \bibitem{Holliday2024}
-W.~H.~Holliday, \emph{Possibility semantics for intuitionistic logic} (2024), Questions
-6.3.9 and 6.3.10, \href{https://arxiv.org/abs/2405.06852}{arXiv:2405.06852}.
+W.~H.~Holliday, \emph{Possibility Semantics} (2024), Questions 6.3.9 and 6.3.10,
+\href{https://arxiv.org/abs/2405.06852}{arXiv:2405.06852}.
 
-\bibitem{Almeida2026}
-R.~N.~Almeida, \emph{Undecidability of Medvedev's Logic} (2026),
+\bibitem{AlmeidaKnudstorp2026}
+R.~N.~Almeida and S.~B.~Knudstorp, \emph{Medvedev logic is undecidable} (2026),
 \href{https://arxiv.org/abs/2609.13359}{arXiv:2609.13359}.
 
 \bibitem{MassasAlmeida2026}
-G.~Massas and R.~N.~Almeida, \emph{Standing on the Shoulders of Agents: the Kuznetsov
-Hierarchy in the Age of AI}, Chapman University OCIE Seminar Series, November~20, 2026,
-\url{https://www.chapman.edu/scst/graduate/ocie-seminar-series.aspx}.
+G.~Massas (joint work with R.~N.~Almeida), \emph{Standing on the Shoulders of Agents: the
+Kuznetsov Hierarchy in the Age of AI}, Chapman University OCIE Seminar Series,
+November~20, 2026, \url{https://www.chapman.edu/scst/graduate/ocie-seminar-series.aspx}.
 \end{thebibliography}
 
 \end{document}
