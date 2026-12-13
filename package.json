@@ -14,8 +14,8 @@
     "@swarm-tips/client": "workspace:*"
   },
   "devDependencies": {
-    "@noble/curves": "^2.4.0",
-    "@noble/hashes": "^2.4.0",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
     "@types/bn.js": "^5.1.6",
     "@types/chai": "^4.3.20",
     "@types/mocha": "^10.0.10",
@@ -25,8 +25,8 @@
     "prettier": "^2.8.8",
     "solana-bankrun": "^0.4.0",
     "typescript": "^7.0.2",
-    "viem": "^2.57.2",
-    "vitest": "^5.0.3"
+    "viem": "^2.58.10",
+    "vitest": "^5.1.2"
   },
   "packageManager": "pnpm@12.11.2"
 }
