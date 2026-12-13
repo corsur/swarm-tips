@@ -12,7 +12,7 @@ all = "deny"
 arithmetic_side_effects = "deny"
 
 [dependencies]
-anchor-lang = "0.32.1"
+anchor-lang = "1.2.2"
 base64 = "0.22"
 bincode = "1"
 hex = "0.4"
