@@ -3177,9 +3177,11 @@ export type Shillbot = {
             "type": "bool"
           },
           {
-            "name": "reserved",
+            "name": "taskClient",
             "docs": [
-              "Reserved space for future fields without reallocation."
+              "Client pubkey bytes of the challenged `Task`, binding this Challenge PDA",
+              "to `(task_id, task.client)` without changing account layout (occupies the",
+              "former 32-byte `_reserved` slot in-place; MED-02)."
             ],
             "type": {
               "array": [

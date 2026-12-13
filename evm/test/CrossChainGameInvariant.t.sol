@@ -207,12 +207,7 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (
-            CrossChainGame.Status status,,,,
-            bool isP1,
-            bool localEq,,,,,
-            uint64 matchDeadline,,,,,,
-        ) = game.matches(id);
+        (CrossChainGame.Status status,,,, bool isP1, bool localEq,,,,, uint64 matchDeadline,,,,,,) = game.matches(id);
         if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
 
         uint8 kind = rawKind % 9;

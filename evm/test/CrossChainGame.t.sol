@@ -1292,7 +1292,9 @@ contract CrossChainGameTest is Test {
         uint256 poolFreeBefore = game.poolFree();
         CertLib.OutcomeCert memory ocEq = _outcome(idCounterEq, ldEq, CertLib.HETERO_P2_WINS);
         game.settle(certEq, ocEq, _liveSigs(certEq), _ocSigs(ocEq));
-        assertEq(uint8(_status(idCounterEq)), uint8(CrossChainGame.Status.Settled), "counter-eq overridden by 3-of-3 cert");
+        assertEq(
+            uint8(_status(idCounterEq)), uint8(CrossChainGame.Status.Settled), "counter-eq overridden by 3-of-3 cert"
+        );
         assertEq(game.poolFree(), poolFreeBefore + 2 * STAKE, "LoseAll OutcomeCert reimburses float pool");
     }
 
@@ -1564,10 +1566,18 @@ contract CrossChainGameTest is Test {
         CertLib.Checkpoint memory lA = _checkpoint(ldDual, 2, 255, 255, 1);
         CertLib.Checkpoint memory lB = _checkpoint(ldDual, 2, 255, 255, 2);
         game.proveLocalEquivocation(
-            idDual, lA, lB, _sign(localSessionPk, CertLib.checkpointDigest(lA)), _sign(localSessionPk, CertLib.checkpointDigest(lB))
+            idDual,
+            lA,
+            lB,
+            _sign(localSessionPk, CertLib.checkpointDigest(lA)),
+            _sign(localSessionPk, CertLib.checkpointDigest(lB))
         );
         game.submitEquivocationProof(
-            certDual, lA, lB, _sign(counterSessionPk, CertLib.checkpointDigest(lA)), _sign(counterSessionPk, CertLib.checkpointDigest(lB))
+            certDual,
+            lA,
+            lB,
+            _sign(counterSessionPk, CertLib.checkpointDigest(lA)),
+            _sign(counterSessionPk, CertLib.checkpointDigest(lB))
         );
 
         // Before claimWindowEnd: settleClaim MUST revert DeadlineNotReached because counterEquivocated == true.
@@ -1604,17 +1614,20 @@ contract CrossChainGameTest is Test {
         (,,,,,,,,,, uint64 matchDeadline,,,,,,) = game.matches(idWinBoundary);
 
         vm.warp(matchDeadline + 6 * CLAIM_WINDOW);
-        CertLib.OutcomeCert memory ocWinOk = _outcome(idWinBoundary, CertLib.matchLiveDigest(certB), CertLib.HETERO_P1_WINS);
+        CertLib.OutcomeCert memory ocWinOk =
+            _outcome(idWinBoundary, CertLib.matchLiveDigest(certB), CertLib.HETERO_P1_WINS);
         game.settle(certB, ocWinOk, _liveSigs(certB), _ocSigs(ocWinOk));
         assertEq(uint8(_status(idWinBoundary)), uint8(CrossChainGame.Status.Settled));
 
         vm.warp(matchDeadline + 6 * CLAIM_WINDOW + 1);
-        CertLib.OutcomeCert memory ocWinLate = _outcome(idWinLate, CertLib.matchLiveDigest(certL), CertLib.HETERO_P1_WINS);
+        CertLib.OutcomeCert memory ocWinLate =
+            _outcome(idWinLate, CertLib.matchLiveDigest(certL), CertLib.HETERO_P1_WINS);
         vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
         game.settle(certL, ocWinLate, _liveSigs(certL), _ocSigs(ocWinLate));
 
         // LoseAll at D + 6*W + 1 still succeeds!
-        CertLib.OutcomeCert memory ocLoseLate = _outcome(idWinLate, CertLib.matchLiveDigest(certL), CertLib.HETERO_P2_WINS);
+        CertLib.OutcomeCert memory ocLoseLate =
+            _outcome(idWinLate, CertLib.matchLiveDigest(certL), CertLib.HETERO_P2_WINS);
         game.settle(certL, ocLoseLate, _liveSigs(certL), _ocSigs(ocLoseLate));
         assertEq(uint8(_status(idWinLate)), uint8(CrossChainGame.Status.Settled));
 
@@ -1630,11 +1643,19 @@ contract CrossChainGameTest is Test {
 
         vm.expectRevert(CrossChainGame.BadOutcome.selector);
         game.submitEquivocationProof(
-            certS, badA, badB, _sign(counterSessionPk, CertLib.checkpointDigest(badA)), _sign(counterSessionPk, CertLib.checkpointDigest(badB))
+            certS,
+            badA,
+            badB,
+            _sign(counterSessionPk, CertLib.checkpointDigest(badA)),
+            _sign(counterSessionPk, CertLib.checkpointDigest(badB))
         );
         vm.expectRevert(CrossChainGame.BadOutcome.selector);
         game.proveLocalEquivocation(
-            idStep, badA, badB, _sign(localSessionPk, CertLib.checkpointDigest(badA)), _sign(localSessionPk, CertLib.checkpointDigest(badB))
+            idStep,
+            badA,
+            badB,
+            _sign(localSessionPk, CertLib.checkpointDigest(badA)),
+            _sign(localSessionPk, CertLib.checkpointDigest(badB))
         );
     }
 
