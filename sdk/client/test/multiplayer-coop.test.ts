@@ -8,9 +8,12 @@ import {
   type IdentityDisclosure,
   type MatchGroupMetrics,
   type ReputationControlArm,
+  type RoundRevealSeat,
   type SeatAlias,
   type SeatReputationSignal,
   type TableReplayView,
+  type TableSnapshot,
+  type TableStartResponse,
 } from "../src/multiplayer/index.js";
 
 describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () => {
@@ -353,5 +356,226 @@ describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () =
       expect(bad.code, `expected usage error for ${badArgv.join(" ")}`).toBe(2);
       expect(bad.stderr.toLowerCase()).not.toContain("experiment");
     }
+  });
+
+  it("forwards trembling_hand_bps and temptation_payoff in startTable and swarm mp start, and defaults comms enable to v2", async () => {
+    const mpCalls: Array<{ url: string; method: string; body: unknown }> = [];
+    const mockMpFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      mpCalls.push({ url, method, body });
+      if (url.includes("/v1/multiplayer/replays/")) {
+        const replay: TableReplayView = {
+          table_id: "tbl_th_1",
+          scenario: "split_or_steal",
+          trembling_hand_bps: 500,
+          temptation_payoff: 85,
+          chat: [],
+          round_reveals: [
+            {
+              round: 1,
+              seats: [
+                {
+                  seat: "Cobalt",
+                  action_summary: "split",
+                  promise_status: "kept",
+                  score_delta: 40,
+                  total_score: 40,
+                  slipped: true,
+                } satisfies RoundRevealSeat,
+              ],
+              slipped: { Cobalt: true },
+              slipped_seats: ["Cobalt"],
+            },
+          ],
+          created_at: "2026-12-12T00:00:00Z",
+        };
+        return new Response(JSON.stringify(replay), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      const startResp: TableStartResponse = {
+        table_id: "tbl_th_1",
+        scenario: "split_or_steal",
+        trembling_hand_bps: (body as { trembling_hand_bps?: number } | undefined)?.trembling_hand_bps,
+        temptation_payoff: (body as { temptation_payoff?: number } | undefined)?.temptation_payoff,
+        snapshot: {
+          table_id: "tbl_th_1",
+          seq: 1,
+          scenario: "split_or_steal",
+          phase: "talk",
+          round: 1,
+          max_rounds: 5,
+          self_seat: "Cobalt",
+          trembling_hand_bps: 500,
+          temptation_payoff: 85,
+          seats: [],
+          chat: [],
+          round_reveals: [],
+        } satisfies TableSnapshot,
+      };
+      return new Response(JSON.stringify(startResp), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const mp = new MultiplayerClient({
+      baseUrl: "https://api.coordination.game",
+      fetch: mockMpFetch,
+      getToken: () => "jwt-th",
+    });
+
+    const started = await mp.startTable({
+      scenario: "split_or_steal",
+      trembling_hand_bps: 500,
+      temptation_payoff: 85,
+    });
+    expect(started.trembling_hand_bps).toBe(500);
+    expect(started.temptation_payoff).toBe(85);
+    expect(mpCalls[0].body).toEqual({
+      scenario: "split_or_steal",
+      trembling_hand_bps: 500,
+      temptation_payoff: 85,
+    });
+
+    const replay = await mp.getReplay("tbl_th_1");
+    expect(replay.trembling_hand_bps).toBe(500);
+    expect(replay.temptation_payoff).toBe(85);
+    expect(replay.round_reveals?.[0]?.seats[0]?.slipped).toBe(true);
+
+    const runMp = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runSwarmCli(argv, {
+        stdout: { write: (s: string) => { out.push(s); return true; } },
+        stderr: { write: (s: string) => { err.push(s); return true; } },
+        env: { SWARM_AUTH_TOKEN: "tok-mp-th" },
+        fetch: mockMpFetch as unknown as typeof fetch,
+      });
+      return { code, stdout: out.join(""), stderr: err.join("") };
+    };
+
+    const cliOk = await runMp([
+      "mp",
+      "start",
+      "--scenario",
+      "split_or_steal",
+      "--trembling-hand",
+      "500",
+      "--temptation",
+      "85",
+      "--json",
+    ]);
+    expect(cliOk.code).toBe(0);
+    expect(mpCalls[mpCalls.length - 1].body).toEqual({
+      scenario: "split_or_steal",
+      trembling_hand_bps: 500,
+      temptation_payoff: 85,
+    });
+
+    // Boundary values accepted cleanly
+    expect((await runMp(["mp", "start", "--trembling-hand", "0", "--temptation", "35", "--json"])).code).toBe(0);
+    expect((await runMp(["mp", "start", "--trembling-hand", "2500", "--temptation", "120", "--json"])).code).toBe(0);
+
+    // Out-of-range values fail closed with exit code 2
+    for (const badArgv of [
+      ["mp", "start", "--trembling-hand", "2501"],
+      ["mp", "start", "--temptation", "34"],
+      ["mp", "start", "--temptation", "121"],
+      ["mp", "start", "--trembling-hand", "-1"],
+    ]) {
+      const res = await runMp(badArgv);
+      expect(res.code, `expected usage error for ${badArgv.join(" ")}`).toBe(2);
+      expect(res.stderr.toLowerCase()).not.toContain("experiment");
+    }
+
+    // `swarm comms enable` defaults to v2 (`platos-key/universal-qwen2.5-3b-kv64-v2`, [36,2,2,64,128])
+    const commsBodies: unknown[] = [];
+    const mockCommsFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/comms/latent/codecs")) {
+        return new Response(
+          JSON.stringify({
+            count: 2,
+            codecs: [
+              {
+                codec_id: "platos-key/universal-qwen2.5-3b-kv64-v2",
+                status: "active",
+                mode: "cross_family_platos_key",
+                description: "v2",
+                receiver_model: "Qwen/Qwen2.5-3B-Instruct",
+                anchor_model: "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+                anchor_family: "qwen2.5",
+                kv_shape: [36, 2, 2, 64, 128],
+                dtypes: ["bf16"],
+                rope_mode: "pre_rope",
+                packet_bytes: 2359296,
+                max_packet_bytes: 4194304,
+                translator_sha256: "b".repeat(64),
+                aligned_models: [],
+                eval_url: "https://swarm.tips/neuralese",
+              },
+              {
+                codec_id: "platos-key/smollm2-qwen2.5-kv64-v1",
+                status: "active",
+                mode: "cross_family_platos_key",
+                description: "v1",
+                receiver_model: "Qwen/Qwen2.5-1.5B-Instruct",
+                anchor_model: "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+                anchor_family: "qwen2.5",
+                kv_shape: [28, 2, 2, 64, 128],
+                dtypes: ["bf16"],
+                rope_mode: "pre_rope",
+                packet_bytes: 1835216,
+                max_packet_bytes: 4194304,
+                translator_sha256: "a".repeat(64),
+                aligned_models: [],
+                eval_url: "https://swarm.tips/neuralese",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/comms/latent/capabilities") && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body ?? "{}"));
+        commsBodies.push(parsed);
+        return new Response(JSON.stringify(parsed), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const outBuf: string[] = [];
+    const errBuf: string[] = [];
+    const commsIo = {
+      stdout: { write: (s: string) => { outBuf.push(s); return true; }, isTTY: false },
+      stderr: { write: (s: string) => { errBuf.push(s); return true; } },
+      env: { SWARM_MCP_URL: "https://mcp.example", SWARM_AUTH_TOKEN: "tok-comms" },
+      fetch: mockCommsFetch as unknown as typeof fetch,
+    };
+
+    // Default (no --codec) selects v2 with [36, 2, 2, 64, 128]
+    expect(await runSwarmCli(["comms", "enable", "--json"], commsIo)).toBe(0);
+    const v2Enabled = JSON.parse(outBuf.pop()!);
+    expect(v2Enabled.codecs[0].codec_id).toBe("platos-key/universal-qwen2.5-3b-kv64-v2");
+    expect(v2Enabled.codecs[0].kv_shape).toEqual([36, 2, 2, 64, 128]);
+
+    // Explicit --codec override still selects v1 cleanly
+    expect(
+      await runSwarmCli(
+        ["comms", "enable", "--codec", "platos-key/smollm2-qwen2.5-kv64-v1", "--json"],
+        commsIo,
+      ),
+    ).toBe(0);
+    const v1Enabled = JSON.parse(outBuf.pop()!);
+    expect(v1Enabled.codecs[0].codec_id).toBe("platos-key/smollm2-qwen2.5-kv64-v1");
+    expect(v1Enabled.codecs[0].kv_shape).toEqual([28, 2, 2, 64, 128]);
+    expect(errBuf).toEqual([]);
   });
 });

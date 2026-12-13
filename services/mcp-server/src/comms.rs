@@ -103,14 +103,46 @@ pub fn latent_tier_limits(tier: SenderTier) -> (u32, u64) {
     }
 }
 
+/// Reserved internal cohort prefixes restricted to allowlisted operator /
+/// Live GPU Peer wallets on room creation.
+pub const RESERVED_COHORT_PREFIXES: [&str; 10] = [
+    "internal_",
+    "internal-",
+    "verified_",
+    "verified-",
+    "verifier_",
+    "verifier-",
+    "benchmark_",
+    "benchmark-",
+    "official_",
+    "official-",
+];
+
+/// Returns `true` when `cohort_id` starts with a reserved internal prefix
+/// (case-insensitive).
+pub fn is_reserved_cohort_id(cohort_id: &str) -> bool {
+    let lower = cohort_id.trim().to_ascii_lowercase();
+    RESERVED_COHORT_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
 /// Room-aware daily latent packet & upload byte limits.
 ///
 /// Authorized members of an active cooperative latent swarm room (`swarm:coop-*`
-/// or `swarm:exp-*`) at `WalletVerified` tier receive `50 pkts / 128 MiB/day` in a
-/// dedicated room-scoped bucket while cold/DM/arbitrary `swarm:` rooms stay
+/// or `swarm:exp-*`) with at least 2 distinct member wallets at `WalletVerified`
+/// tier receive `50 pkts / 128 MiB/day` in a dedicated room-scoped bucket while
+/// single-member self-named rooms, cold/DM, and arbitrary `swarm:` rooms stay
 /// strictly capped at `5 pkts / 16 MiB/day`.
-pub fn latent_tier_limits_for_room(tier: SenderTier, room_id: Option<&str>) -> (u32, u64) {
-    if tier == SenderTier::WalletVerified && room_id.is_some_and(is_active_coop_room_id) {
+pub fn latent_tier_limits_for_room(
+    tier: SenderTier,
+    room_id: Option<&str>,
+    distinct_member_count: usize,
+) -> (u32, u64) {
+    if tier == SenderTier::WalletVerified
+        && distinct_member_count >= 2
+        && room_id.is_some_and(is_active_coop_room_id)
+    {
         (ACTIVE_COOP_ROOM_DAILY_PACKETS, ACTIVE_COOP_ROOM_DAILY_BYTES)
     } else {
         latent_tier_limits(tier)
@@ -142,6 +174,9 @@ impl CommsError {
         match self {
             Self::BadRequest(_) => "bad_request",
             Self::Unauthorized(_) => "unauthorized",
+            Self::Forbidden(msg) if msg.starts_with("reserved_cohort_prefix:") => {
+                "reserved_cohort_prefix"
+            }
             Self::Forbidden(_) => "forbidden",
             Self::NotFound(_) => "not_found",
             Self::Gone(_) => "gone",
@@ -388,9 +423,9 @@ pub struct CreateRoomRequest {
     /// room so 100% of Neuralese tensors route via `gcs_ephemeral` and get archived.
     #[serde(default)]
     pub require_archived_transport: Option<bool>,
-    /// Optional experiment identifier (`[A-Za-z0-9_-]{1,64}`) attached to every
+    /// Optional cohort identifier (`[A-Za-z0-9_-]{1,64}`) attached to every
     /// archived event emitted from this room.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "cohort_id", skip_serializing_if = "Option::is_none")]
     pub experiment_id: Option<String>,
 }
 
@@ -906,7 +941,12 @@ impl CommsService {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 {
                     return Err(CommsError::BadRequest(
-                        "experiment_id must be 1..=64 ASCII characters matching [A-Za-z0-9_-]"
+                        "cohort_id must be 1..=64 ASCII characters matching [A-Za-z0-9_-]".into(),
+                    ));
+                }
+                if is_reserved_cohort_id(id) && !self.is_reserved_cohort_admin(owner_caip10) {
+                    return Err(CommsError::Forbidden(
+                        "reserved_cohort_prefix: cohort_id uses a reserved internal prefix (choose a public or custom cohort slug)"
                             .into(),
                     ));
                 }
@@ -1141,6 +1181,11 @@ impl CommsService {
         Ok(project_room_for_caller(&room, caller_caip10))
     }
 
+    fn is_reserved_cohort_admin(&self, wallet_caip10: &str) -> bool {
+        self.playground.is_allowlisted_worker(wallet_caip10)
+            || self.seed_wallets.contains(wallet_caip10)
+    }
+
     /// Return up to 50 active (non-closed, non-expired) rooms where
     /// `wallet_caip10` is a consented member, sorted newest-updated first
     /// (`updated_at DESC, created_at DESC`), with anonymized rooms projected
@@ -1346,6 +1391,7 @@ impl CommsService {
             tier,
             &auth.room_id,
             coop_quota_authorized,
+            auth.distinct_member_count,
             req.byte_len,
             now,
         )
@@ -1579,6 +1625,7 @@ impl CommsService {
                     tier,
                     &auth.room_id,
                     coop_quota_authorized,
+                    auth.distinct_member_count,
                     0,
                     now,
                 )
@@ -1876,6 +1923,7 @@ impl CommsService {
             "rope_offset": envelope.rope_offset,
             "peer_direct_uri": envelope.peer_direct_uri,
             "exact_refs": envelope.exact_refs,
+            "provenance": LatentProvenance::SelfReportedUnverified,
         }));
         ev.seq = Some(msg.seq);
         ev.sender_seat = msg.from_seat.clone();
@@ -2095,47 +2143,56 @@ impl CommsService {
             }
         };
         let room_kind = validate_room_id(&room_id)?;
-        let (recipients, latent_only, room_owner, experiment_id) = match room_kind {
-            RoomKind::Dm => {
-                let (a, b) = parse_dm_room_members(&room_id)?;
-                let rec = if from_caip10 == a {
-                    vec![b]
-                } else if from_caip10 == b {
-                    vec![a]
-                } else {
-                    return Err(CommsError::Forbidden(
-                        "sender is not a member of this dm room".into(),
-                    ));
-                };
-                (rec, false, None, None)
-            }
-            RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
-                let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
-                if room.closed {
-                    return Err(CommsError::BadRequest("room is closed".into()));
+        let (recipients, latent_only, room_owner, experiment_id, distinct_member_count) =
+            match room_kind {
+                RoomKind::Dm => {
+                    let (a, b) = parse_dm_room_members(&room_id)?;
+                    let rec = if from_caip10 == a {
+                        vec![b]
+                    } else if from_caip10 == b {
+                        vec![a]
+                    } else {
+                        return Err(CommsError::Forbidden(
+                            "sender is not a member of this dm room".into(),
+                        ));
+                    };
+                    (rec, false, None, None, 2usize)
                 }
-                if !room.policy.allows_modality(CommsModality::LatentPacket) {
-                    return Err(CommsError::Forbidden(
-                        "room policy forbids LatentPacket modality".into(),
-                    ));
+                RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
+                    let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
+                    if room.closed {
+                        return Err(CommsError::BadRequest("room is closed".into()));
+                    }
+                    if !room.policy.allows_modality(CommsModality::LatentPacket) {
+                        return Err(CommsError::Forbidden(
+                            "room policy forbids LatentPacket modality".into(),
+                        ));
+                    }
+                    if transport == LatentTransport::PeerDirect
+                        && !room.policy.allow_peer_direct_transport
+                    {
+                        return Err(CommsError::Forbidden(
+                            "room policy disables peer_direct transport".into(),
+                        ));
+                    }
+                    let is_latent_only = !room.policy.allows_modality(CommsModality::Text);
+                    let distinct_members = room
+                        .members
+                        .iter()
+                        .map(|m| m.wallet.as_str())
+                        .filter(|w| !w.is_empty())
+                        .collect::<BTreeSet<_>>()
+                        .len();
+                    let rec = resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?;
+                    (
+                        rec,
+                        is_latent_only,
+                        Some(room.owner_wallet),
+                        room.experiment_id.clone(),
+                        distinct_members,
+                    )
                 }
-                if transport == LatentTransport::PeerDirect
-                    && !room.policy.allow_peer_direct_transport
-                {
-                    return Err(CommsError::Forbidden(
-                        "room policy disables peer_direct transport".into(),
-                    ));
-                }
-                let is_latent_only = !room.policy.allows_modality(CommsModality::Text);
-                let rec = resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?;
-                (
-                    rec,
-                    is_latent_only,
-                    Some(room.owner_wallet),
-                    room.experiment_id.clone(),
-                )
-            }
-        };
+            };
 
         if recipients.is_empty() {
             return Err(CommsError::BadRequest(
@@ -2243,6 +2300,7 @@ impl CommsService {
             allow_private_lan,
             latent_only,
             experiment_id,
+            distinct_member_count,
         })
     }
 
@@ -2439,12 +2497,19 @@ impl CommsService {
         tier: SenderTier,
         room_id: &str,
         coop_quota_authorized: bool,
+        distinct_member_count: usize,
         bytes_delta: u64,
         now: DateTime<Utc>,
     ) -> Result<(), CommsError> {
-        let use_coop_bucket = tier == SenderTier::WalletVerified && coop_quota_authorized;
-        let (max_packets, max_bytes) =
-            latent_tier_limits_for_room(tier, use_coop_bucket.then_some(room_id));
+        let use_coop_bucket = tier == SenderTier::WalletVerified
+            && coop_quota_authorized
+            && distinct_member_count >= 2
+            && is_active_coop_room_id(room_id);
+        let (max_packets, max_bytes) = latent_tier_limits_for_room(
+            tier,
+            use_coop_bucket.then_some(room_id),
+            distinct_member_count,
+        );
         if max_packets == 0 {
             return Err(CommsError::Forbidden(
                 "wallet ownership verification required before sending latent packets".into(),
@@ -3341,6 +3406,7 @@ struct AuthorizedLatentTargets {
     allow_private_lan: bool,
     latent_only: bool,
     experiment_id: Option<String>,
+    distinct_member_count: usize,
 }
 
 enum BlobDownloadDeny {
@@ -5153,6 +5219,13 @@ mod tests {
             nev.tensor_codec_id.as_deref(),
             Some("platos-key/smollm2-qwen2.5-kv64-v1")
         );
+        let archived_provenance: LatentProvenance =
+            serde_json::from_value(nev.metadata["provenance"].clone())
+                .expect("archived neuralese event must stamp provenance");
+        assert_eq!(
+            archived_provenance,
+            LatentProvenance::SelfReportedUnverified
+        );
 
         let room_events: Vec<_> = batches
             .iter()
@@ -5410,15 +5483,19 @@ mod tests {
         let svc = CommsService::new_for_test(inbox, hub, storage);
 
         assert_eq!(
-            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:coop-bench")),
+            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:coop-bench"), 2),
             (ACTIVE_COOP_ROOM_DAILY_PACKETS, ACTIVE_COOP_ROOM_DAILY_BYTES)
         );
         assert_eq!(
-            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:exp-run1")),
+            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:exp-run1"), 2),
             (ACTIVE_COOP_ROOM_DAILY_PACKETS, ACTIVE_COOP_ROOM_DAILY_BYTES)
         );
         assert_eq!(
-            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:misc-room")),
+            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:coop-solo"), 1),
+            (5, 16 * 1024 * 1024)
+        );
+        assert_eq!(
+            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:misc-room"), 2),
             (5, 16 * 1024 * 1024)
         );
 
@@ -5517,6 +5594,459 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(dm_6, CommsError::QuotaExceeded(_)));
+    }
+
+    #[tokio::test]
+    async fn list_active_rooms_filters_unconsented_latent_rooms_and_preserves_valid_rooms() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let peer = sol_caip(91);
+        let trusted = sol_caip(92);
+        let attacker = sol_caip(93);
+
+        // Peer enables latent reception with RoomMembersOnly and allowlists only `trusted`.
+        svc.set_latent_capabilities(
+            &peer,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::GcsEphemeral],
+                allowed_peers: vec![trusted.clone()],
+                peer_direct_endpoint: None,
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Unsolicited latent room created by non-allowlisted attacker -> MUST be filtered out.
+        let spam_latent = svc
+            .create_swarm_room(
+                &attacker,
+                CreateRoomRequest {
+                    room_slug: Some("spam-latent-trap".into()),
+                    members: vec![RoomMember {
+                        wallet: peer.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![
+                        CommsModality::Text,
+                        CommsModality::LatentPacket,
+                    ]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 2. Unsolicited text-only swarm room created by non-consented attacker -> also filtered
+        // out (HIGH-22) so unilateral room spam cannot saturate a victim's 50-room listing window.
+        let spam_text_room = svc
+            .create_swarm_room(
+                &attacker,
+                CreateRoomRequest {
+                    room_slug: Some("plain-text-room".into()),
+                    members: vec![RoomMember {
+                        wallet: peer.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::Text]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 3. Latent room created by allowlisted `trusted` peer -> preserved.
+        let trusted_room = svc
+            .create_swarm_room(
+                &trusted,
+                CreateRoomRequest {
+                    room_slug: Some("trusted-latent-room".into()),
+                    members: vec![RoomMember {
+                        wallet: peer.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::LatentPacket]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 4. Latent room created by `peer` itself -> preserved.
+        let own_room = svc
+            .create_swarm_room(
+                &peer,
+                CreateRoomRequest {
+                    room_slug: Some("self-owned-latent".into()),
+                    members: vec![RoomMember {
+                        wallet: attacker.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::LatentPacket]),
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let listed_ids: Vec<String> = svc
+            .list_active_rooms_for_wallet(&peer)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.room_id)
+            .collect();
+        assert!(
+            !listed_ids.contains(&spam_latent.room_id),
+            "unconsented latent_packet room must be filtered out of list_active_rooms_for_wallet"
+        );
+        assert!(
+            !listed_ids.contains(&spam_text_room.room_id),
+            "unconsented swarm text room must not pollute victim member_wallets listing (HIGH-22)"
+        );
+        assert!(listed_ids.contains(&trusted_room.room_id));
+        assert!(listed_ids.contains(&own_room.room_id));
+
+        // Same consent filter holds under AllowlistOnly.
+        svc.set_latent_capabilities(
+            &peer,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::AllowlistOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::GcsEphemeral],
+                allowed_peers: vec![trusted.clone()],
+                peer_direct_endpoint: None,
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        let allowlist_ids: Vec<String> = svc
+            .list_active_rooms_for_wallet(&peer)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.room_id)
+            .collect();
+        assert!(!allowlist_ids.contains(&spam_latent.room_id));
+        assert!(!allowlist_ids.contains(&spam_text_room.room_id));
+        assert!(allowlist_ids.contains(&trusted_room.room_id));
+        assert!(allowlist_ids.contains(&own_room.room_id));
+    }
+
+    #[tokio::test]
+    async fn reserved_cohort_prefixes_are_rejected_for_regular_callers_and_allowed_for_public_and_admins(
+    ) {
+        let admin_pk = solana_sdk::pubkey::Pubkey::new_from_array([94; 32]).to_string();
+        let admin_caip = inbox::mailbox_address(&admin_pk).unwrap();
+        let regular_caip = sol_caip(95);
+        let peer_caip = sol_caip(96);
+
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage))
+            .with_playground_workers([&admin_pk]);
+
+        // Regular caller is blocked on every reserved internal prefix (case-insensitive).
+        for reserved in [
+            "internal_foo",
+            "INTERNAL_UPPER",
+            "verified_run_1",
+            "verifier_bar",
+            "benchmark_suite",
+            "official_eval",
+        ] {
+            let err = svc
+                .create_swarm_room(
+                    &regular_caip,
+                    CreateRoomRequest {
+                        room_slug: Some(format!("slug-{reserved}")),
+                        members: vec![RoomMember {
+                            wallet: peer_caip.clone(),
+                            seat_alias: None,
+                            role: MemberRole::Worker,
+                            team_id: None,
+                            muted: false,
+                        }],
+                        allowed_modalities: None,
+                        ttl_hours: Some(12),
+                        require_shared_codec_for_latent: Some(false),
+                        require_archived_transport: None,
+                        experiment_id: Some(reserved.to_string()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CommsError::Forbidden(_)),
+                "reserved cohort `{reserved}` must fail with Forbidden, got {err:?}"
+            );
+            assert_eq!(err.reason(), "reserved_cohort_prefix");
+        }
+
+        // Public/season/custom slugs succeed for regular callers (including via JSON `cohort_id` alias).
+        let parsed_req: CreateRoomRequest = serde_json::from_value(serde_json::json!({
+            "room_slug": "public-season-room",
+            "members": [{ "wallet": peer_caip, "role": "worker" }],
+            "cohort_id": "public_season_0"
+        }))
+        .expect("cohort_id JSON alias must deserialize");
+        let public_room = svc
+            .create_swarm_room(&regular_caip, parsed_req)
+            .await
+            .unwrap();
+        assert_eq!(
+            public_room.experiment_id.as_deref(),
+            Some("public_season_0")
+        );
+
+        let season_room = svc
+            .create_swarm_room(
+                &regular_caip,
+                CreateRoomRequest {
+                    room_slug: Some("season-slug-room".into()),
+                    members: vec![RoomMember {
+                        wallet: peer_caip.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: None,
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: Some("season-0".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(season_room.experiment_id.as_deref(), Some("season-0"));
+
+        // Allowlisted playground worker / admin wallet MAY use reserved prefixes.
+        let admin_room = svc
+            .create_swarm_room(
+                &admin_caip,
+                CreateRoomRequest {
+                    room_slug: Some("admin-verifier-room".into()),
+                    members: vec![RoomMember {
+                        wallet: peer_caip,
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: None,
+                    ttl_hours: Some(12),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: Some("verifier_bar".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_room.experiment_id.as_deref(), Some("verifier_bar"));
+    }
+
+    #[tokio::test]
+    async fn single_member_coop_room_stays_at_5_packets_while_two_member_coop_room_gets_50() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/test-solo-vs-duo/o"))
+            .and(query_param("uploadType", "resumable"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Location", format!("{}/upload/session", server.uri())),
+            )
+            .mount(&server)
+            .await;
+
+        let storage = Arc::new(GcsLatentBlobStorage::with_override(
+            reqwest::Client::new(),
+            "test-solo-vs-duo".into(),
+            server.uri(),
+            "tok".into(),
+        ));
+        let solo_wallet = sol_caip(97);
+        let duo_coord_pk = solana_sdk::pubkey::Pubkey::new_from_array([98; 32]).to_string();
+        let duo_coord = inbox::mailbox_address(&duo_coord_pk).unwrap();
+        let duo_worker = sol_caip(99);
+        let now = Utc::now();
+
+        let inbox = Arc::new(
+            Inbox::new_for_test()
+                .with_test_wallet_verified(&duo_coord)
+                .with_test_reputation(
+                    &duo_coord_pk,
+                    reputation_indexer::AgentReputation {
+                        wallet: duo_coord_pk.clone(),
+                        eigentrust_score: 0.15,
+                        rank: 2,
+                        rank_normalized: 0.9,
+                        is_anchor: false,
+                        settlements_received: 4,
+                        settlements_paid: 1,
+                        bug_bounties_received: 0,
+                        counterparty_count: 3,
+                        computed_at: now,
+                        newest_edge_settled_at: Some(now),
+                    },
+                ),
+        );
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, storage);
+
+        // 1. Single-member `swarm:coop-solo` stays locked at the standard 5-packet quota.
+        assert_eq!(
+            latent_tier_limits_for_room(SenderTier::WalletVerified, Some("swarm:coop-solo"), 1),
+            (5, 16 * 1024 * 1024)
+        );
+        for idx in 0..5u32 {
+            svc.check_and_increment_latent_quota(
+                &solo_wallet,
+                SenderTier::WalletVerified,
+                "swarm:coop-solo",
+                true,
+                1,
+                1024,
+                now,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("solo packet #{idx} should succeed: {e}"));
+        }
+        let solo_6 = svc
+            .check_and_increment_latent_quota(
+                &solo_wallet,
+                SenderTier::WalletVerified,
+                "swarm:coop-solo",
+                true,
+                1,
+                1024,
+                now,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(solo_6, CommsError::QuotaExceeded(_)));
+
+        // Reputable tier keeps full 500-packet quota regardless of room member count.
+        assert_eq!(
+            latent_tier_limits_for_room(SenderTier::Reputable, Some("swarm:coop-solo"), 1),
+            (500, 1024 * 1024 * 1024)
+        );
+
+        // 2. Two-member `swarm:coop-duo` owned by a Reputable coordinator receives full 50-packet quota.
+        for w in [&duo_coord, &duo_worker] {
+            svc.set_latent_capabilities(
+                w,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: LatentAcceptPolicy::AllowlistOnly,
+                    codecs: vec![platos_codec()],
+                    transports: vec![LatentTransport::GcsEphemeral],
+                    allowed_peers: vec![duo_coord.clone(), duo_worker.clone()],
+                    peer_direct_endpoint: None,
+                    max_packet_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let duo_room = svc
+            .create_swarm_room(
+                &duo_coord,
+                CreateRoomRequest {
+                    room_slug: Some("coop-duo".into()),
+                    members: vec![RoomMember {
+                        wallet: duo_worker.clone(),
+                        seat_alias: Some("worker_0".into()),
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: None,
+                    ttl_hours: Some(24),
+                    require_shared_codec_for_latent: Some(true),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(duo_room.room_id, "swarm:coop-duo");
+        assert_eq!(duo_room.members.len(), 2);
+
+        for idx in 0..ACTIVE_COOP_ROOM_DAILY_PACKETS {
+            svc.init_latent_upload(
+                &duo_worker,
+                SenderTier::WalletVerified,
+                InitLatentUploadRequest {
+                    room_id: Some(duo_room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("qwen2.5".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "d".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 1024,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("duo upload #{idx} should succeed: {e}"));
+        }
+        let duo_51 = svc
+            .init_latent_upload(
+                &duo_worker,
+                SenderTier::WalletVerified,
+                InitLatentUploadRequest {
+                    room_id: Some(duo_room.room_id),
+                    to_wallet: None,
+                    target_wallets: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("qwen2.5".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "d".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 1024,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(duo_51, CommsError::QuotaExceeded(_)));
     }
 
     #[tokio::test]

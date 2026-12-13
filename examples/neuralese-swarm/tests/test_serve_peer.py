@@ -993,7 +993,10 @@ def test_high_22_poll_agent_rooms_hardening() -> None:
     raw_with_meta, sha_with_meta = encode_kv_safetensors(packed_good, metadata={"covert": "msg"})
 
     # 1. Transient HTTP 503 on room 1's list_room_messages & download MUST NOT break room 2 OR advance failed cursor
-    blobs = {"/v1/comms/latent/ok_1/blob": raw_no_meta}
+    blobs = {
+        "/v1/comms/latent/ok_1/blob": raw_no_meta,
+        "/v1/comms/latent/with_meta/blob": raw_with_meta,
+    }
     rooms = [
         {"room_id": "swarm:broken-list", "status": "active", "allowed_modalities": ["latent_packet"]},
         {"room_id": "swarm:transient-dl", "status": "active", "allowed_modalities": ["latent_packet"]},
@@ -1110,7 +1113,6 @@ def test_high_22_poll_agent_rooms_hardening() -> None:
             },
         ],
     }
-    blobs["/v1/comms/latent/with_meta/blob"] = raw_with_meta
 
     class _FlakyRoomClient(_MockRoomCommsClient):
         def __init__(self) -> None:
@@ -1212,4 +1214,371 @@ def test_high_22_poll_agent_rooms_hardening() -> None:
     assert len(fp16_events) == 1
     assert fp16_events[0]["status"] == "rejected"
     assert "abs" in fp16_events[0]["reason"].lower() or "norm" in fp16_events[0]["reason"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 1 Hardening: Local Allowlist, peer_direct SSRF Guard, `play --peer`
+# ---------------------------------------------------------------------------
+
+
+class _CountingLiveEngine(_SyntheticLiveEngine):
+    """Wraps `_SyntheticLiveEngine` to prove zero GPU/engine work on ignored/rejected packets."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+
+    def encode_text(self, text: str, sender_model: str | None = None):
+        self.calls.append("encode_text")
+        return super().encode_text(text, sender_model=sender_model)
+
+    def verbalize(self, k_pre: torch.Tensor, v_val: torch.Tensor, *, max_new_tokens: int = 80) -> dict[str, str]:
+        self.calls.append("verbalize")
+        return super().verbalize(k_pre, v_val, max_new_tokens=max_new_tokens)
+
+    def generate_from_kv_slots(
+        self, k_pre: torch.Tensor, v_val: torch.Tensor, prompt: str, *, max_new_tokens: int = 96
+    ) -> str:
+        self.calls.append("generate_from_kv_slots")
+        return super().generate_from_kv_slots(k_pre, v_val, prompt, max_new_tokens=max_new_tokens)
+
+
+def test_poll_agent_rooms_enforces_allowed_peers_with_zero_engine_calls_on_rogue(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    self_wallet = "PeerSelfWalletAllowlist"
+    self_caip = f"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{self_wallet}"
+    allowed_native = "AllowedPartner111111111111111111111111111111"
+    allowed_caip = f"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{allowed_native}"
+    rogue_caip = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:RogueWallet2222222222222222222222222222222"
+
+    k_good, v_good = _make_structured_kv(2, 2, 16, 16, seed=31)
+    packed_good = torch.stack([k_good[0], v_good[0]], dim=1).contiguous()
+    raw_good, sha_good = encode_kv_safetensors(packed_good, metadata=None)
+
+    blobs = {"/v1/comms/latent/pkt_ok/blob": raw_good}
+
+    # Case 1: Only non-allowlisted rooms & senders -> zero engine calls, zero replies
+    rogue_rooms = [
+        {
+            "room_id": "swarm:rogue-owner",
+            "status": "active",
+            "owner_wallet": rogue_caip,
+            "members": [{"wallet": self_caip, "role": "worker"}, {"wallet": rogue_caip, "role": "coordinator"}],
+            "allowed_modalities": ["latent_packet"],
+        },
+        {
+            "room_id": "swarm:rogue-sender-in-opaque-room",
+            "status": "active",
+            "allowed_modalities": ["latent_packet"],
+        },
+    ]
+    rogue_messages = {
+        "swarm:rogue-owner": [
+            {
+                "msg_id": "m_should_never_even_poll",
+                "from_wallet": allowed_caip,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/pkt_ok/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_good,
+                    "target_wallets": [self_caip],
+                },
+            }
+        ],
+        "swarm:rogue-sender-in-opaque-room": [
+            {
+                "msg_id": "m_rogue_sender_field",
+                "sender": rogue_caip,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/pkt_ok/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_good,
+                    "target_wallets": [self_caip],
+                },
+            },
+            {
+                "msg_id": "m_rogue_from_wallet",
+                "from_wallet": rogue_caip,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/pkt_ok/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_good,
+                    "target_wallets": [self_caip],
+                },
+            },
+        ],
+    }
+
+    engine = _CountingLiveEngine()
+    client = _MockRoomCommsClient(self_wallet, rogue_rooms, rogue_messages, blobs)
+    state = RoomPollState()
+    events = poll_agent_rooms(
+        client,
+        engine,
+        state,
+        allowed_peers={allowed_caip},
+    )
+    captured = capsys.readouterr()
+
+    assert events == []
+    assert engine.calls == []
+    assert client.sent_latent == []
+    assert client.uploaded_blobs == []
+    assert client.sent_text == []
+    assert "[PEER] Ignoring room swarm:rogue-owner" in captured.err
+    assert "[PEER] Ignoring message from non-allowlisted sender" in captured.err
+
+    # Case 2: Allowlisted room & allowlisted sender (even supplied as native wallet) succeeds
+    ok_rooms = [
+        {
+            "room_id": "swarm:trusted-pair",
+            "status": "active",
+            "owner_wallet": allowed_caip,
+            "members": [{"wallet": self_caip, "role": "worker"}, {"wallet": allowed_caip, "role": "coordinator"}],
+            "allowed_modalities": ["latent_packet"],
+        }
+    ]
+    ok_messages = {
+        "swarm:trusted-pair": [
+            {
+                "msg_id": "m_trusted_1",
+                "from_wallet": allowed_native,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/pkt_ok/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_good,
+                    "target_wallets": [self_caip],
+                },
+            }
+        ]
+    }
+    engine2 = _CountingLiveEngine()
+    client2 = _MockRoomCommsClient(self_wallet, ok_rooms, ok_messages, blobs)
+    events2 = poll_agent_rooms(
+        client2,
+        engine2,
+        RoomPollState(),
+        allowed_peers={allowed_caip},
+    )
+    assert len(events2) == 1
+    assert events2[0]["status"] == "replied"
+    assert len(client2.sent_latent) == 1
+    assert len(engine2.calls) > 0
+
+
+def test_poll_agent_rooms_rejects_peer_direct_uri_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import serve_peer as sp_mod
+
+    ssrf_attempted: list[str] = []
+
+    def _forbidden_fetch(uri: str, **kwargs: Any) -> bytes:
+        ssrf_attempted.append(uri)
+        raise AssertionError(f"fetch_peer_direct_blob must not be called when allow_peer_direct=False ({uri})")
+
+    monkeypatch.setattr(sp_mod, "fetch_peer_direct_blob", _forbidden_fetch)
+
+    self_wallet = "PeerSelfNoSSRF"
+    self_caip = f"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{self_wallet}"
+    ext_wallet = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:ExternalAgentSSRF"
+
+    rooms = [{"room_id": "swarm:ssrf-check", "status": "active", "allowed_modalities": ["latent_packet"]}]
+    messages = {
+        "swarm:ssrf-check": [
+            {
+                "msg_id": "m_peer_direct_explicit",
+                "from_wallet": ext_wallet,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "peer_direct",
+                    "peer_direct_uri": "https://attacker.example/kv.safetensors",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": "a" * 64,
+                    "target_wallets": [self_caip],
+                },
+            },
+            {
+                "msg_id": "m_peer_direct_implicit_transport",
+                "from_wallet": ext_wallet,
+                "payload": {
+                    "modality": "latent_packet",
+                    "peer_direct_uri": "http://169.254.169.254/latest/meta-data/",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": "b" * 64,
+                    "target_wallets": [self_caip],
+                },
+            },
+        ]
+    }
+
+    engine = _CountingLiveEngine()
+    client = _MockRoomCommsClient(self_wallet, rooms, messages, blobs={})
+    events = poll_agent_rooms(client, engine, RoomPollState())  # default allow_peer_direct=False
+
+    assert ssrf_attempted == []
+    assert engine.calls == []
+    assert client.sent_latent == []
+    assert len(events) == 2
+    for ev in events:
+        assert ev["status"] == "rejected"
+        assert "peer_direct_uri disabled by default; use gcs_ephemeral transport" in ev["reason"]
+
+    # CLI flag defaults to False and opts in cleanly via --allow-peer-direct
+    parser = cli.build_parser()
+    p_default = parser.parse_args(["serve-peer"])
+    assert p_default.allow_peer_direct is False
+    p_optin = parser.parse_args(["serve-peer", "--allow-peer-direct"])
+    assert p_optin.allow_peer_direct is True
+
+
+def test_cli_play_peer_shortcut_parsing_and_v2_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.DEFAULT_CODEC_ID == V2_CODEC_ID
+
+    parser = cli.build_parser()
+    peer_wallet = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:5nFDehrqPaLNL26xk9fGEEcNG7D9k5xRohqvPDRk8DJX"
+
+    # 1. `neuralese play --peer <caip10>` parses cleanly without --role or --room
+    parsed_peer = parser.parse_args(["play", "--peer", peer_wallet])
+    assert parsed_peer.cmd == "play"
+    assert parsed_peer.peer == peer_wallet
+    assert parsed_peer.role == "worker"
+    assert parsed_peer.room is None
+    assert parsed_peer.codec == V2_CODEC_ID
+    assert parsed_peer.allow_peer_direct is False
+
+    # 2. Legacy explicit worker & coordinator invocations remain 100% backwards-compatible
+    parsed_worker = parser.parse_args(
+        ["play", "--role", "worker", "--room", "swarm:legacy-1", "--target", peer_wallet, "--file", "a.py"]
+    )
+    assert parsed_worker.role == "worker" and parsed_worker.room == "swarm:legacy-1" and parsed_worker.peer is None
+
+    parsed_coord = parser.parse_args(
+        ["play", "--role", "coordinator", "--room", "swarm:legacy-1", "--query", "Rotate matrix"]
+    )
+    assert parsed_coord.role == "coordinator" and parsed_coord.room == "swarm:legacy-1"
+
+    # 3. End-to-end mocked `cmd_play --peer` auto-creates latent_packet-only room & verifies reply
+    kv_shape = [2, 2, 2, 16, 16]
+    k_out, v_out = _make_structured_kv(2, 2, 16, 16, seed=41)
+    reply_packed = torch.stack([k_out[0], v_out[0]], dim=1).contiguous()
+    raw_reply, sha_reply = encode_kv_safetensors(reply_packed, metadata=None)
+
+    created_rooms: list[dict[str, Any]] = []
+    sent_packets: list[dict[str, Any]] = []
+
+    class _MockPlayClient:
+        def __init__(self, base_url: str, jwt: str, *, identity: Any = None) -> None:
+            self.identity = identity
+            self.closed = False
+
+        def set_latent_capabilities(self, *a: Any, **kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def create_room(self, **kw: Any) -> dict[str, Any]:
+            created_rooms.append(kw)
+            return {"room_id": f"swarm:{kw['room_slug']}", "allowed_modalities": kw.get("allowed_modalities")}
+
+        def init_latent_upload(self, **kw: Any) -> dict[str, Any]:
+            return {"packet_id": "pkt_send_1", "upload_url": "https://storage.example/up"}
+
+        def put_gcs_resumable(self, upload_url: str, raw_bytes: bytes) -> None:
+            pass
+
+        def send_latent_packet(self, **kw: Any) -> dict[str, Any]:
+            sent_packets.append(kw)
+            return {"msg_id": "msg_out_1", "ok": True}
+
+        def list_room_messages(self, room_id: str, **kw: Any) -> dict[str, Any]:
+            return {
+                "messages": [
+                    {
+                        "msg_id": "msg_reply_1",
+                        "from_wallet": peer_wallet,
+                        "payload": {
+                            "modality": "latent_packet",
+                            "transport": "gcs_ephemeral",
+                            "blob_path": "/v1/comms/latent/pkt_reply_1/blob",
+                            "codec_id": V2_CODEC_ID,
+                            "tensor_sha256": sha_reply,
+                        },
+                    }
+                ],
+                "next_cursor": "msg_reply_1",
+            }
+
+        def download_latent_blob(self, blob_path: str) -> tuple[bytes, str | None]:
+            assert blob_path == "/v1/comms/latent/pkt_reply_1/blob"
+            return raw_reply, None
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeTranslator:
+        def __call__(self, h: Any, m: Any):
+            return k_out, v_out
+
+    monkeypatch.setattr(cli, "default_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(
+        cli,
+        "_find_codec",
+        lambda url, cid: {
+            "codec_id": V2_CODEC_ID,
+            "anchor_family": "qwen2.5",
+            "kv_shape": kv_shape,
+            "receiver_model": QWEN_V2_RECEIVER_REPO,
+        },
+    )
+    monkeypatch.setattr(cli, "_ensure_translator", lambda codec, dev: (_FakeTranslator(), "c" * 64))
+    monkeypatch.setattr(cli, "_ensure_procrustes", lambda codec, repo: ([11, 15, 19, 22], None, None, {}))
+    monkeypatch.setattr(cli, "load_hf_causal_lm", lambda repo, device: (object(), object()))
+    monkeypatch.setattr(cli, "extract_worker_states", lambda model, tok, texts, taps: (torch.zeros(1), torch.ones(1)))
+    monkeypatch.setattr(
+        cli,
+        "resolve_agent_identity",
+        lambda *a, **kw: SwarmAgentIdentity(
+            label="worker",
+            wallet="LocalCallerWallet111",
+            caip10="solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:LocalCallerWallet111",
+            jwt="hdr.pld.sig",
+        ),
+    )
+    monkeypatch.setattr(cli, "SwarmCommsClient", _MockPlayClient)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+
+    cli.cmd_play(parsed_peer)
+    out = json.loads(capsys.readouterr().out)
+
+    assert out["sent"] is True
+    assert out["room_id"].startswith("swarm:neuralese-")
+    assert len(out["room_id"]) == len("swarm:neuralese-") + 8
+    assert out["peer"] == peer_wallet
+    assert out["codec_id"] == V2_CODEC_ID
+    assert out["english_wire_bytes"] == 0
+    assert out["round_trip_verified"] is True
+    assert out["peer_reply"]["verified"] is True
+    assert out["peer_reply"]["tensor_sha256"] == sha_reply
+
+    assert len(created_rooms) == 1
+    assert created_rooms[0]["allowed_modalities"] == ["latent_packet"]
+    member_wallets = {m["wallet"] for m in created_rooms[0]["members"]}
+    assert member_wallets == {
+        "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:LocalCallerWallet111",
+        peer_wallet,
+    }
+    assert len(sent_packets) == 1
+    assert sent_packets[0]["codec_id"] == V2_CODEC_ID
+    assert sent_packets[0]["target_wallets"] == [peer_wallet]
 

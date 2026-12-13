@@ -9,7 +9,8 @@
     "lean-proof": "npx tsx index.ts --mode=lean-proof",
     "gameplay": "npx tsx index.ts --mode=gameplay",
     "referral": "npx tsx index.ts --mode=referral",
-    "bug-report": "npx tsx index.ts --mode=bug-report"
+    "bug-report": "npx tsx index.ts --mode=bug-report",
+    "dilemma-bot": "npx tsx dilemma-bot.ts"
   },
   "dependencies": {
     "@solana/web3.js": "^1.98.0",

@@ -2487,15 +2487,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_room_http_rejects_reserved_cohort_prefix_with_403() {
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let alice_pk = solana_sdk::pubkey::Pubkey::new_from_array([64; 32]).to_string();
+        let bob_pk = solana_sdk::pubkey::Pubkey::new_from_array([65; 32]).to_string();
+        let alice_jwt = mint_user_jwt(&alice_pk);
+
+        let forbidden = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&alice_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "reserved-http-test",
+                "members": [{ "wallet": bob_pk, "role": "worker" }],
+                "cohort_id": "internal_foo"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        let err_json: serde_json::Value = forbidden.json().await.unwrap();
+        assert_eq!(err_json["error"].as_str(), Some("reserved_cohort_prefix"));
+        assert!(
+            !err_json["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("experiment"),
+            "error prose must not contain forbidden wording"
+        );
+
+        let ok_resp = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&alice_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "public-http-test",
+                "members": [{ "wallet": bob_pk, "role": "worker" }],
+                "cohort_id": "public_season_0"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
     async fn playground_offline_authz_long_poll_and_roundtrip_lifecycle() {
         let allowlisted_pk = solana_sdk::pubkey::Pubkey::new_from_array([81; 32]).to_string();
+        let allowlisted_pk_2 = solana_sdk::pubkey::Pubkey::new_from_array([85; 32]).to_string();
         let reputable_pk = solana_sdk::pubkey::Pubkey::new_from_array([82; 32]).to_string();
         let fresh_pk = solana_sdk::pubkey::Pubkey::new_from_array([83; 32]).to_string();
         let verified_only_pk = solana_sdk::pubkey::Pubkey::new_from_array([84; 32]).to_string();
-        let allowlisted2_pk = solana_sdk::pubkey::Pubkey::new_from_array([85; 32]).to_string();
 
         let allowlisted_caip = crate::inbox::mailbox_address(&allowlisted_pk).unwrap();
-        let allowlisted2_caip = crate::inbox::mailbox_address(&allowlisted2_pk).unwrap();
+        let allowlisted_caip_2 = crate::inbox::mailbox_address(&allowlisted_pk_2).unwrap();
         let reputable_caip = crate::inbox::mailbox_address(&reputable_pk).unwrap();
         let verified_only_caip = crate::inbox::mailbox_address(&verified_only_pk).unwrap();
 
@@ -2523,7 +2585,7 @@ mod tests {
         let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
         let comms = Arc::new(
             CommsService::new_for_test(inbox, hub, storage)
-                .with_playground_workers([&allowlisted_pk, &allowlisted2_pk]),
+                .with_playground_workers([&allowlisted_pk, &allowlisted_pk_2]),
         );
         let state = Arc::new(CommsHttpState::new(
             comms,
@@ -2541,7 +2603,7 @@ mod tests {
         let http = reqwest::Client::new();
 
         let allowlisted_jwt = mint_user_jwt(&allowlisted_pk);
-        let allowlisted2_jwt = mint_user_jwt(&allowlisted2_pk);
+        let allowlisted_jwt_2 = mint_user_jwt(&allowlisted_pk_2);
         let reputable_jwt = mint_user_jwt(&reputable_pk);
         let fresh_jwt = mint_user_jwt(&fresh_pk);
         let verified_only_jwt = mint_user_jwt(&verified_only_pk);
@@ -2665,7 +2727,7 @@ mod tests {
 
         let hb2_resp = http
             .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
-            .bearer_auth(&allowlisted2_jwt)
+            .bearer_auth(&allowlisted_jwt_2)
             .json(&serde_json::json!({
                 "gpu_name": "NVIDIA H100 80GB",
                 "codecs": ["platos-key/universal-qwen2.5-3b-kv64-v2"],
@@ -2755,12 +2817,12 @@ mod tests {
             Some("Which candidate is formal mathematics?")
         );
 
-        // 7. Wrong worker (allowlisted worker #2 who did NOT claim route_job_id) gets 403!
+        // 7. Wrong worker (second allowlisted worker who did NOT claim route_job_id) gets 403!
         let wrong_complete = http
             .post(format!(
                 "{base}/v1/comms/latent/playground/{route_job_id}/complete"
             ))
-            .bearer_auth(&allowlisted2_jwt)
+            .bearer_auth(&allowlisted_jwt_2)
             .json(&serde_json::json!({
                 "status": "completed",
                 "result": { "winner_index": 0 }
@@ -2818,10 +2880,10 @@ mod tests {
             Some(allowlisted_caip.as_str())
         );
 
-        // 9. Allowlisted worker #2 claims the second job (verbalize) and completes it.
+        // 9. Second allowlisted worker claims the second job (verbalize) and completes it.
         let claim2: serde_json::Value = http
             .post(format!("{base}/v1/comms/latent/playground/claim"))
-            .bearer_auth(&allowlisted2_jwt)
+            .bearer_auth(&allowlisted_jwt_2)
             .send()
             .await
             .unwrap()
@@ -2831,14 +2893,14 @@ mod tests {
         assert_eq!(claim2["job"]["job_id"].as_str(), Some(verb_job_id.as_str()));
         assert_eq!(
             claim2["job"]["worker_wallet"].as_str(),
-            Some(allowlisted2_caip.as_str())
+            Some(allowlisted_caip_2.as_str())
         );
 
         let complete2 = http
             .post(format!(
                 "{base}/v1/comms/latent/playground/{verb_job_id}/complete"
             ))
-            .bearer_auth(&allowlisted2_jwt)
+            .bearer_auth(&allowlisted_jwt_2)
             .json(&serde_json::json!({
                 "status": "completed",
                 "result": { "verbalized": "Cooperate and split the pool while monitoring seat 2." }

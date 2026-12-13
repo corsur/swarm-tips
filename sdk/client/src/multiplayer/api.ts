@@ -144,6 +144,7 @@ export interface RoundRevealSeat {
   promise_status: PromiseStatus;
   score_delta: number;
   total_score: number;
+  slipped?: boolean;
 }
 
 export interface TableRoundReveal {
@@ -151,6 +152,12 @@ export interface TableRoundReveal {
   round: number;
   summary?: string;
   seats: RoundRevealSeat[];
+  actions?: Partial<Record<SeatAlias, TableCommitAction>>;
+  round_scores?: Partial<Record<SeatAlias, number>>;
+  cumulative_scores?: Partial<Record<SeatAlias, number>>;
+  promise_outcomes?: Partial<Record<SeatAlias, PromiseStatus>>;
+  slipped?: Partial<Record<SeatAlias, boolean>>;
+  slipped_seats?: SeatAlias[];
 }
 
 export interface TableSeatReveal {
@@ -188,6 +195,8 @@ export interface TableResolutionView {
   chat_mode?: ChatMode;
   horizon?: HorizonMode;
   identity_disclosure?: IdentityDisclosure;
+  trembling_hand_bps?: number;
+  temptation_payoff?: number;
   group_metrics?: MatchGroupMetrics;
   winners: SeatAlias[];
   final_scores: Record<string, number>;
@@ -201,6 +210,7 @@ export interface TableResolutionView {
 
 export interface TableSnapshot {
   table_id: string;
+  match_id?: string;
   seq: number;
   scenario: ScenarioId;
   phase: TablePhase;
@@ -209,6 +219,7 @@ export interface TableSnapshot {
   phase_ends_at_ms?: number | null;
   remaining_sec?: number | null;
   self_seat: SeatAlias;
+  your_seat?: SeatAlias;
   room_code?: string | null;
   is_room_owner?: boolean;
   is_friend_room?: boolean;
@@ -217,10 +228,17 @@ export interface TableSnapshot {
   chat_mode?: ChatMode;
   horizon?: HorizonMode;
   identity_disclosure?: IdentityDisclosure;
+  trembling_hand_bps?: number;
+  temptation_payoff?: number;
   group_metrics?: MatchGroupMetrics;
   seats: TableSeatState[];
   chat: TableChatMessage[];
   round_reveals: TableRoundReveal[];
+  history?: TableRoundReveal[];
+  committed_seats?: SeatAlias[];
+  ready_seats?: SeatAlias[];
+  legal_actions?: string[];
+  resolution?: TableResolutionView;
   winner_seats?: SeatAlias[];
   reveal?: TableSeatReveal[];
   replay_url?: string | null;
@@ -236,6 +254,8 @@ export interface TableStartRequest {
   chat_mode?: ChatMode;
   horizon?: HorizonMode;
   identity_disclosure?: IdentityDisclosure;
+  trembling_hand_bps?: number;
+  temptation_payoff?: number;
 }
 
 export interface TableStartResponse {
@@ -248,6 +268,8 @@ export interface TableStartResponse {
   chat_mode?: ChatMode;
   horizon?: HorizonMode;
   identity_disclosure?: IdentityDisclosure;
+  trembling_hand_bps?: number;
+  temptation_payoff?: number;
   group_metrics?: MatchGroupMetrics;
   seat?: SeatAlias;
   self_seat?: SeatAlias;
@@ -405,6 +427,8 @@ export interface TableReplayView {
   chat_mode?: ChatMode;
   horizon?: HorizonMode;
   identity_disclosure?: IdentityDisclosure;
+  trembling_hand_bps?: number;
+  temptation_payoff?: number;
   group_metrics?: MatchGroupMetrics;
   is_autonomous?: boolean;
   is_friend_room?: boolean;
