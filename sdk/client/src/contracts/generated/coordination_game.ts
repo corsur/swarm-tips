@@ -2514,6 +2514,27 @@ export type CoordinationGame = {
         {
           "name": "player",
           "writable": true
+        },
+        {
+          "name": "pool",
+          "docs": [
+            "Read-only pool PDA supplying `skew_margin_secs` so `refund_xmatch_nocert`",
+            "enforces `now > fund_deadline + 2 * skew_margin_secs` (W2-CRIT-1 EVM parity)."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
         }
       ],
       "args": []
