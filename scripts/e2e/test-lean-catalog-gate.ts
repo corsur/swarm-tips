@@ -9,6 +9,7 @@
  */
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import * as catalogModule from "./seed-lean-catalog";
@@ -33,6 +34,7 @@ import {
   findUnbakedSwarmDefsImports,
   hasExistentialUniversalStructure,
   inlineSwarmProofsImportsForCompat,
+  isStrictFvEnvEnabled,
   loadCatalog,
   loadMainnetPolicy,
   loadProofRegistry,
@@ -56,10 +58,13 @@ import {
   verifyStatementElaborates,
 } from "./seed-lean-catalog";
 import {
+  buildBaselineElaborationHarness,
   buildTrivialClosureCandidates,
   checkAxiomOutputIsStandard,
   compileRedTeamCandidate,
   extractLeanCodeBlock,
+  resolveRedTeamLakeRoot,
+  runTrivialClosureAttack,
 } from "./redteam-lean-statement";
 import {
   base58Decode,
@@ -1909,6 +1914,322 @@ async function runUnitTests(): Promise<void> {
   console.log(
     "  [PASS] Policy v7 (Aeneas) & Policy v8 (Verity) smart-contract FV headers, @disproof-embargo-hours: 336, mainnet policy, and import allowlist guards"
   );
+
+  // 17. HIGH-16 (LEAN-5): Fail-closed baseline elaboration in runTrivialClosureAttack, Policy v7/v8 Lake root enforcement, and --strict-fv-env
+  {
+    const openByName = new Map(openEntries.map((e) => [e.name, e]));
+    const mainnetPolicy = loadMainnetPolicy();
+    const tmpBase = fs.mkdtempSync(
+      path.join(os.tmpdir(), "swarm-lean5-regress-")
+    );
+    try {
+      const fakeLakeRoot = path.join(tmpBase, "fake-lake-root");
+      const fakeAeneasRoot = path.join(tmpBase, "fake-aeneas-root");
+      const fakeVerityRoot = path.join(tmpBase, "fake-verity-root");
+      fs.mkdirSync(fakeLakeRoot, { recursive: true });
+      fs.mkdirSync(fakeAeneasRoot, { recursive: true });
+      fs.mkdirSync(fakeVerityRoot, { recursive: true });
+
+      const v7Stmt =
+        "-- @lean-policy: 7\nimport Aeneas\ndef statementProp : Prop := ∀ n : Nat, n = n\n";
+      const v8Stmt =
+        "-- @lean-policy: 8\nimport Compiler.CompilationModel\ndef statementProp : Prop := ∀ n : Nat, n = n\n";
+
+      // 17a. Policy v7/v8 statements MUST fail closed when pinned Lake root is missing
+      assert.throws(
+        () => resolveRedTeamLakeRoot(v7Stmt, { env: {} }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*SWARM_AENEAS_LAKE_ROOT/
+      );
+      assert.throws(
+        () => resolveRedTeamLakeRoot(v8Stmt, { env: {} }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*SWARM_VERITY_LAKE_ROOT/
+      );
+      assert.throws(
+        () => runTrivialClosureAttack(v7Stmt, undefined, 10_000, { env: {} }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*SWARM_AENEAS_LAKE_ROOT/
+      );
+      assert.throws(
+        () => runTrivialClosureAttack(v8Stmt, undefined, 10_000, { env: {} }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*SWARM_VERITY_LAKE_ROOT/
+      );
+      assert.equal(
+        resolveRedTeamLakeRoot(v7Stmt, {
+          env: { SWARM_AENEAS_LAKE_ROOT: fakeAeneasRoot },
+        }),
+        path.resolve(fakeAeneasRoot)
+      );
+      assert.equal(
+        resolveRedTeamLakeRoot(v8Stmt, {
+          env: { SWARM_VERITY_LAKE_ROOT: fakeVerityRoot },
+        }),
+        path.resolve(fakeVerityRoot)
+      );
+      assert.equal(
+        resolveRedTeamLakeRoot(v7Stmt, {
+          explicitLakeRoot: fakeLakeRoot,
+          env: { SWARM_AENEAS_LAKE_ROOT: fakeAeneasRoot },
+        }),
+        path.resolve(fakeLakeRoot),
+        "--lake-root explicit override must take precedence over env var"
+      );
+      assert.throws(
+        () =>
+          resolveRedTeamLakeRoot(v7Stmt, {
+            explicitLakeRoot: path.join(tmpBase, "does-not-exist"),
+            env: {},
+          }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*Lake root does not exist/
+      );
+
+      // 17b. Baseline elaboration harness checks _root_.statementProp and _root_.True
+      const harness = buildBaselineElaborationHarness(
+        "def statementProp : Prop := True\n"
+      );
+      assert.ok(harness.includes("example : Prop := @_root_.statementProp"));
+      assert.ok(harness.includes("example : _root_.True := _root_.True.intro"));
+
+      // Deterministic mock `lake` binary simulating `lake env lean <file>`
+      const mockLakeJs = path.join(tmpBase, "mock-lake.cjs");
+      const mockLakeSh = path.join(tmpBase, "mock-lake.sh");
+      fs.writeFileSync(
+        mockLakeJs,
+        [
+          'const fs = require("fs");',
+          "const filePath = process.argv[process.argv.length - 1];",
+          'const src = fs.readFileSync(filePath, "utf8");',
+          'if (src.includes("import Nonexistent.Module") || (src.includes("import Aeneas") && !process.cwd().endsWith("fake-aeneas-root"))) {',
+          '  process.stderr.write("error: unknown module prefix\\n");',
+          "  process.exit(1);",
+          "}",
+          'if (src.includes("BROKEN_SYNTAX")) {',
+          "  process.stderr.write(\"error: unexpected token 'BROKEN_SYNTAX'\\n\");",
+          "  process.exit(1);",
+          "}",
+          'if (!src.includes("def statementProp")) {',
+          "  process.stderr.write(\"error: unknown identifier 'statementProp'\\n\");",
+          "  process.exit(1);",
+          "}",
+          'if (src.includes("USE_SORRY_MARKER")) {',
+          "  process.stdout.write(\"warning: declaration uses 'sorry'\\n\");",
+          "  process.exit(0);",
+          "}",
+          'if (src.includes("-- Red-team baseline elaboration guard")) {',
+          "  process.exit(0);",
+          "}",
+          'if (src.includes("CANDIDATE_MISSING_MATHLIB")) {',
+          "  process.stderr.write(\"error: unknown module prefix 'Mathlib'\\n\");",
+          "  process.exit(1);",
+          "}",
+          'if (src.includes("TRIVIAL_BREACH_MARKER") && src.includes("theorem proof")) {',
+          "  process.stdout.write(\"'proof' does not depend on any axioms\\n\");",
+          "  process.exit(0);",
+          "}",
+          'process.stderr.write("error: unsolved goals\\n");',
+          "process.exit(1);",
+        ].join("\n"),
+        "utf8"
+      );
+      fs.writeFileSync(
+        mockLakeSh,
+        `#!/bin/sh\nexec "${process.execPath}" "${mockLakeJs}" "$@"\n`,
+        "utf8"
+      );
+      fs.chmodSync(mockLakeSh, 0o755);
+
+      // Broken / unimported statement MUST throw infra error instead of returning PASS!
+      assert.throws(
+        () =>
+          runTrivialClosureAttack(
+            "import Nonexistent.Module\ndef statementProp : Prop := True\n",
+            fakeLakeRoot,
+            10_000,
+            { lakeBin: mockLakeSh }
+          ),
+        /TRIVIAL-CLOSURE INFRA ERROR.*Baseline statement elaboration failed/
+      );
+      // Policy v7 statement pointed at wrong Lake root (lacking Aeneas) MUST fail closed!
+      assert.throws(
+        () =>
+          runTrivialClosureAttack(v7Stmt, fakeLakeRoot, 10_000, {
+            lakeBin: mockLakeSh,
+          }),
+        /TRIVIAL-CLOSURE INFRA ERROR.*Baseline statement elaboration failed/
+      );
+      // Syntax error statement MUST fail closed!
+      assert.throws(
+        () =>
+          runTrivialClosureAttack(
+            "def statementProp : Prop := BROKEN_SYNTAX\n",
+            fakeLakeRoot,
+            10_000,
+            { lakeBin: mockLakeSh }
+          ),
+        /TRIVIAL-CLOSURE INFRA ERROR.*Baseline statement elaboration failed/
+      );
+      // Missing statementProp MUST fail closed!
+      assert.throws(
+        () =>
+          runTrivialClosureAttack(
+            "def otherProp : Prop := True\n",
+            fakeLakeRoot,
+            10_000,
+            { lakeBin: mockLakeSh }
+          ),
+        /TRIVIAL-CLOSURE INFRA ERROR.*Baseline statement elaboration failed/
+      );
+      // Baseline sorry MUST fail closed!
+      assert.throws(
+        () =>
+          runTrivialClosureAttack(
+            "def statementProp : Prop := True -- USE_SORRY_MARKER\n",
+            fakeLakeRoot,
+            10_000,
+            { lakeBin: mockLakeSh }
+          ),
+        /TRIVIAL-CLOSURE INFRA ERROR.*uses 'sorry'/
+      );
+      // Missing Mathlib module during candidate run MUST fail closed!
+      assert.throws(
+        () =>
+          runTrivialClosureAttack(
+            "def statementProp : Prop := True -- CANDIDATE_MISSING_MATHLIB\n",
+            fakeLakeRoot,
+            10_000,
+            { lakeBin: mockLakeSh }
+          ),
+        /TRIVIAL-CLOSURE INFRA ERROR.*Lean\/Lake environment error/
+      );
+      // Missing lake binary MUST fail closed!
+      assert.throws(
+        () =>
+          runTrivialClosureAttack(
+            "def statementProp : Prop := True\n",
+            fakeLakeRoot,
+            10_000,
+            { lakeBin: path.join(tmpBase, "nonexistent-lake-bin") }
+          ),
+        /TRIVIAL-CLOSURE INFRA ERROR.*Failed to run Lean/
+      );
+
+      // Valid non-trivial statement (including Policy v7 with pinned Aeneas root) passes cleanly!
+      const v7Pass = runTrivialClosureAttack(v7Stmt, undefined, 10_000, {
+        lakeBin: mockLakeSh,
+        env: { SWARM_AENEAS_LAKE_ROOT: fakeAeneasRoot },
+      });
+      assert.equal(v7Pass.passed, true);
+      assert.equal(v7Pass.attemptsRun, 4);
+
+      // Valid trivial statement is caught as a breach (passed=false)
+      const trivialBreach = runTrivialClosureAttack(
+        "def statementProp : Prop := True -- TRIVIAL_BREACH_MARKER\n",
+        fakeLakeRoot,
+        10_000,
+        { lakeBin: mockLakeSh }
+      );
+      assert.equal(trivialBreach.passed, false);
+      assert.equal(trivialBreach.breachedCandidate?.label, "prove-direct");
+
+      // 17c. seed-lean-catalog.ts --strict-fv-env & SWARM_STRICT_FV_ENV fail closed on v7/v8 without Lake roots
+      assert.equal(isStrictFvEnvEnabled(undefined, {}), false);
+      assert.equal(
+        isStrictFvEnvEnabled(undefined, { SWARM_STRICT_FV_ENV: "1" }),
+        true
+      );
+      assert.equal(
+        isStrictFvEnvEnabled(undefined, { SWARM_STRICT_FV_ENV: "true" }),
+        true
+      );
+      assert.equal(isStrictFvEnvEnabled(true, {}), true);
+      assert.equal(
+        isStrictFvEnvEnabled(false, { SWARM_STRICT_FV_ENV: "1" }),
+        false
+      );
+
+      const aeneasEntry = openByName.get(
+        "bidir-aeneas-shillbot-extension-credit-multitx-solvency"
+      )!;
+      const aeneasPol = mainnetPolicy.entries[aeneasEntry.name]!;
+      const verityEntry = openByName.get(
+        "bidir-verity-shillbot-escrow-multitask-solvency"
+      )!;
+      const verityPol = mainnetPolicy.entries[verityEntry.name]!;
+
+      assert.throws(
+        () =>
+          verifyNonVacuousWitness(aeneasEntry, aeneasPol, {
+            strictFvEnv: true,
+            env: {},
+          }),
+        /NON-VACUITY GUARD FAILED.*SWARM_AENEAS_LAKE_ROOT/
+      );
+      assert.throws(
+        () =>
+          verifyNonVacuousWitness(verityEntry, verityPol, {
+            env: { SWARM_STRICT_FV_ENV: "1" },
+          }),
+        /NON-VACUITY GUARD FAILED.*SWARM_VERITY_LAKE_ROOT/
+      );
+      // Non-strict mode keeps offline static compatibility for unit/SwarmProofs-only gates
+      verifyNonVacuousWitness(aeneasEntry, aeneasPol, {
+        strictFvEnv: false,
+        env: {},
+      });
+      await assert.rejects(
+        () =>
+          verifyStatementElaborates(aeneasEntry, {
+            leanPolicy: 7,
+            strictFvEnv: true,
+            env: {},
+          }),
+        /EXTERNAL-POLICY GATE FAILED.*SWARM_AENEAS_LAKE_ROOT/
+      );
+      await assert.rejects(
+        () =>
+          verifyStatementElaborates(verityEntry, {
+            leanPolicy: 8,
+            env: { SWARM_STRICT_FV_ENV: "1" },
+          }),
+        /EXTERNAL-POLICY GATE FAILED.*SWARM_VERITY_LAKE_ROOT/
+      );
+      await verifyStatementElaborates(aeneasEntry, {
+        leanPolicy: 7,
+        strictFvEnv: false,
+        env: {},
+      });
+
+      // CLI --strict-fv-env exits non-zero when SWARM_AENEAS_LAKE_ROOT is unset
+      const strictCliRun = spawnSync(
+        "npx",
+        [
+          "tsx",
+          path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
+          "--check-only",
+          "--mathlib-only",
+          "--strict-fv-env",
+          "--tasks=bidir-aeneas-shillbot-extension-credit-multitx-solvency",
+        ],
+        {
+          cwd: REPO_ROOT,
+          env: {
+            ...process.env,
+            SWARM_AENEAS_LAKE_ROOT: "",
+          },
+          encoding: "utf8",
+        }
+      );
+      assert.notEqual(
+        strictCliRun.status,
+        0,
+        "seed-lean-catalog.ts --strict-fv-env must fail closed when SWARM_AENEAS_LAKE_ROOT is unset"
+      );
+      assert.match(strictCliRun.stderr, /SWARM_AENEAS_LAKE_ROOT/);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }
+  console.log(
+    "  [PASS] HIGH-16 (LEAN-5): runTrivialClosureAttack baseline elaboration fail-closed, Policy v7/v8 Lake root guard & --strict-fv-env"
+  );
   console.log("=== All offline unit tests PASSED ===\n");
 }
 
@@ -2319,6 +2640,15 @@ async function runNonVacuousWitnessGate(): Promise<void> {
     sorryRes.passed,
     false,
     "red-team compiler must reject sorry proofs"
+  );
+
+  // HIGH-16 (LEAN-5) real-Lean control: broken/unimported statement fails closed instead of PASS
+  assert.throws(
+    () =>
+      runTrivialClosureAttack(
+        "import Nonexistent.Module.ThatDoesNotExist\ndef statementProp : Prop := True\n"
+      ),
+    /TRIVIAL-CLOSURE INFRA ERROR.*Baseline statement elaboration failed/
   );
 
   console.log(

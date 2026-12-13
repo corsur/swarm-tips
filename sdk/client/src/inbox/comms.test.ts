@@ -633,4 +633,113 @@ describe("SwarmCommsClient & safetensors integrity", () => {
       result: { best_index: 0, scores: [0.91, 0.24] },
     });
   });
+
+  it("MED-18 / SDK-3: hardens safetensors header depth, kv descriptor allowlist, UTF-8 metadata byte cap, padding cap, and allowMetadata=false", () => {
+    function wrapHeader(headerStr: string, tensorBytesLen = 128): Uint8Array {
+      const headerBytes = new TextEncoder().encode(headerStr);
+      const out = new Uint8Array(8 + headerBytes.byteLength + tensorBytesLen);
+      new DataView(out.buffer).setUint32(0, headerBytes.byteLength, true);
+      out.set(headerBytes, 8);
+      return out;
+    }
+
+    // 1. 25,000 nested '[' MUST throw InboxApiError (NOT RangeError stack overflow)
+    const deepBlob = wrapHeader("[".repeat(25_000) + "]".repeat(25_000), 64);
+    try {
+      validateSafetensorsBytes(deepBlob);
+      expect.unreachable("expected InboxApiError on deep nesting");
+    } catch (err) {
+      expect(err).toBeInstanceOf(InboxApiError);
+      expect((err as Error).message).toMatch(/nesting depth/i);
+    }
+
+    // 2. Unknown field inside 'kv' descriptor MUST be rejected
+    const extraKvBlob = wrapHeader(
+      '{"kv":{"dtype":"BF16","shape":[1,2,2,4,4],"data_offsets":[0,128],"covert":"leak"}}',
+    );
+    expect(() => validateSafetensorsBytes(extraKvBlob)).toThrow(InboxApiError);
+    expect(() => validateSafetensorsBytes(extraKvBlob)).toThrow(/forbidden extra field/i);
+
+    // 3. Multi-byte UTF-8 __metadata__ > 256 UTF-8 bytes (even when JS UTF-16 .length < 256) MUST be rejected
+    const utf8HeavyVal = "\u{1F600}".repeat(70); // 140 UTF-16 code units, 280 UTF-8 bytes
+    expect(JSON.stringify({ k: utf8HeavyVal }).length).toBeLessThan(256);
+    expect(new TextEncoder().encode(JSON.stringify({ k: utf8HeavyVal })).byteLength).toBeGreaterThan(256);
+    const metaOverflowBlob = wrapHeader(
+      JSON.stringify({
+        __metadata__: { k: utf8HeavyVal },
+        kv: { dtype: "BF16", shape: [1, 2, 2, 4, 4], data_offsets: [0, 128] },
+      }),
+    );
+    expect(() => validateSafetensorsBytes(metaOverflowBlob)).toThrow(/__metadata__.*exceeds 256/i);
+
+    // 4. Internal whitespace padding > 64 B MUST be rejected
+    const padded65 = wrapHeader(
+      `{"kv":{"dtype":"BF16","shape":[1,2,2,4,4],"data_offsets":[0,128]${" ".repeat(65)}}}`,
+    );
+    expect(() => validateSafetensorsBytes(padded65)).toThrow(/padding/i);
+
+    // 5. allowMetadata: false forbids __metadata__ AND enforces strict <= 8 B padding cap
+    const withMeta = wrapHeader(
+      '{"__metadata__":{"a":"b"},"kv":{"dtype":"BF16","shape":[1,2,2,4,4],"data_offsets":[0,128]}}',
+    );
+    expect(validateSafetensorsBytes(withMeta).tensors.kv.dtype).toBe("BF16");
+    expect(() => validateSafetensorsBytes(withMeta, undefined, { allowMetadata: false })).toThrow(
+      /__metadata__ is forbidden/i,
+    );
+
+    const padded7 = wrapHeader(
+      `{"kv":{"dtype":"BF16","shape":[1,2,2,4,4],"data_offsets":[0,128]}}${" ".repeat(7)}`,
+    );
+    expect(
+      validateSafetensorsBytes(padded7, undefined, { allowMetadata: false }).tensors.kv.dtype,
+    ).toBe("BF16");
+
+    const padded9 = wrapHeader(
+      `{"kv":{"dtype":"BF16","shape":[1,2,2,4,4],"data_offsets":[0,128]}}${" ".repeat(9)}`,
+    );
+    expect(() => validateSafetensorsBytes(padded9, undefined, { allowMetadata: false })).toThrow(
+      /padding/i,
+    );
+  });
+
+  it("SwarmCommsClient does not retry 401 when getToken returns the same static token", async () => {
+    const staticFetch = vi.fn(async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }));
+    const staticOnUnauth = vi.fn();
+    const staticClient = new SwarmCommsClient({
+      baseUrl: "https://mcp.test",
+      fetchFn: staticFetch as unknown as typeof fetch,
+      getToken: () => "same-static-token",
+      onUnauthorized: staticOnUnauth,
+    });
+    await expect(staticClient.listRooms()).rejects.toBeInstanceOf(InboxApiError);
+    expect(staticOnUnauth).toHaveBeenCalledTimes(1);
+    expect(staticFetch).toHaveBeenCalledTimes(1);
+
+    let callNum = 0;
+    const rotatingFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      callNum += 1;
+      const auth = (init?.headers as Record<string, string>)?.Authorization;
+      if (callNum === 1 && auth === "Bearer stale-token") {
+        return new Response(JSON.stringify({ error: "expired" }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ rooms: [], count: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    let tok = "stale-token";
+    const rotatingOnUnauth = vi.fn(() => {
+      tok = "fresh-token";
+    });
+    const rotatingClient = new SwarmCommsClient({
+      baseUrl: "https://mcp.test",
+      fetchFn: rotatingFetch as unknown as typeof fetch,
+      getToken: () => tok,
+      onUnauthorized: rotatingOnUnauth,
+    });
+    const res = await rotatingClient.listRooms();
+    expect(res.count).toBe(0);
+    expect(rotatingOnUnauth).toHaveBeenCalledTimes(1);
+    expect(rotatingFetch).toHaveBeenCalledTimes(2);
+  });
 });

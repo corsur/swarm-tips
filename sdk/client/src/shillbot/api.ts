@@ -12,6 +12,12 @@ import {
   type TransactionIntent,
 } from "./types.js";
 
+export {
+  SwarmClientError,
+  type SwarmClientErrorCode,
+  type SwarmClientErrorOptions,
+} from "../errors.js";
+
 export type {
   Action,
   ExpireTaskState,
@@ -77,6 +83,11 @@ export interface LeanEnvironmentInfo {
   mathlib_rev?: string | null;
   zeta23_rev?: string | null;
   swarm_proofs_rev?: string | null;
+  aeneas_rev?: string | null;
+  charon_rev?: string | null;
+  verity_rev?: string | null;
+  solc_version?: string | null;
+  kernel_checkers?: string[] | null;
   environment_id?: string | null;
   import_allowlist: string[];
   allows_disproof: boolean;
@@ -1219,6 +1230,7 @@ export class ShillbotApiClient {
         baseUrl: mcpBaseUrl,
         fetch: this.http.fetchImpl,
         getToken: this.http.getToken,
+        onUnauthorized: this.http.onUnauthorized,
       });
       return mcpHttp.post<BuildVerifyResponse>("/internal/build-verify-tx", payload);
     };

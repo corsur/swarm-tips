@@ -105,8 +105,10 @@ jobs:
     with:
       contract: ${{ github.event.inputs.contract }}
       network: ${{ github.event.inputs.network }}
-    # Inherit so `EVM_MAINNET_DEPLOYER` and `EVM_MAINNET_RPC_URL` work whether
-    # configured inside the `mainnet` GitHub Environment or at repo scope.
-    # `_deploy-evm.yml` strictly isolates deploy-mainnet to `environment: mainnet`
+    # Strict key isolation: pass ONLY the exact mainnet secrets `_deploy-evm.yml`
+    # consumes instead of `secrets: inherit` (which would expose unrelated repo
+    # secrets). `_deploy-evm.yml` isolates `deploy-mainnet` to `environment: mainnet`
     # and never falls back to `EVM_TESTNET_DEPLOYER`.
-    secrets: inherit
+    secrets:
+      EVM_MAINNET_DEPLOYER: ${{ secrets.EVM_MAINNET_DEPLOYER }}
+      EVM_MAINNET_RPC_URL: ${{ secrets.EVM_MAINNET_RPC_URL }}

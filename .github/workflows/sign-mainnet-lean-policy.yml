@@ -23,12 +23,16 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   sign-policy-attestation:
     name: Verify Guardrails & Mint Signed Mainnet Policy Attestation
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: mainnet
+    permissions:
+      contents: write
     steps:
       - name: Enforce refs/heads/main & validate inputs
         env:
@@ -54,6 +58,49 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+
+      - name: Enforce Policy v7/v8 pinned Lake workspace requirement
+        env:
+          SLUG: ${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          STMT_FILE="tests/fixtures/lean/catalog/open/${SLUG}.lean"
+          if [ ! -f "${STMT_FILE}" ]; then
+            echo "::error::Catalog statement file not found: ${STMT_FILE}"
+            exit 1
+          fi
+          HEADER_POLICY="$(awk '
+            /^[[:space:]]*$/ { next }
+            /^[[:space:]]*--/ {
+              line = $0
+              sub(/^[[:space:]]*--[[:space:]]*/, "", line)
+              if (line ~ /^@lean-policy:/) {
+                sub(/^@lean-policy:[[:space:]]*/, "", line)
+                sub(/[[:space:]]*$/, "", line)
+                print line
+                exit
+              }
+              next
+            }
+            { exit }
+          ' "${STMT_FILE}")"
+          MANIFEST_POLICY="$(jq -r --arg s "${SLUG}" '.entries[$s].lean_policy // ""' tests/fixtures/lean/catalog/mainnet-policy.json)"
+          if [ -n "${HEADER_POLICY}" ] && [ -n "${MANIFEST_POLICY}" ] && [ "${HEADER_POLICY}" != "${MANIFEST_POLICY}" ]; then
+            echo "::error::Policy version mismatch for '${SLUG}': statement header declares @lean-policy: ${HEADER_POLICY}, mainnet-policy.json declares lean_policy=${MANIFEST_POLICY}."
+            exit 1
+          fi
+          EFFECTIVE_POLICY="${HEADER_POLICY:-${MANIFEST_POLICY}}"
+          if [ "${EFFECTIVE_POLICY}" = "7" ]; then
+            if [ -z "${SWARM_AENEAS_LAKE_ROOT:-}" ] || [ ! -d "${SWARM_AENEAS_LAKE_ROOT}/.lake" ]; then
+              echo "::error::Target slug '${SLUG}' requires Policy v7 (Aeneas), but no built pinned Aeneas Lake workspace is available (SWARM_AENEAS_LAKE_ROOT is unset or lacks .lake/). Refusing to run Policy v7 verification against proofs/SwarmProofs or static-only checks."
+              exit 1
+            fi
+          elif [ "${EFFECTIVE_POLICY}" = "8" ]; then
+            if [ -z "${SWARM_VERITY_LAKE_ROOT:-}" ] || [ ! -d "${SWARM_VERITY_LAKE_ROOT}/.lake" ]; then
+              echo "::error::Target slug '${SLUG}' requires Policy v8 (Verity), but no built pinned Verity Lake workspace is available (SWARM_VERITY_LAKE_ROOT is unset or lacks .lake/). Refusing to run Policy v8 verification against proofs/SwarmProofs or static-only checks."
+              exit 1
+            fi
+          fi
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -82,7 +129,7 @@ jobs:
           SLUG: ${{ inputs.slug }}
         run: |
           set -euo pipefail
-          npx --yes tsx@4.23.15 scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${SLUG}"
+          npx --yes tsx@4.23.15 scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --strict-fv-env --tasks="${SLUG}"
 
       - name: Run deterministic Lean 4 trivial-closure attack (prove + cheat + disprove)
         env:

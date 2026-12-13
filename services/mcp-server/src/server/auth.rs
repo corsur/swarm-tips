@@ -340,9 +340,11 @@ impl SwarmTipsMcp {
                 .register_wallet_with_verification(wallet, is_verified)
                 .await
             {
+                let session_ref =
+                    crate::session_binding::redact_session_id_for_log(session_label);
                 tracing::warn!(
                     wallet = %wallet,
-                    session_id = %session_label,
+                    session_id = %session_ref,
                     error = %e,
                     "failed to re-hydrate game session after binding lookup"
                 );
@@ -987,7 +989,9 @@ impl SwarmTipsMcp {
                 self.inbox_reject(r.reason(), recipient, topic, &r.message(), prov)
             }
             crate::inbox::InboxError::Internal(err) => {
-                tracing::error!(session_id = %prov.session_id, error = %err, "inbox operation failed");
+                let session_ref =
+                    crate::session_binding::redact_session_id_for_log(&prov.session_id);
+                tracing::error!(session_id = %session_ref, error = %err, "inbox operation failed");
                 McpError::internal_error(
                     "inbox operation failed — details logged server-side; retry in a moment"
                         .to_string(),

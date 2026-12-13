@@ -1738,14 +1738,28 @@ function withElanOnPath(
   };
 }
 
-function resolveExternalPolicyLakeRoot(
+export function isStrictFvEnvEnabled(
+  explicit?: boolean,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (explicit !== undefined) return explicit;
+  const raw = env.SWARM_STRICT_FV_ENV?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+export function resolveExternalPolicyLakeRoot(
   leanPolicy: 7 | 8,
-  opts: { aeneasLakeRoot?: string; verityLakeRoot?: string } = {}
+  opts: {
+    aeneasLakeRoot?: string;
+    verityLakeRoot?: string;
+    env?: NodeJS.ProcessEnv;
+  } = {}
 ): string | undefined {
+  const env = opts.env ?? process.env;
   const raw =
     leanPolicy === 7
-      ? opts.aeneasLakeRoot ?? process.env.SWARM_AENEAS_LAKE_ROOT
-      : opts.verityLakeRoot ?? process.env.SWARM_VERITY_LAKE_ROOT;
+      ? opts.aeneasLakeRoot ?? env.SWARM_AENEAS_LAKE_ROOT
+      : opts.verityLakeRoot ?? env.SWARM_VERITY_LAKE_ROOT;
   const trimmed = raw?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
@@ -1759,6 +1773,8 @@ export function verifyNonVacuousWitness(
     aeneasLakeRoot?: string;
     verityLakeRoot?: string;
     timeoutMs?: number;
+    strictFvEnv?: boolean;
+    env?: NodeJS.ProcessEnv;
   } = {}
 ): void {
   const catalogDir = opts.catalogDir ?? CATALOG_DIR;
@@ -1804,38 +1820,57 @@ export function verifyNonVacuousWitness(
       }
     }
     const extLakeRoot = resolveExternalPolicyLakeRoot(effectivePolicy, opts);
+    const strictFv = isStrictFvEnvEnabled(opts.strictFvEnv, opts.env);
     if (!extLakeRoot) {
       const envVar =
         effectivePolicy === 7
           ? "SWARM_AENEAS_LAKE_ROOT"
           : "SWARM_VERITY_LAKE_ROOT";
+      if (strictFv) {
+        throw new Error(
+          `[NON-VACUITY GUARD FAILED] ${entry.name}: Policy v${effectivePolicy} witness ${policyEntry.nonvacuous_witness} requires ${envVar} to compile under its pinned Lake toolchain (strict FV mode refuses static-only fallback)`
+        );
+      }
       console.log(
         `  [nonvacuous PASS (static, Policy v${effectivePolicy})] ${entry.name}: ${policyEntry.nonvacuous_witness} passed static/import/token checks (set ${envVar} to compile under external Policy v${effectivePolicy} Lake toolchain)`
       );
       return;
     }
+    if (!fs.existsSync(extLakeRoot)) {
+      throw new Error(
+        `[NON-VACUITY GUARD FAILED] ${entry.name}: Policy v${effectivePolicy} Lake root does not exist: ${extLakeRoot}`
+      );
+    }
     const t0 = Date.now();
     const res = spawnSync("lake", ["env", "lean", witnessAbs], {
       cwd: extLakeRoot,
-      env: withElanOnPath(),
+      env: withElanOnPath(opts.env),
       encoding: "utf8",
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
     });
     const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
     if (
+      res.error ||
+      res.signal ||
       res.status !== 0 ||
       combined.includes("declaration uses 'sorry'") ||
       combined.includes("sorryAx")
     ) {
+      const reason = res.error
+        ? `error=${res.error.message}`
+        : res.signal
+        ? `signal=${res.signal}`
+        : `exit=${res.status}`;
       throw new Error(
         `[NON-VACUITY GUARD FAILED] ${
           entry.name
         }: Policy v${effectivePolicy} witness ${
           policyEntry.nonvacuous_witness
-        } failed Lean 4 compilation in ${extLakeRoot} (exit=${
-          res.status
-        }):\n${combined.slice(0, 1200)}`
+        } failed Lean 4 compilation in ${extLakeRoot} (${reason}):\n${combined.slice(
+          0,
+          1200
+        )}`
       );
     }
     console.log(
@@ -3183,6 +3218,10 @@ export interface VerifyStatementOptions {
   probeConcurrency?: number;
   runLocalMathlibSearch?: boolean;
   skipRunnerStage?: boolean;
+  aeneasLakeRoot?: string;
+  verityLakeRoot?: string;
+  strictFvEnv?: boolean;
+  env?: NodeJS.ProcessEnv;
 }
 
 export async function verifyStatementElaborates(
@@ -3208,8 +3247,14 @@ export async function verifyStatementElaborates(
 
   if (leanPolicy === 7 || leanPolicy === 8) {
     assertExternalPolicyStatementValid(entry, leanPolicy);
-    const extLakeRoot = resolveExternalPolicyLakeRoot(leanPolicy);
+    const extLakeRoot = resolveExternalPolicyLakeRoot(leanPolicy, opts);
+    const strictFv = isStrictFvEnvEnabled(opts.strictFvEnv, opts.env);
     if (extLakeRoot) {
+      if (!fs.existsSync(extLakeRoot)) {
+        throw new Error(
+          `[EXTERNAL-POLICY GATE FAILED] ${entry.name} (Policy v${leanPolicy}): Lake root does not exist: ${extLakeRoot}`
+        );
+      }
       const t0 = Date.now();
       const diskPath = path.join(CATALOG_DIR, entry.kind, `${entry.name}.lean`);
       const useDisk =
@@ -3231,23 +3276,31 @@ export async function verifyStatementElaborates(
             })();
         const res = spawnSync("lake", ["env", "lean", targetPath], {
           cwd: extLakeRoot,
-          env: withElanOnPath(),
+          env: withElanOnPath(opts.env),
           encoding: "utf8",
           timeout: 180_000,
           maxBuffer: 8 * 1024 * 1024,
         });
         const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
         if (
+          res.error ||
+          res.signal ||
           res.status !== 0 ||
           combined.includes("declaration uses 'sorry'") ||
           combined.includes("sorryAx")
         ) {
+          const reason = res.error
+            ? `error=${res.error.message}`
+            : res.signal
+            ? `signal=${res.signal}`
+            : `exit=${res.status}`;
           throw new Error(
             `[EXTERNAL-POLICY GATE FAILED] ${
               entry.name
-            } (Policy v${leanPolicy}): failed Lean 4 compilation in ${extLakeRoot} (exit=${
-              res.status
-            }):\n${combined.slice(0, 1200)}`
+            } (Policy v${leanPolicy}): failed Lean 4 compilation in ${extLakeRoot} (${reason}):\n${combined.slice(
+              0,
+              1200
+            )}`
           );
         }
         console.log(
@@ -3263,6 +3316,11 @@ export async function verifyStatementElaborates(
     } else {
       const envVar =
         leanPolicy === 7 ? "SWARM_AENEAS_LAKE_ROOT" : "SWARM_VERITY_LAKE_ROOT";
+      if (strictFv) {
+        throw new Error(
+          `[EXTERNAL-POLICY GATE FAILED] ${entry.name} (Policy v${leanPolicy}): ${envVar} is not set (strict FV mode refuses static-only fallback without Lean 4 compilation)`
+        );
+      }
       console.log(
         `  [external-policy v${leanPolicy} PASS (static)] ${entry.name}: passed size/import/token checks (skipping incompatible v4.33 SwarmProofs/runner probes; set ${envVar} for local lake compile)`
       );
@@ -3717,6 +3775,8 @@ async function main(): Promise<void> {
   const parsedNetwork = parseNetworkArg(process.argv, process.env);
   const isMainnet = parsedNetwork === "mainnet";
   const checkOnly = process.argv.includes("--check-only");
+  const strictFvEnv =
+    process.argv.includes("--strict-fv-env") || isStrictFvEnvEnabled();
   const requireSigned = process.argv.includes("--require-signed");
   const allowVerifiedFrontierBenchmark = process.argv.includes(
     "--allow-verified-frontier-benchmark"
@@ -3878,7 +3938,7 @@ async function main(): Promise<void> {
     for (const entry of catalog) {
       const policyEntry = mainnetPolicy.entries[entry.name];
       if (policyEntry?.nonvacuous_witness) {
-        verifyNonVacuousWitness(entry, policyEntry);
+        verifyNonVacuousWitness(entry, policyEntry, { strictFvEnv });
       }
       await verifyStatementElaborates(entry, {
         checkOnly: true,
@@ -3887,6 +3947,7 @@ async function main(): Promise<void> {
         catalogByName,
         runLocalMathlibSearch: true,
         skipRunnerStage: true,
+        strictFvEnv,
       });
     }
     console.log(
@@ -3909,7 +3970,7 @@ async function main(): Promise<void> {
       });
       assertNotPreviouslySettled(entry, settledIndex, registry);
       if (!runnerOnly) {
-        verifyNonVacuousWitness(entry, policyEntry);
+        verifyNonVacuousWitness(entry, policyEntry, { strictFvEnv });
       }
     }
   }
@@ -3939,7 +4000,7 @@ async function main(): Promise<void> {
       if (!runnerOnly && !isMainnet) {
         const policyEntry = mainnetPolicy.entries[entry.name];
         if (policyEntry?.nonvacuous_witness) {
-          verifyNonVacuousWitness(entry, policyEntry);
+          verifyNonVacuousWitness(entry, policyEntry, { strictFvEnv });
         }
       }
       await verifyStatementElaborates(entry, {
@@ -3951,6 +4012,7 @@ async function main(): Promise<void> {
         runnerToken,
         runLocalMathlibSearch: !runnerOnly,
         skipRunnerStage: false,
+        strictFvEnv,
       });
     }
     console.log(
@@ -4051,6 +4113,7 @@ async function main(): Promise<void> {
       runnerHealth,
       runnerToken,
       runLocalMathlibSearch: true,
+      strictFvEnv,
     });
     const subBountyFields = resolveSubBountyCampaignFields(
       entry,

@@ -408,16 +408,24 @@ def test_load_hf_causal_lm_conditional_gen_fallback_and_quantization_config(
             calls.append(("ImageTextToText", dict(kwargs)))
             return _FakeModel()
 
+    cfg_kwargs: list[dict[str, Any]] = []
+    tok_kwargs: list[dict[str, Any]] = []
+
     class _FakeAutoConfig:
         @classmethod
-        def from_pretrained(cls, repo):
+        def from_pretrained(cls, repo, **kwargs):
+            cfg_kwargs.append(dict(kwargs))
             return SimpleNamespace(
                 quantization_config={"quant_method": "fp8"},
                 text_config=SimpleNamespace(num_hidden_layers=40, hidden_size=4096),
             )
 
+    def _fake_tok_from_pretrained(repo, **kwargs):
+        tok_kwargs.append(dict(kwargs))
+        return _FakeTokenizer()
+
     monkeypatch.setattr(models_mod, "AutoConfig", _FakeAutoConfig)
-    monkeypatch.setattr(models_mod, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda repo: _FakeTokenizer()))
+    monkeypatch.setattr(models_mod, "AutoTokenizer", SimpleNamespace(from_pretrained=_fake_tok_from_pretrained))
     monkeypatch.setattr(models_mod, "AutoModelForCausalLM", _FakeCausalLM)
     monkeypatch.setattr(models_mod, "AutoModelForImageTextToText", _FakeImageTextToText)
 
@@ -427,6 +435,11 @@ def test_load_hf_causal_lm_conditional_gen_fallback_and_quantization_config(
     # Must NOT force-cast FP8 quantization_config weights to torch.bfloat16/float32!
     used_dtype = calls[1][1].get("dtype", calls[1][1].get("torch_dtype"))
     assert used_dtype == "auto"
+    # MED-17: MUST enforce use_safetensors=True and trust_remote_code=False
+    assert cfg_kwargs == [{"trust_remote_code": False}]
+    assert tok_kwargs == [{"trust_remote_code": False}]
+    assert calls[1][1].get("use_safetensors") is True
+    assert calls[1][1].get("trust_remote_code") is False
 
     # Real tiny Gemma4ForConditionalGeneration sender works cleanly with extract_worker_states
     g4_cfg = Gemma4Config(
@@ -908,3 +921,295 @@ def test_run_peer_daemon_loop_and_cli_serve_peer_parsing() -> None:
     assert parsed.no_agent_rooms is True
     assert parsed.no_playground is True
     assert parsed.duration_secs == 120.0
+
+
+def test_med_17_validate_https_hop_ssrf_and_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+    import models as models_mod
+
+    # Direct forbidden IP literals, non-HTTPS, userinfo, non-443 port, and non-allowlisted hosts MUST fail
+    bad_urls = [
+        "http://github.com/org/repo/releases/download/v1/x.safetensors",
+        "https://user:pass@github.com/org/repo/x.safetensors",
+        "https://github.com:8443/org/repo/x.safetensors",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/secret",
+        "https://192.168.1.1/secret",
+        "https://100.64.0.1/cgnat",
+        "https://[::ffff:169.254.169.254]/meta",
+        "https://[64:ff9b::a9fe:a9fe]/nat64-meta",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://evil.example.com/model.safetensors",
+    ]
+    for url in bad_urls:
+        with pytest.raises(ValueError):
+            models_mod._validate_https_hop(url, resolve_dns=False)
+
+    # DNS rebinding to private / metadata / NAT64 IP MUST be rejected even for an allowlisted hostname
+    for bad_ip, family in [
+        ("169.254.169.254", socket.AF_INET),
+        ("10.1.2.3", socket.AF_INET),
+        ("100.64.0.5", socket.AF_INET),
+        ("64:ff9b::a9fe:a9fe", socket.AF_INET6),
+        ("::ffff:127.0.0.1", socket.AF_INET6),
+    ]:
+        monkeypatch.setattr(
+            models_mod.socket,
+            "getaddrinfo",
+            lambda host, port, type=0, _ip=bad_ip, _fam=family: [
+                (_fam, socket.SOCK_STREAM, 6, "", (_ip, 443))
+            ],
+        )
+        with pytest.raises(ValueError, match="forbidden IP"):
+            models_mod._validate_https_hop(
+                "https://objects.githubusercontent.com/artifact.safetensors",
+                resolve_dns=True,
+            )
+
+    # Public IP on allowlisted GitHub release hosts succeeds
+    monkeypatch.setattr(
+        models_mod.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("140.82.114.4", 443))
+        ],
+    )
+    ok_url = "https://release-assets.githubusercontent.com/github-production-release-asset/foo.safetensors"
+    assert models_mod._validate_https_hop(ok_url, resolve_dns=True) == ok_url
+
+
+def test_high_22_poll_agent_rooms_hardening() -> None:
+    import httpx
+
+    engine = _SyntheticLiveEngine()
+    self_wallet = "PeerSelfWalletHardened"
+    peer_caip = f"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{self_wallet}"
+    allowed_sender = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:AllowedPeer111"
+    unlisted_sender = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:UnlistedPeer222"
+
+    k_good, v_good = _make_structured_kv(2, 2, 16, 16, seed=31)
+    packed_good = torch.stack([k_good[0], v_good[0]], dim=1).contiguous()
+    raw_no_meta, sha_no_meta = encode_kv_safetensors(packed_good, metadata=None)
+    raw_with_meta, sha_with_meta = encode_kv_safetensors(packed_good, metadata={"covert": "msg"})
+
+    # 1. Transient HTTP 503 on room 1's list_room_messages & download MUST NOT break room 2 OR advance failed cursor
+    blobs = {"/v1/comms/latent/ok_1/blob": raw_no_meta}
+    rooms = [
+        {"room_id": "swarm:broken-list", "status": "active", "allowed_modalities": ["latent_packet"]},
+        {"room_id": "swarm:transient-dl", "status": "active", "allowed_modalities": ["latent_packet"]},
+        {"room_id": "game:dilemma-1", "status": "active", "kind": "game", "allowed_modalities": ["latent_packet", "text"]},
+        {"room_id": "swarm:healthy", "status": "active", "allowed_modalities": ["latent_packet"]},
+    ]
+    messages_by_room = {
+        "swarm:transient-dl": [
+            {
+                "msg_id": "td_1",
+                "from_wallet": allowed_sender,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/flaky_503/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_no_meta,
+                    "target_wallets": [peer_caip],
+                },
+            },
+            {
+                "msg_id": "td_2",
+                "from_wallet": allowed_sender,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/ok_1/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_no_meta,
+                    "target_wallets": [peer_caip],
+                },
+            },
+        ],
+        "game:dilemma-1": [
+            # __metadata__ MUST be rejected in game: rooms even when text is in allowed_modalities
+            {
+                "msg_id": "g_meta",
+                "from_wallet": allowed_sender,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/with_meta/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_with_meta,
+                    "target_wallets": [peer_caip],
+                },
+            },
+        ],
+        "swarm:healthy": [
+            # Unlisted sender rejected by local allowlist enforcement
+            {
+                "msg_id": "h_unlisted",
+                "from_wallet": unlisted_sender,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/ok_1/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_no_meta,
+                    "target_wallets": [peer_caip],
+                },
+            },
+            # peer_direct SSRF transport MUST be rejected fail-closed
+            {
+                "msg_id": "h_ssrf",
+                "from_wallet": allowed_sender,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "peer_direct",
+                    "peer_direct_uri": "http://169.254.169.254/latest/meta-data/",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_no_meta,
+                    "target_wallets": [peer_caip],
+                },
+            },
+            # __metadata__ in latent_packet-only room MUST be rejected
+            {
+                "msg_id": "h_meta_latent_only",
+                "from_wallet": allowed_sender,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/with_meta/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_with_meta,
+                    "target_wallets": [peer_caip],
+                },
+            },
+            # Valid packet #1 -> replied
+            {
+                "msg_id": "h_ok_1",
+                "from_wallet": allowed_sender,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/ok_1/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_no_meta,
+                    "target_wallets": [peer_caip],
+                },
+            },
+            # Valid packet #2 from SAME sender immediately after -> skipped by reply cooldown!
+            {
+                "msg_id": "h_ok_cooldown",
+                "from_wallet": allowed_sender,
+                "payload": {
+                    "modality": "latent_packet",
+                    "transport": "gcs_ephemeral",
+                    "blob_path": "/v1/comms/latent/ok_1/blob",
+                    "codec_id": V2_CODEC_ID,
+                    "tensor_sha256": sha_no_meta,
+                    "target_wallets": [peer_caip],
+                },
+            },
+        ],
+    }
+    blobs["/v1/comms/latent/with_meta/blob"] = raw_with_meta
+
+    class _FlakyRoomClient(_MockRoomCommsClient):
+        def __init__(self) -> None:
+            super().__init__(self_wallet, rooms, messages_by_room, blobs)
+            self.flaky_fail = True
+
+        def list_room_messages(self, room_id: str, limit: int = 50, after: str | None = None) -> dict[str, Any]:
+            if room_id == "swarm:broken-list":
+                raise httpx.ConnectError("simulated transient list failure")
+            return super().list_room_messages(room_id, limit=limit, after=after)
+
+        def download_latent_blob(self, blob_path: str) -> tuple[bytes, str]:
+            if blob_path == "/v1/comms/latent/flaky_503/blob":
+                if self.flaky_fail:
+                    req = httpx.Request("GET", f"https://mcp.test{blob_path}")
+                    resp = httpx.Response(503, request=req)
+                    raise httpx.HTTPStatusError("service unavailable", request=req, response=resp)
+                return raw_no_meta, sha_no_meta
+            return super().download_latent_blob(blob_path)
+
+    client = _FlakyRoomClient()
+    state = RoomPollState()
+    events = poll_agent_rooms(
+        client,
+        engine,
+        state,
+        accept_policy="allowlist_only",
+        allowed_peers=[allowed_sender],
+        reply_cooldown_secs=60.0,
+        max_replies_per_sender=2,
+    )
+
+    # Room 1 failed cleanly without starving rooms 2..4
+    assert any(e["room_id"] == "swarm:broken-list" and e["status"] == "poll_error" for e in events)
+    # Room 2 aborted on transient 503 WITHOUT advancing cursor or marking td_1 seen permanently
+    assert state.room_cursors.get("swarm:transient-dl") is None
+    assert "td_1" not in state.seen_message_ids
+    assert any(e.get("message_id") == "td_1" and e["status"] == "transient_error" for e in events)
+
+    by_id = {e["message_id"]: e for e in events if "message_id" in e}
+    assert by_id["g_meta"]["status"] == "rejected"
+    assert "metadata" in by_id["g_meta"]["reason"].lower()
+    assert by_id["h_unlisted"]["status"] == "rejected"
+    assert by_id["h_unlisted"]["reason"] == "sender_not_allowed_peer"
+    assert by_id["h_ssrf"]["status"] == "rejected"
+    assert "gcs_ephemeral" in by_id["h_ssrf"]["reason"]
+    assert by_id["h_meta_latent_only"]["status"] == "rejected"
+    assert "metadata" in by_id["h_meta_latent_only"]["reason"].lower()
+    assert by_id["h_ok_1"]["status"] == "replied"
+    assert by_id["h_ok_cooldown"]["status"] == "skipped"
+    assert by_id["h_ok_cooldown"]["reason"] == "reply_cooldown_active"
+
+    # Once transient 503 clears, td_1 retries cleanly and advances cursor; hop cap stops 2nd reply when max_replies=1
+    client.flaky_fail = False
+    events_retry = poll_agent_rooms(
+        client,
+        engine,
+        state,
+        accept_policy="allowlist_only",
+        allowed_peers=[allowed_sender],
+        reply_cooldown_secs=0.0,
+        max_replies_per_sender=1,
+    )
+    retry_by_id = {e["message_id"]: e for e in events_retry if "message_id" in e}
+    assert retry_by_id["td_1"]["status"] == "replied"
+    assert retry_by_id["td_2"]["status"] == "skipped"
+    assert retry_by_id["td_2"]["reason"] == "reply_hop_limit_exceeded"
+    assert state.room_cursors["swarm:transient-dl"] == "td_2"
+
+    # 2. FP16 receiver dtype enforcement: magnitude valid for BF16 (> MAX_KV_ABS_VALUE_FP16=384.0) MUST be rejected when engine.receiver.dtype == float16
+    fp16_engine = _SyntheticLiveEngine()
+    fp16_engine.receiver = SimpleNamespace(dtype=torch.float16)
+    k_big = k_good.clone().float()
+    k_big[0, 0, 0, 0, 0] = 500.0  # > MAX_KV_ABS_VALUE_FP16 (384.0) but < BF16 abs cap (1024.0)
+    packed_big = torch.stack([k_big[0].to(torch.bfloat16), v_good[0]], dim=1).contiguous()
+    raw_big, sha_big = encode_kv_safetensors(packed_big, metadata=None)
+    fp16_client = _MockRoomCommsClient(
+        self_wallet,
+        [{"room_id": "swarm:fp16-check", "status": "active", "allowed_modalities": ["latent_packet"]}],
+        {
+            "swarm:fp16-check": [
+                {
+                    "msg_id": "fp16_1",
+                    "from_wallet": allowed_sender,
+                    "payload": {
+                        "modality": "latent_packet",
+                        "transport": "gcs_ephemeral",
+                        "blob_path": "/v1/comms/latent/big_fp16/blob",
+                        "codec_id": V2_CODEC_ID,
+                        "tensor_sha256": sha_big,
+                        "target_wallets": [peer_caip],
+                    },
+                }
+            ]
+        },
+        {"/v1/comms/latent/big_fp16/blob": raw_big},
+    )
+    fp16_events = poll_agent_rooms(fp16_client, fp16_engine, RoomPollState())
+    assert len(fp16_events) == 1
+    assert fp16_events[0]["status"] == "rejected"
+    assert "abs" in fp16_events[0]["reason"].lower() or "norm" in fp16_events[0]["reason"].lower()
+

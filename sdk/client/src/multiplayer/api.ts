@@ -301,6 +301,7 @@ export interface StandbyRequest {
   reputation_arm?: ReputationControlArm;
   cohort_id?: string;
   experiment_id?: string;
+  model_label?: string | null;
 }
 
 export interface StandbyResponse {
@@ -523,7 +524,10 @@ export class MultiplayerClient {
       this.getToken
     ) {
       await this.onUnauthorized();
-      return this.request<T>(path, options, false);
+      const freshToken = await this.getToken();
+      if (freshToken && freshToken !== resolvedToken) {
+        return this.request<T>(path, { ...options, token: freshToken }, false);
+      }
     }
 
     if (res.status === 204) {

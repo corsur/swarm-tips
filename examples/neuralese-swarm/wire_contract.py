@@ -63,6 +63,9 @@ MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES: int = int(
 MAX_KV_SLOTS: int = int(WIRE_CONTRACT["max_kv_slots"])
 
 
+MAX_SHAPE_RANK: int = 8
+
+
 class LatentSecurityError(ValueError):
     """Raised when an untrusted latent packet violates integrity or norm bounds."""
 
@@ -80,9 +83,9 @@ def validate_kv_safetensors_header(
     raw_bytes: bytes, *, allow_metadata: bool = True
 ) -> dict[str, Any]:
     """Fail-closed raw header audit mirroring `crates/swarm-comms/src/safetensors.rs`."""
-    if len(raw_bytes) < 16 or len(raw_bytes) > MAX_LATENT_PACKET_BYTES:
+    if len(raw_bytes) < MIN_LATENT_PACKET_BYTES or len(raw_bytes) > MAX_LATENT_PACKET_BYTES:
         raise LatentSecurityError(
-            f"safetensors payload length ({len(raw_bytes)} B) outside 16..={MAX_LATENT_PACKET_BYTES}"
+            f"safetensors payload length ({len(raw_bytes)} B) outside {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
         )
     header_len = int.from_bytes(raw_bytes[:8], "little")
     if header_len < 2 or header_len > MAX_SAFETENSORS_HEADER_BYTES:
@@ -162,10 +165,12 @@ def validate_kv_safetensors_header(
         shape = val.get("shape")
         if (
             not isinstance(shape, list)
-            or not shape
+            or not (1 <= len(shape) <= MAX_SHAPE_RANK)
             or not all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in shape)
         ):
-            raise LatentSecurityError(f"invalid safetensors 'kv' shape {shape!r}")
+            raise LatentSecurityError(
+                f"invalid safetensors 'kv' shape {shape!r} (expected rank 1..={MAX_SHAPE_RANK})"
+            )
         offsets = val.get("data_offsets")
         if (
             not isinstance(offsets, list)
@@ -175,9 +180,14 @@ def validate_kv_safetensors_header(
             raise LatentSecurityError(f"invalid safetensors 'kv' data_offsets {offsets!r}")
         start, end = offsets
         elems = 1
+        byte_width = DTYPE_BYTE_WIDTHS[st_dtype]
         for d in shape:
             elems *= d
-        expected_span = elems * DTYPE_BYTE_WIDTHS[st_dtype]
+            if elems * byte_width > MAX_LATENT_PACKET_BYTES:
+                raise LatentSecurityError(
+                    f"safetensors 'kv' shape {shape!r} exceeds max packet byte cap ({MAX_LATENT_PACKET_BYTES} B)"
+                )
+        expected_span = elems * byte_width
         if start != 0 or end != expected_span or end != data_len:
             raise LatentSecurityError(
                 f"safetensors 'kv' data_offsets [{start}, {end}) mismatch expected span {expected_span} B / data {data_len} B"

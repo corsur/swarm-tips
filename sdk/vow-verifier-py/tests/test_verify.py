@@ -440,3 +440,31 @@ def test_p2_26_mainnet_attestation_rejects_devnet_rpc_genesis_hash():
     assert ok["valid"] is True
     assert calls == 1
 
+
+def test_med_21_pubkey_rejects_whitespace_and_non_canonical_base58():
+    # Leading/trailing whitespace must be rejected even though base58.b58decode strips it
+    assert (
+        check_schema(_fixture(account=" 11111111111111111111111111111112"))
+        == "schema_invalid:account"
+    )
+    assert (
+        check_schema(_fixture(account="11111111111111111111111111111112\n"))
+        == "schema_invalid:account"
+    )
+    assert (
+        check_schema(_fixture(program_id="1" * 45))
+        == "schema_invalid:program_id"
+    )
+
+
+def test_med_21_decimal_u64_rejects_oversized_digit_strings_fast():
+    # Huge digit strings (> 20 digits) must fail fast without triggering Python int-str DoS limits
+    huge = "9" * 10_000
+    assert check_schema(_fixture(task_id=huge)) == "schema_invalid:task_id"
+    assert (
+        check_schema(_fixture(composite_score=huge))
+        == "schema_invalid:composite_score"
+    )
+    assert check_schema(_fixture(score_max="9" * 21)) == "schema_invalid:score_max"
+
+

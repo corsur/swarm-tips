@@ -1195,29 +1195,6 @@ pub(crate) fn mint_signed_mcp_session_id(key: &[u8; 32]) -> String {
     sign_mcp_session_uuid(&id, key)
 }
 
-/// Derive a deterministic RFC 4122 UUID-v4-shaped signed `Mcp-Session-Id` from
-/// `(key, canonical_wallet)` so stateless `Authorization: Bearer <jwt>` MCP
-/// clients correlate to the same session across pods and calls without tracking
-/// `Mcp-Session-Id`.
-pub(crate) fn mint_deterministic_bearer_mcp_session_id(
-    key: &[u8; 32],
-    canonical_wallet: &str,
-) -> String {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    let canonical = crate::jwt::normalize_wallet(canonical_wallet);
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(b"mcp-bearer-uuid-v1:");
-    mac.update(canonical.as_bytes());
-    let digest = mac.finalize().into_bytes();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let id = uuid::Uuid::from_bytes(bytes).to_string();
-    sign_mcp_session_uuid(&id, key)
-}
-
 /// Verify a signed `{uuid}.{hmac_sha256_hex}` `Mcp-Session-Id` token in constant time.
 pub(crate) fn verify_signed_mcp_session_id(token: &str, key: &[u8; 32]) -> bool {
     use hmac::{Hmac, Mac};
@@ -1654,12 +1631,7 @@ async fn ensure_mcp_session_id(
             (existing, val)
         }
         None => {
-            let minted = match bearer_auth {
-                Some((ref verified, _)) => {
-                    mint_deterministic_bearer_mcp_session_id(&state.key, verified.as_str())
-                }
-                None => mint_signed_mcp_session_id(&state.key),
-            };
+            let minted = mint_signed_mcp_session_id(&state.key);
             let val = axum::http::HeaderValue::from_str(&minted).ok();
             if let Some(ref v) = val {
                 req.headers_mut().insert(header.clone(), v.clone());
@@ -3249,7 +3221,7 @@ mod readiness_tests {
             future_exp(),
         );
 
-        // 1. Happy path: stateless POST /mcp with valid user Bearer JWT derives a deterministic
+        // 1. Happy path: stateless POST /mcp with valid user Bearer JWT mints a fresh random
         //    signed Mcp-Session-Id AND auto-persists verified wallet + access_token on McpSessionBinding!
         let r1 = client
             .post(&url)
@@ -3260,10 +3232,6 @@ mod readiness_tests {
         assert_eq!(r1.status(), reqwest::StatusCode::OK);
         let sid_1 = r1.text().await.unwrap();
         assert!(super::verify_signed_mcp_session_id(&sid_1, &key));
-        assert_eq!(
-            sid_1,
-            super::mint_deterministic_bearer_mcp_session_id(&key, &alice)
-        );
         assert_eq!(
             binding
                 .resolve_verified(&sid_1)
@@ -3281,7 +3249,8 @@ mod readiness_tests {
             (alice.clone(), alice_jwt.clone())
         );
 
-        // 2. Second stateless call with Alice's Bearer reuses the EXACT same deterministic session ID.
+        // 2. HIGH-07: Second stateless call without Mcp-Session-Id mints a DISTINCT random
+        //    revocable session ID (never deterministic per wallet), while echoing sid_1 reuses it.
         let r2 = client
             .post(&url)
             .bearer_auth(&alice_jwt)
@@ -3289,7 +3258,30 @@ mod readiness_tests {
             .await
             .unwrap();
         assert_eq!(r2.status(), reqwest::StatusCode::OK);
-        assert_eq!(r2.text().await.unwrap(), sid_1);
+        let sid_2 = r2.text().await.unwrap();
+        assert!(super::verify_signed_mcp_session_id(&sid_2, &key));
+        assert_ne!(
+            sid_2, sid_1,
+            "stateless Bearer calls must mint random revocable session IDs"
+        );
+        assert_eq!(
+            binding
+                .resolve_verified(&sid_2)
+                .await
+                .expect("verified sid_2")
+                .as_str(),
+            alice
+        );
+
+        let r2_reuse = client
+            .post(&url)
+            .bearer_auth(&alice_jwt)
+            .header("mcp-session-id", &sid_1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2_reuse.status(), reqwest::StatusCode::OK);
+        assert_eq!(r2_reuse.text().await.unwrap(), sid_1);
 
         // 3. Invalid / forged / typ=svc Bearer token fails fast with 401 Unauthorized!
         let bad_resp = client

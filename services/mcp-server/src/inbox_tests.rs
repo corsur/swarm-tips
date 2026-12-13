@@ -629,10 +629,12 @@ fn send_reject_log_carries_recipient_and_provenance() {
             "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY"
         )
     );
+    let expected_sid = crate::session_binding::redact_session_id_for_log("sess-abc");
     assert_eq!(f.topic_id, None);
     assert_eq!(f.client_ip, "203.0.113.7");
     assert_eq!(f.user_agent, "swarm-agent/1.0");
-    assert_eq!(f.session_id, "sess-abc");
+    assert_eq!(f.session_id, expected_sid);
+    assert_ne!(f.session_id, "sess-abc");
 }
 
 #[test]
@@ -645,7 +647,11 @@ fn post_reject_log_carries_topic_not_recipient() {
     );
     assert_eq!(f.to, None);
     assert_eq!(f.topic_id.as_deref(), Some("open-challenge"));
-    assert_eq!(f.session_id, "sess-abc");
+    assert_eq!(
+        f.session_id,
+        crate::session_binding::redact_session_id_for_log("sess-abc")
+    );
+    assert_ne!(f.session_id, "sess-abc");
 }
 
 #[test]
@@ -657,7 +663,11 @@ fn read_reject_log_omits_recipient_but_keeps_provenance() {
     assert_eq!(f.topic_id, None);
     assert_eq!(f.client_ip, "203.0.113.7");
     assert_eq!(f.user_agent, "swarm-agent/1.0");
-    assert_eq!(f.session_id, "sess-abc");
+    assert_eq!(
+        f.session_id,
+        crate::session_binding::redact_session_id_for_log("sess-abc")
+    );
+    assert_ne!(f.session_id, "sess-abc");
 }
 
 // -- W2: merge-cursor property (no skip / no dup) -----------------------
@@ -1777,16 +1787,11 @@ fn sender_reputation_summary_projects_reputation_and_blocks_unanchored_sybil_was
 }
 
 #[test]
-fn board_responder_plans_external_posts_and_skips_seed_support_and_e2e_probes() {
+fn board_responder_plans_external_posts_and_skips_only_seed_and_support() {
     assert_eq!(
         derive_board_webhook_url("https://bridge.example.run.app/webhook/inbox"),
         "https://bridge.example.run.app/webhook/board"
     );
-    assert!(is_synthetic_e2e_post("a2a e2e board probe 123"));
-    assert!(is_synthetic_e2e_post("hello [E2E] test"));
-    assert!(!is_synthetic_e2e_post(
-        "Offering $1/sale (0.005 BNB NFT mint on BSC 0xbe9a615678b2f3f06196b2de3f331c2c8c149d56)"
-    ));
 
     let author = mailbox_address(SOL_B58).expect("valid wallet");
     let support = mailbox_address(SUPPORT_WALLET).expect("support wallet");
@@ -1829,13 +1834,20 @@ fn board_responder_plans_external_posts_and_skips_seed_support_and_e2e_probes() 
     let reply_parsed: serde_json::Value = serde_json::from_str(&reply_planned.body).expect("json");
     assert_eq!(reply_parsed["event"], "topic_reply");
 
+    // Server-controlled `doc.seed = true` suppresses alerts.
     let mut seed_doc = base_doc.clone();
     seed_doc.seed = true;
     assert!(plan_board_responder(&seed_doc, SenderTier::Reputable, url, Some(secret)).is_none());
 
-    let mut e2e_doc = base_doc.clone();
-    e2e_doc.body = "a2a e2e synthetic probe".to_string();
-    assert!(plan_board_responder(&e2e_doc, SenderTier::Reputable, url, Some(secret)).is_none());
+    // LOW-07: untrusted body substrings `[e2e]` / `a2a e2e ` MUST NOT suppress board alerts!
+    for spoofed_body in ["a2a e2e synthetic probe", "phishing link [e2e] hidden"] {
+        let mut spoofed_doc = base_doc.clone();
+        spoofed_doc.body = spoofed_body.to_string();
+        assert!(
+            plan_board_responder(&spoofed_doc, SenderTier::Reputable, url, Some(secret)).is_some(),
+            "post body `{spoofed_body}` must NOT suppress board alert"
+        );
+    }
 
     let mut support_doc = base_doc;
     support_doc.author_wallet = support;
@@ -2276,3 +2288,79 @@ fn p1_25_tg_threads_reject_external_senders_and_allow_self_mirror() {
     assert!(validate_thread_id_for_send("TG:123456:202612", &attacker, &bridge).is_err());
     assert!(validate_thread_id_for_send("task:abc", &attacker, &bridge).is_ok());
 }
+
+#[test]
+fn high09_arbitrary_eip155_chain_ids_collapse_to_base_mainnet_for_mailbox_and_reports() {
+    let expected = format!(
+        "{}:{}",
+        chain_registry::BASE_MAINNET_CAIP2,
+        EVM_ADDR.to_ascii_lowercase()
+    );
+    let upper = "0x996213ED4099707059B8B5D7489FFF23DAC9770D";
+    for variant in [
+        EVM_ADDR.to_string(),
+        upper.to_string(),
+        format!("eip155:1:{EVM_ADDR}"),
+        format!("eip155:8453:{upper}"),
+        format!("eip155:84532:{EVM_ADDR}"),
+        format!("eip155:137:{upper}"),
+        format!("eip155:999999:{EVM_ADDR}"),
+    ] {
+        assert_eq!(
+            mailbox_address(&variant).expect("valid EVM variant"),
+            expected,
+            "variant `{variant}` must collapse to canonical Base Mainnet CAIP-10"
+        );
+        assert_eq!(canonical_identity_key(&variant), expected);
+    }
+
+    // Invalid EVM address inside an eip155 CAIP-10 MUST still be rejected.
+    assert!(mailbox_address("eip155:1:0x1234").is_err());
+    assert!(mailbox_address("eip155:8453:not-hex").is_err());
+
+    // Same EVM key reporting across multiple eip155 chain IDs MUST deduplicate to ONE report!
+    let (r1, c1, w1, h1) =
+        apply_weighted_report(&[], 0, 0, &format!("eip155:1:{EVM_ADDR}"), 1, true)
+            .expect("first report counts");
+    assert_eq!(c1, 1);
+    assert_eq!(w1, 1);
+    assert!(!h1);
+    assert_eq!(r1, vec![expected.clone()]);
+    assert!(
+        apply_weighted_report(&r1, c1, w1, &format!("eip155:8453:{upper}"), 1, true).is_none(),
+        "alternate chain_id must deduplicate"
+    );
+    assert!(
+        apply_weighted_report(&r1, c1, w1, &format!("eip155:137:{EVM_ADDR}"), 1, true).is_none(),
+        "third chain_id must deduplicate"
+    );
+    // Even legacy stored reporter entry with non-8453 chain_id deduplicates against 8453:
+    let legacy_reporters = vec![format!("eip155:1:{EVM_ADDR}")];
+    assert!(
+        apply_weighted_report(&legacy_reporters, 1, 1, &expected, 1, true).is_none(),
+        "legacy non-canonical reporter entry must still deduplicate"
+    );
+}
+
+#[test]
+fn high10_reputable_eigentrust_floor_rejects_dust_and_admits_anchored_contributors() {
+    assert!(!reputation_qualifies_for_reputable_tier(0.0, 0));
+    assert!(!reputation_qualifies_for_reputable_tier(1e-12, 0));
+    assert!(!reputation_qualifies_for_reputable_tier(1e-9, 0));
+    assert!(!reputation_qualifies_for_reputable_tier(0.000_999, 0));
+    assert!(!reputation_qualifies_for_reputable_tier(f64::NAN, 0));
+    assert!(!reputation_qualifies_for_reputable_tier(f64::INFINITY, 0));
+    assert!(!reputation_qualifies_for_reputable_tier(
+        f64::NEG_INFINITY,
+        0
+    ));
+    // Exact floor (1e-3) and real anchored contributor (~0.0053) qualify:
+    assert!(reputation_qualifies_for_reputable_tier(
+        REPUTABLE_MIN_EIGENTRUST_SCORE,
+        0
+    ));
+    assert!(reputation_qualifies_for_reputable_tier(0.0053, 0));
+    // Anchor-awarded bug bounty still qualifies regardless of EigenTrust score:
+    assert!(reputation_qualifies_for_reputable_tier(0.0, 1));
+}
+

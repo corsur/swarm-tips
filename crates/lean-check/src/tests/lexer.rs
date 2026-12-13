@@ -588,3 +588,63 @@ fn p1_04_spdx_header_preserved_while_other_comments_stripped() {
         "SPDX after line 5 must be stripped, got:\n{stripped_late}"
     );
 }
+
+#[test]
+fn med07_simproc_declare_syntax_cat_unconditional_and_non_modifier_same_line_fail_closed() {
+    use crate::lexer::{is_in_two_stage_command_position, TWO_STAGE_COMMAND_ONLY_FORBIDDEN};
+
+    assert!(!TWO_STAGE_COMMAND_ONLY_FORBIDDEN.contains(&"simproc"));
+    assert!(!TWO_STAGE_COMMAND_ONLY_FORBIDDEN.contains(&"declare_syntax_cat"));
+
+    let stmt = "def statementProp : Prop := True";
+
+    // 1. simproc and declare_syntax_cat are unconditionally forbidden even in binder/expr positions:
+    for bad in [
+        "def helper (simproc : Nat) : Nat := simproc\ntheorem proof : statementProp := trivial",
+        "theorem proof : statementProp := by\n  let declare_syntax_cat := 0\n  exact trivial",
+        "open Nat (simproc)\ntheorem proof : statementProp := trivial",
+        "open Nat (declare_syntax_cat)\ntheorem proof : statementProp := trivial",
+    ] {
+        let r = req(stmt, bad, CheckMode::SelfContained);
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Fail { .. }),
+            "unconditionally forbidden token MUST fail: `{bad}`"
+        );
+    }
+
+    // 2. Command keywords after non-modifier tokens on the same line MUST fail closed:
+    for bad in [
+        "def x := 1 notation \"foo\" => 1\ntheorem proof : statementProp := trivial",
+        "theorem helper : True := trivial export Foo (bar)\ntheorem proof : statementProp := trivial",
+        "section prefix:65 \"!\" => Not\ntheorem proof : statementProp := trivial",
+        "end notation \"x\" => 1\ntheorem proof : statementProp := trivial",
+        "mutual infixl:50 \" +++ \" => Nat.add\ntheorem proof : statementProp := trivial",
+        "custom_cmd in notation \"x\" => 1\ntheorem proof : statementProp := trivial",
+        "def x := (1) notation \"x\" => 1\ntheorem proof : statementProp := trivial",
+    ] {
+        let r = req(stmt, bad, CheckMode::SelfContained);
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Fail { .. }),
+            "same-line non-modifier command smuggling MUST fail: `{bad}`"
+        );
+    }
+
+    // 3. Direct command-position assertions:
+    let smuggled = "def x := 1 notation \"foo\" => 1";
+    assert!(is_in_two_stage_command_position(
+        smuggled,
+        smuggled.find("notation").unwrap()
+    ));
+    let custom_in = "custom_cmd in notation \"foo\" => 1";
+    assert!(is_in_two_stage_command_position(
+        custom_in,
+        custom_in.find("notation").unwrap()
+    ));
+    // Legitimate `let ... in` expression remains allowed:
+    let valid_let_in = "def f := let x := 0 in prefix + x";
+    assert!(!is_in_two_stage_command_position(
+        valid_let_in,
+        valid_let_in.find("prefix").unwrap()
+    ));
+}
+

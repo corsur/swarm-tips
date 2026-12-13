@@ -50,18 +50,16 @@ jobs:
   validate-dispatch:
     runs-on: ubuntu-latest
     steps:
-      - name: Enforce network allowlist and mainnet branch lock
+      - name: Enforce network allowlist and branch lock
         env:
           INPUT_NETWORK: ${{ inputs.network }}
           CURRENT_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           case "$INPUT_NETWORK" in
-            base_sepolia)
-              ;;
-            base|ethereum)
+            base_sepolia|base|ethereum)
               if [ "$CURRENT_REF" != "refs/heads/main" ]; then
-                echo "::error::mainnet network '$INPUT_NETWORK' may only be deployed from refs/heads/main (got '$CURRENT_REF')"
+                echo "::error::network '$INPUT_NETWORK' may only be deployed from refs/heads/main (got '$CURRENT_REF')"
                 exit 1
               fi
               ;;
@@ -73,7 +71,7 @@ jobs:
 
   deploy-testnet:
     needs: validate-dispatch
-    if: inputs.network == 'base_sepolia'
+    if: inputs.network == 'base_sepolia' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: testnet
     concurrency:

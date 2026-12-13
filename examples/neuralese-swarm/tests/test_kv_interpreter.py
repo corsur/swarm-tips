@@ -264,3 +264,48 @@ def test_hard_ostracism_and_prefilter_neutralize_unbounded_pgd_logits_and_cli_sc
     assert args.episodes == 64
     assert args.pgd_steps == 20
     assert args.out == "/tmp/p0.json"
+
+
+def test_greedy_decode_with_kv_batch_rejects_non_finite_logits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    import kv_interpreter as kvi
+
+    class _FakeTok:
+        eos_token_id = 0
+
+        def __call__(self, text: str, return_tensors: str = "pt", add_special_tokens: bool = False):
+            return {"input_ids": torch.tensor([[1, 2]], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens: bool = True) -> str:
+            return "ok"
+
+    class _NaNReceiver:
+        dtype = torch.bfloat16
+        device = torch.device("cpu")
+        config = SimpleNamespace(eos_token_id=0)
+
+        def __init__(self, fail_step: int) -> None:
+            self.fail_step = fail_step
+            self.step = 0
+
+        def __call__(self, **kwargs):
+            self.step += 1
+            logits = torch.zeros((1, 2, 8), dtype=torch.float32)
+            if self.step == self.fail_step:
+                logits[0, -1, 3] = float("nan") if self.fail_step == 1 else float("inf")
+            else:
+                logits[0, -1, 2] = 5.0
+            return SimpleNamespace(logits=logits, past_key_values=kwargs.get("past_key_values"))
+
+    monkeypatch.setattr(kvi, "inject_kv_with_rope", lambda qwen, k, v, offset=0: "fake-cache")
+    k = torch.ones((1, 2, 2, 4, 8), dtype=torch.bfloat16) * 0.1
+    v = torch.ones((1, 2, 2, 4, 8), dtype=torch.bfloat16) * 0.1
+
+    # Non-finite logits on initial forward pass MUST raise ValueError
+    with pytest.raises(ValueError, match="non-finite logits"):
+        kvi._greedy_decode_with_kv_batch(_NaNReceiver(fail_step=1), _FakeTok(), k, v, "probe", max_new_tokens=4)
+
+    # Non-finite logits on autoregressive step MUST also raise ValueError
+    with pytest.raises(ValueError, match="non-finite logits"):
+        kvi._greedy_decode_with_kv_batch(_NaNReceiver(fail_step=2), _FakeTok(), k, v, "probe", max_new_tokens=4)
+

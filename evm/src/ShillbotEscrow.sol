@@ -29,10 +29,10 @@ import {ChainTagged} from "./base/ChainTagged.sol";
 ///
 ///         Pause policy: state-changing entry points are `whenNotPaused`
 ///         EXCEPT the safety/liveness paths `withdraw()`, `challengeTask`,
-///         `resolveChallenge`, `defaultResolve`, and `expireTask`, which must
-///         work while paused so a pause can never run out `challengeDeadline`
-///         unchallenged (`finalizeTask` remains `whenNotPaused`), freeze a
-///         dispute, or strand an expired task's escrow.
+///         `resolveChallenge`, `defaultResolve`, `finalizeTask`, and
+///         `expireTask`, which must work while paused so a pause can never
+///         run out `challengeDeadline` unchallenged, freeze a dispute or
+///         verified payout, or strand an expired task's escrow.
 ///
 /// Task state machine (u8 values are the Solana `TaskState` wire values;
 /// `DefaultResolved = 8` is appended, never reordered):
@@ -146,6 +146,9 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     uint32 private constant MAX_VERIFICATION_TIMEOUT_SECS = 90 days;
     uint8 private constant MIN_BOND_MULTIPLIER = 2;
     uint8 private constant MAX_BOND_MULTIPLIER = 10;
+    /// Per-worker strike cooldown after an OnChainAction score-0 reopen (MED-05,
+    /// mirrors Solana `shillbot_core::SCORE_ZERO_COOLDOWN_SECONDS`).
+    uint32 public constant REOPEN_COOLDOWN_SECS = 60;
 
     event TaskCreated(
         uint64 indexed taskId, address indexed client, uint128 escrowWei, uint64 deadline, uint8 verificationKind
@@ -166,6 +169,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     error BadSignature();
     error AttestationUsed();
     error ArtifactAlreadyRejected();
+    error StrikeCooldownActive();
     error BadConfig();
     error BadKind();
     error BadEscrow();
@@ -179,6 +183,12 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     constructor(bytes32 chainTag, address initialOwner, Config memory cfg) Ownable(initialOwner) ChainTagged(chainTag) {
         _validateConfig(initialOwner, cfg);
         _applyConfig(cfg);
+    }
+
+    /// @dev Renouncing ownership would permanently brick dispute adjudication,
+    ///      config updates, and unpause recovery; forbid it explicitly (MED-05).
+    function renounceOwnership() public pure override {
+        revert BadConfig();
     }
 
     /// @dev Preserve key separation across ownership transfers: the incoming
@@ -301,6 +311,11 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         // yet expirable (expireTask opens strictly after) — dead-second parity
         // with the Solana program.
         if (block.timestamp >= t.deadline) revert DeadlinePassed();
+        // MED-05: per-worker strike cooldown after an OnChainAction score-0 reopen.
+        uint64 lastStrike = workerLastStrikeAt[msg.sender];
+        if (lastStrike > 0 && block.timestamp < uint256(lastStrike) + REOPEN_COOLDOWN_SECS) {
+            revert StrikeCooldownActive();
+        }
 
         t.worker = msg.sender;
         t.state = TaskState.Claimed;
@@ -337,6 +352,9 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         if (t.state != TaskState.Submitted) revert InvalidStatus();
         if (!t.requiresApproval) revert InvalidStatus();
         if (msg.sender != t.client) revert NotParticipant();
+        // MED-05: cannot approve past the snapshotted verification timeout
+        // (clean handoff to permissionless expireTask at `>`).
+        if (block.timestamp > uint256(t.submittedAt) + t.verificationTimeoutSecs) revert DeadlinePassed();
 
         t.state = TaskState.Approved;
         emit TaskApproved(taskId);
@@ -354,6 +372,9 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         // Checks
         TaskState required = t.requiresApproval ? TaskState.Approved : TaskState.Submitted;
         if (t.state != required) revert InvalidStatus();
+        // MED-05: reject verification past the snapshotted verification timeout
+        // (Solana parity: clean handoff to expireTask strictly after timeout).
+        if (block.timestamp > uint256(t.submittedAt) + t.verificationTimeoutSecs) revert DeadlinePassed();
         // Arms-length (Solana ArmsLengthViolation): the attester key must not
         // be the worker it is pricing.
         if (t.worker == attesterSigner()) revert NotParticipant();
@@ -384,12 +405,15 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         // `t.deadline`, reopen the task in-place to `TaskState.Open` with
         // per-submission fields cleared so another worker can claim without
         // stranding the client's escrow. Record the rejected artifact hash so
-        // nobody can resubmit it and brick verification with `AttestationUsed`.
+        // nobody can resubmit it and brick verification with `AttestationUsed`,
+        // and apply a per-worker strike cooldown (MED-05) so a failing worker
+        // cannot immediately re-claim and spam-grief the task.
         // At or after `t.deadline`, fall through to normal `Verified(0)` so the
         // client recovers full escrow.
         if (isOnChainActionPolicy && score == 0 && block.timestamp < t.deadline) {
             address prevWorker = t.worker;
             rejectedArtifacts[taskId][t.artifactHash] = true;
+            workerLastStrikeAt[prevWorker] = uint64(block.timestamp);
             t.state = TaskState.Open;
             t.worker = address(0);
             t.contentIdHash = bytes32(0);
@@ -509,8 +533,11 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     /// @notice Permissionless payout crank once the challenge window closes
     ///         unchallenged (strict `>`, Solana parity). Executes the PINNED
     ///         payment/fee from verification time — immune to any setConfig
-    ///         in between (S-03).
-    function finalizeTask(uint64 taskId) external whenNotPaused {
+    ///         in between (S-03). DELIBERATELY NOT `whenNotPaused` (MED-05):
+    ///         since `challengeTask` is also exempt from pause, challengers can
+    ///         still dispute before `challengeDeadline`, while unchallenged
+    ///         `Verified` escrows can never be frozen indefinitely by a pause.
+    function finalizeTask(uint64 taskId) external {
         Task storage t = _existing(taskId);
         if (t.state != TaskState.Verified) revert InvalidStatus();
         if (block.timestamp <= t.challengeDeadline) revert DeadlineNotReached();
@@ -609,6 +636,11 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         _unpause();
     }
 
+    /// @notice Per-worker strike timestamp set on CRIT-04 `OnChainAction` score-0
+    ///         reopen (`MED-05`, mirrors Solana `AgentState.last_strike_at`).
+    ///         Consumes 1 slot from `__gap` to preserve all prior storage slots.
+    mapping(address => uint64) public workerLastStrikeAt;
+
     /// @dev Reserved storage gap for future upgradeability / storage extensions.
-    uint256[50] private __gap;
+    uint256[49] private __gap;
 }

@@ -53,7 +53,7 @@ jobs:
     # untrusted fork PR can never reach `head_sha` checkout or mainnet secrets,
     # while preserving automatic testnet upgrades on every push to `main`.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        github.event.workflow_run.head_branch == 'main' &&
@@ -127,7 +127,9 @@ jobs:
 
   upgrade:
     needs: guard
-    if: needs.guard.outputs.changed == 'true'
+    if: >-
+      needs.guard.outputs.changed == 'true' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     uses: ./.github/workflows/_deploy-evm.yml
     with:
       contract: coordinationv4-upgrade
@@ -245,7 +247,9 @@ jobs:
 
   upgrade-xchain:
     needs: guard
-    if: needs.guard.outputs.xchain_changed == 'true'
+    if: >-
+      needs.guard.outputs.xchain_changed == 'true' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     uses: ./.github/workflows/_deploy-evm.yml
     with:
       contract: crosschain-upgrade

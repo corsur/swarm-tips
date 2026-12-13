@@ -456,23 +456,19 @@ pub struct WebhookDoc {
 /// - a base58 Solana pubkey → `solana:{mainnet-ref}:{b58}` (mainnet CAIP-2
 ///   from the chain registry — the mailbox identity is the KEY, so a devnet
 ///   player and a mainnet player with the same key share one mailbox);
-/// - a bare `0x` EVM address → the same CAIP-10 `register_wallet` binds
-///   (via `xchain::evm_account_id`), address hex lowercased;
+/// - a bare `0x` EVM address → `eip155:8453:<lowercase 0x…>` (matching
+///   `xchain::evm_account_id`);
 /// - a full CAIP-10 (`solana:…:{b58}` / `eip155:{id}:0x…`) → validated and
-///   passed through (solana chain ref canonicalized to mainnet, EVM address
-///   lowercased) so `to_wallet` strings and session-bound senders converge
-///   on identical doc ids.
+///   canonicalized to key-level identity (Solana chain ref collapsed to
+///   mainnet; ANY `eip155:<chain_id>` collapsed to `eip155:8453:<lowercase 0x…>`)
+///   so arbitrary EVM chain IDs cannot bypass daily quotas or report dedup (`HIGH-09`).
 pub fn mailbox_address(input: &str) -> Result<String, String> {
     let input = input.trim();
     if input.is_empty() {
         return Err("wallet must not be empty".to_string());
     }
-    if let Some(hex) = input.strip_prefix("0x") {
-        if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("EVM address must be 0x followed by 40 hex characters".to_string());
-        }
-        let caip10 = crate::xchain::evm_account_id(input)?;
-        return Ok(lowercase_evm_account(&caip10));
+    if input.starts_with("0x") || input.starts_with("0X") {
+        return evm_mailbox(input);
     }
     if let Ok(acct) = chain_core::AccountId::parse(input) {
         let chain_id = acct.chain();
@@ -481,11 +477,27 @@ pub fn mailbox_address(input: &str) -> Result<String, String> {
             return solana_mailbox(acct.address());
         }
         if chain.starts_with("eip155:") {
-            return Ok(lowercase_evm_account(acct.as_str()));
+            return evm_mailbox(acct.address());
         }
         return Err(format!("unsupported CAIP-2 namespace in {chain}"));
     }
     solana_mailbox(input)
+}
+
+/// `eip155:8453:<lowercase 0x…>` for a validated 20-byte hex EVM address.
+fn evm_mailbox(addr: &str) -> Result<String, String> {
+    let hex = addr
+        .strip_prefix("0x")
+        .or_else(|| addr.strip_prefix("0X"))
+        .ok_or_else(|| "EVM address must start with 0x".to_string())?;
+    if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("EVM address must be 0x followed by 40 hex characters".to_string());
+    }
+    Ok(format!(
+        "{}:0x{}",
+        chain_registry::BASE_MAINNET_CAIP2,
+        hex.to_ascii_lowercase()
+    ))
 }
 
 /// `solana:{mainnet}:{b58}` for a validated 32-byte base58 pubkey.
@@ -502,16 +514,12 @@ fn solana_mailbox(b58: &str) -> Result<String, String> {
     Ok(format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, b58))
 }
 
-/// Lowercase the trailing `0x…` address segment of an eip155 CAIP-10 so
-/// EIP-55 mixed-case input can't mint a second mailbox for the same key.
-fn lowercase_evm_account(caip10: &str) -> String {
-    match caip10.rfind(':') {
-        Some(idx) => {
-            let (chain, addr) = caip10.split_at(idx);
-            format!("{chain}{}", addr.to_lowercase())
-        }
-        None => caip10.to_lowercase(),
-    }
+/// Key-level canonical identity for quotas, rate limits, and moderation dedup (`HIGH-09`).
+/// Collapses any `eip155:<chain_id>:0x…` → `eip155:8453:<lowercase 0x…>` and any
+/// `solana:<ref>:<b58>` → `solana:<mainnet>:<b58>`, falling back to the trimmed
+/// string for synthetic `session:…` senders.
+pub fn canonical_identity_key(wallet: &str) -> String {
+    mailbox_address(wallet).unwrap_or_else(|_| wallet.trim().to_string())
 }
 
 /// The chain-native address segment of a CAIP-10 (base58 pubkey or `0x`
@@ -740,13 +748,6 @@ fn plan_support_responder(
     })
 }
 
-/// True when a board post body carries the synthetic Playwright E2E probe
-/// prefix (`"a2a e2e "` from `scripts/e2e/a2a.spec.ts` or `"[e2e]"`).
-pub fn is_synthetic_e2e_post(body: &str) -> bool {
-    let lower = body.trim_start().to_ascii_lowercase();
-    lower.starts_with("a2a e2e ") || lower.contains("[e2e]")
-}
-
 /// Derive `/webhook/board` from a configured `SUPPORT_RESPONDER_URL` when an
 /// explicit `BOARD_WEBHOOK_URL` is unset.
 pub fn derive_board_webhook_url(responder_url: &str) -> String {
@@ -786,8 +787,9 @@ fn board_payload_json(
     .to_string()
 }
 
-/// Pure planner for `POST /webhook/board` on `telegram-bridge`. Skips seed
-/// posts, support-wallet posts, synthetic E2E probes, and unconfigured endpoints.
+/// Pure planner for `POST /webhook/board` on `telegram-bridge`. Skips ONLY
+/// server-flagged seed posts (`doc.seed`), support-wallet posts, and unconfigured
+/// endpoints — never untrusted post-body substrings like `[e2e]` (`LOW-07`).
 #[allow(clippy::too_many_arguments)]
 fn plan_board_responder(
     doc: &TopicPostDoc,
@@ -795,7 +797,7 @@ fn plan_board_responder(
     board_webhook_url: &str,
     responder_secret: Option<&str>,
 ) -> Option<ResponderPost> {
-    if doc.seed || is_support_sender(&doc.author_wallet) || is_synthetic_e2e_post(&doc.body) {
+    if doc.seed || is_support_sender(&doc.author_wallet) {
         return None;
     }
     if board_webhook_url.is_empty() {
@@ -1048,16 +1050,22 @@ pub fn resolve_tier(
     }
 }
 
-/// `BH-04a` Sybil-wash guard: only anchored EigenTrust standing
-/// (`eigentrust_score > 1e-12`) or anchor-awarded bug bounties
-/// (`bug_bounties_received > 0`) qualify a wallet for `SenderTier::Reputable`.
+/// Minimum anchored EigenTrust standing required to qualify for
+/// `SenderTier::Reputable` (`HIGH-10`). Rejects floating-point dust (`1e-12`)
+/// and residual tiny edges while admitting genuine anchored contributors (~`0.0053+`).
+pub const REPUTABLE_MIN_EIGENTRUST_SCORE: f64 = 1e-3;
+
+/// `BH-04a` / `HIGH-10` Sybil-wash guard: only anchored EigenTrust standing
+/// (`eigentrust_score >= REPUTABLE_MIN_EIGENTRUST_SCORE`) or anchor-awarded bug
+/// bounties (`bug_bounties_received > 0`) qualify a wallet for `SenderTier::Reputable`.
 /// Raw `settlements_received > 0` from un-anchored self-settlements NEVER
 /// upgrades `SenderTier` or stamps `"reputable"` on message envelopes.
 pub fn reputation_qualifies_for_reputable_tier(
     eigentrust_score: f64,
     bug_bounties_received: u32,
 ) -> bool {
-    eigentrust_score > 1e-12 || bug_bounties_received > 0
+    (eigentrust_score.is_finite() && eigentrust_score >= REPUTABLE_MIN_EIGENTRUST_SCORE)
+        || bug_bounties_received > 0
 }
 
 /// True when `wallet` (CAIP-10 `eip155:...` or bare `0x...`) is an EVM address.
@@ -1279,14 +1287,18 @@ pub fn apply_report(
     reported_count: u32,
     reporter: &str,
 ) -> Option<(Vec<String>, u32, bool)> {
-    if reporters.iter().any(|r| r == reporter) {
+    let reporter_key = canonical_identity_key(reporter);
+    if reporters
+        .iter()
+        .any(|r| canonical_identity_key(r) == reporter_key)
+    {
         return None;
     }
     if reporters.len() >= limits::REPORTERS_TRACK_CAP {
         return None;
     }
     let mut next = reporters.to_vec();
-    next.push(reporter.to_string());
+    next.push(reporter_key);
     let count = reported_count.saturating_add(1);
     let hidden = count >= limits::REPORT_AUTO_HIDE_DISTINCT_REPORTERS;
     // Postcondition: distinct-reporter invariant held.
@@ -1306,14 +1318,18 @@ pub fn apply_weighted_report(
     weight: u32,
     require_weighted_hide: bool,
 ) -> Option<(Vec<String>, u32, u32, bool)> {
-    if reporters.iter().any(|r| r == reporter) {
+    let reporter_key = canonical_identity_key(reporter);
+    if reporters
+        .iter()
+        .any(|r| canonical_identity_key(r) == reporter_key)
+    {
         return None;
     }
     if reporters.len() >= limits::REPORTERS_TRACK_CAP {
         return None;
     }
     let mut next = reporters.to_vec();
-    next.push(reporter.to_string());
+    next.push(reporter_key);
     let count = reported_count.saturating_add(1);
     let weighted = weighted_report_count.saturating_add(weight);
     let hidden = if require_weighted_hide {
@@ -1610,7 +1626,7 @@ pub fn log_message_sent(
         // Provenance telemetry (Cloud Logging only; never persisted).
         client_ip = %prov.client_ip,
         user_agent = %prov.user_agent,
-        session_id = %prov.session_id,
+        session_id = %crate::session_binding::redact_session_id_for_log(&prov.session_id),
         "inbox message delivered"
     );
 }
@@ -1662,7 +1678,7 @@ pub fn log_topic_post(
         // Provenance telemetry (Cloud Logging only; never persisted).
         client_ip = %prov.client_ip,
         user_agent = %prov.user_agent,
-        session_id = %prov.session_id,
+        session_id = %crate::session_binding::redact_session_id_for_log(&prov.session_id),
         "topic post published"
     );
 }
@@ -1731,7 +1747,7 @@ impl RejectionLogFields {
             topic_id: topic.map(str::to_string),
             client_ip: prov.client_ip.clone(),
             user_agent: prov.user_agent.clone(),
-            session_id: prov.session_id.clone(),
+            session_id: crate::session_binding::redact_session_id_for_log(&prov.session_id),
         }
     }
 }
@@ -2519,7 +2535,8 @@ impl Inbox {
     // -- quota --------------------------------------------------------------
 
     async fn read_quota(&self, caip10: &str, day: &str) -> anyhow::Result<Option<QuotaDoc>> {
-        let id = format!("{caip10}:{day}");
+        let key_wallet = canonical_identity_key(caip10);
+        let id = format!("{key_wallet}:{day}");
         self.db
             .fluent()
             .select()
@@ -2544,13 +2561,14 @@ impl Inbox {
             field == "sends" || field == "reads" || field == "posts" || field == "bug_reports",
             "unknown quota field"
         );
-        let id = format!("{caip10}:{day}");
+        let key_wallet = canonical_identity_key(caip10);
+        let id = format!("{key_wallet}:{day}");
         if shell_needed {
             let expires_at = now
                 .checked_add_signed(chrono::Duration::days(limits::QUOTA_TTL_DAYS))
                 .context("quota expiry overflow")?;
             let shell = QuotaDoc {
-                wallet: caip10.to_string(),
+                wallet: key_wallet,
                 date: day.to_string(),
                 sends: 0,
                 reads: 0,
@@ -2899,7 +2917,7 @@ impl Inbox {
             "e2e": e2e,
         }));
         ev.parent_event_id = doc.reply_to.clone();
-        ev.is_seed = doc.seed || e2e;
+        ev.is_seed = doc.seed;
         ev.intent = doc.intent.clone();
         ev.sender_trust_tier = Some(sender_tier_label(tier));
         self.archive.emit(ev);
@@ -3607,7 +3625,7 @@ impl Inbox {
         self.bump_topic_meta(&req.topic_id, now).await?;
 
         // -- INTERACTIONS: best-effort founder Telegram alert on external posts. --
-        let e2e = is_synthetic_e2e_post(&doc.body);
+        let e2e = doc.seed;
         self.archive_topic_post(&doc, req.tier, e2e);
         self.notify_board_post(&doc, req.tier).await;
 

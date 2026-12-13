@@ -88,11 +88,12 @@ def check_schema(input_value: Any) -> Optional[str]:
 
 
 def _is_pubkey(v: Any) -> bool:
-    """Base58, decodes to exactly 32 bytes."""
-    if not isinstance(v, str) or not v:
+    """Canonical Base58 (no whitespace), decodes to exactly 32 bytes."""
+    if not isinstance(v, str) or not v or len(v) > 44 or any(ch.isspace() for ch in v):
         return False
     try:
-        return len(base58.b58decode(v)) == 32
+        raw = base58.b58decode(v)
+        return len(raw) == 32 and base58.b58encode(raw).decode("ascii") == v
     except Exception:
         return False
 
@@ -102,7 +103,7 @@ def _is_u8(v: Any) -> bool:
 
 
 def _is_decimal_u64(v: Any) -> bool:
-    if not isinstance(v, str) or not _DECIMAL_U64.fullmatch(v):
+    if not isinstance(v, str) or not (1 <= len(v) <= 20) or not _DECIMAL_U64.fullmatch(v):
         return False
     if len(v) > 1 and v.startswith("0"):
         return False

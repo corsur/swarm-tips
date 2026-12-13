@@ -353,6 +353,8 @@ def _greedy_decode_with_kv_batch(
             past_key_values=cache,
             use_cache=True,
         )
+        if not torch.isfinite(out.logits).all():
+            raise ValueError("receiver produced non-finite logits during KV greedy decoding")
         next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
         past = out.past_key_values
 
@@ -374,6 +376,8 @@ def _greedy_decode_with_kv_batch(
                 past_key_values=past,
                 use_cache=True,
             )
+            if not torch.isfinite(out.logits).all():
+                raise ValueError("receiver produced non-finite logits during KV greedy decoding")
             next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
             past = out.past_key_values
             cur_pos += 1

@@ -717,12 +717,16 @@ impl SwarmTipsMcp {
         let tier = self.state.inbox.resolve_sender_tier(&me, true).await;
         match args.action.trim().to_ascii_lowercase().as_str() {
             "init_upload" => {
+                let client_ip = api_transport::current_caller()
+                    .map(|c| c.peer.ip())
+                    .or_else(|| crate::rate_limit::extract_gcp_lb_client_ip(&parts.headers));
                 let receipt = self
                     .state
                     .comms
-                    .init_latent_upload(
+                    .init_latent_upload_with_ip(
                         &me,
                         tier,
+                        client_ip,
                         crate::comms::InitLatentUploadRequest {
                             room_id: args.room_id,
                             to_wallet: args.to_wallet,

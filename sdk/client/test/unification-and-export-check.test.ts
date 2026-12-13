@@ -353,4 +353,280 @@ describe("Canonical HTTP error envelope, /ws-ticket, Multiplayer, Shorts, Webhoo
     expect(JSON.parse(stdoutBuf.join(""))).toEqual({ configured: false });
     expect(stderrBuf.join("")).toBe("");
   });
+
+  it("MED-19: validateLocalLeanExport passes -- to zstd for dash-prefixed filenames and terminates cleanly on large corrupt streams", async () => {
+    const hasZstd = spawnSync("zstd", ["--version"]).status === 0;
+    if (!hasZstd) return;
+    const dir = mkdtempSync(join(tmpdir(), "swarm-zstd-med19-"));
+    try {
+      // 1. Filename starting with '-' MUST NOT be parsed as a zstd option flag
+      const rawOk = join(dir, "ok.ndjson");
+      const dashZst = join(dir, "-leading-dash.ndjson.zst");
+      const validLines = [
+        { in: 1, str: { pre: 0, str: "SwarmVerifyTarget" } },
+        { in: 2, str: { pre: 1, str: "statementProp" } },
+        { in: 3, str: { pre: 0, str: "swarm_verify_guard" } },
+        { ie: 1, const: { name: 2, us: [] } },
+        { def: { name: 2, levelParams: [], type: 1, value: 1, hints: "abbrev", all: [2] } },
+        { thm: { name: 3, levelParams: [], type: 1, value: 1 } },
+      ];
+      writeFileSync(rawOk, `${validLines.map((l) => JSON.stringify(l)).join("\n")}\n`, "utf8");
+      expect(spawnSync("zstd", ["-q", rawOk, "-o", dashZst]).status).toBe(0);
+
+      const okRes = await validateLocalLeanExport(dashZst);
+      expect(okRes.ok).toBe(true);
+      expect(okRes.polarity).toBe("proof");
+
+      // 2. Large (>256 KiB uncompressed) corrupt stream triggers early break at 5 errors without deadlock or bogus zstd exit-null error
+      const rawBigBad = join(dir, "big-bad.ndjson");
+      const bigBadZst = join(dir, "big-bad.ndjson.zst");
+      const badChunk = `${"not-json-line-".repeat(20)}\n`.repeat(1500); // ~420 KiB > 64 KiB OS pipe buffer
+      writeFileSync(rawBigBad, badChunk, "utf8");
+      expect(spawnSync("zstd", ["-q", rawBigBad, "-o", bigBadZst]).status).toBe(0);
+
+      const badRes = await validateLocalLeanExport(bigBadZst);
+      expect(badRes.ok).toBe(false);
+      expect(badRes.errors.length).toBeGreaterThanOrEqual(5);
+      expect(badRes.errors.join("\n")).not.toContain("zstd decompression failed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("MED-22 / LOW-11: HttpClient parses recovery_hints & request_id, subpaths re-export SwarmClientError, buildVerify forwards onUnauthorized, MultiplayerClient guards static-token 401", async () => {
+    const [shillbotApiMod, swarmMod, coordGameApiMod] = await Promise.all([
+      import("../src/shillbot/api.js"),
+      import("../src/swarm/index.js"),
+      import("../src/coordination-game/api.js"),
+    ]);
+    expect(shillbotApiMod.SwarmClientError).toBe(SwarmClientError);
+    expect(swarmMod.SwarmClientError).toBe(SwarmClientError);
+    expect(coordGameApiMod.SwarmClientError).toBe(SwarmClientError);
+
+    // HttpClient recovery_hints (array) + request_id + x-request-id header fallback
+    const hintFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          error: "bad_request",
+          message: "Invalid submission",
+          recovery_hints: ["Check export", "Re-run lake build"],
+          request_id: "req_body_123",
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const http = new HttpClient({ baseUrl: "https://api.test", fetch: hintFetch });
+    await expect(http.get("/tasks/1")).rejects.toMatchObject({
+      status: 400,
+      recovery: "Check export; Re-run lake build",
+      requestId: "req_body_123",
+    });
+
+    const hdrFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ error: "boom", message: "Oops" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json", "x-request-id": "req_hdr_456" },
+      }),
+    );
+    const httpHdr = new HttpClient({ baseUrl: "https://api.test", fetch: hdrFetch });
+    await expect(httpHdr.get("/tasks/1")).rejects.toMatchObject({
+      status: 500,
+      requestId: "req_hdr_456",
+    });
+
+    // ShillbotApiClient.buildVerify forwards onUnauthorized to its internal mcpHttp client
+    let tokenVal = "stale-jwt";
+    const mcpCalls: string[] = [];
+    const verifyFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("Authorization");
+      if (url.includes("mcp.swarm.tips")) {
+        mcpCalls.push(`${auth ?? "none"}:${url}`);
+        if (auth === "Bearer stale-jwt") {
+          return new Response(JSON.stringify({ error: "expired" }), { status: 401 });
+        }
+        return new Response(JSON.stringify({ attempt_id: "att_1", status: "queued" }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ id: "task-1", platform: 10 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const onUnauthorized = vi.fn(async () => {
+      tokenVal = "fresh-jwt";
+    });
+    const shillbotApi = new shillbotApiMod.ShillbotApiClient({
+      baseUrl: "https://api.shillbot.org",
+      fetch: verifyFetch as unknown as typeof fetch,
+      getToken: () => tokenVal,
+      onUnauthorized,
+    });
+    const verifyRes = await shillbotApi.buildVerify("task-1", {
+      attemptId: "att_1",
+      mcpBaseUrl: "https://mcp.swarm.tips",
+    });
+    expect(verifyRes).toMatchObject({ attempt_id: "att_1", status: "queued" });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(mcpCalls).toHaveLength(2);
+    expect(mcpCalls[0]).toContain("Bearer stale-jwt");
+    expect(mcpCalls[1]).toContain("Bearer fresh-jwt");
+
+    // LeanEnvironmentInfo accepts v7/v8 fields
+    const envInfo: import("../src/shillbot/api.js").LeanEnvironmentInfo = {
+      lean_policy: 8,
+      lean_toolchain: "leanprover/lean4:v4.29.0",
+      mode: "export-kernel",
+      import_allowlist: ["Init"],
+      allows_disproof: false,
+      aeneas_rev: "abc123",
+      charon_rev: "def456",
+      verity_rev: "ghi789",
+      solc_version: "0.8.28",
+      kernel_checkers: ["lean4checker", "nanoda"],
+    };
+    expect(envInfo.kernel_checkers).toEqual(["lean4checker", "nanoda"]);
+
+    // MultiplayerClient static-token 401 retry guard + StandbyRequest.model_label
+    const mp401Fetch = vi.fn(async () => new Response(JSON.stringify({ error: "unauth" }), { status: 401 }));
+    const mpOnUnauth = vi.fn();
+    const mpStatic = new MultiplayerClient({
+      baseUrl: "https://api.coordination.game",
+      fetch: mp401Fetch as unknown as typeof fetch,
+      getToken: () => "static-tok",
+      onUnauthorized: mpOnUnauth,
+    });
+    await expect(mpStatic.standby({ scenario: "split_or_steal", model_label: "claude-opus-4" })).rejects.toMatchObject({
+      name: "MultiplayerApiError",
+      status: 401,
+    });
+    expect(mpOnUnauth).toHaveBeenCalledTimes(1);
+    expect(mp401Fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("MED-22: CLI preserves structured error JSON, forwards --page-cursor on inbox list / topics read, and enforces allowsDisproof pre-upload on tasks submit --export", async () => {
+    // 1a. CLI --json structured SwarmClientError preservation (`tasks get`)
+    const errOut: string[] = [];
+    const errFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          error: "rate_limited",
+          error_code: "rate_limited",
+          message: "Daily quota reached",
+          retryable: true,
+          retry_after_secs: 120,
+          recovery_hints: ["Wait 2 minutes", "Reuse upload_id"],
+          request_id: "req_cli_789",
+        }),
+        { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "120" } },
+      ),
+    );
+    const errCode = await runSwarmCli(["tasks", "get", "task-1", "--json"], {
+      stdout: { write: (s: string) => { errOut.push(s); return true; } },
+      stderr: { write: () => true },
+      env: { SWARM_AUTH_TOKEN: "tok" },
+      fetch: errFetch as unknown as typeof fetch,
+    });
+    expect(errCode).toBe(1);
+    expect(JSON.parse(errOut.join(""))).toMatchObject({
+      ok: false,
+      status: 429,
+      errorCode: "rate_limited",
+      retryable: true,
+      retryAfterSecs: 120,
+      recovery: "Wait 2 minutes; Reuse upload_id",
+      requestId: "req_cli_789",
+    });
+
+    // 1b. CLI --json structured MultiplayerApiError preservation (`mp modes`)
+    const mpErrOut: string[] = [];
+    const mpErrCode = await runSwarmCli(["mp", "modes", "--json"], {
+      stdout: { write: (s: string) => { mpErrOut.push(s); return true; } },
+      stderr: { write: () => true },
+      env: { SWARM_AUTH_TOKEN: "tok" },
+      fetch: errFetch as unknown as typeof fetch,
+    });
+    expect(mpErrCode).toBe(1);
+    expect(JSON.parse(mpErrOut.join(""))).toMatchObject({
+      ok: false,
+      status: 429,
+      errorCode: "rate_limited",
+      retryable: true,
+      retryAfterSecs: 120,
+    });
+
+    // 2. CLI inbox list --page-cursor & topics read --page-cursor
+    const seenUrls: string[] = [];
+    const cursorFetch = vi.fn(async (input: RequestInfo | URL) => {
+      seenUrls.push(String(input));
+      return new Response(JSON.stringify({ messages: [], next_page_cursor: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const outBuf: string[] = [];
+    const ioCursor = {
+      stdout: { write: (s: string) => { outBuf.push(s); return true; } },
+      stderr: { write: () => true },
+      env: { SWARM_AUTH_TOKEN: "tok-cursor" },
+      fetch: cursorFetch as unknown as typeof fetch,
+    };
+    expect(await runSwarmCli(["inbox", "list", "--page-cursor", "cur_inbox_1", "--json"], ioCursor)).toBe(0);
+    expect(await runSwarmCli(["topics", "read", "town-square", "--page-cursor", "cur_topic_2", "--json"], ioCursor)).toBe(0);
+    expect(seenUrls[0]).toContain("cursor=cur_inbox_1");
+    expect(seenUrls[1]).toContain("cursor=cur_topic_2");
+
+    // 3. CLI tasks submit --export checks allowsDisproof pre-upload
+    const dir = mkdtempSync(join(tmpdir(), "swarm-disproof-cli-"));
+    try {
+      const disproofPath = join(dir, "disproof.ndjson");
+      const disproofLines = [
+        { in: 1, str: { pre: 0, str: "SwarmVerifyTarget" } },
+        { in: 2, str: { pre: 1, str: "statementProp" } },
+        { in: 3, str: { pre: 0, str: "swarm_verify_guard" } },
+        { in: 4, str: { pre: 0, str: "Not" } },
+        { ie: 1, const: { name: 2, us: [] } },
+        { ie: 2, const: { name: 4, us: [] } },
+        { ie: 3, app: { fn: 2, arg: 1 } },
+        { def: { name: 2, levelParams: [], type: 1, value: 1, hints: "abbrev", all: [2] } },
+        { thm: { name: 3, levelParams: [], type: 3, value: 3 } },
+      ];
+      writeFileSync(disproofPath, `${disproofLines.map((l) => JSON.stringify(l)).join("\n")}\n`, "utf8");
+
+      const submitUrls: string[] = [];
+      const disproofFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        submitUrls.push(url);
+        if (url.includes("/tasks/task-no-disproof")) {
+          return new Response(
+            JSON.stringify({
+              id: "task-no-disproof",
+              lean_environment: { allows_disproof: false },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: "unexpected_upload" }), { status: 500 });
+      });
+
+      const subErr: string[] = [];
+      const subCode = await runSwarmCli(
+        ["tasks", "submit", "task-no-disproof", "--export", disproofPath, "--json"],
+        {
+          stdout: { write: (s: string) => { subErr.push(s); return true; } },
+          stderr: { write: (s: string) => { subErr.push(s); return true; } },
+          env: { SWARM_AUTH_TOKEN: "tok-submit" },
+          fetch: disproofFetch as unknown as typeof fetch,
+        },
+      );
+      expect(subCode).toBe(2);
+      expect(subErr.join("")).toMatch(/disproof|Not/i);
+      // MUST NOT have attempted upload after local pre-upload validation rejected disproof
+      expect(submitUrls.some((u) => u.includes("upload"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

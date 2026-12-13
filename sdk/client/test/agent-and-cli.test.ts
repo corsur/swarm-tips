@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -968,6 +968,22 @@ describe("C6 CLI security, keyfile permissions, swarm tx verify --json, and Pyth
         wallet: kp.publicKey.toBase58(),
         chain: "solana",
       });
+
+      if (process.platform !== "win32") {
+        const linkPath = resolve(dir, "id-link.json");
+        symlinkSync(keyPath, linkPath);
+        let errLink = "";
+        const codeLink = await runSwarmCli(
+          ["auth", "whoami", "--keypair-file", linkPath, "--json"],
+          {
+            stdout: { write: (s) => ((errLink += s), true), isTTY: false },
+            stderr: { write: (s) => ((errLink += s), true) },
+            env: {},
+          },
+        );
+        expect(codeLink).toBe(2);
+        expect(errLink).toMatch(/symbolic link/);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -2402,12 +2418,57 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
       recentBlockhash: blockhash,
       taskPda: taskKey,
     });
+    // HIGH-02: omitting expected.payoutTo MUST fail closed even when set_payout_to targets deriveAdvancePda(fee_payer, wallet)
+    expect(() =>
+      verifyBuiltTransaction(sponsoredClaim.unsigned_tx, {
+        action: "claim",
+        network: "devnet",
+        wallet,
+        taskPda: taskKey,
+      }),
+    ).toThrow(/Unexpected set_payout_to instruction/);
     expect(
       verifyBuiltTransaction(sponsoredClaim.unsigned_tx, {
         action: "claim",
         network: "devnet",
         wallet,
         taskPda: taskKey,
+        payoutTo: adv.toBase58(),
+      }).fee_payer,
+    ).toBe(sponsor);
+
+    const baseSponsoredSubmit = buildSubmit({
+      wallet,
+      sponsor,
+      network: "devnet",
+      recentBlockhash: blockhash,
+      taskPda: taskKey,
+      contentId: "proof-content-id",
+    });
+    const claimTx = Transaction.from(Buffer.from(sponsoredClaim.unsigned_tx, "base64"));
+    const setPayoutIx = claimTx.instructions[claimTx.instructions.length - 1];
+    const submitWithPayoutTx = Transaction.from(Buffer.from(baseSponsoredSubmit.unsigned_tx, "base64"));
+    submitWithPayoutTx.add(setPayoutIx);
+    const sponsoredSubmitUnsigned = submitWithPayoutTx
+      .serialize({ requireAllSignatures: false, verifySignatures: false })
+      .toString("base64");
+    expect(() =>
+      verifyBuiltTransaction(sponsoredSubmitUnsigned, {
+        action: "submit",
+        network: "devnet",
+        wallet,
+        taskPda: taskKey,
+        contentId: "proof-content-id",
+      }),
+    ).toThrow(/Unexpected set_payout_to instruction/);
+    expect(
+      verifyBuiltTransaction(sponsoredSubmitUnsigned, {
+        action: "submit",
+        network: "devnet",
+        wallet,
+        taskPda: taskKey,
+        contentId: "proof-content-id",
+        payoutTo: adv.toBase58(),
       }).fee_payer,
     ).toBe(sponsor);
 
@@ -2425,6 +2486,7 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
         network: "devnet",
         wallet,
         taskPda: taskKey,
+        payoutTo: adv.toBase58(),
       }),
     ).toThrow(TransactionMismatchError);
 

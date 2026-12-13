@@ -58,22 +58,68 @@ describe("CoordinationGameApiClient", () => {
 });
 
 describe("CoordinationGameWebSocketClient", () => {
-  it("queues application messages and flushes them after connection", () => {
+  it("queues application messages and flushes them after ticket-authenticated connection", async () => {
     const sockets: WebSocketLike[] = [];
     const factory = vi.fn((_url: string) => {
       const socket: WebSocketLike & { sent: string[] } = { readyState: 0, sent: [], onopen: null, onclose: null, onmessage: null, onerror: null, send(value) { this.sent.push(value); }, close() { this.readyState = 3; } };
       sockets.push(socket);
       return socket;
     });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("https://game.test/ws-ticket");
+      expect(init?.method).toBe("POST");
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer t");
+      return new Response(JSON.stringify({ ticket: "ws-ticket-123" }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
     const client = new CoordinationGameWebSocketClient({ baseUrl: "https://game.test", token: "t", network: "eip155:84532", webSocket: factory });
     client.connect();
     client.send({ type: "chat", text: "hello" });
     client.send({ type: "ping" });
+
+    // Wait for async /ws-ticket mint microtasks to open the socket
+    await vi.waitFor(() => expect(sockets.length).toBe(1));
     sockets[0].readyState = 1;
     sockets[0].onopen?.();
     expect((sockets[0] as WebSocketLike & { sent: string[] }).sent.map((value) => JSON.parse(value))).toEqual([{ type: "chat", text: "hello" }]);
+    expect(factory.mock.calls[0][0]).toContain("ticket=ws-ticket-123");
     expect(factory.mock.calls[0][0]).toContain("network=eip155:84532");
+    expect(factory.mock.calls[0][0]).not.toContain("token=");
     client.close();
+  });
+
+  it("HIGH-11: fails closed when /ws-ticket minting fails and never leaks raw bearer token in WS URL", async () => {
+    const factory = vi.fn(() => {
+      throw new Error("socket factory must never be called when /ws-ticket fails");
+    });
+    const setTimeoutSpy = vi.fn(() => 1 as unknown as ReturnType<typeof globalThis.setTimeout>);
+    const client = new CoordinationGameWebSocketClient({
+      baseUrl: "https://game.test",
+      token: "secret-session-jwt",
+      fetch: async () => new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }),
+      webSocket: factory,
+      setTimeout: setTimeoutSpy as unknown as typeof globalThis.setTimeout,
+      clearTimeout: vi.fn() as unknown as typeof globalThis.clearTimeout,
+    });
+
+    await client.connectWithTicket();
+    expect(factory).not.toHaveBeenCalled();
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+    client.close();
+  });
+
+  it("HIGH-11: fails closed when useTicket is explicitly disabled", () => {
+    const factory = vi.fn();
+    const client = new CoordinationGameWebSocketClient({
+      baseUrl: "https://game.test",
+      token: "secret-session-jwt",
+      useTicket: false,
+      webSocket: factory as unknown as (url: string) => WebSocketLike,
+    });
+    expect(() => client.connect()).toThrow(SwarmClientError);
+    expect(() => client.connect()).toThrow(/Raw \?token= WebSocket query authentication is disabled/);
+    expect(factory).not.toHaveBeenCalled();
   });
 });
 

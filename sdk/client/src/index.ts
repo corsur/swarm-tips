@@ -170,6 +170,7 @@ export {
   type SetLatentCapabilitiesInput,
   type SwarmCommsClientOpts,
   type SwarmRoomDoc,
+  type ValidateSafetensorsOptions,
   type ValidatedSafetensorsHeader,
 } from "./inbox/comms.js";
 

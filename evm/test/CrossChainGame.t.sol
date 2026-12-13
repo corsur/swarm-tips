@@ -597,7 +597,12 @@ contract CrossChainGameTest is Test {
         vm.expectRevert(CrossChainGame.DeadlineNotReached.selector);
         game.refundNoCert(id);
 
-        vm.warp(block.timestamp + 1 days + 1);
+        // CRIT-2: still reverts through fundDeadline + 2 * SKEW.
+        vm.warp(block.timestamp + 1 days + 2 * SKEW);
+        vm.expectRevert(CrossChainGame.DeadlineNotReached.selector);
+        game.refundNoCert(id);
+
+        vm.warp(block.timestamp + 1);
         uint256 before = player.balance;
         game.refundNoCert(id);
         assertEq(player.balance + game.withdrawable(player), before + STAKE);
@@ -1267,7 +1272,8 @@ contract CrossChainGameTest is Test {
         assertEq(uint8(_status(idClean)), uint8(CrossChainGame.Status.Settled), "settled cleanly from Claiming");
         assertEq(player.balance + game.withdrawable(player), before + 2 * STAKE, "winner paid");
 
-        // Case 2: Status.Claiming with counterEquivocated == true -> mutual settle reverts InvalidStatus.
+        // Case 2 (CRIT-1): Status.Claiming with counterEquivocated == true -> 3-of-3 OutcomeCert
+        // settle STILL SUCCEEDS so a counterparty cannot DoS honest settlement by self-equivocating!
         bytes32 idCounterEq = keccak256("settle-from-claiming-counter-eq");
         _fund(idCounterEq, true);
         _lock(idCounterEq, STAKE);
@@ -1283,9 +1289,11 @@ contract CrossChainGameTest is Test {
             _sign(counterSessionPk, CertLib.checkpointDigest(b))
         );
 
+        uint256 poolFreeBefore = game.poolFree();
         CertLib.OutcomeCert memory ocEq = _outcome(idCounterEq, ldEq, CertLib.HETERO_P2_WINS);
-        vm.expectRevert(CrossChainGame.InvalidStatus.selector);
         game.settle(certEq, ocEq, _liveSigs(certEq), _ocSigs(ocEq));
+        assertEq(uint8(_status(idCounterEq)), uint8(CrossChainGame.Status.Settled), "counter-eq overridden by 3-of-3 cert");
+        assertEq(game.poolFree(), poolFreeBefore + 2 * STAKE, "LoseAll OutcomeCert reimburses float pool");
     }
 
     /// SF1: Even when Leg A exercises every legal step up to its fixed global
@@ -1371,13 +1379,13 @@ contract CrossChainGameTest is Test {
     /// Cross-chain clock-skew / late-supersede float-drain regression test:
     /// 1) Past `stepClaimDeadline(step 1) = D + 2*W`, a local `WinAll` `openClaim`
     ///    MUST revert `DeadlinePassed`, while a local `LoseAll` mirror `openClaim`
-    ///    SUCCEEDS up to `timeoutOpensAt`, marks `lateMirrorClaim[id] = true`,
+    ///    SUCCEEDS up to `min(D + (k+2)*W, D + 6*W)`, marks `lateMirrorClaim[id] = true`,
     ///    blocks `refundTimeout` flat-refund, and reimburses 100% of stake to the pool.
     /// 2) If a stale `LoseAll` `cp1` is filed in the late mirror window (`D + 3*W`),
     ///    an honest player superseding with a higher-step `WinAll` `cp3` within its
     ///    fixed global deadline (`<= D + 4*W`) gets capped to `HOMOG_BOTH_CORRECT`
     ///    (`KeepStake`: 100% stake back, 0 tranche drawn).
-    /// 3) Strictly past `timeoutOpensAt`, even `LoseAll` reverts `DeadlinePassed`.
+    /// 3) Strictly past the late-mirror deadline, even `LoseAll` reverts `DeadlinePassed`.
     function test_clockSkew_lateMirrorOpenClaim_blocksFloatDrain_and_capsWinAllSupersede() public {
         uint256 baseSnap = vm.snapshotState();
 
@@ -1425,7 +1433,7 @@ contract CrossChainGameTest is Test {
         bytes32 ldC = CertLib.matchLiveDigest(certC);
         (,,,,,,,,,, uint64 matchDeadlineC,, uint64 settleOpenC,,,,) = game.matches(idCap);
 
-        vm.warp(matchDeadlineC + 3 * CLAIM_WINDOW); // late mirror window for step 1 (> D + 2*W), still <= D + 4*W for step 3
+        vm.warp(matchDeadlineC + 3 * CLAIM_WINDOW); // late mirror window for step 1 (> D + 2*W, <= D + 3*W), still <= D + 4*W for step 3
         CertLib.Checkpoint memory cpStaleLose = _checkpoint(ldC, 1, 255, 255, 1); // TIMEOUT_P1_WINS = LoseAll for P2
         game.openClaim(certC, cpStaleLose, _liveSigs(certC), _cpSigs(cpStaleLose));
         assertTrue(game.lateMirrorClaim(idCap));
@@ -1497,12 +1505,25 @@ contract CrossChainGameTest is Test {
         CertLib.Checkpoint memory cp1A = _checkpoint(ldA, 1, 255, 255, 1); // TIMEOUT_P1_WINS = WinAll for A
         game.openClaim(certA, cp1A, _liveSigs(certA), _cpSigs(cp1A));
 
+        // Open late-mirror cp1 (LoseAll for P2) on Leg L inside its HIGH-01 step-1 late-mirror window (D + 2*W + 5 <= D + 3*W).
+        vm.warp(matchDeadline + 2 * CLAIM_WINDOW + 5);
+        CertLib.Checkpoint memory cp1LateLose = _checkpoint(ldL, 1, 255, 255, 1); // LoseAll for P2
+        game.openClaim(certL, cp1LateLose, _liveSigs(certL), _cpSigs(cp1LateLose));
+        assertTrue(game.lateMirrorClaim(idLate));
+
         // Colluder B escalates to cp3 (P2 wins) on Leg B at D + 4*W (latest legal WinAll for step 3).
         vm.warp(matchDeadline + 4 * CLAIM_WINDOW);
         CertLib.Checkpoint memory cp3B = _checkpoint(ldB, 3, 255, 1, 2); // TIMEOUT_P2_WINS = WinAll for B
         game.openClaim(certB, cp3B, _liveSigs(certB), _cpSigs(cp3B));
 
-        // Colluder A CANNOT settle Leg A early at D + 4*W + 1 (or even D + 6*W)!
+        // Attack (b): On the late-mirrored leg, a colluder CANNOT escalate LoseAll -> KeepStake
+        // once `stepClaimDeadline(3) = D + 4*W` has passed.
+        vm.warp(matchDeadline + 4 * CLAIM_WINDOW + 1); // strictly past step-3 deadline (`D + 4*W`)
+        CertLib.Checkpoint memory cp3LateKeep = _checkpoint(ldL, 3, 255, 1, 2);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.supersedeClaim(certL, cp3LateKeep, _cpSigs(cp3LateKeep));
+
+        // Colluder A CANNOT settle Leg A early at D + 5*W (or even D + 6*W)!
         vm.warp(matchDeadline + 5 * CLAIM_WINDOW);
         vm.expectRevert(CrossChainGame.DeadlineNotReached.selector);
         game.settleClaim(idA);
@@ -1510,18 +1531,6 @@ contract CrossChainGameTest is Test {
         // Watchtower mirrors cp3 (LoseAll for A!) onto Leg A AFTER step-3's normal deadline (`D + 5*W` <= `D + 6*W`)!
         CertLib.Checkpoint memory cp3A = _checkpoint(ldA, 3, 255, 1, 2); // TIMEOUT_P2_WINS = LoseAll for A
         game.supersedeClaim(certA, cp3A, _cpSigs(cp3A));
-
-        // Attack (b): On a separate late-mirrored leg, a colluder CANNOT escalate LoseAll -> KeepStake
-        // once `stepClaimDeadline(3) = D + 4*W` has passed.
-        vm.warp(matchDeadline + 4 * CLAIM_WINDOW + 1); // strictly past step-3 deadline (`D + 4*W`)
-        CertLib.Checkpoint memory cp1LateLose = _checkpoint(ldL, 1, 255, 255, 1); // LoseAll for P2
-        game.openClaim(certL, cp1LateLose, _liveSigs(certL), _cpSigs(cp1LateLose));
-        assertTrue(game.lateMirrorClaim(idLate));
-
-        // Attempting to supersede with cp3 (capped to KeepStake, NOT LoseAll) at D + 4*W + 1 MUST revert!
-        CertLib.Checkpoint memory cp3LateKeep = _checkpoint(ldL, 3, 255, 1, 2);
-        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
-        game.supersedeClaim(certL, cp3LateKeep, _cpSigs(cp3LateKeep));
     }
 
     /// Locking a tranche MUST reject `claimWindowSecs <= 2 * skewMarginSecs` so
@@ -1535,4 +1544,193 @@ contract CrossChainGameTest is Test {
         vm.expectRevert(CrossChainGame.BadConfig.selector);
         game.lockTranche(cert, _sign(operatorPk, CertLib.matchLiveDigest(cert)));
     }
+
+    /// CRIT-1 regression:
+    /// 1) Dual equivocation blocks immediate pre-window settleClaim() (must wait for claimWindowEnd),
+    ///    and blocks WinAll/KeepStake settle(), while LoseAll 3-of-3 OutcomeCert STILL overrides localEquivocated.
+    /// 2) WinAll 3-of-3 OutcomeCert settle() is gated to `<= disputeCloseDeadline (D + 6*W)`,
+    ///    while LoseAll remains accepted past `D + 6*W` to protect float solvency.
+    /// 3) Equivocation proofs with stepCount > TERMINAL_STEP_COUNT (4) revert BadOutcome.
+    function test_CRIT1_dualEquivocationImmediateSettleGuard_settleDeadlines_andStepBounds() public {
+        uint256 baseSnap = vm.snapshotState();
+
+        // (1) Dual equivocation: immediate settleClaim blocked; LoseAll OutcomeCert still settles.
+        bytes32 idDual = keccak256("crit1-dual-eq");
+        _fund(idDual, true);
+        _lock(idDual, STAKE);
+        CertLib.MatchLiveCert memory certDual = _cert(idDual, true, STAKE);
+        bytes32 ldDual = CertLib.matchLiveDigest(certDual);
+
+        CertLib.Checkpoint memory lA = _checkpoint(ldDual, 2, 255, 255, 1);
+        CertLib.Checkpoint memory lB = _checkpoint(ldDual, 2, 255, 255, 2);
+        game.proveLocalEquivocation(
+            idDual, lA, lB, _sign(localSessionPk, CertLib.checkpointDigest(lA)), _sign(localSessionPk, CertLib.checkpointDigest(lB))
+        );
+        game.submitEquivocationProof(
+            certDual, lA, lB, _sign(counterSessionPk, CertLib.checkpointDigest(lA)), _sign(counterSessionPk, CertLib.checkpointDigest(lB))
+        );
+
+        // Before claimWindowEnd: settleClaim MUST revert DeadlineNotReached because counterEquivocated == true.
+        vm.expectRevert(CrossChainGame.DeadlineNotReached.selector);
+        game.settleClaim(idDual);
+
+        // WinAll & KeepStake OutcomeCert revert InvalidStatus when localEquivocated == true.
+        CertLib.OutcomeCert memory ocWin = _outcome(idDual, ldDual, CertLib.HETERO_P1_WINS);
+        vm.expectRevert(CrossChainGame.InvalidStatus.selector);
+        game.settle(certDual, ocWin, _liveSigs(certDual), _ocSigs(ocWin));
+
+        CertLib.OutcomeCert memory ocKeep = _outcome(idDual, ldDual, CertLib.HOMOG_BOTH_CORRECT);
+        vm.expectRevert(CrossChainGame.InvalidStatus.selector);
+        game.settle(certDual, ocKeep, _liveSigs(certDual), _ocSigs(ocKeep));
+
+        // LoseAll OutcomeCert STILL succeeds even with localEquivocated == true!
+        uint256 poolBefore = game.poolFree();
+        CertLib.OutcomeCert memory ocLose = _outcome(idDual, ldDual, CertLib.HETERO_P2_WINS);
+        game.settle(certDual, ocLose, _liveSigs(certDual), _ocSigs(ocLose));
+        assertEq(uint8(_status(idDual)), uint8(CrossChainGame.Status.Settled));
+        assertEq(game.poolFree(), poolBefore + 2 * STAKE, "LoseAll reimburses pool on localEquivocated leg");
+
+        // (2) WinAll settle() gated to D + 6*W; LoseAll still allowed at D + 6*W + 1.
+        vm.revertToState(baseSnap);
+        bytes32 idWinBoundary = keccak256("crit1-win-at-dispute-close");
+        bytes32 idWinLate = keccak256("crit1-win-past-dispute-close");
+        _fund(idWinBoundary, true);
+        _lock(idWinBoundary, STAKE);
+        _fund(idWinLate, true);
+        _lock(idWinLate, STAKE);
+
+        CertLib.MatchLiveCert memory certB = _cert(idWinBoundary, true, STAKE);
+        CertLib.MatchLiveCert memory certL = _cert(idWinLate, true, STAKE);
+        (,,,,,,,,,, uint64 matchDeadline,,,,,,) = game.matches(idWinBoundary);
+
+        vm.warp(matchDeadline + 6 * CLAIM_WINDOW);
+        CertLib.OutcomeCert memory ocWinOk = _outcome(idWinBoundary, CertLib.matchLiveDigest(certB), CertLib.HETERO_P1_WINS);
+        game.settle(certB, ocWinOk, _liveSigs(certB), _ocSigs(ocWinOk));
+        assertEq(uint8(_status(idWinBoundary)), uint8(CrossChainGame.Status.Settled));
+
+        vm.warp(matchDeadline + 6 * CLAIM_WINDOW + 1);
+        CertLib.OutcomeCert memory ocWinLate = _outcome(idWinLate, CertLib.matchLiveDigest(certL), CertLib.HETERO_P1_WINS);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.settle(certL, ocWinLate, _liveSigs(certL), _ocSigs(ocWinLate));
+
+        // LoseAll at D + 6*W + 1 still succeeds!
+        CertLib.OutcomeCert memory ocLoseLate = _outcome(idWinLate, CertLib.matchLiveDigest(certL), CertLib.HETERO_P2_WINS);
+        game.settle(certL, ocLoseLate, _liveSigs(certL), _ocSigs(ocLoseLate));
+        assertEq(uint8(_status(idWinLate)), uint8(CrossChainGame.Status.Settled));
+
+        // (3) Equivocation proofs with stepCount > TERMINAL_STEP_COUNT (4) revert BadOutcome.
+        vm.revertToState(baseSnap);
+        bytes32 idStep = keccak256("crit1-eq-step-bounds");
+        _fund(idStep, true);
+        _lock(idStep, STAKE);
+        CertLib.MatchLiveCert memory certS = _cert(idStep, true, STAKE);
+        bytes32 ldS = CertLib.matchLiveDigest(certS);
+        CertLib.Checkpoint memory badA = _checkpoint(ldS, 5, 255, 255, 1);
+        CertLib.Checkpoint memory badB = _checkpoint(ldS, 5, 255, 255, 2);
+
+        vm.expectRevert(CrossChainGame.BadOutcome.selector);
+        game.submitEquivocationProof(
+            certS, badA, badB, _sign(counterSessionPk, CertLib.checkpointDigest(badA)), _sign(counterSessionPk, CertLib.checkpointDigest(badB))
+        );
+        vm.expectRevert(CrossChainGame.BadOutcome.selector);
+        game.proveLocalEquivocation(
+            idStep, badA, badB, _sign(localSessionPk, CertLib.checkpointDigest(badA)), _sign(localSessionPk, CertLib.checkpointDigest(badB))
+        );
+    }
+
+    /// CRIT-2 & LOW-03 regression:
+    /// 1) lockTranche rejects quoteValidUntil > fundDeadline, block.timestamp + 2*SKEW > fundDeadline,
+    ///    block.timestamp > fundDeadline, block.timestamp >= matchDeadline, and aIsP1 > 1.
+    /// 2) refundNoCert reverts up to fundDeadline + 2*SKEW and succeeds at +1.
+    function test_CRIT2_lockTrancheAndRefundNoCertRespectFundDeadlineAndTwoSkewGap() public {
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 fundDeadline = nowTs + 3600;
+        uint64 matchDeadline = nowTs + 7200;
+
+        // (1) aIsP1 > 1 rejected with CertMismatch.
+        bytes32 idBadRole = keccak256("crit2-bad-a-is-p1");
+        _fundWithDeadlines(idBadRole, true, fundDeadline, matchDeadline);
+        CertLib.MatchLiveCert memory certBadRole = _certMd(idBadRole, true, STAKE, nowTs, matchDeadline);
+        certBadRole.aIsP1 = 2;
+        vm.expectRevert(CrossChainGame.CertMismatch.selector);
+        game.lockTranche(certBadRole, _sign(operatorPk, CertLib.matchLiveDigest(certBadRole)));
+
+        // (2) quoteValidUntil > fundDeadline rejected with DeadlinePassed.
+        bytes32 idQuoteOver = keccak256("crit2-quote-past-fund");
+        _fundWithDeadlines(idQuoteOver, true, fundDeadline, matchDeadline);
+        CertLib.MatchLiveCert memory certQuoteOver = _certMd(idQuoteOver, true, STAKE, nowTs, matchDeadline);
+        certQuoteOver.quoteMaxAgeSecs = 3601; // quoteTimestamp + 3601 > fundDeadline
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.lockTranche(certQuoteOver, _sign(operatorPk, CertLib.matchLiveDigest(certQuoteOver)));
+
+        // (3) block.timestamp + 2*SKEW > fundDeadline rejected with DeadlinePassed.
+        bytes32 idSkew = keccak256("crit2-lock-too-close-to-fund");
+        _fundWithDeadlines(idSkew, true, fundDeadline, matchDeadline);
+        uint64 tooLateLockTs = fundDeadline - 2 * SKEW + 1;
+        vm.warp(tooLateLockTs);
+        CertLib.MatchLiveCert memory certSkew = _certMd(idSkew, true, STAKE, tooLateLockTs, matchDeadline);
+        certSkew.quoteMaxAgeSecs = 60; // quoteValidUntil <= fundDeadline, but now + 2*SKEW > fundDeadline
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.lockTranche(certSkew, _sign(operatorPk, CertLib.matchLiveDigest(certSkew)));
+
+        // (4) refundNoCert reverts at fundDeadline + 2*SKEW and succeeds at +1.
+        vm.warp(fundDeadline + 2 * SKEW);
+        vm.expectRevert(CrossChainGame.DeadlineNotReached.selector);
+        game.refundNoCert(idSkew);
+
+        vm.warp(fundDeadline + 2 * SKEW + 1);
+        game.refundNoCert(idSkew);
+        assertEq(uint8(_status(idSkew)), uint8(CrossChainGame.Status.RefundedNoCert));
+    }
+
+    /// HIGH-01 regression:
+    /// Late-mirror LoseAll openClaim is bounded to `min(D + (k + 2)*W, D + 6*W)`,
+    /// never stretching all the way to `timeoutOpensAt`.
+    function test_HIGH01_lateMirrorOpenClaimCappedAtStepPlusTwoAndDisputeClose() public {
+        uint256 baseSnap = vm.snapshotState();
+
+        // Step 1 late-mirror closes at D + 3*W: succeeds at D + 3*W, reverts at D + 3*W + 1.
+        bytes32 idS1Ok = keccak256("high01-step1-ok");
+        bytes32 idS1Late = keccak256("high01-step1-late");
+        _fund(idS1Ok, false);
+        _lock(idS1Ok, STAKE);
+        _fund(idS1Late, false);
+        _lock(idS1Late, STAKE);
+        CertLib.MatchLiveCert memory certS1Ok = _cert(idS1Ok, false, STAKE);
+        CertLib.MatchLiveCert memory certS1Late = _cert(idS1Late, false, STAKE);
+        (,,,,,,,,,, uint64 matchDeadline,,,,,,) = game.matches(idS1Ok);
+
+        vm.warp(matchDeadline + 3 * CLAIM_WINDOW);
+        CertLib.Checkpoint memory cp1Ok = _checkpoint(CertLib.matchLiveDigest(certS1Ok), 1, 255, 255, 1);
+        game.openClaim(certS1Ok, cp1Ok, _liveSigs(certS1Ok), _cpSigs(cp1Ok));
+        assertTrue(game.lateMirrorClaim(idS1Ok));
+
+        vm.warp(matchDeadline + 3 * CLAIM_WINDOW + 1);
+        CertLib.Checkpoint memory cp1Late = _checkpoint(CertLib.matchLiveDigest(certS1Late), 1, 255, 255, 1);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.openClaim(certS1Late, cp1Late, _liveSigs(certS1Late), _cpSigs(cp1Late));
+
+        // Step 4 late-mirror caps at D + 6*W (disputeCloseDeadline): succeeds at D + 6*W, reverts at D + 6*W + 1.
+        vm.revertToState(baseSnap);
+        bytes32 idS4Ok = keccak256("high01-step4-ok");
+        bytes32 idS4Late = keccak256("high01-step4-late");
+        _fund(idS4Ok, false);
+        _lock(idS4Ok, STAKE);
+        _fund(idS4Late, false);
+        _lock(idS4Late, STAKE);
+        CertLib.MatchLiveCert memory certS4Ok = _cert(idS4Ok, false, STAKE);
+        CertLib.MatchLiveCert memory certS4Late = _cert(idS4Late, false, STAKE);
+        (,,,,,,,,,, uint64 md4,,,,,,) = game.matches(idS4Ok);
+
+        vm.warp(md4 + 6 * CLAIM_WINDOW);
+        CertLib.Checkpoint memory cp4Ok = _checkpoint(CertLib.matchLiveDigest(certS4Ok), 4, 1, 0, 1);
+        game.openClaim(certS4Ok, cp4Ok, _liveSigs(certS4Ok), _cpSigs(cp4Ok));
+        assertTrue(game.lateMirrorClaim(idS4Ok));
+
+        vm.warp(md4 + 6 * CLAIM_WINDOW + 1);
+        CertLib.Checkpoint memory cp4Late = _checkpoint(CertLib.matchLiveDigest(certS4Late), 4, 1, 0, 1);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.openClaim(certS4Late, cp4Late, _liveSigs(certS4Late), _cpSigs(cp4Late));
+    }
 }
+

@@ -10,8 +10,10 @@ pub struct Challenge {
     pub created_at: i64,
     pub resolved: bool,
     pub challenger_won: bool,
-    /// Reserved space for future fields without reallocation.
-    pub _reserved: [u8; 32],
+    /// Client pubkey bytes of the challenged `Task`, binding this Challenge PDA
+    /// to `(task_id, task.client)` without changing account layout (occupies the
+    /// former 32-byte `_reserved` slot in-place; MED-02).
+    pub task_client: [u8; 32],
     pub bump: u8,
 }
 
@@ -25,7 +27,7 @@ impl Challenge {
         + 8    // created_at
         + 1    // resolved
         + 1    // challenger_won
-        + 32   // _reserved
+        + 32   // task_client
         + 1; // bump
 
     pub fn to_core_state(&self) -> shillbot_core::CoreChallengeState {
@@ -89,6 +91,39 @@ mod tests {
     #[test]
     fn challenge_space_is_100() {
         assert_eq!(Challenge::SPACE, 100);
+    }
+
+    #[test]
+    fn challenge_task_client_layout_matches_legacy_reserved_bytes() {
+        use anchor_lang::Discriminator;
+
+        let challenger = Pubkey::new_unique();
+        let client_bytes = [0x42u8; 32];
+
+        let mut bytes = Vec::with_capacity(Challenge::SPACE);
+        bytes.extend_from_slice(Challenge::DISCRIMINATOR);
+        bytes.extend_from_slice(&7u64.to_le_bytes()); // task_id
+        bytes.extend_from_slice(challenger.as_ref()); // challenger
+        bytes.extend_from_slice(&500_000u64.to_le_bytes()); // bond_lamports
+        bytes.push(1u8); // is_client_challenge
+        bytes.extend_from_slice(&1_700_000_000i64.to_le_bytes()); // created_at
+        bytes.push(0u8); // resolved
+        bytes.push(0u8); // challenger_won
+        bytes.extend_from_slice(&client_bytes); // former _reserved, now task_client
+        bytes.push(253u8); // bump
+        assert_eq!(bytes.len(), Challenge::SPACE);
+
+        let parsed = Challenge::try_deserialize(&mut &bytes[..])
+            .expect("legacy Challenge bytes must deserialize cleanly into task_client");
+        assert_eq!(parsed.task_id, 7);
+        assert_eq!(parsed.challenger, challenger);
+        assert_eq!(parsed.bond_lamports, 500_000);
+        assert!(parsed.is_client_challenge);
+        assert_eq!(parsed.created_at, 1_700_000_000);
+        assert!(!parsed.resolved);
+        assert!(!parsed.challenger_won);
+        assert_eq!(parsed.task_client, client_bytes);
+        assert_eq!(parsed.bump, 253);
     }
 
     #[test]

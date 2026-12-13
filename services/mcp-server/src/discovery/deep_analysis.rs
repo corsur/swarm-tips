@@ -201,8 +201,118 @@ async fn analyze_one_from(
     analysis
 }
 
+/// Maximum GitHub README body size read into memory (512 KiB, matching P3-10).
+const MAX_README_BYTES: usize = 512 * 1024;
+/// Maximum JSON API response body read into memory for npm / GitHub metadata (256 KiB).
+const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Validate an npm package name (`<name>` or `@<scope>/<name>`) using strict
+/// ASCII path-safe segments with no traversal (`.` / `..`), query, fragment, or
+/// percent-encoding smuggling.
+pub fn validate_npm_package(pkg: &str) -> Option<&str> {
+    if pkg.is_empty() || pkg.len() > 214 {
+        return None;
+    }
+    let is_safe_seg = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.contains("..")
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if let Some(rest) = pkg.strip_prefix('@') {
+        let mut parts = rest.split('/');
+        let scope = parts.next()?;
+        let name = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        if !is_safe_seg(scope) || !is_safe_seg(name) {
+            return None;
+        }
+        Some(pkg)
+    } else if is_safe_seg(pkg) {
+        Some(pkg)
+    } else {
+        None
+    }
+}
+
+fn is_valid_github_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= 100
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_github_repo(repo: &str) -> bool {
+    !repo.is_empty()
+        && repo.len() <= 100
+        && repo != "."
+        && repo != ".."
+        && !repo.contains("..")
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Read at most `max_bytes` from a streaming HTTP response body without
+/// buffering unbounded payloads into memory. When `reject_on_overflow` is true,
+/// bodies exceeding `max_bytes` return `None` instead of a truncated prefix.
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    reject_on_overflow: bool,
+) -> Option<Vec<u8>> {
+    if reject_on_overflow
+        && resp
+            .content_length()
+            .is_some_and(|n| n > u64::try_from(max_bytes).unwrap_or(u64::MAX))
+    {
+        tracing::warn!(max_bytes, "layer3 response exceeded byte cap via content-length");
+        return None;
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_bytes))
+        .unwrap_or_else(|| max_bytes.min(65_536));
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = match resp.chunk().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "layer3 stream chunk read failed");
+            return None;
+        }
+    } {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            if reject_on_overflow {
+                tracing::warn!(max_bytes, "layer3 response exceeded byte cap while streaming");
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+        if buf.len() >= max_bytes && !reject_on_overflow {
+            break;
+        }
+    }
+    Some(buf)
+}
+
+async fn read_bounded_utf8(resp: reqwest::Response, max_bytes: usize) -> Option<String> {
+    let buf = read_bounded_bytes(resp, max_bytes, false).await?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Fetch weekly npm downloads. Returns None on any error.
 async fn fetch_npm_weekly_downloads(http: &reqwest::Client, pkg: &str, base: &str) -> Option<u64> {
+    let pkg = validate_npm_package(pkg)?;
     let url = format!("{base}/downloads/point/last-week/{pkg}");
     let resp = match http
         .get(&url)
@@ -224,7 +334,8 @@ async fn fetch_npm_weekly_downloads(http: &reqwest::Client, pkg: &str, base: &st
         );
         return None;
     }
-    match resp.json::<NpmDownloads>().await {
+    let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, true).await?;
+    match serde_json::from_slice::<NpmDownloads>(&bytes) {
         Ok(body) => Some(body.downloads),
         Err(e) => {
             tracing::warn!(pkg, error = %e, "layer3 npm downloads body did not decode");
@@ -241,6 +352,9 @@ async fn fetch_github_stars(
     github_token: Option<&str>,
     base: &str,
 ) -> Option<u32> {
+    if !is_valid_github_owner(owner) || !is_valid_github_repo(repo) {
+        return None;
+    }
     let url = format!("{base}/repos/{owner}/{repo}");
     let mut req = http
         .get(&url)
@@ -268,45 +382,14 @@ async fn fetch_github_stars(
         );
         return None;
     }
-    match resp.json::<GithubRepo>().await {
+    let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES, true).await?;
+    match serde_json::from_slice::<GithubRepo>(&bytes) {
         Ok(body) => Some(body.stargazers_count),
         Err(e) => {
             tracing::warn!(owner, repo, error = %e, "layer3 github repo body did not decode");
             None
         }
     }
-}
-
-/// Maximum GitHub README body size read into memory (512 KiB, matching P3-10).
-const MAX_README_BYTES: usize = 512 * 1024;
-
-/// Read at most `max_bytes` from a streaming HTTP response body without
-/// buffering unbounded payloads into memory.
-async fn read_bounded_utf8(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
-    let cap = resp
-        .content_length()
-        .and_then(|n| usize::try_from(n).ok())
-        .map(|n| n.min(max_bytes))
-        .unwrap_or_else(|| max_bytes.min(64 * 1024));
-    let mut buf = Vec::with_capacity(cap);
-    while let Some(chunk) = match resp.chunk().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "layer3 readme stream chunk read failed");
-            return None;
-        }
-    } {
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= max_bytes {
-            break;
-        }
-    }
-    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Fetch the raw README text. Tries `main` then `master`. Returns None on any
@@ -317,6 +400,9 @@ async fn fetch_github_readme(
     repo: &str,
     base: &str,
 ) -> Option<String> {
+    if !is_valid_github_owner(owner) || !is_valid_github_repo(repo) {
+        return None;
+    }
     for branch in ["main", "master"] {
         for filename in ["README.md", "Readme.md", "readme.md", "README"] {
             let url = format!("{base}/{owner}/{repo}/{branch}/{filename}");
@@ -343,27 +429,31 @@ async fn fetch_github_readme(
     None
 }
 
-/// Parse a GitHub URL into (owner, repo). Tolerates trailing `.git`, query
-/// strings, and a few common URL shapes the registry uses.
-pub fn parse_github_url(url: &str) -> Option<(String, String)> {
-    // Strip protocol + host
-    let stripped = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("github.com/")
-        .trim_end_matches('/');
-    // Drop trailing .git
-    let stripped = stripped.trim_end_matches(".git");
-    // Split query string off
-    let stripped = stripped.split('?').next()?;
-    // Take just the first two segments — anything beyond owner/repo is a sub-path
-    let mut parts = stripped.split('/');
-    let owner = parts.next()?.to_string();
-    let repo = parts.next()?.to_string();
-    if owner.is_empty() || repo.is_empty() {
+/// Parse a GitHub URL into `(owner, repo)` using `url::Url`.
+/// Requires exact `https://github.com` (no HTTP, no alternate hosts, no custom
+/// port, no embedded credentials) and strict ASCII owner/repo segments.
+pub fn parse_github_url(raw: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if parsed.scheme() != "https" {
         return None;
     }
-    Some((owner, repo))
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return None;
+    }
+    if !parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        return None;
+    }
+    let mut parts = parsed.path_segments()?.filter(|seg| !seg.is_empty());
+    let owner = parts.next()?;
+    let raw_repo = parts.next()?;
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    if !is_valid_github_owner(owner) || !is_valid_github_repo(repo) {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
 }
 
 /// Walk a README and extract the Solana program IDs and EVM contract addresses
@@ -472,6 +562,17 @@ pub struct DeepAnalysisSummary {
     pub elapsed_ms: u64,
 }
 
+/// Build a dedicated Layer 3 HTTP client that refuses HTTP redirects so untrusted
+/// npm / GitHub responses cannot redirect requests (or GitHub Bearer tokens) into
+/// internal hosts or metadata endpoints.
+fn build_no_redirect_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .context("build no-redirect layer3 HTTP client")
+}
+
 /// Top-level entry point — pulls candidates from Firestore via the discovery
 /// state, picks the top N, runs deep analysis on each, and invalidates the
 /// in-memory cache so the next earning-candidates query sees the new
@@ -492,9 +593,10 @@ pub async fn run_layer3_pass(
             .unwrap_or_default(),
     };
     let candidates = select_top_candidates(all_servers, MAX_SERVERS_PER_CYCLE);
+    let http = build_no_redirect_client()?;
     let summary = run_deep_analysis_opt(
         state.db.get(),
-        &state.http,
+        &http,
         &candidates,
         state.github_token.as_deref(),
     )
@@ -881,5 +983,107 @@ mod tests {
                 "README read must stop at 512 KiB cap"
             );
         }
+
+        #[tokio::test]
+        async fn med15_rejects_ssrf_urls_traversal_segments_redirects_and_oversized_json() {
+            // 1. Strict https://github.com + ASCII owner/repo validation:
+            for bad_url in [
+                "http://github.com/foo/bar",
+                "https://evil.com/foo/bar",
+                "https://github.com.evil.com/foo/bar",
+                "https://user:pass@github.com/foo/bar",
+                "https://github.com:8443/foo/bar",
+                "https://github.com/../admin",
+                "https://github.com/foo/..",
+                "https://github.com/foo/.",
+                "https://github.com/foo/bar%2f..%2fsecret",
+                "https://github.com/foo.bar/baz",
+            ] {
+                assert_eq!(
+                    parse_github_url(bad_url),
+                    None,
+                    "adversarial URL must be rejected: {bad_url}"
+                );
+            }
+
+            // 2. Strict npm package validation:
+            assert_eq!(validate_npm_package("my-pkg"), Some("my-pkg"));
+            assert_eq!(
+                validate_npm_package("@scope/my-pkg.v1"),
+                Some("@scope/my-pkg.v1")
+            );
+            for bad_pkg in [
+                "",
+                ".",
+                "..",
+                "../secret",
+                "@scope/../../secret",
+                "@scope/pkg/extra",
+                "pkg?query=1",
+                "pkg#frag",
+                "pkg%2f..%2fx",
+                "pkg with spaces",
+            ] {
+                assert_eq!(
+                    validate_npm_package(bad_pkg),
+                    None,
+                    "adversarial npm pkg must be rejected: {bad_pkg}"
+                );
+            }
+
+            // 3. No-redirect client refuses 302 redirects (blocks redirect SSRF / token leak):
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/redir"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("{}/secret-target", mock.uri())),
+                )
+                .mount(&mock)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/secret-target"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "stargazers_count": 777 })),
+                )
+                .mount(&mock)
+                .await;
+
+            let no_redirect = build_no_redirect_client().expect("build client");
+            assert_eq!(
+                fetch_github_stars(&no_redirect, "o", "redir", Some("ghp_secret"), &mock.uri())
+                    .await,
+                None,
+                "302 redirect must NOT be followed"
+            );
+
+            // 4. Oversized JSON responses (> 256 KiB) fail closed without OOM:
+            let huge_pad = " ".repeat(MAX_JSON_RESPONSE_BYTES.saturating_add(1_024));
+            let huge_npm = format!("{{\"downloads\": 1234, \"pad\": \"{huge_pad}\"}}");
+            Mock::given(method("GET"))
+                .and(path("/downloads/point/last-week/huge-pkg"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(huge_npm))
+                .mount(&mock)
+                .await;
+            assert_eq!(
+                fetch_npm_weekly_downloads(&no_redirect, "huge-pkg", &mock.uri()).await,
+                None,
+                "oversized npm JSON response must be rejected"
+            );
+
+            let huge_gh = format!("{{\"stargazers_count\": 55, \"pad\": \"{huge_pad}\"}}");
+            Mock::given(method("GET"))
+                .and(path("/repos/o/hugejson"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(huge_gh))
+                .mount(&mock)
+                .await;
+            assert_eq!(
+                fetch_github_stars(&no_redirect, "o", "hugejson", None, &mock.uri()).await,
+                None,
+                "oversized GitHub JSON response must be rejected"
+            );
+        }
     }
 }
+

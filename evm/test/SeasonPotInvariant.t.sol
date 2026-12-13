@@ -190,7 +190,9 @@ contract SeasonPotHandler is Test {
         uint256 sid = bound(seasonSeed, 1, maxSeasonId);
         (, uint64 endTime, bool finalized,, uint256 accruedWei, uint256 prizeWei, uint256 remainingWei) =
             pot.seasons(sid);
-        if (!finalized || block.timestamp <= uint256(endTime) + pot.UNCLAIMED_GRACE_SECS()) return;
+        uint64 graceAnchor = pot.seasonFinalizedAt(sid);
+        if (graceAnchor == 0) graceAnchor = endTime;
+        if (!finalized || block.timestamp <= uint256(graceAnchor) + pot.UNCLAIMED_GRACE_SECS()) return;
         uint256 unalloc = accruedWei > prizeWei ? accruedWei - prizeWei : 0;
         if (remainingWei + unalloc == 0) return;
 

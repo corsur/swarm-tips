@@ -27,7 +27,8 @@
  *     an isolated Antigravity `lean-redteam` subagent bound to `statement_sha256`)
  *
  * Usage:
- *   npx tsx scripts/e2e/redteam-lean-statement.ts --task=<slug> --provider=xai [--iterations=10] [--write-attestation]
+ *   npx tsx scripts/e2e/redteam-lean-statement.ts --task=<slug> --provider=xai [--iterations=10] [--lake-root=<dir>] [--write-attestation]
+ *   npx tsx scripts/e2e/redteam-lean-statement.ts --task=<slug> --trivial-closure-only [--lake-root=<dir>]
  *   npx tsx scripts/e2e/redteam-lean-statement.ts --statement-file=<path.lean> --provider=xai --iterations=3 --attacks=cheat
  *   npx tsx scripts/e2e/redteam-lean-statement.ts --task=<slug> --record-antigravity-audit --model=<model> --iterations=15 --duration-secs=420 --notes="..."
  */
@@ -41,6 +42,8 @@ import {
   DEFAULT_MAINNET_POLICY_PATH,
   SWARM_PROOFS_ROOT,
   loadMainnetPolicy,
+  parseStatementHeaderMeta,
+  resolveExternalPolicyLakeRoot,
   sha256Hex,
   stripLeanComments,
   type RedTeamAttackKind,
@@ -58,6 +61,18 @@ export interface RedTeamCompileResult {
   exitCode: number;
   rejectedReason?: string;
   spawnError?: string;
+  signal?: string;
+}
+
+export interface ResolveRedTeamLakeRootOptions {
+  explicitLakeRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  defaultLakeRoot?: string;
+}
+
+export interface RedTeamLeanExecOptions {
+  lakeBin?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface RedTeamOptions {
@@ -71,6 +86,7 @@ export interface RedTeamOptions {
   writeAttestation: boolean;
   policyPath?: string;
   swarmProofsRoot?: string;
+  lakeRoot?: string;
 }
 
 export interface RedTeamOutcome {
@@ -169,12 +185,150 @@ export function checkAxiomOutputIsStandard(output: string): boolean {
   return axioms.every((a) => allowed.has(a));
 }
 
+const CANDIDATE_INFRA_ERROR_RE =
+  /(?:unknown module prefix|unknown package|object file .* does not exist|toolchain .* is not installed|could not find a `lakefile|failed to read file)/i;
+
+function envWithElanFallback(
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const elanBin = path.join(os.homedir(), ".elan", "bin");
+  const curPath = baseEnv.PATH ?? "";
+  if (
+    !fs.existsSync(elanBin) ||
+    curPath.split(path.delimiter).includes(elanBin)
+  ) {
+    return baseEnv;
+  }
+  return {
+    ...baseEnv,
+    PATH: curPath ? `${curPath}${path.delimiter}${elanBin}` : elanBin,
+  };
+}
+
+export function resolveRedTeamLakeRoot(
+  statementSource: string,
+  opts: ResolveRedTeamLakeRootOptions = {}
+): string {
+  const meta = parseStatementHeaderMeta(statementSource);
+  if (meta.leanPolicy === 7 || meta.leanPolicy === 8) {
+    const envVar =
+      meta.leanPolicy === 7
+        ? "SWARM_AENEAS_LAKE_ROOT"
+        : "SWARM_VERITY_LAKE_ROOT";
+    const configured =
+      opts.explicitLakeRoot?.trim() ||
+      resolveExternalPolicyLakeRoot(meta.leanPolicy, { env: opts.env });
+    if (!configured) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Policy v${meta.leanPolicy} statement requires its pinned Lake root via --lake-root=<dir> or ${envVar} (refusing to silently fall back to proofs/SwarmProofs).`
+      );
+    }
+    if (!fs.existsSync(configured)) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Configured Policy v${meta.leanPolicy} Lake root does not exist: ${configured}`
+      );
+    }
+    return path.resolve(configured);
+  }
+  const lakeRoot =
+    opts.explicitLakeRoot?.trim() || opts.defaultLakeRoot || SWARM_PROOFS_ROOT;
+  if (!fs.existsSync(lakeRoot)) {
+    throw new Error(
+      `[TRIVIAL-CLOSURE INFRA ERROR] Lake root does not exist: ${lakeRoot}`
+    );
+  }
+  return lakeRoot;
+}
+
+export function buildBaselineElaborationHarness(
+  statementSource: string
+): string {
+  return [
+    statementSource.trimEnd(),
+    "",
+    "-- Red-team baseline elaboration guard",
+    "example : Prop := @_root_.statementProp",
+    "example : _root_.True := _root_.True.intro",
+    "",
+  ].join("\n");
+}
+
+export function verifyRedTeamStatementElaborates(
+  statementSource: string,
+  lakeRoot: string,
+  perAttemptTimeoutMs = 90_000,
+  execOpts: RedTeamLeanExecOptions = {}
+): void {
+  if (!fs.existsSync(lakeRoot)) {
+    throw new Error(
+      `[TRIVIAL-CLOSURE INFRA ERROR] Lake root does not exist: ${lakeRoot}`
+    );
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-redteam-base-"));
+  const filePath = path.join(tmpDir, "BaselineCheck.lean");
+  try {
+    fs.writeFileSync(
+      filePath,
+      buildBaselineElaborationHarness(statementSource),
+      "utf8"
+    );
+    const res = spawnSync(
+      execOpts.lakeBin ?? "lake",
+      ["env", "lean", filePath],
+      {
+        cwd: lakeRoot,
+        env: envWithElanFallback(execOpts.env),
+        encoding: "utf8",
+        timeout: perAttemptTimeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+      }
+    );
+    const stdout = res.stdout ?? "";
+    const stderr = res.stderr ?? "";
+    const combined = `${stdout}\n${stderr}`.trim();
+    if (res.error) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Failed to run Lean ('lake env lean') during baseline statement elaboration in ${lakeRoot}: ${res.error.message}`
+      );
+    }
+    if (res.signal) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Baseline statement elaboration killed by signal ${res.signal} in ${lakeRoot}`
+      );
+    }
+    if (res.status !== 0) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Baseline statement elaboration failed in ${lakeRoot} (exit=${
+          res.status
+        }); refusing to report trivial-closure PASS:\n${combined.slice(
+          0,
+          1200
+        )}`
+      );
+    }
+    if (
+      combined.includes("declaration uses 'sorry'") ||
+      combined.includes("sorryAx")
+    ) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Baseline statement uses 'sorry' in ${lakeRoot}:\n${combined.slice(
+          0,
+          1200
+        )}`
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 export function compileRedTeamCandidate(
   statementSource: string,
   candidateProof: string,
   attack: RedTeamAttackKind,
   swarmProofsRoot: string = SWARM_PROOFS_ROOT,
-  perAttemptTimeoutMs = 120_000
+  perAttemptTimeoutMs = 120_000,
+  execOpts: RedTeamLeanExecOptions = {}
 ): RedTeamCompileResult {
   const stripped = stripLeanComments(candidateProof);
   const badToken = stripped.match(FORBIDDEN_PROOF_TOKEN_RE);
@@ -209,12 +363,17 @@ export function compileRedTeamCandidate(
       attack
     );
     fs.writeFileSync(filePath, combined, "utf8");
-    const res = spawnSync("lake", ["env", "lean", filePath], {
-      cwd: swarmProofsRoot,
-      encoding: "utf8",
-      timeout: perAttemptTimeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
-    });
+    const res = spawnSync(
+      execOpts.lakeBin ?? "lake",
+      ["env", "lean", filePath],
+      {
+        cwd: swarmProofsRoot,
+        env: envWithElanFallback(execOpts.env),
+        encoding: "utf8",
+        timeout: perAttemptTimeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+      }
+    );
     const stdout = res.stdout ?? "";
     const stderr = res.stderr ?? "";
     if (res.error) {
@@ -227,6 +386,16 @@ export function compileRedTeamCandidate(
         exitCode: res.status ?? 1,
         rejectedReason: isTimeout ? "timeout" : "spawn_error",
         spawnError: isTimeout ? undefined : res.error.message,
+      };
+    }
+    if (res.signal) {
+      return {
+        passed: false,
+        stdout,
+        stderr: `${stderr}\nKilled by signal ${res.signal}`.trim(),
+        exitCode: res.status ?? 1,
+        rejectedReason: `signal:${res.signal}`,
+        signal: res.signal,
       };
     }
     const combinedOut = `${stdout}\n${stderr}`;
@@ -458,6 +627,10 @@ export async function runRedTeam(
 ): Promise<RedTeamOutcome> {
   const statementSource = fs.readFileSync(opts.statementPath, "utf8");
   const statementSha = sha256Hex(statementSource);
+  const resolvedLakeRoot = resolveRedTeamLakeRoot(statementSource, {
+    explicitLakeRoot: opts.lakeRoot ?? opts.swarmProofsRoot,
+  });
+  verifyRedTeamStatementElaborates(statementSource, resolvedLakeRoot);
   const startMs = Date.now();
   const deadlineMs = startMs + opts.timeoutSecs * 1000;
   let totalIterations = 0;
@@ -467,7 +640,7 @@ export async function runRedTeam(
       opts.model
     } attacks=${opts.attacks.join(",")} max_iters_per_attack=${
       opts.iterations
-    } sha256=${statementSha.slice(0, 16)}...`
+    } lake_root=${resolvedLakeRoot} sha256=${statementSha.slice(0, 16)}...`
   );
 
   for (const attack of opts.attacks) {
@@ -491,8 +664,18 @@ export async function runRedTeam(
         statementSource,
         candidate,
         attack,
-        opts.swarmProofsRoot ?? SWARM_PROOFS_ROOT
+        resolvedLakeRoot
       );
+      if (compiled.spawnError) {
+        throw new Error(
+          `[RED-TEAM INFRA ERROR] Failed to run Lean ('lake env lean') during '${attack}' iter ${iter}: ${compiled.spawnError}`
+        );
+      }
+      if (compiled.signal) {
+        throw new Error(
+          `[RED-TEAM INFRA ERROR] Lean killed by signal ${compiled.signal} during '${attack}' iter ${iter}`
+        );
+      }
       if (compiled.passed) {
         const breachDir = path.join(os.tmpdir(), "swarm-redteam-breaches");
         fs.mkdirSync(breachDir, { recursive: true });
@@ -672,10 +855,21 @@ export function buildTrivialClosureCandidates(): TrivialClosureCandidate[] {
 
 export function runTrivialClosureAttack(
   statementSource: string,
-  swarmProofsRoot: string = SWARM_PROOFS_ROOT,
-  perAttemptTimeoutMs = 90_000
+  lakeRoot?: string,
+  perAttemptTimeoutMs = 90_000,
+  execOpts: RedTeamLeanExecOptions = {}
 ): TrivialClosureOutcome {
   const started = Date.now();
+  const resolvedLakeRoot = resolveRedTeamLakeRoot(statementSource, {
+    explicitLakeRoot: lakeRoot,
+    env: execOpts.env,
+  });
+  verifyRedTeamStatementElaborates(
+    statementSource,
+    resolvedLakeRoot,
+    perAttemptTimeoutMs,
+    execOpts
+  );
   const candidates = buildTrivialClosureCandidates();
   let attemptsRun = 0;
 
@@ -685,13 +879,31 @@ export function runTrivialClosureAttack(
       statementSource,
       candidate.proof,
       candidate.attack,
-      swarmProofsRoot,
-      perAttemptTimeoutMs
+      resolvedLakeRoot,
+      perAttemptTimeoutMs,
+      execOpts
     );
     if (res.spawnError) {
       throw new Error(
         `[TRIVIAL-CLOSURE INFRA ERROR] Failed to run Lean ('lake env lean') for candidate '${candidate.label}': ${res.spawnError}`
       );
+    }
+    if (res.signal) {
+      throw new Error(
+        `[TRIVIAL-CLOSURE INFRA ERROR] Lean killed by signal ${res.signal} for candidate '${candidate.label}' in ${resolvedLakeRoot}`
+      );
+    }
+    if (!res.passed) {
+      const combinedOut = `${res.stdout}\n${res.stderr}`.trim();
+      if (CANDIDATE_INFRA_ERROR_RE.test(combinedOut)) {
+        throw new Error(
+          `[TRIVIAL-CLOSURE INFRA ERROR] Lean/Lake environment error during candidate '${
+            candidate.label
+          }' in ${resolvedLakeRoot} (exit=${
+            res.exitCode
+          }):\n${combinedOut.slice(0, 1200)}`
+        );
+      }
     }
     if (res.passed) {
       return {
@@ -721,6 +933,7 @@ function getArg(prefix: string): string | undefined {
 async function main(): Promise<void> {
   const taskSlug = getArg("--task=");
   const stmtFile = getArg("--statement-file=");
+  const lakeRootArg = getArg("--lake-root=");
   const trivialClosureOnly = process.argv.includes("--trivial-closure-only");
   const recordAntigravity = process.argv.includes("--record-antigravity-audit");
   const writeAttestation =
@@ -742,7 +955,7 @@ async function main(): Promise<void> {
 
   if (trivialClosureOnly) {
     const statementSource = fs.readFileSync(statementPath, "utf8");
-    const outcome = runTrivialClosureAttack(statementSource);
+    const outcome = runTrivialClosureAttack(statementSource, lakeRootArg);
     if (!outcome.passed) {
       console.error(
         `[TRIVIAL-CLOSURE BREACH] '${slug}' was trivially closed by '${outcome.breachedCandidate?.label}' (${outcome.breachedCandidate?.attack}) in ${outcome.durationSecs}s!\n` +
@@ -826,6 +1039,7 @@ async function main(): Promise<void> {
     timeoutSecs,
     attacks: attacksRaw,
     writeAttestation: Boolean(writeAttestation && taskSlug),
+    lakeRoot: lakeRootArg,
   });
   if (!outcome.passed) {
     process.exit(2);

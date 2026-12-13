@@ -468,6 +468,136 @@ contract CoordinationGameV4Test is Test {
         vm.expectRevert(CoordinationGameV4.BadConfig.selector);
         game.sweepUnclaimed(1, address(0));
     }
+
+    // ----- MED-03: withdrawFor access control + session cap sync ------------
+
+    function test_MED03_withdrawForRestrictedAndDecrementsUnusedSessionSpendCap() public {
+        address sessionKey = address(0x5E55);
+        uint64 expiry = uint64(block.timestamp) + 1 days;
+
+        // Alice stages 2*STAKE via openSessionAndDeposit (session cap = 2*STAKE).
+        vm.prank(alice);
+        game.openSessionAndDeposit{value: 2 * STAKE}(sessionKey, expiry, 0);
+        assertEq(game.withdrawable(alice), 2 * STAKE);
+        assertEq(game.sessionMaxSpendWei(alice), 2 * STAKE);
+
+        // Random griefer (mallory) CANNOT force-withdraw Alice's staged escrow.
+        vm.prank(mallory);
+        vm.expectRevert(CoordinationGameV4.BadSession.selector);
+        game.withdrawFor(alice);
+        assertEq(game.withdrawable(alice), 2 * STAKE, "griefer cannot empty player escrow");
+
+        // Owner CAN trigger withdrawFor (preserves ops/treasury safety).
+        uint256 aliceBalBefore = alice.balance;
+        vm.prank(owner);
+        game.withdrawFor(alice);
+        assertEq(alice.balance, aliceBalBefore + 2 * STAKE, "funds still delivered to alice");
+        assertEq(game.withdrawable(alice), 0);
+        // Unused session spend allowance MUST have dropped to 0 on withdrawal!
+        assertEq(game.sessionMaxSpendWei(alice), 0, "unused spend cap cleared on withdrawFor");
+
+        // Now Alice deposits STAKE directly (cap becomes STAKE), then calls withdraw().
+        vm.prank(alice);
+        game.deposit{value: STAKE}();
+        assertEq(game.sessionMaxSpendWei(alice), STAKE);
+        vm.prank(alice);
+        game.withdraw();
+        assertEq(game.sessionMaxSpendWei(alice), 0, "unused spend cap cleared on withdraw()");
+
+        // Simulate a cancelled-game refund crediting withdrawable[alice] without raising spend cap:
+        bytes32 cancelId = keccak256("med03-cancel-refund");
+        bytes32 mc = sha256(abi.encodePacked(bytes32(uint256(2))));
+        vm.prank(alice);
+        game.createGame{value: STAKE}(cancelId, mc, _createSig(cancelId, alice, mc), alice);
+        vm.warp(block.timestamp + 3601);
+        game.cancelPending(cancelId);
+        assertEq(game.withdrawable(alice), STAKE, "refund credited to withdrawable");
+
+        // Compromised session key MUST NOT be able to spend the refunded balance via stale cap!
+        bytes32 drainId = keccak256("med03-drain-attempt");
+        vm.prank(sessionKey);
+        vm.expectRevert(CoordinationGameV4.SessionSpendCapExceeded.selector);
+        game.createGame(drainId, mc, _createSig(drainId, alice, mc), alice);
+
+        // Active session key CAN still call withdrawFor(alice) to push funds to Alice's wallet.
+        uint256 balBeforeSessionPush = alice.balance;
+        vm.prank(sessionKey);
+        game.withdrawFor(alice);
+        assertEq(alice.balance, balBeforeSessionPush + STAKE, "session key can still push to its wallet");
+    }
+
+    // ----- MED-04: commitGuess and revealGuess enforce window upper bounds --
+
+    function test_MED04_commitAndRevealRevertAtOrAfterWindowDeadline() public {
+        bytes32 rMatchup = bytes32(uint256(3)); // hetero
+        bytes32 mc = sha256(abi.encodePacked(rMatchup));
+        bytes32 rA = bytes32(uint256(5));
+        bytes32 rB = bytes32(uint256(7));
+        bytes32 cA = sha256(abi.encodePacked(rA));
+        bytes32 cB = sha256(abi.encodePacked(rB));
+
+        // 1) Active stage: commitGuess reverts at activatedAt + commitWindowSecs.
+        bytes32 gActive = keccak256("med04-active");
+        uint64 t = uint64(block.timestamp);
+        vm.prank(alice);
+        game.createGame{value: STAKE}(gActive, mc, _createSig(gActive, alice, mc), alice);
+        vm.prank(bob);
+        game.joinGame{value: STAKE}(gActive, bob, _joinSig(gActive, bob));
+        uint64 activeDeadline = t + 3600;
+
+        t = activeDeadline;
+        vm.warp(t);
+        vm.prank(alice);
+        vm.expectRevert(CoordinationGameV4.DeadlinePassed.selector);
+        game.commitGuess(gActive, cA);
+        // resolveTimeout is live at the exact same timestamp (clean handoff).
+        game.resolveTimeout(gActive);
+
+        // 2) Committing stage: second commitGuess reverts at firstCommitAt + commitWindowSecs.
+        bytes32 gCommitting = keccak256("med04-committing");
+        vm.prank(alice);
+        game.createGame{value: STAKE}(gCommitting, mc, _createSig(gCommitting, alice, mc), alice);
+        vm.prank(bob);
+        game.joinGame{value: STAKE}(gCommitting, bob, _joinSig(gCommitting, bob));
+        t += 100;
+        vm.warp(t);
+        vm.prank(alice);
+        game.commitGuess(gCommitting, cA);
+        uint64 committingDeadline = t + 3600;
+
+        t = committingDeadline;
+        vm.warp(t);
+        vm.prank(bob);
+        vm.expectRevert(CoordinationGameV4.DeadlinePassed.selector);
+        game.commitGuess(gCommitting, cB);
+        game.resolveTimeout(gCommitting);
+
+        // 3) Revealing stage: revealGuess reverts at bothCommitAt + revealWindowSecs.
+        bytes32 gRevealing = keccak256("med04-revealing");
+        vm.prank(alice);
+        game.createGame{value: STAKE}(gRevealing, mc, _createSig(gRevealing, alice, mc), alice);
+        vm.prank(bob);
+        game.joinGame{value: STAKE}(gRevealing, bob, _joinSig(gRevealing, bob));
+        vm.prank(alice);
+        game.commitGuess(gRevealing, cA);
+        vm.prank(bob);
+        game.commitGuess(gRevealing, cB);
+        uint64 revealDeadline = t + 7200;
+
+        // First reveal strictly before revealDeadline succeeds.
+        t = revealDeadline - 1;
+        vm.warp(t);
+        vm.prank(alice);
+        game.revealGuess(gRevealing, rA, rMatchup);
+
+        // Second reveal at revealDeadline reverts DeadlinePassed.
+        t = revealDeadline;
+        vm.warp(t);
+        vm.prank(bob);
+        vm.expectRevert(CoordinationGameV4.DeadlinePassed.selector);
+        game.revealGuess(gRevealing, rB, bytes32(0));
+        game.resolveTimeout(gRevealing);
+    }
 }
 
 /// Helper contract that observes `records` inside `receive()` during `_settle`

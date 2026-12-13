@@ -88,7 +88,74 @@ def main() -> int:
     return 0 if verdict.get("valid") else 1
 
 
-def make_solana_rpc_fetcher(rpc_url: str):
+# 16 MiB ceiling for Solana JSON-RPC responses (max Solana account is 10 MiB;
+# base64 + JSON envelope is ~13.5 MiB).
+MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _post_rpc_json(
+    rpc_url: str,
+    body: dict,
+    *,
+    max_bytes: int = MAX_RPC_RESPONSE_BYTES,
+) -> dict:
+    resp = requests.post(
+        rpc_url,
+        json=body,
+        timeout=15,
+        allow_redirects=False,
+        stream=True,
+    )
+    try:
+        if 300 <= getattr(resp, "status_code", 200) < 400:
+            raise RuntimeError(
+                f"RPC endpoint {rpc_url} attempted HTTP {resp.status_code} redirect (disallowed)"
+            )
+        resp.raise_for_status()
+        headers = getattr(resp, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw_cl = headers.get("content-length") or headers.get("Content-Length")
+            if raw_cl is not None:
+                try:
+                    if int(raw_cl) > max_bytes:
+                        raise RuntimeError(
+                            f"RPC response from {rpc_url} exceeds {max_bytes} byte limit"
+                        )
+                except ValueError:
+                    pass
+        if hasattr(resp, "iter_content"):
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65_536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(
+                        f"RPC response from {rpc_url} exceeds {max_bytes} byte limit"
+                    )
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+            try:
+                payload = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError(
+                    f"Malformed JSON-RPC response from {rpc_url}: {exc}"
+                ) from exc
+        else:
+            payload = resp.json()
+    finally:
+        if hasattr(resp, "close"):
+            resp.close()
+
+    if not isinstance(payload, dict):
+        raise RuntimeError(
+            f"Malformed JSON-RPC response from {rpc_url}: expected JSON object"
+        )
+    return payload
+
+
+def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_RESPONSE_BYTES):
     """Returns a callable suitable for ``verify_v1``'s RPC parameter.
 
     Calls Solana's JSON-RPC ``getAccountInfo`` with base64 encoding,
@@ -107,24 +174,46 @@ def make_solana_rpc_fetcher(rpc_url: str):
                 {"encoding": "base64", "commitment": "confirmed"},
             ],
         }
-        resp = requests.post(rpc_url, json=body, timeout=15)
-        resp.raise_for_status()
-        payload = resp.json()
+        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
         # A JSON-RPC error arrives as HTTP 200 with an `error` object and no
         # `result`. Treating that as "account doesn't exist" would silently
         # flip a verification verdict — raise instead (the CLI reports it as
         # an aborted verification, exit 2).
         if "error" in payload or "result" not in payload:
             raise RuntimeError(f"RPC error from {rpc_url}: {payload.get('error')}")
-        value = payload["result"].get("value")
+        result = payload["result"]
+        if not isinstance(result, dict) or "value" not in result:
+            raise RuntimeError(f"Malformed getAccountInfo result from {rpc_url}")
+        value = result["value"]
         if value is None:
             return None
+        if not isinstance(value, dict):
+            raise RuntimeError(
+                f"Malformed non-null getAccountInfo value from {rpc_url}: expected object"
+            )
         owner = value.get("owner")
         data_field = value.get("data")
-        if owner is None or not isinstance(data_field, list) or len(data_field) < 1:
-            return None
+        if (
+            not isinstance(owner, str)
+            or not owner
+            or not isinstance(data_field, list)
+            or len(data_field) < 1
+            or not isinstance(data_field[0], str)
+        ):
+            raise RuntimeError(
+                f"Malformed non-null getAccountInfo value from {rpc_url}: missing owner or base64 data"
+            )
+        if len(data_field) >= 2 and data_field[1] != "base64":
+            raise RuntimeError(
+                f"Unexpected getAccountInfo data encoding from {rpc_url}: {data_field[1]!r}"
+            )
         # data is [base64, "base64"] in the standard response shape.
-        data = base64.b64decode(data_field[0])
+        try:
+            data = base64.b64decode(data_field[0], validate=True)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Malformed base64 account data from {rpc_url}: {exc}"
+            ) from exc
         return (owner, data)
 
     def get_genesis_hash() -> str:
@@ -133,9 +222,7 @@ def make_solana_rpc_fetcher(rpc_url: str):
             "id": 1,
             "method": "getGenesisHash",
         }
-        resp = requests.post(rpc_url, json=body, timeout=15)
-        resp.raise_for_status()
-        payload = resp.json()
+        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
         if "error" in payload or not isinstance(payload.get("result"), str):
             raise RuntimeError(
                 f"RPC error from {rpc_url} (getGenesisHash): {payload.get('error')}"

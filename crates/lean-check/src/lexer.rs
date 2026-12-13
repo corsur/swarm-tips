@@ -225,8 +225,6 @@ pub const TWO_STAGE_COMMAND_ONLY_FORBIDDEN: &[&str] = &[
     "infixl",
     "infixr",
     "export",
-    "simproc",
-    "declare_syntax_cat",
 ];
 const RESERVED_ROOTS: &[&str] = &[
     "SwarmVerifyTarget",
@@ -1658,12 +1656,133 @@ fn strip_through_first_top_level_in(s: &str, scan_from: usize) -> Option<&str> {
     None
 }
 
+/// Returns `true` if `haystack` contains `word` bounded on both sides by
+/// non-identifier characters (and not `.`).
+fn contains_standalone_word(haystack: &str, word: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(word) {
+        let abs = offset.saturating_add(rel);
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+        let after_ok = haystack[abs.saturating_add(word.len())..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = abs.saturating_add(word.len());
+    }
+    false
+}
+
+/// Returns `true` ONLY when `seg` (the non-empty same-line prefix remaining
+/// after stripping command modifiers, `@[...]`, `attribute [...]`, and
+/// `<in_prefix_cmd> ... in`) provably places the immediately following token in
+/// a Lean expression or binder position where a top-level command CANNOT begin.
+///
+/// Defaults fail-closed (`false`, meaning command position / rejected) for any
+/// arbitrary same-line prefix such as `def x := 1 notation ...`,
+/// `section notation ...`, `mutual prefix ...`, or `custom_cmd in notation ...`.
+fn is_provably_expression_position(seg: &str) -> bool {
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    for ch in seg.chars() {
+        match ch {
+            '(' => paren_depth = paren_depth.saturating_add(1),
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '{' => brace_depth = brace_depth.saturating_add(1),
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth = bracket_depth.saturating_add(1),
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '⟨' => angle_depth = angle_depth.saturating_add(1),
+            '⟩' => angle_depth = angle_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if paren_depth > 0 || brace_depth > 0 || bracket_depth > 0 || angle_depth > 0 {
+        return true;
+    }
+
+    if seg.ends_with(":=")
+        || seg.ends_with("=>")
+        || seg.ends_with("<|")
+        || seg.ends_with("|>")
+        || seg.ends_with("++")
+        || seg.ends_with("::")
+        || seg.ends_with("&&")
+        || seg.ends_with("||")
+        || seg.chars().next_back().is_some_and(|c| {
+            matches!(
+                c,
+                '=' | '+'
+                    | '-'
+                    | '*'
+                    | '/'
+                    | '%'
+                    | '^'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ':'
+                    | '.'
+                    | '|'
+                    | '!'
+                    | '~'
+                    | '@'
+                    | '$'
+                    | '↦'
+                    | '→'
+                    | '←'
+                    | '↔'
+                    | '∧'
+                    | '∨'
+                    | '¬'
+                    | '≠'
+                    | '≤'
+                    | '≥'
+                    | '∘'
+                    | '×'
+                    | '·'
+            )
+        })
+    {
+        return true;
+    }
+
+    let last_word = seg
+        .rsplit(|c: char| !is_lean_ident_continue(c) && c != 'λ' && c != '∀' && c != '∃')
+        .next()
+        .unwrap_or("");
+    const EXPR_INTRO_KEYWORDS: &[&str] = &[
+        "let", "fun", "λ", "have", "suffices", "obtain", "rcases", "rintro", "intro", "intros",
+        "exact", "apply", "refine", "return", "if", "then", "else", "match", "with", "for",
+        "while", "do", "by", "show", "from", "use", "exists", "∃", "∀", "forall", "where",
+    ];
+    if EXPR_INTRO_KEYWORDS.contains(&last_word) {
+        return true;
+    }
+
+    if last_word == "in" && contains_standalone_word(seg, "let") {
+        return true;
+    }
+
+    let first_word = seg
+        .split(|c: char| !is_lean_ident_continue(c))
+        .next()
+        .unwrap_or("");
+    matches!(first_word, "let" | "have" | "suffices" | "obtain") && seg.ends_with(')')
+}
+
 /// Returns `true` when a token at byte offset `abs` in `cleaned` is in Lean
 /// command position (start of line, after `;`, after visibility/scope/attr
-/// command modifiers `local`/`scoped`/`private`/`protected`/`noncomputable`/
-/// `partial`/`unsafe`/`meta`/`nonrec`/`builtin`/`attribute [...]`/`@[...]`,
-/// after any `<prefix_cmd|#cmd> ... in` command prefix and optional trailing
-/// modifiers, or inside `@[...]`).
+/// command modifiers, after `<prefix_cmd|#cmd> ... in`, inside `@[...]`, OR
+/// after any unrecognized non-modifier same-line prefix that is not provably an
+/// expression or binder position — fail-closed).
 pub(crate) fn is_in_two_stage_command_position(cleaned: &str, abs: usize) -> bool {
     if is_inside_attr_brackets(&cleaned[..abs]) {
         return true;
@@ -1732,7 +1851,7 @@ pub(crate) fn is_in_two_stage_command_position(cleaned: &str, abs: usize) -> boo
         }
         break;
     }
-    false
+    !is_provably_expression_position(seg)
 }
 
 /// First forbidden token found in `source` (after stripping Lean comments,

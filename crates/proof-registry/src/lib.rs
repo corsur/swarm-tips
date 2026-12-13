@@ -968,23 +968,7 @@ pub fn compose_generated_module(
     source.push_str(&format!(
         "\nnamespace {namespace}\n\n{stripped_statement}\n\n{stripped_proof}\n\nend {namespace}\n"
     ));
-    let declares_disproof = stripped_proof_code.lines().any(|line| {
-        let t = line.trim_start();
-        t.starts_with("theorem disproof")
-            || t.starts_with("lemma disproof")
-            || t.starts_with("def disproof")
-    });
-    let is_negated_proof = declares_disproof
-        || stripped_proof_code.lines().any(|line| {
-            let t = line.trim_start();
-            (t.starts_with("theorem proof")
-                || t.starts_with("lemma proof")
-                || t.starts_with("def proof"))
-                && (t.contains("¬")
-                    || t.contains("Not statementProp")
-                    || t.contains("statementProp → False")
-                    || t.contains("statementProp -> False"))
-        });
+    let (declares_disproof, is_negated_proof) = detect_proof_entry_polarity(&stripped_proof_code);
     let entry_name = if declares_disproof {
         "disproof"
     } else {
@@ -1000,6 +984,81 @@ pub fn compose_generated_module(
         theorem_name: format!("{namespace}.{entry_name}"),
         theorem_signature,
     })
+}
+
+fn decl_matches_entry_name(trimmed_line: &str, entry_name: &str) -> bool {
+    let mut rest = trimmed_line;
+    for modifier in ["private", "protected", "noncomputable"] {
+        if let Some(after) = rest.strip_prefix(modifier) {
+            if after.starts_with(char::is_whitespace) {
+                rest = after.trim_start();
+            }
+        }
+    }
+    for kw in ["theorem", "lemma", "def"] {
+        if let Some(after_kw) = rest.strip_prefix(kw) {
+            if !after_kw.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let after_ws = after_kw.trim_start();
+            if let Some(after_name) = after_ws.strip_prefix(entry_name) {
+                if after_name.is_empty()
+                    || after_name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != '\'')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detect whether comment-stripped Lean proof source declares `disproof` or a
+/// negated `proof` entry point (`¬ statementProp`, `Not statementProp`,
+/// `Not (statementProp)`, `statementProp → False`, `statementProp -> False`),
+/// joining multiline declaration headers up to `:=` (exclusive) so multiline
+/// signatures are handled accurately while `¬` inside proof bodies is ignored.
+fn detect_proof_entry_polarity(stripped_proof_code: &str) -> (bool, bool) {
+    let lines: Vec<&str> = stripped_proof_code.lines().collect();
+    let declares_disproof = lines
+        .iter()
+        .any(|line| decl_matches_entry_name(line.trim_start(), "disproof"));
+    if declares_disproof {
+        return (true, true);
+    }
+
+    for (start_idx, line) in lines.iter().enumerate() {
+        if !decl_matches_entry_name(line.trim_start(), "proof") {
+            continue;
+        }
+        let mut header = String::new();
+        for &cur in &lines[start_idx..] {
+            if let Some((before_assign, _)) = cur.split_once(":=") {
+                header.push_str(before_assign);
+                header.push(' ');
+                break;
+            }
+            header.push_str(cur);
+            header.push(' ');
+        }
+        let normalized = header.split_whitespace().collect::<Vec<_>>().join(" ");
+        let sig_part = normalized
+            .split_once(':')
+            .map_or(normalized.as_str(), |(_, rhs)| rhs);
+        if sig_part.contains('¬')
+            || sig_part.contains("Not statementProp")
+            || sig_part.contains("Not (statementProp)")
+            || sig_part.contains("statementProp → False")
+            || sig_part.contains("statementProp -> False")
+        {
+            return (false, true);
+        }
+    }
+
+    (false, false)
 }
 
 /// Automatically promote a verified promotion candidate into a target registry.
@@ -1959,6 +2018,46 @@ mod tests {
         .expect("real disproof must compose");
         assert!(real_disproof.theorem_name.ends_with(".disproof"));
         assert!(real_disproof.theorem_signature.contains("¬"));
+
+        // LOW-06 regression: multiline negated `theorem proof` headers MUST produce a negated
+        // `theorem_signature`, while `¬` inside a positive proof body or `theorem proof_helper`
+        // MUST NOT falsely negate `theorem_signature`.
+        for multiline_neg in [
+            "theorem proof\n  : ¬\n    statementProp :=\n  fun h => h",
+            "lemma proof :\n  Not\n    statementProp\n  := fun h => h",
+            "def proof :\n  statementProp →\n    False :=\n  fun h => h",
+            "theorem proof :\n  statementProp ->\n    False :=\n  fun h => h",
+        ] {
+            let gen = compose_generated_module(&make_cand(
+                "def statementProp : Prop := False",
+                multiline_neg,
+            ))
+            .expect("multiline negated proof must compose");
+            assert!(
+                gen.theorem_name.ends_with(".proof"),
+                "expected .proof entry for `{multiline_neg}`, got {}",
+                gen.theorem_name
+            );
+            assert!(
+                gen.theorem_signature.contains("¬"),
+                "multiline negated proof MUST produce negated signature for `{multiline_neg}`, got {}",
+                gen.theorem_signature
+            );
+        }
+
+        for positive_with_neg_elsewhere in [
+            "lemma proof_helper : ¬ False := fun h => h\ntheorem proof : statementProp := trivial",
+            "theorem proof : statementProp := by\n  have _ : ¬ False := fun h => h\n  exact trivial",
+        ] {
+            let gen = compose_generated_module(&make_cand(base_stmt, positive_with_neg_elsewhere))
+                .expect("positive proof must compose");
+            assert!(gen.theorem_name.ends_with(".proof"));
+            assert!(
+                !gen.theorem_signature.contains("¬"),
+                "positive proof MUST NOT get negated signature for `{positive_with_neg_elsewhere}`, got {}",
+                gen.theorem_signature
+            );
+        }
     }
 
     #[test]

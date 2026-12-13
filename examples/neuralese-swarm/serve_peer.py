@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import platform
+import re
 import signal
 import sys
 import time
@@ -31,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
 import torch
 
 from coop_swarm_bench import build_lazy_kv_packet
@@ -76,7 +78,6 @@ from protocol import (
     SwarmCommsClient,
     _wallet_to_caip10,
     encode_kv_safetensors,
-    fetch_peer_direct_blob,
     list_official_codecs,
     validate_and_load_kv_safetensors,
 )
@@ -93,6 +94,9 @@ DEFAULT_CAPABILITY_REFRESH_SECS = 900.0
 DEFAULT_ROOM_POLL_SECS = 5.0
 DEFAULT_CLAIM_WAIT_MS = 8000
 DEFAULT_MAX_ANOMALY_SCORE = 2.5
+DEFAULT_REPLY_COOLDOWN_SECS = 5.0
+DEFAULT_MAX_REPLIES_PER_SENDER = 8
+_LATENT_BLOB_PATH_RE = re.compile(r"^/v1/comms/latent/[A-Za-z0-9_-]{1,128}/blob$")
 
 PEER_REPLY_KV_PROMPT = (
     "\nGiven the context above, write one concise, helpful technical response "
@@ -883,13 +887,16 @@ def _enforce_result_budget(result: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass
 class RoomPollState:
-    """In-memory cursor & deduplication state for `poll_agent_rooms`."""
+    """In-memory cursor, deduplication, and reply-budget state for `poll_agent_rooms`."""
 
     room_cursors: dict[str, str | None] = field(default_factory=dict)
     room_modalities: dict[str, list[str]] = field(default_factory=dict)
     seen_message_ids: set[str] = field(default_factory=set)
     _seen_order: deque[str] = field(default_factory=deque)
     max_seen: int = 4096
+    sender_last_reply_at: dict[tuple[str, str], float] = field(default_factory=dict)
+    sender_reply_counts: dict[tuple[str, str], int] = field(default_factory=dict)
+    max_tracked_senders: int = 4096
 
     def mark_seen(self, msg_id: str) -> bool:
         """Return True if newly marked, False if already processed."""
@@ -901,6 +908,58 @@ class RoomPollState:
             old = self._seen_order.popleft()
             self.seen_message_ids.discard(old)
         return True
+
+    def unmark_seen(self, msg_id: str) -> None:
+        """Remove a message ID from the seen cache so transient failures can retry."""
+        self.seen_message_ids.discard(msg_id)
+        try:
+            self._seen_order.remove(msg_id)
+        except ValueError:
+            pass
+
+    def check_reply_budget(
+        self,
+        room_id: str,
+        sender: str,
+        *,
+        cooldown_secs: float,
+        max_replies: int,
+        now: float | None = None,
+    ) -> str | None:
+        """Return a skip reason if `(room_id, sender)` hit the hop cap or reply cooldown."""
+        key = (room_id, sender)
+        if max_replies > 0 and self.sender_reply_counts.get(key, 0) >= max_replies:
+            return "reply_hop_limit_exceeded"
+        if cooldown_secs > 0:
+            last_at = self.sender_last_reply_at.get(key)
+            current = time.monotonic() if now is None else now
+            if last_at is not None and (current - last_at) < cooldown_secs:
+                return "reply_cooldown_active"
+        return None
+
+    def record_reply(
+        self,
+        room_id: str,
+        sender: str,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Record an outbound reply to `(room_id, sender)` for cooldown & hop-cap tracking."""
+        key = (room_id, sender)
+        if key not in self.sender_reply_counts and len(self.sender_reply_counts) >= self.max_tracked_senders:
+            oldest = next(iter(self.sender_reply_counts))
+            self.sender_reply_counts.pop(oldest, None)
+            self.sender_last_reply_at.pop(oldest, None)
+        current = time.monotonic() if now is None else now
+        self.sender_last_reply_at[key] = current
+        self.sender_reply_counts[key] = self.sender_reply_counts.get(key, 0) + 1
+
+
+def _is_transient_http_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = int(exc.response.status_code)
+        return code in (401, 408, 429) or code >= 500
+    return isinstance(exc, httpx.HTTPError)
 
 
 def _normalize_wallet_id(raw: str | None) -> str:
@@ -958,11 +1017,25 @@ def poll_agent_rooms(
     *,
     max_anomaly_score: float = DEFAULT_MAX_ANOMALY_SCORE,
     max_new_tokens: int = 80,
+    accept_policy: str = "room_members_only",
+    allowed_peers: list[str] | set[str] | None = None,
+    reply_cooldown_secs: float = DEFAULT_REPLY_COOLDOWN_SECS,
+    max_replies_per_sender: int = DEFAULT_MAX_REPLIES_PER_SENDER,
 ) -> list[dict[str, Any]]:
     """Poll active Swarm Comms rooms for external `latent_packet` messages and reply with real KV packets."""
     ident = getattr(client, "identity", None)
     self_caip10 = _normalize_wallet_id(getattr(ident, "caip10", None) or getattr(ident, "wallet", None))
     self_wallet = str(getattr(ident, "wallet", "") or "").strip()
+
+    allowed_set: set[str] = set()
+    for raw_peer in allowed_peers or ():
+        norm_peer = _normalize_wallet_id(str(raw_peer))
+        if norm_peer:
+            allowed_set.add(norm_peer)
+    enforce_allowlist = accept_policy == "allowlist_only" or bool(allowed_set)
+
+    raw_rx_dtype = getattr(getattr(engine, "receiver", None), "dtype", None)
+    receiver_dtype = raw_rx_dtype if isinstance(raw_rx_dtype, torch.dtype) else torch.bfloat16
 
     events: list[dict[str, Any]] = []
     rooms = client.list_rooms()
@@ -978,34 +1051,60 @@ def poll_agent_rooms(
             continue
 
         cursor = state.room_cursors.get(room_id)
-        listing = client.list_room_messages(room_id, limit=50, after=cursor)
+        try:
+            listing = client.list_room_messages(room_id, limit=50, after=cursor)
+        except Exception as exc:
+            print(
+                f"[PEER] Room list failed for room={room_id}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            events.append(
+                {
+                    "room_id": room_id,
+                    "status": "poll_error",
+                    "reason": str(exc)[:240],
+                }
+            )
+            continue
+
         msgs = listing.get("messages") or []
         next_cursor = listing.get("next_cursor") or listing.get("cursor")
-        if next_cursor:
-            state.room_cursors[room_id] = str(next_cursor)
-        elif msgs:
-            last_id = msgs[-1].get("msg_id") or msgs[-1].get("message_id") or msgs[-1].get("id")
-            if last_id:
-                state.room_cursors[room_id] = str(last_id)
+        room_kind = str(room.get("kind") or "").strip().lower()
+        is_game_room = room_kind == "game" or room_id.startswith("game:")
+        room_allows_text = _room_allows_text(client, room, room_id, state)
+        allow_meta = (
+            room_allows_text
+            and not is_game_room
+            and not room_id.startswith("swarm:coop-")
+        )
 
+        room_aborted = False
         for msg in msgs:
             if not isinstance(msg, dict):
                 continue
+            msg_cursor = msg.get("msg_id") or msg.get("message_id") or msg.get("id")
+
+            def _advance_cursor(c: Any = msg_cursor) -> None:
+                if c:
+                    state.room_cursors[room_id] = str(c)
+
             payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
             if payload.get("modality") != "latent_packet":
+                _advance_cursor()
                 continue
 
             msg_id = str(
-                msg.get("msg_id")
-                or msg.get("message_id")
-                or msg.get("id")
+                msg_cursor
                 or f"{room_id}:{payload.get('tensor_sha256', '')}:{msg.get('created_at', '')}"
             )
             if not state.mark_seen(msg_id):
+                _advance_cursor()
                 continue
 
             from_raw = str(msg.get("from_wallet") or msg.get("sender_wallet") or "").strip()
             if _is_self_wallet(from_raw, self_caip10, self_wallet):
+                _advance_cursor()
                 continue
 
             target_wallets = msg.get("target_wallets")
@@ -1014,7 +1113,22 @@ def poll_agent_rooms(
             if isinstance(target_wallets, list) and target_wallets and self_caip10:
                 norm_targets = {_normalize_wallet_id(str(w)) for w in target_wallets}
                 if self_caip10 not in norm_targets:
+                    _advance_cursor()
                     continue
+
+            sender_target = _normalize_wallet_id(from_raw) or from_raw
+            if enforce_allowlist and (not sender_target or sender_target not in allowed_set):
+                events.append(
+                    {
+                        "room_id": room_id,
+                        "message_id": msg_id,
+                        "from_wallet": from_raw,
+                        "status": "rejected",
+                        "reason": "sender_not_allowed_peer",
+                    }
+                )
+                _advance_cursor()
+                continue
 
             pkt_codec = str(payload.get("codec_id") or "").strip()
             if pkt_codec and pkt_codec != engine.codec_id:
@@ -1027,22 +1141,25 @@ def poll_agent_rooms(
                         "reason": f"codec_mismatch:{pkt_codec}",
                     }
                 )
+                _advance_cursor()
                 continue
 
             expected_sha = str(payload.get("tensor_sha256") or "").strip()
             try:
-                transport = str(payload.get("transport") or "gcs_ephemeral")
+                transport = str(payload.get("transport") or "gcs_ephemeral").strip()
+                if transport != "gcs_ephemeral":
+                    raise LatentSecurityError(
+                        f"unsupported latent transport {transport!r}; only 'gcs_ephemeral' is permitted"
+                    )
                 blob_path = str(payload.get("blob_path") or "").strip()
                 if not blob_path and payload.get("packet_id"):
-                    blob_path = f"/v1/comms/latent/{payload['packet_id']}/blob"
-                if transport == "gcs_ephemeral" or blob_path:
-                    raw_rx, _hdr_sha = client.download_latent_blob(blob_path)
-                elif payload.get("peer_direct_uri"):
-                    raw_rx = fetch_peer_direct_blob(str(payload["peer_direct_uri"]))
-                else:
-                    raise LatentSecurityError("latent_packet missing blob_path and peer_direct_uri")
+                    blob_path = f"/v1/comms/latent/{str(payload['packet_id']).strip()}/blob"
+                if not _LATENT_BLOB_PATH_RE.match(blob_path):
+                    raise LatentSecurityError(
+                        f"invalid or missing gcs_ephemeral blob_path: {blob_path!r}"
+                    )
+                raw_rx, _hdr_sha = client.download_latent_blob(blob_path)
 
-                allow_meta = not room_id.startswith("swarm:coop-")
                 packed_rx = validate_and_load_kv_safetensors(
                     raw_rx,
                     expected_sha256=expected_sha,
@@ -1051,7 +1168,7 @@ def poll_agent_rooms(
                 )
                 k_rx = packed_rx[:, 0].unsqueeze(0)
                 v_rx = packed_rx[:, 1].unsqueeze(0)
-                validate_kv_tensor_values(k_rx, v_rx, receiver_dtype=torch.bfloat16)
+                validate_kv_tensor_values(k_rx, v_rx, receiver_dtype=receiver_dtype)
 
                 spectral = compute_spectral_diagnostics(k_rx, v_rx)
                 anomaly = compute_packet_anomaly_score(
@@ -1069,7 +1186,38 @@ def poll_agent_rooms(
                             "spectral": spectral,
                         }
                     )
+                    _advance_cursor()
                     continue
+            except httpx.HTTPError as exc:
+                if _is_transient_http_error(exc):
+                    state.unmark_seen(msg_id)
+                    print(
+                        f"[PEER] Transient download error for room={room_id} msg={msg_id}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    events.append(
+                        {
+                            "room_id": room_id,
+                            "message_id": msg_id,
+                            "from_wallet": from_raw,
+                            "status": "transient_error",
+                            "reason": str(exc)[:240],
+                        }
+                    )
+                    room_aborted = True
+                    break
+                events.append(
+                    {
+                        "room_id": room_id,
+                        "message_id": msg_id,
+                        "from_wallet": from_raw,
+                        "status": "rejected",
+                        "reason": str(exc)[:240],
+                    }
+                )
+                _advance_cursor()
+                continue
             except (LatentSecurityError, ValueError) as exc:
                 events.append(
                     {
@@ -1080,21 +1228,58 @@ def poll_agent_rooms(
                         "reason": str(exc)[:240],
                     }
                 )
+                _advance_cursor()
+                continue
+
+            budget_reason = state.check_reply_budget(
+                room_id,
+                sender_target,
+                cooldown_secs=reply_cooldown_secs,
+                max_replies=max_replies_per_sender,
+            )
+            if budget_reason is not None:
+                events.append(
+                    {
+                        "room_id": room_id,
+                        "message_id": msg_id,
+                        "from_wallet": sender_target,
+                        "status": "skipped",
+                        "reason": budget_reason,
+                    }
+                )
+                _advance_cursor()
                 continue
 
             # Safe validated packet -> decode & verbalize through frozen receiver
-            verb = engine.verbalize(k_rx, v_rx, max_new_tokens=max_new_tokens)
-            reply_thought = engine.generate_from_kv_slots(
-                k_rx, v_rx, PEER_REPLY_KV_PROMPT, max_new_tokens=max_new_tokens
-            ).strip()
-            if not reply_thought:
-                reply_thought = (
-                    verb.get("summary")
-                    or "Received verified neuralese KV packet and confirmed semantic alignment."
+            try:
+                verb = engine.verbalize(k_rx, v_rx, max_new_tokens=max_new_tokens)
+                reply_thought = engine.generate_from_kv_slots(
+                    k_rx, v_rx, PEER_REPLY_KV_PROMPT, max_new_tokens=max_new_tokens
+                ).strip()
+                if not reply_thought:
+                    reply_thought = (
+                        verb.get("summary")
+                        or "Received verified neuralese KV packet and confirmed semantic alignment."
+                    )
+                out_pkt = engine.encode_text(reply_thought)
+            except Exception as exc:
+                print(
+                    f"[PEER] Decode/encode failed for room={room_id} msg={msg_id}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
                 )
+                events.append(
+                    {
+                        "room_id": room_id,
+                        "message_id": msg_id,
+                        "from_wallet": sender_target,
+                        "status": "rejected",
+                        "reason": f"decode_error: {exc}"[:240],
+                    }
+                )
+                _advance_cursor()
+                continue
 
-            out_pkt = engine.encode_text(reply_thought)
-            sender_target = _normalize_wallet_id(from_raw) or from_raw
             source_family = out_pkt.sender_model.split("/")[-1].lower()
             p_sha = getattr(engine, "procrustes_sha_by_model", {}).get(out_pkt.sender_model)
 
@@ -1132,6 +1317,9 @@ def poll_agent_rooms(
                     file=sys.stderr,
                     flush=True,
                 )
+                transient_reply_err = _is_transient_http_error(exc)
+                if transient_reply_err:
+                    state.unmark_seen(msg_id)
                 events.append(
                     {
                         "room_id": room_id,
@@ -1141,18 +1329,32 @@ def poll_agent_rooms(
                         "reason": str(exc)[:240],
                     }
                 )
+                if transient_reply_err:
+                    room_aborted = True
+                    break
+                _advance_cursor()
                 continue
 
+            state.record_reply(room_id, sender_target)
+
             sent_text_reply = False
-            if _room_allows_text(client, room, room_id, state):
+            if room_allows_text:
                 compact_text = (
                     f"[Live Neuralese Peer | {engine.codec_id}] "
                     f"Decoded: {verb.get('summary', '')[:180]} | "
                     f"Reply KV sha256={out_pkt.packet_sha256[:12]}"
                 )
-                client.send_room_text(room_id, compact_text, target_wallets=[sender_target])
-                sent_text_reply = True
+                try:
+                    client.send_room_text(room_id, compact_text, target_wallets=[sender_target])
+                    sent_text_reply = True
+                except Exception as exc:
+                    print(
+                        f"[PEER] Optional room text reply failed for room={room_id}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
+            _advance_cursor()
             events.append(
                 {
                     "room_id": room_id,
@@ -1167,6 +1369,9 @@ def poll_agent_rooms(
                     "receipt": receipt,
                 }
             )
+
+        if not room_aborted and next_cursor:
+            state.room_cursors[room_id] = str(next_cursor)
 
     return events
 
@@ -1319,6 +1524,8 @@ def run_peer_daemon(
                         engine,
                         room_state,
                         max_anomaly_score=max_anomaly_score,
+                        accept_policy=accept_policy,
+                        allowed_peers=normalized_allowed_peers,
                     )
                     for ev in room_events:
                         if ev.get("status") == "replied":

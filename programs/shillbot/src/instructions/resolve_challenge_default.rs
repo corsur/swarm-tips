@@ -25,7 +25,7 @@ pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Resul
         task.to_core_state(),
         challenge.to_core_state(),
         global.to_core_params(),
-        challenge.task_id == task.task_id && challenge._reserved == task.client.to_bytes(),
+        challenge.task_id == task.task_id && challenge.task_client == task.client.to_bytes(),
         true,
         now,
     )

@@ -158,6 +158,7 @@ contract Handler is Test {
         if (esc.paused()) return;
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Submitted || !t.requiresApproval) return;
+        if (block.timestamp > uint256(t.submittedAt) + t.verificationTimeoutSecs) return;
         if (t.client == address(hostileClient)) {
             hostileClient.approveTask(id);
         } else {
@@ -173,6 +174,7 @@ contract Handler is Test {
         ShillbotEscrow.TaskState required =
             t.requiresApproval ? ShillbotEscrow.TaskState.Approved : ShillbotEscrow.TaskState.Submitted;
         if (t.state != required) return;
+        if (block.timestamp > uint256(t.submittedAt) + t.verificationTimeoutSecs) return;
         uint64 score;
         if (t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED) {
             score = scoreSeed % 2 == 0 ? uint64(VerifyLib.MAX_SCORE) : 0;
@@ -204,8 +206,8 @@ contract Handler is Test {
         }
     }
 
+    /// @dev Deliberately callable even while paused (MED-05 pause safety policy).
     function finalize(uint256 idxSeed) external {
-        if (esc.paused()) return;
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Verified || block.timestamp <= t.challengeDeadline) return;
         esc.finalizeTask(id);

@@ -611,6 +611,8 @@ contract CoordinationGameV4 is
     function commitGuess(bytes32 gameId, bytes32 commitment) external {
         Game storage g = games[gameId];
         if (g.status != Status.Active && g.status != Status.Committing) revert InvalidStatus();
+        uint64 anchor = g.status == Status.Active ? g.activatedAt : g.firstCommitAt;
+        if (block.timestamp >= uint256(anchor) + g.commitWindowSecs) revert DeadlinePassed();
         if (commitment == bytes32(0)) revert BadCommitment();
         // The wallet OR its authorized session key may act; the action is
         // attributed to the wallet-player (isP1), never to msg.sender.
@@ -644,6 +646,7 @@ contract CoordinationGameV4 is
     function revealGuess(bytes32 gameId, bytes32 r, bytes32 rMatchup) external nonReentrant {
         Game storage g = games[gameId];
         if (g.status != Status.Revealing) revert InvalidStatus();
+        if (block.timestamp >= uint256(g.bothCommitAt) + g.revealWindowSecs) revert DeadlinePassed();
         // The wallet OR its authorized session key may reveal; attributed to the
         // wallet-player, so the payout still lands on the wallet.
         bool isP1 = _actingSeat(g);
@@ -837,7 +840,31 @@ contract CoordinationGameV4 is
         remainder = amount - cut;
     }
 
-    // Pull-payment credit + withdraw() live in the shared PullPayment base.
+    /// @notice Push `to`'s accrued balance to `to`. Restricted in V4 to `to`,
+    ///         `to`'s active session key, or the contract owner (MED-03) so a
+    ///         third-party griefer cannot force a player's staged escrow out of
+    ///         `withdrawable[to]` mid-session while preserving ops/treasury sweeps.
+    function withdrawFor(address to) external override nonReentrant {
+        if (!_actsFor(msg.sender, to) && msg.sender != owner()) revert BadSession();
+        _withdrawTo(to);
+    }
+
+    /// @dev Synchronize per-player session spend allowance on withdrawals (both
+    ///      {withdraw} and {withdrawFor}): decrement any unused session budget
+    ///      (`sessionMaxSpendWei[to] - sessionSpentWei[to]`) by up to `amount`
+    ///      so withdrawing a staged deposit cannot leave stale session authority
+    ///      that later spends unrelated refunds or fallback winnings (MED-03).
+    function _beforeWithdraw(address to, uint256 amount) internal override {
+        uint256 maxSpend = sessionMaxSpendWei[to];
+        uint256 spent = sessionSpentWei[to];
+        if (maxSpend > spent) {
+            uint256 unused = maxSpend - spent;
+            uint256 reduction = amount < unused ? amount : unused;
+            uint256 nextCap = maxSpend - reduction;
+            sessionMaxSpendWei[to] = nextCap;
+            emit SessionSpendCapUpdated(to, nextCap);
+        }
+    }
 
     // ---------------------------------------------------------------------
     // Owner operations

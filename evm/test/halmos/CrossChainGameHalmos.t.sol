@@ -198,7 +198,7 @@ contract CrossChainGameHalmos is Test {
             MATCH_ID, localSession, counterSession, true, FUND_DEADLINE, MATCH_DEADLINE, preSignedCreateSig
         );
 
-        vm.warp(uint256(FUND_DEADLINE) + 1);
+        vm.warp(uint256(FUND_DEADLINE) + 2 * uint256(SKEW) + 1);
         game.refundNoCert(MATCH_ID);
 
         // PLAYER is an EOA so push-preferred `_settle` returns exact `stakeCfg`.
@@ -225,7 +225,7 @@ contract CrossChainGameHalmos is Test {
         );
 
         if (refundPath) {
-            vm.warp(uint256(FUND_DEADLINE) + 1);
+            vm.warp(uint256(FUND_DEADLINE) + 2 * uint256(SKEW) + 1);
             game.refundNoCert(MATCH_ID);
 
             uint256 balAfter = address(game).balance;
@@ -371,10 +371,10 @@ contract CrossChainGameHalmos is Test {
     }
 
     /// @notice Symbolic proof across EVERY timestamp `t` in the post-step-1
-    ///         cross-leg mirror range `(matchDeadline + 2*CLAIM_WINDOW, timeoutOpensAt]`:
+    ///         cross-leg mirror range `(matchDeadline + 2*CLAIM_WINDOW, matchDeadline + 3*CLAIM_WINDOW]`:
     ///         a local `WinAll` claim ALWAYS reverts (`DeadlinePassed`), while a
     ///         local `LoseAll` mirror claim SUCCEEDS, sets `lateMirrorClaim`,
-    ///         and preserves full ETH solvency when settled.
+    ///         and preserves full ETH solvency when settled (HIGH-01).
     function check_lateMirrorSkewWindowEnforcesLoseAllOnly(uint32 skewOffset, bool tryLocalWin) public {
         vm.prank(OWNER);
         game.poolDeposit{value: 1 ether}();
@@ -385,9 +385,10 @@ contract CrossChainGameHalmos is Test {
         );
         game.lockTranche(preCert, preSignedLockSig);
 
-        (,,,,,,,,,,,, uint64 settleOpen,,,, uint64 timeoutOpensAt) = game.matches(MATCH_ID);
+        (,,,,,,,,,,,, uint64 settleOpen,,,,) = game.matches(MATCH_ID);
         uint256 step1Deadline = uint256(MATCH_DEADLINE) + 2 * uint256(CLAIM_WINDOW);
-        uint256 maxOffset = uint256(timeoutOpensAt) - step1Deadline;
+        uint256 lateMirrorEnd = uint256(MATCH_DEADLINE) + 3 * uint256(CLAIM_WINDOW);
+        uint256 maxOffset = lateMirrorEnd - step1Deadline;
         vm.assume(skewOffset >= 1 && uint256(skewOffset) <= maxOffset);
 
         uint256 targetTs = step1Deadline + uint256(skewOffset);
@@ -475,7 +476,7 @@ contract CrossChainGameHalmosFuzzBridge is CrossChainGameHalmos {
     }
 
     function testFuzz_check_lateMirrorSkewWindowEnforcesLoseAllOnly(uint32 skewOffset, bool tryLocalWin) public {
-        skewOffset = uint32(bound(skewOffset, 1, 5 * CLAIM_WINDOW + 2 * SKEW));
+        skewOffset = uint32(bound(skewOffset, 1, CLAIM_WINDOW));
         check_lateMirrorSkewWindowEnforcesLoseAllOnly(skewOffset, tryLocalWin);
     }
 }

@@ -310,9 +310,9 @@ export interface VerifyBuiltTransactionExpectation {
   sponsor?: string;
   /**
    * Explicit authorized payout destination pubkey (base58).
-   * Required whenever a `set_payout_to` instruction is present on self-paid transactions;
-   * on sponsored `claim`/`submit` (`fee_payer !== wallet`), deterministic
-   * `advancePda(fee_payer, wallet)` is also authorized.
+   * Required whenever a `set_payout_to` instruction is present on `claim`/`submit`
+   * (including sponsored transactions — callers must verify any Advance PDA on-chain
+   * via RPC before passing `expected.payoutTo`).
    */
   payoutTo?: string;
   /**
@@ -1261,9 +1261,7 @@ export function verifyBuiltTransaction(
     );
   }
 
-  const authorizedPayoutPubkey = requiresAdvancePayout
-    ? derivedAdvancePda
-    : (expectedPayoutPubkey ?? derivedAdvancePda);
+  const authorizedPayoutPubkey = expectedPayoutPubkey;
 
   if (companions.length === 0) {
     if (atomicOnboardAdvancePda !== undefined) {

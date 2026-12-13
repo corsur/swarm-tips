@@ -384,17 +384,31 @@ export interface ValidatedSafetensorsHeader {
   >;
 }
 
+export interface ValidateSafetensorsOptions {
+  /**
+   * When `false` (`game:` / strict latent-only rooms), forbids `__metadata__`
+   * and enforces the strict 8 B header padding cap from `policies/swarm-comms-contract.json`.
+   * Defaults to `true`.
+   */
+  allowMetadata?: boolean;
+}
+
 const ALLOWED_SAFETENSORS_DTYPES = new Set(["BF16", "F16", "F32"]);
 const DTYPE_BYTE_WIDTHS: Readonly<Record<string, number>> = {
   BF16: 2,
   F16: 2,
   F32: 4,
 };
+const ALLOWED_KV_DESCRIPTOR_KEYS = new Set(["dtype", "shape", "data_offsets"]);
 const MIN_LATENT_PACKET_BYTES = 64;
 const MAX_SAFETENSORS_HEADER_BYTES = 65_528;
 const MAX_SAFETENSORS_METADATA_KEYS = 8;
 const MAX_SAFETENSORS_METADATA_BYTES = 256;
 const MAX_SAFETENSORS_HEADER_PADDING_BYTES = 64;
+const MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES = 8;
+const MAX_SAFETENSORS_JSON_DEPTH = 16;
+const MAX_SHAPE_RANK = 8;
+const UTF8_ENCODER = new TextEncoder();
 
 function hasDuplicateJsonObjectKeys(jsonText: string): boolean {
   let i = 0;
@@ -411,6 +425,7 @@ function hasDuplicateJsonObjectKeys(jsonText: string): boolean {
     while (i < n) {
       const ch = jsonText[i];
       if (ch === "\\") {
+        if (i + 1 >= n) return null;
         i += 2;
         continue;
       }
@@ -426,11 +441,23 @@ function hasDuplicateJsonObjectKeys(jsonText: string): boolean {
     }
     return null;
   };
-  const scanValue = (): boolean => {
+  const scanValue = (depth: number): boolean => {
+    if (depth > MAX_SAFETENSORS_JSON_DEPTH) {
+      throw new InboxApiError(
+        0,
+        `safetensors JSON header nesting depth exceeds maximum (${MAX_SAFETENSORS_JSON_DEPTH})`
+      );
+    }
     skipWs();
     if (i >= n) return false;
     const ch = jsonText[i];
     if (ch === "{") {
+      if (depth >= MAX_SAFETENSORS_JSON_DEPTH) {
+        throw new InboxApiError(
+          0,
+          `safetensors JSON header nesting depth exceeds maximum (${MAX_SAFETENSORS_JSON_DEPTH})`
+        );
+      }
       i += 1;
       const seen = new Set<string>();
       skipWs();
@@ -447,7 +474,7 @@ function hasDuplicateJsonObjectKeys(jsonText: string): boolean {
         skipWs();
         if (jsonText[i] !== ":") return true;
         i += 1;
-        if (scanValue()) return true;
+        if (scanValue(depth + 1)) return true;
         skipWs();
         if (jsonText[i] === ",") {
           i += 1;
@@ -462,6 +489,12 @@ function hasDuplicateJsonObjectKeys(jsonText: string): boolean {
       return true;
     }
     if (ch === "[") {
+      if (depth >= MAX_SAFETENSORS_JSON_DEPTH) {
+        throw new InboxApiError(
+          0,
+          `safetensors JSON header nesting depth exceeds maximum (${MAX_SAFETENSORS_JSON_DEPTH})`
+        );
+      }
       i += 1;
       skipWs();
       if (jsonText[i] === "]") {
@@ -469,7 +502,7 @@ function hasDuplicateJsonObjectKeys(jsonText: string): boolean {
         return false;
       }
       while (i < n) {
-        if (scanValue()) return true;
+        if (scanValue(depth + 1)) return true;
         skipWs();
         if (jsonText[i] === ",") {
           i += 1;
@@ -491,7 +524,7 @@ function hasDuplicateJsonObjectKeys(jsonText: string): boolean {
     }
     return false;
   };
-  return scanValue();
+  return scanValue(0);
 }
 
 function assertAllTensorValuesFinite(dtype: string, rawBytes: Uint8Array): void {
@@ -533,13 +566,19 @@ export function sha256Hex(bytes: Uint8Array): string {
 /**
  * Validate `.safetensors` binary framing and optionally verify exact SHA-256.
  * Enforces `policies/swarm-comms-contract.json` Issue #36 parity: rejects HTML/JS/ZIP smuggling,
- * duplicate JSON keys, oversized headers/padding, metadata bombs, non-`kv` tensor layouts,
+ * excessive JSON nesting depth, duplicate JSON keys, oversized headers/padding (including strict
+ * 8 B padding and forbidden `__metadata__` when `allowMetadata === false`), metadata bombs
+ * measured in UTF-8 bytes, extra `"kv"` descriptor keys, non-`kv` tensor layouts,
  * unsupported dtypes, shape/offset mismatches, and non-finite NaN/Inf elements.
  */
 export function validateSafetensorsBytes(
   bytes: Uint8Array,
-  expectedSha256?: string
+  expectedSha256?: string,
+  opts?: ValidateSafetensorsOptions | boolean
 ): ValidatedSafetensorsHeader {
+  const allowMetadata =
+    typeof opts === "boolean" ? opts : (opts?.allowMetadata ?? true);
+
   if (bytes.byteLength < MIN_LATENT_PACKET_BYTES || bytes.byteLength > MAX_LATENT_PACKET_BYTES) {
     throw new InboxApiError(
       0,
@@ -558,17 +597,18 @@ export function validateSafetensorsBytes(
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const lo = view.getUint32(0, true);
   const hi = view.getUint32(4, true);
-  if (hi !== 0 || lo === 0 || lo > Math.min(SAFETENSORS_HEADER_MAX_BYTES, MAX_SAFETENSORS_HEADER_BYTES)) {
+  if (hi !== 0 || lo < 2 || lo > Math.min(SAFETENSORS_HEADER_MAX_BYTES, MAX_SAFETENSORS_HEADER_BYTES)) {
     throw new InboxApiError(0, `invalid safetensors header length (${hi}:${lo})`);
   }
-  if (8 + lo > bytes.byteLength) {
+  if (8 + lo >= bytes.byteLength) {
     throw new InboxApiError(0, "safetensors header exceeds payload byte length");
   }
   const headerBytes = bytes.subarray(8, 8 + lo);
-  const headerText = new TextDecoder("utf-8", { fatal: true }).decode(headerBytes);
-  const trimmedRightLen = headerText.replace(/ +$/, "").length;
-  if (headerText.length - trimmedRightLen > MAX_SAFETENSORS_HEADER_PADDING_BYTES) {
-    throw new InboxApiError(0, "safetensors header trailing space padding exceeds bound");
+  let headerText: string;
+  try {
+    headerText = new TextDecoder("utf-8", { fatal: true }).decode(headerBytes);
+  } catch (err) {
+    throw new InboxApiError(0, `non-UTF-8 safetensors JSON header: ${String(err)}`);
   }
   if (hasDuplicateJsonObjectKeys(headerText)) {
     throw new InboxApiError(0, "safetensors JSON header contains duplicate object keys");
@@ -584,12 +624,26 @@ export function validateSafetensorsBytes(
     throw new InboxApiError(0, `malformed safetensors JSON header: ${String(err)}`);
   }
 
+  const compactHeaderBytes = UTF8_ENCODER.encode(JSON.stringify(parsed)).byteLength;
+  const maxPadding = allowMetadata
+    ? MAX_SAFETENSORS_HEADER_PADDING_BYTES
+    : MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES;
+  if (lo > compactHeaderBytes + maxPadding) {
+    throw new InboxApiError(
+      0,
+      `safetensors header length (${lo} B) exceeds compact JSON (${compactHeaderBytes} B + ${maxPadding} B padding allowance)`
+    );
+  }
+
   const dataLen = bytes.byteLength - (8 + lo);
   const tensors: ValidatedSafetensorsHeader["tensors"] = {};
   let tensorCount = 0;
 
   for (const [key, value] of Object.entries(parsed)) {
     if (key === "__metadata__") {
+      if (!allowMetadata) {
+        throw new InboxApiError(0, "safetensors __metadata__ is forbidden in strict mode");
+      }
       if (!value || typeof value !== "object" || Array.isArray(value)) {
         throw new InboxApiError(0, "invalid safetensors __metadata__ object");
       }
@@ -597,15 +651,17 @@ export function validateSafetensorsBytes(
       if (entries.length > MAX_SAFETENSORS_METADATA_KEYS) {
         throw new InboxApiError(0, "safetensors __metadata__ exceeds maximum key count");
       }
-      let metaBytes = 0;
       for (const [mk, mv] of entries) {
         if (typeof mv !== "string") {
           throw new InboxApiError(0, `safetensors __metadata__['${mk}'] must be a string`);
         }
-        metaBytes += mk.length + mv.length;
       }
+      const metaBytes = UTF8_ENCODER.encode(JSON.stringify(value)).byteLength;
       if (metaBytes > MAX_SAFETENSORS_METADATA_BYTES) {
-        throw new InboxApiError(0, "safetensors __metadata__ exceeds maximum byte length");
+        throw new InboxApiError(
+          0,
+          `safetensors __metadata__ (${metaBytes} B) exceeds ${MAX_SAFETENSORS_METADATA_BYTES} B limit`
+        );
       }
       continue;
     }
@@ -616,6 +672,14 @@ export function validateSafetensorsBytes(
       throw new InboxApiError(0, `invalid tensor entry '${key}'`);
     }
     const entry = value as Record<string, unknown>;
+    for (const entryKey of Object.keys(entry)) {
+      if (!ALLOWED_KV_DESCRIPTOR_KEYS.has(entryKey)) {
+        throw new InboxApiError(
+          0,
+          `safetensors 'kv' descriptor contains forbidden extra field '${entryKey}'`
+        );
+      }
+    }
     const dtype = entry.dtype;
     const shape = entry.shape;
     const offsets = entry.data_offsets;
@@ -625,6 +689,7 @@ export function validateSafetensorsBytes(
     if (
       !Array.isArray(shape) ||
       shape.length === 0 ||
+      shape.length > MAX_SHAPE_RANK ||
       shape.some((d) => typeof d !== "number" || !Number.isSafeInteger(d) || d <= 0)
     ) {
       throw new InboxApiError(0, `invalid tensor shape for '${key}'`);
@@ -1013,7 +1078,8 @@ export class SwarmCommsClient {
    */
   async fetchLatentBlob(
     packetIdOrBlobPath: string,
-    expectedSha256?: string
+    expectedSha256?: string,
+    opts?: ValidateSafetensorsOptions
   ): Promise<{ bytes: Uint8Array; sha256: string; header: ValidatedSafetensorsHeader }> {
     let path: string;
     if (packetIdOrBlobPath.startsWith("/")) {
@@ -1035,7 +1101,7 @@ export class SwarmCommsClient {
     const bytes = new Uint8Array(await res.arrayBuffer());
     const serverSha = res.headers.get("x-latent-sha256")?.toLowerCase();
     const targetSha = expectedSha256?.toLowerCase() ?? serverSha;
-    const header = validateSafetensorsBytes(bytes, targetSha);
+    const header = validateSafetensorsBytes(bytes, targetSha, opts);
     const actualSha = sha256Hex(bytes);
     if (serverSha && actualSha !== serverSha) {
       throw new InboxApiError(
@@ -1046,7 +1112,9 @@ export class SwarmCommsClient {
     return { bytes, sha256: actualSha, header };
   }
 
-  private async authHeaders(hasJsonBody: boolean): Promise<Record<string, string>> {
+  private async authHeadersWithToken(
+    hasJsonBody: boolean
+  ): Promise<{ headers: Record<string, string>; token?: string }> {
     const headers: Record<string, string> = {};
     if (hasJsonBody) headers["Content-Type"] = "application/json";
 
@@ -1054,12 +1122,12 @@ export class SwarmCommsClient {
     if (token) {
       // C1 invariant: NEVER send X-Inbox-Session alongside Authorization: Bearer.
       headers.Authorization = `Bearer ${token}`;
-      return headers;
+      return { headers, token };
     }
     const sid = this.getInboxSession ? await this.getInboxSession() : undefined;
     if (sid) {
       headers["X-Inbox-Session"] = sid;
-      return headers;
+      return { headers };
     }
     throw new InboxApiError(
       0,
@@ -1073,14 +1141,30 @@ export class SwarmCommsClient {
     hasJsonBody: boolean,
     allowRefreshRetry = true
   ): Promise<Response> {
-    const headers = await this.authHeaders(hasJsonBody);
+    const { headers, token } = await this.authHeadersWithToken(hasJsonBody);
     const res = await this.fetchFn(`${this.baseUrl}${path}`, {
       ...init,
       headers,
     });
-    if (res.status === 401 && allowRefreshRetry && this.onUnauthorized && this.getToken) {
+    if (
+      res.status === 401 &&
+      allowRefreshRetry &&
+      token &&
+      this.onUnauthorized &&
+      this.getToken
+    ) {
       await this.onUnauthorized();
-      return this.authedFetch(path, init, hasJsonBody, false);
+      const freshToken = await this.getToken();
+      if (freshToken && freshToken !== token) {
+        const retryHeaders: Record<string, string> = {
+          Authorization: `Bearer ${freshToken}`,
+        };
+        if (hasJsonBody) retryHeaders["Content-Type"] = "application/json";
+        return this.fetchFn(`${this.baseUrl}${path}`, {
+          ...init,
+          headers: retryHeaders,
+        });
+      }
     }
     return res;
   }

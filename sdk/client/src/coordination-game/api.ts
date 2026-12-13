@@ -1,6 +1,12 @@
 import { HttpClient, type HttpClientOptions } from "../http.js";
 import { SwarmClientError } from "../errors.js";
 
+export {
+  SwarmClientError,
+  type SwarmClientErrorCode,
+  type SwarmClientErrorOptions,
+} from "../errors.js";
+
 export interface ChallengeRequest { wallet: string }
 export interface ChallengeResponse { nonce: string }
 export interface VerifyRequest { wallet: string; nonce: string; signature: string }
@@ -286,7 +292,10 @@ export interface CoordinationGameWebSocketOptions {
   network?: string;
   session?: string;
   fetch?: typeof globalThis.fetch;
-  /** Prefer single-use 30s `POST /ws-ticket` (`?ticket=...`) instead of raw `?token=`. */
+  /**
+   * Always uses single-use 30s `POST /ws-ticket` (`?ticket=...`); passing `false`
+   * fails closed because raw `?token=` WebSocket query auth is disabled (`HIGH-11`).
+   */
   useTicket?: boolean;
   webSocket?: WebSocketFactory;
   setTimeout?: typeof globalThis.setTimeout;
@@ -310,10 +319,8 @@ export class CoordinationGameWebSocketClient {
 
   constructor(private readonly options: CoordinationGameWebSocketOptions) {}
 
-  private buildWsUrl(authParam: { ticket: string } | { token: string }): string {
-    const query = new URLSearchParams(
-      "ticket" in authParam ? { ticket: authParam.ticket } : { token: authParam.token },
-    );
+  private buildWsUrl(ticket: string): string {
+    const query = new URLSearchParams({ ticket });
     if (this.options.network && this.options.network !== "mainnet") {
       query.set("network", this.options.network);
     }
@@ -390,30 +397,36 @@ export class CoordinationGameWebSocketClient {
 
   /**
    * Connect asynchronously after minting a 30s single-use `/ws-ticket`.
-   * Never downgrades silently to putting raw Bearer JWTs in query strings (`AGENTS.md`).
+   * Fails closed if `/ws-ticket` minting fails — never puts raw Bearer JWTs in query strings (`AGENTS.md`, `HIGH-11`).
    */
   async connectWithTicket(): Promise<void> {
     if (this.closed) return;
+    if (this.options.useTicket === false) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "websocket.connect",
+        message: "Raw ?token= WebSocket query authentication is disabled; single-use POST /ws-ticket is required",
+      });
+    }
     const ticket = await this.mintTicket();
     if (this.closed) return;
     if (!ticket) {
       this.scheduleReconnect();
       return;
     }
-    this.openSocket(this.buildWsUrl({ ticket }));
+    this.openSocket(this.buildWsUrl(ticket));
   }
 
   connect(): void {
     if (this.closed) return;
-    const shouldUseTicket =
-      this.options.useTicket === true ||
-      (this.options.useTicket !== false &&
-        (Boolean(this.options.fetch) || !this.options.webSocket));
-    if (shouldUseTicket) {
-      void this.connectWithTicket();
-      return;
+    if (this.options.useTicket === false) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "websocket.connect",
+        message: "Raw ?token= WebSocket query authentication is disabled; single-use POST /ws-ticket is required",
+      });
     }
-    this.openSocket(this.buildWsUrl({ token: this.options.token }));
+    void this.connectWithTicket();
   }
 
   send(message: ClientMessage): void {

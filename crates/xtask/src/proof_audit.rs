@@ -13,6 +13,74 @@ use std::process::{Command, Stdio};
 
 const FORBIDDEN_AXIOMS: &[&str] = &["sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"];
 const MAX_EXPORT_LINES: usize = 50_000_000;
+const MAX_EXPORT_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EXPORT_NAME_DEPTH: usize = 64;
+const MAX_EXPORT_NAME_BYTES: usize = 4 * 1024;
+const MAX_EXPORT_NAME_TABLE_BYTES: usize = 64 * 1024 * 1024;
+
+struct BoundedLines<R> {
+    reader: R,
+    max_line_bytes: usize,
+    line_no: usize,
+    raw_buf: Vec<u8>,
+}
+
+impl<R: BufRead> BoundedLines<R> {
+    fn new(reader: R, max_line_bytes: usize) -> Self {
+        Self {
+            reader,
+            max_line_bytes,
+            line_no: 0,
+            raw_buf: Vec::new(),
+        }
+    }
+}
+
+impl<R: BufRead> Iterator for BoundedLines<R> {
+    type Item = std::io::Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.raw_buf.clear();
+        self.line_no = self.line_no.saturating_add(1);
+        let limit = u64::try_from(self.max_line_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let n = match self
+            .reader
+            .by_ref()
+            .take(limit)
+            .read_until(b'\n', &mut self.raw_buf)
+        {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+        if n == 0 {
+            return None;
+        }
+        if self.raw_buf.len() > self.max_line_bytes {
+            return Some(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "export line {} exceeded maximum allowed size ({} bytes)",
+                    self.line_no, self.max_line_bytes
+                ),
+            )));
+        }
+        if self.raw_buf.ends_with(b"\n") {
+            self.raw_buf.pop();
+            if self.raw_buf.ends_with(b"\r") {
+                self.raw_buf.pop();
+            }
+        }
+        match std::str::from_utf8(&self.raw_buf) {
+            Ok(s) => Some(Ok(s.to_string())),
+            Err(e) => Some(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("export line {} is not valid UTF-8: {e}", self.line_no),
+            ))),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct RegistryFile {
@@ -473,7 +541,7 @@ pub fn check_proof_export_coverage_files(
     let export_file = File::open(export_path)
         .with_context(|| format!("failed opening {}", export_path.display()))?;
     let reader = BufReader::new(export_file);
-    let mut report = check_coverage(&inventory, reader.lines())?;
+    let mut report = check_coverage(&inventory, BoundedLines::new(reader, MAX_EXPORT_LINE_BYTES))?;
     report.inventory_sha256 = Some(sha256_hex(&inventory_bytes));
     report.export_sha256 = Some(sha256_file(export_path)?);
 
@@ -514,7 +582,90 @@ fn sha256_digest_hex(bytes: &[u8]) -> String {
     out
 }
 
+struct CoverageNameTable {
+    names: HashMap<u64, String>,
+    depths: HashMap<u64, usize>,
+    total_bytes: usize,
+    max_total_bytes: usize,
+}
+
+impl CoverageNameTable {
+    fn new(max_total_bytes: usize) -> Self {
+        let mut names = HashMap::new();
+        names.insert(0, String::new());
+        let mut depths = HashMap::new();
+        depths.insert(0, 0);
+        Self {
+            names,
+            depths,
+            total_bytes: 0,
+            max_total_bytes,
+        }
+    }
+
+    fn insert(&mut self, idx: u64, pre: u64, part: &str) -> Result<()> {
+        let parent_len = self
+            .names
+            .get(&pre)
+            .ok_or_else(|| anyhow::anyhow!("unknown parent name index {pre}"))?
+            .len();
+        let parent_depth = self.depths.get(&pre).copied().unwrap_or(0);
+        let new_depth = parent_depth.saturating_add(1);
+        ensure!(
+            new_depth <= MAX_EXPORT_NAME_DEPTH,
+            "export name index {idx} exceeded maximum name depth ({MAX_EXPORT_NAME_DEPTH})"
+        );
+        let sep_len = usize::from(parent_len > 0);
+        let new_len = parent_len
+            .saturating_add(sep_len)
+            .saturating_add(part.len());
+        ensure!(
+            new_len <= MAX_EXPORT_NAME_BYTES,
+            "export name index {idx} exceeded maximum name length ({MAX_EXPORT_NAME_BYTES} bytes)"
+        );
+        let next_total = self.total_bytes.saturating_add(new_len);
+        ensure!(
+            next_total <= self.max_total_bytes,
+            "export name table exceeded maximum memory budget ({} bytes)",
+            self.max_total_bytes
+        );
+        let full = if parent_len == 0 {
+            part.to_string()
+        } else {
+            let parent = self
+                .names
+                .get(&pre)
+                .ok_or_else(|| anyhow::anyhow!("unknown parent name index {pre}"))?;
+            let mut s = String::with_capacity(new_len);
+            s.push_str(parent);
+            s.push('.');
+            s.push_str(part);
+            s
+        };
+        self.total_bytes = next_total;
+        self.depths.insert(idx, new_depth);
+        self.names.insert(idx, full);
+        Ok(())
+    }
+
+    fn get(&self, idx: u64) -> Option<&String> {
+        self.names.get(&idx)
+    }
+}
+
 pub fn check_coverage<I, E>(inventory: &Value, lines: I) -> Result<CoverageReport>
+where
+    I: IntoIterator<Item = std::result::Result<String, E>>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    check_coverage_with_budget(inventory, lines, MAX_EXPORT_NAME_TABLE_BYTES)
+}
+
+fn check_coverage_with_budget<I, E>(
+    inventory: &Value,
+    lines: I,
+    max_name_table_bytes: usize,
+) -> Result<CoverageReport>
 where
     I: IntoIterator<Item = std::result::Result<String, E>>,
     E: std::error::Error + Send + Sync + 'static,
@@ -534,8 +685,7 @@ where
         }
     }
 
-    let mut names: HashMap<u64, String> = HashMap::new();
-    names.insert(0, String::new());
+    let mut names = CoverageNameTable::new(max_name_table_bytes);
     let mut declarations = BTreeSet::new();
     let mut axioms = BTreeSet::new();
     let mut line_count = 0usize;
@@ -547,6 +697,10 @@ where
             "export exceeded maximum line bound"
         );
         let line = line_res?;
+        ensure!(
+            line.len() <= MAX_EXPORT_LINE_BYTES,
+            "export line {line_count} exceeded maximum allowed size ({MAX_EXPORT_LINE_BYTES} bytes)"
+        );
         let record: Value = serde_json::from_str(&line).context("invalid JSON line in export")?;
         process_export_record(&record, &mut names, &mut declarations, &mut axioms)?;
     }
@@ -575,7 +729,7 @@ where
 
 fn process_export_record(
     record: &Value,
-    names: &mut HashMap<u64, String>,
+    names: &mut CoverageNameTable,
     declarations: &mut BTreeSet<String>,
     axioms: &mut BTreeSet<String>,
 ) -> Result<()> {
@@ -604,15 +758,7 @@ fn process_export_record(
             .get("pre")
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow::anyhow!("name record missing `pre` index"))?;
-        let parent = names
-            .get(&pre)
-            .ok_or_else(|| anyhow::anyhow!("unknown parent name index {pre}"))?;
-        let full = if parent.is_empty() {
-            part
-        } else {
-            format!("{parent}.{part}")
-        };
-        names.insert(in_idx, full);
+        names.insert(in_idx, pre, &part)?;
     }
 
     let mut entries: Vec<&Value> = Vec::new();
@@ -625,7 +771,7 @@ fn process_export_record(
                     .and_then(Value::as_u64)
                     .ok_or_else(|| anyhow::anyhow!("axiom entry missing name index"))?;
                 let ax_name = names
-                    .get(&name_idx)
+                    .get(name_idx)
                     .ok_or_else(|| anyhow::anyhow!("unknown axiom name index {name_idx}"))?;
                 axioms.insert(ax_name.clone());
             }
@@ -655,7 +801,7 @@ fn process_export_record(
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow::anyhow!("declaration entry missing name index"))?;
         let decl_name = names
-            .get(&name_idx)
+            .get(name_idx)
             .ok_or_else(|| anyhow::anyhow!("unknown declaration name index {name_idx}"))?;
         declarations.insert(decl_name.clone());
     }
@@ -891,6 +1037,8 @@ struct CanonExportState {
     strip_ns: Vec<NamePart>,
     mod_parts: Vec<NamePart>,
     old_names: HashMap<u64, Vec<NamePart>>,
+    old_name_bytes: HashMap<u64, usize>,
+    old_name_table_bytes: usize,
     canon_names: HashMap<Vec<NamePart>, u64>,
     old_il_to_canon: HashMap<u64, u64>,
     old_ie_to_canon: HashMap<u64, u64>,
@@ -905,6 +1053,8 @@ impl CanonExportState {
     fn new(strip_namespace: Option<&str>, module_name: Option<&str>) -> Self {
         let mut old_names = HashMap::new();
         old_names.insert(0, Vec::new());
+        let mut old_name_bytes = HashMap::new();
+        old_name_bytes.insert(0, 0);
         let mut canon_names = HashMap::new();
         canon_names.insert(Vec::new(), 0);
         let mut old_il_to_canon = HashMap::new();
@@ -913,6 +1063,8 @@ impl CanonExportState {
             strip_ns: strip_namespace.map(split_dotted_name).unwrap_or_default(),
             mod_parts: module_name.map(split_dotted_name).unwrap_or_default(),
             old_names,
+            old_name_bytes,
+            old_name_table_bytes: 0,
             canon_names,
             old_il_to_canon,
             old_ie_to_canon: HashMap::new(),
@@ -1029,6 +1181,10 @@ where
             "lean4export stream exceeded maximum line bound"
         );
         let line = line_res?;
+        ensure!(
+            line.len() <= MAX_EXPORT_LINE_BYTES,
+            "lean4export line {line_count} exceeded maximum allowed size ({MAX_EXPORT_LINE_BYTES} bytes)"
+        );
         if line.trim().is_empty() {
             continue;
         }
@@ -1038,7 +1194,7 @@ where
         }
 
         if let Some(in_idx) = rec.get("in").and_then(Value::as_u64) {
-            let (parent_idx, part) = if let Some(v) = rec.get("str") {
+            let (parent_idx, part, part_bytes) = if let Some(v) = rec.get("str") {
                 let pre = v
                     .get("pre")
                     .and_then(Value::as_u64)
@@ -1047,7 +1203,7 @@ where
                     .get("str")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("str name missing str"))?;
-                (pre, NamePart::Str(s.to_string()))
+                (pre, NamePart::Str(s.to_string()), s.len())
             } else if let Some(v) = rec.get("num") {
                 let pre = v
                     .get("pre")
@@ -1060,16 +1216,42 @@ where
                     Some(Value::String(s)) => s.parse::<u64>().context("num.i parse failed")?,
                     _ => bail!("malformed num.i"),
                 };
-                (pre, NamePart::Num(n))
+                let digits_len = n.to_string().len();
+                (pre, NamePart::Num(n), digits_len)
             } else {
                 bail!("malformed in record");
             };
+            let parent_depth = st
+                .old_names
+                .get(&parent_idx)
+                .ok_or_else(|| anyhow::anyhow!("unknown parent name index {parent_idx}"))?
+                .len();
+            let new_depth = parent_depth.saturating_add(1);
+            ensure!(
+                new_depth <= MAX_EXPORT_NAME_DEPTH,
+                "lean4export name index {in_idx} exceeded maximum name depth ({MAX_EXPORT_NAME_DEPTH})"
+            );
+            let parent_bytes = st.old_name_bytes.get(&parent_idx).copied().unwrap_or(0);
+            let new_bytes = parent_bytes
+                .saturating_add(usize::from(parent_bytes > 0))
+                .saturating_add(part_bytes);
+            ensure!(
+                new_bytes <= MAX_EXPORT_NAME_BYTES,
+                "lean4export name index {in_idx} exceeded maximum name length ({MAX_EXPORT_NAME_BYTES} bytes)"
+            );
+            let next_table_bytes = st.old_name_table_bytes.saturating_add(new_bytes);
+            ensure!(
+                next_table_bytes <= MAX_EXPORT_NAME_TABLE_BYTES,
+                "lean4export name table exceeded maximum memory budget ({MAX_EXPORT_NAME_TABLE_BYTES} bytes)"
+            );
             let mut full = st
                 .old_names
                 .get(&parent_idx)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("unknown parent name index {parent_idx}"))?;
             full.push(part);
+            st.old_name_table_bytes = next_table_bytes;
+            st.old_name_bytes.insert(in_idx, new_bytes);
             st.old_names.insert(in_idx, full);
             continue;
         }
@@ -1768,12 +1950,18 @@ pub fn check_statement_expr_stability(
     }
 
     let standalone_canon = canonicalize_lean4export_stream(
-        BufReader::new(File::open(&standalone_export)?).lines(),
+        BoundedLines::new(
+            BufReader::new(File::open(&standalone_export)?),
+            MAX_EXPORT_LINE_BYTES,
+        ),
         None,
         Some(&scratch_mod),
     )?;
     let module_canon = canonicalize_lean4export_stream(
-        BufReader::new(File::open(&module_export)?).lines(),
+        BoundedLines::new(
+            BufReader::new(File::open(&module_export)?),
+            MAX_EXPORT_LINE_BYTES,
+        ),
         Some(generated_namespace),
         Some(module_name),
     )?;
@@ -2179,4 +2367,94 @@ mod tests {
 
         std::fs::remove_dir_all(&tmp).unwrap();
     }
+
+    #[test]
+    fn high13_bounded_lines_and_name_caps_prevent_oom_in_coverage_and_canonicalizer() {
+        use std::io::Cursor;
+
+        let inv = serde_json::json!({
+            "declarations": [{ "name": "OkDecl" }]
+        });
+
+        // 1. BoundedLines rejects oversized line without reading unbounded stream.
+        let oversized = BufReader::new(
+            Cursor::new(b"{\"in\":1}".to_vec())
+                .chain(std::io::repeat(b'a').take((MAX_EXPORT_LINE_BYTES + 64) as u64)),
+        );
+        let err = check_coverage(&inv, BoundedLines::new(oversized, MAX_EXPORT_LINE_BYTES))
+            .expect_err("oversized line must fail");
+        assert!(
+            err.to_string().contains("exceeded maximum allowed size"),
+            "{err:#}"
+        );
+
+        // 2. Name depth > 64 rejected in both check_coverage and canonicalize_lean4export_stream.
+        let deep_lines: Vec<std::io::Result<String>> = (1..=(MAX_EXPORT_NAME_DEPTH as u64 + 1))
+            .map(|i| {
+                Ok(format!(
+                    "{{\"in\":{i},\"str\":{{\"pre\":{},\"str\":\"a\"}}}}",
+                    i - 1
+                ))
+            })
+            .collect();
+        let err_cov_depth = check_coverage(&inv, deep_lines)
+            .expect_err("depth 65 must be rejected by check_coverage");
+        assert!(
+            err_cov_depth.to_string().contains("maximum name depth"),
+            "{err_cov_depth:#}"
+        );
+
+        let deep_lines_canon: Vec<std::io::Result<String>> =
+            (1..=(MAX_EXPORT_NAME_DEPTH as u64 + 1))
+                .map(|i| {
+                    Ok(format!(
+                        "{{\"in\":{i},\"str\":{{\"pre\":{},\"str\":\"a\"}}}}",
+                        i - 1
+                    ))
+                })
+                .collect();
+        let err_canon_depth = canonicalize_lean4export_stream(deep_lines_canon, None, None)
+            .expect_err("depth 65 must be rejected by canonicalize_lean4export_stream");
+        assert!(
+            err_canon_depth.to_string().contains("maximum name depth"),
+            "{err_canon_depth:#}"
+        );
+
+        // 3. Name byte length > 4 KiB rejected in both parsers.
+        let seg = "x".repeat(2048);
+        let long_lines = vec![
+            Ok::<_, std::io::Error>(format!("{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{seg}\"}}}}")),
+            Ok(format!("{{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"{seg}\"}}}}")),
+        ];
+        let err_len = check_coverage(&inv, long_lines)
+            .expect_err("name > 4 KiB must fail check_coverage");
+        assert!(
+            err_len.to_string().contains("maximum name length"),
+            "{err_len:#}"
+        );
+
+        let long_lines_canon = vec![
+            Ok::<_, std::io::Error>(format!("{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{seg}\"}}}}")),
+            Ok(format!("{{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"{seg}\"}}}}")),
+        ];
+        let err_canon_len = canonicalize_lean4export_stream(long_lines_canon, None, None)
+            .expect_err("name > 4 KiB must fail canonicalize_lean4export_stream");
+        assert!(
+            err_canon_len.to_string().contains("maximum name length"),
+            "{err_canon_len:#}"
+        );
+
+        // 4. Total name-table memory budget enforced before allocating.
+        let s500 = "m".repeat(500);
+        let budget_lines: Vec<std::io::Result<String>> = (1..=6u64)
+            .map(|i| Ok(format!("{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"{s500}\"}}}}")))
+            .collect();
+        let err_budget = check_coverage_with_budget(&inv, budget_lines, 2_000)
+            .expect_err("exceeding name-table memory budget must fail");
+        assert!(
+            err_budget.to_string().contains("maximum memory budget"),
+            "{err_budget:#}"
+        );
+    }
 }
+

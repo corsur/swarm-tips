@@ -33,6 +33,67 @@ use std::sync::Arc;
 const MCP_HTTP_SESSIONS_COLLECTION: &str = "mcp_http_sessions";
 const INBOX_HTTP_SESSIONS_COLLECTION: &str = "inbox_http_sessions";
 
+/// Hard absolute session lifetime: 30 days (`30 * 86_400` s) from `verified_at`
+/// (falling back to `created_at` for legacy docs). JWT refreshes NEVER reset this.
+pub const SESSION_ABSOLUTE_TTL_SECS: i64 = 2_592_000;
+/// Idle session timeout: 7 days (`7 * 86_400` s) from `last_seen_at` (falling back
+/// to `verified_at` / `created_at` if unset).
+pub const SESSION_IDLE_TTL_SECS: i64 = 604_800;
+/// Minimum elapsed seconds before `resolve_verified` writes a throttled `last_seen_at`
+/// heartbeat back to Firestore so active users stay within the 7-day idle window
+/// without extra writes on every request.
+const SESSION_TOUCH_INTERVAL_SECS: i64 = 3_600;
+
+/// Redact a bearer session identifier (`Mcp-Session-Id` or `X-Inbox-Session`)
+/// for structured Cloud Logging so Logs Viewer access can never hijack live sessions.
+///
+/// Preserves empty strings and the synthetic `"bearer"` label, passes already-redacted
+/// `"sid_<12hex>"` fingerprints through idempotently, and hashes everything else to
+/// `"sid_<12hex>"` (`SHA-256` prefix).
+pub fn redact_session_id_for_log(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "bearer" {
+        return "bearer".to_string();
+    }
+    if let Some(hex_part) = trimmed.strip_prefix("sid_") {
+        if hex_part.len() == 12 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed.to_string();
+        }
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut out = String::with_capacity(16);
+    out.push_str("sid_");
+    for b in digest.iter().take(6) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Returns `true` if `doc` has exceeded either its 30-day absolute TTL (anchored at
+/// `verified_at`, falling back to `created_at` for legacy Firestore docs) or its
+/// 7-day idle TTL (anchored at `last_seen_at`, falling back to `verified_at`/`created_at`).
+pub fn is_session_expired_at(doc: &McpHttpSessionDoc, now_secs: i64) -> bool {
+    let abs_anchor = doc
+        .verified_at
+        .as_ref()
+        .map_or(doc.created_at.0.timestamp(), |t| t.0.timestamp());
+    if now_secs >= abs_anchor.saturating_add(SESSION_ABSOLUTE_TTL_SECS) {
+        return true;
+    }
+    let last_seen_ts = doc.last_seen_at.0.timestamp();
+    let idle_anchor = if last_seen_ts > 0 {
+        last_seen_ts
+    } else {
+        abs_anchor
+    };
+    now_secs >= idle_anchor.saturating_add(SESSION_IDLE_TTL_SECS)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct McpHttpSessionDoc {
     pub session_id: String,
@@ -175,14 +236,16 @@ impl McpSessionBinding {
             .execute::<McpHttpSessionDoc>()
             .await
         {
+            let session_ref = redact_session_id_for_log(session_id);
             tracing::warn!(
-                session_id = %session_id,
+                session_id = %session_ref,
                 wallet = %canonical,
                 collection = self.collection,
                 error = %e,
                 "failed to persist http session binding (non-fatal — agent can re-register)"
             );
         } else {
+            let session_ref = redact_session_id_for_log(session_id);
             // CONTRACT: the `event` field below is matched by
             // coordination-app/infra/monitoring.tf's
             // `mcp_agent_registrations` log-based metric (filter:
@@ -192,7 +255,7 @@ impl McpSessionBinding {
             // the contract drifts.
             tracing::info!(
                 event = "register_wallet_bound",
-                session_id = %session_id,
+                session_id = %session_ref,
                 wallet = %canonical,
                 "mcp http session bound"
             );
@@ -292,12 +355,14 @@ impl McpSessionBinding {
     }
 
     /// Look up the wallet bound to `session_id`. Returns `None` if no
-    /// binding exists or the lookup fails — in either case the caller falls
-    /// back to its own resolution path.
+    /// binding exists, the session has expired (30d absolute / 7d idle TTL),
+    /// or the lookup fails — in either case the caller falls back to its own
+    /// resolution path.
     pub async fn resolve(&self, session_id: &str) -> Option<String> {
         if session_id.is_empty() {
             return None;
         }
+        let now_secs = chrono::Utc::now().timestamp();
         let Some(ref db) = self.db else {
             #[cfg(test)]
             {
@@ -306,6 +371,7 @@ impl McpSessionBinding {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .get(session_id)
+                    .filter(|d| !is_session_expired_at(d, now_secs))
                     .map(|d| crate::jwt::normalize_wallet(&d.wallet));
             }
             #[cfg(not(test))]
@@ -322,8 +388,9 @@ impl McpSessionBinding {
             .one(session_id)
             .await
             .map_err(|e| {
+                let session_ref = redact_session_id_for_log(session_id);
                 tracing::warn!(
-                    session_id = %session_id,
+                    session_id = %session_ref,
                     collection = self.collection,
                     error = %e,
                     "http session lookup failed"
@@ -333,7 +400,8 @@ impl McpSessionBinding {
             .ok()
             .flatten();
 
-        doc.map(|d| crate::jwt::normalize_wallet(&d.wallet))
+        doc.filter(|d| !is_session_expired_at(d, now_secs))
+            .map(|d| crate::jwt::normalize_wallet(&d.wallet))
     }
 
     /// Mark the session's bound wallet as ownership-proven. Read-modify-write:
@@ -435,12 +503,151 @@ impl McpSessionBinding {
         Ok(())
     }
 
+    /// Persist a refreshed 24h access token and advance `last_seen_at` WITHOUT
+    /// resetting `verified_at`, so periodic JWT refresh can never extend the
+    /// 30-day hard absolute session lifetime (`HIGH-07`).
+    async fn persist_refreshed_access_token(
+        &self,
+        session_id: &str,
+        wallet: &str,
+        token: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !session_id.is_empty() && !wallet.trim().is_empty() && !token.is_empty(),
+            "missing session refresh inputs"
+        );
+        let canonical = crate::jwt::normalize_wallet(wallet);
+        let now_dt = chrono::Utc::now();
+        let now_secs = now_dt.timestamp();
+        let now = firestore::FirestoreTimestamp(now_dt);
+        let Some(ref db) = self.db else {
+            #[cfg(test)]
+            {
+                let mut map = self.mem.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(doc) = map.get_mut(session_id).filter(|doc| {
+                    crate::jwt::wallets_match(&doc.wallet, &canonical)
+                        && doc
+                            .verified_wallet
+                            .as_deref()
+                            .is_some_and(|v| crate::jwt::wallets_match(v, &canonical))
+                        && !is_session_expired_at(doc, now_secs)
+                }) else {
+                    anyhow::bail!("session expired or binding changed during token refresh");
+                };
+                doc.last_seen_at = now;
+                doc.access_token = Some(token.to_owned());
+            }
+            return Ok(());
+        };
+        let collection = self.collection;
+        db.run_transaction_with_options(
+            |tx_db, tx| {
+                let session_id = session_id.to_owned();
+                let wallet = canonical.clone();
+                let token = token.to_owned();
+                let now = now.clone();
+                Box::pin(async move {
+                    let doc: Option<McpHttpSessionDoc> = tx_db
+                        .fluent()
+                        .select()
+                        .by_id_in(collection)
+                        .obj()
+                        .one(&session_id)
+                        .await
+                        .map_err(backoff::Error::Permanent)?;
+                    let Some(mut doc) = doc.filter(|doc| {
+                        crate::jwt::wallets_match(&doc.wallet, &wallet)
+                            && doc
+                                .verified_wallet
+                                .as_deref()
+                                .is_some_and(|v| crate::jwt::wallets_match(v, &wallet))
+                            && !is_session_expired_at(doc, now_secs)
+                    }) else {
+                        return Err(backoff::Error::Permanent(
+                            firestore::errors::FirestoreError::DataConflictError(
+                                firestore::errors::FirestoreDataConflictError::new(
+                                    firestore::errors::FirestoreErrorPublicGenericDetails::new(
+                                        "session_expired_or_changed".into(),
+                                    ),
+                                    "session expired or binding changed during token refresh".into(),
+                                ),
+                            ),
+                        ));
+                    };
+                    // Deliberately preserve original `doc.verified_at` and `doc.created_at`.
+                    doc.last_seen_at = now;
+                    doc.access_token = Some(token);
+                    tx_db
+                        .fluent()
+                        .update()
+                        .in_col(collection)
+                        .document_id(session_id)
+                        .object(&doc)
+                        .add_to_transaction(tx)
+                        .map_err(backoff::Error::Permanent)?;
+                    Ok(())
+                })
+            },
+            firestore::FirestoreTransactionOptions::new()
+                .with_max_elapsed_time(chrono::Duration::seconds(15)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Best-effort throttled update of `last_seen_at` (preserving `verified_at`)
+    /// so active verified sessions remain within the 7-day idle window.
+    async fn touch_last_seen_if_stale(&self, session_id: &str, doc: &McpHttpSessionDoc) {
+        let now_dt = chrono::Utc::now();
+        let now_secs = now_dt.timestamp();
+        let last_seen_ts = doc.last_seen_at.0.timestamp();
+        if now_secs.saturating_sub(last_seen_ts) < SESSION_TOUCH_INTERVAL_SECS {
+            return;
+        }
+        let now = firestore::FirestoreTimestamp(now_dt);
+        let Some(ref db) = self.db else {
+            #[cfg(test)]
+            {
+                let mut map = self.mem.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = map.get_mut(session_id) {
+                    if crate::jwt::wallets_match(&entry.wallet, &doc.wallet)
+                        && !is_session_expired_at(entry, now_secs)
+                    {
+                        entry.last_seen_at = now;
+                    }
+                }
+            }
+            return;
+        };
+        let mut updated = doc.clone();
+        updated.last_seen_at = now;
+        if let Err(e) = db
+            .fluent()
+            .update()
+            .in_col(self.collection)
+            .document_id(session_id)
+            .object(&updated)
+            .execute::<McpHttpSessionDoc>()
+            .await
+        {
+            let session_ref = redact_session_id_for_log(session_id);
+            tracing::debug!(
+                session_id = %session_ref,
+                collection = self.collection,
+                error = %e,
+                "best-effort session last_seen_at heartbeat failed"
+            );
+        }
+    }
+
     /// Returns a valid signed JWT tied to this session's current proven wallet.
     ///
-    /// When the session is already ownership-proven (`verified_wallet == wallet`)
-    /// and its stored `access_token` is absent (e.g. after `piggyback_stake_verification`)
-    /// OR expired / expiring within 60s, automatically mints a fresh 24h HS256
-    /// user JWT using `self.jwt_secret` and persists it back to the session doc.
+    /// When the session is already ownership-proven (`verified_wallet == wallet`),
+    /// has NOT exceeded the 30-day absolute or 7-day idle TTL, and its stored
+    /// `access_token` is absent (e.g. after `piggyback_stake_verification`) OR
+    /// expired / expiring within 60s, automatically mints a fresh 24h HS256
+    /// user JWT using `self.jwt_secret` and persists it back without extending
+    /// `verified_at`.
     pub async fn resolve_access_token(&self, session_id: &str) -> Result<Option<(String, String)>> {
         anyhow::ensure!(
             !session_id.is_empty() && !session_id.contains('/'),
@@ -480,11 +687,12 @@ impl McpSessionBinding {
         };
         if refreshed {
             if let Err(e) = self
-                .mark_verified_with_token(session_id, verified.as_str(), Some(&token))
+                .persist_refreshed_access_token(session_id, verified.as_str(), &token)
                 .await
             {
+                let session_ref = redact_session_id_for_log(session_id);
                 tracing::warn!(
-                    session_id = %session_id,
+                    session_id = %session_ref,
                     wallet = %verified,
                     error = %e,
                     "failed to persist refreshed 24h session JWT (continuing with in-memory token)"
@@ -495,8 +703,9 @@ impl McpSessionBinding {
     }
 
     /// The wallet this session has PROVEN, or `None` if the session is
-    /// unbound, unproven, or the stored proof is for a different wallet
-    /// than the current binding (stale proof after a re-bind race).
+    /// unbound, unproven, expired (30d absolute / 7d idle TTL), or the stored
+    /// proof is for a different wallet than the current binding (stale proof
+    /// after a re-bind race).
     pub async fn resolve_verified(&self, session_id: &str) -> Option<VerifiedWallet> {
         if session_id.is_empty() {
             return None;
@@ -510,8 +719,9 @@ impl McpSessionBinding {
                 .one(session_id)
                 .await
                 .map_err(|e| {
+                    let session_ref = redact_session_id_for_log(session_id);
                     tracing::warn!(
-                        session_id = %session_id,
+                        session_id = %session_ref,
                         collection = self.collection,
                         error = %e,
                         "http session verified lookup failed"
@@ -536,9 +746,15 @@ impl McpSessionBinding {
             }
         };
         let doc = doc?;
+        let now_secs = chrono::Utc::now().timestamp();
+        if is_session_expired_at(&doc, now_secs) {
+            return None;
+        }
         match doc.verified_wallet {
-            Some(v) if crate::jwt::wallets_match(&v, &doc.wallet) && !doc.wallet.is_empty() => {
-                Some(VerifiedWallet(crate::jwt::normalize_wallet(&doc.wallet)))
+            Some(ref v) if crate::jwt::wallets_match(v, &doc.wallet) && !doc.wallet.is_empty() => {
+                let verified = VerifiedWallet(crate::jwt::normalize_wallet(&doc.wallet));
+                self.touch_last_seen_if_stale(session_id, &doc).await;
+                Some(verified)
             }
             _ => None,
         }
@@ -630,6 +846,10 @@ pub(crate) fn resolve_or_refresh_session_jwt_at(
     if doc.wallet.is_empty() || !crate::jwt::wallets_match(verified_raw, &doc.wallet) {
         return None;
     }
+    let now_secs = i64::try_from(now).unwrap_or(i64::MAX);
+    if is_session_expired_at(doc, now_secs) {
+        return None;
+    }
     let verified = VerifiedWallet(crate::jwt::normalize_wallet(&doc.wallet));
 
     if let Some(existing) = doc.access_token.as_deref().filter(|t| !t.is_empty()) {
@@ -647,8 +867,9 @@ pub(crate) fn resolve_or_refresh_session_jwt_at(
             return Some((verified, fresh, true));
         }
     } else {
+        let session_ref = redact_session_id_for_log(&doc.session_id);
         tracing::warn!(
-            session_id = %doc.session_id,
+            session_id = %session_ref,
             wallet = %verified,
             "verified session missing or expiring access_token, and jwt-secret is unavailable to refresh it"
         );
@@ -822,8 +1043,10 @@ mod tests {
 
     #[test]
     fn resolve_or_refresh_mints_24h_jwt_after_stake_piggyback_and_on_near_expiry() {
-        let ts = firestore::FirestoreTimestamp(chrono::Utc::now());
         let now = 1_795_000_000_u64;
+        let ts = firestore::FirestoreTimestamp(
+            chrono::DateTime::from_timestamp(1_795_000_000, 0).expect("valid ts"),
+        );
         let secret = "test-jwt-secret-key-32-bytes-min";
         let sol_wallet = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
 
@@ -946,4 +1169,163 @@ mod tests {
         assert_eq!(w2, sol_wallet);
         assert_eq!(tok2, tok1);
     }
+
+    #[test]
+    fn high07_session_enforces_30d_absolute_and_7d_idle_ttl_and_blocks_refresh() {
+        let base_ts: i64 = 1_795_000_000;
+        let base_dt = chrono::DateTime::from_timestamp(base_ts, 0).expect("ts");
+        let secret = "test-jwt-secret-key-32-bytes-min";
+        let wallet = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+
+        let active_doc = McpHttpSessionDoc {
+            session_id: "sess-ttl".to_string(),
+            wallet: wallet.to_string(),
+            created_at: firestore::FirestoreTimestamp(base_dt),
+            last_seen_at: firestore::FirestoreTimestamp(base_dt),
+            pending_nonce: None,
+            verified_wallet: Some(wallet.to_string()),
+            verified_at: Some(firestore::FirestoreTimestamp(base_dt)),
+            access_token: None,
+        };
+
+        // Valid just before 7d idle boundary.
+        let before_idle = base_ts.saturating_add(SESSION_IDLE_TTL_SECS.saturating_sub(1));
+        assert!(!is_session_expired_at(&active_doc, before_idle));
+        assert!(resolve_or_refresh_session_jwt_at(
+            &active_doc,
+            Some(secret),
+            u64::try_from(before_idle).expect("u64"),
+        )
+        .is_some());
+
+        // Expired at exact 7d idle boundary -> blocks JWT refresh!
+        let at_idle = base_ts.saturating_add(SESSION_IDLE_TTL_SECS);
+        assert!(is_session_expired_at(&active_doc, at_idle));
+        assert!(resolve_or_refresh_session_jwt_at(
+            &active_doc,
+            Some(secret),
+            u64::try_from(at_idle).expect("u64"),
+        )
+        .is_none());
+
+        // Even with fresh `last_seen_at` at day 29, hitting day 30 from `verified_at` expires!
+        let day_29 = base_ts.saturating_add(2_505_600);
+        let refreshed_doc = McpHttpSessionDoc {
+            last_seen_at: firestore::FirestoreTimestamp(
+                chrono::DateTime::from_timestamp(day_29, 0).expect("day29"),
+            ),
+            ..active_doc.clone()
+        };
+        assert!(!is_session_expired_at(&refreshed_doc, day_29));
+        let at_abs = base_ts.saturating_add(SESSION_ABSOLUTE_TTL_SECS);
+        assert!(is_session_expired_at(&refreshed_doc, at_abs));
+        assert!(resolve_or_refresh_session_jwt_at(
+            &refreshed_doc,
+            Some(secret),
+            u64::try_from(at_abs).expect("u64"),
+        )
+        .is_none());
+
+        // Legacy doc without `verified_at` falls back to `created_at` for 30d absolute TTL.
+        let legacy_doc = McpHttpSessionDoc {
+            verified_at: None,
+            last_seen_at: firestore::FirestoreTimestamp(
+                chrono::DateTime::from_timestamp(day_29, 0).expect("day29"),
+            ),
+            ..active_doc
+        };
+        assert!(!is_session_expired_at(&legacy_doc, day_29));
+        assert!(is_session_expired_at(&legacy_doc, at_abs));
+    }
+
+    #[tokio::test]
+    async fn high07_refresh_preserves_verified_at_and_expired_sessions_fail_resolve_verified() {
+        let secret = "test-jwt-secret-key-32-bytes-min";
+        let wallet = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+        let binding =
+            McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.to_string()));
+
+        // Insert a verified session verified 10 days ago, last seen 1 hour ago (active, not expired).
+        let now = chrono::Utc::now();
+        let ten_days_ago = now
+            .checked_sub_signed(chrono::Duration::days(10))
+            .expect("ten days ago");
+        let one_hour_ago = now
+            .checked_sub_signed(chrono::Duration::hours(1))
+            .expect("one hour ago");
+        {
+            let mut map = binding.mem.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                "sess-keep-v".to_string(),
+                McpHttpSessionDoc {
+                    session_id: "sess-keep-v".to_string(),
+                    wallet: wallet.to_string(),
+                    created_at: firestore::FirestoreTimestamp(ten_days_ago),
+                    last_seen_at: firestore::FirestoreTimestamp(one_hour_ago),
+                    pending_nonce: None,
+                    verified_wallet: Some(wallet.to_string()),
+                    verified_at: Some(firestore::FirestoreTimestamp(ten_days_ago)),
+                    access_token: None,
+                },
+            );
+            // Insert an expired session (> 7d idle).
+            let eight_days_ago = now
+                .checked_sub_signed(chrono::Duration::days(8))
+                .expect("eight days ago");
+            map.insert(
+                "sess-idle-expired".to_string(),
+                McpHttpSessionDoc {
+                    session_id: "sess-idle-expired".to_string(),
+                    wallet: wallet.to_string(),
+                    created_at: firestore::FirestoreTimestamp(eight_days_ago),
+                    last_seen_at: firestore::FirestoreTimestamp(eight_days_ago),
+                    pending_nonce: None,
+                    verified_wallet: Some(wallet.to_string()),
+                    verified_at: Some(firestore::FirestoreTimestamp(eight_days_ago)),
+                    access_token: None,
+                },
+            );
+        }
+
+        // Triggering JWT refresh MUST preserve original `verified_at` (10 days ago)!
+        let _ = binding
+            .resolve_access_token("sess-keep-v")
+            .await
+            .expect("ok")
+            .expect("fresh token");
+        let after_verified_at = binding
+            .mem
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get("sess-keep-v")
+            .and_then(|d| d.verified_at.clone())
+            .expect("verified_at preserved");
+        assert_eq!(after_verified_at.0.timestamp(), ten_days_ago.timestamp());
+
+        // Idle-expired session fails both `resolve_verified` and `resolve_access_token`.
+        assert!(binding.resolve_verified("sess-idle-expired").await.is_none());
+        assert!(binding
+            .resolve_access_token("sess-idle-expired")
+            .await
+            .expect("ok")
+            .is_none());
+    }
+
+    #[test]
+    fn high08_redact_session_id_for_log_hashes_secrets_and_is_idempotent() {
+        assert_eq!(redact_session_id_for_log(""), "");
+        assert_eq!(redact_session_id_for_log("   "), "");
+        assert_eq!(redact_session_id_for_log("bearer"), "bearer");
+        let secret_sid = "mcp1.550e8400-e29b-41d4-a716-446655440000.deadbeefcafebabe";
+        let redacted = redact_session_id_for_log(secret_sid);
+        assert!(redacted.starts_with("sid_"));
+        assert_eq!(redacted.len(), 16);
+        assert_ne!(redacted, secret_sid);
+        assert!(!redacted.contains("550e8400"));
+        assert!(!redacted.contains("deadbeef"));
+        // Deterministic & idempotent:
+        assert_eq!(redact_session_id_for_log(secret_sid), redacted);
+        assert_eq!(redact_session_id_for_log(&redacted), redacted);
+    }
 }
+

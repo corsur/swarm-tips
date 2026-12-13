@@ -68,7 +68,7 @@ fn init_challenge_state(
     challenge.created_at = plan.challenge.created_at;
     challenge.resolved = plan.challenge.resolved;
     challenge.challenger_won = plan.challenge.challenger_won;
-    challenge._reserved = task.client.to_bytes();
+    challenge.task_client = task.client.to_bytes();
     challenge.bump = bump;
     task.state = TaskState::from_core(plan.next_task.status)?;
     Ok(())

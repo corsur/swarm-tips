@@ -708,6 +708,35 @@ pub fn dispute_close_deadline(
         .ok_or(XChainCoreError::ArithmeticOverflow)
 }
 
+/// Computes the fixed global late-mirror `open_xclaim` deadline for `step_count`:
+/// `min(match_deadline + (step_count + 2) * claim_window_secs, match_deadline + 6 * claim_window_secs)`.
+/// Grants strictly one extra `W` (`> 2 * skew_margin_secs`) past `step_claim_deadline`
+/// for cross-chain watchtower mirroring without stretching to `refund_timeout_opens_at` (HIGH-01).
+pub fn late_mirror_open_deadline(
+    match_deadline: i64,
+    claim_window_secs: u32,
+    step_count: u8,
+) -> Result<i64, XChainCoreError> {
+    if step_count > TERMINAL_STEP_COUNT {
+        return Err(XChainCoreError::BadOutcome);
+    }
+    let mult = (step_count as i64)
+        .checked_add(2)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let span = mult
+        .checked_mul(claim_window_secs as i64)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let step_plus_two = match_deadline
+        .checked_add(span)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let dispute_end = dispute_close_deadline(match_deadline, claim_window_secs)?;
+    if step_plus_two <= dispute_end {
+        Ok(step_plus_two)
+    } else {
+        Ok(dispute_end)
+    }
+}
+
 /// Computes the fixed global settlement-open boundary `match_deadline + 7 * claim_window_secs`,
 /// bounded by `max_claim_window_secs`. Identical on both chains and never extended by local
 /// `block.timestamp`, preventing cross-chain claim-window desync under relay latency.
@@ -767,12 +796,14 @@ pub fn can_lock_xtranche(m: CoreXMatch) -> bool {
     matches!(m.status, XMatchStatusCore::Funded)
 }
 
-/// Returns `true` iff terminal cert settlement (`settle_xmatch`) is permitted:
-/// `Locked`, or `Claiming` ONLY when no equivocation has been proven on either side.
+/// Returns `true` iff terminal cert settlement (`settle_xmatch`) is permitted for any outcome:
+/// `Locked`, or `Claiming` when `!m.local_equivocated` (CRIT-1: `m.counter_equivocated` never
+/// blocks a 3-of-3 co-signed `OutcomeCert`; `plan_settle_xmatch` additionally allows `LoseAll`
+/// even when `m.local_equivocated`).
 pub fn can_settle_xmatch(m: CoreXMatch) -> bool {
     match m.status {
         XMatchStatusCore::Locked => true,
-        XMatchStatusCore::Claiming => !m.local_equivocated && !m.counter_equivocated,
+        XMatchStatusCore::Claiming => !m.local_equivocated,
         XMatchStatusCore::None
         | XMatchStatusCore::Funded
         | XMatchStatusCore::Settled
@@ -834,9 +865,11 @@ pub fn validate_open_claim_step(step_count: u8) -> Result<(), XChainCoreError> {
 
 /// Validates `open_xclaim` status and fixed global step window
 /// (`match_deadline + (step_count + 1) * claim_window_secs`), returning `is_late_mirror`.
+/// Late-mirror opens are strictly capped at `late_mirror_open_deadline`
+/// (`min(D + (step_count + 2) * W, D + 6 * W)`) (HIGH-01).
 pub fn validate_open_xclaim_window(
     m: CoreXMatch,
-    pool: CoreXPool,
+    _pool: CoreXPool,
     step_count: u8,
     now: i64,
 ) -> Result<bool, XChainCoreError> {
@@ -848,13 +881,9 @@ pub fn validate_open_xclaim_window(
     let step_end = step_claim_deadline(m.match_deadline, m.claim_window_secs, step_count)?;
     let is_late_mirror = now > step_end;
     if is_late_mirror {
-        let opens_at = compute_refund_timeout_opens_at(
-            m.match_deadline,
-            pool.max_claim_window_secs,
-            pool.skew_margin_secs,
-            m.claim_window_end,
-        )?;
-        if (now as i128) > opens_at {
+        let late_end =
+            late_mirror_open_deadline(m.match_deadline, m.claim_window_secs, step_count)?;
+        if now > late_end {
             return Err(XChainCoreError::DeadlinePassed);
         }
     }
@@ -1023,17 +1052,45 @@ pub fn plan_daily_tranche_rollover(
 
 /// Transitions `Funded -> Locked`, moving `tranche_lamports` from `pool.free_lamports`
 /// to `pool.locked_lamports`, enforcing `max_tranche_lamports`, pool solvency, optional
-/// rolling daily tranche cap/window rollover, and `2 * skew_margin_secs < claim_window_secs <= max_claim_window_secs`.
+/// rolling daily tranche cap/window rollover, `2 * skew_margin_secs < claim_window_secs <= max_claim_window_secs`,
+/// quote freshness, and CRIT-2 lock-vs-refundNoCert deadline separation:
+/// - `now <= m.fund_deadline`
+/// - `now + 2 * pool.skew_margin_secs <= m.fund_deadline`
+/// - `quote_timestamp + quote_max_age_secs <= m.fund_deadline`
+/// - `now < m.match_deadline`
+#[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
 pub fn plan_lock_tranche(
     m: CoreXMatch,
     pool: CoreXPool,
     daily_window: Option<DailyTrancheWindow>,
     tranche_lamports: u64,
     claim_window_secs: u32,
+    quote_timestamp: u64,
+    quote_max_age_secs: u32,
     now: i64,
 ) -> Result<LockTranchePlan, XChainCoreError> {
     if !can_lock_xtranche(m) {
         return Err(XChainCoreError::InvalidStatus);
+    }
+    check_quote_freshness(quote_timestamp, quote_max_age_secs, now)?;
+    if m.fund_deadline < 0 {
+        return Err(XChainCoreError::DeadlinePassed);
+    }
+    let quote_valid_until = (quote_timestamp as u128)
+        .checked_add(quote_max_age_secs as u128)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let two_skew = 2i64
+        .checked_mul(pool.skew_margin_secs as i64)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let lock_skew_limit = now
+        .checked_add(two_skew)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    if now > m.fund_deadline
+        || lock_skew_limit > m.fund_deadline
+        || quote_valid_until > (m.fund_deadline as u128)
+        || now >= m.match_deadline
+    {
+        return Err(XChainCoreError::DeadlinePassed);
     }
     if tranche_lamports > pool.max_tranche_lamports {
         return Err(XChainCoreError::TrancheTooLarge);
@@ -1161,7 +1218,7 @@ pub fn plan_supersede_xclaim(
 /// Records a proven counterparty equivocation (`Locked | Claiming -> Claiming`, at most once)
 /// up to `dispute_close_deadline(D, W)` (`D + 6 * W`), preserving a full `W - S > S`
 /// watchtower window to submit `prove_local_equivocation` on the opposite leg before
-/// `settle_xclaim` opens at `D + 7 * W`.
+/// `settle_xclaim` opens at `D + 7 * W`. Rejects out-of-range steps (`> TERMINAL_STEP_COUNT`).
 pub fn plan_counter_equivocation(
     m: CoreXMatch,
     step_a: u8,
@@ -1176,7 +1233,7 @@ pub fn plan_counter_equivocation(
     if now > dispute_end {
         return Err(XChainCoreError::DeadlinePassed);
     }
-    if step_a != step_b || !digests_distinct {
+    if step_a > TERMINAL_STEP_COUNT || step_a != step_b || !digests_distinct {
         return Err(XChainCoreError::BadOutcome);
     }
     let mut next = m;
@@ -1192,7 +1249,8 @@ pub fn plan_counter_equivocation(
 
 /// Records a proven local-player equivocation (`Locked | Claiming -> Claiming`),
 /// setting an un-supersedable forfeiture verdict (`best_step_count = u8::MAX`) that
-/// enables immediate settlement via `plan_settle_xclaim`.
+/// enables immediate settlement via `plan_settle_xclaim` when `!counter_equivocated`.
+/// Rejects out-of-range steps (`> TERMINAL_STEP_COUNT`).
 pub fn plan_local_equivocation(
     m: CoreXMatch,
     step_a: u8,
@@ -1202,7 +1260,7 @@ pub fn plan_local_equivocation(
     if !can_prove_local_equivocation(m) {
         return Err(XChainCoreError::InvalidStatus);
     }
-    if step_a != step_b || !digests_distinct {
+    if step_a > TERMINAL_STEP_COUNT || step_a != step_b || !digests_distinct {
         return Err(XChainCoreError::BadOutcome);
     }
     let mut next = m;
@@ -1297,15 +1355,22 @@ fn plan_execute_settlement(
     })
 }
 
-/// Plans terminal-certificate settlement (`Locked | un-equivocated Claiming -> Settled`),
+/// Plans terminal-certificate settlement (`Locked | Claiming -> Settled`),
 /// computing exact pool `locked`/`free` deltas, transfer legs, rent-floor guards,
 /// tournament finalization routing, and lamport conservation.
+///
+/// CRIT-1 invariants:
+/// - `counter_equivocated` never blocks 3-of-3 `OutcomeCert` settlement.
+/// - Even when `local_equivocated`, a 3-of-3 `LoseAll` `OutcomeCert` is still accepted
+///   so the operator float pool is guaranteed 100% stake reimbursement.
+/// - `WinAll` terminal certs are gated to `now <= dispute_close_deadline(D, W)` (`D + 6*W`).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_settle_xmatch(
     m: CoreXMatch,
     pool: CoreXPool,
     outcome_kind: u8,
     step_count: u8,
+    now: i64,
     treasury_split_bps: u16,
     tournament_finalized: bool,
     pool_lamports: u64,
@@ -1313,10 +1378,24 @@ pub fn plan_settle_xmatch(
     xmatch_lamports: u64,
     xmatch_rent_floor: u64,
 ) -> Result<SettleXMatchPlan, XChainCoreError> {
-    if !can_settle_xmatch(m) {
+    let status_eligible = matches!(
+        m.status,
+        XMatchStatusCore::Locked | XMatchStatusCore::Claiming
+    );
+    if !status_eligible {
         return Err(XChainCoreError::InvalidStatus);
     }
     let outcome = validate_terminal_outcome(outcome_kind, step_count)?;
+    let local_is_p1 = flag_is_p1(m.flags);
+    if !can_settle_xmatch(m) && !is_xleg_lose_all(outcome, local_is_p1) {
+        return Err(XChainCoreError::InvalidStatus);
+    }
+    if is_xleg_win_all(outcome, local_is_p1) {
+        let dispute_end = dispute_close_deadline(m.match_deadline, m.claim_window_secs)?;
+        if now > dispute_end {
+            return Err(XChainCoreError::DeadlinePassed);
+        }
+    }
     let mut next_match = m;
     next_match.status = XMatchStatusCore::Settled;
     plan_execute_settlement(
@@ -1333,8 +1412,8 @@ pub fn plan_settle_xmatch(
 }
 
 /// Plans optimistic-claim settlement (`Claiming -> ClaimSettled`) once `now > claim_window_end`
-/// (or immediately when `local_equivocated` is proven), using the exact same pool accounting
-/// and conservation checks as `plan_settle_xmatch`.
+/// (or immediately when `local_equivocated && !counter_equivocated`, CRIT-1), using the exact
+/// same pool accounting and conservation checks as `plan_settle_xmatch`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_settle_xclaim(
     m: CoreXMatch,
@@ -1350,7 +1429,8 @@ pub fn plan_settle_xclaim(
     if !matches!(m.status, XMatchStatusCore::Claiming) {
         return Err(XChainCoreError::InvalidStatus);
     }
-    if !m.local_equivocated && now <= m.claim_window_end {
+    let immediate_local_slash = m.local_equivocated && !m.counter_equivocated;
+    if !immediate_local_slash && now <= m.claim_window_end {
         return Err(XChainCoreError::DeadlineNotReached);
     }
     let outcome = outcome_from_u8(m.best_outcome_kind).ok_or(XChainCoreError::InvalidGameState)?;
@@ -1480,13 +1560,13 @@ mod tests {
     }
 
     fn funded_match(player_is_p1: bool) -> CoreXMatch {
-        plan_create_xmatch(player_is_p1, 50_000_000, 1_000, 2_000, 500).unwrap()
+        plan_create_xmatch(player_is_p1, 50_000_000, 1_900, 2_000, 50).unwrap()
     }
 
     fn locked_match_and_pool(player_is_p1: bool) -> (CoreXMatch, CoreXPool) {
         let m = funded_match(player_is_p1);
         let p = sample_pool();
-        let plan = plan_lock_tranche(m, p, None, 40_000_000, 3_600, 900).unwrap();
+        let plan = plan_lock_tranche(m, p, None, 40_000_000, 3_600, 100, 600, 100).unwrap();
         (plan.xmatch, plan.pool)
     }
 
@@ -1639,7 +1719,7 @@ mod tests {
 
         // Lock 40M -> free = 60M, locked = 40M.
         let m = funded_match(true);
-        let lock = plan_lock_tranche(m, p1, None, 40_000_000, 3_600, 900).unwrap();
+        let lock = plan_lock_tranche(m, p1, None, 40_000_000, 3_600, 100, 600, 100).unwrap();
         assert_eq!(lock.pool.free_lamports, 60_000_000);
         assert_eq!(lock.pool.locked_lamports, 40_000_000);
 
@@ -1692,12 +1772,10 @@ mod tests {
 
         let pool = sample_pool(); // free = 500M, max_tranche = 100M
         let m1 = funded_match(true);
-        let m2 = funded_match(false);
-        let m3 = funded_match(true);
 
         // Reject > max_tranche_lamports and > free_lamports and > max_claim_window_secs
         assert_eq!(
-            plan_lock_tranche(m1, pool, None, 100_000_001, 3_600, 900),
+            plan_lock_tranche(m1, pool, None, 100_000_001, 3_600, 100, 600, 100),
             Err(XChainCoreError::TrancheTooLarge)
         );
         let tiny_pool = CoreXPool {
@@ -1705,13 +1783,18 @@ mod tests {
             ..pool
         };
         assert_eq!(
-            plan_lock_tranche(m1, tiny_pool, None, 20_000_000, 3_600, 900),
+            plan_lock_tranche(m1, tiny_pool, None, 20_000_000, 3_600, 100, 600, 100),
             Err(XChainCoreError::PoolInsufficient)
         );
         assert_eq!(
-            plan_lock_tranche(m1, pool, None, 40_000_000, 3_601, 900),
+            plan_lock_tranche(m1, pool, None, 40_000_000, 3_601, 100, 600, 100),
             Err(XChainCoreError::BadConfig)
         );
+
+        // Matches with future deadlines covering the 24h rolling window timestamps
+        let m_d1 = plan_create_xmatch(true, 50_000_000, 300_000, 400_000, 50).unwrap();
+        let m_d2 = plan_create_xmatch(false, 50_000_000, 300_000, 400_000, 50).unwrap();
+        let m_d3 = plan_create_xmatch(true, 50_000_000, 300_000, 400_000, 50).unwrap();
 
         // Rolling 24h daily cap = 100M
         let w0 = DailyTrancheWindow {
@@ -1721,7 +1804,17 @@ mod tests {
             window_secs: TRANCHE_WINDOW_SECS,
         };
         // Lock 1 (60M at t=100_500) -> window_locked = 60M
-        let l1 = plan_lock_tranche(m1, pool, Some(w0), 60_000_000, 3_600, 100_500).unwrap();
+        let l1 = plan_lock_tranche(
+            m_d1,
+            pool,
+            Some(w0),
+            60_000_000,
+            3_600,
+            100_500,
+            600,
+            100_500,
+        )
+        .unwrap();
         let w1 = l1.daily_window.unwrap();
         assert_eq!(w1.window_start, 100_000);
         assert_eq!(w1.locked_in_window, 60_000_000);
@@ -1729,26 +1822,31 @@ mod tests {
         assert_eq!(l1.pool.free_lamports, 440_000_000);
 
         // Lock 2 (50M at t=100_000 + 86_399) -> 60M + 50M > 100M -> rejected
+        let t2 = 100_000 + TRANCHE_WINDOW_SECS - 1;
         assert_eq!(
             plan_lock_tranche(
-                m2,
+                m_d2,
                 l1.pool,
                 Some(w1),
                 50_000_000,
                 3_600,
-                100_000 + TRANCHE_WINDOW_SECS - 1
+                t2 as u64,
+                600,
+                t2,
             ),
             Err(XChainCoreError::DailyTrancheCapExceeded)
         );
 
         // Lock 2 (40M in same window) -> fills daily cap exactly to 100M
         let l2 = plan_lock_tranche(
-            m2,
+            m_d2,
             l1.pool,
             Some(w1),
             40_000_000,
             3_600,
-            100_000 + TRANCHE_WINDOW_SECS - 1,
+            t2 as u64,
+            600,
+            t2,
         )
         .unwrap();
         let w2 = l2.daily_window.unwrap();
@@ -1757,7 +1855,17 @@ mod tests {
 
         // Lock 3 at rollover boundary t = 100_000 + 86_400 -> resets window!
         let rollover_ts = 100_000 + TRANCHE_WINDOW_SECS;
-        let l3 = plan_lock_tranche(m3, l2.pool, Some(w2), 80_000_000, 3_600, rollover_ts).unwrap();
+        let l3 = plan_lock_tranche(
+            m_d3,
+            l2.pool,
+            Some(w2),
+            80_000_000,
+            3_600,
+            rollover_ts as u64,
+            600,
+            rollover_ts,
+        )
+        .unwrap();
         let w3 = l3.daily_window.unwrap();
         assert_eq!(w3.window_start, rollover_ts);
         assert_eq!(w3.locked_in_window, 80_000_000);
@@ -1766,7 +1874,16 @@ mod tests {
 
         // Double-locking an already-Locked match is rejected.
         assert_eq!(
-            plan_lock_tranche(l1.xmatch, l3.pool, None, 10_000_000, 3_600, rollover_ts),
+            plan_lock_tranche(
+                l1.xmatch,
+                l3.pool,
+                None,
+                10_000_000,
+                3_600,
+                rollover_ts as u64,
+                600,
+                rollover_ts,
+            ),
             Err(XChainCoreError::InvalidStatus)
         );
 
@@ -1799,6 +1916,7 @@ mod tests {
                         p,
                         outcome_to_u8(outcome),
                         step,
+                        2_000,
                         5_000,
                         finalized,
                         pool_bal,
@@ -1845,6 +1963,7 @@ mod tests {
                 p,
                 outcome_to_u8(XOutcomeCore::HeteroP1Wins),
                 3,
+                2_000,
                 5_000,
                 false,
                 600_000_000,
@@ -1938,7 +2057,8 @@ mod tests {
             outcome_to_u8(XOutcomeCore::TimeoutP1Wins)
         );
         assert_eq!(after_eq.claim_window_end, 2_000 + 7 * 3_600);
-        assert!(!can_settle_xmatch(after_eq));
+        // CRIT-1: counter_equivocated no longer blocks 3-of-3 terminal OutcomeCert settlement.
+        assert!(can_settle_xmatch(after_eq));
         // Repeated counter-equivocation or further supersede rejected.
         assert_eq!(
             plan_counter_equivocation(after_eq, 2, 2, true, dispute_end),
@@ -2108,7 +2228,7 @@ mod tests {
         let funded = funded_match(true);
         let pool_fresh = sample_pool(); // skew = 900 -> 2*skew = 1800
         assert_eq!(
-            plan_lock_tranche(funded, pool_fresh, None, 40_000_000, 1_800, 900),
+            plan_lock_tranche(funded, pool_fresh, None, 40_000_000, 1_800, 100, 600, 100),
             Err(XChainCoreError::BadConfig)
         );
     }
@@ -2128,7 +2248,7 @@ mod tests {
         );
         assert!(!can_settle_xmatch(leq));
 
-        // Immediate settle_xclaim BEFORE claim_window_end succeeds when local_equivocated!
+        // Immediate settle_xclaim BEFORE claim_window_end succeeds when local_equivocated && !counter_equivocated!
         let settled = plan_settle_xclaim(
             leq,
             pool,
@@ -2344,11 +2464,11 @@ mod tests {
         let m3 = funded_match(true);
         let m4 = funded_match(false);
 
-        let l1 = plan_lock_tranche(m1, pool, None, 40_000_000, 3_600, 900).unwrap();
+        let l1 = plan_lock_tranche(m1, pool, None, 40_000_000, 3_600, 100, 600, 100).unwrap();
         pool = l1.pool;
-        let l2 = plan_lock_tranche(m2, pool, None, 30_000_000, 3_600, 900).unwrap();
+        let l2 = plan_lock_tranche(m2, pool, None, 30_000_000, 3_600, 100, 600, 100).unwrap();
         pool = l2.pool;
-        let l3 = plan_lock_tranche(m3, pool, None, 25_000_000, 3_600, 900).unwrap();
+        let l3 = plan_lock_tranche(m3, pool, None, 25_000_000, 3_600, 100, 600, 100).unwrap();
         pool = l3.pool;
         assert_eq!(pool.locked_lamports, 95_000_000);
         assert_eq!(pool.free_lamports, 405_000_000);
@@ -2358,7 +2478,7 @@ mod tests {
             m4,
             pool,
             RefundKindCore::NoCert,
-            1_001,
+            m4.fund_deadline + 1,
             0,
             0,
             m4.stake_lamports + RENT_FLOOR,
@@ -2374,6 +2494,7 @@ mod tests {
             pool,
             outcome_to_u8(XOutcomeCore::HeteroP1Wins),
             4,
+            2_000,
             5_000,
             false,
             pool.free_lamports + pool.locked_lamports + RENT_FLOOR,
@@ -2482,6 +2603,7 @@ mod tests {
                 pool,
                 outcome_to_u8(XOutcomeCore::HeteroP1Wins),
                 4,
+                2_000,
                 5_000,
                 false,
                 m_locked.tranche_lamports + RENT_FLOOR - 1,
@@ -2497,6 +2619,7 @@ mod tests {
                 pool,
                 outcome_to_u8(XOutcomeCore::HeteroP1Wins),
                 4,
+                2_000,
                 5_000,
                 false,
                 m_locked.tranche_lamports + RENT_FLOOR,
@@ -2514,6 +2637,7 @@ mod tests {
                 pool,
                 0,
                 4,
+                2_000,
                 5_000,
                 false,
                 600_000_000,
@@ -2655,6 +2779,203 @@ mod tests {
         assert_eq!(
             plan_daily_tranche_rollover(i64_ov_w, 1, i64::MAX),
             Err(XChainCoreError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn crit1_equivocation_settle_override_win_deadline_dual_eq_and_step_bounds() {
+        let (m, pool) = locked_match_and_pool(true); // P1 local, D = 2000, W = 3600, dispute_close = 23600
+        let pool_bal = pool.free_lamports + pool.locked_lamports + RENT_FLOOR;
+        let match_bal = m.stake_lamports + RENT_FLOOR;
+
+        // 1) Out-of-range equivocation step counts (> 4) are rejected.
+        assert_eq!(
+            plan_counter_equivocation(m, TERMINAL_STEP_COUNT + 1, TERMINAL_STEP_COUNT + 1, true, 3_000),
+            Err(XChainCoreError::BadOutcome)
+        );
+        assert_eq!(
+            plan_local_equivocation(m, TERMINAL_STEP_COUNT + 1, TERMINAL_STEP_COUNT + 1, true),
+            Err(XChainCoreError::BadOutcome)
+        );
+
+        // 2) Counter-equivocation does NOT block 3-of-3 terminal OutcomeCert settle.
+        let ceq = plan_counter_equivocation(m, 2, 2, true, 3_000).unwrap();
+        assert!(can_settle_xmatch(ceq));
+        let settled_ceq = plan_settle_xmatch(
+            ceq,
+            pool,
+            outcome_to_u8(XOutcomeCore::HeteroP2Wins),
+            4,
+            3_001,
+            5_000,
+            false,
+            pool_bal,
+            RENT_FLOOR,
+            match_bal,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        assert_eq!(settled_ceq.xmatch.status, XMatchStatusCore::Settled);
+        assert_eq!(settled_ceq.split.to_pool_reimburse, m.stake_lamports);
+
+        // 3) Dual equivocation blocks immediate pre-window settle_xclaim, blocks WinAll/KeepStake
+        //    settle_xmatch, and STILL permits LoseAll 3-of-3 OutcomeCert settle_xmatch.
+        let dual = plan_local_equivocation(ceq, 2, 2, true).unwrap();
+        assert!(!can_settle_xmatch(dual));
+        assert_eq!(
+            plan_settle_xclaim(
+                dual,
+                pool,
+                dual.claim_window_end,
+                5_000,
+                false,
+                pool_bal,
+                RENT_FLOOR,
+                match_bal,
+                RENT_FLOOR,
+            ),
+            Err(XChainCoreError::DeadlineNotReached)
+        );
+        assert_eq!(
+            plan_settle_xmatch(
+                dual,
+                pool,
+                outcome_to_u8(XOutcomeCore::HeteroP1Wins),
+                4,
+                3_001,
+                5_000,
+                false,
+                pool_bal,
+                RENT_FLOOR,
+                match_bal,
+                RENT_FLOOR,
+            ),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        assert_eq!(
+            plan_settle_xmatch(
+                dual,
+                pool,
+                outcome_to_u8(XOutcomeCore::HomogBothCorrect),
+                4,
+                3_001,
+                5_000,
+                false,
+                pool_bal,
+                RENT_FLOOR,
+                match_bal,
+                RENT_FLOOR,
+            ),
+            Err(XChainCoreError::InvalidStatus)
+        );
+        let settled_dual_lose = plan_settle_xmatch(
+            dual,
+            pool,
+            outcome_to_u8(XOutcomeCore::HeteroP2Wins),
+            4,
+            3_001,
+            5_000,
+            false,
+            pool_bal,
+            RENT_FLOOR,
+            match_bal,
+            RENT_FLOOR,
+        )
+        .unwrap();
+        assert_eq!(settled_dual_lose.xmatch.status, XMatchStatusCore::Settled);
+        assert_eq!(settled_dual_lose.split.to_pool_reimburse, m.stake_lamports);
+
+        // 4) WinAll settle_xmatch gated to dispute_close_deadline (23600); LoseAll still allowed at 23601.
+        let dispute_end = dispute_close_deadline(m.match_deadline, m.claim_window_secs).unwrap();
+        assert!(plan_settle_xmatch(
+            m,
+            pool,
+            outcome_to_u8(XOutcomeCore::HeteroP1Wins),
+            4,
+            dispute_end,
+            5_000,
+            false,
+            pool_bal,
+            RENT_FLOOR,
+            match_bal,
+            RENT_FLOOR,
+        )
+        .is_ok());
+        assert_eq!(
+            plan_settle_xmatch(
+                m,
+                pool,
+                outcome_to_u8(XOutcomeCore::HeteroP1Wins),
+                4,
+                dispute_end + 1,
+                5_000,
+                false,
+                pool_bal,
+                RENT_FLOOR,
+                match_bal,
+                RENT_FLOOR,
+            ),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        assert!(plan_settle_xmatch(
+            m,
+            pool,
+            outcome_to_u8(XOutcomeCore::HeteroP2Wins),
+            4,
+            dispute_end + 1,
+            5_000,
+            false,
+            pool_bal,
+            RENT_FLOOR,
+            match_bal,
+            RENT_FLOOR,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn crit2_lock_tranche_enforces_quote_and_two_skew_fund_deadline_separation() {
+        let pool = sample_pool(); // skew = 900 -> 2*skew = 1800
+        let m = plan_create_xmatch(true, 50_000_000, 10_000, 20_000, 1_000).unwrap();
+
+        // Stale quote rejected.
+        assert_eq!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 1_000, 500, 1_501),
+            Err(XChainCoreError::StaleQuote)
+        );
+        // quote_timestamp + quote_max_age_secs > fund_deadline rejected.
+        assert_eq!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 5_001, 5_000),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        // now + 2 * skew > fund_deadline rejected (8201 + 1800 = 10001 > 10000).
+        assert_eq!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 8_201, 60, 8_201),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        // Exact boundary now + 2 * skew == fund_deadline (8200 + 1800 == 10000) succeeds.
+        assert!(plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 8_200, 60, 8_200).is_ok());
+    }
+
+    #[test]
+    fn high01_late_mirror_open_claim_capped_at_step_plus_two_and_dispute_close() {
+        let (m, pool) = locked_match_and_pool(true); // P1 local, D = 2000, W = 3600
+        // Step 1: normal deadline = 9200, late-mirror deadline = 12800 (D + 3*W).
+        assert_eq!(late_mirror_open_deadline(2_000, 3_600, 1).unwrap(), 12_800);
+        let cp1_lose = cp(1, 255, 255, 2, 255); // TimeoutP2Wins = LoseAll for P1
+        assert!(plan_open_xclaim(m, pool, cp1_lose, 12_800).is_ok());
+        assert_eq!(
+            plan_open_xclaim(m, pool, cp1_lose, 12_801),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+
+        // Step 4: normal deadline = 20000, late-mirror deadline caps at dispute_close = 23600 (D + 6*W).
+        assert_eq!(late_mirror_open_deadline(2_000, 3_600, 4).unwrap(), 23_600);
+        let cp4_lose = cp(4, 0, 1, 1, 1); // HeteroP2Wins = LoseAll for P1
+        assert!(plan_open_xclaim(m, pool, cp4_lose, 23_600).is_ok());
+        assert_eq!(
+            plan_open_xclaim(m, pool, cp4_lose, 23_601),
+            Err(XChainCoreError::DeadlinePassed)
         );
     }
 }

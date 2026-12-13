@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createReadStream, openSync, readSync, closeSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { CliUsageError } from "./keyfile.js";
 
@@ -130,7 +131,7 @@ export async function validateLocalLeanExport(
   let lineStream: NodeJS.ReadableStream;
 
   if (isZstd) {
-    child = spawn("zstd", ["-dc", filePath], { stdio: ["ignore", "pipe", "pipe"] });
+    child = spawn("zstd", ["-dc", "--", resolve(filePath)], { stdio: ["ignore", "pipe", "pipe"] });
     child.stderr?.on("data", (chunk: Buffer) => {
       if (stderrText.length < 1024) stderrText += chunk.toString("utf8");
     });
@@ -141,13 +142,14 @@ export async function validateLocalLeanExport(
   }
 
   const rl = createInterface({ input: lineStream, crlfDelay: Infinity });
-  const childExitPromise: Promise<{ code: number | null; error?: Error }> = child
-    ? new Promise<{ code: number | null; error?: Error }>((resolveExit) => {
+  const childExitPromise: Promise<{ code: number | null; signal?: NodeJS.Signals | null; error?: Error }> = child
+    ? new Promise<{ code: number | null; signal?: NodeJS.Signals | null; error?: Error }>((resolveExit) => {
         child!.on("error", (error) => resolveExit({ code: null, error }));
-        child!.on("close", (code) => resolveExit({ code }));
+        child!.on("close", (code, signal) => resolveExit({ code, signal }));
       })
     : Promise.resolve({ code: 0 });
 
+  let terminatedEarly = false;
   try {
     for await (const rawLine of rl) {
       const line = rawLine.trim();
@@ -161,7 +163,10 @@ export async function validateLocalLeanExport(
         errors.push(
           `Malformed JSON on NDJSON line ${linesScanned}: ${err instanceof Error ? err.message : String(err)}`,
         );
-        if (errors.length >= 5) break;
+        if (errors.length >= 5) {
+          terminatedEarly = true;
+          break;
+        }
         continue;
       }
 
@@ -252,6 +257,17 @@ export async function validateLocalLeanExport(
     }
   } finally {
     rl.close();
+    if (terminatedEarly) {
+      if (child) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGTERM");
+        }
+      } else if ("destroy" in lineStream && typeof lineStream.destroy === "function") {
+        lineStream.destroy();
+      }
+    }
   }
 
   const exit = await childExitPromise;
@@ -260,7 +276,7 @@ export async function validateLocalLeanExport(
       `Failed to run \`zstd -dc\` for local export check: ${exit.error.message}. Install \`zstd\` or pass --skip-local-check.`,
     );
   }
-  if (exit.code !== 0) {
+  if (!terminatedEarly && exit.code !== 0) {
     errors.push(
       `zstd decompression failed (exit ${String(exit.code)})${stderrText.trim() ? `: ${stderrText.trim()}` : ""}`,
     );

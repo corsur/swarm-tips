@@ -1093,7 +1093,8 @@ fn inbox_error_response(
             json_error(StatusCode::BAD_REQUEST, r.reason(), &r.message())
         }
         inbox::InboxError::Internal(err) => {
-            tracing::error!(session_id = %prov.session_id, error = %err, "inbox operation failed");
+            let session_ref = crate::session_binding::redact_session_id_for_log(&prov.session_id);
+            tracing::error!(session_id = %session_ref, error = %err, "inbox operation failed");
             json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -1505,7 +1506,8 @@ fn a2a_inbox_error(
             )
         }
         inbox::InboxError::Internal(err) => {
-            tracing::error!(session_id = %prov.session_id, error = %err, "a2a inbox operation failed");
+            let session_ref = crate::session_binding::redact_session_id_for_log(&prov.session_id);
+            tracing::error!(session_id = %session_ref, error = %err, "a2a inbox operation failed");
             a2a_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 id,
@@ -2820,7 +2822,7 @@ mod bearer_and_mute_router_tests {
             &self,
             req: inbox::PublishPostRequest,
         ) -> Result<inbox::PostReceipt, inbox::InboxError> {
-            let e2e = inbox::is_synthetic_e2e_post(&req.body);
+            let e2e = req.seed;
             Ok(inbox::PostReceipt {
                 post_id: "00000000000000000002_00000002".to_string(),
                 topic_id: req.topic_id,

@@ -1,6 +1,12 @@
 import { HttpClient, type FetchLike } from "../http.js";
 import { CLIENT_VERSION } from "../version.js";
 
+export {
+  SwarmClientError,
+  type SwarmClientErrorCode,
+  type SwarmClientErrorOptions,
+} from "../errors.js";
+
 export interface AgentJob {
   source: string;
   source_id: string;

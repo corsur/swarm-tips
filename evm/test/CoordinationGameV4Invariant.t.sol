@@ -211,9 +211,19 @@ contract CoordinationGameV4Handler is Test {
     function commitGuess(uint256 idxSeed, bool asP1, bool guessBit) external {
         if (gameIds.length == 0) return;
         bytes32 gameId = gameIds[bound(idxSeed, 0, gameIds.length - 1)];
-        (CoordinationGameV4.Status status, address p1, address p2,,,,,,, bytes32 p1c, bytes32 p2c,,,,,,) =
-            game.games(gameId);
+        (
+            CoordinationGameV4.Status status,
+            address p1,
+            address p2,,,,,,,
+            bytes32 p1c,
+            bytes32 p2c,
+            uint64 activatedAt,
+            uint64 firstCommitAt,,,
+            uint32 commitWin,
+        ) = game.games(gameId);
         if (status != CoordinationGameV4.Status.Active && status != CoordinationGameV4.Status.Committing) return;
+        uint64 anchor = status == CoordinationGameV4.Status.Active ? activatedAt : firstCommitAt;
+        if (block.timestamp >= uint256(anchor) + commitWin) return;
 
         if (asP1) {
             if (p1c != bytes32(0)) return;
@@ -245,9 +255,18 @@ contract CoordinationGameV4Handler is Test {
     function revealGuess(uint256 idxSeed, bool asP1) external {
         if (gameIds.length == 0) return;
         bytes32 gameId = gameIds[bound(idxSeed, 0, gameIds.length - 1)];
-        (CoordinationGameV4.Status status, address p1, address p2, uint8 g1, uint8 g2,, uint8 matchup,,,,,,,,,,) =
-            game.games(gameId);
+        (
+            CoordinationGameV4.Status status,
+            address p1,
+            address p2,
+            uint8 g1,
+            uint8 g2,,
+            uint8 matchup,,,,,,,
+            uint64 bothCommitAt,,,
+            uint32 revealWin
+        ) = game.games(gameId);
         if (status != CoordinationGameV4.Status.Revealing) return;
+        if (block.timestamp >= uint256(bothCommitAt) + revealWin) return;
 
         bytes32 rMatchup = matchup == 255 ? gmeta[gameId].rMatchup : bytes32(0);
         if (asP1) {
@@ -343,7 +362,9 @@ contract CoordinationGameV4Handler is Test {
         uint256 sid = bound(seasonSeed, 1, maxSeasonId);
         (, uint64 endTime, bool finalized,, uint256 accruedWei, uint256 prizeWei, uint256 remainingWei) =
             game.seasons(sid);
-        if (!finalized || block.timestamp <= uint256(endTime) + game.UNCLAIMED_GRACE_SECS()) return;
+        uint64 graceAnchor = game.seasonFinalizedAt(sid);
+        if (graceAnchor == 0) graceAnchor = endTime;
+        if (!finalized || block.timestamp <= uint256(graceAnchor) + game.UNCLAIMED_GRACE_SECS()) return;
         uint256 unalloc = accruedWei > prizeWei ? accruedWei - prizeWei : 0;
         if (remainingWei + unalloc == 0) return;
 

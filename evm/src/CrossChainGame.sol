@@ -354,10 +354,18 @@ contract CrossChainGame is
             leg.chainTag != chainTag || leg.contractId != _contractIdWord()
                 || leg.player != bytes32(uint256(uint160(m.player))) || leg.sessionKey != m.sessionKey
                 || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei
-                || cert.matchDeadline != m.matchDeadline || (cert.aIsP1 == 1) == m.playerIsP1
+                || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
-        // Quote freshness anchored at lock time (settle later re-checks vs lockedAt).
-        if (uint256(cert.quoteTimestamp) + cert.quoteMaxAgeSecs < block.timestamp) revert StaleQuote();
+        // Quote freshness anchored at lock time (settle later re-checks vs lockedAt),
+        // and strictly bounded within fundDeadline alongside a 2*skew cross-chain gap
+        // so lockTranche and opposite-leg refundNoCert are mutually disjoint (CRIT-2).
+        uint256 quoteValidUntil = uint256(cert.quoteTimestamp) + cert.quoteMaxAgeSecs;
+        if (quoteValidUntil < block.timestamp) revert StaleQuote();
+        if (
+            block.timestamp > m.fundDeadline
+                || uint256(block.timestamp) + 2 * uint256(skewMarginSecs) > uint256(m.fundDeadline)
+                || quoteValidUntil > m.fundDeadline || block.timestamp >= m.matchDeadline
+        ) revert DeadlinePassed();
         // Only the operator signature is required — the lock precedes the
         // players' match-live session signatures.
         bytes32 liveDigest = cert.matchLiveDigest();
@@ -421,8 +429,13 @@ contract CrossChainGame is
         bytes[3] calldata ocSigs
     ) external nonReentrant {
         Match storage m = matches[cert.matchId];
-        bool canSettleFromClaiming = m.status == Status.Claiming && !localEquivocated[cert.matchId]
-            && !m.localEquivocated && !m.counterEquivocated;
+        if (m.status != Status.Locked && m.status != Status.Claiming) revert InvalidStatus();
+        Result outcomeResult = _classify(oc.outcomeKind, m.playerIsP1);
+        bool localEq = localEquivocated[cert.matchId] || m.localEquivocated;
+        // CRIT-1: Any 3-of-3 co-signed OutcomeCert overrides counterEquivocated
+        // Claiming, and a local LoseAll OutcomeCert overrides even localEquivocated
+        // Claiming (routing 100% of stake to the float pool instead of treasury/prize).
+        bool canSettleFromClaiming = m.status == Status.Claiming && (!localEq || outcomeResult == Result.LoseAll);
         if (m.status != Status.Locked && !canSettleFromClaiming) revert InvalidStatus();
 
         bytes32 liveDigest = _verifyMatchLive(m, cert, liveSigs);
@@ -433,6 +446,14 @@ contract CrossChainGame is
         if (oc.matchLiveDigest != liveDigest || oc.matchId != cert.matchId) revert CertMismatch();
         if (oc.stepCount != CertLib.TERMINAL_STEP_COUNT && !CertLib.isTimeoutKind(oc.outcomeKind)) {
             revert BadOutcome();
+        }
+        // CRIT-1: Gate WinAll settle() to D + 6*W so watchtowers always get
+        // >= W - S to mirror LoseAll settle() before settleClaim() opens at D + 7*W.
+        if (
+            outcomeResult == Result.WinAll
+                && block.timestamp > _disputeCloseDeadline(m.matchDeadline, cert.claimWindowSecs)
+        ) {
+            revert DeadlinePassed();
         }
         bytes32 ocDigest = oc.outcomeDigest();
         _requireSigner(ocDigest, ocSigs[0], cert.legA.sessionKey);
@@ -453,7 +474,7 @@ contract CrossChainGame is
     ///         checkpoint when the counterparty stalls. Inside the fixed global
     ///         step window (`block.timestamp <= D + (stepCount + 1) * W`), any
     ///         valid checkpoint is accepted. Inside the post-step cross-leg
-    ///         mirror window (`D + (stepCount + 1) * W < block.timestamp <= m.timeoutOpensAt`),
+    ///         mirror window (`D + (stepCount + 1) * W < block.timestamp <= min(D + (stepCount + 2) * W, D + 6 * W)`),
     ///         ONLY a local `LoseAll` forfeiture (exact mirror of a `WinAll`
     ///         claim opened/superseded on the opposite chain under clock skew
     ///         or relay delay) is accepted, and `lateMirrorClaim[matchId]` is
@@ -474,6 +495,12 @@ contract CrossChainGame is
         if (cp.stepCount > CertLib.TERMINAL_STEP_COUNT) revert BadOutcome();
         uint64 stepEnd = _stepClaimDeadline(m.matchDeadline, cert.claimWindowSecs, cp.stepCount);
         bool isLateMirror = block.timestamp > stepEnd;
+        if (
+            isLateMirror
+                && block.timestamp > _lateMirrorOpenDeadline(m.matchDeadline, cert.claimWindowSecs, cp.stepCount)
+        ) {
+            revert DeadlinePassed();
+        }
         _verifyCheckpoint(cert, cp, cpSigs);
         _verifyMatchupBinding(cp, cert.matchupCommitment);
 
@@ -514,6 +541,21 @@ contract CrossChainGame is
         uint256 end256 = uint256(matchDeadline) + (uint256(stepCount) + 1) * uint256(claimWindowSecs);
         if (end256 > type(uint64).max) revert BadConfig();
         return uint64(end256);
+    }
+
+    /// @dev Fixed global late-mirror `openClaim` cap `min(D + (k + 2) * W, D + 6 * W)`
+    ///      (HIGH-01): strictly `<= _disputeCloseDeadline`, never `timeoutOpensAt`.
+    function _lateMirrorOpenDeadline(uint64 matchDeadline, uint32 claimWindowSecs, uint8 stepCount)
+        private
+        pure
+        returns (uint64)
+    {
+        if (stepCount > CertLib.TERMINAL_STEP_COUNT) revert BadOutcome();
+        uint256 stepPlusTwo = uint256(matchDeadline) + (uint256(stepCount) + 2) * uint256(claimWindowSecs);
+        uint256 disputeClose = uint256(_disputeCloseDeadline(matchDeadline, claimWindowSecs));
+        uint256 cap = stepPlusTwo < disputeClose ? stepPlusTwo : disputeClose;
+        if (cap > type(uint64).max) revert BadConfig();
+        return uint64(cap);
     }
 
     /// @dev Fixed global dispute-close deadline `matchDeadline + 6 * claimWindowSecs`,
@@ -607,7 +649,7 @@ contract CrossChainGame is
             revert CertMismatch();
         }
 
-        if (cpA.stepCount != cpB.stepCount) revert BadOutcome();
+        if (cpA.stepCount != cpB.stepCount || cpA.stepCount > CertLib.TERMINAL_STEP_COUNT) revert BadOutcome();
         bytes32 digestA = cpA.checkpointDigest();
         bytes32 digestB = cpB.checkpointDigest();
         if (digestA == digestB) revert BadOutcome();
@@ -631,9 +673,9 @@ contract CrossChainGame is
     ///         two distinct checkpoints at the same `(matchId, stepCount)`.
     ///         Records `localEquivocated[matchId] = true`, sets an un-supersedable
     ///         forfeiture verdict, allows immediate settlement via {settleClaim}
-    ///         without waiting out `claimWindowEnd`, and blocks the equivocating
-    ///         local player from {openClaim}, {supersedeClaim}, {settle}, and
-    ///         {refundTimeout}.
+    ///         without waiting out `claimWindowEnd` when `!counterEquivocated`,
+    ///         and blocks the equivocating local player from {openClaim},
+    ///         {supersedeClaim}, non-`LoseAll` {settle}, and {refundTimeout}.
     function proveLocalEquivocation(
         bytes32 matchId,
         CertLib.Checkpoint calldata cpA,
@@ -650,7 +692,7 @@ contract CrossChainGame is
             revert CertMismatch();
         }
 
-        if (cpA.stepCount != cpB.stepCount) revert BadOutcome();
+        if (cpA.stepCount != cpB.stepCount || cpA.stepCount > CertLib.TERMINAL_STEP_COUNT) revert BadOutcome();
         bytes32 digestA = cpA.checkpointDigest();
         bytes32 digestB = cpB.checkpointDigest();
         if (digestA == digestB) revert BadOutcome();
@@ -678,11 +720,16 @@ contract CrossChainGame is
     }
 
     /// @notice Execute the best claim after the window closes, or IMMEDIATELY
-    ///         when the local player has been proven to equivocate.
+    ///         only when the local player alone has been proven to equivocate
+    ///         (`localEquivocated && !counterEquivocated`, CRIT-1) so dual
+    ///         equivocation cannot front-run an opposite-leg 3-of-3 OutcomeCert
+    ///         and divert pool reimbursement into treasury/prize.
     function settleClaim(bytes32 matchId) external nonReentrant {
         Match storage m = matches[matchId];
         if (m.status != Status.Claiming) revert InvalidStatus();
-        if (!localEquivocated[matchId] && !m.localEquivocated && block.timestamp <= m.claimWindowEnd) {
+        bool localEq = localEquivocated[matchId] || m.localEquivocated;
+        bool immediateLocalForfeit = localEq && !m.counterEquivocated;
+        if (!immediateLocalForfeit && block.timestamp <= m.claimWindowEnd) {
             revert DeadlineNotReached();
         }
 
@@ -696,11 +743,12 @@ contract CrossChainGame is
     // ---------------------------------------------------------------------
 
     /// @notice Match never reached Locked: full stake back after the fund
-    ///         deadline. Pool untouched.
+    ///         deadline plus 2×skewMarginSecs (CRIT-2 cross-chain disjointness
+    ///         with opposite-leg lock). Pool untouched.
     function refundNoCert(bytes32 matchId) external nonReentrant {
         Match storage m = matches[matchId];
         if (m.status != Status.Funded) revert InvalidStatus();
-        if (block.timestamp <= m.fundDeadline) revert DeadlineNotReached();
+        if (block.timestamp <= uint256(m.fundDeadline) + 2 * uint256(skewMarginSecs)) revert DeadlineNotReached();
 
         m.status = Status.RefundedNoCert;
         uint256 amount = m.stakeWei;
@@ -822,7 +870,7 @@ contract CrossChainGame is
             leg.chainTag != chainTag || leg.contractId != _contractIdWord()
                 || leg.player != bytes32(uint256(uint160(m.player))) || leg.sessionKey != m.sessionKey
                 || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei || leg.tranche != m.trancheWei
-                || cert.matchDeadline != m.matchDeadline || (cert.aIsP1 == 1) == m.playerIsP1
+                || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
         // Quote freshness: the rate schedule must have been quoted no
         // earlier than maxAge before the tranche lock anchored the match.

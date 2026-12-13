@@ -35,9 +35,17 @@ jobs:
           cache: 'pip'
       - name: Install CPU-only PyTorch and test deps
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pip install pytest safetensors httpx base58 pynacl numpy transformers datasets
+          python3 -m pip install --upgrade pip==26.3.1
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu
+          python3 -m pip install \
+            pytest==9.2.0 \
+            safetensors==0.8.0 \
+            httpx==0.29.0 \
+            base58==2.1.1 \
+            pynacl==1.6.2 \
+            numpy==2.4.6 \
+            transformers==5.26.0 \
+            datasets==5.2.0
       - name: Run zero-torch wire parity + full CPU PyTorch regression tests
         run: |
           python3 -m pytest examples/neuralese-swarm/tests/test_wire_light.py examples/neuralese-swarm/tests/test_neuralese.py examples/neuralese-swarm/tests/test_kv_interpreter.py examples/neuralese-swarm/tests/test_translator_v2.py examples/neuralese-swarm/tests/test_coop_latent_suite.py -v

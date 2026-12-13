@@ -562,7 +562,8 @@ impl Inbox {
     }
 
     async fn match_ping_count_today(&self, to_caip10: &str, day: &str) -> Result<u32, InboxError> {
-        let key = format!("{to_caip10}:{day}");
+        let canonical = super::canonical_identity_key(to_caip10);
+        let key = format!("{canonical}:{day}");
         #[cfg(test)]
         if self.db.get().is_none() {
             return Ok(self
@@ -592,7 +593,8 @@ impl Inbox {
         next_count: u32,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), InboxError> {
-        let key = format!("{to_caip10}:{day}");
+        let canonical = super::canonical_identity_key(to_caip10);
+        let key = format!("{canonical}:{day}");
         #[cfg(test)]
         if self.db.get().is_none() {
             self.test_match_ping_quotas
@@ -605,7 +607,7 @@ impl Inbox {
             .checked_add_signed(chrono::Duration::days(limits::QUOTA_TTL_DAYS))
             .context("match_ping quota expiry overflow")?;
         let doc = MatchPingQuotaDoc {
-            wallet: to_caip10.to_string(),
+            wallet: canonical,
             date: day.to_string(),
             count: next_count,
             expires_at: FirestoreTimestamp(expires_at),

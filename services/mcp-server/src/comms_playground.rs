@@ -7,9 +7,9 @@
 //!
 //! Same-instance long-polls wake immediately via in-process Tokio `Notify` /
 //! `broadcast` channels while multi-instance Cloud Run replicas poll Firestore
-//! every 300ms within the caller's bounded `wait_ms` (`0..=15_000` ms).
+//! every 2,000ms within the caller's bounded `wait_ms` (`0..=15_000` ms).
 
-use crate::inbox::{self, Inbox, SenderTier};
+use crate::inbox::{self, Inbox};
 use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
 use firestore::{FirestoreDb, FirestoreTimestamp};
@@ -31,11 +31,13 @@ pub const PLAYGROUND_JOB_TTL_SECS: i64 = 600;
 pub const PLAYGROUND_MAX_INPUT_BYTES: usize = 4_096;
 pub const PLAYGROUND_MAX_RAW_SUBMIT_BYTES: usize = 16_384;
 pub const PLAYGROUND_MAX_RESULT_BYTES: usize = 32_768;
+pub const PLAYGROUND_MAX_RESULT_DEPTH: usize = 12;
+pub const PLAYGROUND_MAX_RESULT_NODES: usize = 1_024;
 pub const PLAYGROUND_MAX_RAW_COMPLETE_BYTES: usize = 65_536;
 pub const PLAYGROUND_MAX_RAW_HEARTBEAT_BYTES: usize = 16_384;
 pub const PLAYGROUND_MAX_QUEUED_JOBS: usize = 32;
 pub const PLAYGROUND_MAX_WAIT_MS: u64 = 15_000;
-pub const PLAYGROUND_POLL_INTERVAL_MS: u64 = 300;
+pub const PLAYGROUND_POLL_INTERVAL_MS: u64 = 2_000;
 
 pub const PLAYGROUND_MAX_MODEL_CHARS: usize = 120;
 pub const PLAYGROUND_MAX_CODEC_CHARS: usize = 120;
@@ -52,6 +54,10 @@ pub const PLAYGROUND_MAX_WORKER_SENDER_MODELS: usize = 12;
 pub const PLAYGROUND_SUPPORTED_MODES: [&str; 3] = ["verbalize", "route", "dilemma_talk"];
 
 const PLAYGROUND_WORKERS_ENV: &str = "NEURALESE_PLAYGROUND_WORKERS";
+const PLAYGROUND_ORG_WORKERS_ENV: &str = "PLAYGROUND_ORG_WORKERS";
+/// Explicit org treasury fallback worker used only when `NEURALESE_PLAYGROUND_WORKERS`
+/// and `PLAYGROUND_ORG_WORKERS` are both unset (`HIGH-10`).
+const DEFAULT_PLAYGROUND_ORG_WORKERS: &[&str] = &["CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY"];
 const JOB_UPDATES_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Error)]
@@ -400,10 +406,21 @@ pub fn parse_playground_workers(raw: &str) -> HashSet<String> {
 }
 
 fn load_workers_from_env() -> HashSet<String> {
-    match std::env::var(PLAYGROUND_WORKERS_ENV) {
-        Ok(raw) => parse_playground_workers(&raw),
-        Err(_) => HashSet::new(),
+    let mut set = HashSet::new();
+    if let Ok(raw) = std::env::var(PLAYGROUND_WORKERS_ENV) {
+        set.extend(parse_playground_workers(&raw));
     }
+    if let Ok(raw) = std::env::var(PLAYGROUND_ORG_WORKERS_ENV) {
+        set.extend(parse_playground_workers(&raw));
+    }
+    if set.is_empty() {
+        for &org_wallet in DEFAULT_PLAYGROUND_ORG_WORKERS {
+            if let Ok(caip10) = inbox::mailbox_address(org_wallet) {
+                set.insert(caip10);
+            }
+        }
+    }
+    set
 }
 
 fn is_worker_live(worker: &PlaygroundWorkerDoc, now: DateTime<Utc>) -> bool {
@@ -569,11 +586,52 @@ pub fn validate_heartbeat_request(req: &PlaygroundHeartbeatRequest) -> Result<()
     Ok(())
 }
 
+fn validate_result_json_shape(
+    value: &serde_json::Value,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<(), PlaygroundError> {
+    if depth > PLAYGROUND_MAX_RESULT_DEPTH {
+        return Err(PlaygroundError::BadRequest(format!(
+            "playground result nesting depth exceeds {PLAYGROUND_MAX_RESULT_DEPTH}"
+        )));
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > PLAYGROUND_MAX_RESULT_NODES {
+        return Err(PlaygroundError::BadRequest(format!(
+            "playground result exceeds {PLAYGROUND_MAX_RESULT_NODES} JSON nodes"
+        )));
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            let next_depth = depth.saturating_add(1);
+            for v in map.values() {
+                validate_result_json_shape(v, next_depth, nodes)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let next_depth = depth.saturating_add(1);
+            for item in items {
+                validate_result_json_shape(item, next_depth, nodes)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_and_encode_complete_request(
     req: &PlaygroundCompleteRequest,
 ) -> Result<(Option<String>, Option<String>), PlaygroundError> {
     let result_json = match &req.result {
         Some(value) => {
+            if !value.is_object() {
+                return Err(PlaygroundError::BadRequest(
+                    "playground result must be a JSON object".into(),
+                ));
+            }
+            let mut nodes = 0usize;
+            validate_result_json_shape(value, 0, &mut nodes)?;
             let encoded = serde_json::to_string(value)
                 .map_err(|e| PlaygroundError::BadRequest(format!("invalid result JSON: {e}")))?;
             if encoded.len() > PLAYGROUND_MAX_RESULT_BYTES {
@@ -602,7 +660,6 @@ fn validate_and_encode_complete_request(
 
 pub struct PlaygroundService {
     db: Option<Arc<FirestoreDb>>,
-    inbox: Arc<Inbox>,
     worker_allowlist: HashSet<String>,
     mem_store: Mutex<InMemoryPlaygroundStore>,
     job_queued_notify: Notify,
@@ -610,12 +667,11 @@ pub struct PlaygroundService {
 }
 
 impl PlaygroundService {
-    pub fn new(db: Option<Arc<FirestoreDb>>, inbox: Arc<Inbox>) -> Self {
+    pub fn new(db: Option<Arc<FirestoreDb>>, _inbox: Arc<Inbox>) -> Self {
         let worker_allowlist = load_workers_from_env();
         let (job_updates_tx, _) = broadcast::channel(JOB_UPDATES_CHANNEL_CAPACITY);
         Self {
             db,
-            inbox,
             worker_allowlist,
             mem_store: Mutex::new(InMemoryPlaygroundStore::default()),
             job_queued_notify: Notify::new(),
@@ -626,7 +682,7 @@ impl PlaygroundService {
     #[cfg(test)]
     pub fn new_with_workers<I, S>(
         db: Option<Arc<FirestoreDb>>,
-        inbox: Arc<Inbox>,
+        _inbox: Arc<Inbox>,
         workers: I,
     ) -> Self
     where
@@ -642,7 +698,6 @@ impl PlaygroundService {
         let (job_updates_tx, _) = broadcast::channel(JOB_UPDATES_CHANNEL_CAPACITY);
         Self {
             db,
-            inbox,
             worker_allowlist,
             mem_store: Mutex::new(InMemoryPlaygroundStore::default()),
             job_queued_notify: Notify::new(),
@@ -650,18 +705,16 @@ impl PlaygroundService {
         }
     }
 
-    /// Returns `true` iff `wallet_caip10` is authorized to act as a Live GPU Peer
-    /// for the Live Neuralese Playground: either listed in
-    /// `NEURALESE_PLAYGROUND_WORKERS` or holding `SenderTier::Reputable` in Inbox.
-    /// Fails closed for fresh, unverified, or guest principals.
+    /// Returns `true` iff `wallet_caip10` is explicitly authorized to act as a
+    /// Live GPU Peer for the Live Neuralese Playground (listed in
+    /// `NEURALESE_PLAYGROUND_WORKERS` or the org fallback allowlist — `HIGH-10`).
+    /// Never grants wildcard access to arbitrary `SenderTier::Reputable` wallets.
     pub async fn is_authorized_playground_worker(&self, wallet_caip10: &str) -> bool {
         if is_valid_guest_principal(wallet_caip10) {
             return false;
         }
-        if self.worker_allowlist.contains(wallet_caip10) {
-            return true;
-        }
-        self.inbox.resolve_sender_tier(wallet_caip10, true).await == SenderTier::Reputable
+        let canonical = inbox::canonical_identity_key(wallet_caip10);
+        self.worker_allowlist.contains(&canonical)
     }
 
     pub async fn status(&self) -> Result<PlaygroundStatusResponse, PlaygroundError> {
@@ -1049,34 +1102,105 @@ impl PlaygroundService {
         Ok(doc)
     }
 
+    async fn mark_expired_job_failed(
+        db: &FirestoreDb,
+        mut doc: PlaygroundJobDoc,
+        now: DateTime<Utc>,
+    ) {
+        doc.status = PlaygroundJobStatus::Failed;
+        doc.completed_at = Some(FirestoreTimestamp(now));
+        doc.error = Some("expired".to_string());
+        if let Err(e) = db
+            .fluent()
+            .update()
+            .in_col(PLAYGROUND_JOBS_COLLECTION)
+            .document_id(&doc.job_id)
+            .object(&doc)
+            .execute::<PlaygroundJobDoc>()
+            .await
+        {
+            tracing::warn!(
+                job_id = %doc.job_id,
+                error = %e,
+                "best-effort expiration cleanup failed for playground job"
+            );
+        }
+    }
+
     async fn list_queued_jobs(
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<PlaygroundJobDoc>, PlaygroundError> {
         let mut jobs: Vec<PlaygroundJobDoc> = match &self.db {
-            None => self
-                .mem_store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .jobs
-                .values()
-                .filter(|j| j.status == PlaygroundJobStatus::Queued && j.expires_at.0 > now)
-                .cloned()
-                .collect(),
+            None => {
+                let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
+                let mut active = Vec::new();
+                for job in store.jobs.values_mut() {
+                    if job.status == PlaygroundJobStatus::Queued {
+                        if job.expires_at.0 <= now {
+                            job.status = PlaygroundJobStatus::Failed;
+                            job.completed_at = Some(FirestoreTimestamp(now));
+                            job.error = Some("expired".to_string());
+                        } else {
+                            active.push(job.clone());
+                        }
+                    }
+                }
+                active
+            }
             Some(db) => {
-                // Single-field equality filter uses Firestore's automatic index
-                // without requiring a separate composite index deployment.
-                let raw: Vec<PlaygroundJobDoc> = db
+                // HIGH-21: Filter `expires_at > now` inside Firestore so expired
+                // queued docs cannot saturate the limit(64) scan window and starve
+                // fresh submissions. Falls back gracefully if the composite index
+                // `(status, expires_at)` is still building, expiring stale docs as encountered.
+                let indexed = db
                     .fluent()
                     .select()
                     .from(PLAYGROUND_JOBS_COLLECTION)
-                    .filter(|q| q.field("status").eq("queued"))
+                    .filter(|q| {
+                        q.for_all([
+                            q.field("status").eq("queued"),
+                            q.field("expires_at").greater_than(FirestoreTimestamp(now)),
+                        ])
+                    })
                     .limit(64)
-                    .obj()
+                    .obj::<PlaygroundJobDoc>()
                     .query()
-                    .await
-                    .context("query queued neuralese_playground_jobs")?;
-                raw.into_iter().filter(|j| j.expires_at.0 > now).collect()
+                    .await;
+                match indexed {
+                    Ok(raw) => raw.into_iter().filter(|j| j.expires_at.0 > now).collect(),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if !is_missing_firestore_index_error(&msg) {
+                            return Err(anyhow::Error::new(err)
+                                .context("query queued neuralese_playground_jobs")
+                                .into());
+                        }
+                        tracing::warn!(
+                            error = %msg,
+                            "composite index on neuralese_playground_jobs(status, expires_at) missing; falling back to single-field query with expiry sweep"
+                        );
+                        let raw: Vec<PlaygroundJobDoc> = db
+                            .fluent()
+                            .select()
+                            .from(PLAYGROUND_JOBS_COLLECTION)
+                            .filter(|q| q.field("status").eq("queued"))
+                            .limit(64)
+                            .obj()
+                            .query()
+                            .await
+                            .context("fallback query queued neuralese_playground_jobs")?;
+                        let mut active = Vec::new();
+                        for job in raw {
+                            if job.expires_at.0 <= now {
+                                Self::mark_expired_job_failed(db, job, now).await;
+                            } else {
+                                active.push(job);
+                            }
+                        }
+                        active
+                    }
+                }
             }
         };
         jobs.sort_by(|a, b| {
@@ -1095,6 +1219,13 @@ impl PlaygroundService {
         let now = Utc::now();
         let Some(ref db) = self.db else {
             let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
+            for job in store.jobs.values_mut() {
+                if job.status == PlaygroundJobStatus::Queued && job.expires_at.0 <= now {
+                    job.status = PlaygroundJobStatus::Failed;
+                    job.completed_at = Some(FirestoreTimestamp(now));
+                    job.error = Some("expired".to_string());
+                }
+            }
             let oldest_id = store
                 .jobs
                 .values()
@@ -1139,8 +1270,21 @@ impl PlaygroundService {
                             let Some(mut doc) = existing else {
                                 return Ok(None);
                             };
-                            if doc.status != PlaygroundJobStatus::Queued || doc.expires_at.0 <= now
-                            {
+                            if doc.status != PlaygroundJobStatus::Queued {
+                                return Ok(None);
+                            }
+                            if doc.expires_at.0 <= now {
+                                doc.status = PlaygroundJobStatus::Failed;
+                                doc.completed_at = Some(FirestoreTimestamp(now));
+                                doc.error = Some("expired".to_string());
+                                tx_db
+                                    .fluent()
+                                    .update()
+                                    .in_col(PLAYGROUND_JOBS_COLLECTION)
+                                    .document_id(&jid)
+                                    .object(&doc)
+                                    .add_to_transaction(tx)
+                                    .map_err(backoff::Error::Permanent)?;
                                 return Ok(None);
                             }
                             doc.status = PlaygroundJobStatus::Running;
@@ -1279,6 +1423,24 @@ impl PlaygroundService {
             worker.last_seen_at = FirestoreTimestamp(stale_ts);
         }
     }
+
+    #[cfg(test)]
+    pub fn expire_job_for_test(&self, job_id: &str) {
+        let stale_ts = Utc::now()
+            .checked_sub_signed(Duration::seconds(10))
+            .unwrap_or_else(Utc::now);
+        let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(job) = store.jobs.get_mut(job_id) {
+            job.expires_at = FirestoreTimestamp(stale_ts);
+        }
+    }
+}
+
+fn is_missing_firestore_index_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("failed_precondition")
+        || lower.contains("requires an index")
+        || lower.contains("create_composite")
 }
 
 enum CompletionReject {
@@ -1476,4 +1638,123 @@ mod tests {
         assert_eq!(job.status, PlaygroundJobStatus::Running);
         assert_eq!(job.worker_wallet.as_deref(), Some(caip.as_str()));
     }
+
+    #[tokio::test]
+    async fn high10_high20_high21_worker_allowlist_result_shape_poll_interval_and_expired_cleanup() {
+        // HIGH-20: fallback poll interval raised to 2,000 ms.
+        assert_eq!(PLAYGROUND_POLL_INTERVAL_MS, 2_000);
+
+        // HIGH-10: Reputable wallet NOT in NEURALESE_PLAYGROUND_WORKERS is DENIED.
+        let allowed_pk = sol_pk(80);
+        let reputable_pk = sol_pk(81);
+        let allowed_caip = inbox::mailbox_address(&allowed_pk).unwrap();
+        let reputable_caip = inbox::mailbox_address(&reputable_pk).unwrap();
+        let inbox = Arc::new(Inbox::new_for_test());
+        inbox.seed_wallet_verified_for_test(&reputable_caip);
+        inbox.seed_reputation_for_test(reputation_indexer::AgentReputation {
+            wallet: reputable_pk.clone(),
+            eigentrust_score: 0.5,
+            rank: 1,
+            rank_normalized: 1.0,
+            is_anchor: false,
+            settlements_received: 5,
+            settlements_paid: 2,
+            bug_bounties_received: 1,
+            counterparty_count: 4,
+            computed_at: Utc::now(),
+            newest_edge_settled_at: Some(Utc::now()),
+        });
+        let svc = PlaygroundService::new_with_workers(None, inbox, [&allowed_pk]);
+        assert!(svc.is_authorized_playground_worker(&allowed_caip).await);
+        assert!(
+            !svc.is_authorized_playground_worker(&reputable_caip).await,
+            "Reputable wallet outside explicit allowlist must NOT be authorized as playground worker"
+        );
+
+        // HIGH-10: completion result must be a JSON object within depth/node bounds.
+        let non_obj = PlaygroundCompleteRequest {
+            status: PlaygroundJobStatus::Completed,
+            result: Some(serde_json::json!(["not", "an", "object"])),
+            error: None,
+        };
+        assert!(matches!(
+            validate_and_encode_complete_request(&non_obj),
+            Err(PlaygroundError::BadRequest(_))
+        ));
+
+        let mut deep = serde_json::json!({"leaf": 1});
+        for _ in 0..15u8 {
+            deep = serde_json::json!({"n": deep});
+        }
+        let deep_req = PlaygroundCompleteRequest {
+            status: PlaygroundJobStatus::Completed,
+            result: Some(deep),
+            error: None,
+        };
+        assert!(matches!(
+            validate_and_encode_complete_request(&deep_req),
+            Err(PlaygroundError::BadRequest(_))
+        ));
+
+        let ok_req = PlaygroundCompleteRequest {
+            status: PlaygroundJobStatus::Completed,
+            result: Some(serde_json::json!({
+                "winner_index": 0,
+                "similarity_matrix": [[0.94, 0.12], [0.12, 0.91]]
+            })),
+            error: None,
+        };
+        assert!(validate_and_encode_complete_request(&ok_req).is_ok());
+
+        // HIGH-21: expired queued jobs are marked Failed("expired") and do not starve fresh jobs.
+        svc.heartbeat(
+            &allowed_caip,
+            PlaygroundHeartbeatRequest {
+                gpu_name: "NVIDIA RTX 4090".into(),
+                codecs: vec!["platos-key/universal-qwen2.5-3b-kv64-v2".into()],
+                sender_models: vec!["SmolLM2-1.7B-Instruct".into()],
+                receiver_model: "Qwen2.5-3B-Instruct".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let stale = svc
+            .submit_job(PlaygroundSubmitRequest {
+                mode: PlaygroundMode::Verbalize,
+                sender_model: None,
+                codec_id: None,
+                thought_text: Some("stale job".into()),
+                candidates: None,
+                query: None,
+            })
+            .await
+            .unwrap();
+        svc.expire_job_for_test(&stale.job_id);
+
+        let fresh = svc
+            .submit_job(PlaygroundSubmitRequest {
+                mode: PlaygroundMode::Verbalize,
+                sender_model: None,
+                codec_id: None,
+                thought_text: Some("fresh job".into()),
+                candidates: None,
+                query: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(svc.status().await.unwrap().queued_jobs, 1);
+
+        // Stale doc must have transitioned to Failed("expired").
+        let stale_view = svc.get_job(&stale.job_id, 0).await.unwrap();
+        assert_eq!(stale_view.status, PlaygroundJobStatus::Failed);
+        assert_eq!(stale_view.error.as_deref(), Some("expired"));
+
+        // Claiming skips stale job and immediately claims the fresh job.
+        let claimed = svc.claim_job(&allowed_caip, 0).await.unwrap();
+        assert_eq!(
+            claimed.job.expect("fresh job claimed").job_id,
+            fresh.job_id
+        );
+    }
 }
+

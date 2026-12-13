@@ -267,6 +267,41 @@ contract SeasonPotTest is Test {
         pot.sweep(1);
     }
 
+    /// LOW-05: If the owner delays finalizeSeason past `endTime + UNCLAIMED_GRACE_SECS`,
+    /// the 90-day claim grace window MUST anchor to `seasonFinalizedAt` so the owner
+    /// can never finalize and immediately sweep in the same block with 0 claim window.
+    function test_LOW05_delayedFinalizationStillGrantsFullGraceWindow() public {
+        pot.startSeason(1);
+        _play(alice, 5);
+        bytes32 leafA = pot.leafFor(alice, 1 ether);
+        pot.accrue(2 ether);
+
+        // Owner waits 200 days AFTER season endTime before finalizing.
+        (, uint64 endTime,,,,,) = pot.seasons(1);
+        vm.warp(uint256(endTime) + 200 days);
+        pot.finalizeSeason(1, _tree(leafA, leafA), 2 ether);
+        uint64 finAt = pot.seasonFinalizedAt(1);
+        assertEq(finAt, uint64(block.timestamp), "seasonFinalizedAt recorded");
+
+        // Immediate sweep MUST revert even though block.timestamp > endTime + 90 days!
+        vm.expectRevert(SeasonPot.GraceNotElapsed.selector);
+        pot.sweep(1);
+
+        // Still blocked at finAt + UNCLAIMED_GRACE_SECS; player can still claim cleanly.
+        vm.warp(uint256(finAt) + pot.UNCLAIMED_GRACE_SECS());
+        vm.expectRevert(SeasonPot.GraceNotElapsed.selector);
+        pot.sweep(1);
+
+        bytes32[] memory proof = new bytes32[](1);
+        proof[0] = leafA;
+        vm.prank(alice);
+        pot.claim(1, 1 ether, proof);
+
+        // 1 second past finAt + UNCLAIMED_GRACE_SECS, sweep collects remaining 1 ETH.
+        vm.warp(uint256(finAt) + pot.UNCLAIMED_GRACE_SECS() + 1);
+        assertEq(pot.sweep(1), 1 ether, "sweep opens strictly after finalizedAt + 90 days");
+    }
+
     // ----- cross-language merkle format -------------------------------------
 
     /// The leaf AND node format must match what the Solana-format finalizer

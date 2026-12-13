@@ -131,6 +131,22 @@ class WireContractParityTests(unittest.TestCase):
                 except wc.LatentSecurityError:
                     pass
 
+    def test_rejects_undersized_packets_and_excessive_shape_rank(self) -> None:
+        # MED-18 parity: packets below MIN_LATENT_PACKET_BYTES (64 B) must fail closed
+        self.assertEqual(wc.MIN_LATENT_PACKET_BYTES, 64)
+        tiny_pkt = _build_raw_packet(b'{"kv":{"dtype":"BF16"}}', b"\x00" * 16)
+        self.assertLess(len(tiny_pkt), wc.MIN_LATENT_PACKET_BYTES)
+        with self.assertRaisesRegex(wc.LatentSecurityError, "64"):
+            wc.validate_kv_safetensors_header(tiny_pkt)
+
+        # MED-18 parity: shape rank > MAX_SHAPE_RANK (8) must fail closed
+        rank9_hdr = json.dumps(
+            {"kv": {"dtype": "BF16", "shape": [1, 1, 1, 1, 1, 1, 1, 1, 64], "data_offsets": [0, 128]}},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        with self.assertRaises(wc.LatentSecurityError):
+            wc.validate_kv_safetensors_header(_build_raw_packet(rank9_hdr, b"\x00" * 128))
+
 
 if __name__ == "__main__":
     unittest.main()

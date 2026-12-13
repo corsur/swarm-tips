@@ -62,25 +62,29 @@ abstract contract PullPayment is ReentrancyGuard {
     /// @notice Withdraw the caller's accrued balance. CEI + nonReentrant: the
     ///         balance is zeroed before the transfer, so a reverting recipient
     ///         only fails its OWN withdraw.
-    function withdraw() external nonReentrant {
+    function withdraw() external virtual nonReentrant {
         _withdrawTo(msg.sender);
     }
 
-    /// @notice Push `to`'s accrued balance to `to`. Permissionless — anyone (e.g.
-    ///         a player's gas-only session key) may trigger the payout, but funds
-    ///         only ever go to `to`, never the caller. Lets a wallet-as-player win
-    ///         be realized with no wallet popup. Same CEI + nonReentrant safety as
-    ///         {withdraw}: a reverting `to` only fails its own payout, funds stay
-    ///         credited.
-    function withdrawFor(address to) external nonReentrant {
+    /// @notice Push `to`'s accrued balance to `to`. Permissionless by default —
+    ///         deriving contracts (e.g. `CoordinationGameV4`) may override to
+    ///         restrict callers while preserving funds-only-to-`to` invariants.
+    ///         Same CEI + nonReentrant safety as {withdraw}: a reverting `to`
+    ///         only fails its own payout, funds stay credited.
+    function withdrawFor(address to) external virtual nonReentrant {
         _withdrawTo(to);
     }
 
+    /// @dev Hook invoked in the Effects phase of {_withdrawTo} (after
+    ///      `withdrawable[to]` is zeroed and before the external ETH transfer).
+    function _beforeWithdraw(address, uint256) internal virtual {}
+
     /// @dev Zero-before-transfer payout of `to`'s credited balance to `to`.
-    function _withdrawTo(address to) private {
+    function _withdrawTo(address to) internal {
         uint256 amount = withdrawable[to];
         if (amount == 0) revert NothingToWithdraw();
         withdrawable[to] = 0;
+        _beforeWithdraw(to, amount);
         emit Withdrawn(to, amount);
         (bool ok,) = payable(to).call{value: amount}("");
         require(ok, "withdraw failed");

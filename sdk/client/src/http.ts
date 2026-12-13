@@ -15,7 +15,7 @@ export class HttpClient {
   readonly network?: string;
   readonly fetchImpl: FetchLike;
   readonly getToken?: () => Promise<string | null | undefined> | string | null | undefined;
-  private readonly onUnauthorized?: () => Promise<void> | void;
+  readonly onUnauthorized?: () => Promise<void> | void;
 
   constructor(options: HttpClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
@@ -91,6 +91,7 @@ export class HttpClient {
       let bodyRetryable: boolean | undefined;
       let retryAfterSecs: number | undefined;
       let recovery: string | undefined;
+      let requestId: string | undefined = response.headers?.get?.("x-request-id")?.trim() || undefined;
       const retryHeader = response.headers?.get?.("retry-after")?.trim();
       if (retryHeader) {
         if (/^\d+$/.test(retryHeader)) {
@@ -111,6 +112,8 @@ export class HttpClient {
           retryable?: boolean;
           retry_after_secs?: number;
           recovery?: string;
+          recovery_hints?: string | string[];
+          request_id?: string;
         };
         message = body.message ?? body.error ?? message;
         const rawCode = body.error_code ?? body.reason ?? body.error;
@@ -125,6 +128,18 @@ export class HttpClient {
         }
         if (typeof body.recovery === "string" && body.recovery.trim()) {
           recovery = body.recovery.trim();
+        } else if (typeof body.recovery_hints === "string" && body.recovery_hints.trim()) {
+          recovery = body.recovery_hints.trim();
+        } else if (Array.isArray(body.recovery_hints)) {
+          const hints = body.recovery_hints
+            .filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+            .map((h) => h.trim());
+          if (hints.length > 0) {
+            recovery = hints.join("; ");
+          }
+        }
+        if (typeof body.request_id === "string" && body.request_id.trim()) {
+          requestId = body.request_id.trim();
         }
       } catch {
         if (raw.trim()) message = raw.slice(0, 500);
@@ -140,6 +155,7 @@ export class HttpClient {
         ...(errorCode ? { errorCode } : {}),
         ...(retryAfterSecs !== undefined ? { retryAfterSecs } : {}),
         ...(recovery ? { recovery } : {}),
+        ...(requestId ? { requestId } : {}),
       });
     }
     if (response.status === 204) return undefined as T;

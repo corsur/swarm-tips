@@ -30,6 +30,7 @@ permissions:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/_deploy-evm.yml
     with:
       contract: ${{ github.event.inputs.contract }}

@@ -207,12 +207,23 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (CrossChainGame.Status status,,,,, bool localEq, bool counterEq,,,,,,,,,,) = game.matches(id);
-        bool canSettle = status == CrossChainGame.Status.Locked
-            || (status == CrossChainGame.Status.Claiming && !localEq && !counterEq && !game.localEquivocated(id));
-        if (!canSettle) return;
+        (
+            CrossChainGame.Status status,,,,
+            bool isP1,
+            bool localEq,,,,,
+            uint64 matchDeadline,,,,,,
+        ) = game.matches(id);
+        if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
 
         uint8 kind = rawKind % 9;
+        bool p1Wins = kind == CertLib.HETERO_P1_WINS || kind == CertLib.TIMEOUT_P1_WINS;
+        bool p2Wins = kind == CertLib.HETERO_P2_WINS || kind == CertLib.TIMEOUT_P2_WINS;
+        bool isWinAll = (p1Wins && isP1) || (p2Wins && !isP1);
+        bool isLoseAll = (p1Wins && !isP1) || (p2Wins && isP1);
+        bool anyLocalEq = localEq || game.localEquivocated(id);
+        if (status == CrossChainGame.Status.Claiming && anyLocalEq && !isLoseAll) return;
+        if (isWinAll && block.timestamp > uint256(matchDeadline) + 6 * uint256(CLAIM_WINDOW)) return;
+
         CertLib.MatchLiveCert memory cert = _cert(id);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
         CertLib.OutcomeCert memory oc = CertLib.OutcomeCert({
@@ -255,6 +266,8 @@ contract Handler is Test {
         uint256 stepEnd = uint256(matchDeadline) + (uint256(step) + 1) * uint256(CLAIM_WINDOW);
         CertLib.Checkpoint memory cp;
         if (block.timestamp > stepEnd) {
+            // HIGH-01: late-mirror openClaim for step 1 closes strictly at D + 3*W.
+            if (block.timestamp > uint256(matchDeadline) + 3 * uint256(CLAIM_WINDOW)) return;
             // Late mirror window: only local LoseAll is valid.
             uint8 loserFirstCommitter = isP1 ? 2 : 1;
             cp = CertLib.Checkpoint({
@@ -349,9 +362,10 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (CrossChainGame.Status status,,,,, bool localEq,,,,,,, uint64 windowEnd,,,,) = game.matches(id);
+        (CrossChainGame.Status status,,,,, bool localEq, bool counterEq,,,,,, uint64 windowEnd,,,,) = game.matches(id);
         if (status != CrossChainGame.Status.Claiming) return;
-        if (!localEq && !game.localEquivocated(id) && block.timestamp <= windowEnd) return;
+        bool immediateLocalForfeit = (localEq || game.localEquivocated(id)) && !counterEq;
+        if (!immediateLocalForfeit && block.timestamp <= windowEnd) return;
         game.settleClaim(id);
     }
 
@@ -360,7 +374,8 @@ contract Handler is Test {
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,,,,,, uint64 fundDeadline,,,,,,,) = game.matches(id);
-        if (status != CrossChainGame.Status.Funded || block.timestamp <= fundDeadline) return;
+        if (status != CrossChainGame.Status.Funded) return;
+        if (block.timestamp <= uint256(fundDeadline) + 2 * uint256(game.skewMarginSecs())) return;
         game.refundNoCert(id);
     }
 

@@ -866,16 +866,17 @@ contract ShillbotEscrowTest is BoundaryBattery {
         esc.resolveChallenge(disputed, true);
         assertEq(uint8(_state(disputed)), uint8(ShillbotEscrow.TaskState.Resolved));
 
-        // finalizeTask remains gated by whenNotPaused.
+        // MED-05: finalizeTask is exempt from pause so unchallenged Verified escrows
+        // can never be frozen indefinitely by a pause, while challenged tasks still
+        // revert InvalidStatus.
         vm.warp(uint256(esc.getTask(verifiedForFinalize).challengeDeadline) + 1);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
         esc.finalizeTask(verifiedForFinalize);
+        assertEq(uint8(_state(verifiedForFinalize)), uint8(ShillbotEscrow.TaskState.Finalized));
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.finalizeTask(verifiedForChallenge);
 
-        // After unpause, the frozen finalize goes through, while the challenged
-        // task cannot be finalized.
         vm.prank(owner);
         esc.unpause();
-        esc.finalizeTask(verifiedForFinalize);
         vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
         esc.finalizeTask(verifiedForChallenge);
     }
@@ -894,10 +895,10 @@ contract ShillbotEscrowTest is BoundaryBattery {
         esc.challengeTask{value: BOND}(id);
         assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Disputed));
 
-        // Even past challengeDeadline, finalizeTask is blocked while paused AND
-        // blocked after unpause because the challenge landed.
+        // Even past challengeDeadline, finalizeTask reverts InvalidStatus because
+        // the challenge landed (state is Disputed, not Verified).
         vm.warp(uint256(challengeDl) + 10);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
         esc.finalizeTask(id);
 
         // Owner resolves in challenger's favor WHILE PAUSED, and both parties withdraw.
@@ -1093,7 +1094,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
     }
 
     function test_P2_06_verifyTaskAttested_rejectsReplayAndDuplicateRejectedArtifact() public {
-        uint64 deadline = uint64(block.timestamp + 2 days);
+        uint64 deadline = uint64(block.timestamp + 1 days);
         vm.prank(client);
         uint64 id = esc.createTask{value: ESCROW}(
             STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_DETERMINISTIC_ATTESTED, deadline, false
@@ -1172,5 +1173,86 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.expectRevert(ShillbotEscrow.BadConfig.selector);
         esc.acceptOwnership();
         assertEq(esc.owner(), owner, "attester cannot assume ownership");
+    }
+
+    // ----- MED-05: renounceOwnership, paused finalizeTask, verification timeout, strike cooldown
+
+    function test_MED05_renounceOwnershipReverts() public {
+        vm.prank(owner);
+        vm.expectRevert(ShillbotEscrow.BadConfig.selector);
+        esc.renounceOwnership();
+        assertEq(esc.owner(), owner, "owner preserved");
+    }
+
+    function test_MED05_approveAndVerifyRevertPastVerificationTimeout() public {
+        // 1) approveTask reverts strictly after submittedAt + verificationTimeoutSecs.
+        uint64 idApprove = _create(1, true);
+        _claim(idApprove);
+        _submit(idApprove);
+        uint64 submittedAtA = esc.getTask(idApprove).submittedAt;
+
+        vm.warp(uint256(submittedAtA) + VERIFICATION_TIMEOUT + 1);
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.DeadlinePassed.selector);
+        esc.approveTask(idApprove);
+        // Clean handoff: expireTask succeeds at the exact same timestamp.
+        esc.expireTask(idApprove);
+        assertEq(uint8(_state(idApprove)), uint8(ShillbotEscrow.TaskState.Resolved));
+
+        // 2) verifyTaskAttested succeeds AT submittedAt + verificationTimeoutSecs and reverts at +1.
+        uint64 idVerify = _create(1, false);
+        _claim(idVerify);
+        _submit(idVerify);
+        uint64 submittedAtV = esc.getTask(idVerify).submittedAt;
+
+        vm.warp(uint256(submittedAtV) + VERIFICATION_TIMEOUT + 1);
+        _verifyExpectRevert(idVerify, VerifyLib.MAX_SCORE, ShillbotEscrow.DeadlinePassed.selector);
+
+        // At exact boundary (`<=`), verification still succeeds.
+        uint64 idExact = _create(1, false);
+        _claim(idExact);
+        _submit(idExact);
+        uint64 submittedAtE = esc.getTask(idExact).submittedAt;
+        vm.warp(uint256(submittedAtE) + VERIFICATION_TIMEOUT);
+        _verify(idExact, VerifyLib.MAX_SCORE);
+        assertEq(uint8(_state(idExact)), uint8(ShillbotEscrow.TaskState.Verified));
+    }
+
+    function test_MED05_onChainActionReopenEnforcesPerWorkerStrikeCooldown() public {
+        uint64 deadline = uint64(block.timestamp + 1 days);
+        vm.prank(client);
+        uint64 id = esc.createTask{value: ESCROW}(
+            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_DETERMINISTIC_ATTESTED, deadline, false
+        );
+
+        _claim(id);
+        _submit(id);
+        uint64 strikeTs = uint64(block.timestamp);
+        _verify(id, 0); // score 0 before deadline -> reopens + strikes `worker`
+        assertEq(esc.workerLastStrikeAt(worker), strikeTs, "strike timestamp recorded");
+
+        // Failing worker CANNOT immediately re-claim during the 60s cooldown.
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.StrikeCooldownActive.selector);
+        esc.claimTask(id);
+
+        vm.warp(uint256(strikeTs) + esc.REOPEN_COOLDOWN_SECS() - 1);
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.StrikeCooldownActive.selector);
+        esc.claimTask(id);
+
+        // Another unaffected worker CAN claim immediately without cooldown!
+        uint256 snap = vm.snapshotState();
+        address otherWorker = makeAddr("otherWorker");
+        vm.prank(otherWorker);
+        esc.claimTask(id);
+        assertEq(esc.getTask(id).worker, otherWorker, "different worker unaffected by strike");
+        vm.revertToState(snap);
+
+        // Once cooldown elapses (`>= lastStrike + 60`), original worker can claim again.
+        vm.warp(uint256(strikeTs) + esc.REOPEN_COOLDOWN_SECS());
+        vm.prank(worker);
+        esc.claimTask(id);
+        assertEq(esc.getTask(id).worker, worker, "worker allowed after cooldown elapses");
     }
 }

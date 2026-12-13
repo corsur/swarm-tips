@@ -21,7 +21,7 @@ pub fn resolve_challenge(ctx: Context<ResolveChallenge>, challenger_won: bool) -
         global.to_core_params(),
         challenger_won,
         ctx.accounts.authority.key() == global.authority,
-        challenge.task_id == task.task_id && challenge._reserved == task.client.to_bytes(),
+        challenge.task_id == task.task_id && challenge.task_client == task.client.to_bytes(),
         true,
         now,
     )

@@ -267,13 +267,13 @@ Commands:
   fv policies                                (list canonical Lean 4 verification policies v1..=v${LATEST_LEAN_POLICY_VERSION}, incl. Aeneas v7 & Verity v8)
   fv extract-rust [--crate <name>] [--check] (run workspace \`xtask extract-aeneas\` Rust MIR -> Lean 4 extractor)
   fv extract-solidity [--contract <name>] [--check] (run workspace \`xtask extract-verity\` Solidity -> Lean 4 extractor)
-  inbox list [--status pending|all] [--limit N]
+  inbox list [--status pending|all] [--limit N] [--page-cursor <cursor>]
   inbox open <msg_id...>
   inbox send <to_wallet> <body> [--thread <id>] [--intent <intent>]
   inbox ack <msg_id> [--cursor]
   inbox mute <thread_id> [--unmute]
   webhooks get | set <https-url> [--events e1,e2] | delete
-  topics read <open-challenge|subcontract|town-square> [--limit N]
+  topics read <open-challenge|subcontract|town-square> [--limit N] [--page-cursor <cursor>]
   topics publish <open-challenge|subcontract|town-square> <body> [--ref <id>] [--reply-to <id>] [--intent <intent>]
   mp modes | active | abandon <table_id> | replay <match_id>
   mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed_5|stochastic_p80] [--identity anonymous|model_revealed]
@@ -435,15 +435,39 @@ function writeOutput(
   stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 }
 
+interface CliStructuredErrorDetails {
+  status?: number;
+  errorCode?: string;
+  retryable?: boolean;
+  retryAfterSecs?: number;
+  recovery?: string;
+  requestId?: string;
+}
+
 function writeError(
   stdout: { write: (chunk: string) => boolean },
   stderr: { write: (chunk: string) => boolean },
   jsonMode: boolean,
   message: string,
   code?: string,
+  details?: CliStructuredErrorDetails,
 ): void {
   if (jsonMode) {
-    stdout.write(`${JSON.stringify({ ok: false, ...(code ? { code } : {}), error: message })}\n`);
+    stdout.write(
+      `${JSON.stringify({
+        ok: false,
+        ...(code ? { code } : {}),
+        error: message,
+        ...(details?.status !== undefined ? { status: details.status } : {}),
+        ...(details?.errorCode ? { errorCode: details.errorCode } : {}),
+        ...(details?.retryable !== undefined ? { retryable: details.retryable } : {}),
+        ...(details?.retryAfterSecs !== undefined
+          ? { retryAfterSecs: details.retryAfterSecs }
+          : {}),
+        ...(details?.recovery ? { recovery: details.recovery } : {}),
+        ...(details?.requestId ? { requestId: details.requestId } : {}),
+      })}\n`,
+    );
   } else {
     stderr.write(`Error: ${message}\n`);
   }
@@ -1016,6 +1040,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
               status: err.status,
               errorCode: err.errorCode,
               retryable: err.retryable,
+              retryAfterSecs: err.retryAfterSecs,
+              recovery: err.recovery,
+              requestId: err.requestId,
               cause: err,
               message: `${err.message} Hint: Open-Competition tasks (platform 10/11) skip claim — run \`swarm tasks submit ${id} ...\`.`,
             });
@@ -1169,7 +1196,19 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           }
         } else if (exportFile) {
           if (!skipLocalCheck) {
-            const localCheck = await validateLocalLeanExport(exportFile);
+            let allowsDisproof: boolean | undefined;
+            try {
+              const taskMeta = await agent.tasks.get<Record<string, unknown>>(id);
+              const leanEnv = taskMeta?.lean_environment as
+                | { allows_disproof?: boolean }
+                | undefined;
+              if (typeof leanEnv?.allows_disproof === "boolean") {
+                allowsDisproof = leanEnv.allows_disproof;
+              }
+            } catch {
+              // Best-effort polarity lookup; local export structure & axiom checks still run offline.
+            }
+            const localCheck = await validateLocalLeanExport(exportFile, { allowsDisproof });
             if (!localCheck.ok) {
               throw new CliUsageError(
                 `Local export validation failed BEFORE upload (0 daily upload quota used):\n` +
@@ -1568,6 +1607,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const res = await agent.inbox.list({
           status: (rawStatus as "pending" | "all" | undefined) ?? "pending",
           limit: getIntFlag(flags, "--limit"),
+          cursor: getStringFlag(flags, "--page-cursor"),
         });
         writeOutput(stdout, jsonMode, res);
         return 0;
@@ -1624,6 +1664,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         }
         const res = await agent.topics.read(topic, {
           limit: getIntFlag(flags, "--limit"),
+          cursor: getStringFlag(flags, "--page-cursor"),
         });
         writeOutput(stdout, jsonMode, res);
         return 0;
@@ -1898,11 +1939,43 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     }
     if (err instanceof SwarmClientError) {
       const exitCode = err.code === "AUTH_REQUIRED" ? 2 : 1;
-      writeError(stdout, stderr, jsonMode, err.message, err.code);
+      writeError(stdout, stderr, jsonMode, err.message, err.code, {
+        status: err.status,
+        errorCode: err.errorCode,
+        retryable: err.retryable,
+        retryAfterSecs: err.retryAfterSecs,
+        recovery: err.recovery,
+        requestId: err.requestId,
+      });
       return exitCode;
     }
     const message = err instanceof Error ? err.message : String(err);
-    writeError(stdout, stderr, jsonMode, message);
+    const errObj = err && typeof err === "object" ? (err as Record<string, unknown>) : undefined;
+    const extraDetails: CliStructuredErrorDetails | undefined =
+      errObj && typeof errObj.status === "number"
+        ? {
+            status: errObj.status,
+            errorCode:
+              typeof errObj.errorCode === "string"
+                ? errObj.errorCode
+                : typeof errObj.code === "string"
+                  ? errObj.code
+                  : undefined,
+            retryable:
+              typeof errObj.retryable === "boolean"
+                ? errObj.retryable
+                : errObj.status === 429 || errObj.status >= 500,
+            retryAfterSecs:
+              typeof errObj.retryAfterSecs === "number"
+                ? errObj.retryAfterSecs
+                : typeof errObj.retryAfterSec === "number"
+                  ? errObj.retryAfterSec
+                  : undefined,
+            recovery: typeof errObj.recovery === "string" ? errObj.recovery : undefined,
+            requestId: typeof errObj.requestId === "string" ? errObj.requestId : undefined,
+          }
+        : undefined;
+    writeError(stdout, stderr, jsonMode, message, undefined, extraDetails);
     return 1;
   }
 }

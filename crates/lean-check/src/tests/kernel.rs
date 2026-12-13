@@ -1026,3 +1026,110 @@ fn inspect_lean4export_validates_def_hints_and_resolves_guard_const_name() {
         "expected Check.lean + lean4export remediation hint, got: {err_guard}"
     );
 }
+
+#[test]
+fn high13_inspect_lean4export_enforces_line_size_and_name_table_caps() {
+    use crate::kernel::{
+        inspect_lean4export_reader_with_limits, MAX_EXPORT_LINE_BYTES, MAX_EXPORT_NAME_BYTES,
+        MAX_EXPORT_NAME_DEPTH, MAX_EXPORT_NAME_TABLE_BYTES,
+    };
+    use std::io::{BufReader, Cursor, Read};
+
+    assert_eq!(MAX_EXPORT_LINE_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_EXPORT_NAME_DEPTH, 64);
+    assert_eq!(MAX_EXPORT_NAME_BYTES, 4 * 1024);
+    assert_eq!(MAX_EXPORT_NAME_TABLE_BYTES, 64 * 1024 * 1024);
+
+    let allow = allowlist();
+
+    // 1. Oversized line (> 16 MiB) without newline fails fast via bounded reader
+    //    (both on line 1 and on a subsequent line).
+    let oversized_first = BufReader::new(
+        Cursor::new(b"{\"meta\":\"".to_vec())
+            .chain(std::io::repeat(b'a').take((MAX_EXPORT_LINE_BYTES + 128) as u64)),
+    );
+    let err_line1 = inspect_lean4export_reader(oversized_first, &allow)
+        .expect_err("line 1 > 16 MiB must fail");
+    assert!(
+        err_line1.contains("exceeded maximum allowed size"),
+        "unexpected error: {err_line1}"
+    );
+
+    let oversized_second = BufReader::new(
+        Cursor::new(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n{\"meta\":\"".to_vec())
+            .chain(std::io::repeat(b'b').take((MAX_EXPORT_LINE_BYTES + 128) as u64)),
+    );
+    let err_line2 = inspect_lean4export_reader(oversized_second, &allow)
+        .expect_err("line 2 > 16 MiB must fail");
+    assert!(
+        err_line2.contains("line 2 exceeded maximum allowed size"),
+        "unexpected error: {err_line2}"
+    );
+
+    // 2. Hierarchical name depth > 64 fails closed; depth == 64 is accepted.
+    let mut deep_chain = String::new();
+    for i in 1..=(MAX_EXPORT_NAME_DEPTH as u64 + 1) {
+        deep_chain.push_str(&format!(
+            "{{\"in\":{i},\"str\":{{\"pre\":{},\"str\":\"a\"}}}}\n",
+            i - 1
+        ));
+    }
+    let err_depth =
+        inspect_lean4export(&deep_chain, &allow).expect_err("name depth 65 must be rejected");
+    assert!(
+        err_depth.contains("exceeded maximum name depth"),
+        "unexpected error: {err_depth}"
+    );
+
+    // Depth == 64 alongside valid target/guard succeeds.
+    let mut ok_depth = String::new();
+    for i in 1..=(MAX_EXPORT_NAME_DEPTH as u64) {
+        ok_depth.push_str(&format!(
+            "{{\"in\":{i},\"str\":{{\"pre\":{},\"str\":\"a\"}}}}\n",
+            i - 1
+        ));
+    }
+    ok_depth.push_str(
+        "{\"in\":100,\"str\":{\"pre\":0,\"str\":\"SwarmVerifyTarget\"}}\n\
+         {\"in\":101,\"str\":{\"pre\":100,\"str\":\"statementProp\"}}\n\
+         {\"in\":102,\"str\":{\"pre\":0,\"str\":\"swarm_verify_guard\"}}\n\
+         {\"ie\":0,\"sort\":0}\n\
+         {\"ie\":1,\"const\":{\"name\":101,\"us\":[]}}\n\
+         {\"def\":{\"name\":101,\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":\"opaque\",\"safety\":\"safe\"}}\n\
+         {\"thm\":{\"name\":102,\"levelParams\":[],\"type\":1,\"value\":0}}\n",
+    );
+    inspect_lean4export(&ok_depth, &allow).expect("depth 64 must pass");
+
+    // 3. Materialized single name > 4 KiB fails before allocating full string.
+    let seg_2048 = "x".repeat(2048);
+    let long_name = format!(
+        "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{seg_2048}\"}}}}\n\
+         {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"{seg_2048}\"}}}}\n"
+    );
+    let err_len =
+        inspect_lean4export(&long_name, &allow).expect_err("name > 4 KiB must be rejected");
+    assert!(
+        err_len.contains("exceeded maximum name length"),
+        "unexpected error: {err_len}"
+    );
+
+    // 4. Total name-table byte budget fails closed once cumulative bytes exceed budget.
+    let seg_500 = "z".repeat(500);
+    let mut many_names = String::new();
+    for i in 1..=10u64 {
+        many_names.push_str(&format!(
+            "{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"{seg_500}\"}}}}\n"
+        ));
+    }
+    let err_budget = inspect_lean4export_reader_with_limits(
+        Cursor::new(many_names.as_bytes()),
+        MAX_EXPORT_LINE_BYTES,
+        2_000,
+    )
+    .expect_err("exceeding total name-table memory budget must fail");
+    assert!(
+        err_budget.contains("exceeded maximum memory budget"),
+        "unexpected error: {err_budget}"
+    );
+}
+

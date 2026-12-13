@@ -152,7 +152,7 @@ jobs:
         run: pnpm --filter @swarm-tips/client check:generated
 
       - name: Lint coordination-game tests
-        run: npx prettier "tests/coordination-game.ts" "tests/xchain-contested.ts" "tests/game-harness.ts" "tests/timeout-harness.ts" --check
+        run: pnpm exec prettier "tests/coordination-game.ts" "tests/xchain-contested.ts" "tests/game-harness.ts" "tests/timeout-harness.ts" --check
 
       # Harness bankrun suites — in-process, no validator. The cross-chain
       # contested path warps the clock past the claim window (a live validator

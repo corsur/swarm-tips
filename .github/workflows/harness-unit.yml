@@ -44,7 +44,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @swarm-tips/client build
       - name: Lint harness sources
-        run: npx prettier "tests/harness/**/*.ts" "sdk/client/src/coordination-game/*.ts" --check
+        run: pnpm exec prettier "tests/harness/**/*.ts" "sdk/client/src/coordination-game/*.ts" --check
       - name: Run harness unit tests (no validator)
         run: pnpm vitest run tests/unit
 

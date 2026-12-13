@@ -81,9 +81,14 @@ abstract contract SeasonPot {
     mapping(uint256 => mapping(address => PlayerRecord)) public records;
     /// The season new games are attributed to.
     uint256 public currentSeasonId;
+    /// Timestamp when each season was finalized (`_finalizeSeason`). Anchors
+    /// `UNCLAIMED_GRACE_SECS` so delayed finalization never shortens players'
+    /// claim window (LOW-05). Consumes 1 slot from `__gapSeasonPot` (slot 7 in
+    /// `CoordinationGameV4`; mapping slots remain 0, keeping downstream slots intact).
+    mapping(uint256 => uint64) public seasonFinalizedAt;
 
     /// Reserved so the deriving contract can grow without colliding on upgrade.
-    uint256[45] private __gapSeasonPot;
+    uint256[44] private __gapSeasonPot;
 
     // -----------------------------------------------------------------------
     // Events / errors
@@ -167,6 +172,8 @@ abstract contract SeasonPot {
         s.root = root;
         s.prizeWei = totalWei;
         s.remainingWei = totalWei;
+        // forge-lint: disable-next-line(unsafe-typecast)
+        seasonFinalizedAt[seasonId] = uint64(block.timestamp);
         emit SeasonFinalized(seasonId, root, totalWei);
     }
 
@@ -234,14 +241,18 @@ abstract contract SeasonPot {
         return amount;
     }
 
-    /// @dev Only after the grace window. Sweeps unclaimed player prizes plus any
-    ///      unallocated surplus (accruedWei - prizeWei), preventing fund stranding.
+    /// @dev Only after the grace window following finalization. Sweeps unclaimed
+    ///      player prizes plus any unallocated surplus (accruedWei - prizeWei),
+    ///      preventing fund stranding while ensuring delayed finalization never
+    ///      truncates players' 90-day claim window (LOW-05).
     function _sweepUnclaimed(uint256 seasonId) internal returns (uint256) {
         Season storage s = seasons[seasonId];
         if (!s.finalized) revert SeasonNotFinalized();
+        uint64 graceAnchor = seasonFinalizedAt[seasonId];
+        if (graceAnchor == 0) graceAnchor = s.endTime;
         // forge-lint: disable-next-line(block-timestamp)
         // 90-day grace; seconds of drift are immaterial.
-        if (block.timestamp <= s.endTime + UNCLAIMED_GRACE_SECS) revert GraceNotElapsed();
+        if (block.timestamp <= uint256(graceAnchor) + UNCLAIMED_GRACE_SECS) revert GraceNotElapsed();
         uint256 unallocated = s.accruedWei > s.prizeWei ? s.accruedWei - s.prizeWei : 0;
         uint256 amount = s.remainingWei + unallocated;
         if (amount == 0) revert NothingToClaim();

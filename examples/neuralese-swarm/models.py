@@ -11,12 +11,15 @@ Zero-pickle guarantee:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import os
+import socket
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import torch
@@ -173,6 +176,103 @@ def file_sha256(path: str | Path) -> str:
 
 
 DEFAULT_MAX_ARTIFACT_BYTES = 512 * 1024 * 1024  # 512 MiB ceiling
+ALLOWED_ARTIFACT_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+_FORBIDDEN_IPV4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),  # CGNAT / shared address space
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),  # link-local & cloud metadata (169.254.169.254)
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_FORBIDDEN_IPV6_NETS = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("64:ff9b::/96"),  # RFC 6052 well-known NAT64
+    ipaddress.ip_network("64:ff9b:1::/48"),  # RFC 8215 local-use NAT64
+    ipaddress.ip_network("fc00::/7"),  # ULA
+    ipaddress.ip_network("fe80::/10"),  # link-local
+)
+
+
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if `ip_obj` is non-global, private, link-local, metadata, or NAT64."""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_forbidden_ip(ip_obj.ipv4_mapped)
+        if any(ip_obj in net for net in _FORBIDDEN_IPV6_NETS):
+            return True
+    else:
+        if any(ip_obj in net for net in _FORBIDDEN_IPV4_NETS):
+            return True
+    return (
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_https_hop(hop_url: str, *, resolve_dns: bool = True) -> str:
+    """Validate artifact download URL & redirect hop against SSRF and host-allowlist policy."""
+    p = urlparse(hop_url)
+    if p.scheme != "https" or not p.hostname or p.username or p.password:
+        raise ValueError(f"artifact url must be HTTPS without userinfo: {hop_url!r}")
+    if p.port not in (None, 443):
+        raise ValueError(f"artifact url uses forbidden port {p.port}: {hop_url!r}")
+
+    host = p.hostname.lower().rstrip(".")
+    if not host:
+        raise ValueError(f"artifact url has empty hostname: {hop_url!r}")
+
+    # Direct IP literal check (rejects RFC1918, loopback, link-local, metadata, NAT64, etc.)
+    try:
+        literal_ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if _is_forbidden_ip(literal_ip):
+            raise ValueError(f"artifact url points to forbidden IP address: {hop_url!r}")
+        raise ValueError(
+            f"artifact url host {host!r} is not in allowed GitHub Releases hosts: {sorted(ALLOWED_ARTIFACT_HOSTS)}"
+        )
+
+    if (
+        host in ("localhost", "metadata.google.internal", "metadata")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        raise ValueError(f"artifact url points to forbidden local/metadata host: {hop_url!r}")
+
+    if host not in ALLOWED_ARTIFACT_HOSTS:
+        raise ValueError(
+            f"artifact url host {host!r} is not in allowed GitHub Releases hosts: {sorted(ALLOWED_ARTIFACT_HOSTS)}"
+        )
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, p.port or 443, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"failed to resolve artifact host {host!r}: {exc}") from exc
+        if not infos:
+            raise ValueError(f"artifact host {host!r} resolved to no IP addresses")
+        for _family, _socktype, _proto, _canonname, sockaddr in infos:
+            ip_str = str(sockaddr[0]).split("%", 1)[0]
+            resolved_ip = ipaddress.ip_address(ip_str)
+            if _is_forbidden_ip(resolved_ip):
+                raise ValueError(
+                    f"artifact host {host!r} resolved to forbidden IP {ip_str}: {hop_url!r}"
+                )
+
+    return hop_url
 
 
 def ensure_verified_artifact(
@@ -183,8 +283,6 @@ def ensure_verified_artifact(
     max_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
 ) -> Path:
     """Download a `.safetensors` artifact into `cache_dir` and fail-closed on SHA-256 mismatch."""
-    from urllib.parse import urlparse
-
     expected = expected_sha256.strip().lower()
     if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
         raise ValueError(f"invalid expected_sha256: {expected_sha256!r}")
@@ -204,17 +302,6 @@ def ensure_verified_artifact(
         if actual == expected:
             return target
         target.unlink()
-
-    from urllib.parse import urljoin
-
-    def _validate_https_hop(hop_url: str) -> str:
-        p = urlparse(hop_url)
-        if p.scheme != "https" or not p.hostname or p.username or p.password:
-            raise ValueError(f"artifact url must be HTTPS without userinfo: {hop_url!r}")
-        host = p.hostname.lower().rstrip(".")
-        if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
-            raise ValueError(f"artifact url points to forbidden local host: {hop_url!r}")
-        return hop_url
 
     current_url = _validate_https_hop(url)
 
@@ -1185,7 +1272,7 @@ def load_hf_causal_lm(
 
     cfg = None
     try:
-        cfg = AutoConfig.from_pretrained(repo)
+        cfg = AutoConfig.from_pretrained(repo, trust_remote_code=False)
     except Exception:
         cfg = None
 
@@ -1198,11 +1285,15 @@ def load_hf_causal_lm(
     else:
         dt_val = default_dtype(dev)
 
-    tok = AutoTokenizer.from_pretrained(repo)
+    tok = AutoTokenizer.from_pretrained(repo, trust_remote_code=False)
     if tok.pad_token_id is None and tok.eos_token is not None:
         tok.pad_token = tok.eos_token
 
-    load_kwargs: dict[str, Any] = {"low_cpu_mem_usage": True}
+    load_kwargs: dict[str, Any] = {
+        "low_cpu_mem_usage": True,
+        "use_safetensors": True,
+        "trust_remote_code": False,
+    }
     if has_quant and dev.type == "cuda":
         load_kwargs["device_map"] = {"": dev.index} if dev.index is not None else "auto"
 

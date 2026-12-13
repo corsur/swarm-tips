@@ -21,6 +21,7 @@ use crate::comms::{
     CommsError, CommsService, CreateRoomRequest, InitLatentUploadRequest, SendLatentMessageRequest,
     SendRoomTextRequest, SetLatentCapabilitiesRequest,
 };
+pub use crate::comms::{LATENT_IP_CLUSTER_WINDOW_SECS, MAX_INIT_UPLOADS_PER_IP_CLUSTER};
 use crate::comms_playground::{
     PlaygroundCompleteRequest, PlaygroundError, PlaygroundHeartbeatRequest,
     PlaygroundSubmitRequest, PLAYGROUND_MAX_INPUT_BYTES, PLAYGROUND_MAX_RAW_COMPLETE_BYTES,
@@ -37,8 +38,12 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use futures_util::{Future, SinkExt, Stream, StreamExt};
-use serde::Deserialize;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -48,6 +53,8 @@ use std::time::{Duration, Instant};
 use swarm_comms::{BlobError, BlobStream, HubFrame, RoomMember, MAX_TEXT_BYTES};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+type HmacSha256 = Hmac<Sha256>;
+
 /// Hard cap on simultaneous `/v1/comms/ws` WebSocket connections held across
 /// the lifetime of each socket so `/v1/comms/ws` can never starve HTTP APIs on
 /// a single Cloud Run pod (P0 #7). Excess callers get `429 Too Many Requests`.
@@ -55,7 +62,13 @@ pub const MAX_COMMS_WS_CONNECTIONS: usize = 60;
 
 /// Single-use WebSocket ticket validity window (`POST /v1/comms/ws-ticket`).
 pub const WS_TICKET_TTL_SECS: u64 = 30;
-const MAX_WS_TICKETS: usize = 2_048;
+/// Sliding-window per-wallet issuance cap on `POST /v1/comms/ws-ticket` (MED-14).
+pub const WS_TICKET_ISSUANCE_WINDOW_SECS: u64 = 60;
+pub const MAX_WS_TICKETS_PER_WALLET_PER_MIN: usize = 20;
+const WS_TICKET_PREFIX: &str = "wst1";
+const WS_TICKET_REPLAYS_COLLECTION: &str = "ws_ticket_replays";
+const MAX_WS_TICKET_BUCKETS: usize = 2_048;
+const MAX_LOCAL_WS_TICKET_REPLAYS: usize = 4_096;
 
 /// Hard wall-clock timeout for streaming a `<= 4 MiB` latent blob download so
 /// slow-loris readers cannot hold `MAX_CONCURRENT_BLOB_DOWNLOADS = 8` permits (P0 #10).
@@ -67,18 +80,16 @@ pub const MAX_LONG_POLL_WAIT_MS: u64 = 20_000;
 /// WebSocket close code sent when a slow consumer overflows `PEER_CHANNEL_CAPACITY = 64` (P0 #7).
 pub const WS_CLOSE_SLOW_CONSUMER: u16 = 4008;
 
-/// Sliding-window IP-cluster guard on `POST /v1/comms/latent/init-upload` so
-/// rotating `$0` `WalletVerified` keypairs behind one `/24` IPv4 or `/48` IPv6
-/// prefix cannot burn the `25 GiB/day` global egress breaker or starve `combined-api`.
-/// `Reputable` wallets bypass this cluster limit to avoid throttling shared lab/university NATs.
-pub const LATENT_IP_CLUSTER_WINDOW_SECS: u64 = 600;
-pub const MAX_INIT_UPLOADS_PER_IP_CLUSTER: usize = 20;
-const MAX_LATENT_IP_BUCKETS: usize = 4_096;
-
 /// Strict sliding-window IP-cluster limit on public `POST /v1/comms/latent/playground`.
 pub const PLAYGROUND_IP_CLUSTER_WINDOW_SECS: u64 = 600;
 pub const MAX_PLAYGROUND_SUBMITS_PER_IP_CLUSTER: usize = 12;
 const MAX_PLAYGROUND_IP_BUCKETS: usize = 4_096;
+
+/// Hard concurrency cap and sliding-window IP-cluster limit on public
+/// `GET /v1/comms/latent/playground/{job_id}` long-poll requests (HIGH-20).
+pub const MAX_PLAYGROUND_CONCURRENT_POLLS: usize = 64;
+pub const PLAYGROUND_POLL_IP_WINDOW_SECS: u64 = 60;
+pub const MAX_PLAYGROUND_POLLS_PER_IP_CLUSTER: usize = 30;
 
 const PLAYGROUND_CORS_HEADERS: [(&str, &str); 5] = [
     ("Access-Control-Allow-Origin", "*"),
@@ -91,9 +102,36 @@ const PLAYGROUND_CORS_HEADERS: [(&str, &str); 5] = [
     ("Access-Control-Expose-Headers", "retry-after, x-request-id"),
 ];
 
-struct WsTicketEntry {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WsTicketPayload {
+    w: String,
+    exp: i64,
+    jti: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WsTicketReplayDoc {
+    jti: String,
     wallet: String,
-    expires_at: Instant,
+    used_at: firestore::FirestoreTimestamp,
+    expires_at: firestore::FirestoreTimestamp,
+}
+
+fn derive_ws_ticket_key(jwt_secret: Option<&str>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"swarm-comms-ws-ticket-v1:");
+    match jwt_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) => hasher.update(secret.as_bytes()),
+        None => {
+            // Ephemeral process-local random secret when JWT_SECRET is unset (local dev/tests).
+            hasher.update(uuid::Uuid::new_v4().as_bytes());
+            hasher.update(uuid::Uuid::new_v4().as_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
 }
 
 fn ip_cluster_key(ip: IpAddr) -> String {
@@ -114,11 +152,14 @@ fn ip_cluster_key(ip: IpAddr) -> String {
     }
 }
 
-fn extract_ip_cluster(headers: &HeaderMap) -> Option<String> {
+fn extract_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
     api_transport::current_caller()
         .map(|c| c.peer.ip())
         .or_else(|| crate::rate_limit::extract_gcp_lb_client_ip(headers))
-        .map(ip_cluster_key)
+}
+
+fn extract_ip_cluster(headers: &HeaderMap) -> Option<String> {
+    extract_client_ip(headers).map(ip_cluster_key)
 }
 
 pub struct CommsHttpState {
@@ -127,11 +168,16 @@ pub struct CommsHttpState {
     pub mcp_session_binding: Arc<McpSessionBinding>,
     pub jwt_secret: Option<String>,
     pub ws_sem: Arc<Semaphore>,
-    ws_tickets: Mutex<HashMap<String, WsTicketEntry>>,
-    latent_ip_uploads: Mutex<HashMap<String, VecDeque<Instant>>>,
-    max_init_uploads_per_ip_cluster: usize,
+    ws_ticket_key: [u8; 32],
+    ws_ticket_issuance: Mutex<HashMap<String, VecDeque<Instant>>>,
+    max_ws_tickets_per_wallet_per_min: usize,
+    /// In-memory single-use JTI replay guard used when Firestore is unavailable (tests/local dev).
+    ws_ticket_replays: Mutex<HashMap<String, i64>>,
     playground_ip_submits: Mutex<HashMap<String, VecDeque<Instant>>>,
     max_playground_submits_per_ip_cluster: usize,
+    playground_poll_sem: Arc<Semaphore>,
+    playground_ip_polls: Mutex<HashMap<String, VecDeque<Instant>>>,
+    max_playground_polls_per_ip_cluster: usize,
 }
 
 impl CommsHttpState {
@@ -157,74 +203,44 @@ impl CommsHttpState {
         jwt_secret: Option<String>,
         max_ws_connections: usize,
     ) -> Self {
+        let ws_ticket_key = derive_ws_ticket_key(jwt_secret.as_deref());
         Self {
             comms,
             inbox_session_binding,
             mcp_session_binding,
             jwt_secret,
             ws_sem: Arc::new(Semaphore::new(max_ws_connections.max(1))),
-            ws_tickets: Mutex::new(HashMap::new()),
-            latent_ip_uploads: Mutex::new(HashMap::new()),
-            max_init_uploads_per_ip_cluster: MAX_INIT_UPLOADS_PER_IP_CLUSTER,
+            ws_ticket_key,
+            ws_ticket_issuance: Mutex::new(HashMap::new()),
+            max_ws_tickets_per_wallet_per_min: MAX_WS_TICKETS_PER_WALLET_PER_MIN,
+            ws_ticket_replays: Mutex::new(HashMap::new()),
             playground_ip_submits: Mutex::new(HashMap::new()),
             max_playground_submits_per_ip_cluster: MAX_PLAYGROUND_SUBMITS_PER_IP_CLUSTER,
+            playground_poll_sem: Arc::new(Semaphore::new(MAX_PLAYGROUND_CONCURRENT_POLLS)),
+            playground_ip_polls: Mutex::new(HashMap::new()),
+            max_playground_polls_per_ip_cluster: MAX_PLAYGROUND_POLLS_PER_IP_CLUSTER,
         }
     }
 
     #[cfg(test)]
-    pub fn with_latent_ip_limit(mut self, max_uploads_per_cluster: usize) -> Self {
-        self.max_init_uploads_per_ip_cluster = max_uploads_per_cluster.max(1);
+    pub fn with_playground_poll_limits(
+        mut self,
+        max_concurrent_polls: usize,
+        max_polls_per_ip_cluster: usize,
+    ) -> Self {
+        self.playground_poll_sem = Arc::new(Semaphore::new(max_concurrent_polls.max(1)));
+        self.max_playground_polls_per_ip_cluster = max_polls_per_ip_cluster.max(1);
         self
     }
 
+    #[cfg(test)]
     fn check_latent_upload_ip_cluster(
         &self,
         headers: &HeaderMap,
         tier: inbox::SenderTier,
     ) -> Result<(), CommsError> {
-        if tier == inbox::SenderTier::Reputable {
-            return Ok(());
-        }
-        let Some(cluster) = extract_ip_cluster(headers) else {
-            return Ok(());
-        };
-        let now = Instant::now();
-        let cutoff = now
-            .checked_sub(Duration::from_secs(LATENT_IP_CLUSTER_WINDOW_SECS))
-            .unwrap_or(now);
-        let mut buckets = self
-            .latent_ip_uploads
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if buckets.len() >= MAX_LATENT_IP_BUCKETS && !buckets.contains_key(&cluster) {
-            buckets.retain(|_, q| {
-                while q.front().is_some_and(|t| *t < cutoff) {
-                    q.pop_front();
-                }
-                !q.is_empty()
-            });
-            if buckets.len() >= MAX_LATENT_IP_BUCKETS {
-                if let Some(oldest_key) = buckets
-                    .iter()
-                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(cutoff))
-                    .map(|(k, _)| k.clone())
-                {
-                    buckets.remove(&oldest_key);
-                }
-            }
-        }
-        let q = buckets.entry(cluster.clone()).or_default();
-        while q.front().is_some_and(|t| *t < cutoff) {
-            q.pop_front();
-        }
-        if q.len() >= self.max_init_uploads_per_ip_cluster {
-            return Err(CommsError::QuotaExceeded(format!(
-                "IP cluster `{cluster}` exceeded {} latent init-uploads per {}s (upgrade to Reputable tier to lift cluster throttling)",
-                self.max_init_uploads_per_ip_cluster, LATENT_IP_CLUSTER_WINDOW_SECS
-            )));
-        }
-        q.push_back(now);
-        Ok(())
+        self.comms
+            .check_latent_upload_ip_cluster(extract_client_ip(headers), tier)
     }
 
     fn check_playground_submit_ip_cluster(
@@ -286,50 +302,263 @@ impl CommsHttpState {
         Ok(())
     }
 
-    fn issue_ws_ticket(&self, wallet: String) -> String {
+    fn check_playground_poll_ip_cluster(&self, headers: &HeaderMap) -> Result<(), PlaygroundError> {
+        let cluster = extract_ip_cluster(headers).unwrap_or_else(|| "ip:unknown".to_string());
         let now = Instant::now();
-        let ticket = format!(
-            "wst_{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let mut map = self.ws_tickets.lock().unwrap_or_else(|p| p.into_inner());
-        map.retain(|_, v| v.expires_at > now);
-        if map.len() >= MAX_WS_TICKETS {
-            if let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
+        let window = Duration::from_secs(PLAYGROUND_POLL_IP_WINDOW_SECS);
+        let cutoff = now.checked_sub(window).unwrap_or(now);
+        let mut buckets = self
+            .playground_ip_polls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if buckets.len() >= MAX_PLAYGROUND_IP_BUCKETS && !buckets.contains_key(&cluster) {
+            buckets.retain(|_, q| {
+                while q.front().is_some_and(|t| *t < cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if buckets.len() >= MAX_PLAYGROUND_IP_BUCKETS {
+                if let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(cutoff))
+                    .map(|(k, _)| k.clone())
+                {
+                    buckets.remove(&oldest_key);
+                }
             }
         }
-        map.insert(
-            ticket.clone(),
-            WsTicketEntry {
-                wallet,
-                expires_at: now
-                    .checked_add(Duration::from_secs(WS_TICKET_TTL_SECS))
-                    .unwrap_or(now),
-            },
-        );
-        ticket
+        let q = buckets.entry(cluster.clone()).or_default();
+        while q.front().is_some_and(|t| *t < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= self.max_playground_polls_per_ip_cluster {
+            let retry_after_secs = q
+                .front()
+                .map(|oldest| {
+                    let elapsed = now.saturating_duration_since(*oldest);
+                    let remaining = window.saturating_sub(elapsed);
+                    let secs = remaining.as_secs();
+                    if remaining.subsec_nanos() > 0 {
+                        secs.saturating_add(1).max(1)
+                    } else {
+                        secs.max(1)
+                    }
+                })
+                .unwrap_or(10);
+            return Err(PlaygroundError::RateLimited {
+                retry_after_secs,
+                message: format!(
+                    "IP cluster `{cluster}` exceeded {} Live Neuralese Playground poll requests per {}s",
+                    self.max_playground_polls_per_ip_cluster, PLAYGROUND_POLL_IP_WINDOW_SECS
+                ),
+            });
+        }
+        q.push_back(now);
+        Ok(())
     }
 
-    fn consume_ws_ticket(&self, ticket: &str) -> Result<String, CommsError> {
+    /// Mint a stateless HMAC-SHA256 WebSocket ticket (`wst1.<b64url>.<hmac_hex>`)
+    /// verifiable across all Cloud Run replicas sharing `jwt-secret`, bounded by
+    /// a per-wallet sliding-window issuance cap (MED-14).
+    fn issue_ws_ticket(&self, wallet: &str) -> Result<String, CommsError> {
+        let bucket_key = inbox::canonical_identity_key(wallet);
         let now = Instant::now();
-        let mut map = self.ws_tickets.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = map.remove(ticket) else {
+        let window = Duration::from_secs(WS_TICKET_ISSUANCE_WINDOW_SECS);
+        let cutoff = now.checked_sub(window).unwrap_or(now);
+        {
+            let mut buckets = self
+                .ws_ticket_issuance
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if buckets.len() >= MAX_WS_TICKET_BUCKETS && !buckets.contains_key(&bucket_key) {
+                buckets.retain(|_, q| {
+                    while q.front().is_some_and(|t| *t < cutoff) {
+                        q.pop_front();
+                    }
+                    !q.is_empty()
+                });
+                if buckets.len() >= MAX_WS_TICKET_BUCKETS {
+                    if let Some(oldest_key) = buckets
+                        .iter()
+                        .min_by_key(|(_, q)| q.back().copied().unwrap_or(cutoff))
+                        .map(|(k, _)| k.clone())
+                    {
+                        buckets.remove(&oldest_key);
+                    }
+                }
+            }
+            let q = buckets.entry(bucket_key).or_default();
+            while q.front().is_some_and(|t| *t < cutoff) {
+                q.pop_front();
+            }
+            if q.len() >= self.max_ws_tickets_per_wallet_per_min {
+                return Err(CommsError::QuotaExceeded(format!(
+                    "ws-ticket issuance rate limit exceeded ({} tickets / {}s)",
+                    self.max_ws_tickets_per_wallet_per_min, WS_TICKET_ISSUANCE_WINDOW_SECS
+                )));
+            }
+            q.push_back(now);
+        }
+
+        let now_secs = chrono::Utc::now().timestamp();
+        let exp = now_secs.saturating_add(WS_TICKET_TTL_SECS as i64);
+        let jti = uuid::Uuid::new_v4().simple().to_string();
+        let payload = WsTicketPayload {
+            w: wallet.to_string(),
+            exp,
+            jti,
+        };
+        let payload_json = serde_json::to_vec(&payload)
+            .map_err(|e| CommsError::Internal(anyhow::anyhow!("serialize ws ticket: {e}")))?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+        let signing_input = format!("{WS_TICKET_PREFIX}.{payload_b64}");
+        let mut mac = HmacSha256::new_from_slice(&self.ws_ticket_key)
+            .expect("HMAC-SHA256 accepts 32-byte key");
+        mac.update(signing_input.as_bytes());
+        let sig_hex = hex::encode(mac.finalize().into_bytes());
+        Ok(format!("{signing_input}.{sig_hex}"))
+    }
+
+    /// Verify a stateless HMAC-SHA256 WebSocket ticket and atomically burn its
+    /// `jti` (Firestore transaction across all replicas in production; bounded
+    /// local map in tests/local dev) so every ticket is strictly single-use (MED-14).
+    async fn consume_ws_ticket(&self, ticket: &str) -> Result<String, CommsError> {
+        let mut parts = ticket.split('.');
+        let prefix = parts.next().unwrap_or("");
+        let payload_b64 = parts.next().unwrap_or("");
+        let sig_hex = parts.next().unwrap_or("");
+        if prefix != WS_TICKET_PREFIX
+            || payload_b64.is_empty()
+            || sig_hex.len() != 64
+            || parts.next().is_some()
+        {
             return Err(CommsError::Unauthorized(
                 "invalid, expired, or already-used ws ticket (mint a fresh one via POST /v1/comms/ws-ticket)".into(),
             ));
+        }
+        let Ok(sig_bytes) = hex::decode(sig_hex) else {
+            return Err(CommsError::Unauthorized(
+                "invalid ws ticket signature (mint a fresh one via POST /v1/comms/ws-ticket)"
+                    .into(),
+            ));
         };
-        if entry.expires_at <= now {
+        let signing_input = format!("{WS_TICKET_PREFIX}.{payload_b64}");
+        let mut mac = HmacSha256::new_from_slice(&self.ws_ticket_key)
+            .expect("HMAC-SHA256 accepts 32-byte key");
+        mac.update(signing_input.as_bytes());
+        if mac.verify_slice(&sig_bytes).is_err() {
+            return Err(CommsError::Unauthorized(
+                "invalid ws ticket signature (mint a fresh one via POST /v1/comms/ws-ticket)"
+                    .into(),
+            ));
+        }
+        let Ok(payload_bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
+            return Err(CommsError::Unauthorized(
+                "invalid ws ticket payload (mint a fresh one via POST /v1/comms/ws-ticket)".into(),
+            ));
+        };
+        let Ok(payload) = serde_json::from_slice::<WsTicketPayload>(&payload_bytes) else {
+            return Err(CommsError::Unauthorized(
+                "malformed ws ticket payload (mint a fresh one via POST /v1/comms/ws-ticket)"
+                    .into(),
+            ));
+        };
+        let now_secs = chrono::Utc::now().timestamp();
+        if payload.exp <= now_secs {
             return Err(CommsError::Unauthorized(
                 "ws ticket expired (30s single-use TTL)".into(),
             ));
         }
-        Ok(entry.wallet)
+        let max_allowed_exp = now_secs
+            .saturating_add(WS_TICKET_TTL_SECS as i64)
+            .saturating_add(5);
+        if payload.exp > max_allowed_exp
+            || payload.w.trim().is_empty()
+            || payload.jti.is_empty()
+            || payload.jti.len() > 64
+            || !payload.jti.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(CommsError::Unauthorized("invalid ws ticket claims".into()));
+        }
+
+        if let Some(db) = self.comms.db() {
+            let jti = payload.jti.clone();
+            let wallet_owned = payload.w.clone();
+            let used_at = chrono::Utc::now();
+            let expires_at =
+                chrono::DateTime::from_timestamp(payload.exp.saturating_add(60), 0)
+                    .unwrap_or(used_at);
+            let claimed = db
+                .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                    move |tx_db, tx| {
+                        let jti = jti.clone();
+                        let wallet_owned = wallet_owned.clone();
+                        Box::pin(async move {
+                            let existing: Option<WsTicketReplayDoc> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(WS_TICKET_REPLAYS_COLLECTION)
+                                .obj()
+                                .one(&jti)
+                                .await
+                                .map_err(backoff::Error::Permanent)?;
+                            if existing.is_some() {
+                                return Ok(false);
+                            }
+                            let doc = WsTicketReplayDoc {
+                                jti: jti.clone(),
+                                wallet: wallet_owned,
+                                used_at: firestore::FirestoreTimestamp(used_at),
+                                expires_at: firestore::FirestoreTimestamp(expires_at),
+                            };
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(WS_TICKET_REPLAYS_COLLECTION)
+                                .document_id(&jti)
+                                .object(&doc)
+                                .add_to_transaction(tx)
+                                .map_err(backoff::Error::Permanent)?;
+                            Ok(true)
+                        })
+                    },
+                    firestore::FirestoreTransactionOptions::new()
+                        .with_max_elapsed_time(chrono::Duration::seconds(5)),
+                )
+                .await
+                .map_err(|e| {
+                    CommsError::Internal(anyhow::anyhow!("ws ticket replay check failed: {e}"))
+                })?;
+            if !claimed {
+                return Err(CommsError::Unauthorized(
+                    "ws ticket already used (mint a fresh one via POST /v1/comms/ws-ticket)".into(),
+                ));
+            }
+            return Ok(payload.w);
+        }
+
+        let mut replays = self
+            .ws_ticket_replays
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        replays.retain(|_, exp| *exp > now_secs);
+        if replays.contains_key(&payload.jti) {
+            return Err(CommsError::Unauthorized(
+                "ws ticket already used (mint a fresh one via POST /v1/comms/ws-ticket)".into(),
+            ));
+        }
+        if replays.len() >= MAX_LOCAL_WS_TICKET_REPLAYS {
+            if let Some(oldest_key) = replays
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                replays.remove(&oldest_key);
+            }
+        }
+        replays.insert(payload.jti, payload.exp);
+        Ok(payload.w)
     }
 }
 
@@ -625,10 +854,12 @@ async fn init_latent_upload_handler(
         Err(e) => return comms_err_response(e),
     };
     let tier = state.comms.inbox().resolve_sender_tier(&me, true).await;
-    if let Err(e) = state.check_latent_upload_ip_cluster(&headers, tier) {
-        return comms_err_response(e);
-    }
-    match state.comms.init_latent_upload(&me, tier, req).await {
+    let client_ip = extract_client_ip(&headers);
+    match state
+        .comms
+        .init_latent_upload_with_ip(&me, tier, client_ip, req)
+        .await
+    {
         Ok(receipt) => (StatusCode::OK, Json(receipt)).into_response(),
         Err(e) => comms_err_response(e),
     }
@@ -1009,7 +1240,7 @@ fn playground_err_response(err: PlaygroundError) -> Response {
         PlaygroundError::Forbidden(_) => (
             StatusCode::FORBIDDEN,
             false,
-            Some("Live GPU Peer endpoints require an allowlisted wallet or Reputable standing, and only the claiming peer may complete a job."),
+            Some("Live GPU Peer endpoints require an explicitly allowlisted worker wallet, and only the claiming peer may complete a job."),
             None,
         ),
         PlaygroundError::NotFound(_) => (StatusCode::NOT_FOUND, false, None, None),
@@ -1024,7 +1255,7 @@ fn playground_err_response(err: PlaygroundError) -> Response {
         } => (
             StatusCode::TOO_MANY_REQUESTS,
             true,
-            Some("Respect Retry-After and retry once the 10-minute sliding window resets."),
+            Some("Respect Retry-After and retry once the rate-limit window resets."),
             Some(*retry_after_secs),
         ),
         PlaygroundError::WorkerOffline(_) => (
@@ -1077,7 +1308,7 @@ async fn require_authorized_playground_worker(
         .await
     {
         return Err(PlaygroundError::Forbidden(
-            "wallet is not authorized as a Live GPU Peer (configure NEURALESE_PLAYGROUND_WORKERS or reach Reputable tier)"
+            "wallet is not authorized as a Live GPU Peer (configure NEURALESE_PLAYGROUND_WORKERS or PLAYGROUND_ORG_WORKERS)"
                 .into(),
         ));
     }
@@ -1156,9 +1387,24 @@ async fn submit_playground_job_handler(
 
 async fn get_playground_job_handler(
     State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
     Path(job_id): Path<String>,
     Query(q): Query<PlaygroundWaitQuery>,
 ) -> Response {
+    if let Err(err) = state.check_playground_poll_ip_cluster(&headers) {
+        return playground_err_response(err);
+    }
+    let _poll_permit = match Arc::clone(&state.playground_poll_sem).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return playground_err_response(PlaygroundError::RateLimited {
+                retry_after_secs: 5,
+                message: format!(
+                    "Live Neuralese Playground poll capacity ({MAX_PLAYGROUND_CONCURRENT_POLLS}) reached; retry shortly"
+                ),
+            });
+        }
+    };
     let wait_ms = q.wait_ms.unwrap_or(0).min(PLAYGROUND_MAX_WAIT_MS);
     match state.comms.playground().get_job(&job_id, wait_ms).await {
         Ok(view) => {
@@ -1271,7 +1517,10 @@ async fn issue_ws_ticket_handler(
         Ok(w) => w,
         Err(e) => return comms_err_response(e),
     };
-    let ticket = state.issue_ws_ticket(me);
+    let ticket = match state.issue_ws_ticket(&me) {
+        Ok(t) => t,
+        Err(e) => return comms_err_response(e),
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -1320,7 +1569,7 @@ async fn ws_upgrade_handler(
     }
 
     let me = if let Some(ticket) = q.ticket.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        match state.consume_ws_ticket(ticket) {
+        match state.consume_ws_ticket(ticket).await {
             Ok(w) => w,
             Err(e) => return comms_err_response(e),
         }
@@ -1487,7 +1736,6 @@ async fn handle_comms_ws(
 mod tests {
     use super::*;
     use crate::inbox::Inbox;
-    use sha2::{Digest, Sha256};
     use swarm_comms::{
         build_safetensors_bytes, GcsLatentBlobStorage, LatentCodecSpec, LatentTransport,
         RealtimeHub,
@@ -1498,10 +1746,7 @@ mod tests {
     const TEST_JWT_SECRET: &str = "test-comms-jwt-secret-0123456789abcdef";
 
     fn mint_user_jwt(wallet_native: &str) -> String {
-        use base64::Engine as _;
-        use hmac::{Hmac, Mac};
-        let header_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
         let exp = chrono::Utc::now().timestamp().saturating_add(3600);
         let payload = serde_json::json!({
             "wallet": wallet_native,
@@ -1509,13 +1754,11 @@ mod tests {
             "typ": "user",
             "aud": ["mcp"],
         });
-        let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&payload).unwrap());
+        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
         let signing_input = format!("{header_b64}.{payload_b64}");
-        let mut mac = Hmac::<Sha256>::new_from_slice(TEST_JWT_SECRET.as_bytes()).unwrap();
+        let mut mac = HmacSha256::new_from_slice(TEST_JWT_SECRET.as_bytes()).unwrap();
         mac.update(signing_input.as_bytes());
-        let sig_b64 =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
         format!("{signing_input}.{sig_b64}")
     }
 
@@ -1933,16 +2176,15 @@ mod tests {
         ));
         let inbox = Arc::new(Inbox::new_for_test());
         let hub = Arc::new(RealtimeHub::new());
-        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
-        let state = Arc::new(
-            CommsHttpState::new(
-                comms.clone(),
-                Arc::new(McpSessionBinding::new_in_memory_for_test()),
-                Arc::new(McpSessionBinding::new_in_memory_for_test()),
-                Some(TEST_JWT_SECRET.to_string()),
-            )
-            .with_latent_ip_limit(2),
+        let comms = Arc::new(
+            CommsService::new_for_test(inbox, hub, storage).with_latent_ip_limits(2, 3, false),
         );
+        let state = Arc::new(CommsHttpState::new(
+            comms.clone(),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
 
         let coord_pk = solana_sdk::pubkey::Pubkey::new_from_array([50; 32]).to_string();
         let coord_caip = crate::inbox::mailbox_address(&coord_pk).unwrap();
@@ -1986,14 +2228,15 @@ mod tests {
         let mut third_retry_after = None;
         let mut third_body = serde_json::Value::Null;
         for idx in 0..3u8 {
-            let w_pk = solana_sdk::pubkey::Pubkey::new_from_array([51 + idx; 32]).to_string();
+            let w_pk = solana_sdk::pubkey::Pubkey::new_from_array([51u8.saturating_add(idx); 32])
+                .to_string();
             let jwt = mint_user_jwt(&w_pk);
             let resp = http
                 .post(format!("{base}/v1/comms/latent/init-upload"))
                 .bearer_auth(&jwt)
                 .header(
                     "x-forwarded-for",
-                    format!("203.0.113.{}, 35.191.0.1", 10 + idx),
+                    format!("203.0.113.{}, 35.191.0.1", 10u8.saturating_add(idx)),
                 )
                 .json(&serde_json::json!({
                     "to_wallet": coord_pk,
@@ -2027,7 +2270,9 @@ mod tests {
             .as_str()
             .is_some_and(|s| !s.is_empty()));
 
-        // Reputable wallets behind the same saturated /24 bypass cluster throttling.
+        // HIGH-10 / HIGH-23: Reputable wallets receive a higher per-IP ceiling (3 in test,
+        // 200 in prod) than non-Reputable wallets (2 in test, 20 in prod), but CANNOT bypass
+        // the ceiling unconditionally.
         let mut rep_headers = HeaderMap::new();
         rep_headers.insert(
             "x-forwarded-for",
@@ -2036,6 +2281,16 @@ mod tests {
         assert!(state_for_unit
             .check_latent_upload_ip_cluster(&rep_headers, crate::inbox::SenderTier::Reputable)
             .is_ok());
+        assert!(
+            matches!(
+                state_for_unit.check_latent_upload_ip_cluster(
+                    &rep_headers,
+                    crate::inbox::SenderTier::Reputable
+                ),
+                Err(CommsError::QuotaExceeded(_))
+            ),
+            "Reputable tier must still hit the non-bypassable IP-cluster ceiling"
+        );
     }
 
     #[tokio::test]
@@ -2074,7 +2329,36 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Alice creates two rooms (one stays active, one is closed); Bob creates a room with Carol.
+        // HIGH-22: Non-owner room listing requires explicit peer consent (allowed_peers or
+        // accepted RFQ). Bob consents to Alice; Carol consents ONLY to Bob (not Alice).
+        let consent_codec = LatentCodecSpec {
+            codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+            translator_sha256: None,
+            anchor_family: "smollm2".into(),
+            procrustes_basis_sha256: None,
+            kv_shape: vec![2, 2, 2, 4, 8],
+            dtypes: vec!["bf16".into()],
+            rope_mode: "post_rope_aligned".into(),
+        };
+        for (jwt, allowed_owner) in [(&bob_jwt, &alice_pk), (&carol_jwt, &bob_pk)] {
+            let cap_resp = http
+                .post(format!("{base}/v1/comms/latent/capabilities"))
+                .bearer_auth(jwt)
+                .json(&serde_json::json!({
+                    "enabled": true,
+                    "accept_policy": "room_members_only",
+                    "codecs": [consent_codec],
+                    "transports": ["gcs_ephemeral"],
+                    "allowed_peers": [allowed_owner]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cap_resp.status(), StatusCode::OK);
+        }
+
+        // Alice creates two rooms with consenting Bob (one stays active, one is closed),
+        // plus one unconsented room naming Carol; Bob creates a room with consenting Carol.
         let r1: serde_json::Value = http
             .post(format!("{base}/v1/comms/rooms"))
             .bearer_auth(&alice_jwt)
@@ -2128,7 +2412,22 @@ mod tests {
             .unwrap();
         let r3_id = r3["room_id"].as_str().unwrap().to_string();
 
-        // Alice sees ONLY her active room (neither the closed room nor Bob+Carol's room).
+        let r4_unconsented: serde_json::Value = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&alice_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "alice-unconsented-carol",
+                "members": [{ "wallet": carol_pk, "role": "worker" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r4_id = r4_unconsented["room_id"].as_str().unwrap().to_string();
+
+        // Alice sees her active owned rooms (r1 and r4), neither closed r2 nor Bob+Carol's r3.
         let alice_list_resp = http
             .get(format!("{base}/v1/comms/rooms"))
             .bearer_auth(&alice_jwt)
@@ -2137,12 +2436,19 @@ mod tests {
             .unwrap();
         assert_eq!(alice_list_resp.status(), StatusCode::OK);
         let alice_list: serde_json::Value = alice_list_resp.json().await.unwrap();
-        assert_eq!(alice_list["count"].as_u64(), Some(1));
-        let alice_rooms = alice_list["rooms"].as_array().unwrap();
-        assert_eq!(alice_rooms.len(), 1);
-        assert_eq!(alice_rooms[0]["room_id"].as_str(), Some(r1_id.as_str()));
+        assert_eq!(alice_list["count"].as_u64(), Some(2));
+        let alice_ids: Vec<&str> = alice_list["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["room_id"].as_str())
+            .collect();
+        assert!(alice_ids.contains(&r1_id.as_str()));
+        assert!(alice_ids.contains(&r4_id.as_str()));
+        assert!(!alice_ids.contains(&r2_id.as_str()));
+        assert!(!alice_ids.contains(&r3_id.as_str()));
 
-        // Bob sees both active rooms he belongs to (r1 and r3), not closed r2.
+        // Bob sees both active consented rooms he belongs to (r1 and r3), not closed r2.
         let bob_list: serde_json::Value = http
             .get(format!("{base}/v1/comms/rooms"))
             .bearer_auth(&bob_jwt)
@@ -2163,7 +2469,7 @@ mod tests {
         assert!(bob_ids.contains(&r3_id.as_str()));
         assert!(!bob_ids.contains(&r2_id.as_str()));
 
-        // Carol sees ONLY r3 (hiding Alice+Bob's room r1).
+        // Carol sees ONLY consented r3 (hiding both Alice+Bob's r1 AND Alice's unconsented r4).
         let carol_list: serde_json::Value = http
             .get(format!("{base}/v1/comms/rooms"))
             .bearer_auth(&carol_jwt)
@@ -2186,8 +2492,10 @@ mod tests {
         let reputable_pk = solana_sdk::pubkey::Pubkey::new_from_array([82; 32]).to_string();
         let fresh_pk = solana_sdk::pubkey::Pubkey::new_from_array([83; 32]).to_string();
         let verified_only_pk = solana_sdk::pubkey::Pubkey::new_from_array([84; 32]).to_string();
+        let allowlisted2_pk = solana_sdk::pubkey::Pubkey::new_from_array([85; 32]).to_string();
 
         let allowlisted_caip = crate::inbox::mailbox_address(&allowlisted_pk).unwrap();
+        let allowlisted2_caip = crate::inbox::mailbox_address(&allowlisted2_pk).unwrap();
         let reputable_caip = crate::inbox::mailbox_address(&reputable_pk).unwrap();
         let verified_only_caip = crate::inbox::mailbox_address(&verified_only_pk).unwrap();
 
@@ -2215,7 +2523,7 @@ mod tests {
         let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
         let comms = Arc::new(
             CommsService::new_for_test(inbox, hub, storage)
-                .with_playground_workers([&allowlisted_pk]),
+                .with_playground_workers([&allowlisted_pk, &allowlisted2_pk]),
         );
         let state = Arc::new(CommsHttpState::new(
             comms,
@@ -2233,6 +2541,7 @@ mod tests {
         let http = reqwest::Client::new();
 
         let allowlisted_jwt = mint_user_jwt(&allowlisted_pk);
+        let allowlisted2_jwt = mint_user_jwt(&allowlisted2_pk);
         let reputable_jwt = mint_user_jwt(&reputable_pk);
         let fresh_jwt = mint_user_jwt(&fresh_pk);
         let verified_only_jwt = mint_user_jwt(&verified_only_pk);
@@ -2303,14 +2612,15 @@ mod tests {
         );
         assert_eq!(offline_json["retryable"].as_bool(), Some(true));
 
-        // 3. Unauthorized fresh & WalletVerified-only wallets get 403 on heartbeat/claim/complete.
+        // 3. Unauthorized fresh, WalletVerified-only, AND non-allowlisted Reputable wallets
+        // ALL get 403 on heartbeat/claim/complete (HIGH-10: explicit allowlist only).
         let hb_body = serde_json::json!({
             "gpu_name": "NVIDIA RTX 4090",
             "codecs": ["platos-key/universal-qwen2.5-3b-kv64-v2"],
             "sender_models": ["SmolLM2-1.7B-Instruct", "Qwen2.5-1.5B-Instruct"],
             "receiver_model": "Qwen2.5-3B-Instruct"
         });
-        for jwt in [&fresh_jwt, &verified_only_jwt] {
+        for jwt in [&fresh_jwt, &verified_only_jwt, &reputable_jwt] {
             let hb_forbid = http
                 .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
                 .bearer_auth(jwt)
@@ -2340,7 +2650,7 @@ mod tests {
             assert_eq!(complete_forbid.status(), StatusCode::FORBIDDEN);
         }
 
-        // 4. Both allowlisted worker AND Reputable worker can heartbeat -> live_workers == 2.
+        // 4. Both explicitly allowlisted workers can heartbeat -> live_workers == 2.
         let hb1_resp = http
             .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
             .bearer_auth(&allowlisted_jwt)
@@ -2355,7 +2665,7 @@ mod tests {
 
         let hb2_resp = http
             .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
-            .bearer_auth(&reputable_jwt)
+            .bearer_auth(&allowlisted2_jwt)
             .json(&serde_json::json!({
                 "gpu_name": "NVIDIA H100 80GB",
                 "codecs": ["platos-key/universal-qwen2.5-3b-kv64-v2"],
@@ -2421,7 +2731,7 @@ mod tests {
             Some(2)
         );
 
-        // 6. Allowlisted worker claims oldest job (route) -> running.
+        // 6. Allowlisted worker #1 claims oldest job (route) -> running.
         let claim1: serde_json::Value = http
             .post(format!("{base}/v1/comms/latent/playground/claim"))
             .bearer_auth(&allowlisted_jwt)
@@ -2445,12 +2755,12 @@ mod tests {
             Some("Which candidate is formal mathematics?")
         );
 
-        // 7. Wrong worker (Reputable worker who did NOT claim route_job_id) gets 403!
+        // 7. Wrong worker (allowlisted worker #2 who did NOT claim route_job_id) gets 403!
         let wrong_complete = http
             .post(format!(
                 "{base}/v1/comms/latent/playground/{route_job_id}/complete"
             ))
-            .bearer_auth(&reputable_jwt)
+            .bearer_auth(&allowlisted2_jwt)
             .json(&serde_json::json!({
                 "status": "completed",
                 "result": { "winner_index": 0 }
@@ -2508,10 +2818,10 @@ mod tests {
             Some(allowlisted_caip.as_str())
         );
 
-        // 9. Reputable worker claims the second job (verbalize) and completes it.
+        // 9. Allowlisted worker #2 claims the second job (verbalize) and completes it.
         let claim2: serde_json::Value = http
             .post(format!("{base}/v1/comms/latent/playground/claim"))
-            .bearer_auth(&reputable_jwt)
+            .bearer_auth(&allowlisted2_jwt)
             .send()
             .await
             .unwrap()
@@ -2521,14 +2831,14 @@ mod tests {
         assert_eq!(claim2["job"]["job_id"].as_str(), Some(verb_job_id.as_str()));
         assert_eq!(
             claim2["job"]["worker_wallet"].as_str(),
-            Some(reputable_caip.as_str())
+            Some(allowlisted2_caip.as_str())
         );
 
         let complete2 = http
             .post(format!(
                 "{base}/v1/comms/latent/playground/{verb_job_id}/complete"
             ))
-            .bearer_auth(&reputable_jwt)
+            .bearer_auth(&allowlisted2_jwt)
             .json(&serde_json::json!({
                 "status": "completed",
                 "result": { "verbalized": "Cooperate and split the pool while monitoring seat 2." }
@@ -2713,5 +3023,261 @@ mod tests {
             Some("playground_queue_full")
         );
         assert_eq!(overflow_json["retryable"].as_bool(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn med14_hmac_ws_tickets_validate_across_replicas_prevent_replay_and_cap_issuance() {
+        let make_state = |secret: &str| {
+            let inbox = Arc::new(Inbox::new_for_test());
+            let hub = Arc::new(RealtimeHub::new());
+            let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+            let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+            Arc::new(CommsHttpState::new(
+                comms,
+                Arc::new(McpSessionBinding::new_in_memory_for_test()),
+                Arc::new(McpSessionBinding::new_in_memory_for_test()),
+                Some(secret.to_string()),
+            ))
+        };
+
+        let replica_a = make_state(TEST_JWT_SECRET);
+        let replica_b = make_state(TEST_JWT_SECRET);
+        let replica_wrong_secret = make_state("different-jwt-secret-9876543210");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let replica_a_router = Arc::clone(&replica_a);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(replica_a_router)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let wallet_pk = solana_sdk::pubkey::Pubkey::new_from_array([95; 32]).to_string();
+        let wallet_caip = crate::inbox::mailbox_address(&wallet_pk).unwrap();
+        let wallet_jwt = mint_user_jwt(&wallet_pk);
+
+        // 1. Mint ticket via HTTP on replica_a -> stateless `wst1.<b64url>.<hmac_hex>` format.
+        let resp = http
+            .post(format!("{base}/v1/comms/ws-ticket"))
+            .bearer_auth(&wallet_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let ticket = body["ticket"].as_str().unwrap().to_string();
+        assert!(
+            ticket.starts_with("wst1."),
+            "WS ticket must use stateless HMAC wst1 prefix, got: {ticket}"
+        );
+
+        // 2. Different secret or tampered signature MUST fail verification.
+        assert!(matches!(
+            replica_wrong_secret.consume_ws_ticket(&ticket).await,
+            Err(CommsError::Unauthorized(_))
+        ));
+        let mut tampered = ticket.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == '0' { '1' } else { '0' });
+        assert!(matches!(
+            replica_b.consume_ws_ticket(&tampered).await,
+            Err(CommsError::Unauthorized(_))
+        ));
+
+        // 3. Expired HMAC-signed ticket MUST be rejected even with valid signature.
+        let expired_payload = WsTicketPayload {
+            w: wallet_caip.clone(),
+            exp: chrono::Utc::now().timestamp().saturating_sub(5),
+            jti: uuid::Uuid::new_v4().simple().to_string(),
+        };
+        let expired_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&expired_payload).unwrap());
+        let expired_input = format!("{WS_TICKET_PREFIX}.{expired_b64}");
+        let mut mac = HmacSha256::new_from_slice(&replica_a.ws_ticket_key).unwrap();
+        mac.update(expired_input.as_bytes());
+        let expired_ticket = format!("{expired_input}.{}", hex::encode(mac.finalize().into_bytes()));
+        assert!(matches!(
+            replica_b.consume_ws_ticket(&expired_ticket).await,
+            Err(CommsError::Unauthorized(_))
+        ));
+
+        // 4. Valid ticket minted on replica_a verifies on independent replica_b, and replay fails!
+        let verified_wallet = replica_b
+            .consume_ws_ticket(&ticket)
+            .await
+            .expect("HMAC WS ticket must verify across replicas sharing jwt-secret");
+        assert_eq!(verified_wallet, wallet_caip);
+        assert!(
+            matches!(
+                replica_b.consume_ws_ticket(&ticket).await,
+                Err(CommsError::Unauthorized(_))
+            ),
+            "replaying a spent WS ticket JTI must fail with 401"
+        );
+
+        // 5. Per-wallet issuance cap: 19 more tickets succeed (total 20/min), 21st hits 429!
+        for idx in 1..MAX_WS_TICKETS_PER_WALLET_PER_MIN {
+            let r = http
+                .post(format!("{base}/v1/comms/ws-ticket"))
+                .bearer_auth(&wallet_jwt)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "ticket #{idx} within 20/min per-wallet cap must succeed"
+            );
+        }
+        let capped = http
+            .post(format!("{base}/v1/comms/ws-ticket"))
+            .bearer_auth(&wallet_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+        let capped_json: serde_json::Value = capped.json().await.unwrap();
+        assert_eq!(capped_json["error"].as_str(), Some("quota_exceeded"));
+    }
+
+    #[tokio::test]
+    async fn high20_playground_get_job_enforces_concurrency_cap_and_per_ip_poll_limit() {
+        let worker_pk = solana_sdk::pubkey::Pubkey::new_from_array([96; 32]).to_string();
+        let worker_jwt = mint_user_jwt(&worker_pk);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let comms = Arc::new(
+            CommsService::new_for_test(inbox, hub, storage).with_playground_workers([&worker_pk]),
+        );
+        let state = Arc::new(
+            CommsHttpState::new(
+                comms,
+                Arc::new(McpSessionBinding::new_in_memory_for_test()),
+                Arc::new(McpSessionBinding::new_in_memory_for_test()),
+                Some(TEST_JWT_SECRET.to_string()),
+            )
+            .with_playground_poll_limits(1, 3),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // Bring worker online and submit + claim a job so it stays non-terminal during poll test.
+        let hb = http
+            .post(format!("{base}/v1/comms/latent/playground/heartbeat"))
+            .bearer_auth(&worker_jwt)
+            .json(&serde_json::json!({
+                "gpu_name": "NVIDIA L4",
+                "codecs": ["platos-key/smollm2-qwen2.5-kv64-v1"],
+                "sender_models": ["SmolLM2-1.7B-Instruct"],
+                "receiver_model": "Qwen2.5-3B-Instruct"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb.status(), StatusCode::OK);
+
+        let submit: serde_json::Value = http
+            .post(format!("{base}/v1/comms/latent/playground"))
+            .header("x-forwarded-for", "198.51.200.1, 35.191.0.1")
+            .json(&serde_json::json!({
+                "mode": "verbalize",
+                "thought_text": "Test bounded poll concurrency"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let job_id = submit["job_id"].as_str().unwrap().to_string();
+
+        let claim = http
+            .post(format!("{base}/v1/comms/latent/playground/claim"))
+            .bearer_auth(&worker_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(claim.status(), StatusCode::OK);
+
+        // 1. Concurrent poll semaphore cap (configured to 1): first long-poll holds the permit;
+        // a second concurrent poll from a DIFFERENT IP MUST return 429 immediately!
+        let poll_http = http.clone();
+        let poll_url = format!("{base}/v1/comms/latent/playground/{job_id}?wait_ms=5000");
+        let first_poll = tokio::spawn(async move {
+            poll_http
+                .get(poll_url)
+                .header("x-forwarded-for", "198.51.201.1, 35.191.0.1")
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let saturated_poll = http
+            .get(format!(
+                "{base}/v1/comms/latent/playground/{job_id}?wait_ms=100"
+            ))
+            .header("x-forwarded-for", "198.51.202.1, 35.191.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(saturated_poll.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(saturated_poll.headers().contains_key(header::RETRY_AFTER));
+        let sat_json: serde_json::Value = saturated_poll.json().await.unwrap();
+        assert_eq!(sat_json["error"].as_str(), Some("rate_limited"));
+
+        // Complete job so the first long-poll wakes immediately and releases its permit.
+        let complete = http
+            .post(format!(
+                "{base}/v1/comms/latent/playground/{job_id}/complete"
+            ))
+            .bearer_auth(&worker_jwt)
+            .json(&serde_json::json!({
+                "status": "completed",
+                "result": { "verbalized": "done" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(complete.status(), StatusCode::OK);
+        let first_status = tokio::time::timeout(Duration::from_secs(2), first_poll)
+            .await
+            .expect("first poll must wake on completion")
+            .unwrap();
+        assert_eq!(first_status, StatusCode::OK);
+
+        // 2. Per-IP poll rate limit (configured to 3 / 60s): 3 polls from one /24 succeed, 4th -> 429!
+        for idx in 1..=3u8 {
+            let r = http
+                .get(format!("{base}/v1/comms/latent/playground/{job_id}"))
+                .header("x-forwarded-for", format!("203.0.150.{idx}, 35.191.0.1"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "poll #{idx} within 3/60s per-IP cap must succeed"
+            );
+        }
+        let fourth = http
+            .get(format!("{base}/v1/comms/latent/playground/{job_id}"))
+            .header("x-forwarded-for", "203.0.150.99, 35.191.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fourth.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(fourth.headers().contains_key(header::RETRY_AFTER));
+        let fourth_json: serde_json::Value = fourth.json().await.unwrap();
+        assert_eq!(fourth_json["error"].as_str(), Some("rate_limited"));
+        assert_eq!(fourth_json["retryable"].as_bool(), Some(true));
     }
 }

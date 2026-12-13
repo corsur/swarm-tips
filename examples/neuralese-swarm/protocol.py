@@ -40,6 +40,7 @@ from wire_contract import (
     MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES,
     MAX_SAFETENSORS_METADATA_BYTES,
     MAX_SAFETENSORS_METADATA_KEYS,
+    MIN_LATENT_PACKET_BYTES,
     LatentSecurityError,
     validate_kv_safetensors_header as _validate_kv_safetensors_header,
 )
@@ -249,9 +250,9 @@ def validate_and_load_kv_safetensors(
 
     Fails closed with `LatentSecurityError` before any untrusted tensor enters a model.
     """
-    if len(raw_bytes) < 16 or len(raw_bytes) > MAX_LATENT_PACKET_BYTES:
+    if len(raw_bytes) < MIN_LATENT_PACKET_BYTES or len(raw_bytes) > MAX_LATENT_PACKET_BYTES:
         raise LatentSecurityError(
-            f"payload byte length {len(raw_bytes)} outside 16..={MAX_LATENT_PACKET_BYTES}"
+            f"payload byte length {len(raw_bytes)} outside {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
         )
 
     actual_sha = sha256_hex(raw_bytes)

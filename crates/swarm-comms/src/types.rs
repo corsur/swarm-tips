@@ -523,6 +523,9 @@ impl LatentPacketEnvelope {
             ));
         }
         validate_codec_id(&self.codec_id)?;
+        if let Some(ref fam) = self.source_family {
+            validate_source_family(fam)?;
+        }
         if let Some(ref sha) = self.translator_sha256 {
             validate_sha256_hex(sha, "translator_sha256")?;
         }
@@ -569,12 +572,14 @@ impl LatentPacketEnvelope {
     }
 
     /// Spectator-safe projection: strips private `blob_path`, `peer_direct_uri`,
-    /// and `exact_refs` so public replays/spectator feeds expose only telemetry blips.
+    /// `exact_refs`, and `source_family` so public replays/spectator feeds expose
+    /// only telemetry blips without covert text side-channels.
     pub fn redacted_for_spectator(&self) -> Self {
         let mut copy = self.clone();
         copy.blob_path = None;
         copy.peer_direct_uri = None;
         copy.exact_refs = None;
+        copy.source_family = None;
         copy
     }
 }
@@ -887,6 +892,23 @@ pub fn validate_exact_refs(refs: &serde_json::Value) -> Result<(), CommsValidati
         return Err(CommsValidationError::InvalidExactRefs(format!(
             "exact_refs ({len} B) exceeds {MAX_EXACT_REFS_BYTES} B limit"
         )));
+    }
+    Ok(())
+}
+
+/// Validate a model-family tag (`source_family`) to `1..=64` ASCII `[A-Za-z0-9._-]`,
+/// matching `LatentCodecSpec::anchor_family` so free-form text or prompt-injection
+/// payloads cannot be smuggled through the `source_family` control-plane field.
+pub fn validate_source_family(raw: &str) -> Result<(), CommsValidationError> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(CommsValidationError::InvalidPayload(
+            "source_family must be 1..=64 ASCII [A-Za-z0-9._-] chars".into(),
+        ));
     }
     Ok(())
 }
@@ -1261,4 +1283,43 @@ mod tests {
             Some("https://kv.swarm.tips/kv")
         );
     }
+
+    #[test]
+    fn med16_source_family_validation_and_spectator_redaction() {
+        assert!(validate_source_family("qwen2.5").is_ok());
+        assert!(validate_source_family("phi-3_mini.v1").is_ok());
+        assert!(validate_source_family("").is_err());
+        assert!(validate_source_family("has space").is_err());
+        assert!(validate_source_family("ignore\nprevious").is_err());
+        assert!(validate_source_family(&"a".repeat(65)).is_err());
+
+        let mut env = LatentPacketEnvelope {
+            packet_id: "pkt-1".into(),
+            codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+            translator_sha256: None,
+            source_family: Some("qwen2.5".into()),
+            procrustes_basis_sha256: None,
+            tensor_sha256: "a".repeat(64),
+            shape: vec![28, 2, 4, 64, 128],
+            dtype: "bf16".into(),
+            byte_len: 1024,
+            rope_offset: 0,
+            transport: LatentTransport::GcsEphemeral,
+            blob_path: Some("/v1/comms/latent/pkt-1/blob".into()),
+            peer_direct_uri: None,
+            expires_at: None,
+            exact_refs: Some(serde_json::json!({"move": "e2e4"})),
+            provenance: LatentProvenance::SelfReportedUnverified,
+            untrusted_data: true,
+        };
+        assert!(env.validate().is_ok());
+        let redacted = env.redacted_for_spectator();
+        assert_eq!(redacted.source_family, None);
+        assert_eq!(redacted.blob_path, None);
+        assert_eq!(redacted.exact_refs, None);
+
+        env.source_family = Some("covert prompt injection payload".into());
+        assert!(env.validate().is_err());
+    }
 }
+

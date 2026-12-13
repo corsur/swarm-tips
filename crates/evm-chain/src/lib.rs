@@ -321,15 +321,56 @@ pub fn build_lock_tranche_parts(
     build_lock_tranche(Address::from(contract), cert.to_sol(), operator_sig)
 }
 
-/// Build an unsigned `settle` call (permissionless). Signatures are the
-/// 65-byte `[r||s||v]` form produced by the session/operator keys.
+/// Upper bound on canonical secp256k1 `s` (`secp256k1_n / 2`, EIP-2 / OpenZeppelin `ECDSA.sol`).
+const SECP256K1_HALF_ORDER: [u8; 32] = [
+    0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x5D, 0x57, 0x6E, 0x73, 0x57, 0xA4, 0x50, 0x1D, 0xDF, 0xE9, 0x2F, 0x46, 0x68, 0x1B, 0x20, 0xA0,
+];
+
+/// Validates a canonical Ethereum 65-byte `[r || s || v]` secp256k1 signature
+/// before ABI-encoding it into EVM calldata (`LOW-04`):
+/// - length MUST be 65 bytes
+/// - `r` and `s` MUST be non-zero
+/// - `s` MUST satisfy EIP-2 low-`s` (`s <= SECP256K1_HALF_ORDER`)
+/// - `v` MUST be `27` or `28` (required by OpenZeppelin `ECDSA.recover`)
+pub fn validate_eth_signature(sig: &[u8]) -> Result<(), &'static str> {
+    if sig.len() != 65 {
+        return Err("signature must be 65 bytes [r||s||v]");
+    }
+    let r = &sig[..32];
+    let s = &sig[32..64];
+    let v = sig[64];
+    if r.iter().all(|&b| b == 0) {
+        return Err("signature r component must be non-zero");
+    }
+    if s.iter().all(|&b| b == 0) {
+        return Err("signature s component must be non-zero");
+    }
+    if s > SECP256K1_HALF_ORDER.as_slice() {
+        return Err("signature s component must be low-s (<= secp256k1 n/2)");
+    }
+    if v != 27 && v != 28 {
+        return Err("signature recovery byte v must be 27 or 28");
+    }
+    Ok(())
+}
+
+/// Build an unsigned `settle` call (permissionless). Validates all 6 signatures
+/// as canonical 65-byte `[r||s||v]` (non-zero `r`/`s`, EIP-2 low-`s`, `v ∈ {27, 28}`)
+/// before encoding calldata so malformed or malleable signatures fail fast before RPC submission.
 pub fn build_settle(
     contract: Address,
     cert: MatchLiveCert,
     oc: OutcomeCert,
     live_sigs: [Vec<u8>; 3],
     oc_sigs: [Vec<u8>; 3],
-) -> UnsignedEvmCall {
+) -> Result<UnsignedEvmCall, &'static str> {
+    for sig in &live_sigs {
+        validate_eth_signature(sig)?;
+    }
+    for sig in &oc_sigs {
+        validate_eth_signature(sig)?;
+    }
     let data = CrossChainGame::settleCall {
         cert,
         oc,
@@ -337,7 +378,7 @@ pub fn build_settle(
         ocSigs: oc_sigs.map(Bytes::from),
     }
     .abi_encode();
-    call(contract, data, U256::ZERO)
+    Ok(call(contract, data, U256::ZERO))
 }
 
 /// Raw (alloy-free) outcome cert — the `settle` calldata input for callers
@@ -371,16 +412,15 @@ impl OutcomeParts {
     }
 }
 
-/// Byte-array variant of [`build_settle`] for callers that hold raw cert,
-/// outcome, and 65-byte signature bytes and don't want an alloy dependency.
-/// Permissionless: the caller submits + pays gas; the 6 co-signatures authorize.
-pub fn build_settle_parts(
+/// Fallible byte-array variant of [`build_settle`] for alloy-free callers.
+/// Validates all 6 co-signatures (non-zero `r`/`s`, EIP-2 low-`s`, `v ∈ {27, 28}`).
+pub fn try_build_settle_parts(
     contract: [u8; 20],
     cert: CertParts,
     oc: OutcomeParts,
     live_sigs: [[u8; 65]; 3],
     oc_sigs: [[u8; 65]; 3],
-) -> UnsignedEvmCall {
+) -> Result<UnsignedEvmCall, &'static str> {
     build_settle(
         Address::from(contract),
         cert.to_sol(),
@@ -388,6 +428,23 @@ pub fn build_settle_parts(
         live_sigs.map(|s| s.to_vec()),
         oc_sigs.map(|s| s.to_vec()),
     )
+}
+
+/// Byte-array variant of [`build_settle`] for callers that hold raw cert,
+/// outcome, and canonical 65-byte `[r||s||v]` (`v ∈ {27, 28}`, low-`s`)
+/// signature bytes and don't want an alloy dependency.
+/// Permissionless: the caller submits + pays gas; the 6 co-signatures authorize.
+/// Panics if any signature fails [`validate_eth_signature`]; prefer
+/// [`try_build_settle_parts`] for fallible error handling.
+pub fn build_settle_parts(
+    contract: [u8; 20],
+    cert: CertParts,
+    oc: OutcomeParts,
+    live_sigs: [[u8; 65]; 3],
+    oc_sigs: [[u8; 65]; 3],
+) -> UnsignedEvmCall {
+    try_build_settle_parts(contract, cert, oc, live_sigs, oc_sigs)
+        .expect("build_settle_parts: invalid 65-byte [r||s||v] signature")
 }
 
 /// Build an unsigned `refundNoCert` call (permissionless).
@@ -987,10 +1044,14 @@ mod tests {
         assert_eq!(via_parts.to, typed.to);
     }
 
-    #[test]
-    fn settle_encodes_certs_and_six_sigs() {
-        let cert = sample_cert();
-        let oc = OutcomeCert {
+    fn canonical_sig(fill: u8, v: u8) -> [u8; 65] {
+        let mut sig = [fill; 65];
+        sig[64] = v;
+        sig
+    }
+
+    fn sample_outcome() -> OutcomeCert {
+        OutcomeCert {
             matchId: [0xAA; 32].into(),
             matchLiveDigest: [0xCC; 32].into(),
             outcomeKind: 4,
@@ -1000,9 +1061,21 @@ mod tests {
             firstCommitter: 1,
             matchupType: 1,
             transcriptHash: [0xDD; 32].into(),
+        }
+    }
+
+    #[test]
+    fn settle_encodes_certs_and_six_sigs() {
+        let cert = sample_cert();
+        let oc = sample_outcome();
+        let sigs = || {
+            [
+                canonical_sig(1, 27).to_vec(),
+                canonical_sig(2, 28).to_vec(),
+                canonical_sig(3, 27).to_vec(),
+            ]
         };
-        let sigs = || [vec![1u8; 65], vec![2u8; 65], vec![3u8; 65]];
-        let tx = build_settle(C, cert, oc, sigs(), sigs());
+        let tx = build_settle(C, cert, oc, sigs(), sigs()).unwrap();
         assert_eq!(tx.value, U256::ZERO);
         assert_eq!(&tx.data[..4], &CrossChainGame::settleCall::SELECTOR[..]);
     }
@@ -1046,33 +1119,87 @@ mod tests {
             matchup_type: 1,
             transcript_hash: [0xDD; 32],
         };
-        let live_sigs = [[1u8; 65], [2u8; 65], [3u8; 65]];
-        let oc_sigs = [[4u8; 65], [5u8; 65], [6u8; 65]];
-        let via_parts = build_settle_parts([0x11; 20], cert_parts, oc_parts, live_sigs, oc_sigs);
+        let live_sigs = [
+            canonical_sig(1, 27),
+            canonical_sig(2, 28),
+            canonical_sig(3, 27),
+        ];
+        let oc_sigs = [
+            canonical_sig(4, 28),
+            canonical_sig(5, 27),
+            canonical_sig(6, 28),
+        ];
+        let via_parts = build_settle_parts(
+            [0x11; 20],
+            cert_parts.clone(),
+            oc_parts.clone(),
+            live_sigs,
+            oc_sigs,
+        );
+        let via_try = try_build_settle_parts([0x11; 20], cert_parts, oc_parts, live_sigs, oc_sigs)
+            .unwrap();
         let typed = build_settle(
             Address::from([0x11u8; 20]),
             sample_cert(),
-            OutcomeCert {
-                matchId: [0xAA; 32].into(),
-                matchLiveDigest: [0xCC; 32].into(),
-                outcomeKind: 4,
-                stepCount: 4,
-                p1Guess: 1,
-                p2Guess: 0,
-                firstCommitter: 1,
-                matchupType: 1,
-                transcriptHash: [0xDD; 32].into(),
-            },
-            [vec![1u8; 65], vec![2u8; 65], vec![3u8; 65]],
-            [vec![4u8; 65], vec![5u8; 65], vec![6u8; 65]],
-        );
+            sample_outcome(),
+            live_sigs.map(|s| s.to_vec()),
+            oc_sigs.map(|s| s.to_vec()),
+        )
+        .unwrap();
         assert_eq!(via_parts.data, typed.data);
+        assert_eq!(via_try.data, typed.data);
         assert_eq!(via_parts.value, U256::ZERO);
         assert_eq!(via_parts.to, typed.to);
         assert_eq!(
             &via_parts.data[..4],
             &CrossChainGame::settleCall::SELECTOR[..]
         );
+    }
+
+    #[test]
+    fn low04_build_settle_rejects_malformed_and_malleable_signatures() {
+        let valid = || {
+            [
+                canonical_sig(1, 27).to_vec(),
+                canonical_sig(2, 28).to_vec(),
+                canonical_sig(3, 27).to_vec(),
+            ]
+        };
+
+        // Exact SECP256K1_HALF_ORDER boundary for s is accepted.
+        let mut boundary_s = canonical_sig(1, 27);
+        boundary_s[32..64].copy_from_slice(&SECP256K1_HALF_ORDER);
+        assert!(validate_eth_signature(&boundary_s).is_ok());
+
+        // High-s (SECP256K1_HALF_ORDER + 1) is rejected (EIP-2 malleability guard).
+        let mut high_s = boundary_s;
+        high_s[63] = 0xA1;
+        assert!(validate_eth_signature(&high_s).is_err());
+
+        // Zero r or zero s is rejected.
+        let mut zero_r = canonical_sig(1, 27);
+        zero_r[..32].fill(0);
+        assert!(validate_eth_signature(&zero_r).is_err());
+        let mut zero_s = canonical_sig(1, 27);
+        zero_s[32..64].fill(0);
+        assert!(validate_eth_signature(&zero_s).is_err());
+
+        // Wrong length and non-27/28 v values are rejected.
+        assert!(validate_eth_signature(&[1u8; 64]).is_err());
+        assert!(validate_eth_signature(&[1u8; 66]).is_err());
+        assert!(validate_eth_signature(&[]).is_err());
+        for bad_v in [0u8, 1, 26, 29, 255] {
+            assert!(validate_eth_signature(&canonical_sig(1, bad_v)).is_err());
+        }
+
+        // build_settle rejects bad signatures in either live_sigs or oc_sigs.
+        let mut bad_live = valid();
+        bad_live[0] = vec![1u8; 64];
+        assert!(build_settle(C, sample_cert(), sample_outcome(), bad_live, valid()).is_err());
+
+        let mut bad_oc = valid();
+        bad_oc[2] = high_s.to_vec();
+        assert!(build_settle(C, sample_cert(), sample_outcome(), valid(), bad_oc).is_err());
     }
 
     #[test]

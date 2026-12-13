@@ -274,7 +274,7 @@ async function main(): Promise<void> {
       `[SIGNER GUARD] Missing entry '${slug}' in mainnet-policy.json`
     );
   }
-  verifyNonVacuousWitness(entry, polEntry);
+  verifyNonVacuousWitness(entry, polEntry, { strictFvEnv: true });
 
   const signed = signMainnetPolicyEntry(entry, policy, seedHex, {
     ttlDays,

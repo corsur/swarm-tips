@@ -296,6 +296,8 @@ pub fn lock_xtranche(
         Some(ctx.accounts.daily_window.to_core()),
         tranche_lamports,
         cert.claim_window_secs,
+        cert.quote_timestamp,
+        cert.quote_max_age_secs,
         now,
     )
     .map_err(map_xchain_core_err)?;
@@ -332,7 +334,10 @@ fn verify_lock_authorization(
 ) -> Result<u64> {
     let leg = &cert.leg_a; // leg A is ALWAYS the Solana leg
     require!(
-        leg.chain_tag == chain_tag
+        cert.match_id == m.match_id
+            && cert.tournament_id == m.tournament_id
+            && cert.a_is_p1 <= 1
+            && leg.chain_tag == chain_tag
             && leg.contract == crate::ID.to_bytes()
             && leg.player == m.player.to_bytes()
             && leg.session_key == m.session_key
@@ -344,6 +349,23 @@ fn verify_lock_authorization(
     );
     xchain_core::check_quote_freshness(cert.quote_timestamp, cert.quote_max_age_secs, now)
         .map_err(map_xchain_core_err)?;
+    let quote_valid_until = u128::from(cert.quote_timestamp)
+        .checked_add(u128::from(cert.quote_max_age_secs))
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
+    let two_skew = 2i64
+        .checked_mul(i64::from(pool.skew_margin_secs))
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
+    let lock_skew_limit = now
+        .checked_add(two_skew)
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
+    require!(
+        m.fund_deadline >= 0
+            && now <= m.fund_deadline
+            && lock_skew_limit <= m.fund_deadline
+            && quote_valid_until <= u128::try_from(m.fund_deadline).unwrap_or(0)
+            && now < m.match_deadline,
+        CoordinationError::XDeadlinePassed
+    );
 
     require_signer(&cert.digest(), operator_sig, &pool.operator_signer)?;
     xchain_core::checked_tranche_u64(leg.tranche).map_err(map_xchain_core_err)
@@ -364,13 +386,39 @@ pub fn settle_xmatch(
     live_sigs: [[u8; 65]; 3],
     oc_sigs: [[u8; 65]; 3],
 ) -> Result<()> {
-    // Checks (read-only). Matches EVM `CrossChainGame.settle`: terminal cert
-    // settlement is permitted from `Locked` or from `Claiming` ONLY when no
-    // equivocation has been proven on either side.
+    let now = Clock::get()?.unix_timestamp;
+    // Checks (read-only). Matches EVM `CrossChainGame.settle` (CRIT-1):
+    // - Must be `Locked` or `Claiming`.
+    // - `counter_equivocated` never blocks a 3-of-3 co-signed OutcomeCert.
+    // - Even when `local_equivocated`, a 3-of-3 `LoseAll` OutcomeCert is still
+    //   accepted so the float pool is reimbursed 100% of stake.
+    // - `WinAll` OutcomeCerts are gated to `now <= dispute_close_deadline(D, W)`.
     require!(
-        can_settle_xmatch_in_status(&ctx.accounts.xmatch),
+        matches!(
+            ctx.accounts.xmatch.status,
+            XChainStatus::Locked | XChainStatus::Claiming
+        ),
         CoordinationError::XInvalidStatus
     );
+    // Reject out-of-range kinds and invalid step counts at the boundary before
+    // signature verification so signed and executed values always agree.
+    let outcome_core =
+        xchain_core::validate_terminal_outcome(outcome.outcome_kind, outcome.step_count)
+            .map_err(map_xchain_core_err)?;
+    let local_is_p1 = ctx.accounts.xmatch.is_p1();
+    require!(
+        can_settle_xmatch_in_status(&ctx.accounts.xmatch)
+            || xchain_core::is_xleg_lose_all(outcome_core, local_is_p1),
+        CoordinationError::XInvalidStatus
+    );
+    if xchain_core::is_xleg_win_all(outcome_core, local_is_p1) {
+        let dispute_end = xchain_core::dispute_close_deadline(
+            ctx.accounts.xmatch.match_deadline,
+            ctx.accounts.xmatch.claim_window_secs,
+        )
+        .map_err(map_xchain_core_err)?;
+        require!(now <= dispute_end, CoordinationError::XDeadlinePassed);
+    }
     // Reconstruct leg A from authoritative on-chain state (saves 148 bytes
     // and removes the leg-A tamper surface entirely).
     let cert = cert_no_a.with_leg_a(rebuild_leg_a(&ctx.accounts.xmatch, solana_chain_tag()));
@@ -387,10 +435,6 @@ pub fn settle_xmatch(
             && outcome.match_id == cert.match_id,
         CoordinationError::XCertMismatch
     );
-    // Reject out-of-range kinds and invalid step counts at the boundary before
-    // signature verification so signed and executed values always agree.
-    xchain_core::validate_terminal_outcome(outcome.outcome_kind, outcome.step_count)
-        .map_err(map_xchain_core_err)?;
     let oc_digest = outcome.digest();
     require_signer(&oc_digest, &oc_sigs[0], &cert.leg_a.session_key)?;
     require_signer(&oc_digest, &oc_sigs[1], &cert.leg_b.session_key)?;
@@ -404,6 +448,7 @@ pub fn settle_xmatch(
         ctx.accounts.pool.to_core(),
         outcome.outcome_kind,
         outcome.step_count,
+        now,
         ctx.accounts.global_config.treasury_split_bps,
         ctx.accounts.tournament.finalized,
         pool_ai.lamports(),
@@ -601,7 +646,7 @@ pub fn submit_equivocation_proof(
         CoordinationError::XCertMismatch
     );
     require!(
-        cp_a.step_count == cp_b.step_count,
+        cp_a.step_count <= xchain_core::TERMINAL_STEP_COUNT && cp_a.step_count == cp_b.step_count,
         CoordinationError::XBadOutcome
     );
     let digest_a = cp_a.digest();
@@ -638,8 +683,8 @@ pub fn submit_equivocation_proof(
 /// Mirrors EVM `CrossChainGame.proveLocalEquivocation`: records
 /// `m.local_equivocated = true`, sets an un-supersedable forfeiture verdict,
 /// blocks the equivocating local player from `open_xclaim`, `supersede_xclaim`,
-/// `settle_xmatch`, and `refund_xmatch_timeout`, and allows immediate
-/// settlement via `settle_xclaim`.
+/// non-`LoseAll` `settle_xmatch`, and `refund_xmatch_timeout`, and allows immediate
+/// settlement via `settle_xclaim` when `!counter_equivocated`.
 pub fn prove_local_equivocation(
     ctx: Context<ProveLocalEquivocation>,
     _match_id: [u8; 32],
@@ -660,7 +705,7 @@ pub fn prove_local_equivocation(
         CoordinationError::XCertMismatch
     );
     require!(
-        cp_a.step_count == cp_b.step_count,
+        cp_a.step_count <= xchain_core::TERMINAL_STEP_COUNT && cp_a.step_count == cp_b.step_count,
         CoordinationError::XBadOutcome
     );
     let digest_a = cp_a.digest();
@@ -896,7 +941,10 @@ fn verify_match_live(
     let leg = &cert.leg_a; // leg A is ALWAYS the Solana leg
     let program_id = crate::ID.to_bytes();
     require!(
-        leg.chain_tag == chain_tag
+        cert.match_id == m.match_id
+            && cert.tournament_id == m.tournament_id
+            && cert.a_is_p1 <= 1
+            && leg.chain_tag == chain_tag
             && leg.contract == program_id
             && leg.player == m.player.to_bytes()
             && leg.session_key == m.session_key
@@ -1312,11 +1360,12 @@ mod chain_tag_tests {
         can_settle_xmatch_in_status, can_submit_counter_equivocation,
         compute_refund_timeout_opens_at, equivocation_outcome, route_xleg_prize_for_tournament,
         solana_chain_tag, validate_open_claim_step, validate_supersede_step,
-        MAX_CLAIM_WINDOW_MULTIPLIER, XKIND_TIMEOUT_BOTH_FORFEIT, XKIND_TIMEOUT_P1_WINS,
-        XKIND_TIMEOUT_P2_WINS,
+        verify_lock_authorization, verify_match_live, MAX_CLAIM_WINDOW_MULTIPLIER,
+        XKIND_TIMEOUT_BOTH_FORFEIT, XKIND_TIMEOUT_P1_WINS, XKIND_TIMEOUT_P2_WINS,
     };
-    use crate::cert::{keccak256, TERMINAL_STEP_COUNT};
-    use crate::state::{XChainMatch, XChainStatus, XPoolDailyWindow};
+    use crate::cert::{keccak256, CertLegArg, MatchLiveCertArg, TERMINAL_STEP_COUNT};
+    use crate::errors::CoordinationError;
+    use crate::state::{XChainMatch, XChainStatus, XPayoutPool, XPoolDailyWindow};
     use anchor_lang::prelude::Pubkey;
 
     // The two cluster CAIP-2 strings (must mirror crates/chain-registry).
@@ -1476,9 +1525,10 @@ mod chain_tag_tests {
         m.local_equivocated = true;
         assert!(!can_settle_xmatch_in_status(&m));
 
+        // CRIT-1: counter_equivocated no longer blocks 3-of-3 terminal OutcomeCert settlement.
         m.local_equivocated = false;
         m.counter_equivocated = true;
-        assert!(!can_settle_xmatch_in_status(&m));
+        assert!(can_settle_xmatch_in_status(&m));
     }
 
     #[test]
@@ -1557,6 +1607,97 @@ mod chain_tag_tests {
         assert_eq!(
             super::cap_late_mirror_outcome(true, crate::payoff::XKIND_BOTH_WRONG, true),
             crate::payoff::XKIND_BOTH_WRONG
+        );
+    }
+
+    #[test]
+    fn low03_and_crit2_verify_lock_and_match_live_reject_bad_tournament_role_and_deadlines() {
+        let mut m = dummy_xmatch();
+        m.fund_deadline = 10_000;
+        m.match_deadline = 20_000;
+        m.locked_at = 5_000;
+        m.player_is_p1 = 0; // P2 seat: previously cert.a_is_p1 == 2 bypassed `(a_is_p1 == 1) == false`!
+
+        let pool = XPayoutPool {
+            operator: Pubkey::default(),
+            operator_signer: [0x55; 20],
+            free_lamports: 500_000_000,
+            locked_lamports: 0,
+            max_tranche_lamports: 100_000_000,
+            max_claim_window_secs: 3_600,
+            skew_margin_secs: 900,
+            bump: 255,
+        };
+        let chain_tag = solana_chain_tag();
+        let base_cert = MatchLiveCertArg {
+            match_id: m.match_id,
+            tournament_id: m.tournament_id,
+            matchup_commitment: [0xaa; 32],
+            leg_a: CertLegArg {
+                chain_tag,
+                contract: crate::ID.to_bytes(),
+                player: m.player.to_bytes(),
+                session_key: m.session_key,
+                stake: u128::from(m.stake_lamports),
+                tranche: u128::from(m.tranche_lamports),
+            },
+            leg_b: CertLegArg {
+                chain_tag: [0xbb; 32],
+                contract: [0xcc; 32],
+                player: [0xdd; 32],
+                session_key: m.counter_session_key,
+                stake: u128::from(m.stake_lamports),
+                tranche: u128::from(m.tranche_lamports),
+            },
+            quote_timestamp: 5_000,
+            quote_max_age_secs: 600,
+            match_deadline: 20_000,
+            claim_window_secs: 3_600,
+            a_is_p1: 0,
+        };
+        let zero_sig = [0u8; 65];
+        let zero_sigs = [zero_sig; 3];
+
+        // LOW-03: mismatched tournament_id rejected on both lock and match-live paths.
+        let mut bad_tid = base_cert.clone();
+        bad_tid.tournament_id = m.tournament_id.saturating_add(1);
+        assert_eq!(
+            verify_lock_authorization(&m, &bad_tid, &zero_sig, &pool, chain_tag, 5_000).unwrap_err(),
+            CoordinationError::XCertMismatch.into()
+        );
+        assert_eq!(
+            verify_match_live(&m, &bad_tid, &zero_sigs, &pool, chain_tag).unwrap_err(),
+            CoordinationError::XCertMismatch.into()
+        );
+
+        // LOW-03: non-boolean a_is_p1 == 2 rejected even when local player is P2 (is_p1 == false).
+        let mut bad_role = base_cert.clone();
+        bad_role.a_is_p1 = 2;
+        assert_eq!(
+            verify_lock_authorization(&m, &bad_role, &zero_sig, &pool, chain_tag, 5_000).unwrap_err(),
+            CoordinationError::XCertMismatch.into()
+        );
+        assert_eq!(
+            verify_match_live(&m, &bad_role, &zero_sigs, &pool, chain_tag).unwrap_err(),
+            CoordinationError::XCertMismatch.into()
+        );
+
+        // CRIT-2: quote validity extending past fund_deadline rejected before signature verification.
+        let mut quote_over = base_cert.clone();
+        quote_over.quote_timestamp = 5_000;
+        quote_over.quote_max_age_secs = 5_001;
+        assert_eq!(
+            verify_lock_authorization(&m, &quote_over, &zero_sig, &pool, chain_tag, 5_000).unwrap_err(),
+            CoordinationError::XDeadlinePassed.into()
+        );
+
+        // CRIT-2: lock attempt with now + 2 * skew > fund_deadline (8201 + 1800 > 10000) rejected.
+        let mut late_lock = base_cert;
+        late_lock.quote_timestamp = 8_201;
+        late_lock.quote_max_age_secs = 60;
+        assert_eq!(
+            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 8_201).unwrap_err(),
+            CoordinationError::XDeadlinePassed.into()
         );
     }
 }
