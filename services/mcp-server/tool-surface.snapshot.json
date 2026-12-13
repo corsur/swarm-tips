@@ -228,6 +228,14 @@
     "description": "[STATE] Create, inspect, add a member to, or close an N-agent swarm: room (2..=64 members) supporting Text and Universal Neuralese LatentPacket envelopes with <10ms /v1/comms/ws push and durable cursor history. Requires agent_verify_wallet.",
     "inputSchema": {
       "$defs": {
+        "CommsModality": {
+          "enum": [
+            "text",
+            "latent_packet",
+            "protocol_event"
+          ],
+          "type": "string"
+        },
         "MemberRole": {
           "enum": [
             "coordinator",
@@ -277,6 +285,17 @@
         "action": {
           "description": "create | get | add_member | close.",
           "type": "string"
+        },
+        "allowed_modalities": {
+          "default": null,
+          "description": "Allowed modalities for create (text | latent_packet | protocol_event).",
+          "items": {
+            "$ref": "#/$defs/CommsModality"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "member": {
           "anyOf": [
@@ -3220,6 +3239,14 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "is_mainnet": {
+          "default": null,
+          "description": "Optional cluster selector (`true` = mainnet, `false` = devnet). Inferred from match legs when omitted.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "kind": {
           "description": "\"timeout\" (default) or \"nocert\".",
           "type": [

@@ -117,10 +117,39 @@ pub struct WsConnection {
     stream: WsStream,
 }
 
-/// Build the per-request WebSocket URL from an HTTP base URL and JWT.
+/// Convert a `ws://` / `wss://` base URL back into its HTTP(S) counterpart so
+/// `POST /ws-ticket` can always be called over HTTP(S) regardless of whether
+/// the caller supplied `http(s)://` or `ws(s)://`.
+fn to_http_base_url(base_url: &str) -> String {
+    if let Some(rest) = base_url.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else if let Some(rest) = base_url.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else {
+        base_url.to_string()
+    }
+}
+
+/// Exchange a Bearer JWT for a short-lived single-use WebSocket ticket via
+/// `POST /ws-ticket` (`Authorization: Bearer <jwt>`). Fails closed on any
+/// error; callers must never fall back to passing the raw JWT in `?token=`.
+async fn exchange_ws_ticket(base_url: &str, jwt: &str) -> Result<String> {
+    let http_base = to_http_base_url(base_url);
+    let client = crate::GameApiClient::new(&http_base)
+        .context("invalid game-api base_url for WebSocket ticket exchange")?;
+    let resp = client
+        .issue_ws_ticket(jwt)
+        .await
+        .context("failed to mint single-use WebSocket ticket via POST /ws-ticket")?;
+    Ok(resp.ticket)
+}
+
+/// Build the per-request WebSocket URL from an HTTP/WS base URL and a
+/// single-use ticket minted via `POST /ws-ticket`.
 ///
-/// Converts `http://` to `ws://` and `https://` to `wss://`, strips trailing
-/// slashes, and appends `/ws?token={jwt}`. Then:
+/// Converts leading `http://` to `ws://` and `https://` to `wss://`, strips
+/// trailing slashes, and appends `/ws?ticket={ticket}`. Never puts raw Bearer
+/// JWTs in the query string. Then:
 ///
 /// - `&network=<n>` when `network` is `Some(non-empty)`. Required for the
 ///   devnet-routed flow — game-api uses this param to bind the connection to
@@ -129,7 +158,14 @@ pub struct WsConnection {
 ///   join went.
 /// - `&session=<s>` when `session` is `Some(non-empty)`, binding the
 ///   connection to an existing match session.
-fn build_ws_url(base_url: &str, jwt: &str, network: Option<&str>, session: Option<&str>) -> String {
+fn build_ws_ticket_url(
+    base_url: &str,
+    ticket: &str,
+    network: Option<&str>,
+    session: Option<&str>,
+) -> Result<String> {
+    let ticket = ticket.trim();
+    anyhow::ensure!(!ticket.is_empty(), "WebSocket ticket must not be empty");
     fn encode_query_val(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for b in s.bytes() {
@@ -144,25 +180,25 @@ fn build_ws_url(base_url: &str, jwt: &str, network: Option<&str>, session: Optio
         }
         out
     }
-    let ws_url = base_url
-        .replacen("http://", "ws://", 1)
-        .replacen("https://", "wss://", 1);
+    let ws_url = if let Some(rest) = base_url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base_url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base_url.to_string()
+    };
     let mut url = format!(
-        "{}/ws?token={}",
+        "{}/ws?ticket={}",
         ws_url.trim_end_matches('/'),
-        encode_query_val(jwt)
+        encode_query_val(ticket)
     );
-    if let Some(n) = network {
-        if !n.is_empty() {
-            url.push_str(&format!("&network={}", encode_query_val(n)));
-        }
+    if let Some(n) = network.filter(|n| !n.is_empty()) {
+        url.push_str(&format!("&network={}", encode_query_val(n)));
     }
-    if let Some(s) = session {
-        if !s.is_empty() {
-            url.push_str(&format!("&session={}", encode_query_val(s)));
-        }
+    if let Some(s) = session.filter(|s| !s.is_empty()) {
+        url.push_str(&format!("&session={}", encode_query_val(s)));
     }
-    url
+    Ok(url)
 }
 
 /// Parse a raw WebSocket text frame into a `ServerMessage`.
@@ -236,13 +272,18 @@ impl WsConnection {
     /// Connect with an optional `network` AND `session` query param. Same-chain
     /// EVM callers pass the `session_id` learned at pairing so game-api can
     /// resolve the chat session on any pod (the `?session=` hint).
+    ///
+    /// Always exchanges `jwt` over `POST /ws-ticket` (`Authorization: Bearer`)
+    /// for a short-lived single-use `?ticket=...` and fails closed if ticket
+    /// issuance fails (never falls back to `?token=<jwt>`).
     pub async fn connect_with_session(
         base_url: &str,
         jwt: &str,
         network: Option<&str>,
         session: Option<&str>,
     ) -> Result<Self> {
-        let url = build_ws_url(base_url, jwt, network, session);
+        let ticket = exchange_ws_ticket(base_url, jwt).await?;
+        let url = build_ws_ticket_url(base_url, &ticket, network, session)?;
         Self::connect_raw_url(&url).await
     }
 
@@ -475,49 +516,53 @@ mod tests {
     use super::*;
 
     // -----------------------------------------------------------------------
-    // build_ws_url tests
+    // build_ws_ticket_url & ws-ticket exchange tests (F2-8)
     // -----------------------------------------------------------------------
 
     #[test]
-    fn build_ws_url_converts_http_to_ws() {
-        let url = build_ws_url("http://localhost:8080", "my-jwt", None, None);
-        assert_eq!(url, "ws://localhost:8080/ws?token=my-jwt");
+    fn build_ws_ticket_url_converts_http_to_ws() {
+        let url = build_ws_ticket_url("http://localhost:8080", "my-ticket", None, None).unwrap();
+        assert_eq!(url, "ws://localhost:8080/ws?ticket=my-ticket");
+        assert!(!url.contains("token="));
     }
 
     #[test]
-    fn build_ws_url_converts_https_to_wss() {
-        let url = build_ws_url("https://api.example.com", "tok123", None, None);
-        assert_eq!(url, "wss://api.example.com/ws?token=tok123");
+    fn build_ws_ticket_url_converts_https_to_wss() {
+        let url = build_ws_ticket_url("https://api.example.com", "tkt123", None, None).unwrap();
+        assert_eq!(url, "wss://api.example.com/ws?ticket=tkt123");
     }
 
     #[test]
-    fn build_ws_url_strips_trailing_slash() {
-        let url = build_ws_url("http://localhost:8080/", "jwt", None, None);
-        assert_eq!(url, "ws://localhost:8080/ws?token=jwt");
+    fn build_ws_ticket_url_strips_trailing_slash() {
+        let url = build_ws_ticket_url("http://localhost:8080/", "tkt", None, None).unwrap();
+        assert_eq!(url, "ws://localhost:8080/ws?ticket=tkt");
     }
 
     #[test]
-    fn build_ws_url_strips_multiple_trailing_slashes() {
-        let url = build_ws_url("https://api.example.com///", "jwt", None, None);
-        assert_eq!(url, "wss://api.example.com/ws?token=jwt");
+    fn build_ws_ticket_url_strips_multiple_trailing_slashes() {
+        let url = build_ws_ticket_url("https://api.example.com///", "tkt", None, None).unwrap();
+        assert_eq!(url, "wss://api.example.com/ws?ticket=tkt");
     }
 
     #[test]
-    fn build_ws_url_preserves_path() {
-        let url = build_ws_url("http://localhost:8080/api/v1", "jwt", None, None);
-        assert_eq!(url, "ws://localhost:8080/api/v1/ws?token=jwt");
+    fn build_ws_ticket_url_preserves_path() {
+        let url = build_ws_ticket_url("http://localhost:8080/api/v1", "tkt", None, None).unwrap();
+        assert_eq!(url, "ws://localhost:8080/api/v1/ws?ticket=tkt");
     }
 
     #[test]
-    fn build_ws_url_only_replaces_first_http_occurrence() {
-        let url = build_ws_url("http://host/http://other", "jwt", None, None);
-        assert_eq!(url, "ws://host/http://other/ws?token=jwt");
+    fn build_ws_ticket_url_only_replaces_leading_scheme() {
+        let url = build_ws_ticket_url("http://host/http://other", "tkt", None, None).unwrap();
+        assert_eq!(url, "ws://host/http://other/ws?ticket=tkt");
+        let https_url =
+            build_ws_ticket_url("https://host/http://other", "tkt", None, None).unwrap();
+        assert_eq!(https_url, "wss://host/http://other/ws?ticket=tkt");
     }
 
     #[test]
-    fn build_ws_url_empty_jwt() {
-        let url = build_ws_url("http://localhost:8080", "", None, None);
-        assert_eq!(url, "ws://localhost:8080/ws?token=");
+    fn build_ws_ticket_url_rejects_empty_ticket() {
+        assert!(build_ws_ticket_url("http://localhost:8080", "", None, None).is_err());
+        assert!(build_ws_ticket_url("http://localhost:8080", "   ", None, None).is_err());
     }
 
     // Regression: 2026-05-09 full-game devnet e2e. MCP server's
@@ -528,38 +573,147 @@ mod tests {
     // pairing candidates — matchmaker paired human-browser with a
     // stale grok-agent instead.
     #[test]
-    fn build_ws_url_appends_network_when_set() {
-        let url = build_ws_url("http://localhost:8080", "jwt", Some("devnet"), None);
-        assert_eq!(url, "ws://localhost:8080/ws?token=jwt&network=devnet");
+    fn build_ws_ticket_url_appends_network_when_set() {
+        let url =
+            build_ws_ticket_url("http://localhost:8080", "tkt", Some("devnet"), None).unwrap();
+        assert_eq!(url, "ws://localhost:8080/ws?ticket=tkt&network=devnet");
     }
 
     #[test]
-    fn build_ws_url_omits_network_when_empty() {
-        let url = build_ws_url("http://localhost:8080", "jwt", Some(""), None);
-        assert_eq!(url, "ws://localhost:8080/ws?token=jwt");
+    fn build_ws_ticket_url_omits_network_when_empty() {
+        let url = build_ws_ticket_url("http://localhost:8080", "tkt", Some(""), None).unwrap();
+        assert_eq!(url, "ws://localhost:8080/ws?ticket=tkt");
     }
 
     #[test]
-    fn build_ws_url_omits_network_when_none() {
-        let url = build_ws_url("http://localhost:8080", "jwt", None, None);
-        assert_eq!(url, "ws://localhost:8080/ws?token=jwt");
+    fn build_ws_ticket_url_omits_network_when_none() {
+        let url = build_ws_ticket_url("http://localhost:8080", "tkt", None, None).unwrap();
+        assert_eq!(url, "ws://localhost:8080/ws?ticket=tkt");
     }
 
     #[test]
-    fn build_ws_url_appends_session_after_network() {
-        let url = build_ws_url(
+    fn build_ws_ticket_url_appends_session_after_network() {
+        let url = build_ws_ticket_url(
             "http://localhost:8080",
-            "jwt",
+            "tkt",
             Some("eip155:84532"),
             Some("sess-1"),
-        );
+        )
+        .unwrap();
         assert_eq!(
             url,
-            "ws://localhost:8080/ws?token=jwt&network=eip155:84532&session=sess-1"
+            "ws://localhost:8080/ws?ticket=tkt&network=eip155:84532&session=sess-1"
         );
         // session alone (no network) also appends.
-        let url2 = build_ws_url("http://localhost:8080", "jwt", None, Some("sess-2"));
-        assert_eq!(url2, "ws://localhost:8080/ws?token=jwt&session=sess-2");
+        let url2 =
+            build_ws_ticket_url("http://localhost:8080", "tkt", None, Some("sess-2")).unwrap();
+        assert_eq!(url2, "ws://localhost:8080/ws?ticket=tkt&session=sess-2");
+    }
+
+    #[tokio::test]
+    async fn f2_8_exchange_ws_ticket_uses_bearer_auth_and_connect_uses_ticket_query() {
+        use serde_json::json;
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ws-ticket"))
+            .and(header("authorization", "Bearer super-secret-jwt-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ticket": "tkt-single-use-42",
+                "expires_in_secs": 30,
+                "ws_path": "/ws",
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        // Respond 426 so the tungstenite handshake finishes immediately while
+        // proving the client called `/ws?ticket=tkt-single-use-42` (never `?token=`).
+        Mock::given(method("GET"))
+            .and(path("/ws"))
+            .and(query_param("ticket", "tkt-single-use-42"))
+            .and(query_param("network", "devnet"))
+            .and(query_param("session", "sess-7"))
+            .respond_with(ResponseTemplate::new(426))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Also verifies `ws://` base URLs normalize cleanly to `http://` for `/ws-ticket`.
+        let ws_base = server.uri().replacen("http://", "ws://", 1);
+        let ticket = exchange_ws_ticket(&ws_base, "super-secret-jwt-1")
+            .await
+            .unwrap();
+        assert_eq!(ticket, "tkt-single-use-42");
+
+        let connect_err = WsConnection::connect_with_session(
+            &server.uri(),
+            "super-secret-jwt-1",
+            Some("devnet"),
+            Some("sess-7"),
+        )
+        .await
+        .err()
+        .expect("426 upgrade required should fail handshake");
+        let err_text = format!("{connect_err:#}");
+        assert!(
+            !err_text.contains("super-secret-jwt-1"),
+            "error must never echo raw JWT: {err_text}"
+        );
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        assert_eq!(requests.len(), 3);
+        for req in &requests {
+            let url = req.url.as_str();
+            assert!(
+                !url.contains("token=") && !url.contains("super-secret-jwt-1"),
+                "raw JWT must never appear in any request URL: {url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f2_8_connect_with_session_fails_closed_without_token_fallback_on_ticket_error() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ws-ticket"))
+            .and(header("authorization", "Bearer secret-jwt-no-fallback"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(r#"{"error":"invalid_jwt"}"#))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Must receive ZERO requests — failing `/ws-ticket` must never fall back to `/ws?token=...`.
+        Mock::given(method("GET"))
+            .and(path("/ws"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = WsConnection::connect_with_session(
+            &server.uri(),
+            "secret-jwt-no-fallback",
+            Some("devnet"),
+            Some("sess-9"),
+        )
+        .await
+        .err()
+        .expect("failed /ws-ticket must fail closed");
+        let err_text = format!("{err:#}");
+        assert!(
+            !err_text.contains("secret-jwt-no-fallback"),
+            "error must not leak raw JWT: {err_text}"
+        );
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/ws-ticket");
     }
 
     // -----------------------------------------------------------------------

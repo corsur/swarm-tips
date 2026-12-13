@@ -398,6 +398,8 @@ describe("extension-credit", () => {
       unbacked.publicKey,
       program.programId
     );
+    let unbackedFailed = false;
+    let unbackedErr: unknown;
     try {
       await program.methods
         .openAdvance(ADVANCE)
@@ -410,10 +412,14 @@ describe("extension-credit", () => {
         })
         .signers([backerKp])
         .rpc();
-      assert.fail("expected AccountNotInitialized");
     } catch (e) {
-      assert.include(`${e}`, "AccountNotInitialized");
+      unbackedFailed = true;
+      unbackedErr = e;
     }
+    if (!unbackedFailed) {
+      assert.fail("expected AccountNotInitialized");
+    }
+    assert.include(`${unbackedErr}`, "AccountNotInitialized");
 
     // Backed extension that entered unbonding must be rejected with ExtensionUnbonding.
     const unbondingRecipient = Keypair.generate();
@@ -432,6 +438,8 @@ describe("extension-credit", () => {
       unbondingRecipient.publicKey,
       program.programId
     );
+    let unbondingFailed = false;
+    let unbondingErr: unknown;
     try {
       await program.methods
         .openAdvance(ADVANCE)
@@ -444,10 +452,14 @@ describe("extension-credit", () => {
         })
         .signers([backerKp])
         .rpc();
-      assert.fail("expected ExtensionUnbonding");
     } catch (e) {
-      assert.include(`${e}`, "ExtensionUnbonding");
+      unbondingFailed = true;
+      unbondingErr = e;
     }
+    if (!unbondingFailed) {
+      assert.fail("expected ExtensionUnbonding");
+    }
+    assert.include(`${unbondingErr}`, "ExtensionUnbonding");
   });
 
   it("rejects an advance below the minimum", async () => {
@@ -458,6 +470,8 @@ describe("extension-credit", () => {
       recipient.publicKey,
       program.programId
     );
+    let minFailed = false;
+    let minErr: unknown;
     try {
       await program.methods
         .openAdvance(new BN(MIN_ADVANCE_LAMPORTS - 1))
@@ -470,10 +484,14 @@ describe("extension-credit", () => {
         })
         .signers([backerKp])
         .rpc();
-      assert.fail("expected AdvanceTooLow");
     } catch (e) {
-      assert.include(`${e}`, "AdvanceTooLow");
+      minFailed = true;
+      minErr = e;
     }
+    if (!minFailed) {
+      assert.fail("expected AdvanceTooLow");
+    }
+    assert.include(`${minErr}`, "AdvanceTooLow");
   });
 
   it("rejects closing before fully recouped", async () => {
@@ -495,6 +513,8 @@ describe("extension-credit", () => {
       })
       .signers([backerKp])
       .rpc();
+    let closeFailed = false;
+    let closeErr: unknown;
     try {
       await program.methods
         .closeAdvance()
@@ -505,10 +525,14 @@ describe("extension-credit", () => {
         })
         .signers([backerKp])
         .rpc();
-      assert.fail("expected NotFullyRecouped");
     } catch (e) {
-      assert.include(`${e}`, "NotFullyRecouped");
+      closeFailed = true;
+      closeErr = e;
     }
+    if (!closeFailed) {
+      assert.fail("expected NotFullyRecouped");
+    }
+    assert.include(`${closeErr}`, "NotFullyRecouped");
   });
 
   it("open_advance with pre-existing lamports < rentFloor on closed PDA forwards 100% to recipient and charges backer full rent (P1-03)", async () => {

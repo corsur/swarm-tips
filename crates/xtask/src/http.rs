@@ -103,11 +103,76 @@ fn validate_bearer_token(token: &str) -> std::result::Result<(), HttpFailure> {
     Ok(())
 }
 
+fn parse_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_host, rest) = after_open.split_once(']')?;
+        if ipv6_host.is_empty()
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return None;
+        }
+        let port = match rest {
+            "" => None,
+            other => {
+                let port_str = other.strip_prefix(':')?;
+                if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                Some(port_str.parse::<u16>().ok()?)
+            }
+        };
+        let host_len = ipv6_host.len().checked_add(2)?;
+        return Some((&authority[..host_len], port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(port_str.parse::<u16>().ok()?))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || !host.bytes().any(|b| b.is_ascii_alphanumeric())
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn is_allowed_http_url(url: &str) -> bool {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return parse_authority(authority).is_some();
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let Some((host, _port)) = parse_authority(authority) else {
+            return false;
+        };
+        return host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]";
+    }
+    false
+}
+
 impl HttpTransport for CurlTransport {
     fn send(&self, request: &HttpRequest<'_>) -> std::result::Result<Vec<u8>, HttpFailure> {
-        if !request.url.starts_with("https://") && !request.url.starts_with("http://127.0.0.1") {
+        if !is_allowed_http_url(request.url) {
             return Err(HttpFailure::Transport(format!(
-                "refusing non-HTTPS URL: {}",
+                "refusing non-HTTPS or non-loopback URL: {}",
                 request.url
             )));
         }
@@ -277,4 +342,73 @@ pub fn git_is_ancestor(ancestor: &str, descendant: &str) -> Result<bool> {
         .status()
         .context("failed to invoke `git merge-base --is-ancestor`")?;
     Ok(status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f2_9_http_url_validator_rejects_loopback_prefix_spoofs_and_allows_valid_targets() {
+        for allowed in [
+            "https://storage.googleapis.com/storage/v1/b/test/o",
+            "https://firestore.googleapis.com:443/v1/projects/p",
+            "https://[2606:4700:4700::1111]/v1",
+            "http://127.0.0.1",
+            "http://127.0.0.1/",
+            "http://127.0.0.1:8080/v1/test?x=1",
+            "http://localhost:8080/v1/test",
+            "http://LOCALHOST/v1/test",
+            "http://[::1]:8080/v1/test",
+            "http://[::1]/v1/test",
+        ] {
+            assert!(
+                is_allowed_http_url(allowed),
+                "expected allowed URL: {allowed}"
+            );
+        }
+
+        let rejected = [
+            // Classic prefix-match spoofs against `starts_with("http://127.0.0.1")`
+            "http://127.0.0.1.evil.com/leak",
+            "http://127.0.0.1.nip.io:8080/leak",
+            "http://127.0.0.1@evil.com/leak",
+            "http://127.0.0.1:80@evil.com/leak",
+            "http://127.0.0.1\\@evil.com/leak",
+            "http://localhost.evil.com/leak",
+            "http://[::1].evil.com/leak",
+            // Invalid ports / non-loopback HTTP / userinfo / control chars / wrong schemes
+            "http://127.0.0.1:/bad",
+            "http://127.0.0.1:notaport/bad",
+            "http://127.0.0.1:99999/bad",
+            "http://169.254.169.254/latest/meta-data",
+            "http://example.com/plain",
+            "https://user:pass@storage.googleapis.com/o",
+            "https:///missing-host",
+            "https://.../bad",
+            "https://storage.googleapis.com/o\nX-Header: 1",
+            "file:///etc/passwd",
+            "ftp://127.0.0.1/file",
+        ];
+
+        let transport = CurlTransport;
+        for url in rejected {
+            assert!(!is_allowed_http_url(url), "expected rejected URL: {url}");
+            let err = transport
+                .send(&HttpRequest {
+                    method: "GET",
+                    url,
+                    bearer_token: Some("tok-123"),
+                    content_type: None,
+                    body: None,
+                })
+                .expect_err(
+                    "CurlTransport::send must reject spoofed/non-HTTPS URL before spawning curl",
+                );
+            assert!(
+                matches!(err, HttpFailure::Transport(ref msg) if msg.contains("refusing")),
+                "expected Transport refusal for {url}, got {err:?}"
+            );
+        }
+    }
 }

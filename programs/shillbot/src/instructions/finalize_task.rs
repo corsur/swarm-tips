@@ -23,10 +23,15 @@ pub fn finalize_task(ctx: Context<FinalizeTask>) -> Result<()> {
         true,
     )
     .map_err(|err| error!(ShillbotError::from(err)))?;
-    validate_payout_recipient(&ctx.accounts.agent, task, ctx.remaining_accounts)?;
     let payment_amount = plan.to_agent;
     let fee_amount = plan.to_treasury;
     let remainder = plan.to_client;
+    let payout_target = validate_payout_recipient(
+        &ctx.accounts.agent,
+        task,
+        ctx.remaining_accounts,
+        payment_amount,
+    )?;
     // Effects
     let task = &mut ctx.accounts.task;
     task.state = TaskState::from_core(plan.next_task.status)?;
@@ -42,9 +47,13 @@ pub fn finalize_task(ctx: Context<FinalizeTask>) -> Result<()> {
         )?;
     }
     // Interactions: distribute payment, fee, and remainder.
+    let agent_dest = match payout_target {
+        ResolvedPayoutTarget::Agent => ctx.accounts.agent.to_account_info(),
+        ResolvedPayoutTarget::TreasuryFallback => ctx.accounts.treasury.to_account_info(),
+    };
     distribute_finalized_payment(
         &task.to_account_info(),
-        &ctx.accounts.agent.to_account_info(),
+        &agent_dest,
         &ctx.accounts.treasury.to_account_info(),
         &ctx.accounts.client.to_account_info(),
         payment_amount,
@@ -58,6 +67,22 @@ pub fn finalize_task(ctx: Context<FinalizeTask>) -> Result<()> {
         fee_amount,
     });
     Ok(())
+}
+
+/// Resolved destination for the agent's payout leg across `finalize_task`,
+/// `resolve_challenge`, and `resolve_challenge_default` (`F1-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedPayoutTarget {
+    /// Credit `ctx.accounts.agent` directly (valid `payout_to`, or `task.agent`
+    /// — including when `task.agent` has non-empty data or non-system owner, since
+    /// Solana direct lamport credit succeeds for any writable non-executable account).
+    Agent,
+    /// Redirect the agent's lamports to `ctx.accounts.treasury` when `task.agent`
+    /// itself cannot be credited by the Solana runtime (executable account,
+    /// forbidden system/program/sysvar pubkey, or 0-lamport System account receiving
+    /// below rent exemption), ensuring a malicious agent can never freeze client
+    /// escrow refunds, task rent, treasury fees, or challenger bonds.
+    TreasuryFallback,
 }
 
 /// Validates that `agent` is the legitimate payout recipient (`task.agent` when
@@ -119,40 +144,73 @@ pub(crate) fn can_fallback_on_closed_payout_vault(
     )
 }
 
+/// Determines whether direct lamport credit (`transfer_lamports`) to `task.agent`
+/// will succeed in the Solana runtime, or must fall back to `treasury` so a
+/// malicious agent can never freeze client escrow, rent, or challenger bonds (`F1-1`).
+fn classify_task_agent_creditability(
+    agent: &AccountInfo,
+    payout_amount: u64,
+    zero_byte_rent_floor: u64,
+) -> ResolvedPayoutTarget {
+    if agent.executable
+        || crate::instructions::set_payout_to::is_forbidden_payout_pubkey(&agent.key())
+    {
+        return ResolvedPayoutTarget::TreasuryFallback;
+    }
+    if agent.owner == &anchor_lang::system_program::ID
+        && agent.data_is_empty()
+        && agent.lamports().saturating_add(payout_amount) < zero_byte_rent_floor
+    {
+        return ResolvedPayoutTarget::TreasuryFallback;
+    }
+    ResolvedPayoutTarget::Agent
+}
+
 pub(crate) fn validate_payout_recipient(
     agent: &AccountInfo,
     task: &Task,
     remaining_accounts: &[AccountInfo],
-) -> Result<()> {
+    payout_amount: u64,
+) -> Result<ResolvedPayoutTarget> {
     let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
-    validate_payout_recipient_with_rent_floor(agent, task, remaining_accounts, zero_byte_rent_floor)
+    validate_payout_recipient_with_rent_floor(
+        agent,
+        task,
+        remaining_accounts,
+        payout_amount,
+        zero_byte_rent_floor,
+    )
 }
 
 pub(crate) fn validate_payout_recipient_with_rent_floor(
     agent: &AccountInfo,
     task: &Task,
     remaining_accounts: &[AccountInfo],
+    payout_amount: u64,
     zero_byte_rent_floor: u64,
-) -> Result<()> {
+) -> Result<ResolvedPayoutTarget> {
+    // F1-1: When the agent receives 0 lamports, skip recipient validation
+    // completely so a malicious agent can never freeze client refunds, task
+    // rent, treasury fees, or challenger bonds.
+    if payout_amount == 0 {
+        return Ok(ResolvedPayoutTarget::Agent);
+    }
     if task.payout_to == Pubkey::default() {
         require!(agent.key() == task.agent, ShillbotError::NotTaskAgent);
-        require!(
-            !agent.executable
-                && !crate::instructions::set_payout_to::is_forbidden_payout_pubkey(&agent.key())
-                && agent.owner == &anchor_lang::system_program::ID
-                && agent.data_is_empty(),
-            ShillbotError::InvalidPayoutTarget
-        );
-        return Ok(());
+        return Ok(classify_task_agent_creditability(
+            agent,
+            payout_amount,
+            zero_byte_rent_floor,
+        ));
     }
     if agent.key() == task.payout_to {
         validate_payout_destination_account(agent, &task.agent)?;
-        return Ok(());
+        return Ok(ResolvedPayoutTarget::Agent);
     }
     if agent.key() == task.agent {
         let allow_closed_vault_fallback = can_fallback_on_closed_payout_vault(
             task.payout_route_kind,
-            task.payment_amount,
+            payout_amount,
             zero_byte_rent_floor,
         );
         let payout_vault_closed_or_invalid = remaining_accounts.iter().any(|acc| {
@@ -164,14 +222,11 @@ pub(crate) fn validate_payout_recipient_with_rent_floor(
                     || !is_valid_payout_destination_info(acc, &task.agent))
         });
         require!(payout_vault_closed_or_invalid, ShillbotError::NotTaskAgent);
-        require!(
-            !agent.executable
-                && !crate::instructions::set_payout_to::is_forbidden_payout_pubkey(&agent.key())
-                && agent.owner == &anchor_lang::system_program::ID
-                && agent.data_is_empty(),
-            ShillbotError::InvalidPayoutTarget
-        );
-        return Ok(());
+        return Ok(classify_task_agent_creditability(
+            agent,
+            payout_amount,
+            zero_byte_rent_floor,
+        ));
     }
     Err(error!(ShillbotError::NotTaskAgent))
 }
@@ -393,18 +448,23 @@ mod tests {
             &agent_info,
             &explicit_task,
             std::slice::from_ref(&zero_dest_info),
+            explicit_task.payment_amount,
             zero_byte_rent,
         )
         .is_err());
 
         // Paying the explicit 0-lamport System EOA directly succeeds.
-        assert!(validate_payout_recipient_with_rent_floor(
-            &zero_dest_info,
-            &explicit_task,
-            &[],
-            zero_byte_rent,
-        )
-        .is_ok());
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &zero_dest_info,
+                &explicit_task,
+                &[],
+                explicit_task.payment_amount,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
 
         // Explicit System EOA route with sub-rent payment (0 < payment < rent_floor): fallback allowed to avoid bricking.
         let dust_task = sample_task_with_route(
@@ -413,13 +473,30 @@ mod tests {
             PAYOUT_ROUTE_SYSTEM_WALLET,
             zero_byte_rent.saturating_sub(1),
         );
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &agent_info,
+                &dust_task,
+                std::slice::from_ref(&zero_dest_info),
+                dust_task.payment_amount,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
+
+        // F1-5: When task.payment_amount is below rent_floor (e.g. 0), but combined
+        // escrow_to_agent + bond_to_agent >= rent_floor, closed-vault fallback on
+        // an explicit System EOA route MUST be rejected!
+        let combined_payout = dust_task.payment_amount.saturating_add(5_000_000);
         assert!(validate_payout_recipient_with_rent_floor(
             &agent_info,
             &dust_task,
             std::slice::from_ref(&zero_dest_info),
+            combined_payout,
             zero_byte_rent,
         )
-        .is_ok());
+        .is_err());
 
         // Extension-credit Advance PDA route closed to 0 lamports: fallback to task.agent allowed.
         let credit_task = sample_task_with_route(
@@ -428,13 +505,17 @@ mod tests {
             PAYOUT_ROUTE_EXTENSION_CREDIT,
             5_000_000,
         );
-        assert!(validate_payout_recipient_with_rent_floor(
-            &agent_info,
-            &credit_task,
-            std::slice::from_ref(&zero_dest_info),
-            zero_byte_rent,
-        )
-        .is_ok());
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &agent_info,
+                &credit_task,
+                std::slice::from_ref(&zero_dest_info),
+                credit_task.payment_amount,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
 
         // Legacy pre-upgrade task (payout_route_kind == 0) closed to 0 lamports: fallback preserved.
         let legacy_task = sample_task_with_route(
@@ -443,12 +524,144 @@ mod tests {
             PAYOUT_ROUTE_UNSET_OR_LEGACY,
             5_000_000,
         );
-        assert!(validate_payout_recipient_with_rent_floor(
-            &agent_info,
-            &legacy_task,
-            std::slice::from_ref(&zero_dest_info),
-            zero_byte_rent,
-        )
-        .is_ok());
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &agent_info,
+                &legacy_task,
+                std::slice::from_ref(&zero_dest_info),
+                legacy_task.payment_amount,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
+    }
+
+    #[test]
+    fn f1_1_zero_payout_skips_validation_and_allocated_or_assigned_agent_never_freezes_escrow() {
+        let zero_byte_rent: u64 = 890_880;
+        let agent_key = Pubkey::new_unique();
+        let sys_owner = anchor_lang::system_program::ID;
+        let other_program = Pubkey::new_unique();
+
+        // 1) Malicious agent called SystemProgram::allocate(agent, 1) -> data_len == 1.
+        let mut alloc_lamports = 2_000_000u64;
+        let mut alloc_data = vec![0u8; 1];
+        let alloc_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut alloc_lamports,
+            &mut alloc_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        let task = sample_task_with_route(
+            agent_key,
+            Pubkey::default(),
+            PAYOUT_ROUTE_UNSET_OR_LEGACY,
+            5_000_000,
+        );
+        // Direct lamport credit works natively for non-executable allocated accounts.
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &alloc_agent_info,
+                &task,
+                &[],
+                5_000_000,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
+
+        // 2) Malicious agent assigned account to another program (owner != System).
+        let mut assigned_lamports = 2_000_000u64;
+        let mut assigned_data = vec![1u8; 32];
+        let assigned_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut assigned_lamports,
+            &mut assigned_data,
+            &other_program,
+            false,
+            0,
+        );
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &assigned_agent_info,
+                &task,
+                &[],
+                5_000_000,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
+
+        // 3) Executable agent account redirects agent payout to treasury instead of reverting.
+        let mut exec_lamports = 2_000_000u64;
+        let mut exec_data = vec![0u8; 36];
+        let exec_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut exec_lamports,
+            &mut exec_data,
+            &other_program,
+            true,
+            0,
+        );
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &exec_agent_info,
+                &task,
+                &[],
+                5_000_000,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::TreasuryFallback
+        );
+
+        // 4) When payout_amount == 0, validation is skipped completely (even for executable/wrong accounts).
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &exec_agent_info,
+                &task,
+                &[],
+                0,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
+
+        // 5) Drained 0-lamport System account receiving sub-rent payout falls back to treasury.
+        let mut empty_lamports = 0u64;
+        let mut empty_data = vec![];
+        let empty_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut empty_lamports,
+            &mut empty_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &empty_agent_info,
+                &task,
+                &[],
+                zero_byte_rent.saturating_sub(1),
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::TreasuryFallback
+        );
     }
 }

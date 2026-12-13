@@ -57,12 +57,18 @@ const MAX_SCORE = 1_000_000;
 const CHALLENGE_WINDOW = 3600;
 
 async function expectErr(p: Promise<unknown>, pattern: RegExp): Promise<void> {
+  let failed = false;
+  let caught: unknown;
   try {
     await p;
-    assert.fail(`expected ${pattern}, got success`);
   } catch (e: unknown) {
-    assert.match(String(e), pattern);
+    failed = true;
+    caught = e;
   }
+  if (!failed) {
+    assert.fail(`expected ${pattern}, got success`);
+  }
+  assert.match(String(caught), pattern);
 }
 
 describe("shillbot-guards (bankrun, discrete)", () => {

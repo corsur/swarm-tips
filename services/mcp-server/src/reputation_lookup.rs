@@ -4,22 +4,25 @@ use axum::{http::StatusCode, response::IntoResponse, Json};
 use firestore::FirestoreDb;
 use std::{collections::HashMap, sync::Arc};
 
-fn wallet_address(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn wallet_address(raw: &str) -> Result<String, &'static str> {
     let raw = raw.trim();
     let native = if raw.contains(':') {
         let account = chain_core::AccountId::parse(raw)
             .map_err(|_| "Enter a valid Solana or EVM wallet address")?;
         let evm = account.chain().namespace() == chain_core::Namespace::Eip155;
-        if evm != account.address().starts_with("0x") {
+        let is_hex_prefixed =
+            account.address().starts_with("0x") || account.address().starts_with("0X");
+        if evm != is_hex_prefixed {
             return Err("Wallet address does not match its chain family");
         }
         account.address().to_owned()
     } else {
         raw.to_owned()
     };
-    if native.starts_with("0x") {
-        crate::xchain::evm_account_id(&native).map_err(|_| "Enter a valid EVM wallet address")?;
-        return Ok(native.to_lowercase());
+    if native.starts_with("0x") || native.starts_with("0X") {
+        let lower = native.to_ascii_lowercase();
+        crate::xchain::evm_account_id(&lower).map_err(|_| "Enter a valid EVM wallet address")?;
+        return Ok(lower);
     }
     native
         .parse::<solana_sdk::pubkey::Pubkey>()

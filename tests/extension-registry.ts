@@ -127,6 +127,8 @@ describe("extension-registry", () => {
     assert.isAbove(pdaBal, BOND.toNumber(), "PDA holds bond + rent");
 
     // Premature withdraw before request_unbond must fail with UnbondNotRequested.
+    let prematureFailed = false;
+    let prematureErr: unknown;
     try {
       await program.methods
         .withdrawExtension()
@@ -140,10 +142,14 @@ describe("extension-registry", () => {
         })
         .signers([extender])
         .rpc();
-      assert.fail("expected UnbondNotRequested");
     } catch (e) {
-      assert.include(`${e}`, "UnbondNotRequested");
+      prematureFailed = true;
+      prematureErr = e;
     }
+    if (!prematureFailed) {
+      assert.fail("expected UnbondNotRequested");
+    }
+    assert.include(`${prematureErr}`, "UnbondNotRequested");
 
     await program.methods
       .requestUnbond()
@@ -158,6 +164,8 @@ describe("extension-registry", () => {
     const tReq = await now();
     // 1 second before cooldown expires must fail with UnbondCooldownActive.
     await warpTo(tReq + UNBOND_COOLDOWN_SECS - 1);
+    let cooldownFailed = false;
+    let cooldownErr: unknown;
     try {
       await program.methods
         .withdrawExtension()
@@ -171,10 +179,14 @@ describe("extension-registry", () => {
         })
         .signers([extender])
         .rpc();
-      assert.fail("expected UnbondCooldownActive");
     } catch (e) {
-      assert.include(`${e}`, "UnbondCooldownActive");
+      cooldownFailed = true;
+      cooldownErr = e;
     }
+    if (!cooldownFailed) {
+      assert.fail("expected UnbondCooldownActive");
+    }
+    assert.include(`${cooldownErr}`, "UnbondCooldownActive");
 
     // At exact cooldown boundary, withdraw succeeds and returns bond + rent.
     await warpTo(tReq + UNBOND_COOLDOWN_SECS);
@@ -282,6 +294,8 @@ describe("extension-registry", () => {
       recipient.publicKey,
       program.programId
     );
+    let typeFailed = false;
+    let typeErr: unknown;
     try {
       await program.methods
         .submitExtension(TYPE_MENTORSHIP, BOND)
@@ -293,10 +307,14 @@ describe("extension-registry", () => {
         })
         .signers([extender])
         .rpc();
-      assert.fail("expected UnsupportedExtensionType");
     } catch (e) {
-      assert.include(`${e}`, "UnsupportedExtensionType");
+      typeFailed = true;
+      typeErr = e;
     }
+    if (!typeFailed) {
+      assert.fail("expected UnsupportedExtensionType");
+    }
+    assert.include(`${typeErr}`, "UnsupportedExtensionType");
   });
 
   it("rejects a bond below the minimum", async () => {
@@ -308,6 +326,8 @@ describe("extension-registry", () => {
       recipient.publicKey,
       program.programId
     );
+    let bondFailed = false;
+    let bondErr: unknown;
     try {
       await program.methods
         .submitExtension(
@@ -322,10 +342,14 @@ describe("extension-registry", () => {
         })
         .signers([extender])
         .rpc();
-      assert.fail("expected BondTooLow");
     } catch (e) {
-      assert.include(`${e}`, "BondTooLow");
+      bondFailed = true;
+      bondErr = e;
     }
+    if (!bondFailed) {
+      assert.fail("expected BondTooLow");
+    }
+    assert.include(`${bondErr}`, "BondTooLow");
   });
 
   it("rejects self-extension", async () => {
@@ -336,6 +360,8 @@ describe("extension-registry", () => {
       extender.publicKey,
       program.programId
     );
+    let selfFailed = false;
+    let selfErr: unknown;
     try {
       await program.methods
         .submitExtension(TYPE_CAPABILITY_VALIDATION, BOND)
@@ -347,10 +373,14 @@ describe("extension-registry", () => {
         })
         .signers([extender])
         .rpc();
-      assert.fail("expected SelfExtension");
     } catch (e) {
-      assert.include(`${e}`, "SelfExtension");
+      selfFailed = true;
+      selfErr = e;
     }
+    if (!selfFailed) {
+      assert.fail("expected SelfExtension");
+    }
+    assert.include(`${selfErr}`, "SelfExtension");
   });
 
   it("rejects default from a non-authority signer", async () => {
@@ -376,6 +406,8 @@ describe("extension-registry", () => {
       .signers([extender])
       .rpc();
 
+    let authFailed = false;
+    let authErr: unknown;
     try {
       await program.methods
         .defaultExtension()
@@ -389,9 +421,13 @@ describe("extension-registry", () => {
         })
         .signers([intruder])
         .rpc();
-      assert.fail("expected NotAuthority");
     } catch (e) {
-      assert.include(`${e}`, "NotAuthority");
+      authFailed = true;
+      authErr = e;
     }
+    if (!authFailed) {
+      assert.fail("expected NotAuthority");
+    }
+    assert.include(`${authErr}`, "NotAuthority");
   });
 });

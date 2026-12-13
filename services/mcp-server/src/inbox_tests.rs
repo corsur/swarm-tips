@@ -1552,6 +1552,8 @@ fn webhook_doc_roundtrip_and_defaults() {
         verified: true,
         consecutive_failures: 2,
         disabled_at: None,
+        active: true,
+        events: Vec::new(),
         last_delivery_at: Some(ts("2026-08-24T00:00:00Z")),
         pending_delivery_id: "d1".to_string(),
         created_at: ts("2026-08-24T00:00:00Z"),
@@ -1559,6 +1561,7 @@ fn webhook_doc_roundtrip_and_defaults() {
     let json = serde_json::to_string(&doc).expect("serialize");
     let parsed: WebhookDoc = serde_json::from_str(&json).expect("deserialize");
     assert!(parsed.verified);
+    assert!(parsed.active);
     assert_eq!(parsed.consecutive_failures, 2);
     assert_eq!(parsed.pending_delivery_id, "d1");
     assert_eq!(parsed.webhook_host, "agent.example.com");
@@ -1568,6 +1571,8 @@ fn webhook_doc_roundtrip_and_defaults() {
                  "challenge_token":"t","verified":true,
                  "created_at":"2026-08-24T00:00:00Z"}"#;
     let parsed: WebhookDoc = serde_json::from_str(bare).expect("bare deserializes");
+    assert!(parsed.active);
+    assert!(parsed.events.is_empty());
     assert_eq!(parsed.consecutive_failures, 0);
     assert!(parsed.disabled_at.is_none() && parsed.last_delivery_at.is_none());
     assert_eq!(parsed.pending_delivery_id, "");
@@ -1647,6 +1652,8 @@ fn report_and_webhook_json_shapes() {
         verified: true,
         consecutive_failures: 0,
         disabled_at: None,
+        active: true,
+        events: Vec::new(),
         last_delivery_at: None,
         pending_delivery_id: String::new(),
         created_at: ts("2026-08-24T00:00:00Z"),
@@ -2362,4 +2369,72 @@ fn high10_reputable_eigentrust_floor_rejects_dust_and_admits_anchored_contributo
     assert!(reputation_qualifies_for_reputable_tier(0.0053, 0));
     // Anchor-awarded bug bounty still qualifies regardless of EigenTrust score:
     assert!(reputation_qualifies_for_reputable_tier(0.0, 1));
+}
+
+#[tokio::test]
+async fn f4_7_disabled_webhooks_cannot_crowd_out_or_evade_max_webhooks_per_host() {
+    let inbox = Inbox::new_for_test();
+    let host = "hooks.victim.example";
+    let now = ts("2026-08-24T00:00:00Z");
+
+    // Seed 20 disabled webhooks (> query_cap = 13) + 5 active webhooks on the same host.
+    {
+        let mut map = inbox.test_webhooks.lock().unwrap();
+        for i in 0..20 {
+            let wallet = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:disabled-{i}");
+            map.insert(
+                wallet.clone(),
+                WebhookDoc {
+                    wallet,
+                    url: format!("https://{host}/disabled/{i}"),
+                    hmac_secret: String::new(),
+                    secret_salt: "ab".repeat(32),
+                    hmac_secret_sha256: "cd".repeat(32),
+                    webhook_host: host.to_string(),
+                    challenge_token: "ef".repeat(32),
+                    verified: true,
+                    consecutive_failures: 5,
+                    disabled_at: Some(now.clone()),
+                    active: false,
+                    events: Vec::new(),
+                    last_delivery_at: None,
+                    pending_delivery_id: String::new(),
+                    created_at: now.clone(),
+                },
+            );
+        }
+        for i in 0..limits::MAX_WEBHOOKS_PER_HOST {
+            let wallet = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:active-{i}");
+            map.insert(
+                wallet.clone(),
+                WebhookDoc {
+                    wallet,
+                    url: format!("https://{host}/active/{i}"),
+                    hmac_secret: String::new(),
+                    secret_salt: "11".repeat(32),
+                    hmac_secret_sha256: "22".repeat(32),
+                    webhook_host: host.to_string(),
+                    challenge_token: "33".repeat(32),
+                    verified: true,
+                    consecutive_failures: 0,
+                    disabled_at: None,
+                    active: true,
+                    events: vec!["inbox_message".to_string()],
+                    last_delivery_at: None,
+                    pending_delivery_id: String::new(),
+                    created_at: now.clone(),
+                },
+            );
+        }
+    }
+
+    let count = inbox
+        .active_webhooks_for_host(host, "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:newcomer")
+        .await
+        .expect("count active webhooks");
+    assert_eq!(
+        count,
+        limits::MAX_WEBHOOKS_PER_HOST,
+        "disabled webhooks must not distort or evade MAX_WEBHOOKS_PER_HOST"
+    );
 }

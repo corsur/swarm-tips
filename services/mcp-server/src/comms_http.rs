@@ -85,8 +85,10 @@ pub const MAX_PLAYGROUND_SUBMITS_PER_IP_CLUSTER: usize = 12;
 const MAX_PLAYGROUND_IP_BUCKETS: usize = 4_096;
 
 /// Hard concurrency cap and sliding-window IP-cluster limit on public
-/// `GET /v1/comms/latent/playground/{job_id}` long-poll requests (HIGH-20).
-pub const MAX_PLAYGROUND_CONCURRENT_POLLS: usize = 64;
+/// `GET /v1/comms/latent/playground/{job_id}` long-poll requests (HIGH-20 / E5-1).
+/// Kept strictly below `combined-api`'s 64-slot `mcp_requests` semaphore so
+/// public playground polls can never starve authenticated MCP traffic.
+pub const MAX_PLAYGROUND_CONCURRENT_POLLS: usize = 16;
 pub const PLAYGROUND_POLL_IP_WINDOW_SECS: u64 = 60;
 pub const MAX_PLAYGROUND_POLLS_PER_IP_CLUSTER: usize = 30;
 
@@ -605,6 +607,7 @@ pub fn comms_router(state: Arc<CommsHttpState>) -> Router {
             post(create_room_handler).get(list_rooms_handler),
         )
         .route("/v1/comms/rooms/{room_id}", get(get_room_handler))
+        .route("/v1/comms/rooms/{room_id}/join", post(join_room_handler))
         .route(
             "/v1/comms/rooms/{room_id}/members",
             post(add_room_member_handler),
@@ -974,6 +977,29 @@ async fn get_room_handler(
     };
     match state.comms.get_room_for_member(&me, &room_id).await {
         Ok(room) => (StatusCode::OK, Json(room)).into_response(),
+        Err(e) => comms_err_response(e),
+    }
+}
+
+async fn join_room_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+) -> Response {
+    let me = match require_verified_caller(&state, &headers).await {
+        Ok(w) => w,
+        Err(e) => return comms_err_response(e),
+    };
+    match state.comms.join_room(&me, &room_id).await {
+        Ok(room) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "room_id": room.room_id,
+                "joined": true,
+                "room": room,
+            })),
+        )
+            .into_response(),
         Err(e) => comms_err_response(e),
     }
 }
@@ -3342,5 +3368,87 @@ mod tests {
         let fourth_json: serde_json::Value = fourth.json().await.unwrap();
         assert_eq!(fourth_json["error"].as_str(), Some("rate_limited"));
         assert_eq!(fourth_json["retryable"].as_bool(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn join_room_http_endpoint_requires_auth_enforces_policy_and_returns_expected_shape() {
+        // E5-1: Public playground poll concurrency cap must stay strictly below 64.
+        assert_eq!(MAX_PLAYGROUND_CONCURRENT_POLLS, 16);
+
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let owner = solana_sdk::pubkey::Pubkey::new_from_array([71; 32]).to_string();
+        let peer = solana_sdk::pubkey::Pubkey::new_from_array([72; 32]).to_string();
+        let outsider = solana_sdk::pubkey::Pubkey::new_from_array([73; 32]).to_string();
+        let owner_jwt = mint_user_jwt(&owner);
+        let peer_jwt = mint_user_jwt(&peer);
+        let outsider_jwt = mint_user_jwt(&outsider);
+
+        let create = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&owner_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "http-join-room",
+                "allowed_modalities": ["text"],
+                "members": [
+                    { "wallet": owner, "role": "coordinator" },
+                    { "wallet": peer, "role": "worker" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let room_id = create.json::<serde_json::Value>().await.unwrap()["room_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Unauthenticated join is 401.
+        let unauth = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/join"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Outsider join on AllowlistOnly room is 403.
+        let forbidden = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/join"))
+            .bearer_auth(&outsider_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Invited peer joins and gets { room_id, joined: true, room }.
+        let ok = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/join"))
+            .bearer_auth(&peer_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body: serde_json::Value = ok.json().await.unwrap();
+        assert_eq!(body["room_id"].as_str(), Some(room_id.as_str()));
+        assert_eq!(body["joined"].as_bool(), Some(true));
+        assert_eq!(body["room"]["room_id"].as_str(), Some(room_id.as_str()));
+        assert!(body["room"]["policy"].is_object());
     }
 }

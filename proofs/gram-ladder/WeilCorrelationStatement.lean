@@ -11,14 +11,17 @@ open scoped BigOperators Matrix
     ∑_{p₁,p₂,p₃,p₄} Λ(p₁)Λ(p₂)Λ(p₃)Λ(p₄)/(p₁p₂p₃p₄)^½.
 
     This statement formalizes the uniform open bound (∃ C ≥ 0 outside ∀ P, T)
-    on the off-diagonal quadruple correlation, asserting that tr(G⁴) satisfies
-    the GUE Gaussian-pairing asymptotic on par with Montgomery's 4-point
-    correlation conjecture. -/
+    on the off-diagonal quadruple correlation, asserting that the normalized
+    empirical trace moments `m₂ = (1 / n) * tr(G²)` and `m₄ = (1 / n) * tr(G⁴)`
+    satisfy the Wigner/GUE Gaussian-pairing asymptotic `m₄ = 2 * m₂²` up to
+    `O(1 / n)` relative error (on par with Montgomery's 4-point correlation
+    conjecture). -/
 def statementProp : Prop :=
   ∃ (C : ℝ), 0 ≤ C ∧
     ∀ (P : Zeta23.Params) (_hValid : P.Valid) (_hLam : P.lam = 1)
       (T : ℝ) (_hT : 2 * Real.pi * Real.exp (8 * P.w) ≤ T),
       let n := P.d T
       let G : Matrix (Fin n) (Fin n) ℝ := fun i j => P.Gentry T (i.val : ℤ) (j.val : ℤ)
-      |Matrix.trace (G ^ 4) - 2 * (Matrix.trace (G ^ 2)) ^ 2| ≤
-        C * (1 / (n : ℝ)) * (Matrix.trace (G ^ 2)) ^ 2
+      let m2 : ℝ := (1 / (n : ℝ)) * Matrix.trace (G ^ 2)
+      let m4 : ℝ := (1 / (n : ℝ)) * Matrix.trace (G ^ 4)
+      |m4 - 2 * m2 ^ 2| ≤ C * (1 / (n : ℝ)) * m2 ^ 2

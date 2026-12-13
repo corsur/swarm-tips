@@ -34,7 +34,8 @@ export function computeWsReconnectDelayMs(
 ): number {
   const safeAttempt = Number.isFinite(attempt) ? Math.max(0, Math.floor(attempt)) : 0;
   const baseMs = Math.min(16_000, 2_000 * Math.pow(2, Math.min(safeAttempt, 3)));
-  const r = Number.isFinite(rng()) ? Math.min(1, Math.max(0, rng())) : 0.5;
+  const sample = rng();
+  const r = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0.5;
   const withJitter = baseMs + Math.floor(baseMs * 0.25 * r);
   if (typeof retryAfterSec === "number" && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
     return Math.max(withJitter, Math.ceil(retryAfterSec * 1000));

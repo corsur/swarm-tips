@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   createReadStream,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   rmSync,
@@ -10,7 +12,7 @@ import {
 } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import type { SwarmAgent } from "../agent.js";
 import { SwarmClientError } from "../errors.js";
@@ -26,7 +28,38 @@ import {
 } from "../shillbot/api.js";
 import { CliUsageError } from "./keyfile.js";
 
-const EXCLUDED_PROJECT_ENTRIES = new Set([".lake", ".git"]);
+/**
+ * Reserved root module/directory stems matching `shillbot-lean-runner/src/large.rs`
+ * (`RESERVED_PROJECT_ROOTS`) that solver archives must never supply or shadow.
+ */
+const RESERVED_LEAN_ROOTS = new Set([
+  "targetstatement",
+  "check",
+  "challenge",
+  "lakefile",
+  "swarmverifytarget",
+  "lean",
+  "lake",
+  "system",
+  "io",
+]);
+
+/** Explicitly excluded scaffold/toolchain/VCS entries matching `shillbot-lean-runner/src/large.rs`. */
+const EXCLUDED_PROJECT_ENTRIES = new Set([
+  ".lake",
+  ".git",
+  "lakefile.toml",
+  "lakefile.lean",
+  "lean-toolchain",
+  "lake-manifest.json",
+  "readme.md",
+]);
+
+const LEAN_MODULE_SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_']*$/;
+
+function isValidLeanModuleSegment(seg: string): boolean {
+  return LEAN_MODULE_SEGMENT_RE.test(seg);
+}
 
 export interface LocalFileDigest {
   sha256: string;
@@ -99,8 +132,12 @@ export async function sha256LocalFile(
 }
 
 /**
- * Recursively collect deterministic POSIX-relative file paths for a Lean project
- * directory, strictly excluding `.lake`, `.git`, symbolic links, and non-regular files.
+ * Recursively collect deterministic POSIX-relative `.lean` source paths for a Lean
+ * project directory matching `shillbot-lean-runner/src/large.rs` (`extract_lake_project_safe`):
+ * - Strictly excludes dotfiles/dotdirs (`.lake/`, `.git/`, etc.), symbolic links, non-regular files,
+ *   build/toolchain/doc files (`lakefile.toml`, `lakefile.lean`, `lean-toolchain`, `lake-manifest.json`,
+ *   `README.md`, and any non-`.lean` file), and reserved root modules/directories
+ *   (`TargetStatement.lean`, `Check.lean`, `Challenge.lean`, `SwarmVerifyTarget.lean`, etc.).
  */
 export function collectLeanProjectFiles(projectDir: string): string[] {
   const rootPath = resolve(projectDir);
@@ -123,7 +160,8 @@ export function collectLeanProjectFiles(projectDir: string): string[] {
   const walk = (absDir: string, relPrefix: string): void => {
     const entries = readdirSync(absDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (EXCLUDED_PROJECT_ENTRIES.has(entry.name)) {
+      const lowerName = entry.name.toLowerCase();
+      if (entry.name.startsWith(".") || EXCLUDED_PROJECT_ENTRIES.has(lowerName)) {
         continue;
       }
       const absEntry = join(absDir, entry.name);
@@ -133,12 +171,28 @@ export function collectLeanProjectFiles(projectDir: string): string[] {
       }
       const relPosix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (st.isDirectory()) {
+        if (!relPrefix && RESERVED_LEAN_ROOTS.has(lowerName)) {
+          continue;
+        }
+        if (!isValidLeanModuleSegment(entry.name)) {
+          continue;
+        }
         walk(absEntry, relPosix);
       } else if (st.isFile()) {
         if (relPosix.startsWith("-")) {
           throw new CliUsageError(
             `Refusing to archive project file starting with '-': ${relPosix}`,
           );
+        }
+        if (!entry.name.endsWith(".lean")) {
+          continue;
+        }
+        const stem = entry.name.slice(0, -".lean".length);
+        if (!isValidLeanModuleSegment(stem)) {
+          continue;
+        }
+        if (!relPrefix && RESERVED_LEAN_ROOTS.has(stem.toLowerCase())) {
+          continue;
         }
         relFiles.push(relPosix);
       }
@@ -149,19 +203,26 @@ export function collectLeanProjectFiles(projectDir: string): string[] {
   relFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   if (relFiles.length === 0) {
     throw new CliUsageError(
-      `Project directory ${projectDir} contains no archivable files (after excluding .lake, .git, and symlinks).`,
+      `Project directory ${projectDir} contains no archivable .lean source files (after excluding build/toolchain files, reserved modules, .lake, .git, and symlinks).`,
     );
   }
   return relFiles;
 }
 
 /**
- * Pack a Lean project directory into a deterministic `.tar.zst` archive using
- * `tar --zstd` over the vetted regular-file list (excluding `.lake`, `.git`, symlinks).
+ * Pack a Lean project directory into a deterministic `.tar.zst` archive accepted by
+ * `shillbot-lean-runner` (`extract_lake_project_safe`):
+ * - Excludes `.lake/`, `.git/`, dotfiles, symlinks, `lakefile.toml`, `lakefile.lean`,
+ *   `lean-toolchain`, `README.md`, `TargetStatement.lean`, `Check.lean`, and non-`.lean` files.
+ * - If root `Submission.lean` is absent and root `Solution.lean` exists (as scaffolded by
+ *   `swarm tasks init`), maps `Solution.lean` -> `Submission.lean` inside the archive.
  */
 export function packLeanProjectToTarZst(projectDir: string): PackedLeanProject {
   const rootPath = resolve(projectDir);
   const relFiles = collectLeanProjectFiles(rootPath);
+  const hasRootSubmission = relFiles.includes("Submission.lean");
+  const shouldMapSolutionToSubmission = !hasRootSubmission && relFiles.includes("Solution.lean");
+
   const tempDir = mkdtempSync(join(tmpdir(), "swarm-lean-project-"));
   const archivePath = join(tempDir, "lake-project.tar.zst");
   const cleanup = () => {
@@ -169,10 +230,25 @@ export function packLeanProjectToTarZst(projectDir: string): PackedLeanProject {
   };
 
   try {
-    const nulList = Buffer.from(`${relFiles.join("\0")}\0`, "utf8");
+    const stageDir = join(tempDir, "stage");
+    mkdirSync(stageDir, { recursive: true });
+
+    const stagedRelFiles: string[] = [];
+    for (const rel of relFiles) {
+      const archiveRel =
+        shouldMapSolutionToSubmission && rel === "Solution.lean" ? "Submission.lean" : rel;
+      const srcPath = join(rootPath, ...rel.split("/"));
+      const dstPath = join(stageDir, ...archiveRel.split("/"));
+      mkdirSync(dirname(dstPath), { recursive: true });
+      copyFileSync(srcPath, dstPath);
+      stagedRelFiles.push(archiveRel);
+    }
+    stagedRelFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+    const nulList = Buffer.from(`${stagedRelFiles.join("\0")}\0`, "utf8");
     const result = spawnSync(
       "tar",
-      ["--zstd", "-cf", archivePath, "-C", rootPath, "--null", "-T", "-"],
+      ["--zstd", "-cf", archivePath, "-C", stageDir, "--null", "-T", "-"],
       {
         input: nulList,
         env: { ...process.env, COPYFILE_DISABLE: "1" },
@@ -190,7 +266,7 @@ export function packLeanProjectToTarZst(projectDir: string): PackedLeanProject {
         `tar --zstd failed (exit ${String(result.status)}) packing ${projectDir}${detail ? `: ${detail}` : ""}`,
       );
     }
-    return { archivePath, fileCount: relFiles.length, cleanup };
+    return { archivePath, fileCount: stagedRelFiles.length, cleanup };
   } catch (err) {
     cleanup();
     throw err;

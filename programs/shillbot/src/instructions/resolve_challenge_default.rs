@@ -30,10 +30,11 @@ pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Resul
         now,
     )
     .map_err(|err| error!(ShillbotError::from(err)))?;
-    crate::instructions::finalize_task::validate_payout_recipient(
+    let payout_target = crate::instructions::finalize_task::validate_payout_recipient(
         &ctx.accounts.agent,
         task,
         ctx.remaining_accounts,
+        plan.escrow_to_agent,
     )?;
     let task_id = task.task_id;
     let task_agent = task.agent;
@@ -55,12 +56,16 @@ pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Resul
     }
     // Interactions: pinned payment + fee + remainder, bond back un-slashed.
     let task_info = ctx.accounts.task.to_account_info();
+    let agent_dest = match payout_target {
+        crate::instructions::finalize_task::ResolvedPayoutTarget::Agent => {
+            ctx.accounts.agent.to_account_info()
+        }
+        crate::instructions::finalize_task::ResolvedPayoutTarget::TreasuryFallback => {
+            ctx.accounts.treasury.to_account_info()
+        }
+    };
     if plan.escrow_to_agent > 0 {
-        transfer_lamports(
-            &task_info,
-            &ctx.accounts.agent.to_account_info(),
-            plan.escrow_to_agent,
-        )?;
+        transfer_lamports(&task_info, &agent_dest, plan.escrow_to_agent)?;
     }
     if plan.escrow_to_treasury > 0 {
         transfer_lamports(

@@ -135,25 +135,36 @@ describe("setupEvmSessionIfNeeded", () => {
     ).rejects.toThrow(/reverted/i);
   });
 
-  // sessions(wallet) → [sessionKey, expiry]; withdrawable(wallet) → escrow bigint.
+  // sessions(wallet) → [sessionKey, expiry]; withdrawable(wallet) → escrow bigint;
+  // sessionMaxSpendWei(wallet) / sessionSpentWei(wallet) → spend-cap bigints (`E1-5`).
   // Untyped vi.fn() (like the other readContract mocks) so viem's generic
   // readContract signature accepts it; the impl is set separately.
-  const liveSessionAndEscrow = (key: `0x${string}`, escrow: bigint) => {
+  const liveSessionAndEscrow = (
+    key: `0x${string}`,
+    escrow: bigint,
+    opts?: { maxSpendWei?: bigint; spentWei?: bigint },
+  ) => {
+    const maxSpendWei = opts?.maxSpendWei ?? escrow;
+    const spentWei = opts?.spentWei ?? 0n;
     const fn = vi.fn();
-    fn.mockImplementation(async (args: { functionName?: string }) =>
-      args?.functionName === "withdrawable"
-        ? escrow
-        : [evmSessionAddress(key), BigInt(NOW + 24 * 3600)],
-    );
+    fn.mockImplementation(async (args: { functionName?: string }) => {
+      if (args?.functionName === "withdrawable") return escrow;
+      if (args?.functionName === "sessionMaxSpendWei") return maxSpendWei;
+      if (args?.functionName === "sessionSpentWei") return spentWei;
+      return [evmSessionAddress(key), BigInt(NOW + 24 * 3600)];
+    });
     return fn;
   };
 
-  it("no-ops when the session is funded, live, AND the escrow covers the stake (0 popups)", async () => {
+  it("no-ops when the session is funded, live, AND the escrow + spend cap cover the stake (0 popups)", async () => {
     const key = generateEvmSessionKey();
     const wallet = mockWalletClient("0xunused");
     const getBalance = vi.fn().mockResolvedValue(STAKE + EVM_SESSION_GAS_BUFFER_L2_WEI);
-    // Registered to THIS key, valid, AND withdrawable already holds the stake.
-    const readContract = liveSessionAndEscrow(key, STAKE);
+    // Registered to THIS key, valid, withdrawable holds the stake, AND spend cap covers it.
+    const readContract = liveSessionAndEscrow(key, STAKE, {
+      maxSpendWei: STAKE * 2n,
+      spentWei: STAKE,
+    });
 
     const result = await setupEvmSessionIfNeeded(wallet, key, CONTRACT, STAKE, CAIP2, {
       readClient: { getBalance, waitForTransactionReceipt: vi.fn(), readContract },
@@ -164,6 +175,58 @@ describe("setupEvmSessionIfNeeded", () => {
     expect(result).toBeNull();
     expect((wallet as { sendTransaction: ReturnType<typeof vi.fn> }).sendTransaction)
       .not.toHaveBeenCalled();
+  });
+
+  it("E1-5: re-opens (1 popup) when funded+live+escrow>=stake but sessionMaxSpendWei is 0 or exhausted", async () => {
+    // CoordinationGameV4._takeStake enforces `sessionSpentWei + stake <= sessionMaxSpendWei`
+    // where 0 means strictly zero spend authority (NOT unlimited).
+    for (const [maxSpendWei, spentWei] of [
+      [0n, 0n],
+      [STAKE, 1n],
+      [STAKE * 2n, STAKE * 2n],
+    ] as const) {
+      const key = generateEvmSessionKey();
+      const txHash = `0x${"cd".repeat(32)}`;
+      const wallet = mockWalletClient(txHash);
+      const getBalance = vi.fn().mockResolvedValue(STAKE + EVM_SESSION_GAS_BUFFER_L2_WEI);
+      const readContract = liveSessionAndEscrow(key, STAKE * 3n, { maxSpendWei, spentWei });
+      const waitForTransactionReceipt = vi.fn().mockResolvedValue({ status: "success" });
+
+      const result = await setupEvmSessionIfNeeded(wallet, key, CONTRACT, STAKE, CAIP2, {
+        readClient: { getBalance, waitForTransactionReceipt, readContract },
+        chain: SELECTED_CHAIN,
+        nowSecs: () => NOW,
+      });
+
+      expect(result).toBe(txHash);
+      expect((wallet as { sendTransaction: ReturnType<typeof vi.fn> }).sendTransaction)
+        .toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("E1-5: re-opens on stale-high sessionMaxSpendWei or stale-low sessionSpentWei reads", async () => {
+    const key = generateEvmSessionKey();
+    const txHash = `0x${"de".repeat(32)}`;
+    const wallet = mockWalletClient(txHash);
+    const getBalance = vi.fn().mockResolvedValue(STAKE + EVM_SESSION_GAS_BUFFER_L2_WEI);
+    let spentCall = 0;
+    const readContract = vi.fn().mockImplementation(async (args: { functionName?: string }) => {
+      if (args?.functionName === "withdrawable") return STAKE * 2n;
+      if (args?.functionName === "sessionMaxSpendWei") return STAKE;
+      if (args?.functionName === "sessionSpentWei") return [0n, STAKE][spentCall++] ?? STAKE;
+      return [evmSessionAddress(key), BigInt(NOW + 24 * 3600)];
+    });
+    const waitForTransactionReceipt = vi.fn().mockResolvedValue({ status: "success" });
+
+    const result = await setupEvmSessionIfNeeded(wallet, key, CONTRACT, STAKE, CAIP2, {
+      readClient: { getBalance, waitForTransactionReceipt, readContract },
+      chain: SELECTED_CHAIN,
+      nowSecs: () => NOW,
+    });
+
+    expect(result).toBe(txHash);
+    expect((wallet as { sendTransaction: ReturnType<typeof vi.fn> }).sendTransaction)
+      .toHaveBeenCalledTimes(1);
   });
 
   it("re-deposits (1 popup) when the session is funded+live but the escrow was consumed", async () => {
@@ -201,6 +264,8 @@ describe("setupEvmSessionIfNeeded", () => {
     const readContract = vi.fn();
     readContract.mockImplementation(async (args: { functionName?: string }) => {
       if (args?.functionName === "withdrawable") return [STAKE, 0n][wdCall++] ?? 0n; // stale-high, then fresh-low
+      if (args?.functionName === "sessionMaxSpendWei") return STAKE * 2n;
+      if (args?.functionName === "sessionSpentWei") return 0n;
       return [evmSessionAddress(key), BigInt(NOW + 24 * 3600)]; // sessions() → live
     });
     const waitForTransactionReceipt = vi.fn().mockResolvedValue({ status: "success" });

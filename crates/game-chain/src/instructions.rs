@@ -431,15 +431,19 @@ pub fn build_settle_xclaim(
 
 /// Build the permissionless `refund_xmatch_nocert` instruction — refunds the
 /// Solana player when a funded cross-chain match never had a certificate
-/// signed (the lock/cosign never happened). No signer account: the fee payer
-/// (anyone) submits. `player` must equal the recorded `xmatch.player`.
+/// signed (after `fund_deadline + 2 * pool.skew_margin_secs`, matching EVM
+/// `refundNoCert`). No signer account: the fee payer (anyone) submits.
+/// `player` must equal the recorded `xmatch.player`; `xpool` is passed
+/// read-only so the program reads `skew_margin_secs`.
 pub fn build_refund_xmatch_nocert(match_id: [u8; 32], player: &Pubkey) -> Instruction {
     let (xmatch_pda, _) = pda::xmatch_pda(&match_id);
+    let (xpool_pda, _) = pda::xpool_pda();
     Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
             AccountMeta::new(xmatch_pda, false),
             AccountMeta::new(*player, false),
+            AccountMeta::new_readonly(xpool_pda, false),
         ],
         data: RefundXmatchNocert {}.data(),
     }
@@ -889,14 +893,17 @@ mod tests {
         let player = Pubkey::new_unique();
         let ix = build_refund_xmatch_nocert([0x07; 32], &player);
         assert_eq!(ix.program_id, PROGRAM_ID);
-        // 2 accounts: xmatch (PDA), player. Both writable, neither a signer
-        // (refund is permissionless — the fee payer submits).
-        assert_eq!(ix.accounts.len(), 2);
+        // 3 accounts: xmatch (PDA, mut), player (mut), xpool (PDA, readonly for skew_margin_secs).
+        // Permissionless — none are signers.
+        assert_eq!(ix.accounts.len(), 3);
         let (xmatch_pda, _) = pda::xmatch_pda(&[0x07; 32]);
+        let (xpool_pda, _) = pda::xpool_pda();
         assert_eq!(ix.accounts[0].pubkey, xmatch_pda);
         assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
         assert_eq!(ix.accounts[1].pubkey, player);
         assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, xpool_pda);
+        assert!(!ix.accounts[2].is_writable && !ix.accounts[2].is_signer);
     }
 
     #[test]

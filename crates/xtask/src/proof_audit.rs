@@ -16,7 +16,34 @@ const MAX_EXPORT_LINES: usize = 50_000_000;
 const MAX_EXPORT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXPORT_NAME_DEPTH: usize = 64;
 const MAX_EXPORT_NAME_BYTES: usize = 4 * 1024;
+const EXPORT_NAME_ENTRY_OVERHEAD_BYTES: usize = 64;
 const MAX_EXPORT_NAME_TABLE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EXPORT_DECLARATIONS: usize = 2_000_000;
+const MAX_EXPORT_CANON_MAP_ENTRIES: usize = 4_000_000;
+
+fn format_export_name_component(part: &str) -> std::borrow::Cow<'_, str> {
+    if !part.is_empty()
+        && !part
+            .chars()
+            .any(|c| matches!(c, '.' | '«' | '»' | '\\' | '\0'))
+    {
+        return std::borrow::Cow::Borrowed(part);
+    }
+    let mut escaped = String::with_capacity(part.len().saturating_add(4));
+    escaped.push('«');
+    for ch in part.chars() {
+        match ch {
+            '\\' | '«' | '»' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '\0' => escaped.push_str("\\0"),
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('»');
+    std::borrow::Cow::Owned(escaped)
+}
 
 struct BoundedLines<R> {
     reader: R,
@@ -604,6 +631,10 @@ impl CoverageNameTable {
     }
 
     fn insert(&mut self, idx: u64, pre: u64, part: &str) -> Result<()> {
+        ensure!(
+            !self.names.contains_key(&idx),
+            "duplicate export name index {idx}"
+        );
         let parent_len = self
             .names
             .get(&pre)
@@ -615,22 +646,24 @@ impl CoverageNameTable {
             new_depth <= MAX_EXPORT_NAME_DEPTH,
             "export name index {idx} exceeded maximum name depth ({MAX_EXPORT_NAME_DEPTH})"
         );
-        let sep_len = usize::from(parent_len > 0);
+        let formatted_part = format_export_name_component(part);
+        let sep_len = usize::from(pre != 0);
         let new_len = parent_len
             .saturating_add(sep_len)
-            .saturating_add(part.len());
+            .saturating_add(formatted_part.len());
         ensure!(
             new_len <= MAX_EXPORT_NAME_BYTES,
             "export name index {idx} exceeded maximum name length ({MAX_EXPORT_NAME_BYTES} bytes)"
         );
-        let next_total = self.total_bytes.saturating_add(new_len);
+        let entry_cost = new_len.saturating_add(EXPORT_NAME_ENTRY_OVERHEAD_BYTES);
+        let next_total = self.total_bytes.saturating_add(entry_cost);
         ensure!(
             next_total <= self.max_total_bytes,
             "export name table exceeded maximum memory budget ({} bytes)",
             self.max_total_bytes
         );
-        let full = if parent_len == 0 {
-            part.to_string()
+        let full = if pre == 0 {
+            formatted_part.into_owned()
         } else {
             let parent = self
                 .names
@@ -639,7 +672,7 @@ impl CoverageNameTable {
             let mut s = String::with_capacity(new_len);
             s.push_str(parent);
             s.push('.');
-            s.push_str(part);
+            s.push_str(&formatted_part);
             s
         };
         self.total_bytes = next_total;
@@ -748,8 +781,10 @@ fn process_export_record(
                 .get("i")
                 .ok_or_else(|| anyhow::anyhow!("malformed `num` name record"))?;
             let part = match i_val {
-                Value::Number(n) => n.to_string(),
-                Value::String(s) => s.clone(),
+                Value::Number(n) if n.is_u64() => n.to_string(),
+                Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                    s.clone()
+                }
                 _ => bail!("invalid numeric name component"),
             };
             (v, part)
@@ -803,6 +838,10 @@ fn process_export_record(
         let decl_name = names
             .get(name_idx)
             .ok_or_else(|| anyhow::anyhow!("unknown declaration name index {name_idx}"))?;
+        ensure!(
+            declarations.len() < MAX_EXPORT_DECLARATIONS || declarations.contains(decl_name),
+            "export exceeded maximum declaration cap ({MAX_EXPORT_DECLARATIONS})"
+        );
         declarations.insert(decl_name.clone());
     }
     Ok(())
@@ -1194,6 +1233,10 @@ where
         }
 
         if let Some(in_idx) = rec.get("in").and_then(Value::as_u64) {
+            ensure!(
+                !st.old_names.contains_key(&in_idx),
+                "duplicate lean4export name index {in_idx}"
+            );
             let (parent_idx, part, part_bytes) = if let Some(v) = rec.get("str") {
                 let pre = v
                     .get("pre")
@@ -1233,13 +1276,14 @@ where
             );
             let parent_bytes = st.old_name_bytes.get(&parent_idx).copied().unwrap_or(0);
             let new_bytes = parent_bytes
-                .saturating_add(usize::from(parent_bytes > 0))
+                .saturating_add(usize::from(parent_idx != 0))
                 .saturating_add(part_bytes);
             ensure!(
                 new_bytes <= MAX_EXPORT_NAME_BYTES,
                 "lean4export name index {in_idx} exceeded maximum name length ({MAX_EXPORT_NAME_BYTES} bytes)"
             );
-            let next_table_bytes = st.old_name_table_bytes.saturating_add(new_bytes);
+            let entry_cost = new_bytes.saturating_add(EXPORT_NAME_ENTRY_OVERHEAD_BYTES);
+            let next_table_bytes = st.old_name_table_bytes.saturating_add(entry_cost);
             ensure!(
                 next_table_bytes <= MAX_EXPORT_NAME_TABLE_BYTES,
                 "lean4export name table exceeded maximum memory budget ({MAX_EXPORT_NAME_TABLE_BYTES} bytes)"
@@ -1257,6 +1301,14 @@ where
         }
 
         if let Some(old_il) = rec.get("il").and_then(Value::as_u64) {
+            ensure!(
+                !st.old_il_to_canon.contains_key(&old_il),
+                "duplicate lean4export level index {old_il}"
+            );
+            ensure!(
+                st.old_il_to_canon.len() < MAX_EXPORT_CANON_MAP_ENTRIES,
+                "lean4export level map exceeded maximum entry cap ({MAX_EXPORT_CANON_MAP_ENTRIES})"
+            );
             let new_il = st.next_il;
             st.next_il = st.next_il.saturating_add(1);
             let mapped = if let Some(succ) = rec.get("succ").and_then(Value::as_u64) {
@@ -1277,6 +1329,14 @@ where
         }
 
         if let Some(old_ie) = rec.get("ie").and_then(Value::as_u64) {
+            ensure!(
+                !st.old_ie_to_canon.contains_key(&old_ie),
+                "duplicate lean4export expr index {old_ie}"
+            );
+            ensure!(
+                st.old_ie_to_canon.len() < MAX_EXPORT_CANON_MAP_ENTRIES,
+                "lean4export expr map exceeded maximum entry cap ({MAX_EXPORT_CANON_MAP_ENTRIES})"
+            );
             let new_ie = st.next_ie;
             st.next_ie = st.next_ie.saturating_add(1);
             let mapped = if let Some(bvar) = rec.get("bvar") {
@@ -2089,8 +2149,8 @@ mod tests {
     fn inductive_constructors_and_recursors_required() {
         let records = vec![
             json!({"in": 1, "str": {"pre": 0, "str": "T"}}),
-            json!({"in": 2, "str": {"pre": 0, "str": "T.mk"}}),
-            json!({"in": 3, "str": {"pre": 0, "str": "T.rec"}}),
+            json!({"in": 2, "str": {"pre": 1, "str": "mk"}}),
+            json!({"in": 3, "str": {"pre": 1, "str": "rec"}}),
             json!({"inductive": {"types": [{"name": 1}], "ctors": [{"name": 2}], "recs": [{"name": 3}]}}),
         ];
         let report = run_coverage(&["T", "T.mk", "T.rec"], &records).unwrap();
@@ -2466,6 +2526,77 @@ mod tests {
         assert!(
             err_budget.to_string().contains("maximum memory budget"),
             "{err_budget:#}"
+        );
+    }
+
+    #[test]
+    fn f2_6_rejects_duplicate_in_keys_enforces_entry_overhead_and_blocks_flat_dot_aliasing() {
+        let inv = serde_json::json!({
+            "declarations": [{ "name": "OkDecl" }]
+        });
+
+        // 1. Duplicate `"in"` key in check_coverage MUST fail closed (including redefining 0 or 1).
+        let dup_in_cov = vec![
+            Ok::<_, std::io::Error>("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"propext\"}}".into()),
+            Ok("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"OkDecl\"}}".into()),
+            Ok("{\"thm\":{\"name\":1}}".into()),
+        ];
+        let err_dup_cov =
+            check_coverage(&inv, dup_in_cov).expect_err("duplicate `in` key must fail coverage");
+        assert!(
+            err_dup_cov
+                .to_string()
+                .contains("duplicate export name index 1"),
+            "{err_dup_cov:#}"
+        );
+
+        let dup_in_zero = vec![Ok::<_, std::io::Error>(
+            "{\"in\":0,\"str\":{\"pre\":0,\"str\":\"OkDecl\"}}".into(),
+        )];
+        assert!(
+            check_coverage(&inv, dup_in_zero).is_err(),
+            "redefining root in=0 must fail coverage"
+        );
+
+        // 2. Duplicate `"in"` key in canonicalize_lean4export_stream MUST fail closed.
+        let dup_in_canon = vec![
+            Ok::<_, std::io::Error>("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}".into()),
+            Ok("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"B\"}}".into()),
+        ];
+        let err_dup_canon = canonicalize_lean4export_stream(dup_in_canon, None, None)
+            .expect_err("duplicate `in` key must fail canonicalizer");
+        assert!(
+            err_dup_canon
+                .to_string()
+                .contains("duplicate lean4export name index 1"),
+            "{err_dup_canon:#}"
+        );
+
+        // 3. Empty-string name entries still consume >= 64 bytes/entry in CoverageNameTable.
+        let empty_lines: Vec<std::io::Result<String>> = (1..=20u64)
+            .map(|i| Ok(format!("{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"\"}}}}")))
+            .collect();
+        let err_empty = check_coverage_with_budget(&inv, empty_lines, 512)
+            .expect_err("empty name entries must trip budget via per-entry overhead");
+        assert!(
+            err_empty.to_string().contains("maximum memory budget"),
+            "{err_empty:#}"
+        );
+
+        // 4. Flat dot-name `Name.str(0, "Classical.choice")` must NOT pass ALLOWED_AXIOMS.
+        let flat_ax_lines = vec![
+            Ok::<_, std::io::Error>(
+                "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Classical.choice\"}}".into(),
+            ),
+            Ok("{\"in\":2,\"str\":{\"pre\":0,\"str\":\"OkDecl\"}}".into()),
+            Ok("{\"axiom\":{\"name\":1}}".into()),
+            Ok("{\"thm\":{\"name\":2}}".into()),
+        ];
+        let err_flat_ax = check_coverage(&inv, flat_ax_lines)
+            .expect_err("flat dot-name Classical.choice must be treated as unapproved axiom");
+        assert!(
+            err_flat_ax.to_string().contains("unapproved axioms"),
+            "{err_flat_ax:#}"
         );
     }
 }

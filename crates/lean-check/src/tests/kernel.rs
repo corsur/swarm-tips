@@ -1132,3 +1132,140 @@ fn high13_inspect_lean4export_enforces_line_size_and_name_table_caps() {
         "unexpected error: {err_budget}"
     );
 }
+
+#[test]
+fn f2_6_name_entry_overhead_export_map_caps_and_flat_dot_aliasing_protection() {
+    use crate::kernel::{
+        inspect_lean4export_reader_with_caps, inspect_lean4export_reader_with_limits,
+        EXPORT_NAME_ENTRY_OVERHEAD_BYTES, MAX_EXPORT_LINE_BYTES,
+    };
+    use std::io::Cursor;
+
+    const _: () = assert!(EXPORT_NAME_ENTRY_OVERHEAD_BYTES >= 64);
+
+    // 1. Zero-length / 1-byte name entries MUST still charge >= 64 bytes per entry
+    //    so millions of empty `str: ""` names cannot bypass the name-table budget.
+    let mut empty_names = String::new();
+    for i in 1..=20u64 {
+        empty_names.push_str(&format!(
+            "{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"\"}}}}\n"
+        ));
+    }
+    let err_empty_budget = inspect_lean4export_reader_with_limits(
+        Cursor::new(empty_names.as_bytes()),
+        MAX_EXPORT_LINE_BYTES,
+        512,
+    )
+    .expect_err("empty name entries must still trip memory budget via >=64B per-entry overhead");
+    assert!(
+        err_empty_budget.contains("exceeded maximum memory budget"),
+        "unexpected error: {err_empty_budget}"
+    );
+
+    // 2. Flat dot-name aliasing: `Name.str(0, "SwarmVerifyTarget.statementProp")` MUST NOT
+    //    alias hierarchical `SwarmVerifyTarget.statementProp`, and `Name.str(0, "Classical.choice")`
+    //    MUST NOT pass the `"Classical.choice"` allowlist!
+    let allow = allowlist();
+    let flat_target_spoof = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget.statementProp"}}
+{"in":2,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"def":{"name":1,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":2,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_flat_target = inspect_lean4export(flat_target_spoof, &allow).expect_err(
+        "flat dot-name SwarmVerifyTarget.statementProp must not alias hierarchical name",
+    );
+    assert!(
+        err_flat_target.contains("invalid kernel type")
+            || err_flat_target.contains("missing target proposition"),
+        "unexpected error: {err_flat_target}"
+    );
+
+    let flat_axiom_spoof = r#"{"in":1,"str":{"pre":0,"str":"Classical.choice"}}
+{"in":2,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":3,"str":{"pre":2,"str":"statementProp"}}
+{"in":4,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":3,"us":[]}}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"def":{"name":3,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":4,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_flat_ax = inspect_lean4export(flat_axiom_spoof, &allow)
+        .expect_err("flat dot-name Classical.choice must not pass allowlist");
+    assert!(
+        err_flat_ax.contains("not in the policy allow-list"),
+        "unexpected error: {err_flat_ax}"
+    );
+
+    // Empty-component parent `Name.str(Name.str(0, ""), "Not")` MUST NOT alias `"Not"`!
+    let empty_parent_not_spoof = r#"{"in":1,"str":{"pre":0,"str":""}}
+{"in":2,"str":{"pre":1,"str":"Not"}}
+{"in":3,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":4,"str":{"pre":3,"str":"statementProp"}}
+{"in":5,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":4,"us":[]}}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"ie":3,"app":{"fn":2,"arg":1}}
+{"def":{"name":4,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":5,"levelParams":[],"type":3,"value":0}}
+"#;
+    assert!(
+        inspect_lean4export_with_polarity(empty_parent_not_spoof, &allow, true).is_err(),
+        "empty-component parent `«».Not` must not alias `Not`"
+    );
+
+    // 3. Export map caps (const_exprs, declarations, sparse overflow IDs) fail closed cleanly:
+    let mut many_consts = String::from("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n");
+    for ie in 0..5u64 {
+        many_consts.push_str(&format!(
+            "{{\"ie\":{ie},\"const\":{{\"name\":1,\"us\":[]}}}}\n"
+        ));
+    }
+    let err_consts = inspect_lean4export_reader_with_caps(
+        Cursor::new(many_consts.as_bytes()),
+        64 * 1024,
+        100,
+        3,
+        100,
+    )
+    .expect_err("const_expr cap must be enforced");
+    assert!(err_consts.contains("const-expr table"), "{err_consts}");
+
+    let mut many_decls = String::from("{\"ie\":0,\"sort\":0}\n");
+    for i in 1..=5u64 {
+        many_decls.push_str(&format!(
+            "{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"d{i}\"}}}}\n\
+             {{\"def\":{{\"name\":{i},\"levelParams\":[],\"type\":0,\"value\":0,\"safety\":\"safe\"}}}}\n"
+        ));
+    }
+    let err_decls = inspect_lean4export_reader_with_caps(
+        Cursor::new(many_decls.as_bytes()),
+        64 * 1024,
+        3,
+        100,
+        100,
+    )
+    .expect_err("declaration cap must be enforced");
+    assert!(err_decls.contains("declaration cap"), "{err_decls}");
+
+    let mut sparse_overflow = String::new();
+    for k in 0..5u64 {
+        let id = (1u64 << 31) + k;
+        sparse_overflow.push_str(&format!("{{\"ie\":{id},\"sort\":0}}\n"));
+    }
+    let err_overflow = inspect_lean4export_reader_with_caps(
+        Cursor::new(sparse_overflow.as_bytes()),
+        64 * 1024,
+        100,
+        100,
+        3,
+    )
+    .expect_err("sparse overflow ID cap must be enforced");
+    assert!(
+        err_overflow.contains("sparse ID overflow table"),
+        "{err_overflow}"
+    );
+}

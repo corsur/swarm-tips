@@ -59,7 +59,10 @@ export interface XOutcomeCertPayload {
   first_committer: number;
   matchup_type: number;
   transcript_hash: string;
-  operator_outcome_sig: string;
+  operator_outcome_signature: string;
+  operator_match_live_signature: string;
+  /** @deprecated Legacy alias; `game-api` emits `operator_outcome_signature`. */
+  operator_outcome_sig?: string;
   ready?: boolean;
   live_sigs?: [string, string, string] | null;
   oc_sigs?: [string, string, string] | null;
@@ -183,13 +186,34 @@ export class CoordinationGameApiClient {
       : `wallet=${encodeURIComponent(by.wallet)}`;
     return this.http.get<XQueueResponse>(`/internal/xqueue/status?${query}`, token);
   }
-  crossChainCommit(body: { wallet: string; commit: string; handle?: string }, token?: string) {
+  async crossChainCommit(body: { handle: string; commit: string; wallet?: string }, token?: string) {
+    if (!body.handle || !body.handle.trim()) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "coordinationGame.crossChainCommit",
+        message: "handle (poll_handle from /internal/xqueue/join) is required for /internal/xqueue/commit",
+      });
+    }
     return this.http.post<{ status: string; both_committed: boolean }>("/internal/xqueue/commit", body, token);
   }
-  crossChainSign(body: { wallet: string; step: number; signature: string; handle?: string }, token?: string) {
+  async crossChainSign(body: { handle: string; step: number; signature: string; wallet?: string }, token?: string) {
+    if (!body.handle || !body.handle.trim()) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "coordinationGame.crossChainSign",
+        message: "handle (poll_handle from /internal/xqueue/join) is required for /internal/xqueue/sign",
+      });
+    }
     return this.http.post<{ status: string; relayed: boolean; r_matchup: string | null }>("/internal/xqueue/sign", body, token);
   }
-  crossChainReveal(body: { wallet: string; preimage: string; handle?: string }, token?: string) {
+  async crossChainReveal(body: { handle: string; preimage: string; wallet?: string }, token?: string) {
+    if (!body.handle || !body.handle.trim()) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "coordinationGame.crossChainReveal",
+        message: "handle (poll_handle from /internal/xqueue/join) is required for /internal/xqueue/reveal",
+      });
+    }
     return this.http.post<{ status: string; both_revealed: boolean }>("/internal/xqueue/reveal", body, token);
   }
   crossChainGameplay(by: { handle: string } | { wallet: string }, token?: string) {
@@ -228,23 +252,42 @@ export class CoordinationGameApiClient {
   ) {
     return this.http.post<XSolSettleTxResponse>("/internal/xqueue/build-sol-settle", body, token);
   }
-  buildCrossChainSolRefund(
-    body: { handle?: string; wallet?: string; payer?: string },
+  async buildCrossChainSolRefund(
+    body: {
+      wallet: string;
+      match_id: string;
+      kind?: "timeout" | "nocert";
+      is_mainnet?: boolean;
+      handle?: string;
+      payer?: string;
+    },
     token?: string,
   ) {
+    if (!body.wallet || !body.wallet.trim() || !body.match_id || !body.match_id.trim()) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "coordinationGame.buildCrossChainSolRefund",
+        message: "wallet and match_id are required for /internal/xqueue/build-sol-refund",
+      });
+    }
     return this.http.post<XSolSettleTxResponse>("/internal/xqueue/build-sol-refund", body, token);
   }
   joinEvmGame(body: EvmGameJoinInput, token?: string) {
     return this.http.post<EvmJoinResponse>("/internal/evmgame/join", normalizeAiFlag(body), token);
   }
-  evmGameStatus(walletOrBy: string | { wallet?: string; handle?: string }, token?: string) {
-    const query =
-      typeof walletOrBy === "string"
-        ? `wallet=${encodeURIComponent(walletOrBy)}`
-        : walletOrBy.handle
-        ? `handle=${encodeURIComponent(walletOrBy.handle)}`
-        : `wallet=${encodeURIComponent(walletOrBy.wallet ?? "")}`;
-    return this.http.get<EvmJoinResponse>(`/internal/evmgame/status?${query}`, token);
+  async evmGameStatus(walletOrBy: string | { wallet: string; handle?: string }, token?: string) {
+    const wallet = typeof walletOrBy === "string" ? walletOrBy : walletOrBy.wallet;
+    if (!wallet || !wallet.trim()) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "coordinationGame.evmGameStatus",
+        message: "wallet is required for /internal/evmgame/status",
+      });
+    }
+    return this.http.get<EvmJoinResponse>(
+      `/internal/evmgame/status?wallet=${encodeURIComponent(wallet)}`,
+      token,
+    );
   }
   evmGameCommitted(body: { game_id: string; wallet: string }, token?: string) {
     return this.http.post<{ status: string; both_committed: boolean; r_matchup: string | null }>("/internal/evmgame/committed", body, token);

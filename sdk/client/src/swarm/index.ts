@@ -61,10 +61,13 @@ export interface EigenTrustRecord {
   eigentrust_score: number;
   rank: number;
   rank_normalized: number;
+  is_anchor?: boolean;
   settlements_received: number;
   settlements_paid: number;
+  bug_bounties_received?: number;
   counterparty_count: number;
   computed_at: string;
+  newest_edge_settled_at?: string | null;
 }
 export interface AgentReputation {
   wallet: string;

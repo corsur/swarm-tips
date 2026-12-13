@@ -15,10 +15,10 @@ pub fn commit_guess_session(ctx: Context<CommitGuessSession>, commitment: [u8; 3
         &ctx.accounts.session_signer.key(),
     )?;
     let player_key = ctx.accounts.player.key();
-    // Checks
-    let is_p1 = validate_committer(&ctx.accounts.game, &player_key, &commitment)?;
-    // Effects
     let slot = Clock::get()?.slot;
+    // Checks
+    let is_p1 = validate_committer(&ctx.accounts.game, &player_key, &commitment, slot)?;
+    // Effects
     record_commit(&mut ctx.accounts.game, is_p1, commitment, slot)?;
     emit!(GuessCommitted {
         game_id: ctx.accounts.game.game_id,

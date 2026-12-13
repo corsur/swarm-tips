@@ -330,6 +330,10 @@ impl SwarmTipsMcp {
         is_verified: bool,
         session_label: &str,
     ) {
+        // F4-1: Only verified callers may hydrate/restore in-memory Solana game sessions.
+        if !is_verified {
+            return;
+        }
         if !wallet.starts_with("eip155:")
             && !wallet.starts_with("0x")
             && !self.state.game_sessions.is_registered(wallet).await
@@ -337,7 +341,7 @@ impl SwarmTipsMcp {
             if let Err(e) = self
                 .state
                 .game_sessions
-                .register_wallet_with_verification(wallet, is_verified)
+                .register_wallet_with_verification(wallet, true)
                 .await
             {
                 let session_ref = crate::session_binding::redact_session_id_for_log(session_label);
@@ -1022,12 +1026,33 @@ impl SwarmTipsMcp {
         &self,
         parts: &http::request::Parts,
     ) -> Result<String, McpError> {
+        let prov = provenance_from_parts(Some(parts));
         if let Some((verified, _)) = self.bearer_verified_from_parts(Some(parts))? {
+            if let Some(session_id) = session_id_from_parts(Some(parts)) {
+                if let Some(bound) = self.state.session_binding.resolve(&session_id).await {
+                    if !crate::jwt::wallets_match(&bound, verified.as_str()) {
+                        return Err(self.inbox_reject(
+                            "conflicting_auth_headers",
+                            None,
+                            None,
+                            "Authorization: Bearer wallet conflicts with bound Mcp-Session-Id wallet",
+                            &prov,
+                        ));
+                    }
+                }
+            }
             return crate::inbox::mailbox_address(verified.as_str())
                 .map_err(|_| invalid_input("invalid authenticated mailbox"));
         }
-        let session = session_id_from_parts(Some(parts))
-            .ok_or_else(|| invalid_input("missing Mcp-Session-Id"))?;
+        let session = session_id_from_parts(Some(parts)).ok_or_else(|| {
+            self.inbox_reject(
+                "missing_session",
+                None,
+                None,
+                "missing Mcp-Session-Id",
+                &prov,
+            )
+        })?;
         match self.state.session_binding.resolve_verified(&session).await {
             Some(wallet) => crate::inbox::mailbox_address(wallet.as_str())
                 .map_err(|_| invalid_input("invalid bound mailbox")),

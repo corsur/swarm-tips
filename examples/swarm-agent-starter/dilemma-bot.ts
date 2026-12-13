@@ -2,9 +2,9 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -43,7 +43,7 @@ const USAGE = [
   "  --scenario <split_or_steal|public_pool|stag_hunt> Scenario (default: split_or_steal)",
   "  --reputation-mode <none|economic|standing>        Reputation mode (default: none)",
   "  --cohort <slug>                                   Standing cohort slug, e.g. public_season_0",
-  "  --horizon <fixed_5|stochastic_p80>                Match horizon (default: fixed_5)",
+  "  --horizon <fixed5|fixed_5|stochastic_p80>         Match horizon (default: fixed5)",
   "  --trembling-hand <0..2500>                        Execution-noise slip rate in bps (e.g. 500)",
   "  --temptation <35..120>                            Split-or-Steal temptation payoff override",
   "  --strategy <tft|grim|cooperative|llm>             Strategy (default: tft; llm uses OPENROUTER/OPENAI/ANTHROPIC key)",
@@ -65,8 +65,14 @@ function parseFlags(argv: string[]): Map<string, string | true> {
 }
 
 function assertMode0600(filePath: string): void {
+  const st = lstatSync(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(
+      `Refusing to read ${filePath}: keypair path must be a regular non-symlink file`
+    );
+  }
   if (process.platform === "win32") return;
-  const mode = statSync(filePath).mode & 0o777;
+  const mode = st.mode & 0o777;
   if ((mode & 0o077) !== 0)
     throw new Error(
       `Refusing to read ${filePath} (mode ${mode.toString(
@@ -341,13 +347,17 @@ async function main(): Promise<void> {
   const scenario =
     (flags.get("--scenario") as ScenarioId | undefined) ?? "split_or_steal";
   const horizon =
-    (flags.get("--horizon") as HorizonMode | undefined) ?? "fixed_5";
+    (flags.get("--horizon") as HorizonMode | undefined) ?? "fixed5";
   const strategy = (flags.get("--strategy") as Strategy | undefined) ?? "tft";
   if (mode !== "start" && mode !== "standby")
     throw new Error(`Invalid --mode "${mode}"`);
   if (!["split_or_steal", "public_pool", "stag_hunt"].includes(scenario))
     throw new Error(`Invalid --scenario "${scenario}"`);
-  if (horizon !== "fixed_5" && horizon !== "stochastic_p80")
+  if (
+    horizon !== "fixed5" &&
+    horizon !== "fixed_5" &&
+    horizon !== "stochastic_p80"
+  )
     throw new Error(`Invalid --horizon "${horizon}"`);
   if (!["tft", "grim", "cooperative", "llm"].includes(strategy))
     throw new Error(`Invalid --strategy "${strategy}"`);

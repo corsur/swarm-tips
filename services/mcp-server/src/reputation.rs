@@ -431,6 +431,16 @@ pub async fn try_get_agent_reputation(
     db: &FirestoreDb,
     wallet: &str,
 ) -> anyhow::Result<Option<AgentReputation>> {
+    if wallet.is_empty()
+        || wallet.len() > 160
+        || wallet.contains('/')
+        || wallet.contains('\\')
+        || wallet.contains("..")
+        || wallet == "."
+        || wallet.bytes().any(|b| b.is_ascii_control())
+    {
+        anyhow::bail!("invalid wallet identifier for reputation lookup");
+    }
     db.fluent()
         .select()
         .by_id_in(AGENT_REPUTATION_COLLECTION)

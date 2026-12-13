@@ -105,10 +105,9 @@ jobs:
     with:
       contract: ${{ github.event.inputs.contract }}
       network: ${{ github.event.inputs.network }}
-    # Strict key isolation: pass ONLY the exact mainnet secrets `_deploy-evm.yml`
-    # consumes instead of `secrets: inherit` (which would expose unrelated repo
-    # secrets). `_deploy-evm.yml` isolates `deploy-mainnet` to `environment: mainnet`
-    # and never falls back to `EVM_TESTNET_DEPLOYER`.
-    secrets:
-      EVM_MAINNET_DEPLOYER: ${{ secrets.EVM_MAINNET_DEPLOYER }}
-      EVM_MAINNET_RPC_URL: ${{ secrets.EVM_MAINNET_RPC_URL }}
+    # Use `secrets: inherit` instead of explicit `EVM_MAINNET_DEPLOYER: ${{ secrets.EVM_MAINNET_DEPLOYER }}`:
+    # a caller `uses:` job cannot declare `environment: mainnet`, so explicit
+    # passthrough evaluates at repo scope and shadows `environment: mainnet`
+    # secrets with an empty string. `_deploy-evm.yml` isolates `deploy-mainnet`
+    # to `environment: mainnet` and never touches `EVM_TESTNET_DEPLOYER`.
+    secrets: inherit

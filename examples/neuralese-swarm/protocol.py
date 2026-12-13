@@ -11,6 +11,7 @@ Security invariants enforced here before ANY tensor touches model inference:
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import http.server
 import json
@@ -19,11 +20,13 @@ import re
 import socketserver
 import stat
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import quote, urlparse
 
 import base58
+import httpcore
 import httpx
 import torch
 from nacl.signing import SigningKey
@@ -57,6 +60,8 @@ class SwarmAgentIdentity:
     wallet: str
     caip10: str
     jwt: str
+    _signing_key: SigningKey | None = field(default=None, repr=False, compare=False)
+    _auth_base_url: str = field(default=DEFAULT_AUTH_URL, repr=False, compare=False)
 
 
 def _wallet_to_caip10(wallet: str) -> str:
@@ -84,15 +89,46 @@ def _decode_jwt_wallet(token: str) -> str:
     return wallet.strip()
 
 
+def _open_keyfile_nofollow_checked(path: Path) -> int:
+    """Atomically open a keyfile with O_NOFOLLOW, verify regular file + 0o600 via fstat, return fd."""
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(path), open_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            raise LatentSecurityError(
+                f"refusing to read symlink keypair file {path}; provide a regular chmod-600 file"
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LatentSecurityError(
+                f"refusing to read non-regular keypair path {path}; provide a regular chmod-600 file"
+            )
+        if os.name == "posix":
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                raise LatentSecurityError(
+                    f"keypair file {path} has unsafe permissions {oct(mode)}; run `chmod 600 {path}` first"
+                )
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _assert_keyfile_mode_0600(path: Path) -> None:
-    """Reject group- or world-readable keyfiles on POSIX (AGENTS.md 0o600 requirement)."""
-    if os.name != "posix":
-        return
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if mode & 0o077:
-        raise LatentSecurityError(
-            f"keypair file {path} has unsafe permissions {oct(mode)}; run `chmod 600 {path}` first"
-        )
+    """Reject symlinks, non-regular files, and group/world-readable keyfiles via O_NOFOLLOW + fstat."""
+    fd = _open_keyfile_nofollow_checked(path)
+    os.close(fd)
+
+
+def _read_keyfile_mode_0600(path: Path) -> str:
+    """Open with O_NOFOLLOW, validate fstat regular + 0o600, and read from the same fd (TOCTOU-free)."""
+    fd = _open_keyfile_nofollow_checked(path)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
 
 
 def _authenticate_signing_key(
@@ -126,7 +162,14 @@ def _authenticate_signing_key(
         ver.raise_for_status()
         token = ver.json()["token"]
 
-    return SwarmAgentIdentity(label=label, wallet=wallet, caip10=caip10, jwt=token)
+    return SwarmAgentIdentity(
+        label=label,
+        wallet=wallet,
+        caip10=caip10,
+        jwt=token,
+        _signing_key=sk,
+        _auth_base_url=auth_base_url,
+    )
 
 
 def mint_ephemeral_agent(
@@ -158,8 +201,7 @@ def load_agent_from_keyfile(
 ) -> SwarmAgentIdentity:
     """Load the exact same chmod-600 Solana CLI JSON `[u8; 64]` or base58 keypair used by `swarm` CLI."""
     path = Path(keypair_path).expanduser()
-    _assert_keyfile_mode_0600(path)
-    raw = path.read_text(encoding="utf-8").strip()
+    raw = _read_keyfile_mode_0600(path).strip()
     if raw.startswith("["):
         arr = json.loads(raw)
         if not isinstance(arr, list) or len(arr) not in (32, 64):
@@ -382,6 +424,13 @@ class PeerDirectBlobServer:
 _PLAYGROUND_JOB_ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,128}\Z")
 
 
+def _encode_path_segment(value: str, label: str) -> str:
+    """Safely percent-encode a URL path segment (prevents path traversal / query injection)."""
+    if not isinstance(value, str) or not value or any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return quote(value, safe="")
+
+
 class SwarmCommsClient:
     """Thin synchronous httpx client for Swarm Tips `/v1/comms/*`."""
 
@@ -391,10 +440,13 @@ class SwarmCommsClient:
         jwt: str,
         *,
         identity: SwarmAgentIdentity | None = None,
+        token_refresher: Callable[[], str] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.jwt = jwt
         self.identity = identity
+        self._token_refresher = token_refresher
+        self._auth_lock = threading.RLock()
         self._http = httpx.Client(
             timeout=60.0,
             headers={"Authorization": f"Bearer {jwt}"},
@@ -428,6 +480,46 @@ class SwarmCommsClient:
     def close(self) -> None:
         self._http.close()
 
+    def _current_jwt(self) -> str:
+        with self._auth_lock:
+            return self.jwt
+
+    def refresh_auth(self, *, failed_jwt: str | None = None) -> bool:
+        """Re-authenticate on HTTP 401 when a signing key or token_refresher is available."""
+        with self._auth_lock:
+            if failed_jwt is not None and self.jwt != failed_jwt:
+                return True
+            if self._token_refresher is not None:
+                new_jwt = self._token_refresher().strip()
+            elif self.identity is not None and self.identity._signing_key is not None:
+                refreshed = _authenticate_signing_key(
+                    self.identity._signing_key,
+                    label=self.identity.label,
+                    auth_base_url=self.identity._auth_base_url,
+                )
+                new_jwt = refreshed.jwt
+            else:
+                return False
+            if not new_jwt:
+                return False
+            self.jwt = new_jwt
+            if self.identity is not None:
+                self.identity.jwt = new_jwt
+            self._http.headers["Authorization"] = f"Bearer {new_jwt}"
+            return True
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """Send an authenticated request, automatically re-authenticating once on HTTP 401."""
+        extra_headers = dict(kwargs.pop("headers", None) or {})
+        tok = self._current_jwt()
+        req_headers = {**extra_headers, "Authorization": f"Bearer {tok}"}
+        resp = self._http.request(method, url, headers=req_headers, **kwargs)
+        if resp.status_code == 401 and self.refresh_auth(failed_jwt=tok):
+            tok2 = self._current_jwt()
+            req_headers2 = {**extra_headers, "Authorization": f"Bearer {tok2}"}
+            resp = self._http.request(method, url, headers=req_headers2, **kwargs)
+        return resp
+
     def set_latent_capabilities(
         self,
         codecs: list[dict[str, Any]],
@@ -446,7 +538,7 @@ class SwarmCommsClient:
         }
         if peer_direct_endpoint:
             payload["peer_direct_endpoint"] = peer_direct_endpoint
-        r = self._http.post(f"{self.base_url}/v1/comms/latent/capabilities", json=payload)
+        r = self._request("POST", f"{self.base_url}/v1/comms/latent/capabilities", json=payload)
         r.raise_for_status()
         return r.json()
 
@@ -464,7 +556,7 @@ class SwarmCommsClient:
         }
         if allowed_modalities is not None:
             body["allowed_modalities"] = allowed_modalities
-        r = self._http.post(f"{self.base_url}/v1/comms/rooms", json=body)
+        r = self._request("POST", f"{self.base_url}/v1/comms/rooms", json=body)
         r.raise_for_status()
         return r.json()
 
@@ -480,7 +572,8 @@ class SwarmCommsClient:
             params["status"] = status
         if limit is not None:
             params["limit"] = int(limit)
-        r = self._http.get(
+        r = self._request(
+            "GET",
             f"{self.base_url}/v1/comms/rooms",
             params=params or None,
         )
@@ -495,12 +588,21 @@ class SwarmCommsClient:
         return []
 
     def get_room(self, room_id: str) -> dict[str, Any]:
-        r = self._http.get(f"{self.base_url}/v1/comms/rooms/{room_id}")
+        enc_room = _encode_path_segment(room_id, "room_id")
+        r = self._request("GET", f"{self.base_url}/v1/comms/rooms/{enc_room}")
+        r.raise_for_status()
+        return r.json()
+
+    def join_room(self, room_id: str) -> dict[str, Any]:
+        """Accept a room invitation or join via room access policy (`POST /v1/comms/rooms/{id}/join`)."""
+        enc_room = _encode_path_segment(room_id, "room_id")
+        r = self._request("POST", f"{self.base_url}/v1/comms/rooms/{enc_room}/join")
         r.raise_for_status()
         return r.json()
 
     def close_room(self, room_id: str) -> dict[str, Any]:
-        r = self._http.post(f"{self.base_url}/v1/comms/rooms/{room_id}/close")
+        enc_room = _encode_path_segment(room_id, "room_id")
+        r = self._request("POST", f"{self.base_url}/v1/comms/rooms/{enc_room}/close")
         r.raise_for_status()
         return r.json()
 
@@ -510,10 +612,11 @@ class SwarmCommsClient:
         text: str,
         target_wallets: list[str] | None = None,
     ) -> httpx.Response:
+        enc_room = _encode_path_segment(room_id, "room_id")
         body: dict[str, Any] = {"modality": "text", "text": text}
         if target_wallets:
             body["target_wallets"] = target_wallets
-        return self._http.post(f"{self.base_url}/v1/comms/rooms/{room_id}/messages", json=body)
+        return self._request("POST", f"{self.base_url}/v1/comms/rooms/{enc_room}/messages", json=body)
 
     def init_latent_upload(
         self,
@@ -542,7 +645,7 @@ class SwarmCommsClient:
             payload["translator_sha256"] = translator_sha256
         if procrustes_basis_sha256:
             payload["procrustes_basis_sha256"] = procrustes_basis_sha256
-        r = self._http.post(f"{self.base_url}/v1/comms/latent/init-upload", json=payload)
+        r = self._request("POST", f"{self.base_url}/v1/comms/latent/init-upload", json=payload)
         r.raise_for_status()
         return r.json()
 
@@ -576,6 +679,7 @@ class SwarmCommsClient:
         translator_sha256: str | None = None,
         procrustes_basis_sha256: str | None = None,
     ) -> dict[str, Any]:
+        enc_room = _encode_path_segment(room_id, "room_id")
         body: dict[str, Any] = {
             "modality": "latent_packet",
             "transport": transport,
@@ -598,8 +702,9 @@ class SwarmCommsClient:
             body["translator_sha256"] = translator_sha256
         if procrustes_basis_sha256:
             body["procrustes_basis_sha256"] = procrustes_basis_sha256
-        r = self._http.post(
-            f"{self.base_url}/v1/comms/rooms/{room_id}/messages",
+        r = self._request(
+            "POST",
+            f"{self.base_url}/v1/comms/rooms/{enc_room}/messages",
             json=body,
         )
         r.raise_for_status()
@@ -612,13 +717,15 @@ class SwarmCommsClient:
         after: str | None = None,
         wait_ms: int | None = None,
     ) -> dict[str, Any]:
+        enc_room = _encode_path_segment(room_id, "room_id")
         params: dict[str, Any] = {"limit": limit}
         if after:
             params["after"] = after
         if wait_ms is not None:
             params["wait_ms"] = wait_ms
-        r = self._http.get(
-            f"{self.base_url}/v1/comms/rooms/{room_id}/messages",
+        r = self._request(
+            "GET",
+            f"{self.base_url}/v1/comms/rooms/{enc_room}/messages",
             params=params,
         )
         r.raise_for_status()
@@ -627,20 +734,72 @@ class SwarmCommsClient:
     def download_latent_blob(self, blob_path: str) -> tuple[bytes, str | None]:
         if not re.fullmatch(r"/v1/comms/latent/[A-Za-z0-9_-]{1,128}/blob", blob_path):
             raise LatentSecurityError(f"invalid latent blob_path: {blob_path!r}")
-        chunks = bytearray()
-        with self._http.stream("GET", f"{self.base_url}{blob_path}", follow_redirects=False) as r:
-            r.raise_for_status()
-            for chunk in r.iter_bytes(chunk_size=65536):
-                chunks.extend(chunk)
-                if len(chunks) > MAX_LATENT_PACKET_BYTES:
-                    raise LatentSecurityError(
-                        f"latent blob exceeded {MAX_LATENT_PACKET_BYTES} byte limit"
-                    )
-            return bytes(chunks), r.headers.get("x-latent-sha256")
+        for attempt in range(2):
+            tok = self._current_jwt()
+            chunks = bytearray()
+            with self._http.stream(
+                "GET",
+                f"{self.base_url}{blob_path}",
+                headers={"Authorization": f"Bearer {tok}"},
+                follow_redirects=False,
+            ) as r:
+                if r.status_code == 401 and attempt == 0 and self.refresh_auth(failed_jwt=tok):
+                    continue
+                r.raise_for_status()
+                for chunk in r.iter_bytes(chunk_size=65536):
+                    chunks.extend(chunk)
+                    if len(chunks) > MAX_LATENT_PACKET_BYTES:
+                        raise LatentSecurityError(
+                            f"latent blob exceeded {MAX_LATENT_PACKET_BYTES} byte limit"
+                        )
+                return bytes(chunks), r.headers.get("x-latent-sha256")
+        raise LatentSecurityError("download_latent_blob failed after auth refresh")
 
     def playground_status(self) -> dict[str, Any]:
         """Fetch live GPU peer & playground queue status (`GET /v1/comms/latent/playground/status`)."""
-        r = self._http.get(f"{self.base_url}/v1/comms/latent/playground/status")
+        r = self._request("GET", f"{self.base_url}/v1/comms/latent/playground/status")
+        r.raise_for_status()
+        return r.json()
+
+    def submit_playground_job(
+        self,
+        mode: str = "verbalize",
+        *,
+        sender_model: str | None = None,
+        codec_id: str | None = None,
+        thought_text: str | None = None,
+        candidates: list[str] | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a Live Neuralese Playground job (`POST /v1/comms/latent/playground`)."""
+        payload: dict[str, Any] = {"mode": mode}
+        if sender_model is not None:
+            payload["sender_model"] = sender_model
+        if codec_id is not None:
+            payload["codec_id"] = codec_id
+        if thought_text is not None:
+            payload["thought_text"] = thought_text
+        if candidates is not None:
+            payload["candidates"] = candidates
+        if query is not None:
+            payload["query"] = query
+        r = self._request("POST", f"{self.base_url}/v1/comms/latent/playground", json=payload)
+        r.raise_for_status()
+        return r.json()
+
+    def get_playground_job(self, job_id: str, *, wait_ms: int = 10000) -> dict[str, Any]:
+        """Long-poll a Live Neuralese Playground job (`GET /v1/comms/latent/playground/{job_id}`)."""
+        if not isinstance(job_id, str) or not _PLAYGROUND_JOB_ID_RE.fullmatch(job_id):
+            raise ValueError(f"invalid playground job_id: {job_id!r}")
+        enc_job = _encode_path_segment(job_id, "job_id")
+        clamped_ms = max(0, min(int(wait_ms), 15000))
+        req_timeout = max(30.0, clamped_ms / 1000.0 + 15.0)
+        r = self._request(
+            "GET",
+            f"{self.base_url}/v1/comms/latent/playground/{enc_job}",
+            params={"wait_ms": clamped_ms},
+            timeout=req_timeout,
+        )
         r.raise_for_status()
         return r.json()
 
@@ -658,7 +817,8 @@ class SwarmCommsClient:
             "sender_models": [m[:120] for m in sender_models[:12]],
             "receiver_model": receiver_model[:120],
         }
-        r = self._http.post(
+        r = self._request(
+            "POST",
             f"{self.base_url}/v1/comms/latent/playground/heartbeat",
             json=payload,
         )
@@ -669,7 +829,8 @@ class SwarmCommsClient:
         """Long-poll for the next queued Live Playground job (`POST /v1/comms/latent/playground/claim`)."""
         clamped_ms = max(0, min(int(wait_ms), 15000))
         req_timeout = max(30.0, clamped_ms / 1000.0 + 15.0)
-        r = self._http.post(
+        r = self._request(
+            "POST",
             f"{self.base_url}/v1/comms/latent/playground/claim",
             params={"wait_ms": clamped_ms},
             timeout=req_timeout,
@@ -701,13 +862,15 @@ class SwarmCommsClient:
             raise ValueError(f"invalid playground job_id: {job_id!r}")
         if status not in ("completed", "failed"):
             raise ValueError(f"playground_complete status must be 'completed' or 'failed', got {status!r}")
+        enc_job = _encode_path_segment(job_id, "job_id")
         payload: dict[str, Any] = {"status": status}
         if result is not None:
             payload["result"] = result
         if error is not None:
             payload["error"] = str(error)[:400]
-        r = self._http.post(
-            f"{self.base_url}/v1/comms/latent/playground/{job_id}/complete",
+        r = self._request(
+            "POST",
+            f"{self.base_url}/v1/comms/latent/playground/{enc_job}/complete",
             json=payload,
         )
         r.raise_for_status()
@@ -715,34 +878,202 @@ class SwarmCommsClient:
 
 
 _DNS_REBIND_SUFFIXES = (".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me")
+_CLOUD_METADATA_HOSTS = frozenset(
+    {
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+_CLOUD_METADATA_SUFFIXES = (".metadata.google.internal", ".metadata.goog")
 
 
-def _validate_peer_direct_uri(uri: str, *, allow_local: bool = False) -> None:
+def _build_ssrf_networks() -> dict[str, Any]:
+    import ipaddress
+
+    return {
+        "ipv4_metadata": (
+            ipaddress.ip_network("169.254.0.0/16"),
+            ipaddress.ip_network("100.100.100.200/32"),
+        ),
+        "ipv6_metadata": (
+            ipaddress.ip_network("fe80::/10"),
+            ipaddress.ip_network("fd00:ec2::254/128"),
+        ),
+        "ipv6_nat64_well_known": ipaddress.ip_network("64:ff9b::/96"),
+        "ipv6_nat64_local": ipaddress.ip_network("64:ff9b:1::/48"),
+        "ipv6_global_unicast": ipaddress.ip_network("2000::/3"),
+        "ipv6_blocked": (
+            ipaddress.ip_network("64:ff9b::/96"),
+            ipaddress.ip_network("64:ff9b:1::/48"),
+            ipaddress.ip_network("2002::/16"),
+            ipaddress.ip_network("2001::/23"),
+            ipaddress.ip_network("2001:db8::/32"),
+            ipaddress.ip_network("fc00::/7"),
+            ipaddress.ip_network("fe80::/10"),
+            ipaddress.ip_network("ff00::/8"),
+            ipaddress.ip_network("::ffff:0:0/96"),
+            ipaddress.ip_network("100::/64"),
+        ),
+        "ipv4_non_public": (
+            ipaddress.ip_network("100.64.0.0/10"),
+            ipaddress.ip_network("192.0.0.0/24"),
+            ipaddress.ip_network("192.0.2.0/24"),
+            ipaddress.ip_network("198.18.0.0/15"),
+            ipaddress.ip_network("198.51.100.0/24"),
+            ipaddress.ip_network("203.0.113.0/24"),
+        ),
+    }
+
+
+_SSRF_NETS = _build_ssrf_networks()
+
+
+def _is_metadata_ip(ip: Any) -> bool:
+    import ipaddress
+
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _SSRF_NETS["ipv4_metadata"])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in net for net in _SSRF_NETS["ipv6_metadata"]):
+            return True
+        if ip.ipv4_mapped is not None and _is_metadata_ip(ip.ipv4_mapped):
+            return True
+        if ip.sixtofour is not None and _is_metadata_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and (
+            _is_metadata_ip(ip.teredo[0]) or _is_metadata_ip(ip.teredo[1])
+        ):
+            return True
+        if ip in _SSRF_NETS["ipv6_nat64_well_known"] or ip in _SSRF_NETS["ipv6_nat64_local"]:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_metadata_ip(embedded_v4):
+                return True
+        return False
+    return True
+
+
+def _is_strictly_public_ip(ip: Any) -> bool:
+    import ipaddress
+
+    if _is_metadata_ip(ip):
+        return False
+    if (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return not any(ip in net for net in _SSRF_NETS["ipv4_non_public"])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None or ip.sixtofour is not None or ip.teredo is not None:
+            return False
+        if ip not in _SSRF_NETS["ipv6_global_unicast"]:
+            return False
+        if any(ip in net for net in _SSRF_NETS["ipv6_blocked"]):
+            return False
+        return True
+    return False
+
+
+def _validate_peer_direct_uri(uri: str, *, allow_local: bool = False) -> list[str]:
+    """Validate `peer_direct_uri` against SSRF/DNS-rebinding and return validated pinned IPs."""
     import ipaddress
     import socket
-    from urllib.parse import urlparse
 
     parsed = urlparse(uri)
-    host = (parsed.hostname or "").strip().lower()
-    if not host or parsed.username or parsed.password:
-        raise LatentSecurityError(f"peer_direct_uri invalid or contains userinfo: {uri!r}")
+    raw_host = (parsed.hostname or "").strip().lower()
+    if not raw_host or parsed.username or parsed.password or "%" in raw_host:
+        raise LatentSecurityError(f"peer_direct_uri invalid or contains userinfo/zone: {uri!r}")
+    host = raw_host.rstrip(".")
+    if not host or any(ord(ch) <= 0x20 for ch in host):
+        raise LatentSecurityError(f"peer_direct_uri invalid host: {uri!r}")
+
+    # Cloud metadata endpoints are ALWAYS blocked, even when allow_local=True.
+    if host in _CLOUD_METADATA_HOSTS or host.endswith(_CLOUD_METADATA_SUFFIXES):
+        raise LatentSecurityError(f"peer_direct_uri forbidden cloud metadata host: {host!r}")
+
     if not allow_local:
         if parsed.scheme != "https":
             raise LatentSecurityError(f"peer_direct_uri requires https: {uri!r}")
-        if host in ("localhost", "localhost.localdomain") or host.endswith(_DNS_REBIND_SUFFIXES):
+        if (
+            host in ("localhost", "localhost.localdomain")
+            or host.endswith(".localhost")
+            or host.endswith(_DNS_REBIND_SUFFIXES)
+        ):
             raise LatentSecurityError(f"peer_direct_uri forbidden host: {host!r}")
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise LatentSecurityError(f"peer_direct_uri DNS resolution failed for {host!r}: {exc}") from exc
-        for _fam, _type, _proto, _canon, sockaddr in infos:
-            ip = ipaddress.ip_address(sockaddr[0])
-            if not ip.is_global:
-                raise LatentSecurityError(
-                    f"peer_direct_uri resolved to non-global IP {ip} for host {host!r}"
-                )
     elif parsed.scheme not in ("http", "https"):
         raise LatentSecurityError(f"peer_direct_uri unsupported scheme: {parsed.scheme!r}")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise LatentSecurityError(f"peer_direct_uri DNS resolution failed for {host!r}: {exc}") from exc
+    if not infos:
+        raise LatentSecurityError(f"peer_direct_uri DNS returned no addresses for {host!r}")
+
+    pinned_ips: list[str] = []
+    for _fam, _type, _proto, _canon, sockaddr in infos:
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        ip = ipaddress.ip_address(addr_str)
+        if _is_metadata_ip(ip):
+            raise LatentSecurityError(
+                f"peer_direct_uri resolved to forbidden cloud metadata/link-local IP {ip} for host {host!r}"
+            )
+        if not allow_local and not _is_strictly_public_ip(ip):
+            raise LatentSecurityError(
+                f"peer_direct_uri resolved to non-public IP {ip} for host {host!r}"
+            )
+        ip_text = str(ip)
+        if ip_text not in pinned_ips:
+            pinned_ips.append(ip_text)
+    return pinned_ips
+
+
+class _PinnedNetworkBackend(httpcore.SyncBackend):
+    """Force TCP connections strictly to pre-validated resolved IPs (blocks DNS rebinding TOCTOU)."""
+
+    def __init__(self, expected_host: str, pinned_ips: list[str]) -> None:
+        super().__init__()
+        self._expected_host = expected_host.strip().lower().rstrip(".")
+        self._pinned_ips = list(pinned_ips)
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        norm = host.strip().lower().rstrip(".")
+        if norm != self._expected_host:
+            raise LatentSecurityError(
+                f"peer_direct attempted connection to unexpected host {host!r} (expected {self._expected_host!r})"
+            )
+        last_exc: Exception | None = None
+        for ip in self._pinned_ips:
+            try:
+                return super().connect_tcp(
+                    ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        raise LatentSecurityError(f"peer_direct had no reachable pinned IP for {host!r}")
 
 
 def fetch_peer_direct_blob(
@@ -751,10 +1082,28 @@ def fetch_peer_direct_blob(
     max_bytes: int = MAX_LATENT_PACKET_BYTES,
     allow_local: bool = False,
 ) -> bytes:
-    _validate_peer_direct_uri(uri, allow_local=allow_local)
+    pinned_ips = _validate_peer_direct_uri(uri, allow_local=allow_local)
+    expected_host = (urlparse(uri).hostname or "").strip().lower().rstrip(".")
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool.close()
+    transport._pool = httpcore.ConnectionPool(
+        ssl_context=httpx.create_ssl_context(verify=True, trust_env=False),
+        max_connections=4,
+        max_keepalive_connections=0,
+        network_backend=_PinnedNetworkBackend(expected_host, pinned_ips),
+    )
     chunks = bytearray()
-    with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+    with httpx.Client(
+        timeout=15.0,
+        follow_redirects=False,
+        trust_env=False,
+        transport=transport,
+    ) as client:
         with client.stream("GET", uri) as r:
+            if 300 <= r.status_code < 400:
+                raise LatentSecurityError(
+                    f"peer_direct redirect refused (HTTP {r.status_code})"
+                )
             r.raise_for_status()
             for chunk in r.iter_bytes(chunk_size=65536):
                 chunks.extend(chunk)

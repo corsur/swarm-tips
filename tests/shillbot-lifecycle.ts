@@ -1020,17 +1020,23 @@ describe("shillbot-lifecycle (bankrun)", () => {
         "10 tasks should fill the window exactly"
       );
       // 11th must fail.
+      let rlFailed = false;
+      let rlErr: unknown;
       try {
         await createTaskRaw(kp, TEST_ESCROW, "rl-overflow", deadline);
-        assert.fail("expected RateLimitExceeded, got success");
-      } catch (e: any) {
-        const msg = String(e);
-        assert.match(
-          msg,
-          /RateLimitExceeded/,
-          `expected RateLimitExceeded, got: ${msg}`
-        );
+      } catch (e: unknown) {
+        rlFailed = true;
+        rlErr = e;
       }
+      if (!rlFailed) {
+        assert.fail("expected RateLimitExceeded, got success");
+      }
+      const rlMsg = String(rlErr);
+      assert.match(
+        rlMsg,
+        /RateLimitExceeded/,
+        `expected RateLimitExceeded, got: ${rlMsg}`
+      );
     });
 
     it("resets window after RATE_LIMIT_WINDOW_SECONDS; total_tasks_created is monotonic", async () => {
@@ -1148,6 +1154,8 @@ describe("shillbot-lifecycle (bankrun)", () => {
       const imposter = Keypair.generate();
       await fundAccount(provider, imposter.publicKey, 1 * LAMPORTS_PER_SOL);
 
+      let impFailed = false;
+      let impErr: unknown;
       try {
         await program.methods
           .approveTask()
@@ -1157,15 +1165,19 @@ describe("shillbot-lifecycle (bankrun)", () => {
           })
           .signers([imposter])
           .rpc();
-        assert.fail("expected NotTaskClient, got success");
-      } catch (e: any) {
-        const msg = String(e);
-        assert.match(
-          msg,
-          /NotTaskClient/,
-          `expected NotTaskClient, got: ${msg}`
-        );
+      } catch (e: unknown) {
+        impFailed = true;
+        impErr = e;
       }
+      if (!impFailed) {
+        assert.fail("expected NotTaskClient, got success");
+      }
+      const impMsg = String(impErr);
+      assert.match(
+        impMsg,
+        /NotTaskClient/,
+        `expected NotTaskClient, got: ${impMsg}`
+      );
 
       // Sanity: real client can still approve afterwards.
       await approveTask(program, cKp, tPda);
@@ -1176,17 +1188,23 @@ describe("shillbot-lifecycle (bankrun)", () => {
     it("approve_task rejects when state is Open (not yet Submitted)", async () => {
       const { taskPda: tPda, cKp } = await freshTask();
       // Skip claim + submit — leave in Open state.
+      let openFailed = false;
+      let openErr: unknown;
       try {
         await approveTask(program, cKp, tPda);
-        assert.fail("expected InvalidTaskState, got success");
-      } catch (e: any) {
-        const msg = String(e);
-        assert.match(
-          msg,
-          /InvalidTaskState/,
-          `expected InvalidTaskState, got: ${msg}`
-        );
+      } catch (e: unknown) {
+        openFailed = true;
+        openErr = e;
       }
+      if (!openFailed) {
+        assert.fail("expected InvalidTaskState, got success");
+      }
+      const openMsg = String(openErr);
+      assert.match(
+        openMsg,
+        /InvalidTaskState/,
+        `expected InvalidTaskState, got: ${openMsg}`
+      );
     });
 
     it("approve_task is non-idempotent: second call on already-Approved task rejects", async () => {
@@ -1199,6 +1217,8 @@ describe("shillbot-lifecycle (bankrun)", () => {
       // the first (otherwise bankrun's tx-dedup returns "already processed"
       // before the on-chain handler runs and we never see InvalidTaskState).
       // A unique compute-unit-limit preInstruction guarantees a fresh tx hash.
+      let doubleFailed = false;
+      let doubleErr: unknown;
       try {
         await program.methods
           .approveTask()
@@ -1211,15 +1231,19 @@ describe("shillbot-lifecycle (bankrun)", () => {
           ])
           .signers([cKp])
           .rpc();
-        assert.fail("expected InvalidTaskState on double-approve, got success");
-      } catch (e: any) {
-        const msg = String(e);
-        assert.match(
-          msg,
-          /InvalidTaskState/,
-          `expected InvalidTaskState, got: ${msg}`
-        );
+      } catch (e: unknown) {
+        doubleFailed = true;
+        doubleErr = e;
       }
+      if (!doubleFailed) {
+        assert.fail("expected InvalidTaskState on double-approve, got success");
+      }
+      const doubleMsg = String(doubleErr);
+      assert.match(
+        doubleMsg,
+        /InvalidTaskState/,
+        `expected InvalidTaskState, got: ${doubleMsg}`
+      );
     });
 
     it("verify_task rejects state == Submitted (must be Approved post-#3a)", async () => {
@@ -1234,6 +1258,8 @@ describe("shillbot-lifecycle (bankrun)", () => {
       // and mask the regression we're guarding against).
       await warpToTimestamp(context, submittedAt + SEVEN_DAYS_SECONDS);
 
+      let verifyFailed = false;
+      let verifyErr: unknown;
       try {
         await verifyTask(
           program,
@@ -1243,17 +1269,21 @@ describe("shillbot-lifecycle (bankrun)", () => {
           new BN(800_000),
           context
         );
-        assert.fail("expected InvalidTaskState, got success");
-      } catch (e: any) {
-        const msg = String(e);
-        // approve_task gate must reject Submitted state with InvalidTaskState
-        // — NOT AttestationStale or any Switchboard error.
-        assert.match(
-          msg,
-          /InvalidTaskState/,
-          `expected InvalidTaskState (post-#3a verify gate), got: ${msg}`
-        );
+      } catch (e: unknown) {
+        verifyFailed = true;
+        verifyErr = e;
       }
+      if (!verifyFailed) {
+        assert.fail("expected InvalidTaskState, got success");
+      }
+      const verifyMsg = String(verifyErr);
+      // approve_task gate must reject Submitted state with InvalidTaskState
+      // — NOT AttestationStale or any Switchboard error.
+      assert.match(
+        verifyMsg,
+        /InvalidTaskState/,
+        `expected InvalidTaskState (post-#3a verify gate), got: ${verifyMsg}`
+      );
     });
 
     it("freeze-attack defense: timeout is anchored on submitted_at, not approved_at", async () => {
@@ -1876,6 +1906,8 @@ describe("shillbot-lifecycle (bankrun)", () => {
       Buffer.alloc(8).copy(data, 0);
       injectLegacy(pda, data);
 
+      let discFailed = false;
+      let discErr: unknown;
       try {
         await program.methods
           .migrateAgentState()
@@ -1885,15 +1917,19 @@ describe("shillbot-lifecycle (bankrun)", () => {
           })
           .signers([k])
           .rpc();
-        assert.fail("expected migration to reject wrong-discriminator account");
       } catch (e: unknown) {
-        const msg = String(e);
-        assert.match(
-          msg,
-          /AgentStateDiscriminatorMismatch|discriminator/i,
-          `expected discriminator-mismatch error, got: ${msg}`
-        );
+        discFailed = true;
+        discErr = e;
       }
+      if (!discFailed) {
+        assert.fail("expected migration to reject wrong-discriminator account");
+      }
+      const discMsg = String(discErr);
+      assert.match(
+        discMsg,
+        /AgentStateDiscriminatorMismatch|discriminator/i,
+        `expected discriminator-mismatch error, got: ${discMsg}`
+      );
     });
 
     it("rejects when account's agent field doesn't match signer", async () => {
@@ -1907,6 +1943,8 @@ describe("shillbot-lifecycle (bankrun)", () => {
       const data = buildLegacyAccount(k2.publicKey, 0, bump);
       injectLegacy(pda, data);
 
+      let agentFailed = false;
+      let agentErr: unknown;
       try {
         await program.methods
           .migrateAgentState()
@@ -1916,15 +1954,19 @@ describe("shillbot-lifecycle (bankrun)", () => {
           })
           .signers([k1])
           .rpc();
-        assert.fail("expected migration to reject agent-mismatch");
       } catch (e: unknown) {
-        const msg = String(e);
-        assert.match(
-          msg,
-          /AgentStateAgentMismatch|agent.*match/i,
-          `expected agent-mismatch error, got: ${msg}`
-        );
+        agentFailed = true;
+        agentErr = e;
       }
+      if (!agentFailed) {
+        assert.fail("expected migration to reject agent-mismatch");
+      }
+      const agentMsg = String(agentErr);
+      assert.match(
+        agentMsg,
+        /AgentStateAgentMismatch|agent.*match/i,
+        `expected agent-mismatch error, got: ${agentMsg}`
+      );
     });
 
     it("rejects unsupported intermediate sizes", async () => {
@@ -1940,6 +1982,8 @@ describe("shillbot-lifecycle (bankrun)", () => {
       // should reject before the rest is read.
       injectLegacy(pda, data, 1_300_000);
 
+      let sizeFailed = false;
+      let sizeErr: unknown;
       try {
         await program.methods
           .migrateAgentState()
@@ -1949,15 +1993,19 @@ describe("shillbot-lifecycle (bankrun)", () => {
           })
           .signers([k])
           .rpc();
-        assert.fail("expected migration to reject unsupported 50-byte size");
       } catch (e: unknown) {
-        const msg = String(e);
-        assert.match(
-          msg,
-          /AgentStateUnsupportedSize|size/i,
-          `expected unsupported-size error, got: ${msg}`
-        );
+        sizeFailed = true;
+        sizeErr = e;
       }
+      if (!sizeFailed) {
+        assert.fail("expected migration to reject unsupported 50-byte size");
+      }
+      const sizeMsg = String(sizeErr);
+      assert.match(
+        sizeMsg,
+        /AgentStateUnsupportedSize|size/i,
+        `expected unsupported-size error, got: ${sizeMsg}`
+      );
     });
   });
 
@@ -2035,12 +2083,18 @@ describe("shillbot-lifecycle (bankrun)", () => {
         vault.toBase58(),
         "payout_to should be set to the vault"
       );
+      let lockFailed = false;
+      let lockErr: unknown;
       try {
         await setPayoutTo(aKp, setup.taskPda, Keypair.generate().publicKey);
-        assert.fail("expected PayoutRouteLocked on re-set");
-      } catch (e: any) {
-        assert.match(String(e), /PayoutRouteLocked/, `got: ${e}`);
+      } catch (e: unknown) {
+        lockFailed = true;
+        lockErr = e;
       }
+      if (!lockFailed) {
+        assert.fail("expected PayoutRouteLocked on re-set");
+      }
+      assert.match(String(lockErr), /PayoutRouteLocked/, `got: ${lockErr}`);
     });
 
     it("rejects invalid targets (zero, task PDA, client)", async () => {
@@ -2051,12 +2105,22 @@ describe("shillbot-lifecycle (bankrun)", () => {
         ["client", cKp.publicKey],
       ];
       for (const [label, target] of cases) {
+        let targetFailed = false;
+        let targetErr: unknown;
         try {
           await setPayoutTo(aKp, setup.taskPda, target);
-          assert.fail(`expected InvalidPayoutTarget for ${label}`);
-        } catch (e: any) {
-          assert.match(String(e), /InvalidPayoutTarget/, `${label}: ${e}`);
+        } catch (e: unknown) {
+          targetFailed = true;
+          targetErr = e;
         }
+        if (!targetFailed) {
+          assert.fail(`expected InvalidPayoutTarget for ${label}`);
+        }
+        assert.match(
+          String(targetErr),
+          /InvalidPayoutTarget/,
+          `${label}: ${targetErr}`
+        );
       }
       // None of the above succeeded, so a valid target still works.
       const vault = Keypair.generate().publicKey;
@@ -2068,12 +2132,18 @@ describe("shillbot-lifecycle (bankrun)", () => {
     it("rejects once the task is Verified (no post-verify redirect)", async () => {
       const { setup, cKp, aKp } = await freshClaimed();
       await driveToVerified(setup, cKp, aKp, 800_000, "late-route");
+      let lateFailed = false;
+      let lateErr: unknown;
       try {
         await setPayoutTo(aKp, setup.taskPda, Keypair.generate().publicKey);
-        assert.fail("expected InvalidTaskState in Verified");
-      } catch (e: any) {
-        assert.match(String(e), /InvalidTaskState/, `got: ${e}`);
+      } catch (e: unknown) {
+        lateFailed = true;
+        lateErr = e;
       }
+      if (!lateFailed) {
+        assert.fail("expected InvalidTaskState in Verified");
+      }
+      assert.match(String(lateErr), /InvalidTaskState/, `got: ${lateErr}`);
     });
 
     it("finalize_task routes the payout to the vault, not the agent wallet", async () => {
@@ -2219,6 +2289,8 @@ describe("shillbot-lifecycle (bankrun)", () => {
         eoaVerified.challengeDeadline.toNumber() + 1
       );
 
+      let eoaFallbackFailed = false;
+      let eoaFallbackErr: unknown;
       try {
         await program.methods
           .finalizeTask()
@@ -2233,12 +2305,20 @@ describe("shillbot-lifecycle (bankrun)", () => {
             { pubkey: emptyEoa, isSigner: false, isWritable: false },
           ])
           .rpc();
+      } catch (e: unknown) {
+        eoaFallbackFailed = true;
+        eoaFallbackErr = e;
+      }
+      if (!eoaFallbackFailed) {
         assert.fail(
           "expected NotTaskAgent for 0-lamport explicit EOA fallback"
         );
-      } catch (e: any) {
-        assert.match(String(e), /NotTaskAgent/, `got: ${e}`);
       }
+      assert.match(
+        String(eoaFallbackErr),
+        /NotTaskAgent/,
+        `got: ${eoaFallbackErr}`
+      );
 
       // Direct payout to the 0-lamport EOA succeeds when payment >= rent(0).
       await program.methods

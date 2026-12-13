@@ -1613,6 +1613,7 @@ async fn ensure_mcp_session_id(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let has_client_session = provided.is_some();
     let (session_id, session_value) = match provided {
         Some(existing) => {
             if !verify_signed_mcp_session_id(&existing, &state.key) {
@@ -1640,32 +1641,39 @@ async fn ensure_mcp_session_id(
         }
     };
 
-    if let (Some((ref verified, ref token)), Some(ref sb)) = (&bearer_auth, &state.session_binding)
-    {
-        if let Some(bound_wallet) = sb.resolve(&session_id).await {
-            if !crate::jwt::wallets_match(&bound_wallet, verified.as_str()) {
-                return with_cors(
-                    (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        axum::Json(serde_json::json!({
-                            "error": "conflicting_auth_headers",
-                            "message": "Authorization: Bearer wallet conflicts with bound Mcp-Session-Id wallet.",
-                        })),
-                    )
-                        .into_response(),
-                );
+    // E6-4 / F4-5: Only persist/check `mcp_http_sessions` when the caller
+    // echoed a real stateful `Mcp-Session-Id`. Stateless Bearer `/mcp` calls
+    // authenticate directly from `Authorization: Bearer` in each tool handler
+    // and must NOT write throwaway `mcp_http_sessions` documents to Firestore.
+    if has_client_session {
+        if let (Some((ref verified, ref token)), Some(ref sb)) =
+            (&bearer_auth, &state.session_binding)
+        {
+            if let Some(bound_wallet) = sb.resolve(&session_id).await {
+                if !crate::jwt::wallets_match(&bound_wallet, verified.as_str()) {
+                    return with_cors(
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({
+                                "error": "conflicting_auth_headers",
+                                "message": "Authorization: Bearer wallet conflicts with bound Mcp-Session-Id wallet.",
+                            })),
+                        )
+                            .into_response(),
+                    );
+                }
             }
-        }
-        let needs_bind = match sb.resolve_access_token(&session_id).await {
-            Ok(Some((w, existing_tok))) => {
-                !crate::jwt::wallets_match(&w, verified.as_str()) || existing_tok != *token
+            let needs_bind = match sb.resolve_access_token(&session_id).await {
+                Ok(Some((w, existing_tok))) => {
+                    !crate::jwt::wallets_match(&w, verified.as_str()) || existing_tok != *token
+                }
+                _ => true,
+            };
+            if needs_bind {
+                let _ = sb
+                    .bind_verified_with_token(&session_id, verified, token)
+                    .await;
             }
-            _ => true,
-        };
-        if needs_bind {
-            let _ = sb
-                .bind_verified_with_token(&session_id, verified, token)
-                .await;
         }
     }
 
@@ -3221,8 +3229,9 @@ mod readiness_tests {
             future_exp(),
         );
 
-        // 1. Happy path: stateless POST /mcp with valid user Bearer JWT mints a fresh random
-        //    signed Mcp-Session-Id AND auto-persists verified wallet + access_token on McpSessionBinding!
+        // 1. E6-4 / F4-5: Stateless POST /mcp with valid user Bearer JWT and NO
+        //    Mcp-Session-Id mints a signed ephemeral Mcp-Session-Id header but MUST NOT
+        //    persist a permanent doc in McpSessionBinding!
         let r1 = client
             .post(&url)
             .bearer_auth(&alice_jwt)
@@ -3232,25 +3241,13 @@ mod readiness_tests {
         assert_eq!(r1.status(), reqwest::StatusCode::OK);
         let sid_1 = r1.text().await.unwrap();
         assert!(super::verify_signed_mcp_session_id(&sid_1, &key));
-        assert_eq!(
-            binding
-                .resolve_verified(&sid_1)
-                .await
-                .expect("verified")
-                .as_str(),
-            alice
-        );
-        assert_eq!(
-            binding
-                .resolve_access_token(&sid_1)
-                .await
-                .unwrap()
-                .expect("token"),
-            (alice.clone(), alice_jwt.clone())
+        assert!(
+            binding.resolve(&sid_1).await.is_none(),
+            "stateless Bearer call without Mcp-Session-Id must not persist mcp_http_sessions doc"
         );
 
         // 2. HIGH-07: Second stateless call without Mcp-Session-Id mints a DISTINCT random
-        //    revocable session ID (never deterministic per wallet), while echoing sid_1 reuses it.
+        //    signed session ID (still without persisting), while echoing sid_1 binds statefully.
         let r2 = client
             .post(&url)
             .bearer_auth(&alice_jwt)
@@ -3264,13 +3261,9 @@ mod readiness_tests {
             sid_2, sid_1,
             "stateless Bearer calls must mint random revocable session IDs"
         );
-        assert_eq!(
-            binding
-                .resolve_verified(&sid_2)
-                .await
-                .expect("verified sid_2")
-                .as_str(),
-            alice
+        assert!(
+            binding.resolve(&sid_2).await.is_none(),
+            "second stateless Bearer call must also avoid persisting mcp_http_sessions doc"
         );
 
         let r2_reuse = client
@@ -3282,6 +3275,22 @@ mod readiness_tests {
             .unwrap();
         assert_eq!(r2_reuse.status(), reqwest::StatusCode::OK);
         assert_eq!(r2_reuse.text().await.unwrap(), sid_1);
+        assert_eq!(
+            binding
+                .resolve_verified(&sid_1)
+                .await
+                .expect("stateful call echoing sid_1 persists verified binding")
+                .as_str(),
+            alice
+        );
+        assert_eq!(
+            binding
+                .resolve_access_token(&sid_1)
+                .await
+                .unwrap()
+                .expect("token"),
+            (alice.clone(), alice_jwt.clone())
+        );
 
         // 3. Invalid / forged / typ=svc Bearer token fails fast with 401 Unauthorized!
         let bad_resp = client

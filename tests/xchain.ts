@@ -204,7 +204,7 @@ describe("coordination-game cross-chain (xchain)", () => {
         toArray(operatorSigner.address),
         TRANCHE.muln(4), // max_tranche (u64 → BN)
         3600, // max_claim_window (u32 → number)
-        900 // skew_margin (u32 → number)
+        1 // skew_margin (u32 → number; 2*skew = 2s for real-time nocert parity test)
       )
       .accountsPartial({
         pool: poolPda,
@@ -399,12 +399,16 @@ describe("coordination-game cross-chain (xchain)", () => {
       .signers([player])
       .rpc();
 
-    await waitChainTime(fundDeadline);
+    await waitChainTime(fundDeadline + 2);
 
     const before = await provider.connection.getBalance(player.publicKey);
     await program.methods
       .refundXmatchNocert()
-      .accountsPartial({ xmatch: xmatchPda, player: player.publicKey })
+      .accountsPartial({
+        xmatch: xmatchPda,
+        player: player.publicKey,
+        pool: poolPda,
+      })
       .rpc();
     const after = await provider.connection.getBalance(player.publicKey);
     assert.equal(after - before, STAKE.toNumber());

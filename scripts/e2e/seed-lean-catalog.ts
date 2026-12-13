@@ -39,6 +39,7 @@ import {
   Transaction,
   VersionedTransaction,
 } from "@solana/web3.js";
+import { verifyBuiltTransaction } from "@swarm-tips/client";
 import { loadKeypair } from "./devnet-harness";
 import { LEAN_PROOF_PLATFORM } from "../../tests/harness/shillbot-steps";
 import {
@@ -595,19 +596,27 @@ function getJwtSecret(): string {
   return process.env.JWT_SECRET || getSecret("jwt-secret");
 }
 
-function getRpcUrl(isMainnet: boolean): string {
+export function getRpcUrl(
+  isMainnet: boolean,
+  opts: {
+    env?: NodeJS.ProcessEnv;
+    secretReader?: (name: string) => string;
+  } = {}
+): string {
+  const env = opts.env ?? process.env;
+  const readSecret = opts.secretReader ?? getSecret;
   if (isMainnet) {
     return (
-      process.env.SOLANA_RPC_URL ??
-      process.env.MAINNET_RPC ??
-      getSecret("solana-rpc-url-mainnet") ??
+      env.SOLANA_RPC_URL?.trim() ||
+      env.MAINNET_RPC?.trim() ||
+      readSecret("solana-rpc-url-mainnet").trim() ||
       "https://api.mainnet-beta.solana.com"
     );
   }
   return (
-    process.env.DEVNET_RPC ??
-    process.env.SOLANA_RPC_URL ??
-    getSecret("solana-rpc-url-devnet") ??
+    env.DEVNET_RPC?.trim() ||
+    env.SOLANA_RPC_URL?.trim() ||
+    readSecret("solana-rpc-url-devnet").trim() ||
     "https://api.devnet.solana.com"
   );
 }
@@ -654,7 +663,27 @@ async function api(
   return text ? (JSON.parse(text) as Record<string, unknown>) : {};
 }
 
-function signBase64(unsigned: string, signer: Keypair): string {
+export function verifyAndSignCreateBase64(
+  unsigned: string,
+  signer: Keypair,
+  expected: {
+    network: "mainnet" | "devnet";
+    taskPda?: string;
+    escrowLamports: number;
+  }
+): string {
+  verifyBuiltTransaction(
+    unsigned,
+    {
+      action: "create",
+      network: expected.network,
+      wallet: signer.publicKey.toBase58(),
+      feePayer: signer.publicKey.toBase58(),
+      taskPda: expected.taskPda,
+      escrowLamports: BigInt(expected.escrowLamports),
+    },
+    "seedLeanCatalog.fund"
+  );
   const raw = Buffer.from(unsigned, "base64");
   try {
     const vtx = VersionedTransaction.deserialize(raw);
@@ -4180,7 +4209,12 @@ async function main(): Promise<void> {
       fundBody
     );
     const unsigned = fund.transaction as string;
-    const sig = await broadcast(conn, signBase64(unsigned, authority));
+    const signed = verifyAndSignCreateBase64(unsigned, authority, {
+      network: isMainnet ? "mainnet" : "devnet",
+      taskPda: typeof fund.task_pda === "string" ? fund.task_pda : undefined,
+      escrowLamports: entryEscrow,
+    });
+    const sig = await broadcast(conn, signed);
     await api(
       "POST",
       `/tasks/${fund.task_id}/confirm?network=${network}`,

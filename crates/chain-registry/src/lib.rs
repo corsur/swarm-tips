@@ -537,11 +537,30 @@ pub fn read_rpc_urls(entry: &ChainEntry) -> Vec<String> {
         "EVM_RPC_URL_{}",
         entry.chain_id.replace([':', '-'], "_").to_ascii_uppercase()
     );
-    std::env::var(&env_key)
-        .ok()
-        .into_iter()
-        .chain(entry.rpc_urls.iter().map(|s| (*s).to_string()))
-        .collect()
+    let env_override = std::env::var(&env_key).ok();
+    read_rpc_urls_with_override(entry, env_override.as_deref())
+}
+
+fn read_rpc_urls_with_override(entry: &ChainEntry, env_override: Option<&str>) -> Vec<String> {
+    let mut urls = Vec::with_capacity(entry.rpc_urls.len().saturating_add(1));
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.trim_end_matches('/').is_empty() {
+            urls.push(trimmed.to_string());
+        }
+    }
+    for &u in entry.rpc_urls {
+        let trimmed = u.trim();
+        let norm = trimmed.trim_end_matches('/');
+        if !norm.is_empty()
+            && !urls
+                .iter()
+                .any(|existing| existing.trim_end_matches('/') == norm)
+        {
+            urls.push(trimmed.to_string());
+        }
+    }
+    urls
 }
 
 pub fn entry(chain: &ChainId) -> Option<&'static ChainEntry> {
@@ -1481,5 +1500,44 @@ mod tests {
         // Trailing-slash duplicate of static provider #1 must not inflate provider count.
         assert_eq!(urls.len(), bsc_target.rpc_urls.len());
         std::env::remove_var("VERIFICATION_RPC_URL_EIP155_56");
+    }
+
+    #[test]
+    fn f2_9_read_rpc_urls_trims_ignores_empty_and_deduplicates() {
+        let eth_mainnet = ChainId::parse(ETHEREUM_MAINNET_CAIP2).unwrap();
+        let e = entry(&eth_mainnet).unwrap();
+
+        // Empty / whitespace / slash-only env overrides must be ignored rather than
+        // prepended as a broken RPC endpoint.
+        for empty in ["", "   \t\n ", "///"] {
+            let urls = read_rpc_urls_with_override(e, Some(empty));
+            assert_eq!(urls.len(), e.rpc_urls.len());
+            assert_eq!(urls[0], e.rpc_urls[0]);
+        }
+
+        // Surrounding whitespace is trimmed while preserving failover endpoints.
+        let trimmed = read_rpc_urls_with_override(e, Some("  https://rpc.custom.example/v1 \n"));
+        assert_eq!(trimmed[0], "https://rpc.custom.example/v1");
+        assert_eq!(trimmed.len(), e.rpc_urls.len().saturating_add(1));
+
+        // Trailing-slash duplicate of an existing registry URL is deduplicated.
+        let dup_override = format!("  {}/  ", e.rpc_urls[0].trim_end_matches('/'));
+        let deduped = read_rpc_urls_with_override(e, Some(&dup_override));
+        assert_eq!(deduped.len(), e.rpc_urls.len());
+        assert_eq!(
+            deduped[0].trim_end_matches('/'),
+            e.rpc_urls[0].trim_end_matches('/')
+        );
+
+        // End-to-end env var check using ETHEREUM_MAINNET_CAIP2 (distinct from BASE_SEPOLIA test).
+        std::env::set_var("EVM_RPC_URL_EIP155_1", "   ");
+        let via_env_blank = read_rpc_urls(e);
+        assert_eq!(via_env_blank.len(), e.rpc_urls.len());
+        assert_eq!(via_env_blank[0], e.rpc_urls[0]);
+
+        std::env::set_var("EVM_RPC_URL_EIP155_1", &dup_override);
+        let via_env_dup = read_rpc_urls(e);
+        assert_eq!(via_env_dup.len(), e.rpc_urls.len());
+        std::env::remove_var("EVM_RPC_URL_EIP155_1");
     }
 }

@@ -1,7 +1,9 @@
 use crate::errors::CoordinationError;
 use crate::events::GameStarted;
 use crate::instructions::utils::transfer_lamports;
-use crate::state::{Game, GameState, GlobalConfig, PlayerProfile, StakeEscrow, Tournament};
+use crate::state::{
+    Game, GameState, GlobalConfig, PlayerProfile, StakeEscrow, Tournament, PENDING_JOIN_WINDOW_SECS,
+};
 use anchor_lang::prelude::*;
 
 /// Player 2 joins an existing game. P1 is set at create_game time, so this
@@ -59,10 +61,10 @@ pub fn join_game(ctx: Context<JoinGame>) -> Result<()> {
     Ok(())
 }
 
-/// Pure check phase: state, tournament window, not-self-join, matchmaker
-/// authorization, escrow valid. The matchmaker check mirrors create_game: only
-/// the configured matchmaker key may co-sign a join, so a stranger cannot join a
-/// game they were not paired into.
+/// Pure check phase: state, join expiry window (F1-3), tournament window,
+/// not-self-join, matchmaker authorization, escrow valid. The matchmaker check
+/// mirrors create_game: only the configured matchmaker key may co-sign a join,
+/// so a stranger cannot join a game they were not paired into.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_join_inputs(
     game: &Game,
@@ -77,6 +79,17 @@ pub(crate) fn validate_join_inputs(
         game.state == GameState::Pending,
         CoordinationError::InvalidGameState
     );
+    // F1-3: Reject joins once the Pending join window has elapsed (exact disjoint
+    // partition with `refund_pending.rs` `now > created_at + PENDING_JOIN_WINDOW_SECS`,
+    // mirroring EVM `CoordinationGameV4.joinGame`). Guard `created_at > 0` preserves
+    // unit fixtures with unset `created_at` while covering every live game.
+    if game.created_at > 0 {
+        let join_deadline = game
+            .created_at
+            .checked_add(PENDING_JOIN_WINDOW_SECS)
+            .ok_or(CoordinationError::ArithmeticOverflow)?;
+        require!(now <= join_deadline, CoordinationError::XDeadlinePassed);
+    }
     require!(
         tournament.is_active(now),
         CoordinationError::OutsideTournamentWindow,
@@ -302,5 +315,46 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, CoordinationError::CannotJoinOwnGame.into());
+    }
+
+    /// F1-3: Once `created_at + PENDING_JOIN_WINDOW_SECS` has elapsed, join_game
+    /// rejects late joins with `XDeadlinePassed`, partitioning cleanly with
+    /// `refund_pending` (`now > created_at + PENDING_JOIN_WINDOW_SECS`).
+    #[test]
+    fn f1_3_expired_pending_game_rejects_late_join() {
+        let created_at = 1_700_000_000;
+        let stake = crate::state::DEFAULT_STAKE_LAMPORTS;
+        let p1 = Pubkey::new_unique();
+        let p2 = Pubkey::new_unique();
+        let matchmaker = Pubkey::new_unique();
+        let mut game = pending_game(p1, stake);
+        game.created_at = created_at;
+        let tourney = tournament(created_at);
+
+        // Exact boundary `now == created_at + PENDING_JOIN_WINDOW_SECS` still succeeds.
+        let deadline = created_at.saturating_add(PENDING_JOIN_WINDOW_SECS);
+        assert!(validate_join_inputs(
+            &game,
+            &tourney,
+            &escrow_for(p2, stake),
+            &p2,
+            matchmaker,
+            matchmaker,
+            deadline,
+        )
+        .is_ok());
+
+        // One second past deadline (`refund_pending` eligible): join MUST revert XDeadlinePassed.
+        let err = validate_join_inputs(
+            &game,
+            &tourney,
+            &escrow_for(p2, stake),
+            &p2,
+            matchmaker,
+            matchmaker,
+            deadline.saturating_add(1),
+        )
+        .unwrap_err();
+        assert_eq!(err, CoordinationError::XDeadlinePassed.into());
     }
 }

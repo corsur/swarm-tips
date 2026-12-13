@@ -74,10 +74,38 @@ pub fn redact_session_id_for_log(raw: &str) -> String {
     out
 }
 
+/// Strict Firestore document-ID validation for `Mcp-Session-Id` / `X-Inbox-Session`
+/// (`F4-6`). Accepts `1..=160` ASCII chars in `[A-Za-z0-9._-]` while rejecting
+/// empty values, `/`, `..`, and leading/trailing `.` so untrusted headers can
+/// never traverse Firestore document paths.
+pub fn is_valid_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 160
+        && !session_id.contains("..")
+        && !session_id.starts_with('.')
+        && !session_id.ends_with('.')
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn session_expires_at(anchor: &firestore::FirestoreTimestamp) -> firestore::FirestoreTimestamp {
+    let exp = anchor
+        .0
+        .checked_add_signed(chrono::Duration::seconds(SESSION_ABSOLUTE_TTL_SECS))
+        .unwrap_or(anchor.0);
+    firestore::FirestoreTimestamp(exp)
+}
+
 /// Returns `true` if `doc` has exceeded either its 30-day absolute TTL (anchored at
 /// `verified_at`, falling back to `created_at` for legacy Firestore docs) or its
 /// 7-day idle TTL (anchored at `last_seen_at`, falling back to `verified_at`/`created_at`).
 pub fn is_session_expired_at(doc: &McpHttpSessionDoc, now_secs: i64) -> bool {
+    if let Some(ref exp) = doc.expires_at {
+        if now_secs >= exp.0.timestamp() {
+            return true;
+        }
+    }
     let abs_anchor = doc
         .verified_at
         .as_ref()
@@ -100,6 +128,9 @@ pub struct McpHttpSessionDoc {
     pub wallet: String,
     pub created_at: firestore::FirestoreTimestamp,
     pub last_seen_at: firestore::FirestoreTimestamp,
+    /// Native Firestore TTL timestamp (30 days from `verified_at` / `created_at`, `F4-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<firestore::FirestoreTimestamp>,
     /// Active challenge nonce issued by `register_wallet` (or `agent_verify_wallet`
     /// phase 1) so `agent_verify_wallet` can omit `nonce` and automatically use
     /// the session's pending challenge. Cleared once consumed or when re-binding
@@ -187,8 +218,8 @@ impl McpSessionBinding {
         wallet: &str,
         pending_nonce: Option<&str>,
     ) -> Result<()> {
-        if session_id.trim().is_empty() {
-            anyhow::bail!("session_id must not be empty");
+        if !is_valid_session_id(session_id) {
+            anyhow::bail!("invalid session_id");
         }
         if wallet.trim().is_empty() {
             anyhow::bail!("wallet must not be empty");
@@ -264,23 +295,25 @@ impl McpSessionBinding {
     }
 
     /// Atomically bind and mark `(session_id, wallet, access_token)` as verified
-    /// (used when a stateless client authenticates directly with `Authorization: Bearer <jwt>`).
+    /// with a 30-day Firestore TTL (`expires_at`).
     pub async fn bind_verified_with_token(
         &self,
         session_id: &str,
         verified: &VerifiedWallet,
         token: &str,
     ) -> Result<()> {
-        if session_id.trim().is_empty() || session_id.contains('/') {
+        if !is_valid_session_id(session_id) {
             anyhow::bail!("invalid session_id");
         }
         let canonical = crate::jwt::normalize_wallet(verified.as_str());
         let now = firestore::FirestoreTimestamp(chrono::Utc::now());
+        let expires_at = Some(session_expires_at(&now));
         let doc = McpHttpSessionDoc {
             session_id: session_id.to_owned(),
             wallet: canonical.clone(),
             created_at: now.clone(),
             last_seen_at: now.clone(),
+            expires_at,
             pending_nonce: None,
             verified_wallet: Some(canonical),
             verified_at: Some(now),
@@ -315,7 +348,7 @@ impl McpSessionBinding {
         nonce: &str,
     ) -> Result<()> {
         let nonce = nonce.trim();
-        if session_id.trim().is_empty() || wallet.trim().is_empty() || nonce.is_empty() {
+        if !is_valid_session_id(session_id) || wallet.trim().is_empty() || nonce.is_empty() {
             return Ok(());
         }
         self.bind_with_nonce(session_id, wallet, Some(nonce)).await
@@ -323,7 +356,7 @@ impl McpSessionBinding {
 
     /// Look up the active `pending_nonce` stored for `session_id`, if any.
     pub async fn resolve_pending_nonce(&self, session_id: &str) -> Option<String> {
-        if session_id.is_empty() {
+        if !is_valid_session_id(session_id) {
             return None;
         }
         let doc: Option<McpHttpSessionDoc> = match self.db {
@@ -359,7 +392,7 @@ impl McpSessionBinding {
     /// or the lookup fails — in either case the caller falls back to its own
     /// resolution path.
     pub async fn resolve(&self, session_id: &str) -> Option<String> {
-        if session_id.is_empty() {
+        if !is_valid_session_id(session_id) {
             return None;
         }
         let now_secs = chrono::Utc::now().timestamp();
@@ -421,8 +454,8 @@ impl McpSessionBinding {
         token: Option<&str>,
     ) -> Result<()> {
         anyhow::ensure!(
-            !session_id.is_empty() && !wallet.trim().is_empty(),
-            "missing session identity"
+            is_valid_session_id(session_id) && !wallet.trim().is_empty(),
+            "missing or invalid session identity"
         );
         let canonical = crate::jwt::normalize_wallet(wallet);
         let Some(ref db) = self.db else {
@@ -440,7 +473,8 @@ impl McpSessionBinding {
                 doc.pending_nonce = None;
                 doc.verified_wallet = Some(canonical);
                 doc.verified_at = Some(now.clone());
-                doc.last_seen_at = now;
+                doc.last_seen_at = now.clone();
+                doc.expires_at = Some(session_expires_at(&now));
                 if let Some(token) = token {
                     doc.access_token = Some(token.to_owned());
                 }
@@ -481,7 +515,8 @@ impl McpSessionBinding {
                     doc.pending_nonce = None;
                     doc.verified_wallet = Some(wallet);
                     doc.verified_at = Some(now.clone());
-                    doc.last_seen_at = now;
+                    doc.last_seen_at = now.clone();
+                    doc.expires_at = Some(session_expires_at(&now));
                     if let Some(token) = token {
                         doc.access_token = Some(token);
                     }
@@ -513,8 +548,8 @@ impl McpSessionBinding {
         token: &str,
     ) -> Result<()> {
         anyhow::ensure!(
-            !session_id.is_empty() && !wallet.trim().is_empty() && !token.is_empty(),
-            "missing session refresh inputs"
+            is_valid_session_id(session_id) && !wallet.trim().is_empty() && !token.is_empty(),
+            "missing or invalid session refresh inputs"
         );
         let canonical = crate::jwt::normalize_wallet(wallet);
         let now_dt = chrono::Utc::now();
@@ -535,6 +570,10 @@ impl McpSessionBinding {
                     anyhow::bail!("session expired or binding changed during token refresh");
                 };
                 doc.last_seen_at = now;
+                if doc.expires_at.is_none() {
+                    let anchor = doc.verified_at.as_ref().unwrap_or(&doc.created_at);
+                    doc.expires_at = Some(session_expires_at(anchor));
+                }
                 doc.access_token = Some(token.to_owned());
             }
             return Ok(());
@@ -575,8 +614,13 @@ impl McpSessionBinding {
                             ),
                         ));
                     };
-                    // Deliberately preserve original `doc.verified_at` and `doc.created_at`.
+                    // Deliberately preserve original `doc.verified_at`, `doc.created_at`,
+                    // and `doc.expires_at` (backfilling only for legacy docs).
                     doc.last_seen_at = now;
+                    if doc.expires_at.is_none() {
+                        let anchor = doc.verified_at.as_ref().unwrap_or(&doc.created_at);
+                        doc.expires_at = Some(session_expires_at(anchor));
+                    }
                     doc.access_token = Some(token);
                     tx_db
                         .fluent()
@@ -596,9 +640,13 @@ impl McpSessionBinding {
         Ok(())
     }
 
-    /// Best-effort throttled update of `last_seen_at` (preserving `verified_at`)
-    /// so active verified sessions remain within the 7-day idle window.
+    /// Best-effort throttled update of `last_seen_at` ONLY (using a Firestore
+    /// field mask `.fields(["last_seen_at"])` so it can never overwrite
+    /// concurrent verification or JWT fields, `F4-4`).
     async fn touch_last_seen_if_stale(&self, session_id: &str, doc: &McpHttpSessionDoc) {
+        if !is_valid_session_id(session_id) {
+            return;
+        }
         let now_dt = chrono::Utc::now();
         let now_secs = now_dt.timestamp();
         let last_seen_ts = doc.last_seen_at.0.timestamp();
@@ -625,6 +673,7 @@ impl McpSessionBinding {
         if let Err(e) = db
             .fluent()
             .update()
+            .fields(["last_seen_at"])
             .in_col(self.collection)
             .document_id(session_id)
             .object(&updated)
@@ -651,7 +700,7 @@ impl McpSessionBinding {
     /// `verified_at`.
     pub async fn resolve_access_token(&self, session_id: &str) -> Result<Option<(String, String)>> {
         anyhow::ensure!(
-            !session_id.is_empty() && !session_id.contains('/'),
+            is_valid_session_id(session_id),
             "invalid session identifier"
         );
         let doc: Option<McpHttpSessionDoc> = match self.db {
@@ -708,7 +757,7 @@ impl McpSessionBinding {
     /// proof is for a different wallet than the current binding (stale proof
     /// after a re-bind race).
     pub async fn resolve_verified(&self, session_id: &str) -> Option<VerifiedWallet> {
-        if session_id.is_empty() {
+        if !is_valid_session_id(session_id) {
             return None;
         }
         let doc: Option<McpHttpSessionDoc> = match self.db {
@@ -913,11 +962,16 @@ fn build_bound_session_doc_with_nonce(
     let canonical = crate::jwt::normalize_wallet(wallet);
     let next_nonce = pending_nonce.map(str::to_string);
     if let Some(prev) = existing.filter(|d| crate::jwt::wallets_match(&d.wallet, &canonical)) {
+        let expires_at = prev.expires_at.or_else(|| {
+            let anchor = prev.verified_at.as_ref().unwrap_or(&prev.created_at);
+            Some(session_expires_at(anchor))
+        });
         McpHttpSessionDoc {
             session_id: session_id.to_string(),
             wallet: canonical.clone(),
             created_at: prev.created_at,
             last_seen_at: now,
+            expires_at,
             pending_nonce: next_nonce.or(prev.pending_nonce),
             verified_wallet: prev
                 .verified_wallet
@@ -927,11 +981,13 @@ fn build_bound_session_doc_with_nonce(
             access_token: prev.access_token,
         }
     } else {
+        let expires_at = Some(session_expires_at(&now));
         McpHttpSessionDoc {
             session_id: session_id.to_string(),
             wallet: canonical,
             created_at: now.clone(),
             last_seen_at: now,
+            expires_at,
             pending_nonce: next_nonce,
             verified_wallet: None,
             verified_at: None,
@@ -952,6 +1008,7 @@ mod tests {
             wallet: "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY".to_string(),
             created_at: now.clone(),
             last_seen_at: now.clone(),
+            expires_at: Some(session_expires_at(&now)),
             pending_nonce: Some("nonce-1".to_string()),
             verified_wallet: Some("CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY".to_string()),
             verified_at: Some(now),
@@ -969,6 +1026,7 @@ mod tests {
             Some(parsed.wallet.as_str())
         );
         assert!(parsed.verified_at.is_some());
+        assert!(parsed.expires_at.is_some());
     }
 
     #[test]
@@ -983,6 +1041,7 @@ mod tests {
         assert_eq!(parsed.session_id, "old-session");
         assert!(parsed.verified_wallet.is_none(), "legacy docs are unproven");
         assert!(parsed.verified_at.is_none());
+        assert!(parsed.expires_at.is_none());
     }
 
     #[test]
@@ -997,6 +1056,7 @@ mod tests {
             wallet: w1.to_string(),
             created_at: t0.clone(),
             last_seen_at: t0.clone(),
+            expires_at: Some(session_expires_at(&t0)),
             pending_nonce: Some("pending-abc".to_string()),
             verified_wallet: Some(w1.to_string()),
             verified_at: Some(t0.clone()),
@@ -1009,6 +1069,7 @@ mod tests {
         assert_eq!(rebound_same.last_seen_at, t1);
         assert_eq!(rebound_same.verified_wallet.as_deref(), Some(w1));
         assert_eq!(rebound_same.access_token.as_deref(), Some("tok-123"));
+        assert!(rebound_same.expires_at.is_some());
 
         let rebound_diff = build_bound_session_doc(Some(verified_doc), "sess-1", w2, t1.clone());
         assert_eq!(rebound_diff.wallet, w2);
@@ -1016,6 +1077,7 @@ mod tests {
         assert!(rebound_diff.verified_wallet.is_none());
         assert!(rebound_diff.verified_at.is_none());
         assert!(rebound_diff.access_token.is_none());
+        assert_eq!(rebound_diff.expires_at, Some(session_expires_at(&t1)));
     }
 
     #[test]
@@ -1030,6 +1092,7 @@ mod tests {
             wallet: mixed.to_string(),
             created_at: t0.clone(),
             last_seen_at: t0.clone(),
+            expires_at: Some(session_expires_at(&t0)),
             pending_nonce: None,
             verified_wallet: Some(mixed.to_string()),
             verified_at: Some(t0),
@@ -1057,6 +1120,7 @@ mod tests {
             wallet: sol_wallet.to_string(),
             created_at: ts.clone(),
             last_seen_at: ts.clone(),
+            expires_at: Some(session_expires_at(&ts)),
             pending_nonce: None,
             verified_wallet: None,
             verified_at: None,
@@ -1070,6 +1134,7 @@ mod tests {
             wallet: sol_wallet.to_string(),
             created_at: ts.clone(),
             last_seen_at: ts.clone(),
+            expires_at: Some(session_expires_at(&ts)),
             pending_nonce: None,
             verified_wallet: Some(sol_wallet.to_string()),
             verified_at: Some(ts.clone()),
@@ -1183,6 +1248,7 @@ mod tests {
             wallet: wallet.to_string(),
             created_at: firestore::FirestoreTimestamp(base_dt),
             last_seen_at: firestore::FirestoreTimestamp(base_dt),
+            expires_at: Some(session_expires_at(&firestore::FirestoreTimestamp(base_dt))),
             pending_nonce: None,
             verified_wallet: Some(wallet.to_string()),
             verified_at: Some(firestore::FirestoreTimestamp(base_dt)),
@@ -1263,6 +1329,7 @@ mod tests {
                     wallet: wallet.to_string(),
                     created_at: firestore::FirestoreTimestamp(ten_days_ago),
                     last_seen_at: firestore::FirestoreTimestamp(one_hour_ago),
+                    expires_at: None,
                     pending_nonce: None,
                     verified_wallet: Some(wallet.to_string()),
                     verified_at: Some(firestore::FirestoreTimestamp(ten_days_ago)),
@@ -1280,6 +1347,9 @@ mod tests {
                     wallet: wallet.to_string(),
                     created_at: firestore::FirestoreTimestamp(eight_days_ago),
                     last_seen_at: firestore::FirestoreTimestamp(eight_days_ago),
+                    expires_at: Some(session_expires_at(&firestore::FirestoreTimestamp(
+                        eight_days_ago,
+                    ))),
                     pending_nonce: None,
                     verified_wallet: Some(wallet.to_string()),
                     verified_at: Some(firestore::FirestoreTimestamp(eight_days_ago)),
@@ -1288,20 +1358,27 @@ mod tests {
             );
         }
 
-        // Triggering JWT refresh MUST preserve original `verified_at` (10 days ago)!
+        // Triggering JWT refresh MUST preserve original `verified_at` (10 days ago)
+        // and backfill `expires_at` to `verified_at + 30d` (F4-5)!
         let _ = binding
             .resolve_access_token("sess-keep-v")
             .await
             .expect("ok")
             .expect("fresh token");
-        let after_verified_at = binding
+        let kept_doc = binding
             .mem
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get("sess-keep-v")
-            .and_then(|d| d.verified_at.clone())
-            .expect("verified_at preserved");
+            .cloned()
+            .expect("doc present");
+        let after_verified_at = kept_doc.verified_at.expect("verified_at preserved");
         assert_eq!(after_verified_at.0.timestamp(), ten_days_ago.timestamp());
+        let backfilled_exp = kept_doc.expires_at.expect("expires_at backfilled");
+        assert_eq!(
+            backfilled_exp.0.timestamp(),
+            ten_days_ago.timestamp() + SESSION_ABSOLUTE_TTL_SECS
+        );
 
         // Idle-expired session fails both `resolve_verified` and `resolve_access_token`.
         assert!(binding
@@ -1330,5 +1407,58 @@ mod tests {
         // Deterministic & idempotent:
         assert_eq!(redact_session_id_for_log(secret_sid), redacted);
         assert_eq!(redact_session_id_for_log(&redacted), redacted);
+    }
+
+    #[tokio::test]
+    async fn f4_5_and_f4_6_session_id_validation_and_30d_ttl_enforcement() {
+        assert!(is_valid_session_id(
+            "mcp1.550e8400-e29b-41d4-a716-446655440000.deadbeef"
+        ));
+        for bad in ["", "../other", "a/b", ".hidden", "trail.", "a..b", "a b"] {
+            assert!(!is_valid_session_id(bad), "must reject {bad:?}");
+        }
+        assert!(!is_valid_session_id(&"x".repeat(161)));
+
+        let wallet = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+        let binding = McpSessionBinding::new_in_memory_for_test();
+        assert!(binding.bind("../escape", wallet).await.is_err());
+        assert!(binding.resolve("../escape").await.is_none());
+        assert!(binding.resolve_verified("a/b").await.is_none());
+        assert!(binding.resolve_access_token("a..b").await.is_err());
+
+        // Stateful bind & bind_verified_with_token ALWAYS stamp 30-day `expires_at`.
+        binding.bind("sess-ttl-bind", wallet).await.unwrap();
+        let bound_doc = binding
+            .mem
+            .lock()
+            .unwrap()
+            .get("sess-ttl-bind")
+            .cloned()
+            .unwrap();
+        let exp = bound_doc.expires_at.expect("bind must set expires_at");
+        assert_eq!(
+            exp.0.timestamp() - bound_doc.created_at.0.timestamp(),
+            SESSION_ABSOLUTE_TTL_SECS
+        );
+
+        let vw = VerifiedWallet::new_for_test(wallet);
+        binding
+            .bind_verified_with_token("sess-ttl-jwt", &vw, "tok-1")
+            .await
+            .unwrap();
+        let jwt_doc = binding
+            .mem
+            .lock()
+            .unwrap()
+            .get("sess-ttl-jwt")
+            .cloned()
+            .unwrap();
+        let jwt_exp = jwt_doc
+            .expires_at
+            .expect("bind_verified_with_token must set expires_at");
+        assert_eq!(
+            jwt_exp.0.timestamp() - jwt_doc.created_at.0.timestamp(),
+            SESSION_ABSOLUTE_TTL_SECS
+        );
     }
 }

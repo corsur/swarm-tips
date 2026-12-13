@@ -226,6 +226,8 @@ pub struct MuteThreadResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WebhookRegisterRequest {
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -239,6 +241,10 @@ pub struct WebhookStatusResponse {
     pub consecutive_failures: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -283,6 +289,8 @@ pub struct TopicReadResponse {
 pub struct TopicReportRequest {
     pub topic_id: String,
     pub post_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -432,6 +440,8 @@ pub struct CommsInitLatentUploadResponse {
     pub object_name: String,
     pub expires_at: String,
     pub max_bytes: u64,
+    pub required_content_length: u64,
+    pub content_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -467,10 +477,25 @@ pub struct CommsRoomResponse {
     pub kind: String,
     pub owner_wallet: String,
     pub members: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<serde_json::Value>,
     pub shared_codecs: Vec<String>,
     pub closed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experiment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsJoinRoomResponse {
+    pub room_id: String,
+    pub joined: bool,
+    pub room: CommsRoomResponse,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1206,6 +1231,27 @@ async fn doc_comms_rooms_get() {}
 
 #[utoipa::path(
     post,
+    path = "/v1/comms/rooms/{room_id}/join",
+    operation_id = "comms_join_room",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("room_id" = String, Path, description = "Room identifier (e.g. swarm:my-room)")
+    ),
+    responses(
+        (status = 200, description = "Caller joined room transactionally and subscribed to live updates", body = CommsJoinRoomResponse),
+        (status = 400, description = "Room is closed or at max_members", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not permitted by room membership policy", body = ApiErrorResponse),
+        (status = 404, description = "Room not found", body = ApiErrorResponse),
+        (status = 410, description = "Room has expired", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_join() {}
+
+#[utoipa::path(
+    post,
     path = "/v1/comms/rooms/{room_id}/members",
     operation_id = "comms_add_room_member",
     tag = "comms",
@@ -1477,6 +1523,7 @@ impl Modify for SwarmSecurityAddon {
         doc_comms_rooms_create,
         doc_comms_rooms_list,
         doc_comms_rooms_get,
+        doc_comms_rooms_join,
         doc_comms_rooms_add_member,
         doc_comms_rooms_close,
         doc_comms_rooms_send_message,
@@ -1535,6 +1582,7 @@ impl Modify for SwarmSecurityAddon {
             CommsRoomMemberInput,
             CommsCreateRoomRequest,
             CommsRoomResponse,
+            CommsJoinRoomResponse,
             CommsSendRoomMessageRequest,
             CommsRoomSendReceipt,
             CommsRoomMessagesResponse,
@@ -1767,6 +1815,7 @@ mod tests {
             "/v1/comms/latent/{packet_id}/blob",
             "/v1/comms/rooms",
             "/v1/comms/rooms/{room_id}",
+            "/v1/comms/rooms/{room_id}/join",
             "/v1/comms/rooms/{room_id}/members",
             "/v1/comms/rooms/{room_id}/close",
             "/v1/comms/rooms/{room_id}/messages",

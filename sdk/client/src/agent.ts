@@ -51,6 +51,7 @@ import {
   type SendRoomTextInput,
   type SetLatentCapabilitiesInput,
   type SwarmRoomDoc,
+  type ValidateSafetensorsOptions,
   type ValidatedSafetensorsHeader,
 } from "./inbox/comms.js";
 import {
@@ -251,6 +252,43 @@ function extractBodyBigInt(
     if (typeof val === "string" && /^\d+$/.test(val.trim())) return BigInt(val.trim());
   }
   return undefined;
+}
+
+/**
+ * Canonical resolver for server-prepared base64 Solana transactions (`F5-1`).
+ * Guarantees that the exact bytes verified by `resolveVerifiedAdvancePayoutTo` and
+ * `validatePreparedTransaction` are ALWAYS the exact bytes signed and broadcast:
+ * - If BOTH `transaction` and `co_signed_transaction` are present and unequal,
+ *   fails closed with `SwarmClientError(TRANSACTION_MISMATCH)`.
+ * - Otherwise returns the single resolved base64 string (or `undefined` if neither is set).
+ */
+export function resolveEncodedTx(
+  prepared: Pick<PreparedTransactionResponse, "transaction" | "co_signed_transaction">,
+  operation = "agent.resolveEncodedTx",
+): string | undefined {
+  const tx = typeof prepared.transaction === "string" ? prepared.transaction.trim() : "";
+  const coSigned =
+    typeof prepared.co_signed_transaction === "string"
+      ? prepared.co_signed_transaction.trim()
+      : "";
+  if (tx && coSigned && tx !== coSigned) {
+    throw new SwarmClientError({
+      code: "TRANSACTION_MISMATCH",
+      operation,
+      message:
+        "Prepared transaction response contains conflicting `transaction` and `co_signed_transaction` payloads",
+    });
+  }
+  return coSigned || tx || undefined;
+}
+
+function isRetiredOnboardError(err: unknown): boolean {
+  return (
+    err instanceof SwarmClientError &&
+    err.code === "HTTP_ERROR" &&
+    (err.status === 400 || err.status === 410) &&
+    /retired|proof-gated|build-verify/i.test(err.message)
+  );
 }
 
 const SHILLBOT_PROGRAM_ID_B58 = SHILLBOT_PROGRAM_ID.toBase58();
@@ -498,10 +536,15 @@ export class SwarmAgent {
     sendText: (roomId: string, input: SendRoomTextInput) => Promise<RoomSendReceipt>;
     sendLatent: (roomId: string, input: SendRoomLatentInput) => Promise<RoomSendReceipt>;
     initLatentUpload: (input: InitLatentUploadInput) => Promise<InitLatentUploadReceipt>;
-    uploadLatentBlob: (uploadUrl: string, bytes: Uint8Array) => Promise<void>;
+    uploadLatentBlob: (
+      uploadUrl: string,
+      bytes: Uint8Array,
+      opts?: ValidateSafetensorsOptions | boolean,
+    ) => Promise<void>;
     fetchLatentBlob: (
       packetIdOrBlobPath: string,
       expectedSha256?: string,
+      opts?: ValidateSafetensorsOptions,
     ) => Promise<{ bytes: Uint8Array; sha256: string; header: ValidatedSafetensorsHeader }>;
     messages: (
       roomId: string,
@@ -851,10 +894,10 @@ export class SwarmAgent {
       sendText: (roomId, input) => self.commsClient.sendRoomText(roomId, input),
       sendLatent: (roomId, input) => self.commsClient.sendLatentPacket(roomId, input),
       initLatentUpload: (input) => self.commsClient.initLatentUpload(input),
-      uploadLatentBlob: (uploadUrl, bytes) =>
-        self.commsClient.uploadLatentSafetensorsBlob(uploadUrl, bytes),
-      fetchLatentBlob: (packetIdOrBlobPath, expectedSha256) =>
-        self.commsClient.fetchLatentBlob(packetIdOrBlobPath, expectedSha256),
+      uploadLatentBlob: (uploadUrl, bytes, opts) =>
+        self.commsClient.uploadLatentSafetensorsBlob(uploadUrl, bytes, opts),
+      fetchLatentBlob: (packetIdOrBlobPath, expectedSha256, opts) =>
+        self.commsClient.fetchLatentBlob(packetIdOrBlobPath, expectedSha256, opts),
       messages: (roomId, opts) => self.commsClient.listRoomMessages(roomId, opts),
       issueWsTicket: () => self.commsClient.issueWsTicket(),
       connectWsUrl: (roomId) => self.commsClient.connectWsUrl(roomId),
@@ -994,7 +1037,20 @@ export class SwarmAgent {
         /onboard|agent_state|bootstrap/i.test(err.message)
       ) {
         this.autoOnboardAttempted = true;
-        await this.onboard();
+        try {
+          await this.onboard();
+        } catch (onboardErr) {
+          if (isRetiredOnboardError(onboardErr)) {
+            throw new SwarmClientError({
+              code: "HTTP_ERROR",
+              operation: `tasks.${action}AndExecute`,
+              status: err.status,
+              message: `${err.message} (standalone /agent/onboard is retired; for $0-SOL wallets submit Open-Competition tasks directly via submitWork and settle atomically via verifyTask/build-verify)`,
+              cause: err,
+            });
+          }
+          throw onboardErr;
+        }
         prepared = await requestPrepared(sponsorQuery);
       } else {
         throw err;
@@ -1005,7 +1061,8 @@ export class SwarmAgent {
     // return immediately without calling RPC, signing, broadcasting, or auto-onboarding prematurely.
     if (
       action === "submit" &&
-      (prepared.open_competition === true || (!prepared.transaction && Boolean(prepared.attempt_id)))
+      (prepared.open_competition === true ||
+        (!resolveEncodedTx(prepared, `tasks.${action}AndExecute`) && Boolean(prepared.attempt_id)))
     ) {
       return {
         task_id: prepared.task_id ?? id,
@@ -1025,8 +1082,9 @@ export class SwarmAgent {
     // When a Solana wallet holds less than MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS (2_550_000 lamports
     // for claim / atomic claim+submit) or MIN_POST_CLAIM_SUBMIT_SOLANA_BALANCE_LAMPORTS (50_000 lamports
     // for standalone submit) and receives a self-paid HTTP 200 transaction, onboard once and re-request.
+    const preOnboardTx = resolveEncodedTx(prepared, `tasks.${action}AndExecute`);
     if (
-      prepared.transaction &&
+      preOnboardTx &&
       sponsorMode !== "none" &&
       shouldAutoOnboard &&
       !this.autoOnboardAttempted &&
@@ -1037,7 +1095,7 @@ export class SwarmAgent {
       let initialFeePayer: string | undefined;
       let bundlesClaim = action === "claim";
       try {
-        const initialInspected = inspectTransaction(prepared.transaction);
+        const initialInspected = inspectTransaction(preOnboardTx);
         initialFeePayer = initialInspected.fee_payer;
         if (!bundlesClaim) {
           const claimDisc = shillbotInstructionDiscriminator("claim_task");
@@ -1061,8 +1119,21 @@ export class SwarmAgent {
           : MIN_POST_CLAIM_SUBMIT_SOLANA_BALANCE_LAMPORTS;
         if (balanceLamports < minRequiredLamports) {
           this.autoOnboardAttempted = true;
-          await this.onboard();
-          prepared = await requestPrepared("auto");
+          let onboarded = false;
+          try {
+            await this.onboard();
+            onboarded = true;
+          } catch (onboardErr) {
+            // E3-3: Standalone POST /agent/onboard is retired (HTTP 400) in favor of
+            // zero-extraction atomic onboarding inside M2 build-verify. Degrade cleanly
+            // instead of crashing default SwarmAgent flow.
+            if (!isRetiredOnboardError(onboardErr)) {
+              throw onboardErr;
+            }
+          }
+          if (onboarded) {
+            prepared = await requestPrepared("auto");
+          }
         }
       }
     }
@@ -1080,12 +1151,13 @@ export class SwarmAgent {
 
     // If Solana transaction is a gasless sponsor template (fee_payer !== wallet & unsigned by sponsor),
     // exchange it via POST /tasks/{id}/sponsor before signing locally.
+    const preSponsorTx = resolveEncodedTx(prepared, `tasks.${action}AndExecute`);
     if (
-      prepared.transaction &&
+      preSponsorTx &&
       sponsorMode !== "none" &&
       this.signer?.chain === "solana"
     ) {
-      const inspected = validatePreparedTransaction(prepared.transaction, {
+      const inspected = validatePreparedTransaction(preSponsorTx, {
         action,
         network: this.network,
         wallet: this.signer.address,
@@ -1095,16 +1167,23 @@ export class SwarmAgent {
       });
       if (
         inspected.fee_payer !== this.signer.address &&
-        !isFeePayerAlreadySigned(prepared.transaction)
+        !isFeePayerAlreadySigned(preSponsorTx)
       ) {
         const prevPayoutTo = prepared.payout_to;
         const sponsored = await this.shillbotClient.sponsorTask(id, {
           action,
-          unsigned_transaction: prepared.transaction,
+          unsigned_transaction: preSponsorTx,
         });
+        // F5-1: Resolve sponsored tx canonically and overwrite `prepared.transaction` so
+        // verification and signing always operate on the exact same co-signed transaction.
+        const sponsoredTx = resolveEncodedTx(sponsored, `tasks.${action}AndExecute`);
+        const canonicalTx = sponsoredTx ?? preSponsorTx;
+        const { co_signed_transaction: _prevCoSigned, ...basePrepared } = prepared;
         prepared = {
-          ...prepared,
+          ...basePrepared,
           ...sponsored,
+          transaction: canonicalTx,
+          ...(sponsored.co_signed_transaction ? { co_signed_transaction: canonicalTx } : {}),
           task_pda: sponsored.task_pda ?? prepared.task_pda,
         };
         if (opts?.payoutTo === undefined && prepared.payout_to !== prevPayoutTo) {
@@ -1165,6 +1244,8 @@ export class SwarmAgent {
     if (!walletAddress || !candidatePayoutTo) {
       return undefined;
     }
+    // Fail closed immediately if `transaction` and `co_signed_transaction` conflict (F5-1).
+    const encodedTx = resolveEncodedTx(prepared, "agent.resolveVerifiedAdvancePayoutTo");
     try {
       const expectedRecipient = new PublicKey(walletAddress);
       let expectedBacker: PublicKey | undefined;
@@ -1181,7 +1262,6 @@ export class SwarmAgent {
       }
 
       // Check whether this tx itself atomically opens the Advance PDA (`P0-02`).
-      const encodedTx = prepared.co_signed_transaction || prepared.transaction;
       if (encodedTx) {
         try {
           const inspected = inspectTransaction(encodedTx);
@@ -1287,7 +1367,35 @@ export class SwarmAgent {
     const rawVal = (prepared.evm_call as { value_wei?: unknown; value?: unknown })?.value_wei ??
       (prepared.evm_call as { value?: unknown })?.value ??
       "0";
-    const callValueWei = BigInt(String(rawVal));
+    let callValueWei: bigint;
+    try {
+      if (typeof rawVal === "bigint") {
+        callValueWei = rawVal;
+      } else if (typeof rawVal === "string") {
+        const trimmed = rawVal.trim();
+        if (!trimmed) {
+          throw new Error("empty value_wei");
+        }
+        callValueWei = BigInt(trimmed);
+      } else if (typeof rawVal === "number" && Number.isSafeInteger(rawVal)) {
+        callValueWei = BigInt(rawVal);
+      } else {
+        throw new Error(`unsupported value_wei type: ${typeof rawVal}`);
+      }
+    } catch {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation: `tasks.${action}AndExecute`,
+        message: "Prepared EVM call value_wei is not a valid integer",
+      });
+    }
+    if (callValueWei < 0n) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation: `tasks.${action}AndExecute`,
+        message: "Prepared EVM call value_wei cannot be negative",
+      });
+    }
     if (action === "create" && callValueWei > this.maxEscrowSpendWei) {
       throw new SwarmClientError({
         code: "SPEND_CAP_EXCEEDED",
@@ -1349,7 +1457,7 @@ export class SwarmAgent {
       contentId?: string;
     },
   ): Promise<ExecutedTaskResult> {
-    const encodedTx = prepared.transaction || prepared.co_signed_transaction || "";
+    const encodedTx = resolveEncodedTx(prepared, `tasks.${action}AndExecute`) ?? "";
     if (!encodedTx) {
       throw new SwarmClientError({
         code: "INVALID_RESPONSE",

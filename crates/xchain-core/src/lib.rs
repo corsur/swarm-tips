@@ -836,11 +836,14 @@ pub fn can_submit_counter_equivocation(m: CoreXMatch) -> bool {
 }
 
 /// Returns `true` iff `prove_local_equivocation` may execute for `m`.
+/// Rejecting repeated local-equivocation proofs (`!m.local_equivocated`)
+/// mirrors EVM `CrossChainGame.proveLocalEquivocation` (F3-7).
 pub fn can_prove_local_equivocation(m: CoreXMatch) -> bool {
-    matches!(
+    let active = matches!(
         m.status,
         XMatchStatusCore::Locked | XMatchStatusCore::Claiming
-    )
+    );
+    active && !m.local_equivocated
 }
 
 /// Validates an outcome certificate's `(outcome_kind, step_count)` pair for `settle_xmatch`.
@@ -926,6 +929,12 @@ pub fn plan_initialize_xpool(
     skew_margin_secs: u32,
 ) -> Result<CoreXPool, XChainCoreError> {
     if skew_margin_secs == 0 {
+        return Err(XChainCoreError::BadConfig);
+    }
+    let two_skew = (skew_margin_secs as u64)
+        .checked_mul(2)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    if (max_claim_window_secs as u64) <= two_skew {
         return Err(XChainCoreError::BadConfig);
     }
     Ok(CoreXPool {
@@ -1053,11 +1062,13 @@ pub fn plan_daily_tranche_rollover(
 /// Transitions `Funded -> Locked`, moving `tranche_lamports` from `pool.free_lamports`
 /// to `pool.locked_lamports`, enforcing `max_tranche_lamports`, pool solvency, optional
 /// rolling daily tranche cap/window rollover, `2 * skew_margin_secs < claim_window_secs <= max_claim_window_secs`,
-/// quote freshness, and CRIT-2 lock-vs-refundNoCert deadline separation:
-/// - `now <= m.fund_deadline`
-/// - `now + 2 * pool.skew_margin_secs <= m.fund_deadline`
-/// - `quote_timestamp + quote_max_age_secs <= m.fund_deadline`
-/// - `now < m.match_deadline`
+/// and W2-CRIT-1 split lock window / CRIT-2 lock-vs-refundNoCert deadline separation:
+/// - If `is_operator`: exclusive mirror-lock grace window `(fund_deadline - 2*skew, fund_deadline]`,
+///   enforcing `now <= m.fund_deadline` and `now < m.match_deadline` (bypassing `quote_valid_until`
+///   and the `2 * skew` player buffer).
+/// - Otherwise (`!is_operator`): enforces `check_quote_freshness`, `now <= m.fund_deadline`,
+///   `now + 2 * pool.skew_margin_secs <= m.fund_deadline`,
+///   `quote_timestamp + quote_max_age_secs <= m.fund_deadline`, and `now < m.match_deadline`.
 #[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
 pub fn plan_lock_tranche(
     m: CoreXMatch,
@@ -1068,29 +1079,36 @@ pub fn plan_lock_tranche(
     quote_timestamp: u64,
     quote_max_age_secs: u32,
     now: i64,
+    is_operator: bool,
 ) -> Result<LockTranchePlan, XChainCoreError> {
     if !can_lock_xtranche(m) {
         return Err(XChainCoreError::InvalidStatus);
     }
-    check_quote_freshness(quote_timestamp, quote_max_age_secs, now)?;
     if m.fund_deadline < 0 {
         return Err(XChainCoreError::DeadlinePassed);
     }
-    let quote_valid_until = (quote_timestamp as u128)
-        .checked_add(quote_max_age_secs as u128)
-        .ok_or(XChainCoreError::ArithmeticOverflow)?;
-    let two_skew = 2i64
-        .checked_mul(pool.skew_margin_secs as i64)
-        .ok_or(XChainCoreError::ArithmeticOverflow)?;
-    let lock_skew_limit = now
-        .checked_add(two_skew)
-        .ok_or(XChainCoreError::ArithmeticOverflow)?;
-    if now > m.fund_deadline
-        || lock_skew_limit > m.fund_deadline
-        || quote_valid_until > (m.fund_deadline as u128)
-        || now >= m.match_deadline
-    {
-        return Err(XChainCoreError::DeadlinePassed);
+    if is_operator {
+        if now > m.fund_deadline || now >= m.match_deadline {
+            return Err(XChainCoreError::DeadlinePassed);
+        }
+    } else {
+        check_quote_freshness(quote_timestamp, quote_max_age_secs, now)?;
+        let quote_valid_until = (quote_timestamp as u128)
+            .checked_add(quote_max_age_secs as u128)
+            .ok_or(XChainCoreError::ArithmeticOverflow)?;
+        let two_skew = 2i64
+            .checked_mul(pool.skew_margin_secs as i64)
+            .ok_or(XChainCoreError::ArithmeticOverflow)?;
+        let lock_skew_limit = now
+            .checked_add(two_skew)
+            .ok_or(XChainCoreError::ArithmeticOverflow)?;
+        if now > m.fund_deadline
+            || lock_skew_limit > m.fund_deadline
+            || quote_valid_until > (m.fund_deadline as u128)
+            || now >= m.match_deadline
+        {
+            return Err(XChainCoreError::DeadlinePassed);
+        }
     }
     if tranche_lamports > pool.max_tranche_lamports {
         return Err(XChainCoreError::TrancheTooLarge);
@@ -1450,8 +1468,9 @@ pub fn plan_settle_xclaim(
 }
 
 /// Plans a non-happy-path refund:
-/// - `RefundKindCore::NoCert`: `Funded -> RefundedNoCert` after `fund_deadline` (stake returned,
-///   pool untouched).
+/// - `RefundKindCore::NoCert`: `Funded -> RefundedNoCert` strictly after
+///   `fund_deadline + 2 * pool.skew_margin_secs` (100% parity with EVM
+///   `CrossChainGame.refundNoCert`, W2-CRIT-1; stake returned, pool untouched).
 /// - `RefundKindCore::Timeout`: `Locked -> RefundedTimeout` strictly after
 ///   `compute_refund_timeout_opens_at(...)` (stake returned, locked tranche unlocked back to
 ///   `pool.free_lamports`).
@@ -1471,7 +1490,13 @@ pub fn plan_refund_xmatch(
             if !matches!(m.status, XMatchStatusCore::Funded) {
                 return Err(XChainCoreError::InvalidStatus);
             }
-            if now <= m.fund_deadline {
+            let two_skew = 2i128
+                .checked_mul(pool.skew_margin_secs as i128)
+                .ok_or(XChainCoreError::ArithmeticOverflow)?;
+            let opens_at = (m.fund_deadline as i128)
+                .checked_add(two_skew)
+                .ok_or(XChainCoreError::ArithmeticOverflow)?;
+            if (now as i128) <= opens_at {
                 return Err(XChainCoreError::DeadlineNotReached);
             }
             let amount = m.stake_lamports;
@@ -1566,7 +1591,7 @@ mod tests {
     fn locked_match_and_pool(player_is_p1: bool) -> (CoreXMatch, CoreXPool) {
         let m = funded_match(player_is_p1);
         let p = sample_pool();
-        let plan = plan_lock_tranche(m, p, None, 40_000_000, 3_600, 100, 600, 100).unwrap();
+        let plan = plan_lock_tranche(m, p, None, 40_000_000, 3_600, 100, 600, 100, false).unwrap();
         (plan.xmatch, plan.pool)
     }
 
@@ -1705,6 +1730,15 @@ mod tests {
             plan_initialize_xpool(100, 3_600, 0),
             Err(XChainCoreError::BadConfig)
         );
+        // F3-5 parity: max_claim_window_secs <= 2 * skew_margin_secs rejected.
+        assert_eq!(
+            plan_initialize_xpool(100, 1_800, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_initialize_xpool(100, 1_799, 900),
+            Err(XChainCoreError::BadConfig)
+        );
         let p0 = plan_initialize_xpool(100_000_000, 3_600, 900).unwrap();
         assert_eq!(p0.free_lamports, 0);
         assert_eq!(p0.locked_lamports, 0);
@@ -1719,7 +1753,7 @@ mod tests {
 
         // Lock 40M -> free = 60M, locked = 40M.
         let m = funded_match(true);
-        let lock = plan_lock_tranche(m, p1, None, 40_000_000, 3_600, 100, 600, 100).unwrap();
+        let lock = plan_lock_tranche(m, p1, None, 40_000_000, 3_600, 100, 600, 100, false).unwrap();
         assert_eq!(lock.pool.free_lamports, 60_000_000);
         assert_eq!(lock.pool.locked_lamports, 40_000_000);
 
@@ -1775,7 +1809,7 @@ mod tests {
 
         // Reject > max_tranche_lamports and > free_lamports and > max_claim_window_secs
         assert_eq!(
-            plan_lock_tranche(m1, pool, None, 100_000_001, 3_600, 100, 600, 100),
+            plan_lock_tranche(m1, pool, None, 100_000_001, 3_600, 100, 600, 100, false),
             Err(XChainCoreError::TrancheTooLarge)
         );
         let tiny_pool = CoreXPool {
@@ -1783,11 +1817,11 @@ mod tests {
             ..pool
         };
         assert_eq!(
-            plan_lock_tranche(m1, tiny_pool, None, 20_000_000, 3_600, 100, 600, 100),
+            plan_lock_tranche(m1, tiny_pool, None, 20_000_000, 3_600, 100, 600, 100, false),
             Err(XChainCoreError::PoolInsufficient)
         );
         assert_eq!(
-            plan_lock_tranche(m1, pool, None, 40_000_000, 3_601, 100, 600, 100),
+            plan_lock_tranche(m1, pool, None, 40_000_000, 3_601, 100, 600, 100, false),
             Err(XChainCoreError::BadConfig)
         );
 
@@ -1813,6 +1847,7 @@ mod tests {
             100_500,
             600,
             100_500,
+            false,
         )
         .unwrap();
         let w1 = l1.daily_window.unwrap();
@@ -1833,6 +1868,7 @@ mod tests {
                 t2 as u64,
                 600,
                 t2,
+                false,
             ),
             Err(XChainCoreError::DailyTrancheCapExceeded)
         );
@@ -1847,6 +1883,7 @@ mod tests {
             t2 as u64,
             600,
             t2,
+            false,
         )
         .unwrap();
         let w2 = l2.daily_window.unwrap();
@@ -1864,6 +1901,7 @@ mod tests {
             rollover_ts as u64,
             600,
             rollover_ts,
+            false,
         )
         .unwrap();
         let w3 = l3.daily_window.unwrap();
@@ -1883,6 +1921,7 @@ mod tests {
                 rollover_ts as u64,
                 600,
                 rollover_ts,
+                false,
             ),
             Err(XChainCoreError::InvalidStatus)
         );
@@ -2228,7 +2267,7 @@ mod tests {
         let funded = funded_match(true);
         let pool_fresh = sample_pool(); // skew = 900 -> 2*skew = 1800
         assert_eq!(
-            plan_lock_tranche(funded, pool_fresh, None, 40_000_000, 1_800, 100, 600, 100),
+            plan_lock_tranche(funded, pool_fresh, None, 40_000_000, 1_800, 100, 600, 100, false),
             Err(XChainCoreError::BadConfig)
         );
     }
@@ -2247,6 +2286,11 @@ mod tests {
             outcome_to_u8(XOutcomeCore::TimeoutP2Wins)
         );
         assert!(!can_settle_xmatch(leq));
+        // F3-7 parity: duplicate local equivocation proof rejected.
+        assert_eq!(
+            plan_local_equivocation(leq, 2, 2, true),
+            Err(XChainCoreError::InvalidStatus)
+        );
 
         // Immediate settle_xclaim BEFORE claim_window_end succeeds when local_equivocated && !counter_equivocated!
         let settled = plan_settle_xclaim(
@@ -2285,14 +2329,15 @@ mod tests {
     fn refund_nocert_and_refund_timeout_conserve_stake_and_unlock_pool() {
         let m_funded = funded_match(true);
         let pool = sample_pool();
+        let nocert_opens_at = m_funded.fund_deadline + 2 * (pool.skew_margin_secs as i64);
 
-        // No-cert refund rejected at or before fund_deadline.
+        // W2-CRIT-1: No-cert refund rejected at fund_deadline and at fund_deadline + 2*skew.
         assert_eq!(
             plan_refund_xmatch(
                 m_funded,
                 pool,
                 RefundKindCore::NoCert,
-                m_funded.fund_deadline,
+                m_funded.fund_deadline + 1,
                 0,
                 0,
                 m_funded.stake_lamports + RENT_FLOOR,
@@ -2300,12 +2345,25 @@ mod tests {
             ),
             Err(XChainCoreError::DeadlineNotReached)
         );
-        // No-cert refund succeeds after fund_deadline, pool untouched.
+        assert_eq!(
+            plan_refund_xmatch(
+                m_funded,
+                pool,
+                RefundKindCore::NoCert,
+                nocert_opens_at,
+                0,
+                0,
+                m_funded.stake_lamports + RENT_FLOOR,
+                RENT_FLOOR
+            ),
+            Err(XChainCoreError::DeadlineNotReached)
+        );
+        // No-cert refund succeeds strictly after fund_deadline + 2*skew, pool untouched.
         let r_nc = plan_refund_xmatch(
             m_funded,
             pool,
             RefundKindCore::NoCert,
-            m_funded.fund_deadline + 1,
+            nocert_opens_at + 1,
             0,
             0,
             m_funded.stake_lamports + RENT_FLOOR,
@@ -2464,21 +2522,24 @@ mod tests {
         let m3 = funded_match(true);
         let m4 = funded_match(false);
 
-        let l1 = plan_lock_tranche(m1, pool, None, 40_000_000, 3_600, 100, 600, 100).unwrap();
+        let l1 =
+            plan_lock_tranche(m1, pool, None, 40_000_000, 3_600, 100, 600, 100, false).unwrap();
         pool = l1.pool;
-        let l2 = plan_lock_tranche(m2, pool, None, 30_000_000, 3_600, 100, 600, 100).unwrap();
+        let l2 =
+            plan_lock_tranche(m2, pool, None, 30_000_000, 3_600, 100, 600, 100, false).unwrap();
         pool = l2.pool;
-        let l3 = plan_lock_tranche(m3, pool, None, 25_000_000, 3_600, 100, 600, 100).unwrap();
+        let l3 =
+            plan_lock_tranche(m3, pool, None, 25_000_000, 3_600, 100, 600, 100, false).unwrap();
         pool = l3.pool;
         assert_eq!(pool.locked_lamports, 95_000_000);
         assert_eq!(pool.free_lamports, 405_000_000);
 
-        // m4 refunds no-cert (was never locked) -> locked stays 95M.
+        // m4 refunds no-cert (was never locked) after fund_deadline + 2*skew -> locked stays 95M.
         let r4 = plan_refund_xmatch(
             m4,
             pool,
             RefundKindCore::NoCert,
-            m4.fund_deadline + 1,
+            m4.fund_deadline + 2 * (pool.skew_margin_secs as i64) + 1,
             0,
             0,
             m4.stake_lamports + RENT_FLOOR,
@@ -2717,7 +2778,7 @@ mod tests {
                 m_funded,
                 pool,
                 RefundKindCore::NoCert,
-                m_funded.fund_deadline + 1,
+                m_funded.fund_deadline + 2 * (pool.skew_margin_secs as i64) + 1,
                 0,
                 0,
                 m_funded.stake_lamports + RENT_FLOOR - 1,
@@ -2944,23 +3005,64 @@ mod tests {
         let pool = sample_pool(); // skew = 900 -> 2*skew = 1800
         let m = plan_create_xmatch(true, 50_000_000, 10_000, 20_000, 1_000).unwrap();
 
-        // Stale quote rejected.
+        // Non-operator: stale quote rejected.
         assert_eq!(
-            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 1_000, 500, 1_501),
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 1_000, 500, 1_501, false),
             Err(XChainCoreError::StaleQuote)
         );
-        // quote_timestamp + quote_max_age_secs > fund_deadline rejected.
+        // Non-operator: quote_timestamp + quote_max_age_secs > fund_deadline rejected.
         assert_eq!(
-            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 5_001, 5_000),
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 5_001, 5_000, false),
             Err(XChainCoreError::DeadlinePassed)
         );
-        // now + 2 * skew > fund_deadline rejected (8201 + 1800 = 10001 > 10000).
+        // Non-operator: now + 2 * skew > fund_deadline rejected (8201 + 1800 = 10001 > 10000).
         assert_eq!(
-            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 8_201, 60, 8_201),
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 8_201, 60, 8_201, false),
             Err(XChainCoreError::DeadlinePassed)
         );
-        // Exact boundary now + 2 * skew == fund_deadline (8200 + 1800 == 10000) succeeds.
-        assert!(plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 8_200, 60, 8_200).is_ok());
+        // Non-operator: exact boundary now + 2 * skew == fund_deadline (8200 + 1800 == 10000) succeeds.
+        assert!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 8_200, 60, 8_200, false).is_ok()
+        );
+
+        // W2-CRIT-1: operator succeeds inside exclusive grace window (8200, 10000] EVEN AFTER
+        // quote_valid_until (1_000 + 60 = 1_060 << 10_000).
+        assert!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 1_000, 60, 8_201, true).is_ok()
+        );
+        assert!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 1_000, 60, 10_000, true).is_ok()
+        );
+        // W2-CRIT-1: operator rejected strictly after fund_deadline (10_001).
+        assert_eq!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 1_000, 60, 10_001, true),
+            Err(XChainCoreError::DeadlinePassed)
+        );
+        // W2-CRIT-1: NoCert refund rejected up to fund_deadline + 2*skew (11_800), succeeds at 11_801.
+        assert_eq!(
+            plan_refund_xmatch(
+                m,
+                pool,
+                RefundKindCore::NoCert,
+                11_800,
+                0,
+                0,
+                m.stake_lamports + RENT_FLOOR,
+                RENT_FLOOR,
+            ),
+            Err(XChainCoreError::DeadlineNotReached)
+        );
+        assert!(plan_refund_xmatch(
+            m,
+            pool,
+            RefundKindCore::NoCert,
+            11_801,
+            0,
+            0,
+            m.stake_lamports + RENT_FLOOR,
+            RENT_FLOOR,
+        )
+        .is_ok());
     }
 
     #[test]

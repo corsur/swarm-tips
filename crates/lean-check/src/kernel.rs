@@ -147,12 +147,52 @@ pub struct ExportInspection {
 
 /// Maximum bytes accepted on a single `lean4export` NDJSON line (16 MiB).
 pub const MAX_EXPORT_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total NDJSON lines accepted from a single `lean4export` stream.
+pub const MAX_EXPORT_LINES: usize = 50_000_000;
 /// Maximum component nesting depth for any `lean4export` hierarchical name.
 pub const MAX_EXPORT_NAME_DEPTH: usize = 64;
 /// Maximum materialized UTF-8 byte length for a single `lean4export` name (4 KiB).
 pub const MAX_EXPORT_NAME_BYTES: usize = 4 * 1024;
-/// Maximum cumulative materialized UTF-8 bytes stored across the `lean4export` name table (64 MiB).
+/// Minimum per-entry HashMap/String overhead charged per name-table entry (`F2-6`).
+pub const EXPORT_NAME_ENTRY_OVERHEAD_BYTES: usize = 64;
+/// Maximum cumulative memory bytes charged across the `lean4export` name table (64 MiB).
 pub const MAX_EXPORT_NAME_TABLE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total declarations tracked in `seen_decl_names` (`F2-6`).
+pub const MAX_EXPORT_DECLARATIONS: usize = 2_000_000;
+/// Maximum `const` / negated-target expression map entries tracked during inspection (`F2-6`).
+pub const MAX_EXPORT_CONST_EXPRS: usize = 4_000_000;
+/// Maximum sparse overflow IDs tracked in [`CompactIdSet`] (`F2-6`).
+pub const MAX_COMPACT_ID_OVERFLOW_ENTRIES: usize = 2_000_000;
+/// Maximum exported axioms tracked before failing closed (`F2-6`).
+pub const MAX_EXPORT_AXIOMS: usize = 65_536;
+
+/// Format a single `lean4export` hierarchical name segment so a literal `.` or
+/// empty component inside `Name.str` can NEVER alias a multi-component dotted
+/// name (e.g. `Name.str(0, "SwarmVerifyTarget.statementProp")` or
+/// `Name.str(0, "Classical.choice")` or `Name.str(Name.str(0, ""), "Not")`) (`F2-6`).
+fn format_export_name_component(part: &str) -> std::borrow::Cow<'_, str> {
+    if !part.is_empty()
+        && !part
+            .chars()
+            .any(|c| matches!(c, '.' | '«' | '»' | '\\' | '\0'))
+    {
+        return std::borrow::Cow::Borrowed(part);
+    }
+    let mut escaped = String::with_capacity(part.len().saturating_add(4));
+    escaped.push('«');
+    for ch in part.chars() {
+        match ch {
+            '\\' | '«' | '»' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '\0' => escaped.push_str("\\0"),
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('»');
+    std::borrow::Cow::Owned(escaped)
+}
 
 fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
@@ -447,9 +487,13 @@ impl CompactIdSet {
         !self.overflow.is_empty() && self.overflow.contains(&id)
     }
 
-    pub(crate) fn insert(&mut self, id: u64) -> bool {
+    pub(crate) fn insert_bounded(
+        &mut self,
+        id: u64,
+        max_overflow: usize,
+    ) -> Result<bool, &'static str> {
         if self.contains(id) {
-            return false;
+            return Ok(false);
         }
         if id < COMPACT_ID_DENSE_LIMIT {
             let word_idx = (id / 64) as usize;
@@ -458,10 +502,18 @@ impl CompactIdSet {
                     self.words.resize(word_idx + 1, 0);
                 }
                 self.words[word_idx] |= 1u64 << (id % 64);
-                return true;
+                return Ok(true);
             }
         }
-        self.overflow.insert(id)
+        if self.overflow.len() >= max_overflow {
+            return Err("sparse ID overflow table exceeded maximum entry cap");
+        }
+        Ok(self.overflow.insert(id))
+    }
+
+    pub(crate) fn insert(&mut self, id: u64) -> bool {
+        self.insert_bounded(id, MAX_COMPACT_ID_OVERFLOW_ENTRIES)
+            .unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -475,14 +527,38 @@ impl CompactIdSet {
     }
 }
 
+struct ExportLimits {
+    max_line_bytes: usize,
+    max_name_table_bytes: usize,
+    max_declarations: usize,
+    max_const_exprs: usize,
+    max_overflow_ids: usize,
+}
+
+impl ExportLimits {
+    fn standard() -> Self {
+        Self {
+            max_line_bytes: MAX_EXPORT_LINE_BYTES,
+            max_name_table_bytes: MAX_EXPORT_NAME_TABLE_BYTES,
+            max_declarations: MAX_EXPORT_DECLARATIONS,
+            max_const_exprs: MAX_EXPORT_CONST_EXPRS,
+            max_overflow_ids: MAX_COMPACT_ID_OVERFLOW_ENTRIES,
+        }
+    }
+}
+
 struct ExportAccumulator {
     names: std::collections::HashMap<u64, String>,
     /// Nesting depth of each name index (root `0` has depth `0`).
     name_depths: std::collections::HashMap<u64, usize>,
-    /// Cumulative UTF-8 byte length stored across all entries in `names`.
+    /// Cumulative memory bytes charged across all entries in `names`
+    /// (`formatted_len + EXPORT_NAME_ENTRY_OVERHEAD_BYTES` per entry).
     name_table_bytes: usize,
     /// Upper bound on `name_table_bytes` (defaults to [`MAX_EXPORT_NAME_TABLE_BYTES`]).
     max_name_table_bytes: usize,
+    max_declarations: usize,
+    max_const_exprs: usize,
+    max_overflow_ids: usize,
     /// All `"il"` universe-level indices seen so far (pre-seeded with implicit `0 = Level.zero`).
     seen_level_ids: CompactIdSet,
     /// All `"ie"` expression indices seen so far (every `"ie"` must be globally unique).
@@ -508,7 +584,7 @@ struct ExportAccumulator {
 }
 
 impl ExportAccumulator {
-    fn with_name_table_budget(max_name_table_bytes: usize) -> Self {
+    fn with_limits(limits: &ExportLimits) -> Self {
         let mut names = std::collections::HashMap::new();
         names.insert(0, String::new());
         let mut name_depths = std::collections::HashMap::new();
@@ -519,7 +595,10 @@ impl ExportAccumulator {
             names,
             name_depths,
             name_table_bytes: 0,
-            max_name_table_bytes,
+            max_name_table_bytes: limits.max_name_table_bytes,
+            max_declarations: limits.max_declarations,
+            max_const_exprs: limits.max_const_exprs,
+            max_overflow_ids: limits.max_overflow_ids,
             seen_level_ids,
             seen_expr_ids: CompactIdSet::new(),
             seen_decl_names: std::collections::HashSet::new(),
@@ -556,24 +635,29 @@ impl ExportAccumulator {
                 "lean4export name index {idx} on line {line_no} exceeded maximum name depth ({MAX_EXPORT_NAME_DEPTH})"
             ));
         }
-        let sep_len = usize::from(parent_len > 0);
+        let formatted_part = format_export_name_component(part);
+        let sep_len = usize::from(pre != 0);
         let new_len = parent_len
             .saturating_add(sep_len)
-            .saturating_add(part.len());
+            .saturating_add(formatted_part.len());
         if new_len > MAX_EXPORT_NAME_BYTES {
             return Err(format!(
                 "lean4export name index {idx} on line {line_no} exceeded maximum name length ({MAX_EXPORT_NAME_BYTES} bytes)"
             ));
         }
-        let next_total = self.name_table_bytes.saturating_add(new_len);
+        // F2-6: Charge at least EXPORT_NAME_ENTRY_OVERHEAD_BYTES (64 bytes) per
+        // entry so zero-length or 1-byte names cannot flood HashMap memory past
+        // the byte budget.
+        let entry_cost = new_len.saturating_add(EXPORT_NAME_ENTRY_OVERHEAD_BYTES);
+        let next_total = self.name_table_bytes.saturating_add(entry_cost);
         if next_total > self.max_name_table_bytes {
             return Err(format!(
                 "lean4export name table exceeded maximum memory budget ({} bytes) on line {line_no}",
                 self.max_name_table_bytes
             ));
         }
-        let full = if parent_len == 0 {
-            part.to_string()
+        let full = if pre == 0 {
+            formatted_part.into_owned()
         } else {
             let parent = self
                 .names
@@ -582,7 +666,7 @@ impl ExportAccumulator {
             let mut s = String::with_capacity(new_len);
             s.push_str(parent);
             s.push('.');
-            s.push_str(part);
+            s.push_str(&formatted_part);
             s
         };
         self.name_table_bytes = next_total;
@@ -641,9 +725,13 @@ impl ExportAccumulator {
                     .and_then(serde_json::Value::as_u64)
                     .ok_or_else(|| format!("missing `num.pre` on line {line_no}"))?;
                 let part = match num_obj.get("i") {
-                    Some(serde_json::Value::Number(n)) => n.to_string(),
-                    Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
-                    _ => return Err(format!("missing `num.i` on line {line_no}")),
+                    Some(serde_json::Value::Number(n)) if n.is_u64() => n.to_string(),
+                    Some(serde_json::Value::String(s))
+                        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        s.clone()
+                    }
+                    _ => return Err(format!("missing or invalid `num.i` on line {line_no}")),
                 };
                 self.insert_name(idx, pre, &part, line_no)?;
             } else {
@@ -654,7 +742,11 @@ impl ExportAccumulator {
         }
 
         if let Some(il) = val.get("il").and_then(serde_json::Value::as_u64) {
-            if !self.seen_level_ids.insert(il) {
+            let inserted = self
+                .seen_level_ids
+                .insert_bounded(il, self.max_overflow_ids)
+                .map_err(|e| format!("lean4export level table on line {line_no}: {e}"))?;
+            if !inserted {
                 return Err(format!(
                     "duplicate lean4export level index {il} on line {line_no}"
                 ));
@@ -662,12 +754,22 @@ impl ExportAccumulator {
         }
 
         if let Some(ie) = val.get("ie").and_then(serde_json::Value::as_u64) {
-            if !self.seen_expr_ids.insert(ie) {
+            let inserted = self
+                .seen_expr_ids
+                .insert_bounded(ie, self.max_overflow_ids)
+                .map_err(|e| format!("lean4export expr table on line {line_no}: {e}"))?;
+            if !inserted {
                 return Err(format!(
                     "duplicate lean4export expr index {ie} on line {line_no}"
                 ));
             }
             if let Some(const_obj) = val.get("const") {
+                if self.const_expr_name_idx.len() >= self.max_const_exprs {
+                    return Err(format!(
+                        "lean4export const-expr table exceeded maximum entry cap ({}) on line {line_no}",
+                        self.max_const_exprs
+                    ));
+                }
                 let name_idx = const_obj
                     .get("name")
                     .and_then(serde_json::Value::as_u64)
@@ -697,6 +799,12 @@ impl ExportAccumulator {
                 if self.not_const_expr_ids.contains(&fn_idx)
                     && self.target_prop_expr_ids.contains(&arg_idx)
                 {
+                    if self.negated_target_expr_ids.len() >= self.max_const_exprs {
+                        return Err(format!(
+                            "lean4export negated-target table exceeded maximum entry cap ({}) on line {line_no}",
+                            self.max_const_exprs
+                        ));
+                    }
                     self.negated_target_expr_ids.insert(ie);
                 }
             }
@@ -769,6 +877,12 @@ impl ExportAccumulator {
                     check_empty_level_params(decl_obj, kind, &name, line_no)?;
                     self.has_target_prop = true;
                 }
+                if self.declaration_count >= self.max_declarations {
+                    return Err(format!(
+                        "lean4export exceeded maximum declaration cap ({}) on line {line_no}",
+                        self.max_declarations
+                    ));
+                }
                 if !self.seen_decl_names.insert(name.clone()) {
                     return Err(format!(
                         "duplicate lean4export declaration `{}` on line {line_no}",
@@ -778,6 +892,11 @@ impl ExportAccumulator {
                 self.declaration_count += 1;
                 self.record_used_swarm_proof(&name);
                 if kind == "axiom" {
+                    if self.axioms.len() >= MAX_EXPORT_AXIOMS {
+                        return Err(format!(
+                            "lean4export exceeded maximum axiom cap ({MAX_EXPORT_AXIOMS}) on line {line_no}"
+                        ));
+                    }
                     self.axioms.push(name);
                 }
             }
@@ -801,6 +920,12 @@ impl ExportAccumulator {
                             ));
                         }
                         check_ndjson_decl_safety(item, &name)?;
+                        if self.declaration_count >= self.max_declarations {
+                            return Err(format!(
+                                "lean4export exceeded maximum declaration cap ({}) on line {line_no}",
+                                self.max_declarations
+                            ));
+                        }
                         if !self.seen_decl_names.insert(name.clone()) {
                             return Err(format!(
                                 "duplicate lean4export declaration `{}` on line {line_no}",
@@ -860,8 +985,7 @@ fn parse_ndjson_export_reader<R: std::io::BufRead>(
         first_line,
         first_line_no,
         reader,
-        MAX_EXPORT_LINE_BYTES,
-        MAX_EXPORT_NAME_TABLE_BYTES,
+        &ExportLimits::standard(),
     )
 }
 
@@ -869,17 +993,22 @@ fn parse_ndjson_export_reader_with_limits<R: std::io::BufRead>(
     first_line: &str,
     first_line_no: usize,
     mut reader: R,
-    max_line_bytes: usize,
-    max_name_table_bytes: usize,
+    limits: &ExportLimits,
 ) -> Result<ExportInspection, String> {
-    let mut acc = ExportAccumulator::with_name_table_budget(max_name_table_bytes);
+    let mut acc = ExportAccumulator::with_limits(limits);
     acc.process_ndjson_line(first_line, first_line_no)?;
 
     let mut raw_buf = Vec::new();
     let mut line_no = first_line_no;
     loop {
         line_no = line_no.saturating_add(1);
-        let Some(line) = read_bounded_line(&mut reader, &mut raw_buf, max_line_bytes, line_no)?
+        if line_no > MAX_EXPORT_LINES {
+            return Err(format!(
+                "lean4export exceeded maximum line bound ({MAX_EXPORT_LINES} lines)"
+            ));
+        }
+        let Some(line) =
+            read_bounded_line(&mut reader, &mut raw_buf, limits.max_line_bytes, line_no)?
         else {
             break;
         };
@@ -891,16 +1020,51 @@ fn parse_ndjson_export_reader_with_limits<R: std::io::BufRead>(
 
 #[cfg(test)]
 pub(crate) fn inspect_lean4export_reader_with_limits<R: std::io::BufRead>(
-    mut reader: R,
+    reader: R,
     max_line_bytes: usize,
     max_name_table_bytes: usize,
+) -> Result<ExportInspection, String> {
+    let limits = ExportLimits {
+        max_line_bytes,
+        max_name_table_bytes,
+        ..ExportLimits::standard()
+    };
+    inspect_lean4export_reader_with_custom_caps(reader, &limits)
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_lean4export_reader_with_caps<R: std::io::BufRead>(
+    reader: R,
+    max_name_table_bytes: usize,
+    max_declarations: usize,
+    max_const_exprs: usize,
+    max_overflow_ids: usize,
+) -> Result<ExportInspection, String> {
+    let limits = ExportLimits {
+        max_line_bytes: MAX_EXPORT_LINE_BYTES,
+        max_name_table_bytes,
+        max_declarations,
+        max_const_exprs,
+        max_overflow_ids,
+    };
+    inspect_lean4export_reader_with_custom_caps(reader, &limits)
+}
+
+#[cfg(test)]
+fn inspect_lean4export_reader_with_custom_caps<R: std::io::BufRead>(
+    mut reader: R,
+    limits: &ExportLimits,
 ) -> Result<ExportInspection, String> {
     let mut raw_buf = Vec::new();
     let mut first_line_idx = 0usize;
     let first_line = loop {
         first_line_idx = first_line_idx.saturating_add(1);
-        let Some(line) =
-            read_bounded_line(&mut reader, &mut raw_buf, max_line_bytes, first_line_idx)?
+        let Some(line) = read_bounded_line(
+            &mut reader,
+            &mut raw_buf,
+            limits.max_line_bytes,
+            first_line_idx,
+        )?
         else {
             return Err("lean4export produced empty output".to_string());
         };
@@ -908,13 +1072,7 @@ pub(crate) fn inspect_lean4export_reader_with_limits<R: std::io::BufRead>(
             break line;
         }
     };
-    parse_ndjson_export_reader_with_limits(
-        &first_line,
-        first_line_idx,
-        reader,
-        max_line_bytes,
-        max_name_table_bytes,
-    )
+    parse_ndjson_export_reader_with_limits(&first_line, first_line_idx, reader, limits)
 }
 
 /// Validate the standalone `nanoda_bin` execution result and return the positive

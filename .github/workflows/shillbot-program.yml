@@ -183,8 +183,9 @@ jobs:
     # Deploys shillbot ONLY: coordination-game is deployed by its own workflow;
     # deploying both from both workflows raced and could restore stale bytecode.
     if: >-
+      github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' &&
         needs.changes.outputs.program == 'true') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'devnet'))
     needs: [test, changes]

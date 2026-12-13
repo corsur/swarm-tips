@@ -62,16 +62,10 @@ export const DEFAULT_SHORTS_BASE_URL = "https://api.shillbot.org";
  */
 export class ShortsClient {
   readonly http: HttpClient;
-  private readonly rawBaseUrl: string;
-  private readonly rawFetch: typeof fetch;
-  private readonly rawGetToken?: HttpClientOptions["getToken"];
 
   constructor(options: Partial<HttpClientOptions> = {}) {
-    this.rawBaseUrl = (options.baseUrl ?? DEFAULT_SHORTS_BASE_URL).replace(/\/$/, "");
-    this.rawFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.rawGetToken = options.getToken;
     this.http = new HttpClient({
-      baseUrl: this.rawBaseUrl,
+      baseUrl: (options.baseUrl ?? DEFAULT_SHORTS_BASE_URL).replace(/\/$/, ""),
       fetch: options.fetch,
       network: options.network,
       getToken: options.getToken,
@@ -97,31 +91,28 @@ export class ShortsClient {
         ? { token: tokenOrOpts }
         : tokenOrOpts;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
-    const token = opts.token !== undefined ? opts.token : await this.rawGetToken?.();
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
     if (opts.paymentSignature) {
       headers["Payment-Signature"] = opts.paymentSignature;
     }
-    const res = await this.rawFetch(`${this.rawBaseUrl}/shorts/create-crypto`, {
+    const res = await this.http.requestRaw("/shorts/create-crypto", {
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      ...(opts.token !== undefined ? { token: opts.token } : {}),
     });
-    const text = await res.text();
-    let parsed: Record<string, unknown> = {};
-    if (text) {
-      try {
-        const raw = JSON.parse(text);
-        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-          parsed = raw as Record<string, unknown>;
-        }
-      } catch {
-        // handled below
-      }
-    }
     if (res.status === 402) {
+      const text = await res.text().catch(() => "");
+      let parsed: Record<string, unknown> = {};
+      if (text) {
+        try {
+          const raw = JSON.parse(text);
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+            parsed = raw as Record<string, unknown>;
+          }
+        } catch {
+          // non-JSON 402 body still returns structured payment_required + header
+        }
+      }
       return {
         ...parsed,
         payment_required: true,
@@ -129,15 +120,15 @@ export class ShortsClient {
       };
     }
     if (!res.ok) {
-      const msg =
-        typeof parsed.message === "string"
-          ? parsed.message
-          : typeof parsed.error === "string"
-            ? parsed.error
-            : text || `HTTP ${res.status}`;
-      throw new Error(`POST /shorts/create-crypto failed (${res.status}): ${msg}`);
+      throw await this.http.parseHttpError(res, "POST /shorts/create-crypto");
     }
-    return parsed as CreateShortCryptoResponse;
+    const text = await res.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text) as CreateShortCryptoResponse;
+    } catch {
+      return {};
+    }
   }
 
   /** Poll generation status for a short video session (`GET /shorts/:id`). */

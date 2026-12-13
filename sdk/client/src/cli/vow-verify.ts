@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * `vow-verify <attestation.json> [--rpc <url>]`
+ * `vow-verify <attestation.json> [--network mainnet|devnet] [--rpc <url>]`
  *
  * MVP CLI entrypoint. Reads a VOW v1 attestation from a file path or
  * stdin, runs the full 7-step verifier against the named network's
@@ -9,7 +9,8 @@
  * Exits with code 0 on `valid: true`, code 1 on `valid: false`, code
  * 2 on usage error / unreadable file.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Connection } from "@solana/web3.js";
 import { verifyV1 } from "../vow/verify.js";
 import { shillbotProtocol } from "../vow/decoders/shillbot.js";
@@ -19,35 +20,71 @@ const DEFAULT_RPC: Record<string, string> = {
   devnet: "https://api.devnet.solana.com",
 };
 
-async function main(): Promise<number> {
-  const args = process.argv.slice(2);
-  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
-    process.stderr.write(
-      "Usage: vow-verify <attestation.json> [--network mainnet|devnet] [--rpc <url>]\n" +
-        "       vow-verify - [--network mainnet|devnet] [--rpc <url>]   (read from stdin)\n"
-    );
-    return 2;
+const USAGE =
+  "Usage: vow-verify <attestation.json> [--network mainnet|devnet] [--rpc <url>]\n" +
+  "       vow-verify - [--network mainnet|devnet] [--rpc <url>]   (read from stdin)\n";
+
+export function parseVowVerifyArgs(args: readonly string[]):
+  | { ok: true; path: string; expectedNetwork: "mainnet" | "devnet"; rpcUrlOverride?: string }
+  | { ok: false; error: string } {
+  if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
+    return { ok: false, error: USAGE };
   }
 
-  const path = args[0];
+  let path: string | undefined;
   let rpcUrlOverride: string | undefined;
   let expectedNetwork: "mainnet" | "devnet" = "mainnet";
-  for (let i = 1; i < args.length; i++) {
-    if (args[i] === "--rpc" && i + 1 < args.length) {
-      rpcUrlOverride = args[i + 1];
-      i++;
-    } else if (args[i] === "--network" && i + 1 < args.length) {
-      const candidate = args[i + 1];
+  let positionalOnly = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!positionalOnly && arg === "--") {
+      positionalOnly = true;
+      continue;
+    }
+    if (!positionalOnly && (arg === "--rpc" || arg.startsWith("--rpc="))) {
+      const value = arg.startsWith("--rpc=") ? arg.slice("--rpc=".length) : args[++i];
+      if (!value) {
+        return { ok: false, error: "missing value for --rpc\n" };
+      }
+      rpcUrlOverride = value;
+      continue;
+    }
+    if (!positionalOnly && (arg === "--network" || arg.startsWith("--network="))) {
+      const candidate = arg.startsWith("--network=")
+        ? arg.slice("--network=".length)
+        : args[++i];
       if (candidate !== "mainnet" && candidate !== "devnet") {
-        process.stderr.write(
-          `invalid --network "${candidate}" (expected "mainnet" or "devnet")\n`
-        );
-        return 2;
+        return {
+          ok: false,
+          error: `invalid --network "${candidate ?? ""}" (expected "mainnet" or "devnet")\n`,
+        };
       }
       expectedNetwork = candidate;
-      i++;
+      continue;
     }
+    if (!positionalOnly && arg.startsWith("-") && arg !== "-") {
+      return { ok: false, error: `unknown option "${arg}"\n${USAGE}` };
+    }
+    if (path !== undefined) {
+      return { ok: false, error: `unexpected extra argument "${arg}"\n${USAGE}` };
+    }
+    path = arg;
   }
+
+  if (!path) {
+    return { ok: false, error: USAGE };
+  }
+  return { ok: true, path, expectedNetwork, rpcUrlOverride };
+}
+
+async function main(): Promise<number> {
+  const parsed = parseVowVerifyArgs(process.argv.slice(2));
+  if (!parsed.ok) {
+    process.stderr.write(parsed.error);
+    return 2;
+  }
+  const { path, expectedNetwork, rpcUrlOverride } = parsed;
 
   let raw: string;
   try {
@@ -85,10 +122,22 @@ function readStdinSync(): string {
   return readFileSync(0, "utf8");
 }
 
-main().then(
-  (code) => process.exit(code),
-  (err) => {
-    process.stderr.write(`unexpected error: ${(err as Error).message}\n`);
-    process.exit(2);
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
   }
-);
+}
+
+if (isDirectExecution()) {
+  main().then(
+    (code) => process.exit(code),
+    (err) => {
+      process.stderr.write(`unexpected error: ${(err as Error).message}\n`);
+      process.exit(2);
+    }
+  );
+}

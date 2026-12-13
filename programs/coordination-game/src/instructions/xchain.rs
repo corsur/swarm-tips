@@ -282,6 +282,7 @@ pub fn lock_xtranche(
         xchain_core::can_lock_xtranche(ctx.accounts.xmatch.to_core()),
         CoordinationError::XInvalidStatus
     );
+    let is_operator = ctx.accounts.cranker.key() == ctx.accounts.pool.operator;
     let tranche_lamports = verify_lock_authorization(
         &ctx.accounts.xmatch,
         &cert,
@@ -289,6 +290,7 @@ pub fn lock_xtranche(
         &ctx.accounts.pool,
         solana_chain_tag(),
         now,
+        is_operator,
     )?;
     let plan = xchain_core::plan_lock_tranche(
         ctx.accounts.xmatch.to_core(),
@@ -299,6 +301,7 @@ pub fn lock_xtranche(
         cert.quote_timestamp,
         cert.quote_max_age_secs,
         now,
+        is_operator,
     )
     .map_err(map_xchain_core_err)?;
     let live_digest = cert.digest();
@@ -324,6 +327,7 @@ pub fn lock_xtranche(
 /// (2) quote freshness is anchored at `now`, not `m.locked_at` (0 pre-lock);
 /// (3) only the operator signature is checked — the lock precedes the players'
 /// match-live session signatures.
+#[allow(clippy::too_many_arguments)]
 fn verify_lock_authorization(
     m: &XChainMatch,
     cert: &MatchLiveCertArg,
@@ -331,6 +335,7 @@ fn verify_lock_authorization(
     pool: &XPayoutPool,
     chain_tag: [u8; 32],
     now: i64,
+    is_operator: bool,
 ) -> Result<u64> {
     let leg = &cert.leg_a; // leg A is ALWAYS the Solana leg
     require!(
@@ -347,25 +352,35 @@ fn verify_lock_authorization(
             && (cert.a_is_p1 == 1) == m.is_p1(),
         CoordinationError::XCertMismatch
     );
-    xchain_core::check_quote_freshness(cert.quote_timestamp, cert.quote_max_age_secs, now)
-        .map_err(map_xchain_core_err)?;
-    let quote_valid_until = u128::from(cert.quote_timestamp)
-        .checked_add(u128::from(cert.quote_max_age_secs))
-        .ok_or(CoordinationError::ArithmeticOverflow)?;
-    let two_skew = 2i64
-        .checked_mul(i64::from(pool.skew_margin_secs))
-        .ok_or(CoordinationError::ArithmeticOverflow)?;
-    let lock_skew_limit = now
-        .checked_add(two_skew)
-        .ok_or(CoordinationError::ArithmeticOverflow)?;
-    require!(
-        m.fund_deadline >= 0
-            && now <= m.fund_deadline
-            && lock_skew_limit <= m.fund_deadline
-            && quote_valid_until <= u128::try_from(m.fund_deadline).unwrap_or(0)
-            && now < m.match_deadline,
-        CoordinationError::XDeadlinePassed
-    );
+    if is_operator {
+        // W2-CRIT-1 split lock window: operator/watchtower gets an exclusive
+        // mirror-lock grace window `(fund_deadline - 2*skew, fund_deadline]`,
+        // bypassing `quote_valid_until` and the `2*skew` player buffer.
+        require!(
+            m.fund_deadline >= 0 && now <= m.fund_deadline && now < m.match_deadline,
+            CoordinationError::XDeadlinePassed
+        );
+    } else {
+        xchain_core::check_quote_freshness(cert.quote_timestamp, cert.quote_max_age_secs, now)
+            .map_err(map_xchain_core_err)?;
+        let quote_valid_until = u128::from(cert.quote_timestamp)
+            .checked_add(u128::from(cert.quote_max_age_secs))
+            .ok_or(CoordinationError::ArithmeticOverflow)?;
+        let two_skew = 2i64
+            .checked_mul(i64::from(pool.skew_margin_secs))
+            .ok_or(CoordinationError::ArithmeticOverflow)?;
+        let lock_skew_limit = now
+            .checked_add(two_skew)
+            .ok_or(CoordinationError::ArithmeticOverflow)?;
+        require!(
+            m.fund_deadline >= 0
+                && now <= m.fund_deadline
+                && lock_skew_limit <= m.fund_deadline
+                && quote_valid_until <= u128::try_from(m.fund_deadline).unwrap_or(0)
+                && now < m.match_deadline,
+            CoordinationError::XDeadlinePassed
+        );
+    }
 
     require_signer(&cert.digest(), operator_sig, &pool.operator_signer)?;
     xchain_core::checked_tranche_u64(leg.tranche).map_err(map_xchain_core_err)
@@ -800,16 +815,9 @@ pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
     let xmatch_ai = ctx.accounts.xmatch.to_account_info();
     let xmatch_rent_floor = Rent::get()?.minimum_balance(xmatch_ai.data_len());
-    let dummy_pool = xchain_core::CoreXPool {
-        free_lamports: 0,
-        locked_lamports: 0,
-        max_tranche_lamports: 0,
-        max_claim_window_secs: 0,
-        skew_margin_secs: 0,
-    };
     let plan = xchain_core::plan_refund_xmatch(
         ctx.accounts.xmatch.to_core(),
-        dummy_pool,
+        ctx.accounts.pool.to_core(),
         xchain_core::RefundKindCore::NoCert,
         now,
         0,
@@ -955,11 +963,19 @@ fn verify_match_live(
             && (cert.a_is_p1 == 1) == m.is_p1(),
         CoordinationError::XCertMismatch
     );
-    // Quote freshness: quoted no earlier than max_age before the lock.
-    xchain_core::check_quote_freshness(cert.quote_timestamp, cert.quote_max_age_secs, m.locked_at)
-        .map_err(map_xchain_core_err)?;
-
     let digest = cert.digest();
+    // Quote freshness: quoted no earlier than max_age before the lock, except
+    // for the exact digest-pinned cert already accepted by an operator mirror-lock
+    // during the exclusive grace window (W2-CRIT-1).
+    if digest != m.match_live_digest {
+        xchain_core::check_quote_freshness(
+            cert.quote_timestamp,
+            cert.quote_max_age_secs,
+            m.locked_at,
+        )
+        .map_err(map_xchain_core_err)?;
+    }
+
     require_signer(&digest, &sigs[0], &cert.leg_a.session_key)?;
     require_signer(&digest, &sigs[1], &cert.leg_b.session_key)?;
     require_signer(&digest, &sigs[2], &pool.operator_signer)?;
@@ -1323,6 +1339,10 @@ pub struct RefundXMatch<'info> {
     /// CHECK: validated to equal the recorded match player.
     #[account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
     pub player: AccountInfo<'info>,
+    /// Read-only pool PDA supplying `skew_margin_secs` so `refund_xmatch_nocert`
+    /// enforces `now > fund_deadline + 2 * skew_margin_secs` (W2-CRIT-1 EVM parity).
+    #[account(seeds = [b"xpool"], bump = pool.bump)]
+    pub pool: Account<'info, XPayoutPool>,
 }
 
 #[derive(Accounts)]
@@ -1662,7 +1682,7 @@ mod chain_tag_tests {
         let mut bad_tid = base_cert.clone();
         bad_tid.tournament_id = m.tournament_id.saturating_add(1);
         assert_eq!(
-            verify_lock_authorization(&m, &bad_tid, &zero_sig, &pool, chain_tag, 5_000)
+            verify_lock_authorization(&m, &bad_tid, &zero_sig, &pool, chain_tag, 5_000, false)
                 .unwrap_err(),
             CoordinationError::XCertMismatch.into()
         );
@@ -1675,7 +1695,7 @@ mod chain_tag_tests {
         let mut bad_role = base_cert.clone();
         bad_role.a_is_p1 = 2;
         assert_eq!(
-            verify_lock_authorization(&m, &bad_role, &zero_sig, &pool, chain_tag, 5_000)
+            verify_lock_authorization(&m, &bad_role, &zero_sig, &pool, chain_tag, 5_000, false)
                 .unwrap_err(),
             CoordinationError::XCertMismatch.into()
         );
@@ -1684,22 +1704,38 @@ mod chain_tag_tests {
             CoordinationError::XCertMismatch.into()
         );
 
-        // CRIT-2: quote validity extending past fund_deadline rejected before signature verification.
+        // CRIT-2: quote validity extending past fund_deadline rejected before signature verification for non-operator.
         let mut quote_over = base_cert.clone();
         quote_over.quote_timestamp = 5_000;
         quote_over.quote_max_age_secs = 5_001;
         assert_eq!(
-            verify_lock_authorization(&m, &quote_over, &zero_sig, &pool, chain_tag, 5_000)
+            verify_lock_authorization(&m, &quote_over, &zero_sig, &pool, chain_tag, 5_000, false)
                 .unwrap_err(),
             CoordinationError::XDeadlinePassed.into()
         );
 
-        // CRIT-2: lock attempt with now + 2 * skew > fund_deadline (8201 + 1800 > 10000) rejected.
-        let mut late_lock = base_cert;
+        // CRIT-2: non-operator lock attempt with now + 2 * skew > fund_deadline (8201 + 1800 > 10000) rejected.
+        let mut late_lock = base_cert.clone();
         late_lock.quote_timestamp = 8_201;
         late_lock.quote_max_age_secs = 60;
         assert_eq!(
-            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 8_201)
+            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 8_201, false)
+                .unwrap_err(),
+            CoordinationError::XDeadlinePassed.into()
+        );
+
+        // W2-CRIT-1: operator bypasses quote_valid_until and 2*skew buffer up to fund_deadline (10_000),
+        // reaching signature recovery (`InvalidGameState` on zero_sig v=0), and is rejected past fund_deadline (10_001).
+        let mut op_grace = base_cert;
+        op_grace.quote_timestamp = 5_000;
+        op_grace.quote_max_age_secs = 60; // quote expired at 5_060 << 10_000
+        assert_eq!(
+            verify_lock_authorization(&m, &op_grace, &zero_sig, &pool, chain_tag, 10_000, true)
+                .unwrap_err(),
+            CoordinationError::InvalidGameState.into()
+        );
+        assert_eq!(
+            verify_lock_authorization(&m, &op_grace, &zero_sig, &pool, chain_tag, 10_001, true)
                 .unwrap_err(),
             CoordinationError::XDeadlinePassed.into()
         );

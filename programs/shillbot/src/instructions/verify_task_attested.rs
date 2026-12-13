@@ -109,10 +109,9 @@ fn apply_reopen_agent_strike(
         expected_pda,
         ShillbotError::MissingAgentState
     );
-    if *agent_info.owner == anchor_lang::system_program::ID
-        && agent_info.lamports() == 0
-        && agent_info.data_is_empty()
-    {
+    // F1-8: Drop `&& agent_info.lamports() == 0` so 1-lamport dust sent to a
+    // closed `AgentState` PDA cannot bypass the closed check and block reopen.
+    if *agent_info.owner == anchor_lang::system_program::ID && agent_info.data_is_empty() {
         return Ok(());
     }
     require!(agent_info.is_writable, ShillbotError::MissingAgentState);
@@ -318,5 +317,59 @@ mod tests {
         apply_strike_to_agent_state(&mut st, 12_400);
         assert_eq!(st.claimed_count, 2);
         assert_eq!(st.last_strike_at, 12_400);
+    }
+
+    #[test]
+    fn f1_8_closed_agent_state_with_dust_lamports_allows_reopen() {
+        let program_id = crate::ID;
+        let agent_key = Pubkey::new_unique();
+        let (agent_pda, _) =
+            Pubkey::find_program_address(&[b"agent_state", agent_key.as_ref()], &program_id);
+        let sys_owner = anchor_lang::system_program::ID;
+
+        // Closed AgentState PDA dusted with 1 lamport (still System-owned, empty data).
+        let mut dust_lamports = 1u64;
+        let mut empty_data = vec![];
+        let dusted_pda_info = AccountInfo::new(
+            &agent_pda,
+            false,
+            false,
+            &mut dust_lamports,
+            &mut empty_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert!(apply_reopen_agent_strike(
+            std::slice::from_ref(&dusted_pda_info),
+            &program_id,
+            &agent_key,
+            12_500,
+        )
+        .is_ok());
+
+        // Non-empty System-owned account (not closed) still rejected as InvalidAccountOwner.
+        let mut bad_lamports = 1_000_000u64;
+        let mut bad_data = vec![1u8; 4];
+        let bad_pda_info = AccountInfo::new(
+            &agent_pda,
+            false,
+            true,
+            &mut bad_lamports,
+            &mut bad_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert_eq!(
+            apply_reopen_agent_strike(
+                std::slice::from_ref(&bad_pda_info),
+                &program_id,
+                &agent_key,
+                12_500,
+            )
+            .unwrap_err(),
+            ShillbotError::InvalidAccountOwner.into()
+        );
     }
 }

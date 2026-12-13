@@ -66,7 +66,6 @@
         "eip155:1"
       ],
       "paths": [
-        "evm/src/CoordinationGame.sol",
         "evm/src/CoordinationGameV4.sol",
         "evm/src/CrossChainGame.sol",
         "evm/src/SeasonPot.sol",
@@ -81,7 +80,7 @@
         "evm-ci.yml",
         "solidity-verity-extract.yml"
       ],
-      "notes": "Live Base & Ethereum Mainnet proxies; CrossChainGame.sol hardened with fixed 7-epoch schedule."
+      "notes": "Live Base & Ethereum Mainnet proxies (cut over from legacy immutable v3 to UUPS CoordinationGameV4); CrossChainGame.sol hardened with fixed 7-epoch schedule and split lock window."
     },
     {
       "id": "mcp-server-and-reputation",
@@ -239,6 +238,24 @@
         "xtask-guards.yml"
       ],
       "notes": "Examples and ML companion demos are permanently excluded from cash SOL bug bounties (badge-only provenance weight 0.0)."
+    },
+    {
+      "id": "coordination-game-evm-legacy-v3",
+      "name": "Legacy Immutable CoordinationGame.sol (v3 — Superseded)",
+      "status": "out_of_scope",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "evm/src/CoordinationGame.sol"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "evm-ci.yml"
+      ],
+      "notes": "Legacy immutable v3 contract superseded by UUPS CoordinationGameV4; Base & Ethereum Mainnets cut over to CoordinationGameV4. Excluded from cash SOL bug bounties."
     },
     {
       "id": "internal-tooling",

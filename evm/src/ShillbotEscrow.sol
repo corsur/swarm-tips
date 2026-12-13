@@ -400,17 +400,20 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         if (usedAttestations[digest]) revert AttestationUsed();
         usedAttestations[digest] = true;
 
-        // OnChainAction (11) VOW v1 policy (`reopen_on_zero_score: true`, CRIT-04):
-        // when a submission fails verification (`score == 0`) strictly before
-        // `t.deadline`, reopen the task in-place to `TaskState.Open` with
-        // per-submission fields cleared so another worker can claim without
-        // stranding the client's escrow. Record the rejected artifact hash so
-        // nobody can resubmit it and brick verification with `AttestationUsed`,
-        // and apply a per-worker strike cooldown (MED-05) so a failing worker
-        // cannot immediately re-claim and spam-grief the task.
-        // At or after `t.deadline`, fall through to normal `Verified(0)` so the
-        // client recovers full escrow.
-        if (isOnChainActionPolicy && score == 0 && block.timestamp < t.deadline) {
+        // OnChainAction (11) VOW v1 policy (`reopen_on_zero_score: true`, CRIT-04) and
+        // deterministic attested tasks without client approval (`F3-4`, matching Solana
+        // `shillbot_core::should_reopen_on_zero_score`): when a submission fails
+        // verification (`score == 0`) strictly before `t.deadline`, reopen the task
+        // in-place to `TaskState.Open` with per-submission fields cleared so another
+        // worker can claim without stranding the client's escrow. Record the rejected
+        // artifact hash so nobody can resubmit it and brick verification with
+        // `AttestationUsed`, and apply a per-worker strike cooldown (MED-05) so a
+        // failing worker cannot immediately re-claim and spam-grief the task.
+        // At or after `t.deadline` (or when `requiresApproval` is set on a non-OnChainAction
+        // task), fall through to normal `Verified(0)` so the client recovers full escrow.
+        bool shouldReopenOnZero = isOnChainActionPolicy
+            || (!t.requiresApproval && t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED);
+        if (shouldReopenOnZero && score == 0 && block.timestamp < t.deadline) {
             address prevWorker = t.worker;
             rejectedArtifacts[taskId][t.artifactHash] = true;
             workerLastStrikeAt[prevWorker] = uint64(block.timestamp);

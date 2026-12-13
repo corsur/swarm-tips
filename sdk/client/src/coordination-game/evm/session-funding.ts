@@ -108,6 +108,83 @@ async function evmSessionIsLive(
   }
 }
 
+/**
+ * Pure check matching `CoordinationGameV4._takeStake`:
+ * `sessionSpentWei[player] + stakeWei <= sessionMaxSpendWei[player]`.
+ *
+ * NOTE: In `CoordinationGameV4.sol`, `sessionMaxSpendWei == 0n` means ZERO spend
+ * authority (fresh sessions start at `0` until funded via `openSessionAndDeposit`,
+ * `deposit`, or `setSessionSpendCap`), NOT unlimited!
+ */
+export function evmSessionSpendCapCoversStake(
+  maxSpendWei: bigint,
+  spentWei: bigint,
+  stakeWei: bigint,
+): boolean {
+  if (maxSpendWei < 0n || spentWei < 0n || stakeWei < 0n) return false;
+  if (maxSpendWei < spentWei) return false;
+  return maxSpendWei - spentWei >= stakeWei;
+}
+
+/**
+ * Conservatively read `sessionMaxSpendWei(wallet)` (min of 2 reads) and
+ * `sessionSpentWei(wallet)` (max of 2 reads) and verify remaining allowance
+ * covers `stakeWei`. Fails closed (`false`) on any RPC read failure so we
+ * re-open rather than letting `createGame`/`joinGame` revert `SessionSpendCapExceeded`.
+ */
+async function evmSessionSpendCapIsSufficient(
+  read: Pick<ReturnType<typeof evmReadClient>, "readContract">,
+  contract: Address,
+  wallet: Address,
+  stakeWei: bigint,
+): Promise<boolean> {
+  try {
+    const [maxA, maxB, spentA, spentB] = (await Promise.all([
+      read.readContract({
+        address: contract,
+        abi: COORDINATION_GAME_ABI,
+        functionName: "sessionMaxSpendWei",
+        args: [wallet],
+      }),
+      read.readContract({
+        address: contract,
+        abi: COORDINATION_GAME_ABI,
+        functionName: "sessionMaxSpendWei",
+        args: [wallet],
+      }),
+      read.readContract({
+        address: contract,
+        abi: COORDINATION_GAME_ABI,
+        functionName: "sessionSpentWei",
+        args: [wallet],
+      }),
+      read.readContract({
+        address: contract,
+        abi: COORDINATION_GAME_ABI,
+        functionName: "sessionSpentWei",
+        args: [wallet],
+      }),
+    ])) as [unknown, unknown, unknown, unknown];
+    if (
+      typeof maxA !== "bigint" ||
+      typeof maxB !== "bigint" ||
+      typeof spentA !== "bigint" ||
+      typeof spentB !== "bigint"
+    ) {
+      return false;
+    }
+    const conservativeMax = maxA < maxB ? maxA : maxB;
+    const conservativeSpent = spentA > spentB ? spentA : spentB;
+    return evmSessionSpendCapCoversStake(conservativeMax, conservativeSpent, stakeWei);
+  } catch (e) {
+    console.warn(
+      "[evm-session-tx] could not read sessionMaxSpendWei/sessionSpentWei; assuming cap exhausted and reopening",
+      e,
+    );
+    return false;
+  }
+}
+
 export interface EvmSessionFundDeps {
   /** Read client for the SELECTED chain (its RPCs/chain must match the chain
    *  being funded). The caller builds it via `evmReadClient(chain, rpcs)`. */
@@ -245,11 +322,34 @@ export async function setupEvmSessionIfNeeded(
             }) as Promise<bigint>,
           ]),
         );
-        if (escrowed >= stakeWei) return null;
-        console.info(
-          "[evm-session-tx] session funded+registered but escrow below stake — re-depositing",
-          { wallet: mainAddress, escrowed: escrowed.toString(), stakeWei: stakeWei.toString() },
-        );
+        if (escrowed >= stakeWei) {
+          // E1-5: In CoordinationGameV4 (`_takeStake`), a session key debiting
+          // `withdrawable[player]` MUST ALSO satisfy:
+          //   `sessionSpentWei[player] + stakeWei <= sessionMaxSpendWei[player]`
+          // (where `sessionMaxSpendWei == 0` means ZERO spend authority, NOT unlimited).
+          // After a win, `withdrawable[player]` holds winnings >= stakeWei even though
+          // the previous game already exhausted `sessionSpentWei == sessionMaxSpendWei`.
+          // Skipping here would cause `createGame`/`joinGame` to revert with
+          // `SessionSpendCapExceeded`. Read conservatively (min of two maxSpend reads,
+          // max of two spent reads) and fail closed to re-opening on any cap shortfall
+          // or RPC read failure.
+          const capOk = await evmSessionSpendCapIsSufficient(
+            read,
+            contract,
+            mainAddress,
+            stakeWei,
+          );
+          if (capOk) return null;
+          console.info(
+            "[evm-session-tx] session funded+registered+escrowed but spend cap exhausted — re-opening",
+            { wallet: mainAddress, escrowed: escrowed.toString(), stakeWei: stakeWei.toString() },
+          );
+        } else {
+          console.info(
+            "[evm-session-tx] session funded+registered but escrow below stake — re-depositing",
+            { wallet: mainAddress, escrowed: escrowed.toString(), stakeWei: stakeWei.toString() },
+          );
+        }
       } else {
         console.info(
           "[evm-session-tx] pending balance looked sufficient but settled does not — funding",

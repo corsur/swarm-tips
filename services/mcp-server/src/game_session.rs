@@ -1022,6 +1022,20 @@ impl GameSessionManager {
         Ok(())
     }
 
+    /// Validate an EVM `game_id` before forming a Firestore document key
+    /// (`{wallet}:{game_id}`), blocking path traversal and control bytes (`F4-6`).
+    pub fn validate_evm_game_id(game_id: &str) -> Result<()> {
+        if game_id.is_empty()
+            || game_id.len() > 128
+            || !game_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            anyhow::bail!("invalid game_id: must be 1..=128 ASCII [A-Za-z0-9_-] characters");
+        }
+        Ok(())
+    }
+
     /// Persist a same-chain EVM guess preimage (write-through) so the reveal step
     /// can recover it after a pod restart. Keyed by wallet+game_id. Fatal on
     /// failure — like the Solana commit preimage, losing it strands the reveal.
@@ -1034,6 +1048,7 @@ impl GameSessionManager {
         game_id: &str,
         preimage: [u8; 32],
     ) -> Result<[u8; 32]> {
+        Self::validate_evm_game_id(game_id)?;
         let canonical_wallet = chain_core::CanonicalWallet::parse(wallet)
             .map(|c| c.as_str().to_owned())
             .map_err(|e| anyhow::anyhow!("invalid wallet address for EVM preimage: {e}"))?;
@@ -1073,10 +1088,13 @@ impl GameSessionManager {
     /// Checks the canonicalized (lowercase EVM) document key first and falls back
     /// to the raw caller string so pre-existing mixed-case documents still resolve.
     pub async fn load_evm_preimage(&self, wallet: &str, game_id: &str) -> Result<Option<[u8; 32]>> {
+        Self::validate_evm_game_id(game_id)?;
+        let canonical = chain_core::CanonicalWallet::parse(wallet)
+            .map(|c| c.as_str().to_owned())
+            .map_err(|e| anyhow::anyhow!("invalid wallet address for EVM preimage: {e}"))?;
         let Some(db) = self.db.as_ref() else {
             return Ok(None);
         };
-        let canonical = crate::jwt::normalize_wallet(wallet);
         let primary_key = format!("{canonical}:{game_id}");
         let mut doc: Option<EvmPreimageDoc> = db
             .fluent()
@@ -1086,7 +1104,12 @@ impl GameSessionManager {
             .one(&primary_key)
             .await
             .map_err(|e| anyhow::anyhow!("failed to load EVM preimage: {e}"))?;
-        if doc.is_none() {
+        if doc.is_none()
+            && !wallet.contains('/')
+            && !wallet.contains('\\')
+            && !wallet.contains("..")
+            && !wallet.bytes().any(|b| b.is_ascii_control())
+        {
             let fallback_key = format!("{wallet}:{game_id}");
             if fallback_key != primary_key {
                 doc = db
@@ -1146,11 +1169,10 @@ impl GameSessionManager {
         }
     }
 
-    /// Whether the in-memory session map already holds a session for
-    /// `wallet`. Used by `resolve_wallet` to skip the heavy
-    /// `register_wallet` re-hydrate path on every tool call — only the
-    /// first call after a pod restart actually pays the
-    /// Firestore-load + balance-check cost.
+    /// Whether the in-memory session map already holds a verified/hydrated session
+    /// for `wallet`. Used by `hydrate_solana_game_session_if_needed` to skip the
+    /// heavy Firestore-load + balance-check path on every verified tool call —
+    /// only the first verified call after a pod restart pays that cost.
     pub async fn is_registered(&self, wallet: &str) -> bool {
         self.sessions.read().await.contains_key(wallet)
     }
@@ -1158,12 +1180,16 @@ impl GameSessionManager {
     /// Register an agent wallet by public key only. Non-custodial: no private
     /// key ever touches the MCP server.
     ///
-    /// Creates a `GameTxBuilder` and checks the wallet balance. Auth and
-    /// WebSocket connection happen later in `submit_signed_game_tx` when the
-    /// agent submits their signed deposit_stake transaction (stake = auth).
-    ///
-    /// If a persisted session exists from a previous pod lifecycle (and is not
-    /// resolved), it is restored — including the critical `commit_preimage`.
+    /// - When `wallet_verified == false` (unverified `register_wallet({ pubkey })`):
+    ///   validates the pubkey and checks on-chain SOL balance, but NEVER plants
+    ///   a blank shell into `self.sessions` / `self.tx_builders` (`F4-1`). That
+    ///   prevents an unverified caller from blocking a real verified wallet's
+    ///   Firestore session restore (`commit_preimage`, `jwt`, `match_found`) on
+    ///   this pod. Unverified zero-auth `game_find_match` + `deposit_stake`
+    ///   operate statelessly until `after_deposit_stake` proves ownership.
+    /// - When `wallet_verified == true`: restores any active persisted Firestore
+    ///   session (including `commit_preimage`), or registers a fresh verified
+    ///   in-memory session when none exists.
     ///
     /// Returns `(wallet_pubkey, balance_lamports)`.
     pub async fn register_wallet_with_verification(
@@ -1187,8 +1213,20 @@ impl GameSessionManager {
             .await
             .context("failed to check wallet balance")?;
 
-        // Never allow a re-registration to clobber an active in-memory session
-        // (e.g. an unverified caller registering a victim's pubkey mid-game),
+        // F4-1: Unverified callers MUST NOT plant a blank in-memory shell in
+        // `self.sessions` — doing so made `is_registered(victim)` return true
+        // and skipped Firestore restore when the real verified victim arrived.
+        if !wallet_verified {
+            tracing::info!(
+                service = "coordination-mcp-server",
+                wallet = %wallet,
+                balance,
+                "wallet validated (unverified; in-memory game session deferred until ownership proof)"
+            );
+            return Ok((wallet, balance));
+        }
+
+        // Never allow a re-registration to clobber an active in-memory session,
         // while allowing Resolved / unauthenticated Connected sessions to start
         // a fresh game cleanly.
         let has_active_in_memory =
@@ -1210,16 +1248,12 @@ impl GameSessionManager {
         // Enforce C8 bound on in-memory session maps before inserting a new key.
         self.ensure_session_capacity(&wallet).await?;
 
-        // Only restore persisted Firestore sessions (which carry JWT and
-        // commit_preimage) when the caller has proven wallet ownership.
-        if wallet_verified {
-            if let Some(persisted) = self.load_persisted_session(&wallet).await? {
-                if let Some(restored_balance) = self
-                    .try_restore_persisted_session(&wallet, persisted, tx_builder, balance)
-                    .await
-                {
-                    return Ok((wallet, restored_balance));
-                }
+        if let Some(persisted) = self.load_persisted_session(&wallet).await? {
+            if let Some(restored_balance) = self
+                .try_restore_persisted_session(&wallet, persisted, tx_builder, balance)
+                .await
+            {
+                return Ok((wallet, restored_balance));
             }
         }
 
@@ -1522,19 +1556,6 @@ impl GameSessionManager {
         network: Option<&str>,
         caller_verified: bool,
     ) -> Result<game_chain::client::UnsignedTx> {
-        // Existence in the cache is the proxy for "wallet is registered".
-        anyhow::ensure!(
-            self.tx_builders.read().await.contains_key(wallet),
-            "no session for wallet"
-        );
-        let session_arc = self
-            .sessions
-            .read()
-            .await
-            .get(wallet)
-            .cloned()
-            .context("no session for wallet")?;
-
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
         let tx_builder = self.tx_builder_for_network(pubkey, network);
 
@@ -1570,7 +1591,8 @@ impl GameSessionManager {
             .await?;
 
         // Record `nonce -> tournament_id` out-of-band so `after_deposit_stake`
-        // can resolve the tournament without mutating an active victim session.
+        // can resolve the tournament without mutating an active victim session
+        // (or requiring an unverified blank shell in `self.sessions`).
         {
             let mut pending = self.pending_find_matches.write().await;
             if pending.len() >= MAX_PENDING_FIND_MATCHES {
@@ -1579,9 +1601,10 @@ impl GameSessionManager {
             pending.insert(nonce, tournament_id);
         }
 
-        // Only pin network & tournament_id directly on `session_arc` when the
-        // caller is already verified OR no active game session exists (`P0-07`).
-        {
+        // Only pin network & tournament_id directly on an existing in-memory
+        // session when the caller is already verified OR no active game session
+        // exists (`P0-07`). Unverified callers have no shell in `self.sessions` (`F4-1`).
+        if let Some(session_arc) = self.sessions.read().await.get(wallet).cloned() {
             let mut s = session_arc.lock().await;
             if should_mutate_session_on_find_match(caller_verified, &s) {
                 s.network = network.map(str::to_string);
@@ -1611,6 +1634,35 @@ impl GameSessionManager {
             .broadcast_signed(wallet, action, &signed_bytes, network)
             .await?;
 
+        if action == "deposit_stake" {
+            let nonce = memo_nonce_from_signed_tx(&signed_bytes).context(
+                "deposit_stake tx carries no SPL-Memo nonce — build it via build_find_match_tx",
+            )?;
+            let existing_session = self.sessions.read().await.get(wallet).cloned();
+            let resolved_tournament_id = self
+                .resolve_deposit_stake_tournament_id_opt(
+                    wallet,
+                    &nonce,
+                    &signed_bytes,
+                    network,
+                    existing_session.as_ref(),
+                )
+                .await;
+            self.after_deposit_stake(
+                wallet,
+                &sig_str,
+                existing_session,
+                network,
+                &nonce,
+                resolved_tournament_id,
+            )
+            .await?;
+            return Ok(serde_json::json!({
+                "tx_signature": sig_str,
+                "status": "submitted",
+            }));
+        }
+
         let session = self
             .sessions
             .read()
@@ -1620,29 +1672,6 @@ impl GameSessionManager {
             .clone();
 
         match action {
-            "deposit_stake" => {
-                let nonce = memo_nonce_from_signed_tx(&signed_bytes).context(
-                    "deposit_stake tx carries no SPL-Memo nonce — build it via build_find_match_tx",
-                )?;
-                let resolved_tournament_id = self
-                    .resolve_deposit_stake_tournament_id(
-                        wallet,
-                        &nonce,
-                        &signed_bytes,
-                        network,
-                        &session,
-                    )
-                    .await;
-                self.after_deposit_stake(
-                    wallet,
-                    &sig_str,
-                    &session,
-                    network,
-                    &nonce,
-                    resolved_tournament_id,
-                )
-                .await?
-            }
             "join_game" => self.after_join_game(wallet, &session).await?,
             "commit_guess" => self.after_commit_guess(wallet, &session).await?,
             "reveal_guess" => self.after_reveal_guess(wallet, &session).await,
@@ -1673,6 +1702,7 @@ impl GameSessionManager {
     /// 2. On-chain `Tournament` PDA (`accounts[1]`) from the signed tx itself
     ///    (stateless cross-instance Cloud Run fallback).
     /// 3. Existing `session.tournament_id` fallback (e.g. unit tests without RPC).
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn resolve_deposit_stake_tournament_id(
         &self,
         wallet: &str,
@@ -1680,6 +1710,24 @@ impl GameSessionManager {
         signed_bytes: &[u8],
         network: Option<&str>,
         session: &Arc<Mutex<GameSession>>,
+    ) -> Option<u64> {
+        self.resolve_deposit_stake_tournament_id_opt(
+            wallet,
+            nonce,
+            signed_bytes,
+            network,
+            Some(session),
+        )
+        .await
+    }
+
+    async fn resolve_deposit_stake_tournament_id_opt(
+        &self,
+        wallet: &str,
+        nonce: &str,
+        signed_bytes: &[u8],
+        network: Option<&str>,
+        session: Option<&Arc<Mutex<GameSession>>>,
     ) -> Option<u64> {
         if let Some(tid) = self.pending_find_matches.write().await.remove(nonce) {
             return Some(tid);
@@ -1701,7 +1749,10 @@ impl GameSessionManager {
                 }
             }
         }
-        session.lock().await.tournament_id
+        match session {
+            Some(s) => s.lock().await.tournament_id,
+            None => None,
+        }
     }
 
     /// Submit the signed bytes through a `GameTxBuilder` for the requested
@@ -1713,10 +1764,12 @@ impl GameSessionManager {
         signed_bytes: &[u8],
         network: Option<&str>,
     ) -> Result<String> {
-        anyhow::ensure!(
-            self.tx_builders.read().await.contains_key(wallet),
-            "no session for wallet"
-        );
+        if action != "deposit_stake" {
+            anyhow::ensure!(
+                self.tx_builders.read().await.contains_key(wallet),
+                "no session for wallet"
+            );
+        }
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
         let tx_builder = self.tx_builder_for_network(pubkey, network);
         tracing::info!(
@@ -1765,7 +1818,7 @@ impl GameSessionManager {
         &self,
         wallet: &str,
         sig_str: &str,
-        session: &Arc<Mutex<GameSession>>,
+        existing_session: Option<Arc<Mutex<GameSession>>>,
         network: Option<&str>,
         nonce: &str,
         tournament_id: Option<u64>,
@@ -1773,6 +1826,26 @@ impl GameSessionManager {
         let api_client = self.api_client()?.with_network(network.map(str::to_string));
         let auth_resp = api_client.session_auth(wallet, sig_str, nonce).await?;
         let jwt = auth_resp.token.clone();
+
+        // Ownership is now cryptographically proven via the signed on-chain
+        // `deposit_stake` + `/auth/session`. Only now materialize an in-memory
+        // session if none exists yet (`F4-1`).
+        let session = match existing_session {
+            Some(s) => s,
+            None => {
+                let pubkey =
+                    solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
+                self.ensure_session_capacity(wallet).await?;
+                let tx_builder = GameTxBuilder::new(&self.solana_rpc_url, pubkey);
+                self.register_fresh_session(wallet, tx_builder, 0).await;
+                self.sessions
+                    .read()
+                    .await
+                    .get(wallet)
+                    .context("fresh session missing after insert")?
+                    .clone()
+            }
+        };
 
         if !session.lock().await.jwt.is_empty() {
             self.close_ws(wallet).await;
@@ -1792,7 +1865,7 @@ impl GameSessionManager {
             }
             s.network = network.map(str::to_string);
         }
-        self.spawn_ws_listener(wallet, &jwt, session, network)
+        self.spawn_ws_listener(wallet, &jwt, &session, network)
             .await?;
         {
             let mut s = session.lock().await;

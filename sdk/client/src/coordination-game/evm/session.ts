@@ -28,7 +28,18 @@ import {
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 export const EVM_SESSION_STORAGE_KEY = "coordination-evm-session";
-const SESSION_KEY = EVM_SESSION_STORAGE_KEY;
+const LEGACY_SESSION_KEY = EVM_SESSION_STORAGE_KEY;
+
+/**
+ * Compute the per-owner storage key (`coordination-evm-session:<lowercase-owner>`)
+ * so switching wallets in the same browser never clobbers another wallet's funded
+ * ephemeral EVM session key (`F5-7`). Falls back to the legacy global key only
+ * when no owner address is provided.
+ */
+export function evmSessionStorageKey(walletAddress?: string): string {
+  const normalized = walletAddress?.trim().toLowerCase();
+  return normalized ? `${EVM_SESSION_STORAGE_KEY}:${normalized}` : LEGACY_SESSION_KEY;
+}
 
 export interface SessionStorageLike {
   getItem(key: string): string | null;
@@ -169,9 +180,69 @@ export function generateEvmSessionKey(): Hex {
   return generatePrivateKey();
 }
 
+function readAndMirrorAtKey(
+  local: SessionStorageLike | null,
+  session: SessionStorageLike | null,
+  readKey: string,
+  writeKey: string,
+  walletAddress?: string,
+  removeLegacyAfterMigrate = false,
+): Hex | null {
+  const rawLocal = safeGetItem(local, readKey);
+  if (rawLocal !== null) {
+    const parsedLocal = parseStoredEvmSession(rawLocal);
+    if (!parsedLocal) {
+      safeRemoveItem(local, readKey);
+    } else if (
+      !walletAddress ||
+      parsedLocal.wallet.toLowerCase() === walletAddress.toLowerCase()
+    ) {
+      if (writeKey !== readKey) {
+        const migratedLocal = safeSetItem(local, writeKey, rawLocal);
+        const migratedSession = safeSetItem(session, writeKey, rawLocal);
+        if (removeLegacyAfterMigrate && (migratedLocal || migratedSession)) {
+          safeRemoveItem(local, readKey);
+        }
+      } else if (session && safeGetItem(session, writeKey) !== rawLocal) {
+        safeSetItem(session, writeKey, rawLocal);
+      }
+      return parsedLocal.privateKey;
+    }
+  }
+
+  const rawSession = safeGetItem(session, readKey);
+  if (rawSession !== null) {
+    const parsedSession = parseStoredEvmSession(rawSession);
+    if (!parsedSession) {
+      safeRemoveItem(session, readKey);
+      return null;
+    }
+    if (
+      walletAddress &&
+      parsedSession.wallet.toLowerCase() !== walletAddress.toLowerCase()
+    ) {
+      return null;
+    }
+    // Migrate legacy sessionStorage / global key into per-owner localStorage + sessionStorage.
+    if (writeKey !== readKey) {
+      const migratedLocal = safeSetItem(local, writeKey, rawSession);
+      const migratedSession = safeSetItem(session, writeKey, rawSession);
+      if (removeLegacyAfterMigrate && (migratedLocal || migratedSession)) {
+        safeRemoveItem(session, readKey);
+      }
+    } else if (local && rawLocal === null) {
+      safeSetItem(local, writeKey, rawSession);
+    }
+    return parsedSession.privateKey;
+  }
+
+  return null;
+}
+
 /**
  * Read the persisted EVM session key from `localStorage` first, falling back to
- * `sessionStorage` and migrating legacy `sessionStorage`-only keys into `localStorage`.
+ * `sessionStorage` and migrating legacy global / `sessionStorage`-only keys into
+ * per-owner `localStorage` (`coordination-evm-session:<owner>`).
  * Retains valid keys across tab closes and past 24h until explicitly cleared after
  * on-chain ETH balance is swept to `0`.
  */
@@ -181,41 +252,15 @@ export function getStoredEvmSession(
   _now: () => number = Date.now,
 ): Hex | null {
   const { local, session } = resolveStoragePair(storage);
+  const scopedKey = evmSessionStorageKey(walletAddress);
 
-  const rawLocal = safeGetItem(local, SESSION_KEY);
-  if (rawLocal !== null) {
-    const parsedLocal = parseStoredEvmSession(rawLocal);
-    if (!parsedLocal) {
-      safeRemoveItem(local, SESSION_KEY);
-    } else if (
-      !walletAddress ||
-      parsedLocal.wallet.toLowerCase() === walletAddress.toLowerCase()
-    ) {
-      if (session && safeGetItem(session, SESSION_KEY) !== rawLocal) {
-        safeSetItem(session, SESSION_KEY, rawLocal);
-      }
-      return parsedLocal.privateKey;
-    }
+  const direct = readAndMirrorAtKey(local, session, scopedKey, scopedKey, walletAddress, false);
+  if (direct !== null) {
+    return direct;
   }
 
-  const rawSession = safeGetItem(session, SESSION_KEY);
-  if (rawSession !== null) {
-    const parsedSession = parseStoredEvmSession(rawSession);
-    if (!parsedSession) {
-      safeRemoveItem(session, SESSION_KEY);
-      return null;
-    }
-    if (
-      walletAddress &&
-      parsedSession.wallet.toLowerCase() !== walletAddress.toLowerCase()
-    ) {
-      return null;
-    }
-    // Migrate legacy sessionStorage key into localStorage so tab close cannot orphan ETH.
-    if (local && rawLocal === null) {
-      safeSetItem(local, SESSION_KEY, rawSession);
-    }
-    return parsedSession.privateKey;
+  if (scopedKey !== LEGACY_SESSION_KEY) {
+    return readAndMirrorAtKey(local, session, LEGACY_SESSION_KEY, scopedKey, walletAddress, true);
   }
 
   return null;
@@ -248,8 +293,9 @@ export function loadSessionKey(
 }
 
 /**
- * Persist the EVM session key in `localStorage` first, mirroring to `sessionStorage`
- * (and falling back to `sessionStorage` when `localStorage` is unavailable).
+ * Persist the EVM session key under its per-owner key (`coordination-evm-session:<owner>`)
+ * in `localStorage` first, mirroring to `sessionStorage` (and falling back to
+ * `sessionStorage` when `localStorage` is unavailable).
  */
 export function storeEvmSession(
   storage: EvmSessionStorageInput,
@@ -258,13 +304,14 @@ export function storeEvmSession(
   now: () => number = Date.now,
 ): void {
   const { local, session } = resolveStoragePair(storage);
+  const key = evmSessionStorageKey(walletAddress);
   const serialized = JSON.stringify({
     privateKey,
     createdAt: now(),
     wallet: walletAddress,
   } satisfies StoredEvmSession);
-  const wroteLocal = safeSetItem(local, SESSION_KEY, serialized);
-  const wroteSession = safeSetItem(session, SESSION_KEY, serialized);
+  const wroteLocal = safeSetItem(local, key, serialized);
+  const wroteSession = safeSetItem(session, key, serialized);
   if (!wroteLocal && !wroteSession) {
     console.warn("[evm-session] failed to persist EVM session key in localStorage/sessionStorage");
   }
@@ -279,11 +326,32 @@ export function saveSessionKey(
   storeEvmSession(options, privateKey, walletAddress, options?.now);
 }
 
-/** Remove the EVM session key from both `localStorage` and `sessionStorage`. */
-export function clearEvmSession(storage?: EvmSessionStorageInput): void {
+/**
+ * Remove the persisted EVM session key for `walletAddress` (or the legacy global
+ * key when `walletAddress` is omitted) from both `localStorage` and `sessionStorage`.
+ * When `walletAddress` is supplied, any legacy global entry is removed ONLY if it
+ * belongs to `walletAddress` (or is corrupt), never clobbering another owner's key.
+ */
+export function clearEvmSession(
+  storage?: EvmSessionStorageInput,
+  walletAddress?: string,
+): void {
   const { local, session } = resolveStoragePair(storage);
-  safeRemoveItem(local, SESSION_KEY);
-  safeRemoveItem(session, SESSION_KEY);
+  const scopedKey = evmSessionStorageKey(walletAddress);
+  safeRemoveItem(local, scopedKey);
+  safeRemoveItem(session, scopedKey);
+
+  if (scopedKey !== LEGACY_SESSION_KEY && walletAddress) {
+    const ownerLower = walletAddress.trim().toLowerCase();
+    for (const store of [local, session]) {
+      const legacyRaw = safeGetItem(store, LEGACY_SESSION_KEY);
+      if (legacyRaw === null) continue;
+      const parsed = parseStoredEvmSession(legacyRaw);
+      if (!parsed || parsed.wallet.toLowerCase() === ownerLower) {
+        safeRemoveItem(store, LEGACY_SESSION_KEY);
+      }
+    }
+  }
 }
 
 /** A plain native-ETH transfer uses 21,000 gas. */
@@ -337,7 +405,7 @@ export async function sweepEvmSession(
   const sessionAddr = evmSessionAddress(sessionKey);
   const balance = await pub.getBalance({ address: sessionAddr });
   if (balance === 0n) {
-    clearEvmSession(options.storage);
+    clearEvmSession(options.storage, mainWallet);
     return 0n;
   }
 
@@ -384,7 +452,7 @@ export async function sweepEvmSession(
 
   const remaining = await pub.getBalance({ address: sessionAddr });
   if (remaining === 0n) {
-    clearEvmSession(options.storage);
+    clearEvmSession(options.storage, mainWallet);
   }
   return value;
 }

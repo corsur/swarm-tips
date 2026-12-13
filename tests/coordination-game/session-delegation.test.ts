@@ -494,17 +494,24 @@ describe("session-key delegation", () => {
       .signers([p1SessionKey])
       .rpc();
 
+    let closedFailed = false;
+    let closedErr: unknown;
     try {
       await program.account.sessionAuthority.fetch(p1SessionAuthorityPda);
-      assert.fail("session authority account should be closed");
-    } catch (e: any) {
-      assert.isTrue(
-        e.toString().includes("Account does not exist") ||
-          e.toString().includes("Could not find") ||
-          e.toString().includes("AccountNotFound"),
-        `expected closed account, got: ${e}`
-      );
+    } catch (e: unknown) {
+      closedFailed = true;
+      closedErr = e;
     }
+    if (!closedFailed) {
+      assert.fail("session authority account should be closed");
+    }
+    const closedMsg = String(closedErr);
+    assert.isTrue(
+      closedMsg.includes("Account does not exist") ||
+        closedMsg.includes("Could not find") ||
+        closedMsg.includes("AccountNotFound"),
+      `expected closed account, got: ${closedMsg}`
+    );
   });
 
   it("close_session_by_delegate: rejects a non-matching signer", async () => {
@@ -520,6 +527,8 @@ describe("session-key delegation", () => {
       p2SessionKey.publicKey
     );
 
+    let failed = false;
+    let caught: unknown;
     try {
       await program.methods
         .closeSessionByDelegate()
@@ -529,16 +538,21 @@ describe("session-key delegation", () => {
         })
         .signers([imposter])
         .rpc();
-      assert.fail("close_session_by_delegate from wrong signer must fail");
-    } catch (e: any) {
-      const errStr = e.toString();
-      assert.isTrue(
-        errStr.includes("seeds") ||
-          errStr.includes("ConstraintSeeds") ||
-          errStr.includes("SessionSignerMismatch") ||
-          errStr.includes("Error"),
-        `expected constraint error, got: ${errStr}`
-      );
+    } catch (e: unknown) {
+      failed = true;
+      caught = e;
     }
+    if (!failed) {
+      assert.fail("close_session_by_delegate from wrong signer must fail");
+    }
+    const errStr = String(caught);
+    assert.isTrue(
+      errStr.includes("seeds") ||
+        errStr.includes("ConstraintSeeds") ||
+        errStr.includes("2006") ||
+        errStr.includes("SessionSignerMismatch") ||
+        errStr.includes("AccountNotInitialized"),
+      `expected constraint error, got: ${errStr}`
+    );
   });
 });

@@ -48,6 +48,45 @@ function parseArgs(): Args {
   return { chain, season: BigInt(season), dryRun: a.includes("--dry-run") };
 }
 
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const EVM_ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+export function validateEvmAddress(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  if (!EVM_ADDRESS_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid ${label} EVM address "${raw}" (expected 0x-prefixed 40 hex chars)`
+    );
+  }
+  const normalized = trimmed.toLowerCase();
+  if (normalized === EVM_ZERO_ADDRESS) {
+    throw new Error(`Invalid ${label} EVM address: zero address is forbidden`);
+  }
+  return normalized;
+}
+
+export function normalizeAndValidateEvmPlayers(rawPlayers: string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const raw of rawPlayers) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const normalized = validateEvmAddress(trimmed, "--players");
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      unique.push(normalized);
+    }
+  }
+  if (unique.length === 0) {
+    throw new Error(
+      "--players is required for an EVM season: pass the comma-separated addresses to " +
+        "score. A partial set produces a tree that silently omits claimants, so this " +
+        "script will not guess it."
+    );
+  }
+  return unique;
+}
+
 /**
  * EVM: read each player's season record straight from the on-chain `records`
  * mapping.
@@ -66,13 +105,8 @@ async function readEvmRecords(
   season: bigint,
   players: string[]
 ): Promise<{ records: PlayerRecord[]; pot: bigint }> {
-  if (players.length === 0) {
-    throw new Error(
-      "--players is required for an EVM season: pass the comma-separated addresses to " +
-        "score. A partial set produces a tree that silently omits claimants, so this " +
-        "script will not guess it."
-    );
-  }
+  const validContract = validateEvmAddress(contract, "--contract");
+  const uniquePlayers = normalizeAndValidateEvmPlayers(players);
   const call = async (data: string) => {
     const r = await fetch(rpc, {
       method: "POST",
@@ -81,7 +115,7 @@ async function readEvmRecords(
         jsonrpc: "2.0",
         id: 1,
         method: "eth_call",
-        params: [{ to: contract, data }, "latest"],
+        params: [{ to: validContract, data }, "latest"],
       }),
     });
     const j: any = await r.json();
@@ -96,11 +130,11 @@ async function readEvmRecords(
   // records(uint256,address) -> (uint64 wins, uint64 games, bool claimed)
   const RECORDS_SEL = keccakSelector("records(uint256,address)");
   const records: PlayerRecord[] = [];
-  for (const p of players) {
+  for (const p of uniquePlayers) {
     const out = await call(RECORDS_SEL + pad(season.toString(16)) + pad(p));
     const body = out.replace(/^0x/, "");
     records.push({
-      account: p.toLowerCase(),
+      account: p,
       wins: BigInt("0x" + body.slice(0, 64)),
       games: BigInt("0x" + body.slice(64, 128)),
     });
@@ -328,6 +362,7 @@ async function main() {
         totalDistributed: result.totalDistributed.toString(),
         minGamesForPayout: minGames.toString(),
         zeroScored: result.zeroScored,
+        zeroAmount: result.zeroAmount,
         claims: result.entitlements.map((e) => ({
           account: e.account,
           score: e.score.toString(),
@@ -343,7 +378,7 @@ async function main() {
   console.log(`  root        ${result.root}`);
   console.log(`  distributed ${result.totalDistributed} of ${pot}`);
   console.log(
-    `  claimants   ${result.entitlements.length} (${result.zeroScored.length} eligible but zero-scored)`
+    `  claimants   ${result.entitlements.length} (${result.zeroScored.length} eligible but zero-scored, ${result.zeroAmount.length} truncated to 0 wei)`
   );
 
   if (dryRun) {
@@ -365,7 +400,13 @@ async function main() {
   );
 }
 
-main().catch((e) => {
-  console.error(String(e instanceof Error ? e.message : e));
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1]?.endsWith("finalize-season.ts") ||
+  process.argv[1]?.endsWith("finalize-season");
+
+if (isDirectRun) {
+  main().catch((e) => {
+    console.error(String(e instanceof Error ? e.message : e));
+    process.exit(1);
+  });
+}

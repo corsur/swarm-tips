@@ -87,6 +87,7 @@ contract SetXChainStakeScript is Script {
         // A broadcast reporting success is not proof the value moved.
         require(game.stakeWei() == newStake, "stakeWei did not take effect");
         require(game.maxTrancheWei() == newTranche, "maxTrancheWei did not take effect");
+        require(game.dailyTrancheCapWei() == newDaily, "dailyTrancheCapWei did not take effect");
         console2.log("confirmed stakeWei    ", game.stakeWei());
     }
 }

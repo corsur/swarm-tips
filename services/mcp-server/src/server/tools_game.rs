@@ -583,6 +583,8 @@ impl SwarmTipsMcp {
                 "game_evm_reveal_guess is for same-chain EVM play; register an EVM (0x) wallet",
             ));
         }
+        // F4-6: Validate 32-byte hex game_id BEFORE Firestore preimage lookup or game-api calls.
+        let game_id32 = decode_0x_fixed::<32>(&args.game_id, "game_id")?;
         let preimage = self
             .state
             .game_sessions
@@ -616,7 +618,6 @@ impl SwarmTipsMcp {
 
         let contract = resolve_coordination_game_contract(&chain)?;
         let contract20 = decode_0x_fixed::<20>(&contract, "contract address")?;
-        let game_id32 = decode_0x_fixed::<32>(&args.game_id, "game_id")?;
 
         // First revealer supplies the matchup preimage; the second passes zero
         // (else the contract reverts CertMismatch). matchup_bound comes from
@@ -847,11 +848,29 @@ impl SwarmTipsMcp {
             .and_then(|v| v.as_str())
             .ok_or_else(|| invalid_input("match payload missing match_id"))?;
         let kind = args.kind.as_deref().unwrap_or("timeout");
+        let payload_is_mainnet = crate::xchain::infer_match_is_mainnet(&args.match_payload)
+            .map_err(|e| invalid_input(&e))?;
+        if let (Some(arg_m), Some(payload_m)) = (args.is_mainnet, payload_is_mainnet) {
+            if arg_m != payload_m {
+                return Err(invalid_input(
+                    "is_mainnet disagrees with match payload leg chain cluster",
+                ));
+            }
+        }
+        let chain_is_mainnet = chain_core::ChainId::parse(&chain)
+            .ok()
+            .and_then(|cid| chain_registry::entry(&cid))
+            .map(|e| e.is_mainnet);
+        let is_mainnet = args
+            .is_mainnet
+            .or(payload_is_mainnet)
+            .or(chain_is_mainnet)
+            .unwrap_or(true);
 
         let resp = self
             .state
             .game_api
-            .xqueue_build_sol_refund(&address, match_id, kind)
+            .xqueue_build_sol_refund(&address, match_id, kind, Some(is_mainnet))
             .await
             .map_err(|e| {
                 McpError::internal_error(format!("Solana refund-tx build failed: {e}"), None)

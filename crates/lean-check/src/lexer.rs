@@ -374,11 +374,17 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
     let mut raw_string_hashes: Option<usize> = None;
     let mut in_guillemet = false;
     let mut malformed_guillemet = false;
-    let mut last_guillemet_char: Option<char> = None;
+    let mut guillemet_buf = String::new();
     let mut prev_src_char: Option<char> = None;
     let mut prev_is_ident = false;
     let mut prev_was_ident_bang = false;
     let mut has_interpolated_string = false;
+
+    const GUILLEMET_OPAQUE_KEYWORDS: &[&str] = &[
+        "in", "let", "fun", "have", "suffices", "obtain", "rcases", "rintro", "intro", "intros",
+        "exact", "apply", "refine", "return", "if", "then", "else", "match", "with", "for",
+        "while", "do", "by", "show", "from", "use", "exists", "forall", "where",
+    ];
 
     while i < bytes.len() {
         if block_depth > 0 {
@@ -477,7 +483,7 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
             if ch == '\n' || ch == '«' {
                 malformed_guillemet = true;
                 in_guillemet = false;
-                last_guillemet_char = None;
+                guillemet_buf.clear();
                 out.push(if ch == '\n' { '\n' } else { ' ' });
                 i += ch.len_utf8();
                 prev_src_char = Some(' ');
@@ -488,20 +494,41 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
             if ch == '»' {
                 in_guillemet = false;
                 i += ch.len_utf8();
+                let ended_with_bang = guillemet_buf.ends_with('!');
+                if guillemet_buf.is_empty() {
+                    malformed_guillemet = true;
+                    out.push(' ');
+                } else if guillemet_buf.chars().all(is_ident_continue_char)
+                    && !GUILLEMET_OPAQUE_KEYWORDS.contains(&guillemet_buf.as_str())
+                {
+                    // Plain identifier guillemets (e.g. `«sorryAx»`, `«axiom»`,
+                    // `«extern»`, `«IO»`) unwrap so forbidden-token checks catch
+                    // them identically to unquoted identifiers.
+                    out.push_str(&guillemet_buf);
+                } else {
+                    // F2-3: Guillemet identifiers carrying punctuation (e.g.
+                    // `«(»`, `«]»`, `«/-»`, `«!»`) or expression keywords
+                    // (`«by»`, `«let»`, `«in»`) are opaque identifier tokens in
+                    // Lean 4 and MUST NOT emit raw delimiters/keywords that can
+                    // desynchronize bracket depth, attribute blocks, or
+                    // command-position checks.
+                    for _ in guillemet_buf.chars() {
+                        out.push('_');
+                    }
+                }
+                guillemet_buf.clear();
                 let next_ch = source[i..].chars().next();
                 if next_ch.is_some_and(|nc| is_ident_continue_char(nc) || nc == '«') {
                     out.push(' ');
                 }
                 prev_src_char = Some('_');
                 prev_is_ident = true;
-                prev_was_ident_bang = last_guillemet_char == Some('!');
-                last_guillemet_char = None;
+                prev_was_ident_bang = ended_with_bang;
                 continue;
             }
-            out.push(ch);
+            guillemet_buf.push(ch);
             i += ch.len_utf8();
             prev_src_char = Some(ch);
-            last_guillemet_char = Some(ch);
             continue;
         }
 
@@ -586,7 +613,7 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 out.push(' ');
             }
             in_guillemet = true;
-            last_guillemet_char = None;
+            guillemet_buf.clear();
             i += ch.len_utf8();
             prev_src_char = Some('«');
             prev_is_ident = false;
@@ -1649,26 +1676,120 @@ fn strip_through_first_top_level_in(s: &str, scan_from: usize) -> Option<&str> {
     None
 }
 
-/// Returns `true` if `haystack` contains `word` bounded on both sides by
-/// non-identifier characters (and not `.`).
-fn contains_standalone_word(haystack: &str, word: &str) -> bool {
-    let mut offset = 0usize;
-    while let Some(rel) = haystack[offset..].find(word) {
-        let abs = offset.saturating_add(rel);
-        let before_ok = haystack[..abs]
+/// Returns `true` ONLY when `seg` ends with a standalone `in` token that closes
+/// an actually unclosed top-level `let <lhs> := <rhs>` binding (at delimiter
+/// depth 0, with a top-level `:=` after `let`, and with no intervening
+/// top-level command introducer such as `set_option`, `open`, `variable`, or
+/// `#check`).
+///
+/// Prevents bypasses like:
+/// `def x := (let y := 0 in y) set_option pp.all true in notation "foo" => 1`
+/// or `def x := let y := 0 in y open Nat in notation "foo" => 1` (`F2-3`).
+fn ends_with_unclosed_top_level_let_in(seg: &str) -> bool {
+    let Some(before_in) = seg.strip_suffix("in") else {
+        return false;
+    };
+    if before_in.is_empty()
+        || before_in
             .chars()
             .next_back()
-            .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
-        let after_ok = haystack[abs.saturating_add(word.len())..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
-        if before_ok && after_ok {
-            return true;
-        }
-        offset = abs.saturating_add(word.len());
+            .is_some_and(|c| is_lean_ident_continue(c) || c == '.')
+    {
+        return false;
     }
-    false
+
+    const COMMAND_RESET_KEYWORDS: &[&str] = &[
+        "set_option",
+        "include",
+        "omit",
+        "variable",
+        "universe",
+        "section",
+        "namespace",
+        "open",
+        "attribute",
+        "def",
+        "theorem",
+        "lemma",
+        "abbrev",
+        "instance",
+        "structure",
+        "class",
+        "inductive",
+        "example",
+        "axiom",
+        "mutual",
+        "end",
+    ];
+
+    let bytes = before_in.as_bytes();
+    let mut depth = 0usize;
+    let mut let_stack: Vec<bool> = Vec::new();
+    let mut i = 0usize;
+    let mut prev_was_dot = false;
+
+    while i < bytes.len() {
+        let ch = before_in[i..].chars().next().unwrap_or('\0');
+        match ch {
+            '(' | '[' | '{' | '⟨' => {
+                depth = depth.saturating_add(1);
+                i += ch.len_utf8();
+                prev_was_dot = false;
+            }
+            ')' | ']' | '}' | '⟩' => {
+                depth = depth.saturating_sub(1);
+                i += ch.len_utf8();
+                prev_was_dot = false;
+            }
+            ':' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => {
+                if let Some(top) = let_stack.last_mut() {
+                    *top = true;
+                }
+                i += 2;
+                prev_was_dot = false;
+            }
+            '#' if depth == 0 => {
+                if let Some(cmd_len) = starts_with_hash_command(&before_in[i..]) {
+                    let_stack.clear();
+                    i += cmd_len;
+                } else {
+                    i += 1;
+                }
+                prev_was_dot = false;
+            }
+            c if is_lean_ident_continue(c) => {
+                let start = i;
+                while i < bytes.len() {
+                    let nc = before_in[i..].chars().next().unwrap_or('\0');
+                    if !is_lean_ident_continue(nc) {
+                        break;
+                    }
+                    i += nc.len_utf8();
+                }
+                if depth == 0 && !prev_was_dot {
+                    let word = &before_in[start..i];
+                    if word == "let" {
+                        let_stack.push(false);
+                    } else if word == "in" {
+                        let_stack.pop();
+                    } else if COMMAND_RESET_KEYWORDS.contains(&word) {
+                        let_stack.clear();
+                    }
+                }
+                prev_was_dot = false;
+            }
+            '.' => {
+                i += 1;
+                prev_was_dot = true;
+            }
+            _ => {
+                i += ch.len_utf8();
+                prev_was_dot = false;
+            }
+        }
+    }
+
+    depth == 0 && let_stack.last().copied() == Some(true)
 }
 
 /// Returns `true` ONLY when `seg` (the non-empty same-line prefix remaining
@@ -1760,7 +1881,7 @@ fn is_provably_expression_position(seg: &str) -> bool {
         return true;
     }
 
-    if last_word == "in" && contains_standalone_word(seg, "let") {
+    if last_word == "in" && ends_with_unclosed_top_level_let_in(seg) {
         return true;
     }
 

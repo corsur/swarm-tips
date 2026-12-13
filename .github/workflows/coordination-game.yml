@@ -195,8 +195,9 @@ jobs:
     # Runs automatically on push to main when the program changed (same shape
     # as shillbot-program.yml), or on dispatch with target=devnet.
     if: >-
+      github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' &&
         needs.changes.outputs.program == 'true') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'devnet'))
     needs: [test, changes]

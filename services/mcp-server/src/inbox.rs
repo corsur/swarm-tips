@@ -434,6 +434,14 @@ pub struct WebhookDoc {
     /// disabled webhooks are never triggered (re-register to re-enable).
     #[serde(default)]
     pub disabled_at: Option<FirestoreTimestamp>,
+    /// `true` while the webhook is active; set to `false` on auto-disable so
+    /// Firestore host-quota queries filter active registrations without disabled
+    /// docs crowding out `MAX_WEBHOOKS_PER_HOST` (`F4-7`).
+    #[serde(default = "default_webhook_active")]
+    pub active: bool,
+    /// Optional subscribed event filter validated at registration (`E6-3`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
     #[serde(default)]
     pub last_delivery_at: Option<FirestoreTimestamp>,
     /// The delivery_id of the most recently triggered execution. The
@@ -444,6 +452,10 @@ pub struct WebhookDoc {
     #[serde(default)]
     pub pending_delivery_id: String,
     pub created_at: FirestoreTimestamp,
+}
+
+fn default_webhook_active() -> bool {
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -912,8 +924,16 @@ pub fn validate_id_token(token: &str, what: &str) -> Result<(), String> {
     if token.len() > limits::MAX_ID_BYTES {
         return Err(format!("{what} exceeds {} bytes", limits::MAX_ID_BYTES));
     }
-    if token.contains('/') {
-        return Err(format!("{what} must not contain '/'"));
+    if token == "."
+        || token == ".."
+        || token.contains('/')
+        || token.contains('\\')
+        || token.contains("..")
+        || token.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(format!(
+            "{what} must not contain '/', '\\\\', '..', or control characters"
+        ));
     }
     Ok(())
 }
@@ -940,8 +960,14 @@ pub fn validate_thread_id(token: &str) -> Result<(), String> {
         if token.len() > MAX_DM_THREAD_BYTES {
             return Err(format!("thread_id exceeds {MAX_DM_THREAD_BYTES} bytes"));
         }
-        if token.contains('/') {
-            return Err("thread_id must not contain '/'".to_string());
+        if token.contains('/')
+            || token.contains('\\')
+            || token.contains("..")
+            || token.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(
+                "thread_id must not contain '/', '\\\\', '..', or control characters".to_string(),
+            );
         }
         return Ok(());
     }
@@ -1561,10 +1587,11 @@ pub fn webhook_json(doc: &WebhookDoc) -> serde_json::Value {
     } else {
         serde_json::Value::Null
     };
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "wallet": doc.wallet,
         "url": doc.url,
         "verified": doc.verified,
+        "active": doc.active && doc.disabled_at.is_none(),
         "hmac_secret": hmac_secret,
         "hmac_secret_redacted": redacted,
         "hmac_secret_sha256": secret_sha256,
@@ -1573,7 +1600,11 @@ pub fn webhook_json(doc: &WebhookDoc) -> serde_json::Value {
         "disabled_at": doc.disabled_at.as_ref().map(|t| t.0.to_rfc3339()),
         "last_delivery_at": doc.last_delivery_at.as_ref().map(|t| t.0.to_rfc3339()),
         "created_at": doc.created_at.0.to_rfc3339(),
-    })
+    });
+    if !doc.events.is_empty() {
+        out["events"] = serde_json::json!(doc.events);
+    }
+    out
 }
 
 /// Server-side abuse/provenance telemetry for an inbox write: the real client
@@ -3222,6 +3253,8 @@ impl Inbox {
             verified: false,                   // masked out
             consecutive_failures: 0,           // masked out
             disabled_at: None,                 // masked out
+            active: true,                      // masked out
+            events: Vec::new(),                // masked out
             last_delivery_at: None,            // masked out
             pending_delivery_id: delivery_id.to_string(),
             created_at: FirestoreTimestamp(now), // masked out
@@ -3519,6 +3552,19 @@ impl Inbox {
         thread_id: &str,
         report: bool,
     ) -> Result<(), InboxError> {
+        self.set_thread_muted(me, thread_id, true, report).await
+    }
+
+    /// Mute or unmute a thread in the caller's own mailbox (`E6-3`).
+    /// Masked write: message_count / last_msg_at are never touched, and
+    /// unmuting (`muted == false`) does not overwrite prior `reported` flags.
+    pub async fn set_thread_muted(
+        &self,
+        me: &str,
+        thread_id: &str,
+        muted: bool,
+        report: bool,
+    ) -> Result<(), InboxError> {
         assert!(!me.is_empty(), "owner must be resolved upstream");
         validate_thread_id(thread_id).map_err(InboxRejection::InvalidThreadId)?;
 
@@ -3526,15 +3572,20 @@ impl Inbox {
         let doc = ThreadMetaDoc {
             thread_id: thread_id.to_string(),
             message_count: 0, // masked out
-            muted: true,
-            reported: report,
+            muted,
+            reported: muted && report,
             last_msg_at: None,
             expires_at: None,
+        };
+        let fields: &[&str] = if muted {
+            &["thread_id", "muted", "reported"]
+        } else {
+            &["thread_id", "muted"]
         };
         self.db
             .fluent()
             .update()
-            .fields(["thread_id", "muted", "reported"])
+            .fields(fields.iter().copied())
             .in_col(INBOX_THREADS_SUBCOLLECTION)
             .document_id(thread_id)
             .parent(&parent)
@@ -3935,6 +3986,17 @@ impl Inbox {
         me: &str,
         raw_url: &str,
     ) -> Result<WebhookDoc, InboxError> {
+        self.register_webhook_with_events(me, raw_url, None).await
+    }
+
+    /// Register (or replace) the caller's webhook with optional validated event
+    /// subscriptions (`E6-3`).
+    pub async fn register_webhook_with_events(
+        &self,
+        me: &str,
+        raw_url: &str,
+        events: Option<Vec<String>>,
+    ) -> Result<WebhookDoc, InboxError> {
         // -- CHECKS --
         assert!(!me.is_empty(), "owner must be resolved upstream");
         if !self.has_onchain_wallet_proof(me).await {
@@ -3979,7 +4041,7 @@ impl Inbox {
             }
         };
 
-        // Amplification / fan-out bound (`HIGH-12`): cap active distinct-wallet
+        // Amplification / fan-out bound (`HIGH-12` / `F4-7`): cap active distinct-wallet
         // webhook registrations targeting the same canonical host.
         let active_on_host = self.active_webhooks_for_host(&target_host, me).await?;
         if active_on_host >= limits::MAX_WEBHOOKS_PER_HOST {
@@ -4011,6 +4073,8 @@ impl Inbox {
             verified: true,
             consecutive_failures: 0,
             disabled_at: None,
+            active: true,
+            events: events.unwrap_or_default(),
             last_delivery_at: None,
             pending_delivery_id: String::new(),
             created_at: FirestoreTimestamp(chrono::Utc::now()),
@@ -4050,6 +4114,10 @@ impl Inbox {
         })
     }
 
+    /// Count active (non-disabled) verified webhooks targeting `host` for
+    /// wallets other than `exclude_wallet` (`F4-7`). Filters `disabled_at IS NULL`
+    /// in Firestore BEFORE applying `.limit(...)` so disabled webhooks cannot
+    /// crowd out or evade `MAX_WEBHOOKS_PER_HOST = 5`.
     async fn active_webhooks_for_host(
         &self,
         host: &str,
@@ -4066,26 +4134,60 @@ impl Inbox {
                     d.webhook_host == host
                         && d.wallet != exclude_wallet
                         && d.verified
+                        && d.active
                         && d.disabled_at.is_none()
                 })
                 .count());
         }
         let query_cap =
             u32::try_from(limits::MAX_WEBHOOKS_PER_HOST.saturating_add(8)).unwrap_or(16);
-        let docs: Vec<WebhookDoc> = self
+        let filtered = self
             .db
             .fluent()
             .select()
             .from(INBOX_WEBHOOKS_COLLECTION)
-            .filter(|q| q.field("webhook_host").eq(host))
+            .filter(|q| {
+                q.for_all([
+                    q.field("webhook_host").eq(host),
+                    q.field("disabled_at").is_null(),
+                ])
+            })
             .limit(query_cap)
-            .obj()
+            .obj::<WebhookDoc>()
             .query()
-            .await
-            .context("query active webhooks for host")?;
+            .await;
+        let docs: Vec<WebhookDoc> = match filtered {
+            Ok(docs) => docs,
+            Err(err) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                if !(msg.contains("failed_precondition")
+                    || msg.contains("requires an index")
+                    || msg.contains("create_composite"))
+                {
+                    return Err(anyhow::Error::new(err).context("query active webhooks for host"));
+                }
+                tracing::warn!(
+                    host = %host,
+                    error = %err,
+                    "composite index on inbox_webhooks(webhook_host, disabled_at) missing; falling back to wide active scan"
+                );
+                self.db
+                    .fluent()
+                    .select()
+                    .from(INBOX_WEBHOOKS_COLLECTION)
+                    .filter(|q| q.field("webhook_host").eq(host))
+                    .limit(500)
+                    .obj::<WebhookDoc>()
+                    .query()
+                    .await
+                    .context("fallback query active webhooks for host")?
+            }
+        };
         Ok(docs
             .into_iter()
-            .filter(|d| d.wallet != exclude_wallet && d.verified && d.disabled_at.is_none())
+            .filter(|d| {
+                d.wallet != exclude_wallet && d.verified && d.active && d.disabled_at.is_none()
+            })
             .count())
     }
 
@@ -4142,6 +4244,11 @@ impl Inbox {
             } else {
                 existing.disabled_at.clone()
             },
+            active: if disable_now {
+                false
+            } else {
+                existing.active && existing.disabled_at.is_none()
+            },
             last_delivery_at: if delivered {
                 Some(FirestoreTimestamp(now))
             } else {
@@ -4157,7 +4264,12 @@ impl Inbox {
                 "pending_delivery_id",
             ]
         } else if disable_now {
-            &["consecutive_failures", "disabled_at", "pending_delivery_id"]
+            &[
+                "consecutive_failures",
+                "disabled_at",
+                "active",
+                "pending_delivery_id",
+            ]
         } else {
             &["consecutive_failures", "pending_delivery_id"]
         };

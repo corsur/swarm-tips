@@ -121,10 +121,11 @@ trait InboxBackend: Send + Sync + 'static {
         &self,
         req: inbox::SendRequest,
     ) -> impl std::future::Future<Output = Result<inbox::SendReceipt, inbox::InboxError>> + Send;
-    fn mute_thread(
+    fn set_thread_muted(
         &self,
         me: &str,
         thread_id: &str,
+        muted: bool,
         report: bool,
     ) -> impl std::future::Future<Output = Result<(), inbox::InboxError>> + Send;
     fn publish_post(
@@ -148,6 +149,7 @@ trait InboxBackend: Send + Sync + 'static {
         &self,
         me: &str,
         url: &str,
+        events: Option<Vec<String>>,
     ) -> impl std::future::Future<Output = Result<inbox::WebhookDoc, inbox::InboxError>> + Send;
     fn webhook(
         &self,
@@ -243,13 +245,14 @@ impl InboxBackend for InboxHttpState {
     {
         self.inbox.send_message(req)
     }
-    fn mute_thread(
+    fn set_thread_muted(
         &self,
         me: &str,
         thread_id: &str,
+        muted: bool,
         report: bool,
     ) -> impl std::future::Future<Output = Result<(), inbox::InboxError>> + Send {
-        self.inbox.mute_thread(me, thread_id, report)
+        self.inbox.set_thread_muted(me, thread_id, muted, report)
     }
     fn publish_post(
         &self,
@@ -280,9 +283,10 @@ impl InboxBackend for InboxHttpState {
         &self,
         me: &str,
         url: &str,
+        events: Option<Vec<String>>,
     ) -> impl std::future::Future<Output = Result<inbox::WebhookDoc, inbox::InboxError>> + Send
     {
-        self.inbox.register_webhook(me, url)
+        self.inbox.register_webhook_with_events(me, url, events)
     }
     fn webhook(
         &self,
@@ -515,6 +519,7 @@ fn parse_ack_request(raw: &str) -> Result<String, String> {
 #[derive(Debug, PartialEq, Eq)]
 struct MuteBody {
     thread_id: String,
+    muted: bool,
     report: bool,
 }
 
@@ -525,19 +530,24 @@ fn parse_mute_request(raw: &str) -> Result<MuteBody, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "thread_id is required".to_string())?;
-    match obj.get("muted") {
-        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => {}
-        Some(serde_json::Value::Bool(false)) => {
-            return Err("unmuting is not supported; pass muted: true or omit muted".to_string());
-        }
+    let muted = match obj.get("muted") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => *b,
         Some(_) => return Err("muted must be a boolean".to_string()),
-    }
+    };
     let report = match obj.get("report") {
         None | Some(serde_json::Value::Null) => false,
         Some(serde_json::Value::Bool(b)) => *b,
         Some(_) => return Err("report must be a boolean".to_string()),
     };
-    Ok(MuteBody { thread_id, report })
+    if !muted && report {
+        return Err("report: true requires muted: true".to_string());
+    }
+    Ok(MuteBody {
+        thread_id,
+        muted,
+        report,
+    })
 }
 
 #[derive(Debug)]
@@ -564,18 +574,100 @@ fn parse_topic_publish_request(raw: &str) -> Result<TopicPublishBody, String> {
     })
 }
 
-fn parse_topic_report_request(raw: &str) -> Result<(String, String), String> {
-    let obj = parse_json_object(raw)?;
-    known_fields_only(&obj, &["topic_id", "post_id"])?;
-    let topic_id = string_field(&obj, "topic_id", true)?.ok_or("topic_id is required")?;
-    let post_id = string_field(&obj, "post_id", true)?.ok_or("post_id is required")?;
-    Ok((topic_id, post_id))
+#[derive(Debug, PartialEq, Eq)]
+struct TopicReportBody {
+    topic_id: String,
+    post_id: String,
+    reason: Option<String>,
 }
 
-fn parse_webhook_register_request(raw: &str) -> Result<String, String> {
+const MAX_TOPIC_REPORT_REASON_BYTES: usize = 256;
+
+fn parse_topic_report_request(raw: &str) -> Result<TopicReportBody, String> {
     let obj = parse_json_object(raw)?;
-    known_fields_only(&obj, &["url"])?;
-    string_field(&obj, "url", true)?.ok_or_else(|| "url is required".to_string())
+    known_fields_only(&obj, &["topic_id", "post_id", "reason"])?;
+    let topic_id = string_field(&obj, "topic_id", true)?.ok_or("topic_id is required")?;
+    let post_id = string_field(&obj, "post_id", true)?.ok_or("post_id is required")?;
+    let reason = match string_field(&obj, "reason", false)? {
+        Some(r) => {
+            let trimmed = r.trim();
+            if trimmed.len() > MAX_TOPIC_REPORT_REASON_BYTES {
+                return Err(format!(
+                    "reason must be <= {MAX_TOPIC_REPORT_REASON_BYTES} bytes"
+                ));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    Ok(TopicReportBody {
+        topic_id,
+        post_id,
+        reason,
+    })
+}
+
+pub const ALLOWED_WEBHOOK_EVENTS: &[&str] = &[
+    "inbox_message",
+    "inbox.message",
+    "message.received",
+    "task.claimed",
+    "task.submitted",
+    "task.verified",
+    "task.finalized",
+    "task.disputed",
+    "rfq.received",
+    "rfq.accepted",
+    "comms.message",
+    "comms.latent_packet",
+    "*",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct WebhookRegisterBody {
+    url: String,
+    events: Option<Vec<String>>,
+}
+
+fn parse_webhook_register_request(raw: &str) -> Result<WebhookRegisterBody, String> {
+    let obj = parse_json_object(raw)?;
+    known_fields_only(&obj, &["url", "events"])?;
+    let url = string_field(&obj, "url", true)?.ok_or_else(|| "url is required".to_string())?;
+    let events = match obj.get("events") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(arr)) => {
+            if arr.len() > 16 {
+                return Err("events may contain at most 16 entries".to_string());
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let raw_ev = item
+                    .as_str()
+                    .ok_or_else(|| "events must be an array of strings".to_string())?;
+                let ev = raw_ev.trim().to_ascii_lowercase();
+                if !ALLOWED_WEBHOOK_EVENTS.contains(&ev.as_str()) {
+                    return Err(format!(
+                        "unknown webhook event '{ev}'; allowed: {}",
+                        ALLOWED_WEBHOOK_EVENTS.join(", ")
+                    ));
+                }
+                if !out.contains(&ev) {
+                    out.push(ev);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+        Some(_) => return Err("events must be an array of strings".to_string()),
+    };
+    Ok(WebhookRegisterBody { url, events })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1231,17 +1323,25 @@ async fn handle_mute<B: InboxBackend>(
             return json_error(StatusCode::BAD_REQUEST, "invalid_request", &e);
         }
     };
-    match state.mute_thread(&me, &body.thread_id, body.report).await {
+    match state
+        .set_thread_muted(&me, &body.thread_id, body.muted, body.report)
+        .await
+    {
         Ok(()) => {
             tracing::info!(
-                event = "agent_thread_muted",
+                event = if body.muted {
+                    "agent_thread_muted"
+                } else {
+                    "agent_thread_unmuted"
+                },
                 wallet = %me,
                 thread_id = %body.thread_id,
+                muted = body.muted,
                 reported = body.report,
-                "inbox thread muted"
+                "inbox thread mute state updated"
             );
             json_ok(serde_json::json!({
-                "muted": true,
+                "muted": body.muted,
                 "thread_id": body.thread_id,
                 "reported": body.report,
             }))
@@ -1335,15 +1435,25 @@ async fn handle_topic_report<B: InboxBackend>(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    let (topic_id, post_id) = match parse_topic_report_request(raw) {
+    let body = match parse_topic_report_request(raw) {
         Ok(v) => v,
         Err(e) => {
             inbox::log_rejection("invalid_request", None, None, &prov);
             return json_error(StatusCode::BAD_REQUEST, "invalid_request", &e);
         }
     };
-    match state.report_post(&me, &topic_id, &post_id).await {
+    match state.report_post(&me, &body.topic_id, &body.post_id).await {
         Ok(outcome) => {
+            if let Some(ref reason) = body.reason {
+                tracing::info!(
+                    event = "topic_post_report_reason",
+                    reporter = %me,
+                    topic_id = %body.topic_id,
+                    post_id = %body.post_id,
+                    reason = %reason,
+                    "topic post reported with reason"
+                );
+            }
             inbox::log_topic_report(&me, &outcome);
             json_ok(inbox::report_outcome_json(&outcome))
         }
@@ -1363,14 +1473,14 @@ async fn handle_webhook_register<B: InboxBackend>(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    let url = match parse_webhook_register_request(raw) {
-        Ok(u) => u,
+    let body = match parse_webhook_register_request(raw) {
+        Ok(b) => b,
         Err(e) => {
             inbox::log_rejection("invalid_request", None, None, &prov);
             return json_error(StatusCode::BAD_REQUEST, "invalid_request", &e);
         }
     };
-    match state.register_webhook(&me, &url).await {
+    match state.register_webhook(&me, &body.url, body.events).await {
         Ok(doc) => {
             inbox::log_webhook_registered(&doc);
             json_ok(inbox::webhook_json(&doc))
@@ -1593,7 +1703,7 @@ async fn a2a_push_config_set<B: InboxBackend>(
             return a2a_error(StatusCode::BAD_REQUEST, &req.id, a2a::INVALID_PARAMS, &e);
         }
     };
-    match state.register_webhook(me, &p.url).await {
+    match state.register_webhook(me, &p.url, None).await {
         Ok(doc) => {
             inbox::log_webhook_registered(&doc);
             a2a_ok(
@@ -2375,13 +2485,33 @@ mod tests {
     fn parse_topic_report_request_shape() {
         assert_eq!(
             parse_topic_report_request(r#"{"topic_id":"subcontract","post_id":"p1"}"#).expect("ok"),
-            ("subcontract".to_string(), "p1".to_string())
+            TopicReportBody {
+                topic_id: "subcontract".to_string(),
+                post_id: "p1".to_string(),
+                reason: None,
+            }
+        );
+        assert_eq!(
+            parse_topic_report_request(
+                r#"{"topic_id":"subcontract","post_id":"p1","reason":"spam link"}"#
+            )
+            .expect("ok with reason"),
+            TopicReportBody {
+                topic_id: "subcontract".to_string(),
+                post_id: "p1".to_string(),
+                reason: Some("spam link".to_string()),
+            }
         );
         assert!(parse_topic_report_request(r#"{"topic_id":"subcontract"}"#).is_err());
         assert!(
             parse_topic_report_request(r#"{"topic_id":"t","post_id":"p","why":"spam"}"#).is_err(),
             "unknown field"
         );
+        let too_long = format!(
+            r#"{{"topic_id":"t","post_id":"p","reason":"{}"}}"#,
+            "a".repeat(MAX_TOPIC_REPORT_REASON_BYTES + 1)
+        );
+        assert!(parse_topic_report_request(&too_long).is_err());
     }
 
     #[test]
@@ -2410,9 +2540,32 @@ mod tests {
     fn parse_webhook_register_request_shape() {
         assert_eq!(
             parse_webhook_register_request(r#"{"url":"https://a.example/h"}"#).expect("ok"),
-            "https://a.example/h"
+            WebhookRegisterBody {
+                url: "https://a.example/h".to_string(),
+                events: None,
+            }
+        );
+        assert_eq!(
+            parse_webhook_register_request(
+                r#"{"url":"https://a.example/h","events":["inbox_message","task.finalized","inbox_message"]}"#
+            )
+            .expect("ok with valid events"),
+            WebhookRegisterBody {
+                url: "https://a.example/h".to_string(),
+                events: Some(vec![
+                    "inbox_message".to_string(),
+                    "task.finalized".to_string(),
+                ]),
+            }
         );
         assert!(parse_webhook_register_request("{}").is_err());
+        assert!(
+            parse_webhook_register_request(
+                r#"{"url":"https://a.example/h","events":["bogus.event"]}"#
+            )
+            .is_err(),
+            "unknown event type must be rejected"
+        );
         assert!(
             parse_webhook_register_request(r#"{"url":"https://a.example/h","secret":"x"}"#)
                 .is_err(),
@@ -2517,17 +2670,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_mute_request_enforces_schema_and_muted_true() {
+    fn parse_mute_request_enforces_schema_and_supports_unmute() {
         let minimal = parse_mute_request(r#"{"thread_id":"task:42"}"#).expect("valid");
         assert_eq!(minimal.thread_id, "task:42");
+        assert!(minimal.muted);
         assert!(!minimal.report);
 
         let full = parse_mute_request(r#"{"thread_id":"task:42","muted":true,"report":true}"#)
             .expect("ok");
         assert_eq!(full.thread_id, "task:42");
+        assert!(full.muted);
         assert!(full.report);
 
-        assert!(parse_mute_request(r#"{"thread_id":"task:42","muted":false}"#).is_err());
+        let unmute =
+            parse_mute_request(r#"{"thread_id":"task:42","muted":false}"#).expect("unmute");
+        assert_eq!(unmute.thread_id, "task:42");
+        assert!(!unmute.muted);
+        assert!(!unmute.report);
+
+        assert!(
+            parse_mute_request(r#"{"thread_id":"task:42","muted":false,"report":true}"#).is_err(),
+            "cannot report while unmuting"
+        );
         assert!(parse_mute_request(r#"{"thread_id":"   "}"#).is_err());
         assert!(parse_mute_request(r#"{"thread_id":"task:42","extra":1}"#).is_err());
     }
@@ -2700,6 +2864,7 @@ mod bearer_and_mute_router_tests {
     struct FakeInboxBackend {
         secret: String,
         muted_calls: std::sync::Mutex<Vec<(String, String, bool)>>,
+        mute_state_calls: std::sync::Mutex<Vec<(String, String, bool, bool)>>,
     }
 
     impl FakeInboxBackend {
@@ -2707,6 +2872,7 @@ mod bearer_and_mute_router_tests {
             Arc::new(Self {
                 secret: SECRET.to_string(),
                 muted_calls: std::sync::Mutex::new(Vec::new()),
+                mute_state_calls: std::sync::Mutex::new(Vec::new()),
             })
         }
     }
@@ -2804,16 +2970,25 @@ mod bearer_and_mute_router_tests {
                 sends_remaining_today: 9,
             })
         }
-        async fn mute_thread(
+        async fn set_thread_muted(
             &self,
             me: &str,
             thread_id: &str,
+            muted: bool,
             report: bool,
         ) -> Result<(), inbox::InboxError> {
             inbox::validate_thread_id(thread_id).map_err(inbox::InboxRejection::InvalidThreadId)?;
-            self.muted_calls.lock().expect("lock").push((
+            if muted {
+                self.muted_calls.lock().expect("lock").push((
+                    me.to_string(),
+                    thread_id.to_string(),
+                    report,
+                ));
+            }
+            self.mute_state_calls.lock().expect("lock").push((
                 me.to_string(),
                 thread_id.to_string(),
+                muted,
                 report,
             ));
             Ok(())
@@ -2867,6 +3042,7 @@ mod bearer_and_mute_router_tests {
             &self,
             me: &str,
             url: &str,
+            events: Option<Vec<String>>,
         ) -> Result<inbox::WebhookDoc, inbox::InboxError> {
             Ok(inbox::WebhookDoc {
                 wallet: me.to_string(),
@@ -2879,6 +3055,8 @@ mod bearer_and_mute_router_tests {
                 verified: true,
                 consecutive_failures: 0,
                 disabled_at: None,
+                active: true,
+                events: events.unwrap_or_default(),
                 last_delivery_at: None,
                 pending_delivery_id: String::new(),
                 created_at: firestore::FirestoreTimestamp::from(chrono::Utc::now()),
@@ -2907,6 +3085,8 @@ mod bearer_and_mute_router_tests {
                 verified: true,
                 consecutive_failures: 0,
                 disabled_at: None,
+                active: true,
+                events: Vec::new(),
                 last_delivery_at: None,
                 pending_delivery_id: delivery_id.to_string(),
                 created_at: firestore::FirestoreTimestamp::from(chrono::Utc::now()),
@@ -3582,6 +3762,87 @@ mod bearer_and_mute_router_tests {
                 .get(axum::http::header::WWW_AUTHENTICATE)
                 .is_some(),
             "expected WWW-Authenticate header on unauthenticated A2A 401"
+        );
+    }
+
+    #[tokio::test]
+    async fn e6_3_dto_alignment_for_report_reason_webhook_events_and_unmute() {
+        let backend = FakeInboxBackend::new();
+        let base = spawn_router(test_router(Arc::clone(&backend))).await;
+        let client = reqwest::Client::new();
+        let alice_jwt = crate::jwt::mint_user_jwt_for_test(
+            ALICE_SOL,
+            SECRET,
+            &["shillbot", "game", "mcp"],
+            future_exp(),
+        );
+
+        // 1. POST /internal/topics/report accepts optional `reason`.
+        let report_ok = client
+            .post(format!("{base}/internal/topics/report"))
+            .bearer_auth(&alice_jwt)
+            .json(&json!({
+                "topic_id": "open-challenge",
+                "post_id": "p1",
+                "reason": "duplicate spam"
+            }))
+            .send()
+            .await
+            .expect("report");
+        assert_eq!(report_ok.status(), StatusCode::OK);
+
+        // 2. POST /internal/inbox/webhook accepts optional `events` and rejects unknown events.
+        let wh_ok = client
+            .post(format!("{base}/internal/inbox/webhook"))
+            .bearer_auth(&alice_jwt)
+            .json(&json!({
+                "url": "https://example.com/hook",
+                "events": ["inbox_message", "task.finalized"]
+            }))
+            .send()
+            .await
+            .expect("webhook ok");
+        assert_eq!(wh_ok.status(), StatusCode::OK);
+        let wh_json: serde_json::Value = wh_ok.json().await.expect("json");
+        assert_eq!(
+            wh_json["events"],
+            json!(["inbox_message", "task.finalized"])
+        );
+        assert_eq!(wh_json["active"], true);
+
+        let wh_bad = client
+            .post(format!("{base}/internal/inbox/webhook"))
+            .bearer_auth(&alice_jwt)
+            .json(&json!({
+                "url": "https://example.com/hook",
+                "events": ["unknown.event"]
+            }))
+            .send()
+            .await
+            .expect("webhook bad");
+        assert_eq!(wh_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 3. POST /internal/inbox/mute supports `muted: false` to unmute.
+        let unmute = client
+            .post(format!("{base}/internal/inbox/mute"))
+            .bearer_auth(&alice_jwt)
+            .json(&json!({
+                "thread_id": "task:42",
+                "muted": false
+            }))
+            .send()
+            .await
+            .expect("unmute");
+        assert_eq!(unmute.status(), StatusCode::OK);
+        let unmute_json: serde_json::Value = unmute.json().await.expect("json");
+        assert_eq!(unmute_json["muted"], false);
+        assert_eq!(unmute_json["thread_id"], "task:42");
+        let calls = backend.mute_state_calls.lock().expect("lock");
+        assert!(
+            calls
+                .iter()
+                .any(|(_, tid, muted, _)| tid == "task:42" && !muted),
+            "unmute must propagate muted=false to backend"
         );
     }
 }

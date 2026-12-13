@@ -220,3 +220,90 @@ it("P2-8: forwards optional token and isAi -> is_ai across EVM and cross-chain e
   expect(seen[7]?.auth).toBe("Bearer evm-jwt");
   expect(seen[8]?.auth).toBe("Bearer evm-jwt");
 });
+
+it("E1-6: enforces game-api wire contracts for buildCrossChainSolRefund, evmGameStatus, crossChainCommit/Sign/Reveal, and XOutcomeCertPayload", async () => {
+  const seen: Array<{ url: string; method?: string; body: unknown }> = [];
+  const api = new CoordinationGameApiClient({
+    baseUrl: "https://game.test",
+    fetch: async (input, init) => {
+      seen.push({
+        url: String(input),
+        method: init?.method,
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          status: "waiting",
+          both_committed: false,
+          both_revealed: false,
+          relayed: true,
+          r_matchup: null,
+          unsigned_tx: "AQID",
+          blockhash: "Bh",
+          action: "refund_xmatch",
+          operator_outcome_signature: "0xaa",
+          operator_match_live_signature: "0xbb",
+        }),
+        { status: 200 },
+      );
+    },
+  });
+
+  // 1. buildCrossChainSolRefund sends wallet + match_id + kind + is_mainnet
+  await api.buildCrossChainSolRefund({
+    wallet: "SolWallet111",
+    match_id: "0xdeadbeef",
+    kind: "timeout",
+    is_mainnet: true,
+  });
+  expect(seen[0]).toEqual({
+    url: "https://game.test/internal/xqueue/build-sol-refund",
+    method: "POST",
+    body: {
+      wallet: "SolWallet111",
+      match_id: "0xdeadbeef",
+      kind: "timeout",
+      is_mainnet: true,
+    },
+  });
+  await expect(
+    api.buildCrossChainSolRefund({ wallet: "SolWallet111", match_id: "   " }),
+  ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+
+  // 2. evmGameStatus ALWAYS emits ?wallet= (never ?handle=)
+  await api.evmGameStatus("0xAbCd");
+  await api.evmGameStatus({ wallet: "0xEf01", handle: "ignored-handle" });
+  expect(seen[1]?.url).toBe("https://game.test/internal/evmgame/status?wallet=0xAbCd");
+  expect(seen[2]?.url).toBe("https://game.test/internal/evmgame/status?wallet=0xEf01");
+  expect(seen[2]?.url).not.toContain("handle=");
+  await expect(api.evmGameStatus({ wallet: "   " })).rejects.toMatchObject({
+    code: "INVALID_ARGUMENT",
+  });
+
+  // 3. crossChainCommit / Sign / Reveal require non-empty handle (wallet optional)
+  await api.crossChainCommit({ handle: "h-only", commit: "0x11" });
+  await api.crossChainSign({ handle: "h-only", step: 1, signature: "0x22" });
+  await api.crossChainReveal({ handle: "h-only", preimage: "0x33" });
+  expect(seen[3]?.body).toEqual({ handle: "h-only", commit: "0x11" });
+  expect(seen[4]?.body).toEqual({ handle: "h-only", step: 1, signature: "0x22" });
+  expect(seen[5]?.body).toEqual({ handle: "h-only", preimage: "0x33" });
+  await expect(api.crossChainCommit({ handle: "", commit: "0x11" })).rejects.toMatchObject({
+    code: "INVALID_ARGUMENT",
+  });
+  await expect(api.crossChainSign({ handle: " ", step: 1, signature: "0x22" })).rejects.toMatchObject({
+    code: "INVALID_ARGUMENT",
+  });
+  await expect(api.crossChainReveal({ handle: "", preimage: "0x33" })).rejects.toMatchObject({
+    code: "INVALID_ARGUMENT",
+  });
+
+  // 4. XOutcomeCertPayload preserves operator_outcome_signature + operator_match_live_signature
+  const cert = await api.crossChainOutcomeCosign({
+    handle: "h-only",
+    live_signature: "0x11",
+    outcome_signature: "0x22",
+  });
+  expect(cert.operator_outcome_signature).toBe("0xaa");
+  expect(cert.operator_match_live_signature).toBe("0xbb");
+});
+

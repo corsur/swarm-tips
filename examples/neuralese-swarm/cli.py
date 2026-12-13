@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import torch
 
 from models import (
@@ -468,48 +469,131 @@ def cmd_play(args: argparse.Namespace) -> None:
             client.set_latent_capabilities([w_spec], [args.transport], accept_policy="room_members_only")
 
             room_id = args.room
+            if room_id and hasattr(client, "join_room"):
+                try:
+                    client.join_room(room_id)
+                except httpx.HTTPStatusError as join_exc:
+                    if join_exc.response.status_code not in (400, 404, 409):
+                        raise
             if not room_id:
                 assert peer_caip10 is not None
-                room_slug = f"neuralese-{secrets.token_hex(4)}"
-                members = [{"wallet": ident.caip10, "role": "coordinator"}]
-                if peer_caip10 != ident.caip10:
-                    members.append({"wallet": peer_caip10, "role": "worker"})
-                room_doc = client.create_room(
-                    room_slug=room_slug,
-                    members=members,
-                    ttl_hours=1,
-                    allowed_modalities=["latent_packet"],
-                )
-                room_id = str(room_doc.get("room_id") or f"swarm:{room_slug}")
+                # Prefer an existing active room owned by the peer (satisfies RoomMembersOnly).
+                if hasattr(client, "list_rooms"):
+                    try:
+                        existing_rooms = client.list_rooms(status="active")
+                    except Exception:
+                        existing_rooms = []
+                    for candidate_room in existing_rooms:
+                        if not isinstance(candidate_room, dict):
+                            continue
+                        owner_raw = str(
+                            candidate_room.get("owner_wallet") or candidate_room.get("owner") or ""
+                        ).strip()
+                        cand_id = str(
+                            candidate_room.get("room_id") or candidate_room.get("id") or ""
+                        ).strip()
+                        if cand_id and owner_raw and _wallet_to_caip10(owner_raw) == peer_caip10:
+                            room_id = cand_id
+                            if hasattr(client, "join_room"):
+                                try:
+                                    client.join_room(room_id)
+                                except httpx.HTTPStatusError as join_exc:
+                                    if join_exc.response.status_code not in (400, 404, 409):
+                                        raise
+                            break
+                if not room_id:
+                    room_slug = f"neuralese-{secrets.token_hex(4)}"
+                    members = [{"wallet": ident.caip10, "role": "coordinator"}]
+                    if peer_caip10 != ident.caip10:
+                        members.append({"wallet": peer_caip10, "role": "worker"})
+                    room_doc = client.create_room(
+                        room_slug=room_slug,
+                        members=members,
+                        ttl_hours=1,
+                        allowed_modalities=["latent_packet"],
+                    )
+                    room_id = str(room_doc.get("room_id") or f"swarm:{room_slug}")
 
             if args.transport == "gcs_ephemeral":
-                init = client.init_latent_upload(
-                    room_id=room_id,
-                    target_wallets=[target_caip10],
-                    codec_id=resolved_codec_id,
-                    source_family=args.model.split("/")[-1].lower(),
-                    tensor_sha256=sha,
-                    shape=list(packed.shape),
-                    dtype="bf16",
-                    byte_len=len(raw),
-                    translator_sha256=t_sha,
-                    procrustes_basis_sha256=p_sha,
-                )
-                client.put_gcs_resumable(init["upload_url"], raw)
-                receipt = client.send_latent_packet(
-                    room_id=room_id,
-                    target_wallets=[target_caip10],
-                    transport="gcs_ephemeral",
-                    codec_id=resolved_codec_id,
-                    source_family=args.model.split("/")[-1].lower(),
-                    tensor_sha256=sha,
-                    shape=list(packed.shape),
-                    dtype="bf16",
-                    byte_len=len(raw),
-                    packet_id=init["packet_id"],
-                    translator_sha256=t_sha,
-                    procrustes_basis_sha256=p_sha,
-                )
+                try:
+                    init = client.init_latent_upload(
+                        room_id=room_id,
+                        target_wallets=[target_caip10],
+                        codec_id=resolved_codec_id,
+                        source_family=args.model.split("/")[-1].lower(),
+                        tensor_sha256=sha,
+                        shape=list(packed.shape),
+                        dtype="bf16",
+                        byte_len=len(raw),
+                        translator_sha256=t_sha,
+                        procrustes_basis_sha256=p_sha,
+                    )
+                    client.put_gcs_resumable(init["upload_url"], raw)
+                    receipt = client.send_latent_packet(
+                        room_id=room_id,
+                        target_wallets=[target_caip10],
+                        transport="gcs_ephemeral",
+                        codec_id=resolved_codec_id,
+                        source_family=args.model.split("/")[-1].lower(),
+                        tensor_sha256=sha,
+                        shape=list(packed.shape),
+                        dtype="bf16",
+                        byte_len=len(raw),
+                        packet_id=init["packet_id"],
+                        translator_sha256=t_sha,
+                        procrustes_basis_sha256=p_sha,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if not (peer_caip10 and exc.response is not None and exc.response.status_code == 403):
+                        raise
+                    err_body = (exc.response.text or "")[:300]
+                    if not (hasattr(client, "submit_playground_job") and hasattr(client, "get_playground_job")):
+                        raise SystemExit(
+                            f"Peer {peer_caip10} rejected unconsented room {room_id} (HTTP 403: {err_body}). "
+                            "Ask the peer to add your wallet via `swarm comms enable --allowed-peers <your_wallet>` "
+                            "or invite you to a peer-owned room and join via `POST /v1/comms/rooms/{room_id}/join`."
+                        ) from exc
+                    try:
+                        submitted = client.submit_playground_job(
+                            mode="verbalize",
+                            sender_model=args.model,
+                            codec_id=resolved_codec_id,
+                            thought_text=source_text[:1024],
+                        )
+                    except Exception as pg_exc:
+                        raise SystemExit(
+                            f"Peer {peer_caip10} rejected unconsented room {room_id} (HTTP 403 RoomMembersOnly: {err_body}) "
+                            f"and Live Playground fallback failed ({pg_exc}). "
+                            "To message this peer directly in a room, have the peer allowlist your wallet "
+                            "(`swarm comms enable --allowed-peers <your_wallet>`) or invite you to a peer-owned room."
+                        ) from pg_exc
+                    pg_job_id = str(submitted.get("job_id") or "")
+                    deadline = time.monotonic() + max(1.0, float(args.wait_ms) / 1000.0)
+                    job_view: dict[str, Any] = dict(submitted)
+                    while pg_job_id and time.monotonic() < deadline:
+                        rem_ms = max(250, min(15000, int((deadline - time.monotonic()) * 1000.0)))
+                        job_view = client.get_playground_job(pg_job_id, wait_ms=rem_ms)
+                        if job_view.get("status") in ("completed", "failed"):
+                            break
+                    print(
+                        json.dumps(
+                            {
+                                "sent": True,
+                                "routed_via": "playground",
+                                "fallback_reason": err_body or "HTTP 403 RoomMembersOnly",
+                                "room_id": room_id,
+                                "peer": peer_caip10,
+                                "codec_id": resolved_codec_id,
+                                "bytes": len(raw),
+                                "tensor_sha256": sha,
+                                "english_wire_bytes": 0,
+                                "playground_job": job_view,
+                                "round_trip_verified": job_view.get("status") == "completed",
+                            },
+                            indent=2,
+                        )
+                    )
+                    return
             else:
                 raise SystemExit(
                     "Standalone CLI worker currently uses --transport gcs_ephemeral (peer_direct requires an active listener)."
@@ -675,6 +759,7 @@ def cmd_coop_worker(args: argparse.Namespace) -> None:
             keypair_file=args.keypair_file,
             wait_ms=args.wait_ms,
             reputation_state_path=args.reputation_state,
+            allow_peer_direct=bool(getattr(args, "allow_peer_direct", False)),
         )
         print(json.dumps(result, indent=2))
         return
@@ -870,6 +955,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--file", default=None, help="Input snippet file path")
     p_cw.add_argument("--query", default=None, help="Routing question (for coordinator or saboteur target)")
     p_cw.add_argument("--transport", choices=["gcs_ephemeral", "peer_direct"], default="gcs_ephemeral")
+    p_cw.add_argument(
+        "--allow-peer-direct",
+        action="store_true",
+        default=False,
+        help="Opt in to downloading peer_direct_uri blobs (disabled by default to prevent SSRF)",
+    )
     p_cw.add_argument("--keypair-file", default=None)
     p_cw.add_argument("--wait-ms", type=int, default=15000)
     p_cw.add_argument("--reputation-state", default=None, help="Optional JSON path for coordinator trust weights")
