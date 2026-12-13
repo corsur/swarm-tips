@@ -1603,10 +1603,11 @@ async fn a2a_push_config_set<B: InboxBackend>(
     }
 }
 
-/// `POST /a2a` — parse the JSON-RPC envelope (malformed → 400), authenticate
-/// through the SAME session guard the twins use (unknown/unverified → the same
-/// 401), then dispatch. Every A2A method is session-gated: send writes, get
-/// reads a private mailbox, pushConfig registers a webhook.
+/// `POST /a2a` — parse the JSON-RPC envelope (malformed → 400), serve
+/// unauthenticated read-only discovery methods (`agent/card`, `agent/getCard`,
+/// `rpc.discover`) so A2A directory crawlers/agents can introspect the endpoint,
+/// and authenticate all mailbox/webhook methods through the SAME session guard
+/// the twins use (unknown/unverified → 401 with `WWW-Authenticate`).
 async fn handle_a2a<B: InboxBackend>(
     state: &B,
     headers: &axum::http::HeaderMap,
@@ -1633,11 +1634,27 @@ async fn handle_a2a<B: InboxBackend>(
             );
         }
     };
+    if matches!(
+        req.method.as_str(),
+        "agent/card" | "agent/getCard" | "rpc.discover"
+    ) {
+        return a2a_ok(&req.id, crate::openapi::agent_card_json());
+    }
     let me = match preverified_me {
         Some(m) => m,
         None => match require_verified_mailbox(state, headers).await {
             Ok(m) => m,
-            Err(resp) => return resp,
+            Err(mut resp) => {
+                if resp.status() == StatusCode::UNAUTHORIZED {
+                    resp.headers_mut().insert(
+                        axum::http::header::WWW_AUTHENTICATE,
+                        axum::http::HeaderValue::from_static(
+                            "Bearer realm=\"swarm-tips\", error=\"missing_session\"",
+                        ),
+                    );
+                }
+                return resp;
+            }
         },
     };
     match req.method.as_str() {
@@ -1956,7 +1973,23 @@ pub fn delivery_result_handler(state: Arc<InboxHttpState>) -> axum::routing::Met
 }
 
 fn a2a_handler_with<B: InboxBackend>(state: Arc<B>) -> axum::routing::MethodRouter {
-    axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+    axum::routing::get(|| async {
+        let mut resp = (
+            StatusCode::OK,
+            axum::Json(crate::openapi::agent_card_json()),
+        )
+            .into_response();
+        for (name, value) in INBOX_CORS_HEADERS {
+            if let (Ok(k), Ok(v)) = (
+                axum::http::header::HeaderName::from_bytes(name.as_bytes()),
+                axum::http::header::HeaderValue::from_str(value),
+            ) {
+                resp.headers_mut().insert(k, v);
+            }
+        }
+        resp
+    })
+    .post(move |headers: axum::http::HeaderMap, body: String| {
         let state = state.clone();
         async move { handle_a2a(state.as_ref(), &headers, &body).await }
     })
@@ -1966,7 +1999,8 @@ fn a2a_handler_with<B: InboxBackend>(state: Arc<B>) -> axum::routing::MethodRout
     ))
 }
 
-/// `POST /a2a` — the Google-A2A JSON-RPC facade over the inbox (see handle_a2a).
+/// `GET|POST /a2a` — GET returns the A2A Agent Card for crawlers/discovery;
+/// POST is the Google-A2A JSON-RPC facade over the inbox (see handle_a2a).
 pub fn a2a_handler(state: Arc<InboxHttpState>) -> axum::routing::MethodRouter {
     a2a_handler_with(state)
 }
@@ -3492,5 +3526,60 @@ mod bearer_and_mute_router_tests {
         assert_eq!(del_json["delivered"], true);
         assert_eq!(del_json["inlined_proof"], false);
         assert!(del_json["bytes"].as_u64().unwrap() <= inbox::limits::MAX_BODY_BYTES as u64);
+    }
+
+    #[tokio::test]
+    async fn a2a_crawler_discovery_get_and_card_rpc_succeed_while_mailbox_methods_require_auth() {
+        use serde_json::json;
+
+        let backend = FakeInboxBackend::new();
+        let base = spawn_router(test_router(Arc::clone(&backend))).await;
+        let client = reqwest::Client::new();
+
+        // 1. GET /a2a returns 200 OK with the A2A Agent Card JSON (no 405).
+        let get_resp = client
+            .get(format!("{base}/a2a"))
+            .send()
+            .await
+            .expect("get /a2a");
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let card: serde_json::Value = get_resp.json().await.expect("card json");
+        assert!(card["name"].is_string(), "{card}");
+        assert!(card["skills"].is_array(), "{card}");
+
+        // 2. Unauthenticated POST /a2a discovery RPCs return 200 OK JSON-RPC result.
+        for method in ["agent/card", "agent/getCard", "rpc.discover"] {
+            let rpc_resp = client
+                .post(format!("{base}/a2a"))
+                .json(&json!({ "jsonrpc": "2.0", "id": method, "method": method }))
+                .send()
+                .await
+                .expect("post discovery");
+            assert_eq!(rpc_resp.status(), StatusCode::OK, "method={method}");
+            let body: serde_json::Value = rpc_resp.json().await.expect("json");
+            assert_eq!(body["id"], method);
+            assert!(body["result"]["skills"].is_array(), "{body}");
+        }
+
+        // 3. Unauthenticated mailbox methods still return 401 with WWW-Authenticate.
+        let send_resp = client
+            .post(format!("{base}/a2a"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": "unauth-1",
+                "method": "message/send",
+                "params": { "message": { "role": "user", "parts": [{ "kind": "text", "text": "hi" }] } }
+            }))
+            .send()
+            .await
+            .expect("unauth send");
+        assert_eq!(send_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            send_resp
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .is_some(),
+            "expected WWW-Authenticate header on unauthenticated A2A 401"
+        );
     }
 }

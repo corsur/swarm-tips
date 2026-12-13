@@ -451,9 +451,87 @@ async fn shutdown_signal() {
     }
 }
 
+/// Maps `tracing_subscriber::fmt().json()` lines into GCP Cloud Logging's
+/// native top-level `severity` field (`TRACE`/`DEBUG` -> `DEBUG`, `INFO` ->
+/// `INFO`, `WARN` -> `WARNING`, `ERROR` -> `ERROR`) and injects `service`
+/// while preserving `level` and `fields.*` verbatim so all log-based metrics
+/// (`jsonPayload.fields.event`) stay 100% backwards-compatible.
+#[derive(Clone, Copy)]
+struct GcpSeverityMakeWriter {
+    service: &'static str,
+}
+
+struct GcpSeverityWriter {
+    service: &'static str,
+    buf: Vec<u8>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for GcpSeverityMakeWriter {
+    type Writer = GcpSeverityWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        GcpSeverityWriter {
+            service: self.service,
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
+impl std::io::Write for GcpSeverityWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for GcpSeverityWriter {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if self.buf.is_empty() {
+            return;
+        }
+        let mut stdout = std::io::stdout().lock();
+        if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&self.buf) {
+            if let Some(obj) = value.as_object_mut() {
+                if !obj.contains_key("severity") {
+                    let severity = match obj.get("level").and_then(|v| v.as_str()) {
+                        Some("ERROR") => "ERROR",
+                        Some("WARN") => "WARNING",
+                        Some("DEBUG" | "TRACE") => "DEBUG",
+                        _ => "INFO",
+                    };
+                    obj.insert(
+                        "severity".to_string(),
+                        serde_json::Value::String(severity.to_string()),
+                    );
+                }
+                if !obj.contains_key("service") {
+                    obj.insert(
+                        "service".to_string(),
+                        serde_json::Value::String(self.service.to_string()),
+                    );
+                }
+            }
+            if let Ok(serialized) = serde_json::to_vec(&value) {
+                let _ = stdout.write_all(&serialized);
+                let _ = stdout.write_all(b"\n");
+                return;
+            }
+        }
+        let _ = stdout.write_all(&self.buf);
+    }
+}
+
 fn init_tracing() {
     tracing_subscriber::fmt()
         .json()
+        .with_writer(GcpSeverityMakeWriter {
+            service: "mcp-server",
+        })
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
