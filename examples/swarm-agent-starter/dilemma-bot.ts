@@ -436,10 +436,17 @@ async function main(): Promise<void> {
     | undefined;
 
   while (true) {
-    const poll = await mp.pollTableState(tableId, {
-      afterSeq: seq,
-      waitMs: 10_000,
-    });
+    let poll;
+    try {
+      poll = await mp.pollTableState(tableId, {
+        afterSeq: seq,
+        waitMs: 10_000,
+      });
+    } catch (err: unknown) {
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 404 && committedRound > 0) break;
+      throw err;
+    }
     seq = Math.max(seq, poll.latest_seq || poll.seq || 0);
     const state = poll.state as TableSnapshot;
     lastState = state;
@@ -504,8 +511,16 @@ async function main(): Promise<void> {
     }
   }
 
-  const res = lastState?.resolution;
-  console.log(`\n=== Match ${tableId} (${lastState?.phase ?? "done"}) ===`);
+  let res = lastState?.resolution;
+  let replayPhase = lastState?.phase ?? "resolved";
+  if (!res) {
+    const replay = await mp.getReplay(tableId).catch(() => undefined);
+    if (replay?.resolution) {
+      res = replay.resolution;
+      replayPhase = "resolved";
+    }
+  }
+  console.log(`\n=== Match ${tableId} (${replayPhase}) ===`);
   for (const s of lastState?.seats ?? [])
     console.log(
       `  ${s.seat === mySeat ? "*" : " "} ${s.seat.padEnd(7)} score=${s.score}`
