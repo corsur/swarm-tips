@@ -1,5 +1,6 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { SwarmClientError } from "../errors.js";
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import type { FetchLike } from "../http.js";
 import { shillbotProtocol } from "./decoders/shillbot.js";
 import { anchorDiscriminator, bytesEqual } from "./discriminator.js";
@@ -11,7 +12,7 @@ import type {
   Verdict,
 } from "./types.js";
 
-export const DEFAULT_SCORE_MAX = 1_000_000n;
+export const DEFAULT_SCORE_MAX = BigInt(PLATFORM_CONSTANTS.protocol.max_score);
 
 /** Default maximum VOW attestation HTTP response size (`2 MiB`). */
 export const DEFAULT_MAX_VOW_BYTES = 2 * 1024 * 1024;

@@ -1,6 +1,7 @@
 import { Buffer } from "buffer";
 import bs58 from "bs58";
 import { SwarmClientError } from "../errors.js";
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import { HttpClient, type FetchLike } from "../http.js";
 import type { SwarmSigner } from "../signer/types.js";
 
@@ -89,7 +90,7 @@ export class WalletTokenManager {
       this.customGetToken = options.token;
     }
     this.http = new HttpClient({
-      baseUrl: options.gameUrl ?? "https://api.coordination.game",
+      baseUrl: options.gameUrl ?? PLATFORM_CONSTANTS.hosts.game_api,
       fetch: options.fetch,
     });
     this.now = options.now ?? (() => Date.now());

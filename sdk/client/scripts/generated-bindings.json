@@ -6,6 +6,7 @@
   "src/version.ts": "74e5ff544dc8e6a5ad85e663cef9d08d0887c7d28695936a9c4999708022b6fd",
   "src/generated/openapi.ts": "1bd7963a2c85dbd30a4f26adbe73e2bca9ff00f72f824a5f5bedb8cfcb5012f4",
   "src/generated/lean-policies.ts": "73f662a1b86fc19e91054475bd95c3fd09b9711ab9745238edefcd27b4943a54",
-  "src/generated/platform-constants.ts": "894cb1183604e96324bd192b6ebbda743a4ce21deed85e5b4f4207f159c86d35",
+  "src/generated/platform-constants.ts": "fd05f4bb61965e13c714a5111bf0202581439e3278b36f4d21dc0bdf79098261",
+  "src/generated/swarm-comms-contract.ts": "10b889cab92c009191e7e6038add137bf0e8a1176c8eb8991190b223e4fbd1d8",
   "src/coordination-game/evm/abi.ts": "090ef317c3e0e7bcba3e377dab6dc73a74607a837a1282dcce887b4a5cccb27f"
 }

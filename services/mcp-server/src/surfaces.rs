@@ -17,18 +17,24 @@ impl Surface {
             .next()
             .unwrap_or(forwarded)
             .to_ascii_lowercase();
-        match host.as_str() {
-            "mcp.shillbot.org" => Self::Shillbot,
-            "mcp.coordination.game" => Self::Game,
-            _ => Self::Swarm,
+        if host == Self::Shillbot.host() {
+            Self::Shillbot
+        } else if host == Self::Game.host() {
+            Self::Game
+        } else {
+            Self::Swarm
         }
     }
 
-    pub const fn host(self) -> &'static str {
+    pub fn host(self) -> &'static str {
         match self {
-            Self::Swarm => "mcp.swarm.tips",
+            Self::Swarm => chain_registry::platform_constants::HOST_MCP_SWARM
+                .strip_prefix("https://")
+                .unwrap_or(chain_registry::platform_constants::HOST_MCP_SWARM),
             Self::Shillbot => "mcp.shillbot.org",
-            Self::Game => "mcp.coordination.game",
+            Self::Game => chain_registry::platform_constants::HOST_MCP_GAME
+                .strip_prefix("https://")
+                .unwrap_or(chain_registry::platform_constants::HOST_MCP_GAME),
         }
     }
 
@@ -124,5 +130,25 @@ mod tests {
             assert!(surface.description().contains("mcp.swarm.tips"));
             assert!(surface.description().contains("exact name"));
         }
+    }
+
+    #[test]
+    fn hosts_and_mcp_urls_match_platform_constants() {
+        assert_eq!(
+            format!("https://{}", Surface::Swarm.host()),
+            chain_registry::platform_constants::HOST_MCP_SWARM
+        );
+        assert_eq!(
+            format!("https://{}", Surface::Game.host()),
+            chain_registry::platform_constants::HOST_MCP_GAME
+        );
+        assert_eq!(
+            Surface::Swarm.mcp_url(),
+            format!("{}/mcp", chain_registry::platform_constants::HOST_MCP_SWARM)
+        );
+        assert_eq!(
+            Surface::Game.mcp_url(),
+            format!("{}/mcp", chain_registry::platform_constants::HOST_MCP_GAME)
+        );
     }
 }

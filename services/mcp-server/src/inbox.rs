@@ -61,7 +61,7 @@ pub use selective::{AckMessageIdsArgs, ListMessagesArgs, OpenMessagesArgs};
 pub mod limits {
     /// Max message body size in BYTES (checked in-handler — axum's
     /// DefaultBodyLimit does not cover the /mcp transport).
-    pub const MAX_BODY_BYTES: usize = 4096;
+    pub const MAX_BODY_BYTES: usize = chain_registry::platform_constants::MAX_BODY_BYTES;
     /// Sends/day by sender tier (decision.md §3.2.3: quotas weighted by
     /// stake-verified status; unverified ≈ read-only + trickle — and this
     /// build tightens "read-only" to "nothing", see `require_verified_wallet`).
@@ -81,7 +81,7 @@ pub mod limits {
     /// Full (non-fast-path) reads per wallet per day — cost telemetry backstop.
     pub const READS_PER_DAY: u32 = 5000;
     pub const PAGE_DEFAULT: u32 = 20;
-    pub const PAGE_MAX: u32 = 50;
+    pub const PAGE_MAX: u32 = chain_registry::platform_constants::PAGE_MAX as u32;
     /// Max messages per thread (griefing bound).
     pub const THREAD_MESSAGE_CAP: i64 = 500;
     pub const QUOTA_TTL_DAYS: i64 = 3;

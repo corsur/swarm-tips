@@ -171,6 +171,7 @@ export interface ReportReceipt {
   already_reported: boolean;
 }
 
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import { VALID_TOPICS, isValidTopicId, type TopicId } from "./types.js";
 export { VALID_TOPICS, isValidTopicId, type TopicId };
 
@@ -259,10 +260,10 @@ export interface InboxClientOpts {
   onUnauthorized?: () => Promise<void> | void;
 }
 
-const DEFAULT_BASE_URL = "https://mcp.swarm.tips";
+const DEFAULT_BASE_URL = PLATFORM_CONSTANTS.hosts.mcp_swarm;
 const SESSION_PATH = "/internal/inbox/session";
-const MAX_PAGE_LIMIT = 50;
-const MAX_BODY_BYTES = 4096;
+const MAX_PAGE_LIMIT = PLATFORM_CONSTANTS.protocol.page_max;
+const MAX_BODY_BYTES = PLATFORM_CONSTANTS.protocol.max_body_bytes;
 
 function sessionCacheKey(wallet: string): string {
   return `swarm-inbox-session:${wallet}`;
@@ -400,7 +401,7 @@ export class InboxClient {
   /** Metadata first; listing never acknowledges. Old bulk status is independent. */
   async listMessages(opts: InboxListOptions = {}): Promise<InboxListPage> {
     if (opts.includeSent && opts.status !== "all") throw new InboxApiError(0, "includeSent requires status=all");
-    if (opts.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > 50)) throw new InboxApiError(0, "limit must be in 1..50");
+    if (opts.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > MAX_PAGE_LIMIT)) throw new InboxApiError(0, `limit must be in 1..${MAX_PAGE_LIMIT}`);
     if (opts.minTrust !== undefined && (!Number.isFinite(opts.minTrust) || opts.minTrust < 0 || opts.minTrust > 1)) throw new InboxApiError(0, "minTrust must be in [0,1]");
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries({cursor:opts.cursor, limit:opts.limit, thread_id:opts.threadId, min_trust:opts.minTrust, status:opts.status, include_sent:opts.includeSent, preview:opts.preview})) {
@@ -769,6 +770,6 @@ export class InboxClient {
 }
 
 function validateSelectedIds(ids: string[]): void {
-  if (ids.length < 1 || ids.length > 50) throw new InboxApiError(0, "select 1..50 message IDs");
+  if (ids.length < 1 || ids.length > MAX_PAGE_LIMIT) throw new InboxApiError(0, `select 1..${MAX_PAGE_LIMIT} message IDs`);
   if (ids.some(id => !/^\d{20}_[0-9a-fA-F]{8}$/.test(id))) throw new InboxApiError(0, "msg_id must be a server-issued message ID");
 }

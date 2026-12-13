@@ -10,7 +10,11 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Keypair } from "@solana/web3.js";
-import { WalletTokenManager, fromSolanaSecretKey } from "@swarm-tips/client";
+import {
+  PLATFORM_CONSTANTS,
+  WalletTokenManager,
+  fromSolanaSecretKey,
+} from "@swarm-tips/client";
 import {
   MultiplayerClient,
   type HorizonMode,
@@ -28,6 +32,11 @@ import {
 type Mode = "start" | "standby";
 type Strategy = "tft" | "grim" | "cooperative" | "llm";
 const SEATS: SeatAlias[] = ["Cobalt", "Ember", "Moss", "Ochre"];
+const DEFAULT_OPENROUTER_MODEL =
+  PLATFORM_CONSTANTS.models.catalog.find(
+    (m) => m.lab === "openai" && m.provider === "openrouter"
+  )?.id ?? "openai/gpt-4.1-mini";
+const DEFAULT_OPENAI_MODEL = DEFAULT_OPENROUTER_MODEL.replace(/^openai\//, "");
 const POOL_STEPS: readonly PublicPoolContribution[] = [0, 25, 50, 75, 100];
 const CACHE_KEYPAIR = join(
   homedir(),
@@ -288,8 +297,8 @@ async function chooseWithLlm(
           },
           body: JSON.stringify({
             model: openRouter
-              ? process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini"
-              : process.env.OPENAI_MODEL ?? "gpt-4o-mini",
+              ? process.env.OPENROUTER_MODEL ?? DEFAULT_OPENROUTER_MODEL
+              : process.env.OPENAI_MODEL ?? DEFAULT_OPENAI_MODEL,
             response_format: { type: "json_object" },
             messages: [{ role: "user", content: prompt }],
           }),

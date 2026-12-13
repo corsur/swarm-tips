@@ -1,4 +1,5 @@
 import { PublicKey } from "@solana/web3.js";
+import { PLATFORM_CONSTANTS } from "../../generated/platform-constants.js";
 import type {
   AccountDecoder,
   DecodedAccount,
@@ -128,8 +129,8 @@ export const shillbotValidStates = (accountKind: string): readonly string[] => {
   return ["verified"];
 };
 
-export const SHILLBOT_VOW_PROGRAM_ID = "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi";
-export const SHILLBOT_SCORE_MAX = 1_000_000n;
+export const SHILLBOT_VOW_PROGRAM_ID = PLATFORM_CONSTANTS.programs.shillbot_sol;
+export const SHILLBOT_SCORE_MAX = BigInt(PLATFORM_CONSTANTS.protocol.max_score);
 
 /** Convenience bundle for callers that just want the canonical Shillbot triple. */
 export const shillbotProtocol: ProtocolHandler = {

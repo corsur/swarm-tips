@@ -1,11 +1,16 @@
 import { PublicKey } from "@solana/web3.js";
 import { COORDINATION_GAME_PROGRAM_ID } from "../contracts/index.js";
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 
 const encoder = new TextEncoder();
 
-export const COORDINATION_GAME_TOURNAMENT_ID = 1n;
+export const COORDINATION_GAME_TOURNAMENT_ID = BigInt(
+  PLATFORM_CONSTANTS.protocol.active_tournament_mainnet,
+);
 export const GUESS_UNREVEALED = 255;
-export const REVEAL_TIMEOUT_SLOTS = 14_400n;
+export const REVEAL_TIMEOUT_SLOTS = BigInt(
+  PLATFORM_CONSTANTS.protocol.reveal_timeout_slots,
+);
 
 export function toGuessBit(value: number): 0 | 1 {
   if (value === 0 || value === 1) return value;

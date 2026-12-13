@@ -1,5 +1,5 @@
 {
-  "$comment": "Canonical pinned toolchain versions and default Neuralese codec across CI, Dockerfiles, and SDKs. Validated by `cargo xtask sync-unity --check`.",
+  "$comment": "Canonical pinned toolchain versions and default Neuralese codec across CI, Dockerfiles, and SDKs. Validated by `cargo xtask check-constants`.",
   "version": 1,
   "rust": "1.91.0",
   "node": "22",

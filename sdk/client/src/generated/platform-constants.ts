@@ -181,11 +181,49 @@ export const PLATFORM_CONSTANTS = {
       onchain_action: "0.005–1.00 SOL",
     },
   },
+  protocol: {
+    active_tournament_mainnet: 3,
+    active_tournament_devnet: 1003,
+    max_score: 1000000,
+    protocol_fee_bps: 1000,
+    bps_denom: 10000,
+    quality_threshold: 200000,
+    treasury_split_bps: [2000, 8000],
+    min_campaign_escrow_lamports: 5000000,
+    min_referral_evm_wei: "1000000000000000",
+    proven_fast_min_earned_lamports: 20000000,
+    xchain_skew_margin_secs: 900,
+    xchain_claim_window_secs: 3600,
+    reveal_timeout_slots: 14400,
+    default_verification_timeout_secs: 1209600,
+    disproof_embargo_default_hours: 336,
+    disproof_embargo_max_hours: 720,
+    sealed_deliverable_default_embargo_hours: 72,
+    eigentrust_score_floor: 1e-12,
+    playground_max_result_bytes: 32768,
+    long_poll_max_wait_ms: 15000,
+    ws_ticket_ttl_secs: 30,
+    max_body_bytes: 4096,
+    page_max: 50,
+    shorts_price_usd_cents: 500,
+    shorts_price_usdc_micro: 5000000,
+    shorts_daily_cap: 50,
+    website_gated_v2: {
+      domain_authority_gate: 600,
+      seo_weight_pct: 55,
+      placement_weight_pct: 45,
+      wayback_min_days: 180,
+      established_score: 600,
+      curated_score: 1000,
+      unestablished_score: 250,
+    },
+  },
 } as const;
 
 export type PlatformConstants = typeof PLATFORM_CONSTANTS;
 export type PlatformModelCatalogEntry =
   (typeof PLATFORM_CONSTANTS.models.catalog)[number];
+export type PlatformProtocolConstants = typeof PLATFORM_CONSTANTS.protocol;
 
 export const DEFAULT_GROK_MODEL = PLATFORM_CONSTANTS.models.default_grok;
 export const TREASURY_WALLET_SOL = PLATFORM_CONSTANTS.org_wallets.treasury_sol;

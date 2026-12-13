@@ -34,8 +34,11 @@ import {
 import { readFileSync } from "fs";
 import { homedir } from "os";
 
+const PLATFORM_CONSTANTS = JSON.parse(
+  readFileSync(`${__dirname}/../policies/platform-constants.json`, "utf8")
+) as { programs: { coordination_game_sol: string } };
 const PROGRAM_ID = new PublicKey(
-  "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P"
+  PLATFORM_CONSTANTS.programs.coordination_game_sol
 );
 const LEGACY_SPACE = 107;
 const CURRENT_SPACE = 115;
@@ -54,13 +57,26 @@ function registryStake(cluster: string): bigint {
     `${__dirname}/../crates/chain-registry/src/lib.rs`,
     "utf8"
   );
+  const constMap = new Map<string, bigint>();
+  for (const m of src.matchAll(
+    /pub\s+const\s+([A-Z0-9_]+)\s*:\s*u(?:64|128)\s*=\s*([0-9_]+)\s*;/g
+  )) {
+    constMap.set(m[1], BigInt(m[2].replace(/_/g, "")));
+  }
   const wantMainnet = cluster === "mainnet" || cluster === "mainnet-beta";
   for (const block of src.split("ChainEntry {").slice(1)) {
     if (!/chain_id:\s*SOLANA_/.test(block)) continue;
     const isMainnet = /is_mainnet:\s*true/.test(block);
     if (isMainnet !== wantMainnet) continue;
-    const m = block.match(/stake_base_units:\s*([0-9_]+)/);
-    if (m) return BigInt(m[1].replace(/_/g, ""));
+    const numMatch = block.match(/stake_base_units:\s*([0-9_]+)\b/);
+    if (numMatch) return BigInt(numMatch[1].replace(/_/g, ""));
+    const identMatch = block.match(
+      /stake_base_units:\s*([A-Z0-9_]+)(?:\s+as\s+u128)?\b/
+    );
+    if (identMatch) {
+      const resolved = constMap.get(identMatch[1]);
+      if (resolved !== undefined) return resolved;
+    }
   }
   throw new Error(`no Solana ${cluster} entry with a stake in chain-registry`);
 }

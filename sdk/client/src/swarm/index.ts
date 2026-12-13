@@ -15,6 +15,7 @@ export {
   TREASURY_WALLET_SOL,
   type PlatformConstants,
   type PlatformModelCatalogEntry,
+  type PlatformProtocolConstants,
 } from "../generated/platform-constants.js";
 
 export interface AgentJob {

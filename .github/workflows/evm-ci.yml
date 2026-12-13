@@ -74,6 +74,9 @@ jobs:
           enable-cache: true
 
       - name: Install Halmos
+        # Halmos 0.3.* pins z3-solver==4.12.6.0 + eth_hash[pysha3] and upstream
+        # officially recommends Python 3.12 for wheel stability (explicit exception
+        # to policies/toolchains.json python=3.13, allowed in xtask check-constants).
         run: |
           uv tool install --python 3.12 "halmos==0.3.*"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"

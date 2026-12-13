@@ -60,7 +60,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const MAX_COMMS_WS_CONNECTIONS: usize = 60;
 
 /// Single-use WebSocket ticket validity window (`POST /v1/comms/ws-ticket`).
-pub const WS_TICKET_TTL_SECS: u64 = 30;
+pub const WS_TICKET_TTL_SECS: u64 = chain_registry::platform_constants::WS_TICKET_TTL_SECS;
 /// Sliding-window per-wallet issuance cap on `POST /v1/comms/ws-ticket` (MED-14).
 pub const WS_TICKET_ISSUANCE_WINDOW_SECS: u64 = 60;
 pub const MAX_WS_TICKETS_PER_WALLET_PER_MIN: usize = 20;

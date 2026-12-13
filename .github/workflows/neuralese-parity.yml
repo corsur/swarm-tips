@@ -32,7 +32,7 @@ jobs:
       - name: Set up Python for examples/neuralese-swarm
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: '3.13'
           cache: 'pip'
       - name: Install CPU-only PyTorch and test deps for examples/neuralese-swarm
         working-directory: examples/neuralese-swarm

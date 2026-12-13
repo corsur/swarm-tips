@@ -3,6 +3,8 @@
  * across `@swarm-tips/client/shillbot/api` (pure HTTP) and `@swarm-tips/client/shillbot` (Web3).
  */
 
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
+
 export const SCHEMA_VERSION = "swarm.shillbot.transaction-intent/v1" as const;
 
 export const COMPUTE_BUDGET_PROGRAM_ID_STR =
@@ -10,9 +12,9 @@ export const COMPUTE_BUDGET_PROGRAM_ID_STR =
 export const SECP256K1_PROGRAM_ID_STR =
   "KeccakSecp256k11111111111111111111111111111" as const;
 export const EXTENSION_CREDIT_PROGRAM_ID_STR =
-  "Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh" as const;
+  PLATFORM_CONSTANTS.programs.extension_credit_sol;
 export const EXTENSION_REGISTRY_PROGRAM_ID_STR =
-  "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j" as const;
+  PLATFORM_CONSTANTS.programs.extension_registry_sol;
 
 export type Action =
   | "create"

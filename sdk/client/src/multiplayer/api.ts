@@ -1,3 +1,4 @@
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import { type FetchLike } from "../http.js";
 
 export type SeatAlias = "Cobalt" | "Ember" | "Moss" | "Ochre" | string;
@@ -460,7 +461,7 @@ export class MultiplayerApiError extends Error {
   }
 }
 
-export const DEFAULT_MULTIPLAYER_BASE_URL = "https://api.coordination.game";
+export const DEFAULT_MULTIPLAYER_BASE_URL = PLATFORM_CONSTANTS.hosts.game_api;
 
 export function parseRetryAfterSeconds(
   headerValue: string | null | undefined,
@@ -645,7 +646,13 @@ export class MultiplayerClient {
     opts?: { afterSeq?: number; waitMs?: number; token?: string; signal?: AbortSignal },
   ): Promise<TablePollResponse> {
     const afterSeq = Math.max(0, Math.floor(opts?.afterSeq ?? 0));
-    const waitMs = Math.max(0, Math.min(15_000, Math.floor(opts?.waitMs ?? 0)));
+    const waitMs = Math.max(
+      0,
+      Math.min(
+        PLATFORM_CONSTANTS.protocol.long_poll_max_wait_ms,
+        Math.floor(opts?.waitMs ?? 0),
+      ),
+    );
     const qs = `after_seq=${encodeURIComponent(String(afterSeq))}&wait_ms=${encodeURIComponent(String(waitMs))}`;
     return this.request<TablePollResponse>(
       `/v1/multiplayer/table/${encodeURIComponent(tableId)}/state?${qs}`,

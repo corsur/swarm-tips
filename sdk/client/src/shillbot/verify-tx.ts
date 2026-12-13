@@ -8,6 +8,7 @@ import {
 } from "@solana/web3.js";
 import { SHILLBOT_PROGRAM_ID, shillbotInstructionDiscriminator } from "../contracts/index.js";
 import { SwarmClientError, TransactionMismatchError } from "../errors.js";
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
   EXTENSION_REGISTRY_PROGRAM_ID,
@@ -34,7 +35,7 @@ export const MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS = 100_000n;
 export const MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
 
 /** Full passing composite score (`1_000_000`) required on M2 Open-Competition 1-tx verify bundles. */
-const MAX_VERIFY_SCORE = 1_000_000n;
+const MAX_VERIFY_SCORE = BigInt(PLATFORM_CONSTANTS.protocol.max_score);
 
 const MIN_HEAP_FRAME_BYTES = 32 * 1024;
 const MAX_HEAP_FRAME_BYTES = 256 * 1024;

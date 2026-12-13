@@ -10,6 +10,7 @@ warnings = "deny"
 all = "deny"
 
 [dependencies]
+chain-registry = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true }
 eigentrust = { path = "../../services/eigentrust" }

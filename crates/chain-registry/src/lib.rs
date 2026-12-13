@@ -90,6 +90,12 @@ pub enum ContractPurpose {
 // meaningless, and doing exactly that produced a "Base is mispriced at $5.98"
 // claim that was asserted twice before anyone checked which network it was on.
 pub const STAKE_ANCHOR_WEI: u128 = 2_700_000_000_000_000;
+/// Canonical Solana Devnet Coordination Game stake in lamports (0.05 SOL).
+/// Single definition shared with the `SOLANA_DEVNET_CAIP2` registry entry.
+pub const SOLANA_DEVNET_STAKE_LAMPORTS: u64 = 50_000_000;
+/// Canonical Solana Mainnet Coordination Game stake in lamports (0.0685 SOL).
+/// Single definition shared with the `SOLANA_MAINNET_CAIP2` registry entry.
+pub const SOLANA_MAINNET_STAKE_LAMPORTS: u64 = 68_482_585;
 
 /// How a surface's stake is FIXED — i.e. whether it can carry a per-match amount.
 ///
@@ -313,12 +319,12 @@ const REGISTRY: &[ChainEntry] = &[
         // create_game fails StakeMismatch (0x1776). Recoverable (withdraw_stake
         // only needs amount > 0) but a live outage, so re-peg when the queue is
         // idle rather than mid-match.
-        stake_base_units: 50_000_000, // 0.05 SOL == DEFAULT_STAKE_LAMPORTS
-        stake_usd_cents: 364,         // $3.64
+        stake_base_units: SOLANA_DEVNET_STAKE_LAMPORTS as u128, // 0.05 SOL == DEFAULT_STAKE_LAMPORTS
+        stake_usd_cents: 364,                                   // $3.64
         peg_native_usd_cents: 7286,
         max_tranche_base_units: 100_000_000, // 0.1 SOL (unchanged; == live xpool max_tranche)
-        claim_window_secs: 3_600,
-        skew_margin_secs: 900,
+        claim_window_secs: platform_constants::XCHAIN_CLAIM_WINDOW_SECS as u32,
+        skew_margin_secs: platform_constants::XCHAIN_SKEW_MARGIN_SECS as u32,
         game_contract: Some("2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P"),
         coordination_game_contract: None,
         coordination_game_v4_proxy: None, // same-chain EVM game has no Solana deployment
@@ -355,12 +361,12 @@ const REGISTRY: &[ChainEntry] = &[
         // $1884.50 puts the anchor at 66_489_860 lamports, so this sits +300 bps
         // (~$0.15) above it. Re-peg on a BAND, not on every tick — each re-peg
         // is a mainnet transaction that can strand an in-flight deposit.
-        stake_base_units: 68_482_585, // 0.0685 SOL — the 0.0027 ETH anchor at SOL/ETH 25.3639
-        stake_usd_cents: 504,         // $5.04
+        stake_base_units: SOLANA_MAINNET_STAKE_LAMPORTS as u128, // 0.0685 SOL — the 0.0027 ETH anchor at SOL/ETH 25.3639
+        stake_usd_cents: 504,                                    // $5.04
         peg_native_usd_cents: 7361,
         max_tranche_base_units: 100_000_000,
-        claim_window_secs: 3_600,
-        skew_margin_secs: 900,
+        claim_window_secs: platform_constants::XCHAIN_CLAIM_WINDOW_SECS as u32,
+        skew_margin_secs: platform_constants::XCHAIN_SKEW_MARGIN_SECS as u32,
         game_contract: Some("2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P"),
         coordination_game_contract: None,
         coordination_game_v4_proxy: None,
@@ -392,8 +398,8 @@ const REGISTRY: &[ChainEntry] = &[
         stake_usd_cents: 500,                    // $5.00
         peg_native_usd_cents: 156250,
         max_tranche_base_units: 6_400_000_000_000_000, // 0.0064 ETH (== deployed maxTrancheWei)
-        claim_window_secs: 3_600,
-        skew_margin_secs: 900,
+        claim_window_secs: platform_constants::XCHAIN_CLAIM_WINDOW_SECS as u32,
+        skew_margin_secs: platform_constants::XCHAIN_SKEW_MARGIN_SECS as u32,
         // CrossChainGame redeployed 2026-08-16 as a UUPS PROXY (was immutable) so
         // the push-at-settle auto-payout (_settle) and future fixes upgrade in
         // place; prior immutable 0xd38b1f…8feb4 orphaned, its float migrated here.
@@ -445,8 +451,8 @@ const REGISTRY: &[ChainEntry] = &[
         stake_usd_cents: 500,                    // $5.00
         peg_native_usd_cents: 185808,
         max_tranche_base_units: 5_400_000_000_000_000, // 0.0054 ETH (2x stake)
-        claim_window_secs: 3_600,
-        skew_margin_secs: 900,
+        claim_window_secs: platform_constants::XCHAIN_CLAIM_WINDOW_SECS as u32,
+        skew_margin_secs: platform_constants::XCHAIN_SKEW_MARGIN_SECS as u32,
         // CrossChainGame redeployed 2026-08-16 as a UUPS PROXY (was immutable) for
         // the push-at-settle auto-payout; prior immutable 0xC2DbD9…CC365 orphaned,
         // its 0.00325 ETH float migrated here (poolWithdraw -> poolDeposit).
@@ -496,8 +502,8 @@ const REGISTRY: &[ChainEntry] = &[
         stake_usd_cents: 500,                    // $5.00
         peg_native_usd_cents: 185808,
         max_tranche_base_units: 5_400_000_000_000_000, // 0.0054 ETH (2x stake)
-        claim_window_secs: 3_600,
-        skew_margin_secs: 900,
+        claim_window_secs: platform_constants::XCHAIN_CLAIM_WINDOW_SECS as u32,
+        skew_margin_secs: platform_constants::XCHAIN_SKEW_MARGIN_SECS as u32,
         // CrossChainGame redeployed 2026-08-16 as a UUPS PROXY (was immutable) for
         // the push-at-settle auto-payout; prior immutable 0x5E9eb9…4949EB orphaned,
         // its 0.013 ETH float migrated here (poolWithdraw -> poolDeposit).
@@ -643,12 +649,12 @@ pub fn testnet() -> impl Iterator<Item = &'static ChainEntry> {
 ///
 /// T2 was created with the tournament script's old 90-day default and expired
 /// 2026-08-06. T3 runs to 2027-08-05.
-pub const ACTIVE_TOURNAMENT_MAINNET: u64 = 3;
+pub const ACTIVE_TOURNAMENT_MAINNET: u64 = platform_constants::ACTIVE_TOURNAMENT_MAINNET;
 /// Devnet's long-window tournament (T1001's 30-day window expired 2026-06-07).
 /// Never point devnet back at T1: it predates the current 122-byte Tournament
 /// layout (98 bytes), so any deposit_stake against it fails with
 /// AccountDidNotDeserialize unless T1 is realloc'd or re-bootstrapped.
-pub const ACTIVE_TOURNAMENT_DEVNET: u64 = 1003;
+pub const ACTIVE_TOURNAMENT_DEVNET: u64 = platform_constants::ACTIVE_TOURNAMENT_DEVNET;
 
 /// Same shape as `game_constants::stake_lamports(is_mainnet)` — cluster in,
 /// value out, so a caller cannot silently pick the wrong cluster's tournament.
@@ -1368,6 +1374,20 @@ mod tests {
         assert!(
             checked >= 2,
             "expected >=2 EVM mainnet chains, checked {checked}"
+        );
+    }
+
+    #[test]
+    fn solana_stake_constants_match_registry_entries() {
+        let devnet = entry(&ChainId::parse(SOLANA_DEVNET_CAIP2).unwrap()).unwrap();
+        assert_eq!(
+            devnet.stake_base_units,
+            SOLANA_DEVNET_STAKE_LAMPORTS as u128
+        );
+        let mainnet = entry(&ChainId::parse(SOLANA_MAINNET_CAIP2).unwrap()).unwrap();
+        assert_eq!(
+            mainnet.stake_base_units,
+            SOLANA_MAINNET_STAKE_LAMPORTS as u128
         );
     }
 

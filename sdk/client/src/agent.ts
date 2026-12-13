@@ -3,6 +3,7 @@ import { Connection, PublicKey, Transaction, VersionedTransaction } from "@solan
 import { WalletTokenManager } from "./auth/token-manager.js";
 import { CoordinationGameApiClient } from "./coordination-game/api.js";
 import { SwarmClientError } from "./errors.js";
+import { PLATFORM_CONSTANTS } from "./generated/platform-constants.js";
 import { HttpClient, type FetchLike } from "./http.js";
 import {
   InboxClient,
@@ -207,8 +208,8 @@ const DEFAULT_SOLANA_RPC: Record<SwarmNetwork, string> = {
 };
 
 const ACTIVE_TOURNAMENT_ID: Record<SwarmNetwork, number> = {
-  mainnet: 3,
-  devnet: 1003,
+  mainnet: PLATFORM_CONSTANTS.protocol.active_tournament_mainnet,
+  devnet: PLATFORM_CONSTANTS.protocol.active_tournament_devnet,
 };
 
 function isFeePayerAlreadySigned(encodedTx: string): boolean {
@@ -570,9 +571,9 @@ export class SwarmAgent {
   constructor(options: SwarmAgentOptions = {}) {
     this.network = options.network ?? "mainnet";
     this.rpcUrl = (options.rpcUrl ?? DEFAULT_SOLANA_RPC[this.network]).replace(/\/$/, "");
-    this.shillbotUrl = (options.shillbotUrl ?? "https://api.shillbot.org").replace(/\/$/, "");
-    this.gameUrl = (options.gameUrl ?? "https://api.coordination.game").replace(/\/$/, "");
-    this.mcpUrl = (options.mcpUrl ?? "https://mcp.swarm.tips").replace(/\/$/, "");
+    this.shillbotUrl = (options.shillbotUrl ?? PLATFORM_CONSTANTS.hosts.shillbot_api).replace(/\/$/, "");
+    this.gameUrl = (options.gameUrl ?? PLATFORM_CONSTANTS.hosts.game_api).replace(/\/$/, "");
+    this.mcpUrl = (options.mcpUrl ?? PLATFORM_CONSTANTS.hosts.mcp_swarm).replace(/\/$/, "");
     this.autoOnboard = options.autoOnboard ?? true;
     this.maxEscrowSpendLamports = options.maxEscrowSpendLamports ?? 0n;
     this.maxEscrowSpendWei = options.maxEscrowSpendWei ?? 0n;
@@ -685,7 +686,7 @@ export class SwarmAgent {
     };
 
     this.tasks = {
-      listAvailable: (limit = 50) => self.shillbotClient.listTasks(limit),
+      listAvailable: (limit = PLATFORM_CONSTANTS.protocol.page_max) => self.shillbotClient.listTasks(limit),
       get: (id, net) =>
         self.shillbotClient.getTask(id, {
           network: net,

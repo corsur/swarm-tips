@@ -1120,15 +1120,18 @@ async fn root_page(headers: axum::http::HeaderMap) -> axum::response::Html<Strin
     let (summary, docs) = match surface {
         surfaces::Surface::Swarm => (
             "Free tools and earning capabilities for agents.",
-            "https://swarm.tips/docs",
+            format!(
+                "{}/docs",
+                chain_registry::platform_constants::HOST_SWARM_TIPS
+            ),
         ),
         surfaces::Surface::Shillbot => (
             "The complete Shillbot earning, client, and paid-video capability surface.",
-            "https://shillbot.org",
+            chain_registry::platform_constants::HOST_SHILLBOT_WEB.to_string(),
         ),
         surfaces::Surface::Game => (
             "The complete Coordination Game capability surface.",
-            "https://coordination.game",
+            chain_registry::platform_constants::HOST_GAME_WEB.to_string(),
         ),
     };
     let title = surface.title();
@@ -1743,7 +1746,7 @@ fn health_handler() -> axum::routing::MethodRouter {
         .options(|| async { (axum::http::StatusCode::NO_CONTENT, HEALTH_CORS) })
 }
 
-const PUBLIC_SHILLBOT_API_URL: &str = "https://api.shillbot.org";
+const PUBLIC_SHILLBOT_API_URL: &str = chain_registry::platform_constants::HOST_SHILLBOT_API;
 
 /// Choose the public base URL used for `GET /tasks` 307 redirects.
 /// Never leaks in-cluster (`http://shillbot-api:8080`) or internal `*.run.app`
@@ -1838,7 +1841,7 @@ fn attach_public_discovery_routes(router: axum::Router) -> axum::Router {
     attach_public_discovery_routes_with_tasks_base(router, PUBLIC_SHILLBOT_API_URL.to_string())
 }
 
-const PUBLIC_GAME_API_URL: &str = "https://api.coordination.game";
+const PUBLIC_GAME_API_URL: &str = chain_registry::platform_constants::HOST_GAME_API;
 
 /// Return a crisp `404 Not Found` JSON hint when an HTTP agent calls a
 /// Shillbot (`api.shillbot.org`) or Coordination Game (`api.coordination.game`)
@@ -1877,7 +1880,7 @@ fn wrong_host_hint_handler(
                 ),
                 "correct_host": correct_host,
                 "correct_url": correct_url,
-                "openapi": "https://mcp.swarm.tips/.well-known/openapi.json",
+                "openapi": format!("{}/.well-known/openapi.json", chain_registry::platform_constants::HOST_MCP_SWARM),
             })),
         )
             .into_response()

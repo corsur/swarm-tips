@@ -145,7 +145,10 @@ impl SwarmTipsMcp {
         };
 
         let credit_web_present = credit_web.as_ref().is_some_and(|cw| {
-            cw.extensions_count >= 1 && cw.position.is_some_and(|p| p.is_finite() && p > 1e-12)
+            cw.extensions_count >= 1
+                && cw.position.is_some_and(|p| {
+                    p.is_finite() && p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
+                })
         });
         let evaluated = evaluate_economic_trust_score(
             shillbot_input,
@@ -207,7 +210,7 @@ impl SwarmTipsMcp {
             "wallet": target_wallet,
             "position": position,
             "extensions_received": extensions_received,
-            "has_standing": position.is_some_and(|p| p.is_finite() && p > 1e-12) && extensions_received >= 1,
+            "has_standing": position.is_some_and(|p| p.is_finite() && p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR) && extensions_received >= 1,
         });
         Ok(text_result(&result))
     }
@@ -515,7 +518,7 @@ impl SwarmTipsMcp {
                 "first-party": "Endpoint or repo hosted on a swarm.tips-operated domain — an automated fact, same operator as this MCP server.",
                 "external": "Everything else in the public catalog. Presence is discovery, not endorsement.",
             },
-            "browse_url": "https://swarm.tips/discover",
+            "browse_url": format!("{}/discover", chain_registry::platform_constants::HOST_SWARM_TIPS),
         });
 
         Ok(text_result(&result))
@@ -744,12 +747,8 @@ pub(super) fn build_shillbot_trust_input(
     );
     Some(crate::composite_trust::ShillbotInput {
         average_score: avg,
-        // MAX_SCORE = 1_000_000 per shared::MAX_SCORE; hardcoded here to
-        // avoid pulling that crate as a dep, mirroring the orchestrator's
-        // same hardcode at the VOW attestation surface (#16). Drift risk:
-        // if the on-chain MAX_SCORE ever changes (it hasn't since v0),
-        // this constant updates in lockstep with the on-chain commit.
-        score_max: 1_000_000,
+        // Canonical MAX_SCORE (1_000_000) from policies/platform-constants.json.
+        score_max: chain_registry::platform_constants::MAX_SCORE,
         completion_rate: completion,
         total_completed: s.total_completed,
     })
@@ -787,7 +786,10 @@ pub(super) fn evaluate_economic_trust_score(
     }
 
     let has_anchored_credit_web = credit_web.as_ref().is_some_and(|cw| {
-        cw.extensions_count >= 1 && cw.position.is_some_and(|p| p.is_finite() && p > 1e-12)
+        cw.extensions_count >= 1
+            && cw.position.is_some_and(|p| {
+                p.is_finite() && p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
+            })
     });
 
     let unanchored_settlement_only = shillbot_input

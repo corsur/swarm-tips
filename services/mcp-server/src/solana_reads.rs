@@ -21,14 +21,17 @@ use base64::Engine;
 use crate::errors::McpServiceError;
 
 /// Shillbot program ID (mainnet + devnet — same address).
-pub(crate) const SHILLBOT_PROGRAM_ID_BASE58: &str = "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi";
+pub(crate) const SHILLBOT_PROGRAM_ID_BASE58: &str =
+    chain_registry::platform_constants::SHILLBOT_PROGRAM_ID;
 
 /// Coordination Game program ID.
-const COORDINATION_GAME_PROGRAM_ID_BASE58: &str = "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P";
+const COORDINATION_GAME_PROGRAM_ID_BASE58: &str =
+    chain_registry::platform_constants::COORDINATION_GAME_PROGRAM_ID;
 
 /// Extension-registry program ID (B1). Deployed to devnet; not on mainnet, so
 /// `read_all_extensions` returns an empty vec there (no web-position data).
-const EXTENSION_REGISTRY_PROGRAM_ID_BASE58: &str = "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j";
+const EXTENSION_REGISTRY_PROGRAM_ID_BASE58: &str =
+    chain_registry::platform_constants::EXTENSION_REGISTRY_PROGRAM_ID;
 
 /// `Extension` body (after the 8-byte discriminator), per
 /// `programs/extension-registry/src/state/extension.rs`:

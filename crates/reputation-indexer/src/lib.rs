@@ -224,7 +224,7 @@ pub fn build_reputation(
     let mut capped_scores = result.scores;
     cap_at_entry_points(&mut capped_scores, &edges, pre_trusted, config.alpha);
 
-    const SCORE_FLOOR: f64 = 1e-12;
+    const SCORE_FLOOR: f64 = chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR;
     let direct_anchor_max =
         direct_anchor_max_inflow(&capped_scores, &edges, pre_trusted, config.alpha);
 

@@ -62,6 +62,8 @@ describe("Zero-Web3 pure-HTTP subpath boundary guard", () => {
     "swarm/index.ts",
     "shillbot/api.ts",
     "coordination-game/api.ts",
+    "generated/platform-constants.ts",
+    "generated/swarm-comms-contract.ts",
   ];
 
   for (const relEntry of pureHttpEntries) {

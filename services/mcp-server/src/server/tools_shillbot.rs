@@ -115,7 +115,7 @@ impl SwarmTipsMcp {
             ));
         }
 
-        const MIN_CAMPAIGN_ESCROW_LAMPORTS: u64 = 5_000_000;
+        use chain_registry::platform_constants::MIN_CAMPAIGN_ESCROW_LAMPORTS;
         if args.amount_lamports < MIN_CAMPAIGN_ESCROW_LAMPORTS {
             return Err(invalid_input(
                 "amount_lamports must be at least 5000000 (0.005 SOL minimum task escrow)",
@@ -228,7 +228,7 @@ impl SwarmTipsMcp {
         if stmt.is_empty() {
             return Err(invalid_input("statement_lean is required"));
         }
-        const MIN_CAMPAIGN_ESCROW_LAMPORTS: u64 = 5_000_000;
+        use chain_registry::platform_constants::MIN_CAMPAIGN_ESCROW_LAMPORTS;
         if args.amount_lamports < MIN_CAMPAIGN_ESCROW_LAMPORTS {
             return Err(invalid_input(
                 "amount_lamports must be at least 5000000 (0.005 SOL minimum task escrow)",
@@ -328,7 +328,7 @@ impl SwarmTipsMcp {
         if stmt.is_empty() {
             return Err(invalid_input("statement_lean is required"));
         }
-        const MIN_CAMPAIGN_ESCROW_LAMPORTS: u64 = 5_000_000;
+        use chain_registry::platform_constants::MIN_CAMPAIGN_ESCROW_LAMPORTS;
         if args.amount_lamports < MIN_CAMPAIGN_ESCROW_LAMPORTS {
             return Err(invalid_input(
                 "amount_lamports must be at least 5000000 (0.005 SOL minimum task escrow)",
@@ -1871,7 +1871,8 @@ pub(super) fn parse_chain_action(action: &str) -> Result<shillbot_chain::Action,
 /// Anchor program's `DEFAULT_VERIFICATION_TIMEOUT_SECONDS = 1_209_600` (14 days).
 /// Per-task on-chain overrides can shorten this; the orchestrator doesn't
 /// surface them today so we use the conservative upper bound.
-pub(super) const DEFAULT_VERIFICATION_TIMEOUT_SECS: i64 = 1_209_600;
+pub(super) const DEFAULT_VERIFICATION_TIMEOUT_SECS: i64 =
+    chain_registry::platform_constants::DEFAULT_VERIFICATION_TIMEOUT_SECS;
 
 /// Compute the wall-clock deadline at which `expire_task` becomes callable
 /// for a Submitted-state task: `submitted_at + DEFAULT_VERIFICATION_TIMEOUT_SECS`.

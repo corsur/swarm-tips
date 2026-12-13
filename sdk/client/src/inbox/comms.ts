@@ -11,10 +11,27 @@
  */
 
 import { sha256 } from "js-sha256";
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
+import {
+  ALLOWED_LATENT_LAYOUTS,
+  ALLOWED_SAFETENSORS_DTYPES as CONTRACT_ALLOWED_SAFETENSORS_DTYPES,
+  DTYPE_BYTE_WIDTHS,
+  MAX_LATENT_PACKET_BYTES,
+  MAX_SAFETENSORS_HEADER_BYTES,
+  MAX_SAFETENSORS_HEADER_PADDING_BYTES,
+  MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES,
+  MAX_SAFETENSORS_METADATA_BYTES,
+  MAX_SAFETENSORS_METADATA_KEYS,
+  MIN_LATENT_PACKET_BYTES,
+  SAFETENSORS_HEADER_PREFIX_BYTES,
+  SWARM_COMMS_CONTRACT,
+  type AllowedSafetensorsDtype,
+  type SwarmCommsContract,
+} from "../generated/swarm-comms-contract.js";
 import { InboxApiError } from "./client.js";
 
-export const MAX_LATENT_PACKET_BYTES = 4 * 1024 * 1024;
-export const SAFETENSORS_HEADER_MAX_BYTES = 65_536;
+export { MAX_LATENT_PACKET_BYTES, SWARM_COMMS_CONTRACT, type SwarmCommsContract };
+export const SAFETENSORS_HEADER_MAX_BYTES = SAFETENSORS_HEADER_PREFIX_BYTES;
 
 export type LatentAcceptPolicy =
   | "allowlist_only"
@@ -412,19 +429,9 @@ export interface ValidateSafetensorsOptions {
   allowMetadata?: boolean;
 }
 
-const ALLOWED_SAFETENSORS_DTYPES = new Set(["BF16", "F16", "F32"]);
-const DTYPE_BYTE_WIDTHS: Readonly<Record<string, number>> = {
-  BF16: 2,
-  F16: 2,
-  F32: 4,
-};
+const ALLOWED_SAFETENSORS_DTYPES = new Set<string>(CONTRACT_ALLOWED_SAFETENSORS_DTYPES);
+const ALLOWED_LAYOUTS = new Set<string>(ALLOWED_LATENT_LAYOUTS);
 const ALLOWED_KV_DESCRIPTOR_KEYS = new Set(["dtype", "shape", "data_offsets"]);
-const MIN_LATENT_PACKET_BYTES = 64;
-const MAX_SAFETENSORS_HEADER_BYTES = 65_528;
-const MAX_SAFETENSORS_METADATA_KEYS = 8;
-const MAX_SAFETENSORS_METADATA_BYTES = 256;
-const MAX_SAFETENSORS_HEADER_PADDING_BYTES = 64;
-const MAX_SAFETENSORS_HEADER_PADDING_STRICT_BYTES = 8;
 const MAX_SAFETENSORS_JSON_DEPTH = 16;
 const MAX_SHAPE_RANK = 8;
 const UTF8_ENCODER = new TextEncoder();
@@ -684,7 +691,7 @@ export function validateSafetensorsBytes(
       }
       continue;
     }
-    if (key !== "kv") {
+    if (!ALLOWED_LAYOUTS.has(key)) {
       throw new InboxApiError(0, `unexpected safetensors tensor '${key}'; expected packed 'kv'`);
     }
     if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -752,7 +759,7 @@ export function validateSafetensorsBytes(
  * Build a minimal valid single-tensor (`"kv"`) `.safetensors` byte buffer.
  */
 export function buildSafetensorsBytes(
-  dtype: "BF16" | "F16" | "F32",
+  dtype: AllowedSafetensorsDtype,
   shape: number[],
   rawTensorBytes: Uint8Array,
   metadata?: Record<string, string>
@@ -802,7 +809,7 @@ export class SwarmCommsClient {
   private readonly getInboxSession?: SwarmCommsClientOpts["getInboxSession"];
 
   constructor(opts: SwarmCommsClientOpts = {}) {
-    this.baseUrl = (opts.baseUrl ?? "https://mcp.swarm.tips").replace(/\/+$/, "");
+    this.baseUrl = (opts.baseUrl ?? PLATFORM_CONSTANTS.hosts.mcp_swarm).replace(/\/+$/, "");
     this.fetchFn = opts.fetchFn
       ? (input, init) => opts.fetchFn!(input, init)
       : (input, init) => globalThis.fetch(input, init);

@@ -1,11 +1,13 @@
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
+
 /** Canonical Coordination Game deployments, generated from the public chain registry. */
 export const COORDINATION_GAME_DEPLOYMENTS = {
   "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1": {
     displayName: "Solana Devnet",
     network: "testnet",
     namespace: "solana",
-    coordinationGame: "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P",
-    crossChainGame: "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P",
+    coordinationGame: PLATFORM_CONSTANTS.programs.coordination_game_sol,
+    crossChainGame: PLATFORM_CONSTANTS.programs.coordination_game_sol,
     stakeBaseUnits: 50_000_000n,
     maxTrancheBaseUnits: 100_000_000n,
   },
@@ -13,8 +15,8 @@ export const COORDINATION_GAME_DEPLOYMENTS = {
     displayName: "Solana Mainnet",
     network: "mainnet",
     namespace: "solana",
-    coordinationGame: "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P",
-    crossChainGame: "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P",
+    coordinationGame: PLATFORM_CONSTANTS.programs.coordination_game_sol,
+    crossChainGame: PLATFORM_CONSTANTS.programs.coordination_game_sol,
     stakeBaseUnits: 68_482_585n,
     maxTrancheBaseUnits: 100_000_000n,
   },

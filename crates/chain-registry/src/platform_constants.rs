@@ -140,4 +140,46 @@ mod tests {
             assert!(m.in_mc_per_1k > 0 && m.out_mc_per_1k > 0);
         }
     }
+
+    #[test]
+    fn protocol_constants_match_registry_and_invariants() {
+        assert_eq!(ACTIVE_TOURNAMENT_MAINNET, crate::ACTIVE_TOURNAMENT_MAINNET);
+        assert_eq!(ACTIVE_TOURNAMENT_DEVNET, crate::ACTIVE_TOURNAMENT_DEVNET);
+        assert_eq!(
+            WEBSITE_GATED_V2_SEO_WEIGHT_PCT.checked_add(WEBSITE_GATED_V2_PLACEMENT_WEIGHT_PCT),
+            Some(100)
+        );
+        assert_eq!(MIN_CAMPAIGN_ESCROW_LAMPORTS, REFERRAL_MIN_ESCROW_LAMPORTS);
+        assert_eq!(
+            TREASURY_SPLIT_BPS[0].checked_add(TREASURY_SPLIT_BPS[1]),
+            Some(BPS_DENOM)
+        );
+        assert_eq!(MAX_SCORE, 1_000_000);
+        assert_eq!(PROTOCOL_FEE_BPS, 1_000);
+        assert_eq!(BPS_DENOM, 10_000);
+        assert_eq!(QUALITY_THRESHOLD, 200_000);
+        assert_eq!(MIN_REFERRAL_EVM_WEI, 1_000_000_000_000_000);
+        assert_eq!(PROVEN_FAST_MIN_EARNED_LAMPORTS, 20_000_000);
+        assert_eq!(XCHAIN_SKEW_MARGIN_SECS, 900);
+        assert_eq!(XCHAIN_CLAIM_WINDOW_SECS, 3_600);
+        assert_eq!(REVEAL_TIMEOUT_SLOTS, 14_400);
+        assert_eq!(DEFAULT_VERIFICATION_TIMEOUT_SECS, 1_209_600);
+        assert_eq!(DISPROOF_EMBARGO_DEFAULT_HOURS, 336);
+        assert_eq!(DISPROOF_EMBARGO_MAX_HOURS, 720);
+        assert_eq!(SEALED_DELIVERABLE_DEFAULT_EMBARGO_HOURS, 72);
+        assert_eq!(EIGENTRUST_SCORE_FLOOR, 1e-12);
+        assert_eq!(PLAYGROUND_MAX_RESULT_BYTES, 32_768);
+        assert_eq!(LONG_POLL_MAX_WAIT_MS, 15_000);
+        assert_eq!(WS_TICKET_TTL_SECS, 30);
+        assert_eq!(MAX_BODY_BYTES, 4_096);
+        assert_eq!(PAGE_MAX, 50);
+        assert_eq!(SHORTS_PRICE_USD_CENTS, 500);
+        assert_eq!(SHORTS_PRICE_USDC_MICRO, 5_000_000);
+        assert_eq!(SHORTS_DAILY_CAP, 50);
+        assert_eq!(WEBSITE_GATED_V2_DOMAIN_AUTHORITY_GATE, 600);
+        assert_eq!(WEBSITE_GATED_V2_WAYBACK_MIN_DAYS, 180);
+        assert_eq!(WEBSITE_GATED_V2_ESTABLISHED_SCORE, 600);
+        assert_eq!(WEBSITE_GATED_V2_CURATED_SCORE, 1_000);
+        assert_eq!(WEBSITE_GATED_V2_UNESTABLISHED_SCORE, 250);
+    }
 }

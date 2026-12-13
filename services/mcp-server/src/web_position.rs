@@ -120,7 +120,7 @@ pub fn compute_web_positions_with_delegates(
     // within max_iterations=500) so direct-root scores match `direct_root_max`
     // to <1e-10 rather than drifting by ~1e-6 power-iteration residual.
     let config = EigenTrustConfig {
-        tolerance: 1e-12,
+        tolerance: chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR,
         ..EigenTrustConfig::default()
     };
     let result = match compute_eigentrust(&edges, &pre_trusted, &config) {
@@ -249,7 +249,9 @@ pub async fn try_agent_web_position(
     let position = compute_web_positions_with_delegates(&edges, WEB_POSITION_ROOT, &delegates)
         .get(agent)
         .copied()
-        .filter(|p| p.is_finite() && *p > 1e-12);
+        .filter(|p| {
+            p.is_finite() && *p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
+        });
     Ok((position, received))
 }
 

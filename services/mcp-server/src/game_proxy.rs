@@ -3,7 +3,8 @@ use serde::Serialize;
 
 const MAX_MULTIPLAYER_ERROR_BODY_BYTES: usize = 65_536;
 const MULTIPLAYER_HTTP_TIMEOUT_SECS: u64 = 25;
-pub const MAX_MULTIPLAYER_POLL_WAIT_MS: u64 = 15_000;
+pub const MAX_MULTIPLAYER_POLL_WAIT_MS: u64 =
+    chain_registry::platform_constants::LONG_POLL_MAX_WAIT_MS;
 pub const ALLOWED_MULTIPLAYER_SCENARIOS: [&str; 3] = ["split_or_steal", "public_pool", "stag_hunt"];
 
 /// Wire-compatible Reputation Standing control arm sent to `game-api`

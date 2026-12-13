@@ -126,7 +126,9 @@ export {
 export {
   MAX_LATENT_PACKET_BYTES,
   SAFETENSORS_HEADER_MAX_BYTES,
+  SWARM_COMMS_CONTRACT,
   SwarmCommsClient,
+  type SwarmCommsContract,
   buildSafetensorsBytes,
   sha256Hex,
   validateSafetensorsBytes,
@@ -214,6 +216,7 @@ export {
   TREASURY_WALLET_SOL,
   type PlatformConstants,
   type PlatformModelCatalogEntry,
+  type PlatformProtocolConstants,
 } from "./generated/platform-constants.js";
 
 export {

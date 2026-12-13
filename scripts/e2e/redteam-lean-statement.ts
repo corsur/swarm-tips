@@ -19,7 +19,7 @@
  * proof for inspection, and refuses to write a red-team attestation.
  *
  * Supported providers (zero new accounts required):
- *   - `--provider=xai` (default headless mode: calls https://api.x.ai/v1 `grok-4`
+ *   - `--provider=xai` (default headless mode: calls https://api.x.ai/v1 `grok-4.7`
  *     using `XAI_API_KEY` env var or GCP Secret Manager `grok-agent-api-key`)
  *   - `--provider=gemini` (uses `GEMINI_API_KEY` env var)
  *   - `--provider=openai` (uses `OPENAI_API_KEY` env var)
@@ -40,6 +40,7 @@ import { execFileSync, spawnSync } from "child_process";
 import {
   CATALOG_DIR,
   DEFAULT_MAINNET_POLICY_PATH,
+  REPO_ROOT,
   SWARM_PROOFS_ROOT,
   loadMainnetPolicy,
   parseStatementHeaderMeta,
@@ -50,6 +51,24 @@ import {
   type RedTeamAttestation,
   type RedTeamProvider,
 } from "./seed-lean-catalog";
+
+const PLATFORM_CONSTANTS_JSON = JSON.parse(
+  fs.readFileSync(
+    path.join(REPO_ROOT, "policies/platform-constants.json"),
+    "utf8"
+  )
+) as {
+  models: {
+    default_grok: string;
+    catalog: Array<{ id: string; wire_model: string; lab: string }>;
+  };
+};
+const DEFAULT_XAI_MODEL = PLATFORM_CONSTANTS_JSON.models.default_grok;
+const DEFAULT_GEMINI_MODEL = (
+  PLATFORM_CONSTANTS_JSON.models.catalog.find(
+    (m) => m.lab === "google" && m.id.includes("pro")
+  )?.wire_model ?? "google/gemini-3.1-pro-preview"
+).replace(/^google\//, "");
 
 export const FORBIDDEN_PROOF_TOKEN_RE =
   /\b(sorry|admit|axiom|unsafe|implemented_by|extern|opaque|partial|native_decide)\b/;
@@ -1052,9 +1071,9 @@ async function main(): Promise<void> {
   const provider = providerRaw as RedTeamProvider;
   const defaultModel =
     provider === "xai"
-      ? "grok-4"
+      ? DEFAULT_XAI_MODEL
       : provider === "gemini"
-      ? "gemini-2.5-pro"
+      ? DEFAULT_GEMINI_MODEL
       : "o3";
   const model = getArg("--model=") ?? defaultModel;
   const iterations = Number(getArg("--iterations=") ?? "5");

@@ -18,6 +18,52 @@ fn req_u64(val: &Value, path: &str) -> u64 {
         .unwrap_or_else(|| panic!("platform-constants.json: expected u64 at `{path}`"))
 }
 
+fn req_i64(val: &Value, path: &str) -> i64 {
+    val.as_i64()
+        .unwrap_or_else(|| panic!("platform-constants.json: expected i64 at `{path}`"))
+}
+
+fn req_u32(val: &Value, path: &str) -> u32 {
+    u32::try_from(req_u64(val, path))
+        .unwrap_or_else(|_| panic!("platform-constants.json: value out of u32 range at `{path}`"))
+}
+
+fn req_usize(val: &Value, path: &str) -> usize {
+    usize::try_from(req_u64(val, path))
+        .unwrap_or_else(|_| panic!("platform-constants.json: value out of usize range at `{path}`"))
+}
+
+fn req_f64(val: &Value, path: &str) -> f64 {
+    val.as_f64()
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| panic!("platform-constants.json: expected finite f64 at `{path}`"))
+}
+
+fn req_u128_str(val: &Value, path: &str) -> u128 {
+    let raw = req_str(val, path);
+    raw.parse::<u128>().unwrap_or_else(|e| {
+        panic!(
+            "platform-constants.json: expected base-10 u128 string at `{path}` (got {raw:?}): {e}"
+        )
+    })
+}
+
+fn req_u64_pair(val: &Value, path: &str) -> [u64; 2] {
+    let arr = val
+        .as_array()
+        .unwrap_or_else(|| panic!("platform-constants.json: expected 2-element array at `{path}`"));
+    assert_eq!(
+        arr.len(),
+        2,
+        "platform-constants.json: expected exactly 2 elements at `{path}`, got {}",
+        arr.len()
+    );
+    [
+        req_u64(&arr[0], &format!("{path}[0]")),
+        req_u64(&arr[1], &format!("{path}[1]")),
+    ]
+}
+
 fn req_bool(val: &Value, path: &str) -> bool {
     val.as_bool()
         .unwrap_or_else(|| panic!("platform-constants.json: expected bool at `{path}`"))
@@ -365,6 +411,254 @@ fn main() {
         req_str(
             &ranges["onchain_action"],
             "product_facts.reward_ranges_sol.onchain_action"
+        )
+    );
+
+    let protocol = &root["protocol"];
+    let website_v2 = &protocol["website_gated_v2"];
+    let treasury_split = req_u64_pair(
+        &protocol["treasury_split_bps"],
+        "protocol.treasury_split_bps",
+    );
+
+    let _ = writeln!(
+        out,
+        "pub const ACTIVE_TOURNAMENT_MAINNET: u64 = {};",
+        req_u64(
+            &protocol["active_tournament_mainnet"],
+            "protocol.active_tournament_mainnet"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const ACTIVE_TOURNAMENT_DEVNET: u64 = {};",
+        req_u64(
+            &protocol["active_tournament_devnet"],
+            "protocol.active_tournament_devnet"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const MAX_SCORE: u64 = {};",
+        req_u64(&protocol["max_score"], "protocol.max_score")
+    );
+    let _ = writeln!(
+        out,
+        "pub const PROTOCOL_FEE_BPS: u64 = {};",
+        req_u64(&protocol["protocol_fee_bps"], "protocol.protocol_fee_bps")
+    );
+    let _ = writeln!(
+        out,
+        "pub const BPS_DENOM: u64 = {};",
+        req_u64(&protocol["bps_denom"], "protocol.bps_denom")
+    );
+    let _ = writeln!(
+        out,
+        "pub const QUALITY_THRESHOLD: u64 = {};",
+        req_u64(&protocol["quality_threshold"], "protocol.quality_threshold")
+    );
+    let _ = writeln!(
+        out,
+        "pub const TREASURY_SPLIT_BPS: [u64; 2] = [{}, {}];",
+        treasury_split[0], treasury_split[1]
+    );
+    let _ = writeln!(
+        out,
+        "pub const MIN_CAMPAIGN_ESCROW_LAMPORTS: u64 = {};",
+        req_u64(
+            &protocol["min_campaign_escrow_lamports"],
+            "protocol.min_campaign_escrow_lamports"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const MIN_REFERRAL_EVM_WEI: u128 = {};",
+        req_u128_str(
+            &protocol["min_referral_evm_wei"],
+            "protocol.min_referral_evm_wei"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const PROVEN_FAST_MIN_EARNED_LAMPORTS: u64 = {};",
+        req_u64(
+            &protocol["proven_fast_min_earned_lamports"],
+            "protocol.proven_fast_min_earned_lamports"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const XCHAIN_SKEW_MARGIN_SECS: i64 = {};",
+        req_i64(
+            &protocol["xchain_skew_margin_secs"],
+            "protocol.xchain_skew_margin_secs"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const XCHAIN_CLAIM_WINDOW_SECS: i64 = {};",
+        req_i64(
+            &protocol["xchain_claim_window_secs"],
+            "protocol.xchain_claim_window_secs"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const REVEAL_TIMEOUT_SLOTS: u64 = {};",
+        req_u64(
+            &protocol["reveal_timeout_slots"],
+            "protocol.reveal_timeout_slots"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const DEFAULT_VERIFICATION_TIMEOUT_SECS: i64 = {};",
+        req_i64(
+            &protocol["default_verification_timeout_secs"],
+            "protocol.default_verification_timeout_secs"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const DISPROOF_EMBARGO_DEFAULT_HOURS: u32 = {};",
+        req_u32(
+            &protocol["disproof_embargo_default_hours"],
+            "protocol.disproof_embargo_default_hours"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const DISPROOF_EMBARGO_MAX_HOURS: u32 = {};",
+        req_u32(
+            &protocol["disproof_embargo_max_hours"],
+            "protocol.disproof_embargo_max_hours"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const SEALED_DELIVERABLE_DEFAULT_EMBARGO_HOURS: u32 = {};",
+        req_u32(
+            &protocol["sealed_deliverable_default_embargo_hours"],
+            "protocol.sealed_deliverable_default_embargo_hours"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const EIGENTRUST_SCORE_FLOOR: f64 = {:?};",
+        req_f64(
+            &protocol["eigentrust_score_floor"],
+            "protocol.eigentrust_score_floor"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const PLAYGROUND_MAX_RESULT_BYTES: usize = {};",
+        req_usize(
+            &protocol["playground_max_result_bytes"],
+            "protocol.playground_max_result_bytes"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const LONG_POLL_MAX_WAIT_MS: u64 = {};",
+        req_u64(
+            &protocol["long_poll_max_wait_ms"],
+            "protocol.long_poll_max_wait_ms"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const WS_TICKET_TTL_SECS: u64 = {};",
+        req_u64(
+            &protocol["ws_ticket_ttl_secs"],
+            "protocol.ws_ticket_ttl_secs"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const MAX_BODY_BYTES: usize = {};",
+        req_usize(&protocol["max_body_bytes"], "protocol.max_body_bytes")
+    );
+    let _ = writeln!(
+        out,
+        "pub const PAGE_MAX: usize = {};",
+        req_usize(&protocol["page_max"], "protocol.page_max")
+    );
+    let _ = writeln!(
+        out,
+        "pub const SHORTS_PRICE_USD_CENTS: u64 = {};",
+        req_u64(
+            &protocol["shorts_price_usd_cents"],
+            "protocol.shorts_price_usd_cents"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const SHORTS_PRICE_USDC_MICRO: u64 = {};",
+        req_u64(
+            &protocol["shorts_price_usdc_micro"],
+            "protocol.shorts_price_usdc_micro"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const SHORTS_DAILY_CAP: u64 = {};",
+        req_u64(&protocol["shorts_daily_cap"], "protocol.shorts_daily_cap")
+    );
+    let _ = writeln!(
+        out,
+        "pub const WEBSITE_GATED_V2_DOMAIN_AUTHORITY_GATE: u64 = {};",
+        req_u64(
+            &website_v2["domain_authority_gate"],
+            "protocol.website_gated_v2.domain_authority_gate"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const WEBSITE_GATED_V2_SEO_WEIGHT_PCT: u64 = {};",
+        req_u64(
+            &website_v2["seo_weight_pct"],
+            "protocol.website_gated_v2.seo_weight_pct"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const WEBSITE_GATED_V2_PLACEMENT_WEIGHT_PCT: u64 = {};",
+        req_u64(
+            &website_v2["placement_weight_pct"],
+            "protocol.website_gated_v2.placement_weight_pct"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const WEBSITE_GATED_V2_WAYBACK_MIN_DAYS: u64 = {};",
+        req_u64(
+            &website_v2["wayback_min_days"],
+            "protocol.website_gated_v2.wayback_min_days"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const WEBSITE_GATED_V2_ESTABLISHED_SCORE: u64 = {};",
+        req_u64(
+            &website_v2["established_score"],
+            "protocol.website_gated_v2.established_score"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const WEBSITE_GATED_V2_CURATED_SCORE: u64 = {};",
+        req_u64(
+            &website_v2["curated_score"],
+            "protocol.website_gated_v2.curated_score"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const WEBSITE_GATED_V2_UNESTABLISHED_SCORE: u64 = {};",
+        req_u64(
+            &website_v2["unestablished_score"],
+            "protocol.website_gated_v2.unestablished_score"
         )
     );
 

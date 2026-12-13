@@ -14,6 +14,7 @@ import {
 import { COORDINATION_GAME_IDL, type CoordinationGame } from "../contracts/index.js";
 import { SwarmClientError } from "../errors.js";
 import {
+  COORDINATION_GAME_TOURNAMENT_ID,
   decodeGlobalConfig,
   decodeTournament,
   escrowPda,
@@ -202,7 +203,7 @@ export class CoordinationGameSolanaClient {
     }
     this.connection = options.connection ?? new Connection(options.rpcUrl!, options.commitment ?? "confirmed");
     this.wallet = options.wallet;
-    this.tournamentId = options.tournamentId ?? 1n;
+    this.tournamentId = options.tournamentId ?? COORDINATION_GAME_TOURNAMENT_ID;
     this.commitment = options.commitment ?? "confirmed";
   }
 

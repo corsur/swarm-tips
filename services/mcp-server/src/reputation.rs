@@ -481,7 +481,7 @@ pub fn filter_leaderboard_agents(
                 && a.rank > 0
                 && !anchors.contains(a.wallet.as_str())
                 && a.eigentrust_score.is_finite()
-                && a.eigentrust_score > 1e-12
+                && a.eigentrust_score > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
         })
         .collect();
     filtered.sort_by_key(|a| a.rank);

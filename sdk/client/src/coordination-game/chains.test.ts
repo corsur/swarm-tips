@@ -33,10 +33,23 @@ describe("canonical Coordination Game deployments", () => {
   it.each(CASES)("keeps %s in lockstep with chain-registry", (chainId, constant) => {
     const deployment = COORDINATION_GAME_DEPLOYMENTS[chainId];
     const entry = registryEntry(constant);
-    const rustInteger = (value: bigint) =>
-      value.toString().replace(/\B(?=(\d{3})+(?!\d))/g, "_");
-    expect(entry).toContain(`stake_base_units: ${rustInteger(deployment.stakeBaseUnits)}`);
-    expect(entry).toContain(`max_tranche_base_units: ${rustInteger(deployment.maxTrancheBaseUnits)}`);
+    const resolveRustNumericField = (field: string): bigint => {
+      const fieldMatch = new RegExp(`${field}:\\s*([^,\\n/]+)`).exec(entry);
+      if (!fieldMatch) throw new Error(`field ${field} not found in registry entry ${constant}`);
+      const expr = fieldMatch[1].replace(/\s+as\s+u\d+\b/g, "").trim();
+      if (/^\d[\d_]*$/.test(expr)) {
+        return BigInt(expr.replace(/_/g, ""));
+      }
+      const constMatch = new RegExp(
+        `(?:pub\\s+)?const\\s+${expr}\\s*:\\s*u\\d+\\s*=\\s*(\\d[\\d_]*)\\s*;`,
+      ).exec(registry);
+      if (!constMatch) {
+        throw new Error(`unable to resolve Rust constant ${expr} for ${field}`);
+      }
+      return BigInt(constMatch[1].replace(/_/g, ""));
+    };
+    expect(resolveRustNumericField("stake_base_units")).toBe(deployment.stakeBaseUnits);
+    expect(resolveRustNumericField("max_tranche_base_units")).toBe(deployment.maxTrancheBaseUnits);
     if (deployment.namespace === "eip155") {
       expect(entry.toLowerCase()).toContain(
         `game_contract: some("${deployment.crossChainGame.toLowerCase()}")`,

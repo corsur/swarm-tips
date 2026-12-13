@@ -22,7 +22,10 @@
 // lamport split it implies. Roles are explicit (client creates, agent claims),
 // so there is no FIFO "expected family" — the split is fully determined.
 
-export const MAX_SCORE = 1_000_000;
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
+
+export const MAX_SCORE = PLATFORM_CONSTANTS.protocol.max_score;
+const BPS_DENOM = BigInt(PLATFORM_CONSTANTS.protocol.bps_denom);
 
 /** The terminal settlement path a task took. */
 export enum TaskOutcomeKind {
@@ -101,7 +104,7 @@ export function computePayment(
   }
   const scoreAbove = BigInt(compositeScore - qualityThreshold);
   const gross = (escrowLamports * scoreAbove) / BigInt(scoreRange);
-  const fee = (gross * BigInt(protocolFeeBps)) / 10_000n;
+  const fee = (gross * BigInt(protocolFeeBps)) / BPS_DENOM;
   const payment = gross - fee;
   const remainder = escrowLamports - payment - fee;
 
@@ -128,7 +131,7 @@ export function splitSlashedBond(
   bond: bigint,
   bondSlashTreasuryBps: number
 ): { treasuryShare: bigint; agentShare: bigint } {
-  const treasuryShare = (bond * BigInt(bondSlashTreasuryBps)) / 10_000n;
+  const treasuryShare = (bond * BigInt(bondSlashTreasuryBps)) / BPS_DENOM;
   return { treasuryShare, agentShare: bond - treasuryShare };
 }
 

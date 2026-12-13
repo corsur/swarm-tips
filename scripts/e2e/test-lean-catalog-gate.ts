@@ -58,6 +58,15 @@ import {
   verifyNonVacuousWitness,
   verifyStatementElaborates,
 } from "./seed-lean-catalog";
+
+const DEFAULT_GROK_MODEL = (
+  JSON.parse(
+    fs.readFileSync(
+      path.join(REPO_ROOT, "policies/platform-constants.json"),
+      "utf8"
+    )
+  ) as { models: { default_grok: string } }
+).models.default_grok;
 import {
   buildBaselineElaborationHarness,
   buildRedTeamHarnessFile,
@@ -1095,7 +1104,7 @@ async function runUnitTests(): Promise<void> {
       passed: true,
       statement_sha256: pnpSha,
       provider: "xai",
-      model: "grok-4",
+      model: DEFAULT_GROK_MODEL,
       iterations: 6,
       duration_secs: 180,
       tested_at: "2026-11-28T09:00:00Z",
@@ -1134,7 +1143,7 @@ async function runUnitTests(): Promise<void> {
       passed: true,
       statement_sha256: pnpSha,
       provider: "xai",
-      model: "grok-4",
+      model: DEFAULT_GROK_MODEL,
       iterations: 6,
       duration_secs: 180,
       tested_at: "2026-11-28T09:00:00Z",
@@ -1522,7 +1531,7 @@ async function runUnitTests(): Promise<void> {
               passed: true,
               statement_sha256: sha256Hex(pnpSignEntry.statement),
               provider: "xai",
-              model: "grok-4",
+              model: DEFAULT_GROK_MODEL,
               iterations: 5,
               duration_secs: 180,
               tested_at: "2026-12-01T10:00:00Z",

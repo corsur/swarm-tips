@@ -248,7 +248,9 @@ pub fn compute_trust(inputs: &TrustInputs) -> TrustScore {
     // the agent has ≥ 1 recorded extension (confidence gate), so a
     // never-extended agent doesn't get a spurious signal.
     if let Some(cw) = &inputs.credit_web {
-        if let Some(pos) = cw.position.filter(|v| v.is_finite() && *v > 1e-12) {
+        if let Some(pos) = cw.position.filter(|v| {
+            v.is_finite() && *v > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
+        }) {
             if cw.extensions_count >= 1 {
                 signals.push(TrustContribution {
                     signal: "credit_web".to_string(),

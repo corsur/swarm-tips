@@ -1,6 +1,7 @@
 import { Buffer } from "buffer";
 import { HttpClient, type FetchLike, type HttpClientOptions } from "../http.js";
 import { SwarmClientError, errorMessage } from "../errors.js";
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import {
   COMPUTE_BUDGET_PROGRAM_ID_STR,
   EXTENSION_CREDIT_PROGRAM_ID_STR,
@@ -944,11 +945,16 @@ function decodeJwtWallet(token: string | null | undefined): string | undefined {
   return undefined;
 }
 
+export const DEFAULT_SHILLBOT_BASE_URL = PLATFORM_CONSTANTS.hosts.shillbot_api;
+
 export class ShillbotApiClient {
   readonly http: HttpClient;
 
-  constructor(options: HttpClientOptions) {
-    this.http = new HttpClient(options);
+  constructor(options: Partial<HttpClientOptions> = {}) {
+    this.http = new HttpClient({
+      ...options,
+      baseUrl: options.baseUrl ?? DEFAULT_SHILLBOT_BASE_URL,
+    });
   }
   get<T>(path: string) {
     return this.http.get<T>(path);
@@ -963,7 +969,7 @@ export class ShillbotApiClient {
     return this.http.delete<T>(path);
   }
 
-  listTasks<TTask = unknown>(limit = 50) {
+  listTasks<TTask = unknown>(limit: number = PLATFORM_CONSTANTS.protocol.page_max) {
     return this.http.get<TaskListResponse<TTask>>(
       `/tasks?limit=${encodeURIComponent(String(limit))}`,
       null,
@@ -1216,7 +1222,7 @@ export class ShillbotApiClient {
       typeof optsOrAttemptId === "string"
         ? { attemptId: optsOrAttemptId }
         : optsOrAttemptId;
-    const mcpBaseUrl = (opts?.mcpBaseUrl ?? "https://mcp.swarm.tips").replace(/\/$/, "");
+    const mcpBaseUrl = (opts?.mcpBaseUrl ?? PLATFORM_CONSTANTS.hosts.mcp_swarm).replace(/\/$/, "");
     const resolvedNetwork: "mainnet" | "devnet" =
       opts?.network ?? (this.http.network === "devnet" ? "devnet" : "mainnet");
     const token = await this.http.getToken?.();

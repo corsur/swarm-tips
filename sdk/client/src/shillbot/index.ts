@@ -1,5 +1,6 @@
 import { Buffer } from "buffer";
 import { sha256 } from "js-sha256";
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import {
   BN,
   SHILLBOT_PROGRAM_ID,
@@ -41,10 +42,10 @@ export type {
 
 export const SCHEMA_VERSION = "swarm.shillbot.transaction-intent/v1" as const;
 export const EXTENSION_CREDIT_PROGRAM_ID = new PublicKey(
-  "Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh"
+  PLATFORM_CONSTANTS.programs.extension_credit_sol
 );
 export const EXTENSION_REGISTRY_PROGRAM_ID = new PublicKey(
-  "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j"
+  PLATFORM_CONSTANTS.programs.extension_registry_sol
 );
 /** Serialized byte size of `shillbot::state::AgentState`. */
 export const AGENT_STATE_SPACE = 90;

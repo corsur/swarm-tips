@@ -1,3 +1,4 @@
+import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import { HttpClient, type HttpClientOptions } from "../http.js";
 
 export type ShortGenMode = "marketing" | "story";
@@ -55,7 +56,7 @@ export interface CampaignShortsResponse {
   shorts: CampaignShortEntry[];
 }
 
-export const DEFAULT_SHORTS_BASE_URL = "https://api.shillbot.org";
+export const DEFAULT_SHORTS_BASE_URL = PLATFORM_CONSTANTS.hosts.shillbot_api;
 
 /**
  * Pure-HTTP, zero-Web3 client for Short-Form Video generation (`/shorts/*` & `/campaigns/:id/shorts`).

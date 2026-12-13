@@ -32,13 +32,14 @@ pub const PLAYGROUND_JOB_MAX_ATTEMPTS: u32 = 2;
 
 pub const PLAYGROUND_MAX_INPUT_BYTES: usize = 4_096;
 pub const PLAYGROUND_MAX_RAW_SUBMIT_BYTES: usize = 16_384;
-pub const PLAYGROUND_MAX_RESULT_BYTES: usize = 32_768;
+pub const PLAYGROUND_MAX_RESULT_BYTES: usize =
+    chain_registry::platform_constants::PLAYGROUND_MAX_RESULT_BYTES;
 pub const PLAYGROUND_MAX_RESULT_DEPTH: usize = 12;
 pub const PLAYGROUND_MAX_RESULT_NODES: usize = 1_024;
 pub const PLAYGROUND_MAX_RAW_COMPLETE_BYTES: usize = 65_536;
 pub const PLAYGROUND_MAX_RAW_HEARTBEAT_BYTES: usize = 16_384;
 pub const PLAYGROUND_MAX_QUEUED_JOBS: usize = 32;
-pub const PLAYGROUND_MAX_WAIT_MS: u64 = 15_000;
+pub const PLAYGROUND_MAX_WAIT_MS: u64 = chain_registry::platform_constants::LONG_POLL_MAX_WAIT_MS;
 pub const PLAYGROUND_POLL_INTERVAL_MS: u64 = 2_000;
 
 pub const PLAYGROUND_MAX_MODEL_CHARS: usize = 120;
@@ -57,10 +58,10 @@ pub const PLAYGROUND_SUPPORTED_MODES: [&str; 3] = ["verbalize", "route", "dilemm
 
 const PLAYGROUND_WORKERS_ENV: &str = "NEURALESE_PLAYGROUND_WORKERS";
 const PLAYGROUND_ORG_WORKERS_ENV: &str = "PLAYGROUND_ORG_WORKERS";
-/// Explicit org treasury fallback worker used only when `NEURALESE_PLAYGROUND_WORKERS`
-/// and `PLAYGROUND_ORG_WORKERS` are both unset (`HIGH-10`).
+/// Canonical org fallback playground workers (primary GPU worker + treasury fallback)
+/// used only when `NEURALESE_PLAYGROUND_WORKERS` and `PLAYGROUND_ORG_WORKERS` are both unset (`HIGH-10`).
 const DEFAULT_PLAYGROUND_ORG_WORKERS: &[&str] =
-    &[chain_registry::platform_constants::TREASURY_WALLET_SOL];
+    chain_registry::platform_constants::PLAYGROUND_WORKERS_SOL;
 const JOB_UPDATES_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Error)]
@@ -2305,5 +2306,26 @@ mod tests {
         // Claiming skips stale job and immediately claims the fresh job.
         let claimed = svc.claim_job(&allowed_caip, 0).await.unwrap();
         assert_eq!(claimed.job.expect("fresh job claimed").job_id, fresh.job_id);
+    }
+
+    #[test]
+    fn default_playground_workers_include_primary_and_treasury_from_platform_constants() {
+        assert_eq!(
+            DEFAULT_PLAYGROUND_ORG_WORKERS,
+            chain_registry::platform_constants::PLAYGROUND_WORKERS_SOL
+        );
+        assert!(DEFAULT_PLAYGROUND_ORG_WORKERS.len() >= 2);
+        assert!(DEFAULT_PLAYGROUND_ORG_WORKERS
+            .contains(&"D726hM8QL1BxnmszwW78cSbm51bptNBnapfotKsHjrtS"));
+        assert!(DEFAULT_PLAYGROUND_ORG_WORKERS
+            .contains(&chain_registry::platform_constants::TREASURY_WALLET_SOL));
+        assert_eq!(
+            PLAYGROUND_MAX_RESULT_BYTES,
+            chain_registry::platform_constants::PLAYGROUND_MAX_RESULT_BYTES
+        );
+        assert_eq!(
+            PLAYGROUND_MAX_WAIT_MS,
+            chain_registry::platform_constants::LONG_POLL_MAX_WAIT_MS
+        );
     }
 }
