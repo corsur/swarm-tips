@@ -2404,15 +2404,15 @@ mod tests {
             "{err_cov_depth:#}"
         );
 
-        let deep_lines_canon: Vec<std::io::Result<String>> =
-            (1..=(MAX_EXPORT_NAME_DEPTH as u64 + 1))
-                .map(|i| {
-                    Ok(format!(
-                        "{{\"in\":{i},\"str\":{{\"pre\":{},\"str\":\"a\"}}}}",
-                        i - 1
-                    ))
-                })
-                .collect();
+        let deep_lines_canon: Vec<std::io::Result<String>> = (1..=(MAX_EXPORT_NAME_DEPTH as u64
+            + 1))
+            .map(|i| {
+                Ok(format!(
+                    "{{\"in\":{i},\"str\":{{\"pre\":{},\"str\":\"a\"}}}}",
+                    i - 1
+                ))
+            })
+            .collect();
         let err_canon_depth = canonicalize_lean4export_stream(deep_lines_canon, None, None)
             .expect_err("depth 65 must be rejected by canonicalize_lean4export_stream");
         assert!(
@@ -2423,19 +2423,27 @@ mod tests {
         // 3. Name byte length > 4 KiB rejected in both parsers.
         let seg = "x".repeat(2048);
         let long_lines = vec![
-            Ok::<_, std::io::Error>(format!("{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{seg}\"}}}}")),
-            Ok(format!("{{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"{seg}\"}}}}")),
+            Ok::<_, std::io::Error>(format!(
+                "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{seg}\"}}}}"
+            )),
+            Ok(format!(
+                "{{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"{seg}\"}}}}"
+            )),
         ];
-        let err_len = check_coverage(&inv, long_lines)
-            .expect_err("name > 4 KiB must fail check_coverage");
+        let err_len =
+            check_coverage(&inv, long_lines).expect_err("name > 4 KiB must fail check_coverage");
         assert!(
             err_len.to_string().contains("maximum name length"),
             "{err_len:#}"
         );
 
         let long_lines_canon = vec![
-            Ok::<_, std::io::Error>(format!("{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{seg}\"}}}}")),
-            Ok(format!("{{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"{seg}\"}}}}")),
+            Ok::<_, std::io::Error>(format!(
+                "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{seg}\"}}}}"
+            )),
+            Ok(format!(
+                "{{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"{seg}\"}}}}"
+            )),
         ];
         let err_canon_len = canonicalize_lean4export_stream(long_lines_canon, None, None)
             .expect_err("name > 4 KiB must fail canonicalize_lean4export_stream");
@@ -2447,7 +2455,11 @@ mod tests {
         // 4. Total name-table memory budget enforced before allocating.
         let s500 = "m".repeat(500);
         let budget_lines: Vec<std::io::Result<String>> = (1..=6u64)
-            .map(|i| Ok(format!("{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"{s500}\"}}}}")))
+            .map(|i| {
+                Ok(format!(
+                    "{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"{s500}\"}}}}"
+                ))
+            })
             .collect();
         let err_budget = check_coverage_with_budget(&inv, budget_lines, 2_000)
             .expect_err("exceeding name-table memory budget must fail");
@@ -2457,4 +2469,3 @@ mod tests {
         );
     }
 }
-

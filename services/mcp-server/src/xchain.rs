@@ -403,7 +403,9 @@ pub fn build_evm_settle_call(
         decode_evm_sig(&oc_sigs[2])?,
     ];
 
-    let call = evm_chain::build_settle_parts(contract, cert, oc, live_sigs_bytes, oc_sigs_bytes);
+    let call =
+        evm_chain::try_build_settle_parts(contract, cert, oc, live_sigs_bytes, oc_sigs_bytes)
+            .map_err(|e| format!("invalid EVM settle signature: {e}"))?;
     let (to, data, value) = call.to_hex_parts();
     Ok(json!({
         "action": "settle",

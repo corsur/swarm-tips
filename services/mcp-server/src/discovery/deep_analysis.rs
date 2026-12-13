@@ -272,7 +272,10 @@ async fn read_bounded_bytes(
             .content_length()
             .is_some_and(|n| n > u64::try_from(max_bytes).unwrap_or(u64::MAX))
     {
-        tracing::warn!(max_bytes, "layer3 response exceeded byte cap via content-length");
+        tracing::warn!(
+            max_bytes,
+            "layer3 response exceeded byte cap via content-length"
+        );
         return None;
     }
     let cap = resp
@@ -291,7 +294,10 @@ async fn read_bounded_bytes(
         let remaining = max_bytes.saturating_sub(buf.len());
         if chunk.len() > remaining {
             if reject_on_overflow {
-                tracing::warn!(max_bytes, "layer3 response exceeded byte cap while streaming");
+                tracing::warn!(
+                    max_bytes,
+                    "layer3 response exceeded byte cap while streaming"
+                );
                 return None;
             }
             buf.extend_from_slice(&chunk[..remaining]);
@@ -1086,4 +1092,3 @@ mod tests {
         }
     }
 }
-

@@ -21,7 +21,6 @@ use crate::comms::{
     CommsError, CommsService, CreateRoomRequest, InitLatentUploadRequest, SendLatentMessageRequest,
     SendRoomTextRequest, SetLatentCapabilitiesRequest,
 };
-pub use crate::comms::{LATENT_IP_CLUSTER_WINDOW_SECS, MAX_INIT_UPLOADS_PER_IP_CLUSTER};
 use crate::comms_playground::{
     PlaygroundCompleteRequest, PlaygroundError, PlaygroundHeartbeatRequest,
     PlaygroundSubmitRequest, PLAYGROUND_MAX_INPUT_BYTES, PLAYGROUND_MAX_RAW_COMPLETE_BYTES,
@@ -486,9 +485,8 @@ impl CommsHttpState {
             let jti = payload.jti.clone();
             let wallet_owned = payload.w.clone();
             let used_at = chrono::Utc::now();
-            let expires_at =
-                chrono::DateTime::from_timestamp(payload.exp.saturating_add(60), 0)
-                    .unwrap_or(used_at);
+            let expires_at = chrono::DateTime::from_timestamp(payload.exp.saturating_add(60), 0)
+                .unwrap_or(used_at);
             let claimed = db
                 .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
                     move |tx_db, tx| {
@@ -3157,7 +3155,10 @@ mod tests {
         let expired_input = format!("{WS_TICKET_PREFIX}.{expired_b64}");
         let mut mac = HmacSha256::new_from_slice(&replica_a.ws_ticket_key).unwrap();
         mac.update(expired_input.as_bytes());
-        let expired_ticket = format!("{expired_input}.{}", hex::encode(mac.finalize().into_bytes()));
+        let expired_ticket = format!(
+            "{expired_input}.{}",
+            hex::encode(mac.finalize().into_bytes())
+        );
         assert!(matches!(
             replica_b.consume_ws_ticket(&expired_ticket).await,
             Err(CommsError::Unauthorized(_))

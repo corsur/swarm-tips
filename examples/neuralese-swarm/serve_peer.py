@@ -78,6 +78,7 @@ from protocol import (
     SwarmCommsClient,
     _wallet_to_caip10,
     encode_kv_safetensors,
+    fetch_peer_direct_blob,
     list_official_codecs,
     validate_and_load_kv_safetensors,
 )

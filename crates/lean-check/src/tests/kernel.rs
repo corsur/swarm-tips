@@ -1048,8 +1048,8 @@ fn high13_inspect_lean4export_enforces_line_size_and_name_table_caps() {
         Cursor::new(b"{\"meta\":\"".to_vec())
             .chain(std::io::repeat(b'a').take((MAX_EXPORT_LINE_BYTES + 128) as u64)),
     );
-    let err_line1 = inspect_lean4export_reader(oversized_first, &allow)
-        .expect_err("line 1 > 16 MiB must fail");
+    let err_line1 =
+        inspect_lean4export_reader(oversized_first, &allow).expect_err("line 1 > 16 MiB must fail");
     assert!(
         err_line1.contains("exceeded maximum allowed size"),
         "unexpected error: {err_line1}"
@@ -1132,4 +1132,3 @@ fn high13_inspect_lean4export_enforces_line_size_and_name_table_caps() {
         "unexpected error: {err_budget}"
     );
 }
-

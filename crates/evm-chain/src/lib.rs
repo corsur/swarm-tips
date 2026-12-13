@@ -1136,8 +1136,8 @@ mod tests {
             live_sigs,
             oc_sigs,
         );
-        let via_try = try_build_settle_parts([0x11; 20], cert_parts, oc_parts, live_sigs, oc_sigs)
-            .unwrap();
+        let via_try =
+            try_build_settle_parts([0x11; 20], cert_parts, oc_parts, live_sigs, oc_sigs).unwrap();
         let typed = build_settle(
             Address::from([0x11u8; 20]),
             sample_cert(),

@@ -1662,7 +1662,8 @@ mod chain_tag_tests {
         let mut bad_tid = base_cert.clone();
         bad_tid.tournament_id = m.tournament_id.saturating_add(1);
         assert_eq!(
-            verify_lock_authorization(&m, &bad_tid, &zero_sig, &pool, chain_tag, 5_000).unwrap_err(),
+            verify_lock_authorization(&m, &bad_tid, &zero_sig, &pool, chain_tag, 5_000)
+                .unwrap_err(),
             CoordinationError::XCertMismatch.into()
         );
         assert_eq!(
@@ -1674,7 +1675,8 @@ mod chain_tag_tests {
         let mut bad_role = base_cert.clone();
         bad_role.a_is_p1 = 2;
         assert_eq!(
-            verify_lock_authorization(&m, &bad_role, &zero_sig, &pool, chain_tag, 5_000).unwrap_err(),
+            verify_lock_authorization(&m, &bad_role, &zero_sig, &pool, chain_tag, 5_000)
+                .unwrap_err(),
             CoordinationError::XCertMismatch.into()
         );
         assert_eq!(
@@ -1687,7 +1689,8 @@ mod chain_tag_tests {
         quote_over.quote_timestamp = 5_000;
         quote_over.quote_max_age_secs = 5_001;
         assert_eq!(
-            verify_lock_authorization(&m, &quote_over, &zero_sig, &pool, chain_tag, 5_000).unwrap_err(),
+            verify_lock_authorization(&m, &quote_over, &zero_sig, &pool, chain_tag, 5_000)
+                .unwrap_err(),
             CoordinationError::XDeadlinePassed.into()
         );
 
@@ -1696,7 +1699,8 @@ mod chain_tag_tests {
         late_lock.quote_timestamp = 8_201;
         late_lock.quote_max_age_secs = 60;
         assert_eq!(
-            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 8_201).unwrap_err(),
+            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 8_201)
+                .unwrap_err(),
             CoordinationError::XDeadlinePassed.into()
         );
     }

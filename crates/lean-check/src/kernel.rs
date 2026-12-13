@@ -1,3 +1,5 @@
+use std::io::BufRead;
+
 use serde::{Deserialize, Serialize};
 
 use crate::lexer::is_lean_ident_continue;
@@ -207,8 +209,12 @@ pub fn inspect_lean4export_reader<R: std::io::BufRead>(
     let mut first_line_idx = 0usize;
     let first_line = loop {
         first_line_idx = first_line_idx.saturating_add(1);
-        let Some(line) =
-            read_bounded_line(&mut reader, &mut raw_buf, MAX_EXPORT_LINE_BYTES, first_line_idx)?
+        let Some(line) = read_bounded_line(
+            &mut reader,
+            &mut raw_buf,
+            MAX_EXPORT_LINE_BYTES,
+            first_line_idx,
+        )?
         else {
             return Err("lean4export produced empty output".to_string());
         };

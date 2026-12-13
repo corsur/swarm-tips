@@ -2363,4 +2363,3 @@ fn high10_reputable_eigentrust_floor_rejects_dust_and_admits_anchored_contributo
     // Anchor-awarded bug bounty still qualifies regardless of EigenTrust score:
     assert!(reputation_qualifies_for_reputable_tier(0.0, 1));
 }
-

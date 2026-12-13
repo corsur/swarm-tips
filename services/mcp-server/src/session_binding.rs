@@ -569,7 +569,8 @@ impl McpSessionBinding {
                                     firestore::errors::FirestoreErrorPublicGenericDetails::new(
                                         "session_expired_or_changed".into(),
                                     ),
-                                    "session expired or binding changed during token refresh".into(),
+                                    "session expired or binding changed during token refresh"
+                                        .into(),
                                 ),
                             ),
                         ));
@@ -1303,7 +1304,10 @@ mod tests {
         assert_eq!(after_verified_at.0.timestamp(), ten_days_ago.timestamp());
 
         // Idle-expired session fails both `resolve_verified` and `resolve_access_token`.
-        assert!(binding.resolve_verified("sess-idle-expired").await.is_none());
+        assert!(binding
+            .resolve_verified("sess-idle-expired")
+            .await
+            .is_none());
         assert!(binding
             .resolve_access_token("sess-idle-expired")
             .await
@@ -1328,4 +1332,3 @@ mod tests {
         assert_eq!(redact_session_id_for_log(&redacted), redacted);
     }
 }
-

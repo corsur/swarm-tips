@@ -2790,7 +2790,13 @@ mod tests {
 
         // 1) Out-of-range equivocation step counts (> 4) are rejected.
         assert_eq!(
-            plan_counter_equivocation(m, TERMINAL_STEP_COUNT + 1, TERMINAL_STEP_COUNT + 1, true, 3_000),
+            plan_counter_equivocation(
+                m,
+                TERMINAL_STEP_COUNT + 1,
+                TERMINAL_STEP_COUNT + 1,
+                true,
+                3_000
+            ),
             Err(XChainCoreError::BadOutcome)
         );
         assert_eq!(
@@ -2960,7 +2966,7 @@ mod tests {
     #[test]
     fn high01_late_mirror_open_claim_capped_at_step_plus_two_and_dispute_close() {
         let (m, pool) = locked_match_and_pool(true); // P1 local, D = 2000, W = 3600
-        // Step 1: normal deadline = 9200, late-mirror deadline = 12800 (D + 3*W).
+                                                     // Step 1: normal deadline = 9200, late-mirror deadline = 12800 (D + 3*W).
         assert_eq!(late_mirror_open_deadline(2_000, 3_600, 1).unwrap(), 12_800);
         let cp1_lose = cp(1, 255, 255, 2, 255); // TimeoutP2Wins = LoseAll for P1
         assert!(plan_open_xclaim(m, pool, cp1_lose, 12_800).is_ok());

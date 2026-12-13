@@ -647,4 +647,3 @@ fn med07_simproc_declare_syntax_cat_unconditional_and_non_modifier_same_line_fai
         valid_let_in.find("prefix").unwrap()
     ));
 }
-

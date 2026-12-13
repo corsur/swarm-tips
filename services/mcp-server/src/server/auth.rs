@@ -340,8 +340,7 @@ impl SwarmTipsMcp {
                 .register_wallet_with_verification(wallet, is_verified)
                 .await
             {
-                let session_ref =
-                    crate::session_binding::redact_session_id_for_log(session_label);
+                let session_ref = crate::session_binding::redact_session_id_for_log(session_label);
                 tracing::warn!(
                     wallet = %wallet,
                     session_id = %session_ref,

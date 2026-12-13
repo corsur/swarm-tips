@@ -2181,7 +2181,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn high10_high20_high21_worker_allowlist_result_shape_poll_interval_and_expired_cleanup() {
+    async fn high10_high20_high21_worker_allowlist_result_shape_poll_interval_and_expired_cleanup()
+    {
         // HIGH-20: fallback poll interval raised to 2,000 ms.
         assert_eq!(PLAYGROUND_POLL_INTERVAL_MS, 2_000);
 
@@ -2190,21 +2191,26 @@ mod tests {
         let reputable_pk = sol_pk(81);
         let allowed_caip = inbox::mailbox_address(&allowed_pk).unwrap();
         let reputable_caip = inbox::mailbox_address(&reputable_pk).unwrap();
-        let inbox = Arc::new(Inbox::new_for_test());
-        inbox.seed_wallet_verified_for_test(&reputable_caip);
-        inbox.seed_reputation_for_test(reputation_indexer::AgentReputation {
-            wallet: reputable_pk.clone(),
-            eigentrust_score: 0.5,
-            rank: 1,
-            rank_normalized: 1.0,
-            is_anchor: false,
-            settlements_received: 5,
-            settlements_paid: 2,
-            bug_bounties_received: 1,
-            counterparty_count: 4,
-            computed_at: Utc::now(),
-            newest_edge_settled_at: Some(Utc::now()),
-        });
+        let inbox = Arc::new(
+            Inbox::new_for_test()
+                .with_test_wallet_verified(&reputable_caip)
+                .with_test_reputation(
+                    &reputable_pk,
+                    reputation_indexer::AgentReputation {
+                        wallet: reputable_pk.clone(),
+                        eigentrust_score: 0.5,
+                        rank: 1,
+                        rank_normalized: 1.0,
+                        is_anchor: false,
+                        settlements_received: 5,
+                        settlements_paid: 2,
+                        bug_bounties_received: 1,
+                        counterparty_count: 4,
+                        computed_at: Utc::now(),
+                        newest_edge_settled_at: Some(Utc::now()),
+                    },
+                ),
+        );
         let svc = PlaygroundService::new_with_workers(None, inbox, [&allowed_pk]);
         assert!(svc.is_authorized_playground_worker(&allowed_caip).await);
         assert!(
@@ -2285,17 +2291,18 @@ mod tests {
             .unwrap();
         assert_eq!(svc.status().await.unwrap().queued_jobs, 1);
 
-        // Stale doc must have transitioned to Failed("expired").
-        let stale_view = svc.get_job(&stale.job_id, 0).await.unwrap();
-        assert_eq!(stale_view.status, PlaygroundJobStatus::Failed);
-        assert_eq!(stale_view.error.as_deref(), Some("expired"));
+        // Stale doc must have transitioned to Failed("expired") and return NotFound on get_job.
+        let stale_err = svc.get_job(&stale.job_id, 0).await.unwrap_err();
+        assert!(matches!(stale_err, PlaygroundError::NotFound(_)));
+        {
+            let store = svc.mem_store.lock().unwrap_or_else(|p| p.into_inner());
+            let stale_doc = store.jobs.get(&stale.job_id).expect("stale doc present");
+            assert_eq!(stale_doc.status, PlaygroundJobStatus::Failed);
+            assert_eq!(stale_doc.error.as_deref(), Some("expired"));
+        }
 
         // Claiming skips stale job and immediately claims the fresh job.
         let claimed = svc.claim_job(&allowed_caip, 0).await.unwrap();
-        assert_eq!(
-            claimed.job.expect("fresh job claimed").job_id,
-            fresh.job_id
-        );
+        assert_eq!(claimed.job.expect("fresh job claimed").job_id, fresh.job_id);
     }
 }
-

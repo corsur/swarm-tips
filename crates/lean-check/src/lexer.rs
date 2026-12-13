@@ -217,14 +217,7 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
 /// `@[...]`) in Two-Stage mode while allowing ordinary local variable and
 /// binder identifiers (`let init := 0`, `fun prefix => ...`, `(postfix : List Nat)`).
 pub const TWO_STAGE_COMMAND_ONLY_FORBIDDEN: &[&str] = &[
-    "init",
-    "prefix",
-    "postfix",
-    "notation",
-    "infix",
-    "infixl",
-    "infixr",
-    "export",
+    "init", "prefix", "postfix", "notation", "infix", "infixl", "infixr", "export",
 ];
 const RESERVED_ROOTS: &[&str] = &[
     "SwarmVerifyTarget",

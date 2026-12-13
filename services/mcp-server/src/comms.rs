@@ -1311,6 +1311,7 @@ impl CommsService {
     // 3. Universal Neuralese Upload, Validation, Send & Streaming Fetch
     // -----------------------------------------------------------------------
 
+    #[cfg(test)]
     pub async fn init_latent_upload(
         &self,
         from_caip10: &str,
@@ -1381,10 +1382,7 @@ impl CommsService {
 
         let now = Utc::now();
         let coop_quota_authorized = self
-            .room_owner_qualifies_for_elevated_coop_quota(
-                &auth.room_id,
-                auth.room_owner.as_deref(),
-            )
+            .room_owner_qualifies_for_elevated_coop_quota(&auth.room_id, auth.room_owner.as_deref())
             .await;
         self.check_and_increment_latent_quota(
             from_caip10,
@@ -2491,6 +2489,7 @@ impl CommsService {
     /// `Reputable` or allowlisted coordinator), uploads debit the dedicated
     /// cooperative-room bucket (`50 pkts / 128 MiB/day`) so cold/DM/self-minted
     /// rooms stay strictly locked at `5 pkts / 16 MiB/day` (`HIGH-23`).
+    #[allow(clippy::too_many_arguments)]
     async fn check_and_increment_latent_quota(
         &self,
         wallet: &str,
@@ -5460,25 +5459,31 @@ mod tests {
             server.uri(),
             "tok".into(),
         ));
-        let inbox = Arc::new(Inbox::new_for_test());
         let coord = sol_caip(70);
         let worker = sol_caip(71);
+        let coord_pk = inbox::caip10_address(&coord).to_string();
         // HIGH-23: `coord` holds Reputable standing so its `swarm:coop-bench` qualifies
         // for the elevated 50-pkt/day collaborative quota.
-        inbox.seed_wallet_verified_for_test(&coord);
-        inbox.seed_reputation_for_test(reputation_indexer::AgentReputation {
-            wallet: inbox::caip10_address(&coord).to_string(),
-            eigentrust_score: 0.15,
-            rank: 1,
-            rank_normalized: 1.0,
-            is_anchor: false,
-            settlements_received: 5,
-            settlements_paid: 2,
-            bug_bounties_received: 0,
-            counterparty_count: 3,
-            computed_at: Utc::now(),
-            newest_edge_settled_at: Some(Utc::now()),
-        });
+        let inbox = Arc::new(
+            Inbox::new_for_test()
+                .with_test_wallet_verified(&coord)
+                .with_test_reputation(
+                    &coord_pk,
+                    reputation_indexer::AgentReputation {
+                        wallet: coord_pk.clone(),
+                        eigentrust_score: 0.15,
+                        rank: 1,
+                        rank_normalized: 1.0,
+                        is_anchor: false,
+                        settlements_received: 5,
+                        settlements_paid: 2,
+                        bug_bounties_received: 0,
+                        counterparty_count: 3,
+                        computed_at: Utc::now(),
+                        newest_edge_settled_at: Some(Utc::now()),
+                    },
+                ),
+        );
         let hub = Arc::new(RealtimeHub::new());
         let svc = CommsService::new_for_test(inbox, hub, storage);
 
@@ -6267,4 +6272,3 @@ mod tests {
         );
     }
 }
-
