@@ -303,10 +303,10 @@ describe("Wave-2 S4 security remediation regressions", () => {
       "check-program-parity.sh"
     );
 
-    it("accepts exact allowlisted IDs and rejects regex injection payloads", () => {
+    it("accepts exact allowlisted IDs and rejects pre_audit and regex injection payloads", () => {
       for (const valid of [
         "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P",
-        "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j",
+        "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
         "V4_PROXY_BASE",
       ]) {
         const res = spawnSync("bash", [allowlistScript, valid], {
@@ -320,6 +320,9 @@ describe("Wave-2 S4 security remediation regressions", () => {
       }
 
       for (const malicious of [
+        // pre_audit devnet-only programs must remain excluded from mainnet auto-deploy
+        "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j",
+        "Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh",
         ".*",
         "2qq.*",
         "evil|V4_PROXY_BASE",
