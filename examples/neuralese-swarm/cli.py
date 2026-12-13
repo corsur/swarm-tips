@@ -16,6 +16,7 @@ Subcommands:
   neuralese audit-byzantine [--episodes 64]          Run white-box PGD-KV, anomaly AUROC & ostracism audit
   neuralese train-v2    <precache|train|...>         Train multi-domain Plato's Key v2 translator & Procrustes maps
   neuralese coop-suite  [--translator ...]           Run latent vs. English cooperation & monitorability benchmark
+  neuralese serve-peer  [--codec v2|v3] [...]        Run Outbound Live GPU Peer for Live Playground & Zero-English Swarm rooms
 """
 
 from __future__ import annotations
@@ -587,6 +588,15 @@ def cmd_coop_suite(args: argparse.Namespace) -> None:
     coop_suite_main(args.extra_args)
 
 
+def cmd_serve_peer(args: argparse.Namespace) -> None:
+    from serve_peer import run_from_args
+
+    if args.peer_codec is None:
+        args.peer_codec = args.codec if args.codec != DEFAULT_CODEC_ID else "v2"
+    summary = run_from_args(args, comms_url=args.comms_url, auth_url=args.auth_url)
+    print(json.dumps(summary, indent=2))
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="neuralese",
@@ -690,6 +700,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cs.add_argument("extra_args", nargs=argparse.REMAINDER)
 
+    from serve_peer import build_serve_peer_parser
+
+    p_sp = sub.add_parser(
+        "serve-peer",
+        help="Run Outbound Live GPU Peer for Live Playground and Zero-English Swarm rooms",
+    )
+    build_serve_peer_parser(p_sp, default_codec=None)
+
     return p
 
 
@@ -718,6 +736,8 @@ def main(argv: list[str] | None = None) -> None:
         cmd_train_v2(args)
     elif args.cmd == "coop-suite":
         cmd_coop_suite(args)
+    elif args.cmd == "serve-peer":
+        cmd_serve_peer(args)
 
 
 if __name__ == "__main__":

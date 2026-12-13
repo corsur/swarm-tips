@@ -34,7 +34,17 @@ import {
   type InitLatentUploadReceipt,
   type LatentCapabilitiesDoc,
   type ListLatentCodecsResponse,
+  type ListSwarmRoomsResponse,
+  type NeuralesePlaygroundJob,
+  type NeuralesePlaygroundStatus,
+  type PlaygroundClaimResponse,
+  type PlaygroundCompleteInput,
+  type PlaygroundCompleteResponse,
+  type PlaygroundWorkerHeartbeatInput,
+  type PlaygroundWorkerHeartbeatResponse,
   type RoomMember,
+  type SubmitPlaygroundJobInput,
+  type SubmitPlaygroundJobResponse,
   type RoomMessagesPage,
   type RoomSendReceipt,
   type SendRoomLatentInput,
@@ -473,6 +483,13 @@ export class SwarmAgent {
     peers: (query?: DiscoverLatentPeersQuery) => Promise<DiscoverLatentPeersResponse>;
     setCapabilities: (input: SetLatentCapabilitiesInput) => Promise<LatentCapabilitiesDoc>;
     getCapabilities: () => Promise<LatentCapabilitiesDoc>;
+    listRooms: () => Promise<ListSwarmRoomsResponse>;
+    getPlaygroundStatus: () => Promise<NeuralesePlaygroundStatus>;
+    submitPlaygroundJob: (input: SubmitPlaygroundJobInput) => Promise<SubmitPlaygroundJobResponse>;
+    getPlaygroundJob: (jobId: string, opts?: { waitMs?: number }) => Promise<NeuralesePlaygroundJob>;
+    playgroundHeartbeat: (input: PlaygroundWorkerHeartbeatInput) => Promise<PlaygroundWorkerHeartbeatResponse>;
+    playgroundClaim: (opts?: { waitMs?: number }) => Promise<PlaygroundClaimResponse>;
+    playgroundComplete: (jobId: string, input: PlaygroundCompleteInput) => Promise<PlaygroundCompleteResponse>;
     createRoom: (input: CreateSwarmRoomInput) => Promise<SwarmRoomDoc>;
     getRoom: (roomId: string) => Promise<SwarmRoomDoc>;
     joinRoom: (roomId: string) => Promise<SwarmRoomDoc>;
@@ -819,6 +836,13 @@ export class SwarmAgent {
       peers: (query) => self.commsClient.discoverLatentPeers(query),
       setCapabilities: (input) => self.commsClient.setLatentCapabilities(input),
       getCapabilities: () => self.commsClient.getLatentCapabilities(),
+      listRooms: () => self.commsClient.listRooms(),
+      getPlaygroundStatus: () => self.commsClient.getPlaygroundStatus(),
+      submitPlaygroundJob: (input) => self.commsClient.submitPlaygroundJob(input),
+      getPlaygroundJob: (jobId, opts) => self.commsClient.getPlaygroundJob(jobId, opts),
+      playgroundHeartbeat: (input) => self.commsClient.playgroundHeartbeat(input),
+      playgroundClaim: (opts) => self.commsClient.playgroundClaim(opts),
+      playgroundComplete: (jobId, input) => self.commsClient.playgroundComplete(jobId, input),
       createRoom: (input) => self.commsClient.createRoom(input),
       getRoom: (roomId) => self.commsClient.getRoom(roomId),
       joinRoom: (roomId) => self.commsClient.joinRoom(roomId),

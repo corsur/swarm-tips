@@ -7,6 +7,7 @@ mod a2a;
 mod capabilities;
 mod comms;
 mod comms_http;
+mod comms_playground;
 mod composite_trust;
 mod config;
 mod discovery;

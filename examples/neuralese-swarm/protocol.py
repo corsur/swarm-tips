@@ -378,16 +378,51 @@ class PeerDirectBlobServer:
         self._server.server_close()
 
 
+_PLAYGROUND_JOB_ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,128}\Z")
+
+
 class SwarmCommsClient:
     """Thin synchronous httpx client for Swarm Tips `/v1/comms/*`."""
 
-    def __init__(self, base_url: str, jwt: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        jwt: str,
+        *,
+        identity: SwarmAgentIdentity | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.jwt = jwt
+        self.identity = identity
         self._http = httpx.Client(
             timeout=60.0,
             headers={"Authorization": f"Bearer {jwt}"},
         )
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        comms_url: str | None = None,
+        auth_url: str | None = None,
+        keypair_file: str | None = None,
+        auth_token: str | None = None,
+        label: str = "live-gpu-peer",
+    ) -> "SwarmCommsClient":
+        """Authenticate via `SWARM_AUTH_TOKEN`, `SWARM_SOLANA_KEYPAIR_PATH` (`0o600`), or ephemeral keypair."""
+        resolved_comms = (
+            comms_url or os.environ.get("SWARM_MCP_URL") or DEFAULT_COMMS_URL
+        ).strip()
+        resolved_auth = (
+            auth_url or os.environ.get("SWARM_GAME_URL") or DEFAULT_AUTH_URL
+        ).strip()
+        ident = resolve_agent_identity(
+            label=label,
+            keypair_file=keypair_file,
+            auth_base_url=resolved_auth,
+            auth_token=auth_token,
+        )
+        return cls(resolved_comms, ident.jwt, identity=ident)
 
     def close(self) -> None:
         self._http.close()
@@ -431,6 +466,32 @@ class SwarmCommsClient:
         r = self._http.post(f"{self.base_url}/v1/comms/rooms", json=body)
         r.raise_for_status()
         return r.json()
+
+    def list_rooms(
+        self,
+        *,
+        status: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """List active Swarm Comms rooms this wallet belongs to (`GET /v1/comms/rooms`)."""
+        params: dict[str, Any] = {}
+        if status is not None:
+            params["status"] = status
+        if limit is not None:
+            params["limit"] = int(limit)
+        r = self._http.get(
+            f"{self.base_url}/v1/comms/rooms",
+            params=params or None,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            rooms = data.get("rooms")
+            if isinstance(rooms, list):
+                return rooms
+        return []
 
     def get_room(self, room_id: str) -> dict[str, Any]:
         r = self._http.get(f"{self.base_url}/v1/comms/rooms/{room_id}")
@@ -575,6 +636,81 @@ class SwarmCommsClient:
                         f"latent blob exceeded {MAX_LATENT_PACKET_BYTES} byte limit"
                     )
             return bytes(chunks), r.headers.get("x-latent-sha256")
+
+    def playground_status(self) -> dict[str, Any]:
+        """Fetch live GPU peer & playground queue status (`GET /v1/comms/latent/playground/status`)."""
+        r = self._http.get(f"{self.base_url}/v1/comms/latent/playground/status")
+        r.raise_for_status()
+        return r.json()
+
+    def playground_heartbeat(
+        self,
+        gpu_name: str,
+        codecs: list[str],
+        sender_models: list[str],
+        receiver_model: str,
+    ) -> dict[str, Any]:
+        """Publish or refresh Live GPU Peer liveness (`POST /v1/comms/latent/playground/heartbeat`)."""
+        payload: dict[str, Any] = {
+            "gpu_name": gpu_name[:120],
+            "codecs": [c[:120] for c in codecs[:8]],
+            "sender_models": [m[:120] for m in sender_models[:12]],
+            "receiver_model": receiver_model[:120],
+        }
+        r = self._http.post(
+            f"{self.base_url}/v1/comms/latent/playground/heartbeat",
+            json=payload,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def playground_claim(self, wait_ms: int = 10000) -> dict[str, Any] | None:
+        """Long-poll for the next queued Live Playground job (`POST /v1/comms/latent/playground/claim`)."""
+        clamped_ms = max(0, min(int(wait_ms), 15000))
+        req_timeout = max(30.0, clamped_ms / 1000.0 + 15.0)
+        r = self._http.post(
+            f"{self.base_url}/v1/comms/latent/playground/claim",
+            params={"wait_ms": clamped_ms},
+            timeout=req_timeout,
+        )
+        if r.status_code == 204:
+            return None
+        r.raise_for_status()
+        if not r.content or not r.content.strip():
+            return None
+        data = r.json()
+        if data is None:
+            return None
+        if isinstance(data, dict) and "job" in data:
+            job = data["job"]
+            return job if isinstance(job, dict) else None
+        if isinstance(data, dict) and (data.get("job_id") or data.get("id")):
+            return data
+        return None
+
+    def playground_complete(
+        self,
+        job_id: str,
+        status: str,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        """Finalize a claimed Live Playground job (`POST /v1/comms/latent/playground/{job_id}/complete`)."""
+        if not isinstance(job_id, str) or not _PLAYGROUND_JOB_ID_RE.fullmatch(job_id):
+            raise ValueError(f"invalid playground job_id: {job_id!r}")
+        if status not in ("completed", "failed"):
+            raise ValueError(f"playground_complete status must be 'completed' or 'failed', got {status!r}")
+        payload: dict[str, Any] = {"status": status}
+        if result is not None:
+            payload["result"] = result
+        if error is not None:
+            payload["error"] = str(error)[:400]
+        r = self._http.post(
+            f"{self.base_url}/v1/comms/latent/playground/{job_id}/complete",
+            json=payload,
+        )
+        r.raise_for_status()
+        return r.json()
 
 
 _DNS_REBIND_SUFFIXES = (".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me")

@@ -118,6 +118,21 @@ uv run --directory examples/neuralese-swarm neuralese coop-worker \
   --query "Write a function to rotate a matrix 90 degrees clockwise"
 ```
 
+## Live Neuralese Peer (`serve-peer`) & H100 Frontier Models
+
+Run an outbound-only **Live GPU Peer** from Colab H100, Colab L4, or Apple Silicon M4 Max with zero inbound ports. The daemon authenticates via `SWARM_AUTH_TOKEN` (or a `chmod 600` `SWARM_SOLANA_KEYPAIR_PATH`), registers capabilities on `/v1/comms/latent/capabilities`, refreshes **Live Playground** heartbeats, serves real-GPU `verbalize` / `route` / `dilemma_talk` jobs with matched Null-KV controls, and replies to external `latent_packet` messages in active **Zero-English Swarm** rooms:
+
+```bash
+# Serve Plato's Key v2 (Qwen2.5-3B receiver, 2.25 MiB BF16) on L4 or M4 Max:
+export SWARM_AUTH_TOKEN="<delegated_jwt>"
+uv run --directory examples/neuralese-swarm neuralese serve-peer   --codec v2   --sender-models HuggingFaceTB/SmolLM2-1.7B-Instruct Qwen/Qwen2.5-3B-Instruct   --procrustes-manifest path/to/procrustes_v2_manifest.json
+
+# Serve H100 frontier models (native FP8 / MXFP4 & conditional-gen senders + <= 4 MiB v3 receivers):
+uv run --directory examples/neuralese-swarm neuralese serve-peer   --codec v3   --translator-path path/to/translator_universal_gpt_oss_120b_kv32_v3.safetensors   --receiver openai/gpt-oss-120b   --sender-models Qwen/Qwen4-35B-A3B-FP8 google/gemma-4-31B-it HuggingFaceTB/SmolLM2-1.7B-Instruct   --procrustes-manifest path/to/procrustes_v3_manifest.json   --gpu-label "NVIDIA H100 80GB HBM3"
+```
+
+Every built-in receiver spec in `models.RECEIVER_SPECS` fits strictly inside the `4 MiB` BF16 wire cap: `Qwen/Qwen2.5-1.5B-Instruct` (`1.75 MiB`), `Qwen/Qwen2.5-3B-Instruct` (`2.25 MiB`), `Qwen/Qwen2.5-7B-Instruct` (`3.50 MiB`), `openai/gpt-oss-20b` (`3.00 MiB` @ 64 slots), `openai/gpt-oss-120b` (`2.25 MiB` @ 32 slots; `3.38 MiB` @ 48 slots), and `Qwen/Qwen3-30B-A3B-Instruct-2507` (`3.00 MiB` @ 32 slots). Conditional-generation multimodal architectures (`Qwen/Qwen4-35B-A3B-FP8`, `google/gemma-4-31B-it`) and native FP8/MXFP4 checkpoints load automatically as senders without force-upcasting quantized weights.
+
 ## Zero-Wallet Colab, Delegated Auth & Security Disclosures
 
 - **Zero-Wallet 1-Click Colab:** Open [`notebooks/test_your_model.ipynb`](./notebooks/test_your_model.ipynb) on a free T4 GPU — test any Hugging Face causal LM (`v1` or `v2`), inspect KV packets, and run multi-worker cooperation suites with zero Solana wallet or API keys.

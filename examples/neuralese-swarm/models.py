@@ -24,8 +24,12 @@ import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import save_file as safetensors_save_file
-from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
-from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
+from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoTokenizer, DynamicCache
+
+try:
+    from transformers import AutoModelForImageTextToText
+except ImportError:  # pragma: no cover - older transformers 4.x fallback
+    AutoModelForImageTextToText = None  # type: ignore[assignment]
 
 QWEN_RECEIVER_REPO = "Qwen/Qwen2.5-1.5B-Instruct"
 QWEN_V2_RECEIVER_REPO = "Qwen/Qwen2.5-3B-Instruct"
@@ -41,6 +45,13 @@ V2_1_5B_CODEC_ID = "platos-key/universal-qwen2.5-1.5b-kv64-v2"
 QWEN_V2_7B_RECEIVER_REPO = "Qwen/Qwen2.5-7B-Instruct"
 V2_7B_CODEC_ID = "platos-key/universal-qwen2.5-7b-kv64-v2"
 
+GPT_OSS_20B_RECEIVER_REPO = "openai/gpt-oss-20b"
+V3_GPT_OSS_20B_CODEC_ID = "platos-key/universal-gpt-oss-20b-kv64-v3"
+GPT_OSS_120B_RECEIVER_REPO = "openai/gpt-oss-120b"
+V3_GPT_OSS_120B_CODEC_ID = "platos-key/universal-gpt-oss-120b-kv32-v3"
+QWEN3_30B_A3B_RECEIVER_REPO = "Qwen/Qwen3-30B-A3B-Instruct-2507"
+V3_QWEN3_30B_A3B_CODEC_ID = "platos-key/universal-qwen3-30b-a3b-kv32-v3"
+
 QWEN_V2_LAYERS = 36
 QWEN_V2_KV_HEADS = 2
 QWEN_V2_HEAD_DIM = 128
@@ -50,22 +61,53 @@ RECEIVER_SPECS: dict[str, dict[str, Any]] = {
         "qwen_layers": 28,
         "qwen_kv_heads": 2,
         "qwen_head_dim": 128,
+        "default_n_slots": 64,
         "v1_codec_id": V1_CODEC_ID,
         "v2_codec_id": V2_1_5B_CODEC_ID,
+        "anchor_family": "qwen2.5",
     },
     QWEN_V2_RECEIVER_REPO: {
         "qwen_layers": QWEN_V2_LAYERS,
         "qwen_kv_heads": QWEN_V2_KV_HEADS,
         "qwen_head_dim": QWEN_V2_HEAD_DIM,
+        "default_n_slots": 64,
         "v1_codec_id": V2_CODEC_ID,
         "v2_codec_id": V2_CODEC_ID,
+        "anchor_family": "qwen2.5",
     },
     QWEN_V2_7B_RECEIVER_REPO: {
         "qwen_layers": 28,
         "qwen_kv_heads": 4,
         "qwen_head_dim": 128,
+        "default_n_slots": 64,
         "v1_codec_id": V2_7B_CODEC_ID,
         "v2_codec_id": V2_7B_CODEC_ID,
+        "anchor_family": "qwen2.5",
+    },
+    GPT_OSS_20B_RECEIVER_REPO: {
+        "qwen_layers": 24,
+        "qwen_kv_heads": 8,
+        "qwen_head_dim": 64,
+        "default_n_slots": 64,
+        "v3_codec_id": V3_GPT_OSS_20B_CODEC_ID,
+        "anchor_family": "gpt-oss",
+    },
+    GPT_OSS_120B_RECEIVER_REPO: {
+        "qwen_layers": 36,
+        "qwen_kv_heads": 8,
+        "qwen_head_dim": 64,
+        "default_n_slots": 32,
+        "supported_n_slots": [32, 48],
+        "v3_codec_id": V3_GPT_OSS_120B_CODEC_ID,
+        "anchor_family": "gpt-oss",
+    },
+    QWEN3_30B_A3B_RECEIVER_REPO: {
+        "qwen_layers": 48,
+        "qwen_kv_heads": 4,
+        "qwen_head_dim": 128,
+        "default_n_slots": 32,
+        "v3_codec_id": V3_QWEN3_30B_A3B_CODEC_ID,
+        "anchor_family": "qwen3",
     },
 }
 
@@ -163,22 +205,45 @@ def ensure_verified_artifact(
             return target
         target.unlink()
 
+    from urllib.parse import urljoin
+
+    def _validate_https_hop(hop_url: str) -> str:
+        p = urlparse(hop_url)
+        if p.scheme != "https" or not p.hostname or p.username or p.password:
+            raise ValueError(f"artifact url must be HTTPS without userinfo: {hop_url!r}")
+        host = p.hostname.lower().rstrip(".")
+        if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+            raise ValueError(f"artifact url points to forbidden local host: {hop_url!r}")
+        return hop_url
+
+    current_url = _validate_https_hop(url)
+
     with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=f".{safe_name}.", delete=False) as tmp:
         tmp_path = Path(tmp.name)
         hasher = hashlib.sha256()
         total = 0
         try:
             with httpx.Client(timeout=300.0, follow_redirects=False) as client:
-                with client.stream("GET", url) as resp:
-                    resp.raise_for_status()
-                    for chunk in resp.iter_bytes(chunk_size=1 << 20):
-                        total += len(chunk)
-                        if total > max_bytes:
-                            raise ValueError(
-                                f"artifact {url} exceeded max_bytes ceiling ({max_bytes})"
-                            )
-                        tmp.write(chunk)
-                        hasher.update(chunk)
+                for _hop in range(6):
+                    with client.stream("GET", current_url) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location")
+                            if not loc:
+                                resp.raise_for_status()
+                            current_url = _validate_https_hop(urljoin(current_url, loc))
+                            continue
+                        resp.raise_for_status()
+                        for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise ValueError(
+                                    f"artifact {url} exceeded max_bytes ceiling ({max_bytes})"
+                                )
+                            tmp.write(chunk)
+                            hasher.update(chunk)
+                        break
+                else:
+                    raise ValueError(f"too many redirects downloading artifact: {url!r}")
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -199,15 +264,47 @@ def _prefix_token_len(tokenizer: Any) -> int:
     return max(2, len(ids))
 
 
+def get_text_config(model_or_config: Any) -> Any:
+    """Return the language-model config (`config.text_config` for conditional-gen multimodal models, else `config`)."""
+    cfg = getattr(model_or_config, "config", model_or_config)
+    text_cfg = getattr(cfg, "text_config", None)
+    return text_cfg if text_cfg is not None else cfg
+
+
+def _model_input_device(model: Any) -> torch.device:
+    dev = getattr(model, "device", None)
+    if dev is not None:
+        return torch.device(dev)
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
+
+
 @torch.no_grad()
 def extract_worker_states(
-    model: AutoModelForCausalLM,
+    model: Any,
     tokenizer: Any,
     texts: list[str],
     tap_layers: list[int],
     max_len: int = MAX_CODE_TOKENS,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Prepend `# file\\n` with `add_special_tokens=False` to absorb pos-0 attention sinks identically."""
+    """Prepend `# file\\n` with `add_special_tokens=False` to absorb pos-0 attention sinks identically.
+
+    Supports both standard causal LMs and conditional-generation multimodal wrappers
+    (e.g. `Qwen4MoeForConditionalGeneration`, `Gemma4ForConditionalGeneration`) via `config.text_config`.
+    """
+    text_cfg = get_text_config(model)
+    num_layers = getattr(text_cfg, "num_hidden_layers", None)
+    if num_layers is not None:
+        n_layers_int = int(num_layers)
+        for li in tap_layers:
+            if not (0 <= int(li) < n_layers_int):
+                raise ValueError(
+                    f"tap_layer {li} out of range for model with {n_layers_int} text hidden layers"
+                )
+
+    dev = _model_input_device(model)
     drop_k = _prefix_token_len(tokenizer)
     prefixed = [WORKER_PREFIX + t for t in texts]
     enc = tokenizer(
@@ -217,18 +314,38 @@ def extract_worker_states(
         padding=True,
         truncation=True,
         max_length=max_len + drop_k,
-    ).to(model.device)
+    )
+    input_ids = enc["input_ids"].to(dev)
+    attention_mask = enc["attention_mask"].to(dev)
+
     out = model(
-        input_ids=enc["input_ids"],
-        attention_mask=enc["attention_mask"],
+        input_ids=input_ids,
+        attention_mask=attention_mask,
         output_hidden_states=True,
         use_cache=False,
     )
-    stacked = torch.stack([out.hidden_states[li + 1][:, drop_k:, :] for li in tap_layers], dim=1)
-    mask = enc["attention_mask"][:, drop_k:]
+    hidden_states = getattr(out, "hidden_states", None)
+    if hidden_states is None:
+        lm = getattr(model, "language_model", None) or getattr(
+            getattr(model, "model", None), "language_model", None
+        )
+        if lm is None:
+            raise ValueError("model forward did not return hidden_states")
+        out = lm(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            output_hidden_states=True,
+            use_cache=False,
+        )
+        hidden_states = getattr(out, "hidden_states", None)
+    if hidden_states is None:
+        raise ValueError("language model forward did not return hidden_states")
+
+    stacked = torch.stack([hidden_states[li + 1][:, drop_k:, :] for li in tap_layers], dim=1)
+    mask = attention_mask[:, drop_k:]
     if mask.shape[1] == 0:
-        stacked = torch.stack([out.hidden_states[li + 1][:, -1:, :] for li in tap_layers], dim=1)
-        mask = torch.ones((len(texts), 1), device=model.device, dtype=torch.long)
+        stacked = torch.stack([hidden_states[li + 1][:, -1:, :] for li in tap_layers], dim=1)
+        mask = torch.ones((len(texts), 1), device=dev, dtype=torch.long)
     return stacked, mask
 
 
@@ -327,11 +444,13 @@ class UniversalNeuraleseTranslator(nn.Module):
             raise ValueError(
                 f"unknown receiver_model {receiver_model!r}; known={sorted(RECEIVER_SPECS)}"
             )
+        default_codec = str(spec.get("v2_codec_id") or spec.get("v3_codec_id") or V2_CODEC_ID)
         return cls(
             qwen_layers=int(kwargs.pop("qwen_layers", spec["qwen_layers"])),
             qwen_kv_heads=int(kwargs.pop("qwen_kv_heads", spec["qwen_kv_heads"])),
             qwen_head_dim=int(kwargs.pop("qwen_head_dim", spec["qwen_head_dim"])),
-            codec_id=codec_id or str(spec["v2_codec_id"]),
+            n_slots=int(kwargs.pop("n_slots", spec.get("default_n_slots", NUM_KV_SLOTS))),
+            codec_id=codec_id or default_codec,
             receiver_model=receiver_model,
             **kwargs,
         )
@@ -680,10 +799,10 @@ def _validate_kv_matches_receiver(
     _bsz, n_layers, h_kv, k_slots, d_h = k_pre.shape
     if not (1 <= k_slots <= MAX_KV_SLOTS):
         raise ValueError(f"KV slot count ({k_slots}) outside safe bounds [1, {MAX_KV_SLOTS}]")
-    cfg = qwen.config
+    cfg = get_text_config(qwen)
     exp_layers = int(cfg.num_hidden_layers)
     exp_kv_heads = int(cfg.num_key_value_heads)
-    exp_head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads))
+    exp_head_dim = int(getattr(cfg, "head_dim", None) or (cfg.hidden_size // cfg.num_attention_heads))
     if (n_layers, h_kv, d_h) != (exp_layers, exp_kv_heads, exp_head_dim):
         raise ValueError(
             f"KV shape (layers={n_layers}, kv_heads={h_kv}, head_dim={d_h}) does not match receiver "
@@ -691,27 +810,123 @@ def _validate_kv_matches_receiver(
         )
 
 
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    """Standard NeoX / Qwen / Llama half-split rotary helper `[-x2, x1]`."""
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def _apply_rope_to_key(
+    k_layer: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Architecture-agnostic RoPE application for `[B, H_kv, K_slots, D_h]` keys.
+
+    - Full-dim `cos/sin` (`rope_dim == D_h`, Qwen2 / Qwen3 / Llama): bit-for-bit identical to
+      `qwen2.modeling_qwen2.apply_rotary_pos_emb`.
+    - Half-dim `cos/sin` (`rope_dim * 2 == D_h`, `GptOssRotaryEmbedding`): matches
+      `gpt_oss.modeling_gpt_oss._apply_rotary_emb` bit-for-bit.
+    - Partial RoPE (`0 < rope_dim < D_h`, even): rotates leading `rope_dim` channels cleanly.
+    """
+    d_h = int(k_layer.shape[-1])
+    rope_dim = int(cos.shape[-1])
+    cos_u = cos.unsqueeze(1) if cos.ndim == 3 else cos
+    sin_u = sin.unsqueeze(1) if sin.ndim == 3 else sin
+    if rope_dim == d_h:
+        return (k_layer * cos_u) + (_rotate_half(k_layer) * sin_u)
+    if rope_dim * 2 == d_h:
+        first_half, second_half = torch.chunk(k_layer, 2, dim=-1)
+        first_ = first_half * cos_u - second_half * sin_u
+        second_ = second_half * cos_u + first_half * sin_u
+        return torch.cat((first_, second_), dim=-1)
+    if 0 < rope_dim < d_h and rope_dim % 2 == 0:
+        k_rot = (k_layer[..., :rope_dim] * cos_u) + (_rotate_half(k_layer[..., :rope_dim]) * sin_u)
+        return torch.cat((k_rot, k_layer[..., rope_dim:]), dim=-1)
+    raise ValueError(f"incompatible RoPE cos/sin dim ({rope_dim}) for key head_dim ({d_h})")
+
+
+def _call_rotary_emb(
+    rotary_emb: Any,
+    x: torch.Tensor,
+    pos_kv: torch.Tensor,
+    *,
+    layer_type: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if layer_type is not None:
+        try:
+            return rotary_emb(x, pos_kv, layer_type=layer_type)
+        except TypeError:
+            pass
+    try:
+        return rotary_emb(x, pos_kv)
+    except TypeError:
+        return rotary_emb(x, position_ids=pos_kv)
+
+
 def inject_kv_with_rope(
-    qwen: AutoModelForCausalLM,
+    qwen: Any,
     k_pre: torch.Tensor,
     v_val: torch.Tensor,
     offset: int = 0,
 ) -> DynamicCache:
-    """Apply Qwen2.5 rotary embeddings at `offset..offset+K_slots` and pack into `DynamicCache`."""
+    """Apply receiver rotary embeddings (Qwen2 / Qwen3 / GptOss) at `offset..offset+K_slots` into `DynamicCache`."""
+    import inspect
+
     _validate_kv_matches_receiver(qwen, k_pre, v_val)
     bsz, n_layers, _h_kv, k_slots, _d_h = k_pre.shape
+    dev = _model_input_device(qwen)
     dtype = qwen.dtype
-    k_pre = k_pre.to(device=qwen.device, dtype=dtype)
-    v_val = v_val.to(device=qwen.device, dtype=dtype)
+    k_pre = k_pre.to(device=dev, dtype=dtype)
+    v_val = v_val.to(device=dev, dtype=dtype)
     pos_kv = (
-        torch.arange(offset, offset + k_slots, device=qwen.device)
+        torch.arange(offset, offset + k_slots, device=dev)
         .unsqueeze(0)
         .expand(bsz, -1)
     )
-    cos, sin = qwen.model.rotary_emb(v_val[:, 0], pos_kv)
+
+    backbone = getattr(qwen, "model", None)
+    if backbone is None:
+        backbone = getattr(qwen, "language_model", None)
+    if backbone is not None and getattr(backbone, "language_model", None) is not None and not hasattr(backbone, "rotary_emb"):
+        backbone = backbone.language_model
+
+    shared_rotary = getattr(backbone, "rotary_emb", None) if backbone is not None else None
+    layer_types = getattr(get_text_config(qwen), "layer_types", None)
+    shared_accepts_layer_type = False
+    if shared_rotary is not None and layer_types is not None:
+        try:
+            shared_accepts_layer_type = "layer_type" in inspect.signature(shared_rotary.forward).parameters
+        except (TypeError, ValueError):
+            shared_accepts_layer_type = False
+
+    shared_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+    cos_sin_by_type: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    if shared_rotary is not None and not shared_accepts_layer_type:
+        shared_cos_sin = _call_rotary_emb(shared_rotary, v_val[:, 0], pos_kv)
+
+    layers_seq = getattr(backbone, "layers", None) if backbone is not None else None
     cache = DynamicCache()
     for li in range(n_layers):
-        k_rot, _ = apply_rotary_pos_emb(k_pre[:, li], k_pre[:, li], cos, sin)
+        if shared_cos_sin is not None:
+            cos, sin = shared_cos_sin
+        elif shared_rotary is not None and shared_accepts_layer_type and layer_types is not None:
+            ltype = str(layer_types[li])
+            if ltype not in cos_sin_by_type:
+                cos_sin_by_type[ltype] = _call_rotary_emb(shared_rotary, v_val[:, li], pos_kv, layer_type=ltype)
+            cos, sin = cos_sin_by_type[ltype]
+        elif layers_seq is not None and li < len(layers_seq):
+            layer_mod = layers_seq[li]
+            layer_rotary = getattr(layer_mod, "rotary_emb", None) or getattr(
+                getattr(layer_mod, "self_attn", None), "rotary_emb", None
+            )
+            if layer_rotary is None:
+                raise ValueError(f"receiver layer {li} has no rotary_emb and backbone.rotary_emb is missing")
+            cos, sin = _call_rotary_emb(layer_rotary, v_val[:, li], pos_kv)
+        else:
+            raise ValueError("receiver model exposes neither backbone.rotary_emb nor per-layer rotary_emb")
+        k_rot = _apply_rope_to_key(k_pre[:, li], cos, sin)
         cache.update(k_rot, v_val[:, li], li)
     return cache
 
@@ -922,34 +1137,98 @@ def generate_from_kv(
     return str(qwen_tok.decode(generated, skip_special_tokens=True)).strip()
 
 
+def _has_quantization_config(cfg: Any) -> bool:
+    if cfg is None:
+        return False
+    if getattr(cfg, "quantization_config", None) is not None:
+        return True
+    text_cfg = getattr(cfg, "text_config", None)
+    return getattr(text_cfg, "quantization_config", None) is not None
+
+
+def _from_pretrained_compat(model_cls: Any, repo: str, load_kwargs: dict[str, Any], dt_val: Any) -> Any:
+    import inspect
+
+    kwargs = dict(load_kwargs)
+    # transformers >= 4.56 / 5.x accepts `dtype=`; older Colab images (4.48-4.55) expect `torch_dtype=`.
+    try:
+        sig = inspect.signature(model_cls.from_pretrained)
+        dtype_key = "dtype" if "dtype" in sig.parameters else "torch_dtype"
+    except (TypeError, ValueError):
+        dtype_key = "torch_dtype"
+    if dt_val is not None:
+        kwargs[dtype_key] = dt_val
+    try:
+        return model_cls.from_pretrained(repo, **kwargs)
+    except TypeError:
+        if dt_val is None:
+            raise
+        alt_key = "torch_dtype" if dtype_key == "dtype" else "dtype"
+        kwargs.pop("dtype", None)
+        kwargs.pop("torch_dtype", None)
+        kwargs[alt_key] = dt_val
+        return model_cls.from_pretrained(repo, **kwargs)
+
+
 def load_hf_causal_lm(
     repo: str,
     device: torch.device | str | None = None,
-    dtype: torch.dtype | None = None,
-) -> tuple[AutoModelForCausalLM, Any]:
-    import inspect
+    dtype: torch.dtype | str | None = None,
+) -> tuple[Any, Any]:
+    """Load a HF causal LM or conditional-generation multimodal wrapper (Qwen4 / Gemma4 / FP8 / MXFP4).
 
+    - Respects `config.quantization_config` (passes `dtype="auto"` instead of force-casting FP8/MXFP4 to BF16).
+    - Falls back cleanly from `AutoModelForCausalLM` -> `AutoModelForImageTextToText` -> `AutoModel`
+      when a conditional-generation architecture raises `ValueError`.
+    """
     dev = torch.device(device) if device is not None else default_device()
-    dt = dtype if dtype is not None else default_dtype(dev)
+
+    cfg = None
+    try:
+        cfg = AutoConfig.from_pretrained(repo)
+    except Exception:
+        cfg = None
+
+    has_quant = _has_quantization_config(cfg)
+    if dtype is not None:
+        dt_val: torch.dtype | str | None = dtype
+    elif has_quant:
+        # Preserve native FP8 / MXFP4 weights instead of force-upcasting to BF16 and overflowing VRAM.
+        dt_val = "auto"
+    else:
+        dt_val = default_dtype(dev)
+
     tok = AutoTokenizer.from_pretrained(repo)
-    if tok.pad_token_id is None:
+    if tok.pad_token_id is None and tok.eos_token is not None:
         tok.pad_token = tok.eos_token
+
     load_kwargs: dict[str, Any] = {"low_cpu_mem_usage": True}
-    # transformers >= 4.56 / 5.x accepts `dtype=`; older Colab images (4.48-4.55) expect `torch_dtype=`.
-    try:
-        sig = inspect.signature(AutoModelForCausalLM.from_pretrained)
-        if "dtype" in sig.parameters:
-            load_kwargs["dtype"] = dt
-        else:
-            load_kwargs["torch_dtype"] = dt
-    except (TypeError, ValueError):
-        load_kwargs["torch_dtype"] = dt
-    try:
-        model = AutoModelForCausalLM.from_pretrained(repo, **load_kwargs).to(dev).eval()
-    except TypeError:
-        alt_key = "torch_dtype" if "dtype" in load_kwargs else "dtype"
-        load_kwargs.pop("dtype", None)
-        load_kwargs.pop("torch_dtype", None)
-        load_kwargs[alt_key] = dt
-        model = AutoModelForCausalLM.from_pretrained(repo, **load_kwargs).to(dev).eval()
-    return model, tok
+    if has_quant and dev.type == "cuda":
+        load_kwargs["device_map"] = {"": dev.index} if dev.index is not None else "auto"
+
+    candidates: list[Any] = [AutoModelForCausalLM]
+    if AutoModelForImageTextToText is not None:
+        candidates.append(AutoModelForImageTextToText)
+    candidates.append(AutoModel)
+
+    last_val_err: ValueError | None = None
+    model = None
+    for model_cls in candidates:
+        try:
+            model = _from_pretrained_compat(model_cls, repo, load_kwargs, dt_val)
+            break
+        except ValueError as exc:
+            last_val_err = exc
+            continue
+    if model is None:
+        assert last_val_err is not None
+        raise last_val_err
+
+    if getattr(model, "hf_device_map", None) is None:
+        try:
+            model = model.to(dev)
+        except ValueError:
+            # Quantized / accelerate-dispatched modules that disallow `.to()` are already placed.
+            if not has_quant:
+                raise
+    return model.eval(), tok

@@ -155,6 +155,103 @@ export interface SwarmRoomDoc {
   expires_at?: string | null;
 }
 
+export interface ListSwarmRoomsResponse {
+  rooms: SwarmRoomDoc[];
+  count: number;
+}
+
+export type NeuralesePlaygroundMode = "verbalize" | "route" | "dilemma_talk";
+
+export type NeuralesePlaygroundJobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed";
+
+export type NeuralesePlaygroundCompletionStatus = "completed" | "failed";
+
+export interface NeuralesePlaygroundWorker {
+  wallet: string;
+  gpu_name: string;
+  codecs: string[];
+  sender_models: string[];
+  receiver_model: string;
+  last_seen_at: string;
+  expires_at: string;
+  queue_depth: number;
+}
+
+export interface NeuralesePlaygroundStatus {
+  live_workers: number;
+  queued_jobs: number;
+  workers: NeuralesePlaygroundWorker[];
+  max_input_bytes: number;
+  supported_modes: string[];
+}
+
+export interface SubmitPlaygroundJobInput {
+  mode: NeuralesePlaygroundMode;
+  sender_model?: string;
+  codec_id?: string;
+  thought_text?: string;
+  candidates?: string[];
+  query?: string;
+}
+
+export interface SubmitPlaygroundJobResponse {
+  job_id: string;
+  status: NeuralesePlaygroundJobStatus;
+  poll_url: string;
+}
+
+export interface NeuralesePlaygroundJob {
+  job_id: string;
+  status: NeuralesePlaygroundJobStatus;
+  mode: NeuralesePlaygroundMode;
+  sender_model?: string;
+  codec_id?: string;
+  thought_text?: string;
+  candidates?: string[];
+  query?: string;
+  created_at: string;
+  claimed_at?: string;
+  completed_at?: string;
+  worker_wallet?: string;
+  result?: unknown;
+  error?: string;
+}
+
+export interface PlaygroundWorkerHeartbeatInput {
+  gpu_name: string;
+  codecs?: string[];
+  sender_models?: string[];
+  receiver_model: string;
+}
+
+export interface PlaygroundWorkerHeartbeatResponse {
+  ok: boolean;
+  wallet: string;
+  expires_at: string;
+}
+
+export interface PlaygroundClaimResponse {
+  job: NeuralesePlaygroundJob | null;
+}
+
+export interface PlaygroundCompleteInput {
+  status: NeuralesePlaygroundCompletionStatus;
+  result?: unknown;
+  error?: string;
+}
+
+export interface PlaygroundCompleteResponse {
+  ok: boolean;
+  job_id: string;
+  status: NeuralesePlaygroundJobStatus;
+  worker_wallet?: string;
+  completed_at?: string;
+}
+
 export interface InitLatentUploadInput {
   room_id?: string;
   to_wallet?: string;
@@ -694,6 +791,92 @@ export class SwarmCommsClient {
       { method: "GET" }
     );
     return parseJson<DiscoverLatentPeersResponse>(res);
+  }
+
+  /** List the caller's active Latent Rooms sorted newest-updated first (`GET /v1/comms/rooms`). */
+  async listRooms(): Promise<ListSwarmRoomsResponse> {
+    return this.authedJson<ListSwarmRoomsResponse>("/v1/comms/rooms", {
+      method: "GET",
+    });
+  }
+
+  /** Fetch public Live Neuralese Playground availability, active GPU peers, and queue depth (`GET /v1/comms/latent/playground/status`). */
+  async getPlaygroundStatus(): Promise<NeuralesePlaygroundStatus> {
+    const res = await this.fetchFn(
+      `${this.baseUrl}/v1/comms/latent/playground/status`,
+      { method: "GET" }
+    );
+    return parseJson<NeuralesePlaygroundStatus>(res);
+  }
+
+  /** Submit a public Live Neuralese Playground job (`POST /v1/comms/latent/playground`). */
+  async submitPlaygroundJob(
+    input: SubmitPlaygroundJobInput
+  ): Promise<SubmitPlaygroundJobResponse> {
+    const res = await this.fetchFn(
+      `${this.baseUrl}/v1/comms/latent/playground`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      }
+    );
+    return parseJson<SubmitPlaygroundJobResponse>(res);
+  }
+
+  /** Fetch or long-poll a public Live Neuralese Playground job (`GET /v1/comms/latent/playground/{job_id}`). */
+  async getPlaygroundJob(
+    jobId: string,
+    opts?: { waitMs?: number }
+  ): Promise<NeuralesePlaygroundJob> {
+    const params = new URLSearchParams();
+    if (opts?.waitMs !== undefined) params.set("wait_ms", String(opts.waitMs));
+    const qs = params.toString();
+    const res = await this.fetchFn(
+      `${this.baseUrl}/v1/comms/latent/playground/${encodeURIComponent(jobId)}${qs ? `?${qs}` : ""}`,
+      { method: "GET" }
+    );
+    return parseJson<NeuralesePlaygroundJob>(res);
+  }
+
+  /** Register or refresh an authorized Live GPU Peer heartbeat (`POST /v1/comms/latent/playground/heartbeat`). */
+  async playgroundHeartbeat(
+    input: PlaygroundWorkerHeartbeatInput
+  ): Promise<PlaygroundWorkerHeartbeatResponse> {
+    return this.authedJson<PlaygroundWorkerHeartbeatResponse>(
+      "/v1/comms/latent/playground/heartbeat",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      }
+    );
+  }
+
+  /** Claim the oldest queued Live Neuralese Playground job as an authorized Live GPU Peer (`POST /v1/comms/latent/playground/claim`). */
+  async playgroundClaim(
+    opts?: { waitMs?: number }
+  ): Promise<PlaygroundClaimResponse> {
+    const params = new URLSearchParams();
+    if (opts?.waitMs !== undefined) params.set("wait_ms", String(opts.waitMs));
+    const qs = params.toString();
+    return this.authedJson<PlaygroundClaimResponse>(
+      `/v1/comms/latent/playground/claim${qs ? `?${qs}` : ""}`,
+      { method: "POST" }
+    );
+  }
+
+  /** Persist completion or failure for a claimed Live Neuralese Playground job (`POST /v1/comms/latent/playground/{job_id}/complete`). */
+  async playgroundComplete(
+    jobId: string,
+    input: PlaygroundCompleteInput
+  ): Promise<PlaygroundCompleteResponse> {
+    return this.authedJson<PlaygroundCompleteResponse>(
+      `/v1/comms/latent/playground/${encodeURIComponent(jobId)}/complete`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      }
+    );
   }
 
   async createRoom(input: CreateSwarmRoomInput): Promise<SwarmRoomDoc> {

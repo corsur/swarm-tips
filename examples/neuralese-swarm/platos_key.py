@@ -39,6 +39,8 @@ from models import (
     default_device,
     default_dtype,
     file_sha256,
+    get_text_config,
+    load_hf_causal_lm,
 )
 
 
@@ -408,15 +410,11 @@ def fit_platos_key_for_model(
     n_anchors = len(anchor_layers)
     n_fit_docs = max(160, int(len(codes) * 0.88))
 
-    tok = AutoTokenizer.from_pretrained(source_repo)
-    if tok.pad_token_id is None:
-        tok.pad_token = tok.eos_token
+    model, tok = load_hf_causal_lm(source_repo, device=dev)
     tok.padding_side = "right"
-    model = AutoModelForCausalLM.from_pretrained(
-        source_repo, dtype=dt, low_cpu_mem_usage=True
-    ).to(dev).eval()
-    n_layers = int(model.config.num_hidden_layers)
-    d_src = int(model.config.hidden_size)
+    text_cfg = get_text_config(model)
+    n_layers = int(text_cfg.num_hidden_layers)
+    d_src = int(text_cfg.hidden_size)
 
     near_by_anchor: list[list[int]] = []
     cand_set: set[int] = set()

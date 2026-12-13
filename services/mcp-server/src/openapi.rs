@@ -539,6 +539,137 @@ pub struct CommsListCodecsResponse {
     pub count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsListRoomsResponse {
+    pub rooms: Vec<CommsRoomResponse>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundWorkerSummary {
+    pub wallet: String,
+    pub gpu_name: String,
+    pub codecs: Vec<String>,
+    pub sender_models: Vec<String>,
+    pub receiver_model: String,
+    pub last_seen_at: String,
+    pub expires_at: String,
+    pub queue_depth: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundStatusResponse {
+    pub live_workers: usize,
+    pub queued_jobs: usize,
+    pub workers: Vec<CommsPlaygroundWorkerSummary>,
+    pub max_input_bytes: usize,
+    pub supported_modes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundSubmitRequest {
+    /// Execution mode: `"verbalize"`, `"route"`, or `"dilemma_talk"`.
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundSubmitResponse {
+    pub job_id: String,
+    pub status: String,
+    pub poll_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundJobResponse {
+    pub job_id: String,
+    pub status: String,
+    pub mode: String,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_wallet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundHeartbeatRequest {
+    pub gpu_name: String,
+    #[serde(default)]
+    pub codecs: Vec<String>,
+    #[serde(default)]
+    pub sender_models: Vec<String>,
+    pub receiver_model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundHeartbeatResponse {
+    pub ok: bool,
+    pub wallet: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundClaimedJob {
+    pub job_id: String,
+    pub status: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_wallet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundClaimResponse {
+    pub job: Option<CommsPlaygroundClaimedJob>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundCompleteRequest {
+    /// Final status: `"completed"` or `"failed"`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommsPlaygroundCompleteResponse {
+    pub ok: bool,
+    pub job_id: String,
+    pub status: String,
+    pub worker_wallet: String,
+    pub completed_at: String,
+}
+
 // ---------------------------------------------------------------------------
 // Documented path stubs (pure utoipa metadata — runtime handlers live in
 // inbox_http.rs, comms_http.rs, listings/mod.rs, discovery/mod.rs, reputation*.rs, lib.rs)
@@ -1042,6 +1173,20 @@ async fn doc_comms_rooms_create() {}
 
 #[utoipa::path(
     get,
+    path = "/v1/comms/rooms",
+    operation_id = "comms_list_rooms",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    responses(
+        (status = 200, description = "Caller's active Latent Rooms sorted newest-updated first (max 50)", body = CommsListRoomsResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_list() {}
+
+#[utoipa::path(
+    get,
     path = "/v1/comms/rooms/{room_id}",
     operation_id = "comms_get_room",
     tag = "comms",
@@ -1152,6 +1297,110 @@ async fn doc_comms_rooms_list_messages() {}
 #[allow(dead_code)]
 async fn doc_comms_ws_ticket() {}
 
+#[utoipa::path(
+    get,
+    path = "/v1/comms/latent/playground/status",
+    operation_id = "comms_playground_status",
+    tag = "comms",
+    responses(
+        (status = 200, description = "Live Neuralese Playground availability, active Live GPU Peers, queue depth, and supported Codec modes", body = CommsPlaygroundStatusResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_playground_status() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/latent/playground",
+    operation_id = "comms_playground_submit",
+    tag = "comms",
+    request_body = CommsPlaygroundSubmitRequest,
+    responses(
+        (status = 202, description = "Live Neuralese Playground job queued for a Live GPU Peer", body = CommsPlaygroundSubmitResponse),
+        (status = 400, description = "Invalid mode or missing required fields", body = ApiErrorResponse),
+        (status = 413, description = "Serialized input exceeds 4096 bytes", body = ApiErrorResponse),
+        (status = 429, description = "IP cluster exceeded 12 requests per 600s", body = ApiErrorResponse),
+        (status = 503, description = "No Live GPU Peer online (playground_worker_offline) or queue full (playground_queue_full)", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_playground_submit() {}
+
+#[utoipa::path(
+    get,
+    path = "/v1/comms/latent/playground/{job_id}",
+    operation_id = "comms_playground_get_job",
+    tag = "comms",
+    params(
+        ("job_id" = String, Path, description = "Live Neuralese Playground job identifier"),
+        ("wait_ms" = Option<u64>, Query, description = "Optional long-poll duration in ms (0..=15000)")
+    ),
+    responses(
+        (status = 200, description = "Current Live Neuralese Playground job state and result", body = CommsPlaygroundJobResponse),
+        (status = 400, description = "Malformed job_id", body = ApiErrorResponse),
+        (status = 404, description = "Job not found or expired", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_playground_get_job() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/latent/playground/heartbeat",
+    operation_id = "comms_playground_heartbeat",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    request_body = CommsPlaygroundHeartbeatRequest,
+    responses(
+        (status = 200, description = "Live GPU Peer heartbeat registered with 120s TTL", body = CommsPlaygroundHeartbeatResponse),
+        (status = 400, description = "Invalid GPU or Codec metadata", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not an authorized Live GPU Peer", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_playground_heartbeat() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/latent/playground/claim",
+    operation_id = "comms_playground_claim",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("wait_ms" = Option<u64>, Query, description = "Optional long-poll duration in ms (0..=15000)")
+    ),
+    responses(
+        (status = 200, description = "Refreshes Live GPU Peer heartbeat and returns oldest claimed job (or null)", body = CommsPlaygroundClaimResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not an authorized Live GPU Peer", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_playground_claim() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/comms/latent/playground/{job_id}/complete",
+    operation_id = "comms_playground_complete",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("job_id" = String, Path, description = "Live Neuralese Playground job identifier")
+    ),
+    request_body = CommsPlaygroundCompleteRequest,
+    responses(
+        (status = 200, description = "Job completion persisted and waiting callers notified", body = CommsPlaygroundCompleteResponse),
+        (status = 400, description = "Invalid completion payload or job already finalized", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not the claiming Live GPU Peer", body = ApiErrorResponse),
+        (status = 404, description = "Job not found or expired", body = ApiErrorResponse),
+        (status = 413, description = "Result payload exceeds 32 KiB", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_playground_complete() {}
+
 // ---------------------------------------------------------------------------
 // Security scheme modifier & root OpenApi specification
 // ---------------------------------------------------------------------------
@@ -1226,12 +1475,19 @@ impl Modify for SwarmSecurityAddon {
         doc_comms_latent_init_upload,
         doc_comms_latent_blob,
         doc_comms_rooms_create,
+        doc_comms_rooms_list,
         doc_comms_rooms_get,
         doc_comms_rooms_add_member,
         doc_comms_rooms_close,
         doc_comms_rooms_send_message,
         doc_comms_rooms_list_messages,
         doc_comms_ws_ticket,
+        doc_comms_playground_status,
+        doc_comms_playground_submit,
+        doc_comms_playground_get_job,
+        doc_comms_playground_heartbeat,
+        doc_comms_playground_claim,
+        doc_comms_playground_complete,
     ),
     components(
         schemas(
@@ -1283,6 +1539,18 @@ impl Modify for SwarmSecurityAddon {
             CommsRoomSendReceipt,
             CommsRoomMessagesResponse,
             CommsWsTicketResponse,
+            CommsListRoomsResponse,
+            CommsPlaygroundWorkerSummary,
+            CommsPlaygroundStatusResponse,
+            CommsPlaygroundSubmitRequest,
+            CommsPlaygroundSubmitResponse,
+            CommsPlaygroundJobResponse,
+            CommsPlaygroundHeartbeatRequest,
+            CommsPlaygroundHeartbeatResponse,
+            CommsPlaygroundClaimedJob,
+            CommsPlaygroundClaimResponse,
+            CommsPlaygroundCompleteRequest,
+            CommsPlaygroundCompleteResponse,
         )
     ),
     tags(
@@ -1503,11 +1771,21 @@ mod tests {
             "/v1/comms/rooms/{room_id}/close",
             "/v1/comms/rooms/{room_id}/messages",
             "/v1/comms/ws-ticket",
+            "/v1/comms/latent/playground/status",
+            "/v1/comms/latent/playground",
+            "/v1/comms/latent/playground/{job_id}",
+            "/v1/comms/latent/playground/heartbeat",
+            "/v1/comms/latent/playground/claim",
+            "/v1/comms/latent/playground/{job_id}/complete",
         ];
         let paths = v["paths"].as_object().expect("paths object");
         for p in required_paths {
             assert!(paths.contains_key(p), "missing OpenAPI path: {p}");
         }
+        assert!(
+            paths["/v1/comms/rooms"].get("get").is_some(),
+            "missing GET /v1/comms/rooms in OpenAPI"
+        );
 
         // Guard against utoipa IntoParams defaulting query structs to `in: "path"`.
         for (label, doc) in [
