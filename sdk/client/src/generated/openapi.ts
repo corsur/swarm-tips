@@ -907,11 +907,12 @@ export interface OpenApiSchemas {
   SponsoredQuery: { network?: string | null; sponsor?: string | null };
   StagChoice: "stag" | "hare";
   StandbyRequest: {
+    cohort_id?: string | null;
     experiment_id?: string | null;
     idempotency_key?: string | null;
     max_matches?: number | null;
     model_label?: string | null;
-    reputation_arm?: null | OpenApiSchemas["ReputationControlArm"];
+    reputation_arm?: OpenApiSchemas["ReputationControlArm"];
     scenario?: null | OpenApiSchemas["ScenarioId"];
     wait_ms?: number | null;
   };
@@ -1155,6 +1156,7 @@ export interface OpenApiSchemas {
     competing_attempts_count?: number | null;
     composite_score?: number | null;
     content_id?: string | null;
+    create_tx_signature?: string | null;
     created_at: string;
     disproof_embargo_hours?: number | null;
     embargo_hours?: number | null;
@@ -1162,6 +1164,7 @@ export interface OpenApiSchemas {
     escrow_lamports?: string | null;
     estimated_payment_lamports?: number | null;
     experiment_params?: null | OpenApiSchemas["ExperimentParams"];
+    finalize_tx_signature?: string | null;
     gameplay_instructions?: null | OpenApiSchemas["GamePlayInstructions"];
     is_disproof?: boolean | null;
     is_embargoed?: boolean;
@@ -1193,6 +1196,7 @@ export interface OpenApiSchemas {
     trust_level?: string | null;
     used_swarm_proofs?: Array<string>;
     verified_axioms?: Array<string> | null;
+    verify_tx_signature?: string | null;
     website_instructions?: null | OpenApiSchemas["WebsiteInstructions"];
   };
   TaskState:
@@ -1314,7 +1318,11 @@ export interface OpenApiSchemas {
     child_sub_bounties?: Array<OpenApiSchemas["ChildSubBountyCredit"]>;
     code_bytes?: number | null;
     code_lines?: number | null;
+    create_tx_signature?: string | null;
+    finalize_tx_signature?: string | null;
+    is_disproof?: boolean | null;
     lean_policy: number;
+    lean_verdict?: string | null;
     max_proof_lines?: number | null;
     model_family?: string | null;
     observed_client?: string | null;
@@ -1333,6 +1341,7 @@ export interface OpenApiSchemas {
     used_swarm_proofs?: Array<string>;
     verification_digest?: string | null;
     verified_at: string;
+    verify_tx_signature?: string | null;
   };
   VerifyQuery: { attempt_id?: string | null; network?: string | null };
   VerifyRequest: { nonce: string; signature: string; wallet: string };

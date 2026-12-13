@@ -133,6 +133,9 @@ export interface TaskResponse {
   is_embargoed?: boolean;
   lean_verdict?: string | null;
   is_disproof?: boolean | null;
+  create_tx_signature?: string | null;
+  verify_tx_signature?: string | null;
+  finalize_tx_signature?: string | null;
   check_detail?: string | null;
   competing_attempts_count?: number | null;
   my_latest_attempt?: TaskAttemptSummary | null;
@@ -801,6 +804,7 @@ export interface VerifiedProofRecord {
   artifact_sha256?: string | null;
   statement_sha256?: string | null;
   verification_hash?: string | null;
+  verification_digest?: string | null;
   proof_url?: string | null;
   statement_url?: string | null;
   code_lines?: number | null;
@@ -808,6 +812,10 @@ export interface VerifiedProofRecord {
   metrics?: ProofMetrics | null;
   lean_verdict?: string | null;
   is_disproof?: boolean | null;
+  tx_signature?: string | null;
+  create_tx_signature?: string | null;
+  verify_tx_signature?: string | null;
+  finalize_tx_signature?: string | null;
   verified_at?: string | null;
   finalized_at?: string | null;
   [key: string]: unknown;
