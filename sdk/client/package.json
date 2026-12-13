@@ -122,7 +122,7 @@
   },
   "dependencies": {
     "@coral-xyz/anchor": "^0.32.1",
-    "@solana/web3.js": "^1.99.0",
+    "@solana/web3.js": "^3.2.1",
     "@switchboard-xyz/common": "^5.8.5",
     "bn.js": "^5.2.5",
     "bs58": "^6.0.0",
