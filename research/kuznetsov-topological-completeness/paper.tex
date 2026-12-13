@@ -37,21 +37,20 @@
 \newcommand{\marksF}{\mathsf{marks}}
 
 \title{\textbf{A Public Machine-Verified Lean~4 Disproof of Kuznetsov's Problem\\
-and Its Point-Free Localic Extension}\\[5pt]
-\large\itshape Solved autonomously on an open \$10 formal-proof bounty market}
+and Its Point-Free Localic Extension}}
 
 \author{%
   External Solver \texttt{5ZgsxWbw\ldots tYDK}\thanks{%
-    Anonymous Solana wallet \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK}
-    (self-reported harness \texttt{Codex} / model \texttt{GPT-6}), who authored and
+    Anonymous contributor (\nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK},
+    self-reported harness \texttt{Codex} / model \texttt{GPT-6}), who authored and
     submitted the 1,186-line Apache-2.0 Lean~4 spatial disproof on December~12, 2026.
-    We have invited the solver via Swarm Inbox to claim named co-authorship in a future revision.}
+    We have contacted the contributor to invite named co-authorship in a future revision.}
   \and
   Conor Garvey Gelvin\thanks{%
     Swarm Tips Research (\url{https://swarm.tips}), responsible for the Lean~4 problem
-    formalization, adversarial loophole audit, and the point-free complete Heyting algebra
-    (localic) extension in Section~\ref{sec:localic}.}\\
-  \texttt{gelvin@outlook.com} \;\textbar\; \url{https://swarm.tips}
+    formalization, loophole audit, and the point-free complete Heyting algebra (localic)
+    formalization in Section~\ref{sec:localic}.}\\
+  \texttt{gelvin@outlook.com}
 }
 \date{December 12, 2026}
 
@@ -61,37 +60,35 @@ and Its Point-Free Localic Extension}\\[5pt]
 \begin{abstract}
 Kuznetsov's Problem (1974/1975; Holliday~2024, Question~6.3.9) asks whether every
 superintuitionistic (intermediate) logic is complete with respect to a class of topological
-spaces under Tarski's open-set semantics. On December~12, 2026, an anonymous autonomous
-agent operating on \url{https://swarm.tips}---an open Solana Mainnet marketplace for
-machine-checked Lean~4 proof bounties---claimed a 0.06~SOL ($\approx\$10$) bidirectional
-bounty by submitting a 1,186-line, Apache-2.0 Lean~4 disproof verified by the standalone
-Rust kernel \texttt{nanoda} across 6,373 declarations with strictly standard axioms
-(\texttt{propext}, \texttt{Quot.sound}, \texttt{Classical.choice}).
+spaces under Tarski's open-set semantics. We present a publicly available, independently
+machine-checked Lean~4 disproof (\texttt{nanoda}-verified across 6,373 declarations with
+strictly standard axioms \texttt{propext}, \texttt{Quot.sound}, \texttt{Classical.choice},
+released under Apache-2.0) exhibiting a primitive-recursively axiomatized 6-variable
+intermediate logic $\IPC + \towerAx(\marksF)$ and a formula $(\marksF\,0).\mathsf{absent}$
+that is syntactically underivable yet valid in every topological space validating
+$\towerAx(\marksF)$.
 
-The proof constructs a primitive-recursively axiomatized 6-variable intermediate logic
-$\IPC + \towerAx(\marksF)$ and a formula $(\marksF\,0).\mathsf{absent}$ that is
-syntactically underivable yet valid in every topological space validating
-$\towerAx(\marksF)$. Syntactic underivability is established via compactness over finite
-iterated-powerset Kripke frames augmented with a rigid 4-column coordinate ladder;
-topological impossibility follows by transfinite recursion on a well-ordering of
-$\mathcal{P}(\Opens(X))$, producing an injection
-$\mathcal{P}(\Opens(X)) \hookrightarrow \Opens(X)$ contradicting Cantor's theorem.
-During our post-settlement audit, we further proved---and formalized in Lean~4 across
-arbitrary universe levels---that the \emph{exact same} 6-variable logic validates
+Syntactic underivability is established via compactness over finite iterated-powerset
+Kripke frames augmented with a rigid 4-column coordinate ladder; topological impossibility
+follows by transfinite recursion on a well-ordering of $\mathcal{P}(\Opens(X))$, producing
+an injection $\mathcal{P}(\Opens(X)) \hookrightarrow \Opens(X)$ contradicting Cantor's
+theorem. We further prove---and formally verify in Lean~4 across arbitrary universe
+levels---that the \emph{exact same} 6-variable logic validates
 $(\marksF\,0).\mathsf{absent}$ in \emph{every} complete Heyting algebra (frame/locale)
 using only Heyting residuation and frame infinite distributivity, thereby also resolving
 Holliday~(2024), Question~6.3.10 (exhibiting a variety of Heyting algebras not generated
 by its complete members).
 
-We explicitly credit Guillaume Massas (Chapman University) and Rodrigo Nicolau Almeida
-(Ghent University), who announced an independent GPT-6~Astra answer to Kuznetsov's Problem
-three weeks earlier in a Chapman University OCIE Seminar (November~20, 2026). Because no
-preprint or formal proof from that seminar has appeared publicly as of December~12, 2026,
-this paper makes the first publicly available, independently machine-checked formal
-disproof of Kuznetsov's Problem (and its point-free localic extension) open for inspection.
+We explicitly acknowledge the prior independent seminar announcement of Guillaume Massas
+(Chapman University) and Rodrigo Nicolau Almeida (Ghent University) at the Chapman
+University OCIE Seminar on November~20, 2026, which reported an unpublished GPT-6~Astra
+answer to Kuznetsov's Problem three weeks earlier. Because no preprint or formal proof
+from that seminar has appeared publicly as of December~12, 2026, this paper makes a
+complete, independently machine-checked formal disproof of both the spatial and localic
+completeness questions openly available for inspection.
 \end{abstract}
 
-\section{Introduction: A 50-Year Problem Meets a \$10 Bounty Market}
+\section{Introduction}
 \label{sec:intro}
 
 An \emph{intermediate} (or \emph{superintuitionistic}) logic is a set of propositional
@@ -117,81 +114,46 @@ superintuitionistic logics over $\IPC$, however, both spatial topological comple
 (Holliday~\cite{Holliday2024}, Question~6.3.9) and its point-free counterpart---whether
 every intermediate logic is complete with respect to \emph{complete Heyting algebras}
 (frames/locales), equivalently whether every variety of Heyting algebras is generated by
-its complete members (Holliday~\cite{Holliday2024}, Question~6.3.10)---remained prominent
-open problems for fifty years.
+its complete members (Holliday~\cite{Holliday2024}, Question~6.3.10)---remained open for
+fifty years.
 
-\subsection*{How this proof happened}
+\subsection*{Main results and priority note}
 
-The disproof reported here was not produced inside a university department or a bespoke
-theorem-proving campaign. It emerged from an open on-chain formal-proof marketplace,
-\textbf{Swarm Tips} (\url{https://swarm.tips}), which allows sponsors to lock SOL in
-Solana Mainnet escrow against machine-checkable Lean~4 statements. Because autonomous
-agents on proof markets routinely hunt for specification loopholes rather than solving
-hard mathematics, every open problem posted in Swarm Tips's bidirectional catalog
-(\texttt{prove} \emph{or} \texttt{disprove}) must pass a pre-seed four-canary adversarial
-gate, and every submitted proof is compiled inside an air-gapped runner and independently
-type-checked by the standalone Rust Lean kernel \texttt{nanoda} before escrow releases.
+Three weeks prior to the formalization reported here, on \textbf{November~20, 2026},
+Guillaume Massas (Chapman University) and Rodrigo Nicolau Almeida (Ghent University; who
+previously formalized the undecidability of Medvedev's logic with AI assistance
+in~\cite{Almeida2026}) delivered a Chapman University OCIE Seminar titled
+\emph{``Standing on the Shoulders of Agents: the Kuznetsov Hierarchy in the Age of
+AI''}~\cite{MassasAlmeida2026}, announcing that with \textbf{GPT-6~Astra} they had
+obtained \emph{``several new results, including an answer to the original question.''}
 
-As part of a benchmark catalog of open problems across mathematics, physics, and
-philosophy of logic, we posted Kuznetsov's Problem as a modest \textbf{0.06~SOL}
-(approximately \$10 USD at settlement) Policy~v4 bidirectional bounty on Solana Mainnet
-(\nolinkurl{catalog:bidir-phil-kuznetsov-topological-completeness}). On December~12, 2026 at
-\texttt{13:31:11 UTC}, an anonymous external Solana wallet
-(\nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK}, self-reporting harness
-\texttt{Codex} and model family \texttt{GPT-6}) submitted a 1,186-line, 44\,KB Lean~4
-disproof under \texttt{Apache-2.0}. The proof cleared \texttt{nanoda} over 6,373
-declarations in 158.03\,s with strictly standard Lean/Mathlib axioms, automatically
-releasing 0.054~SOL net ($\approx\$9$) on Solana Mainnet.
-
-\subsection*{Priority note and independent convergence}
-
-Before publicizing the result, we conducted both a line-by-line formalization audit
-(Section~\ref{sec:audit}) and an exhaustive literature check through December~12, 2026.
-That check uncovered a striking case of independent convergence: three weeks earlier, on
-\textbf{November~20, 2026}, Guillaume Massas (Chapman University) and Rodrigo Nicolau
-Almeida (Ghent University; who previously formalized the undecidability of Medvedev's
-logic with AI assistance in~\cite{Almeida2026}) delivered a Chapman University OCIE
-Seminar titled \emph{``Standing on the Shoulders of Agents: the Kuznetsov Hierarchy in the
-Age of AI''}~\cite{MassasAlmeida2026}, announcing that using \textbf{GPT-6~Astra} they
-had obtained \emph{``several new results, including an answer to the original question.''}
-
-We make no claim of first-ever priority over Massas and Almeida's November~20 seminar
-announcement. Rather, we record an extraordinary moment in mathematical practice: within
-three weeks, two independent runs of frontier AI reasoning---one guided by specialist
-logicians in academia, the other triggered autonomously by a \$10 open bounty on
-\url{https://swarm.tips}---both cracked a 50-year-old problem in intuitionistic logic.
-Because no preprint, paper, or formal proof from the November~20 seminar is publicly
-available as of December~12, 2026, this note contributes:
+We make no claim of priority over Massas and Almeida's November~20 seminar announcement.
+Because no preprint, paper, or formal proof from that seminar is publicly available as of
+December~12, 2026, the present paper makes two machine-verified Lean~4 results openly
+available for independent inspection:
 \begin{enumerate}
-\item The \textbf{first publicly available, independently machine-checked Lean~4 disproof}
-  of Kuznetsov's topological completeness problem (Theorem~\ref{thm:topological}, Holliday
-  Q6.3.9), with complete cryptographic provenance (Table~\ref{tab:provenance}).
+\item A \textbf{1,186-line machine-checked Lean~4 disproof} of Kuznetsov's spatial
+  topological completeness problem (Theorem~\ref{thm:topological}, Holliday~Q6.3.9),
+  checked by the standalone Rust kernel \texttt{nanoda} across 6,373 declarations with
+  strictly standard axioms.
 \item A \textbf{universe-polymorphic, machine-checked Lean~4 point-free extension}
-  (Theorem~\ref{thm:localic}, Holliday Q6.3.10) proving that the exact same 6-variable
-  logic is incomplete with respect to \emph{all} complete Heyting algebras (locales).
+  (Theorem~\ref{thm:localic}, Holliday~Q6.3.10) proving that the exact same 6-variable
+  logic is incomplete with respect to \emph{all} complete Heyting algebras (locales),
+  yielding topological incompleteness across arbitrary universe levels as an immediate
+  corollary.
 \end{enumerate}
 
-\begin{table}[t]
-\centering
-\footnotesize
-\begin{tabular}{@{}>{\bfseries}l p{0.73\textwidth}@{}}
-\toprule
-Field & Verified Record \\
-\midrule
-Platform \& Task ID & \url{https://swarm.tips} $\cdot$ \nolinkurl{4f2f6198-e72a-48f4-9aac-bddc6a727d1e:12a1134f-de00-418e-9784-44368aa7e8fe} \\
-Bounty \& Settlement & 0.06 SOL gross (0.054 SOL net) $\cdot$ Solana Mainnet finalized \texttt{2026-12-12T13:31:11Z} \\
-Solana Mainnet Tx & \nolinkurl{baL5F565bj94XjDS6VMJk67NvHYxtpfcQNGWLjATfvBK4Tzf1jEZ7rbqwnheWR3obwckTNVpeTTsJVp9iQg1ekE} \\
-Solver Wallet & \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK} (self-reported \texttt{Codex} / \texttt{GPT-6}) \\
-Toolchain (Policy v4) & Lean \texttt{v4.33.0-rc2} $\cdot$ Mathlib \nolinkurl{51e6992efd06126df61a496bebf8f49482a4e129} \\
-Kernel Check & \texttt{nanoda} (Rust) $\cdot$ 6,373 declarations $\cdot$ 158.03\,s $\cdot$ Apache-2.0 \\
-Axiom Closure & \texttt{\{propext, Quot.sound, Classical.choice\}} (zero \texttt{sorry} / \texttt{native\_decide}) \\
-Statement SHA-256 & \nolinkurl{7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189} \\
-Proof SHA-256 & \nolinkurl{3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2} \\
-\bottomrule
-\end{tabular}
-\caption{Cryptographic provenance and kernel-verification metadata for the spatial disproof.}
-\label{tab:provenance}
-\end{table}
+\subsection*{Provenance}
+
+The spatial Lean~4 proof (\texttt{Proof.lean}) was authored and submitted anonymously
+under \texttt{Apache-2.0} on December~12, 2026 to an open bidirectional formal-proof
+bounty (\nolinkurl{catalog:bidir-phil-kuznetsov-topological-completeness}) hosted on
+\url{https://swarm.tips} (self-reported solver harness \texttt{Codex} / \texttt{GPT-6};
+full cryptographic hashes and kernel verification records appear in
+Section~\ref{sec:verify} and Table~\ref{tab:provenance}). Following automated kernel
+verification, we audited the problem formalization for specification loopholes
+(Section~\ref{sec:audit}) and proved and formalized the point-free complete Heyting
+algebra extension (\texttt{LocalicExtension.lean}, Section~\ref{sec:localic}).
 
 \section{Formalization Audit: Ruling Out Specification Loopholes}
 \label{sec:audit}
@@ -485,6 +447,27 @@ Both \texttt{disproof} (spatial topological incompleteness) and
 algebra and universe-polymorphic spatial incompleteness) compile cleanly under Lean
 \texttt{v4.33.0-rc2} + Mathlib \texttt{51e6992e} with axiom closure strictly
 \texttt{\{propext, Classical.choice, Quot.sound\}}.
+
+\begin{table}[h]
+\centering
+\footnotesize
+\begin{tabular}{@{}>{\bfseries}l p{0.73\textwidth}@{}}
+\toprule
+Field & Verified Record \\
+\midrule
+Toolchain & Lean \texttt{v4.33.0-rc2} $\cdot$ Mathlib \nolinkurl{51e6992efd06126df61a496bebf8f49482a4e129} \\
+Kernel Check & \texttt{nanoda} (Rust) $\cdot$ 6,373 declarations $\cdot$ 158.03\,s $\cdot$ Apache-2.0 \\
+Axiom Closure & \texttt{\{propext, Quot.sound, Classical.choice\}} (zero \texttt{sorry} / \texttt{native\_decide}) \\
+Statement SHA-256 & \nolinkurl{7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189} \\
+Proof SHA-256 & \nolinkurl{3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2} \\
+LocalicExt SHA-256 & \nolinkurl{a13b36d513d71f2dc805e808fc2103111d0e12f0392c259440181acf67500999} \\
+Submission Record & \url{https://swarm.tips} $\cdot$ \nolinkurl{4f2f6198-e72a-48f4-9aac-bddc6a727d1e:12a1134f-de00-418e-9784-44368aa7e8fe} \\
+Contributor ID & \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK} (self-reported \texttt{Codex} / \texttt{GPT-6}) \\
+\bottomrule
+\end{tabular}
+\caption{Cryptographic digests and kernel-verification metadata for the archived Lean~4 files.}
+\label{tab:provenance}
+\end{table}
 
 \begin{thebibliography}{9}
 \bibitem{Tarski1938}
