@@ -32,7 +32,7 @@ pub struct ExtensionEdge {
 /// A wallet listed here is ONLY activated as a delegate if there is a verified
 /// live on-chain extension `root -> delegate` in the current graph.
 pub const DEFAULT_WEB_POSITION_DELEGATES: &[&str] =
-    &["8MWWBuEBDyMgecKjCHmPZrdj1kuEPdJEsPm2CExeYGNK"];
+    chain_registry::platform_constants::WEB_POSITION_DELEGATES_SOL;
 
 /// Resolve configured delegate sponsor wallets from `EXTENSION_WEB_DELEGATES`
 /// (comma-separated base58 wallets), defaulting to `DEFAULT_WEB_POSITION_DELEGATES`
@@ -171,7 +171,7 @@ pub fn compute_web_positions_with_delegates(
 
 /// Root of trust for web-position (B6 — the deploy / treasury wallet). All
 /// positions are computed relative to it.
-pub const WEB_POSITION_ROOT: &str = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+pub const WEB_POSITION_ROOT: &str = chain_registry::platform_constants::TREASURY_WALLET_SOL;
 
 const EXTENSION_CACHE_TTL: Duration = Duration::from_secs(60);
 

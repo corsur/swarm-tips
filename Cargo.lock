@@ -1301,6 +1301,7 @@ name = "chain-registry"
 version = "0.1.0"
 dependencies = [
  "chain-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -7955,6 +7956,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chain-registry",
  "lean-check",
  "proof-registry",
  "serde",

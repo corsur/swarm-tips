@@ -12,3 +12,6 @@ arithmetic_side_effects = "deny"
 
 [dependencies]
 chain-core = { path = "../chain-core" }
+
+[build-dependencies]
+serde_json = { workspace = true }

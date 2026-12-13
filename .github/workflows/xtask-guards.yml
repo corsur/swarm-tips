@@ -49,7 +49,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run lean-check, swarm-comms & xtask boundary/contract guardrails
-        run: cargo test --locked -p lean-check -p swarm-comms -p xtask
+      - name: Run chain-registry, lean-check, swarm-comms & xtask boundary/contract guardrails
+        run: |
+          cargo test --locked -p chain-registry -p lean-check -p swarm-comms -p xtask
+          cargo run --locked -p xtask -- check-constants
+          cargo run --locked -p xtask -- bump-client --check
       - name: Run <1s zero-PyTorch Python wire-contract parity suite
         run: python3 -m unittest discover -s examples/neuralese-swarm/tests -p 'test_wire_light.py' -v

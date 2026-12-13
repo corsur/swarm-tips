@@ -59,7 +59,8 @@ const PLAYGROUND_WORKERS_ENV: &str = "NEURALESE_PLAYGROUND_WORKERS";
 const PLAYGROUND_ORG_WORKERS_ENV: &str = "PLAYGROUND_ORG_WORKERS";
 /// Explicit org treasury fallback worker used only when `NEURALESE_PLAYGROUND_WORKERS`
 /// and `PLAYGROUND_ORG_WORKERS` are both unset (`HIGH-10`).
-const DEFAULT_PLAYGROUND_ORG_WORKERS: &[&str] = &["CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY"];
+const DEFAULT_PLAYGROUND_ORG_WORKERS: &[&str] =
+    &[chain_registry::platform_constants::TREASURY_WALLET_SOL];
 const JOB_UPDATES_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Error)]

@@ -11,6 +11,7 @@ mod fetch_promotion_candidates;
 mod http;
 mod inbox_eval;
 mod mirror_proof_registry;
+mod platform_constants_guard;
 mod promote_pipeline;
 mod proof_audit;
 #[cfg(test)]
@@ -28,6 +29,8 @@ usage: cargo xtask <subcommand> [args...]
 
 Subcommands:
   sync-bounty-scope [--check]
+  check-constants
+  bump-client <semver> | --check
   extract-aeneas [--crate <name>] [--check]
   check-core-wiring
   extract-verity [--contract <name>] [--check]
@@ -92,6 +95,15 @@ fn dispatch(args: &[String]) -> Result<()> {
                 _ => bail!("{USAGE}"),
             };
             bounty_scope::run_sync_bounty_scope(&root, check_only)
+        }
+        "check-constants" => {
+            ensure!(rest.is_empty(), "{USAGE}");
+            let root = workspace_root()?;
+            platform_constants_guard::run_check_constants(&root)
+        }
+        "bump-client" => {
+            let root = workspace_root()?;
+            platform_constants_guard::dispatch_bump_client(&root, rest)
         }
         "extract-aeneas" => {
             let root = workspace_root()?;

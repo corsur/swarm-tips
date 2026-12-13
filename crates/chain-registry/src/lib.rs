@@ -10,6 +10,8 @@
 
 use chain_core::{ChainId, Namespace};
 
+pub mod platform_constants;
+
 /// How "final" is defined on a chain — the deploy-precondition finality
 /// table from `multichain/decision.md` §4.1. Client quorum reads pin to
 /// this level before signing a match-live certificate.

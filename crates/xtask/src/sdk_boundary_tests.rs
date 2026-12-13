@@ -265,10 +265,8 @@ fn no_new_parallel_bounty_or_redteam_docs_under_examples() {
     if !examples_dir.is_dir() {
         return;
     }
-    const ARCHIVED_HISTORICAL_PILOT: &str = "examples/neuralese-swarm/NEURALESE_REDTEAM_BOUNTY.md";
     let mut stack = vec![examples_dir];
     let mut forbidden = Vec::new();
-    let mut saw_archived = false;
 
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -299,25 +297,11 @@ fn no_new_parallel_bounty_or_redteam_docs_under_examples() {
                     .replace('\\', "/");
                 let upper = name.to_ascii_uppercase();
                 if upper.contains("BOUNTY") || upper.contains("REDTEAM") {
-                    if rel == ARCHIVED_HISTORICAL_PILOT {
-                        saw_archived = true;
-                        let body = std::fs::read_to_string(&path)
-                            .expect("read archived historical bounty doc");
-                        assert!(
-                            body.contains("CLOSED HISTORICAL WAVE 1 PILOT"),
-                            "{ARCHIVED_HISTORICAL_PILOT} must keep its CLOSED HISTORICAL archive banner"
-                        );
-                    } else {
-                        forbidden.push(rel);
-                    }
+                    forbidden.push(rel);
                 }
             }
         }
     }
-    assert!(
-        saw_archived,
-        "expected archived {ARCHIVED_HISTORICAL_PILOT} to remain documented"
-    );
     forbidden.sort();
     assert!(
         forbidden.is_empty(),
