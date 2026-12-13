@@ -10,7 +10,7 @@ RUN cargo fmt --check
 RUN cargo clippy --release --locked --no-deps -p mcp-server -- -D warnings
 RUN cargo test --release --locked -p mcp-server -p shillbot-chain
 
-FROM node:22-bookworm-slim AS node-assets
+FROM node:26-bookworm-slim AS node-assets
 RUN npm install -g tsx@4.23.15
 WORKDIR /home/appuser
 # Install the unified client and thin Switchboard wrapper as one workspace so
