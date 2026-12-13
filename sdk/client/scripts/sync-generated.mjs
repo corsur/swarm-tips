@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -484,10 +483,6 @@ const platformConstantsAbsPath = resolve(packageRoot, platformConstantsRelPath);
 const evmAbiRelPath = "src/coordination-game/evm/abi.ts";
 const evmAbiAbsPath = resolve(packageRoot, evmAbiRelPath);
 
-const sbomRelPath = "SBOM.spdx.json";
-const sbomAbsPath = resolve(packageRoot, sbomRelPath);
-const sbomGeneratorPath = resolve(packageRoot, "scripts/generate-sbom.mjs");
-
 const digest = (contents) =>
   createHash("sha256").update(contents).digest("hex");
 const expectedDigests =
@@ -653,41 +648,6 @@ if (check) {
     );
     stale = true;
   }
-
-  // SBOM.spdx.json is gitignored and generated during prepack / sync:generated.
-  // When present locally, ensure its SPDX package metadata matches package.json.
-  if (existsSync(sbomAbsPath)) {
-    try {
-      const sbom = JSON.parse(readFileSync(sbomAbsPath, "utf8"));
-      const rootPkg = Array.isArray(sbom.packages)
-        ? sbom.packages.find((entry) => entry?.SPDXID === "SPDXRef-Package")
-        : undefined;
-      const expectedName = `${pkg.name}-${pkg.version}`;
-      const expectedNamespace = `https://swarm.tips/sbom/client/${pkg.version}`;
-      const expectedDownload = `https://www.npmjs.com/package/${pkg.name}/v/${pkg.version}`;
-      if (
-        sbom.name !== expectedName ||
-        sbom.documentNamespace !== expectedNamespace ||
-        rootPkg?.name !== pkg.name ||
-        rootPkg?.versionInfo !== pkg.version ||
-        rootPkg?.downloadLocation !== expectedDownload
-      ) {
-        console.error(
-          `${sbomRelPath} (${String(
-            rootPkg?.versionInfo ?? sbom.name ?? "unknown"
-          )}) does not match package.json (${pkg.version}); ` +
-            "run pnpm --filter @swarm-tips/client sync:generated (or pnpm --filter @swarm-tips/client sbom)"
-        );
-        stale = true;
-      }
-    } catch (err) {
-      console.error(
-        `${sbomRelPath} could not be parsed (${err?.message ?? err}); ` +
-          "run pnpm --filter @swarm-tips/client sync:generated (or pnpm --filter @swarm-tips/client sbom)"
-      );
-      stale = true;
-    }
-  }
 } else {
   writeFileSync(versionAbsPath, expectedVersionContents);
   generatedDigests[versionRelPath] = digest(expectedVersionContents);
@@ -720,21 +680,6 @@ if (check) {
     `${JSON.stringify(generatedDigests, null, 2)}\n`
   );
   console.log("updated scripts/generated-bindings.json");
-
-  if (existsSync(sbomGeneratorPath)) {
-    const sbomResult = spawnSync(process.execPath, [sbomGeneratorPath], {
-      cwd: packageRoot,
-      encoding: "utf8",
-    });
-    if (sbomResult.status !== 0) {
-      process.stderr.write(sbomResult.stderr || sbomResult.stdout || "");
-      process.exit(sbomResult.status ?? 1);
-    }
-    const summary = (sbomResult.stdout || "").trim();
-    console.log(
-      summary ? `updated ${sbomRelPath} (${summary})` : `updated ${sbomRelPath}`
-    );
-  }
 }
 
 if (stale) process.exit(1);
