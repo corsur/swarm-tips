@@ -6,6 +6,10 @@ on:
       - 'AGENTS.md'
       - 'CLAUDE.md'
       - '.github/SECURITY.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'sdk/**'
       - 'services/**'
@@ -22,6 +26,10 @@ on:
       - 'AGENTS.md'
       - 'CLAUDE.md'
       - '.github/SECURITY.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'sdk/**'
       - 'services/**'
@@ -49,10 +57,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: lts/*
       - name: Run chain-registry, lean-check, swarm-comms & xtask boundary/contract guardrails
         run: |
           cargo test --locked -p chain-registry -p lean-check -p swarm-comms -p xtask
           cargo run --locked -p xtask -- check-constants
           cargo run --locked -p xtask -- bump-client --check
+          cargo run --locked -p xtask -- sync-bounty-scope --check
+      - name: Cache cargo-machete binary
+        id: cache-machete
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-machete
+          key: cargo-machete-${{ runner.os }}-0.9.2
+      - name: Install cargo-machete
+        if: steps.cache-machete.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-machete --version 0.9.2
+      - name: Ratchet 0 unused Rust workspace dependencies (cargo-machete)
+        run: cargo machete
+      - name: Ratchet 0 high/critical npm prod vulnerabilities (pnpm audit)
+        run: pnpm audit --prod --audit-level=high
       - name: Run <1s zero-PyTorch Python wire-contract parity suite
         run: python3 -m unittest discover -s examples/neuralese-swarm/tests -p 'test_wire_light.py' -v

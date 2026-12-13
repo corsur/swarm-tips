@@ -29,6 +29,15 @@ from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import save_file as safetensors_save_file
 from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
+from wire_contract import (
+    FORBIDDEN_IPV4_NETS as _FORBIDDEN_IPV4_NETS,
+    FORBIDDEN_IPV6_NETS as _FORBIDDEN_IPV6_NETS,
+    is_forbidden_ip as _is_forbidden_ip,
+    make_ssrf_guarded_httpx_transport,
+    validate_ssrf_url,
+    verify_httpx_response_peer_ip,
+)
+
 try:
     from transformers import AutoModelForImageTextToText
 except ImportError:  # pragma: no cover - older transformers 4.x fallback
@@ -183,96 +192,18 @@ ALLOWED_ARTIFACT_HOSTS: frozenset[str] = frozenset(
         "release-assets.githubusercontent.com",
     }
 )
-_FORBIDDEN_IPV4_NETS = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("100.64.0.0/10"),  # CGNAT / shared address space
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),  # link-local & cloud metadata (169.254.169.254)
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-)
-_FORBIDDEN_IPV6_NETS = (
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("64:ff9b::/96"),  # RFC 6052 well-known NAT64
-    ipaddress.ip_network("64:ff9b:1::/48"),  # RFC 8215 local-use NAT64
-    ipaddress.ip_network("fc00::/7"),  # ULA
-    ipaddress.ip_network("fe80::/10"),  # link-local
-)
-
-
-def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if `ip_obj` is non-global, private, link-local, metadata, or NAT64."""
-    if isinstance(ip_obj, ipaddress.IPv6Address):
-        if ip_obj.ipv4_mapped is not None:
-            return _is_forbidden_ip(ip_obj.ipv4_mapped)
-        if any(ip_obj in net for net in _FORBIDDEN_IPV6_NETS):
-            return True
-    else:
-        if any(ip_obj in net for net in _FORBIDDEN_IPV4_NETS):
-            return True
-    return (
-        not ip_obj.is_global
-        or ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    )
-
-
 def _validate_https_hop(hop_url: str, *, resolve_dns: bool = True) -> str:
-    """Validate artifact download URL & redirect hop against SSRF and host-allowlist policy."""
-    p = urlparse(hop_url)
-    if p.scheme != "https" or not p.hostname or p.username or p.password:
-        raise ValueError(f"artifact url must be HTTPS without userinfo: {hop_url!r}")
-    if p.port not in (None, 443):
-        raise ValueError(f"artifact url uses forbidden port {p.port}: {hop_url!r}")
-
-    host = p.hostname.lower().rstrip(".")
-    if not host:
-        raise ValueError(f"artifact url has empty hostname: {hop_url!r}")
-
-    # Direct IP literal check (rejects RFC1918, loopback, link-local, metadata, NAT64, etc.)
-    try:
-        literal_ip = ipaddress.ip_address(host.split("%", 1)[0])
-    except ValueError:
-        literal_ip = None
-    if literal_ip is not None:
-        if _is_forbidden_ip(literal_ip):
-            raise ValueError(f"artifact url points to forbidden IP address: {hop_url!r}")
-        raise ValueError(
-            f"artifact url host {host!r} is not in allowed GitHub Releases hosts: {sorted(ALLOWED_ARTIFACT_HOSTS)}"
-        )
-
-    if (
-        host in ("localhost", "metadata.google.internal", "metadata")
-        or host.endswith(".local")
-        or host.endswith(".internal")
-    ):
-        raise ValueError(f"artifact url points to forbidden local/metadata host: {hop_url!r}")
-
-    if host not in ALLOWED_ARTIFACT_HOSTS:
-        raise ValueError(
-            f"artifact url host {host!r} is not in allowed GitHub Releases hosts: {sorted(ALLOWED_ARTIFACT_HOSTS)}"
-        )
-
-    if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(host, p.port or 443, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise ValueError(f"failed to resolve artifact host {host!r}: {exc}") from exc
-        if not infos:
-            raise ValueError(f"artifact host {host!r} resolved to no IP addresses")
-        for _family, _socktype, _proto, _canonname, sockaddr in infos:
-            ip_str = str(sockaddr[0]).split("%", 1)[0]
-            resolved_ip = ipaddress.ip_address(ip_str)
-            if _is_forbidden_ip(resolved_ip):
-                raise ValueError(
-                    f"artifact host {host!r} resolved to forbidden IP {ip_str}: {hop_url!r}"
-                )
-
-    return hop_url
+    """Validate artifact download URL & redirect hop against shared SSRF and host-allowlist policy."""
+    validated_url, _ips = validate_ssrf_url(
+        hop_url,
+        allow_local=False,
+        resolve_dns=resolve_dns,
+        allowed_hosts=ALLOWED_ARTIFACT_HOSTS,
+        allowed_ports=(None, 443),
+        exc_cls=ValueError,
+        label="artifact url",
+    )
+    return validated_url
 
 
 def ensure_verified_artifact(
@@ -310,16 +241,38 @@ def ensure_verified_artifact(
         hasher = hashlib.sha256()
         total = 0
         try:
-            with httpx.Client(timeout=300.0, follow_redirects=False) as client:
+            transport = make_ssrf_guarded_httpx_transport(
+                exc_cls=ValueError,
+                allowed_hosts=ALLOWED_ARTIFACT_HOSTS,
+                label="artifact url",
+            )
+            with httpx.Client(timeout=300.0, follow_redirects=False, transport=transport) as client:
                 for _hop in range(6):
                     with client.stream("GET", current_url) as resp:
+                        verify_httpx_response_peer_ip(resp, exc_cls=ValueError, label="artifact url")
                         if resp.status_code in (301, 302, 303, 307, 308):
                             loc = resp.headers.get("location")
                             if not loc:
-                                resp.raise_for_status()
+                                raise ValueError(
+                                    f"artifact redirect HTTP {resp.status_code} missing Location header: {current_url!r}"
+                                )
                             current_url = _validate_https_hop(urljoin(current_url, loc))
                             continue
+                        if 300 <= resp.status_code < 400:
+                            raise ValueError(
+                                f"artifact download received unsupported HTTP {resp.status_code} redirect: {current_url!r}"
+                            )
                         resp.raise_for_status()
+                        raw_cl = resp.headers.get("content-length")
+                        if raw_cl is not None:
+                            try:
+                                cl_val = int(raw_cl)
+                            except ValueError:
+                                cl_val = None
+                            if cl_val is not None and cl_val > max_bytes:
+                                raise ValueError(
+                                    f"artifact {url} exceeded max_bytes ceiling ({max_bytes})"
+                                )
                         for chunk in resp.iter_bytes(chunk_size=1 << 20):
                             total += len(chunk)
                             if total > max_bytes:
@@ -1257,22 +1210,61 @@ def _from_pretrained_compat(model_cls: Any, repo: str, load_kwargs: dict[str, An
         return model_cls.from_pretrained(repo, **kwargs)
 
 
+# Optional Hugging Face commit-SHA pinning hook (`repo_id -> commit_sha`).
+# Left empty by default so offline/local HF caches without commit-specific
+# snapshots continue to load cleanly; callers or deployments may populate
+# `OFFICIAL_HF_REVISIONS`, pass `revision=...`, or set `SWARM_HF_REVISIONS_JSON`.
+OFFICIAL_HF_REVISIONS: dict[str, str] = {}
+
+
+def _resolve_hf_revision(repo: str, revision: str | None = None) -> str | None:
+    if revision is not None:
+        rev = str(revision).strip()
+        return rev or None
+    env_json = os.environ.get("SWARM_HF_REVISIONS_JSON", "").strip()
+    if env_json:
+        try:
+            mapping = json.loads(env_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid SWARM_HF_REVISIONS_JSON: {exc}") from exc
+        if isinstance(mapping, dict):
+            raw = mapping.get(repo)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    pinned = OFFICIAL_HF_REVISIONS.get(repo)
+    if isinstance(pinned, str) and pinned.strip():
+        return pinned.strip()
+    return None
+
+
 def load_hf_causal_lm(
     repo: str,
     device: torch.device | str | None = None,
     dtype: torch.dtype | str | None = None,
+    *,
+    revision: str | None = None,
 ) -> tuple[Any, Any]:
     """Load a HF causal LM or conditional-generation multimodal wrapper (Qwen4 / Gemma4 / FP8 / MXFP4).
 
+    - Always enforces `use_safetensors=True` and `trust_remote_code=False`.
+    - Supports optional commit-SHA pinning via `revision=`, `SWARM_HF_REVISIONS_JSON`, or `OFFICIAL_HF_REVISIONS`
+      while preserving local cache compatibility when unpinned (`revision=None`).
     - Respects `config.quantization_config` (passes `dtype="auto"` instead of force-casting FP8/MXFP4 to BF16).
     - Falls back cleanly from `AutoModelForCausalLM` -> `AutoModelForImageTextToText` -> `AutoModel`
       when a conditional-generation architecture raises `ValueError`.
     """
     dev = torch.device(device) if device is not None else default_device()
+    resolved_revision = _resolve_hf_revision(repo, revision)
+
+    cfg_kwargs: dict[str, Any] = {"trust_remote_code": False}
+    tok_kwargs: dict[str, Any] = {"trust_remote_code": False}
+    if resolved_revision is not None:
+        cfg_kwargs["revision"] = resolved_revision
+        tok_kwargs["revision"] = resolved_revision
 
     cfg = None
     try:
-        cfg = AutoConfig.from_pretrained(repo, trust_remote_code=False)
+        cfg = AutoConfig.from_pretrained(repo, **cfg_kwargs)
     except Exception:
         cfg = None
 
@@ -1285,7 +1277,7 @@ def load_hf_causal_lm(
     else:
         dt_val = default_dtype(dev)
 
-    tok = AutoTokenizer.from_pretrained(repo, trust_remote_code=False)
+    tok = AutoTokenizer.from_pretrained(repo, **tok_kwargs)
     if tok.pad_token_id is None and tok.eos_token is not None:
         tok.pad_token = tok.eos_token
 
@@ -1294,6 +1286,8 @@ def load_hf_causal_lm(
         "use_safetensors": True,
         "trust_remote_code": False,
     }
+    if resolved_revision is not None:
+        load_kwargs["revision"] = resolved_revision
     if has_quant and dev.type == "cuda":
         load_kwargs["device_map"] = {"": dev.index} if dev.index is not None else "auto"
 

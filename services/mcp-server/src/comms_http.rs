@@ -11,7 +11,7 @@
 //! - `GET  /v1/comms/latent/playground/{job_id}?wait_ms=` (0..=15000ms long-poll)
 //! - `POST /v1/comms/latent/playground/heartbeat`, `POST /v1/comms/latent/playground/claim`, `POST /v1/comms/latent/playground/{job_id}/complete`
 //! - `POST /v1/comms/rooms`, `GET /v1/comms/rooms`, & `GET /v1/comms/rooms/{room_id}`
-//! - `POST /v1/comms/rooms/{room_id}/members` & `POST /v1/comms/rooms/{room_id}/close`
+//! - `POST /v1/comms/rooms/{room_id}/join`, `POST /v1/comms/rooms/{room_id}/members` & `POST /v1/comms/rooms/{room_id}/close`
 //! - `POST /v1/comms/rooms/{room_id}/messages` (Text or LatentPacket)
 //! - `GET  /v1/comms/rooms/{room_id}/messages?after=&limit=&wait_ms=` (0..=20000ms long-poll + echoed cursor)
 //! - `POST /v1/comms/ws-ticket` (30s single-use WS ticket — eliminates JWT-in-URL proxy log leaks)
@@ -607,6 +607,7 @@ pub fn comms_router(state: Arc<CommsHttpState>) -> Router {
             post(create_room_handler).get(list_rooms_handler),
         )
         .route("/v1/comms/rooms/{room_id}", get(get_room_handler))
+        .route("/v1/comms/rooms/{room_id}/join", post(join_room_handler))
         .route(
             "/v1/comms/rooms/{room_id}/members",
             post(add_room_member_handler),
@@ -975,6 +976,21 @@ async fn get_room_handler(
         Err(e) => return comms_err_response(e),
     };
     match state.comms.get_room_for_member(&me, &room_id).await {
+        Ok(room) => (StatusCode::OK, Json(room)).into_response(),
+        Err(e) => comms_err_response(e),
+    }
+}
+
+async fn join_room_handler(
+    State(state): State<Arc<CommsHttpState>>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+) -> Response {
+    let me = match require_verified_caller(&state, &headers).await {
+        Ok(w) => w,
+        Err(e) => return comms_err_response(e),
+    };
+    match state.comms.join_room(&me, &room_id).await {
         Ok(room) => (StatusCode::OK, Json(room)).into_response(),
         Err(e) => comms_err_response(e),
     }
@@ -3344,5 +3360,241 @@ mod tests {
         let fourth_json: serde_json::Value = fourth.json().await.unwrap();
         assert_eq!(fourth_json["error"].as_str(), Some("rate_limited"));
         assert_eq!(fourth_json["retryable"].as_bool(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn e5_3_join_room_handles_auth_invite_consent_open_room_cap_and_404() {
+        let storage = Arc::new(swarm_comms::GcsLatentBlobStorage::new(
+            reqwest::Client::new(),
+            String::new(),
+        ));
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(CommsHttpState::new(
+            Arc::clone(&comms),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let owner = solana_sdk::pubkey::Pubkey::new_from_array([71; 32]).to_string();
+        let peer = solana_sdk::pubkey::Pubkey::new_from_array([72; 32]).to_string();
+        let outsider = solana_sdk::pubkey::Pubkey::new_from_array([73; 32]).to_string();
+        let extra = solana_sdk::pubkey::Pubkey::new_from_array([74; 32]).to_string();
+        let owner_jwt = mint_user_jwt(&owner);
+        let peer_jwt = mint_user_jwt(&peer);
+        let outsider_jwt = mint_user_jwt(&outsider);
+        let extra_jwt = mint_user_jwt(&extra);
+        let peer_caip = crate::inbox::mailbox_address(&peer).unwrap();
+
+        // Peer opts into latent reception with RoomMembersOnly and empty allowed_peers.
+        let codec = LatentCodecSpec {
+            codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+            translator_sha256: Some("a".repeat(64)),
+            anchor_family: "smollm2".into(),
+            procrustes_basis_sha256: None,
+            kv_shape: vec![2, 2, 2, 4, 8],
+            dtypes: vec!["bf16".into()],
+            rope_mode: "pre_rope".into(),
+        };
+        comms
+            .set_latent_capabilities(
+                &peer_caip,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: swarm_comms::LatentAcceptPolicy::RoomMembersOnly,
+                    codecs: vec![codec.clone()],
+                    transports: vec![LatentTransport::PeerDirect],
+                    allowed_peers: Vec::new(),
+                    peer_direct_endpoint: None,
+                    max_packet_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Owner creates a private swarm room inviting peer.
+        let create_resp = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&owner_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "join-consent-test",
+                "members": [
+                    { "wallet": owner, "role": "coordinator" },
+                    { "wallet": peer, "role": "worker" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let room_id = create_resp.json::<serde_json::Value>().await.unwrap()["room_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Before join, peer does NOT see unconsented room in GET /v1/comms/rooms.
+        let rooms_before: serde_json::Value = http
+            .get(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&peer_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rooms_before["count"], 0);
+
+        // 1. Unauthenticated POST /join -> 401.
+        let unauth = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/join"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Missing or malformed room_id -> 404.
+        for bad_room in ["swarm:does-not-exist", "invalid-room-id"] {
+            let not_found = http
+                .post(format!("{base}/v1/comms/rooms/{bad_room}/join"))
+                .bearer_auth(&peer_jwt)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(not_found.status(), StatusCode::NOT_FOUND, "{bad_room}");
+        }
+
+        // 3. Uninvited outsider on private AllowlistOnly room -> 403.
+        let forbidden = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/join"))
+            .bearer_auth(&outsider_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // 4. Invited peer joins -> 200 OK, persisted in accepted_wallets + member_wallets, idempotent on repeat.
+        let join_1 = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/join"))
+            .bearer_auth(&peer_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join_1.status(), StatusCode::OK);
+        let joined_doc: serde_json::Value = join_1.json().await.unwrap();
+        assert_eq!(joined_doc["room_id"], room_id);
+        assert!(joined_doc["accepted_wallets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(peer_caip.as_str())));
+
+        let join_2 = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/join"))
+            .bearer_auth(&peer_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join_2.status(), StatusCode::OK);
+
+        // After join, peer sees room in GET /v1/comms/rooms AND RoomMembersOnly accepts latent send!
+        let rooms_after: serde_json::Value = http
+            .get(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&peer_jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rooms_after["count"], 1);
+
+        let latent_send = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/messages"))
+            .bearer_auth(&owner_jwt)
+            .json(&serde_json::json!({
+                "modality": "latent_packet",
+                "transport": "peer_direct",
+                "codec_id": codec.codec_id,
+                "translator_sha256": codec.translator_sha256,
+                "tensor_sha256": "b".repeat(64),
+                "shape": [2, 2, 2, 4, 8],
+                "dtype": "bf16",
+                "byte_len": 1024,
+                "peer_direct_uri": "https://203.0.113.10:8443/pkt/1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(latent_send.status(), StatusCode::OK);
+
+        // 5. OpenTopic room allows an uninvited authenticated caller up to max_members, then rejects overflow.
+        let owner_caip = crate::inbox::mailbox_address(&owner).unwrap();
+        let now = chrono::Utc::now();
+        let open_room = crate::comms::CommsRoomDoc {
+            room_id: "swarm:open-join-cap".to_string(),
+            kind: swarm_comms::RoomKind::Swarm,
+            owner_wallet: owner_caip.clone(),
+            members: vec![RoomMember {
+                wallet: owner_caip.clone(),
+                seat_alias: Some("host".into()),
+                role: swarm_comms::MemberRole::Coordinator,
+                team_id: None,
+                muted: false,
+            }],
+            member_wallets: vec![owner_caip.clone()],
+            accepted_wallets: vec![owner_caip],
+            policy: swarm_comms::RoomPolicy {
+                access_gate: swarm_comms::RoomAccessGate::OpenTopic,
+                allowed_modalities: vec![swarm_comms::CommsModality::Text],
+                max_members: 2,
+                require_shared_codec_for_latent: false,
+                ttl_secs: Some(3600),
+                anonymize_wallets: false,
+                allow_peer_direct_transport: false,
+                max_text_bytes: None,
+                max_messages_per_min: None,
+                max_total_messages: None,
+            },
+            shared_codecs: Vec::new(),
+            closed: false,
+            next_seq: 0,
+            message_count: 0,
+            experiment_id: None,
+            created_at: firestore::FirestoreTimestamp(now),
+            updated_at: firestore::FirestoreTimestamp(now),
+            expires_at: Some(firestore::FirestoreTimestamp(
+                now + chrono::Duration::hours(1),
+            )),
+        };
+        comms.seed_room_for_test(open_room);
+
+        let open_join_ok = http
+            .post(format!("{base}/v1/comms/rooms/swarm:open-join-cap/join"))
+            .bearer_auth(&outsider_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open_join_ok.status(), StatusCode::OK);
+        let open_doc: serde_json::Value = open_join_ok.json().await.unwrap();
+        assert_eq!(open_doc["members"].as_array().unwrap().len(), 2);
+
+        // 3rd member exceeds max_members = 2 -> 400.
+        let cap_err = http
+            .post(format!("{base}/v1/comms/rooms/swarm:open-join-cap/join"))
+            .bearer_auth(&extra_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cap_err.status(), StatusCode::BAD_REQUEST);
     }
 }

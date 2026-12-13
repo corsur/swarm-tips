@@ -118,6 +118,8 @@ pub mod limits {
     /// Max active webhook registrations targeting a single destination host
     /// across distinct wallets (amplification / fan-out bound).
     pub const MAX_WEBHOOKS_PER_HOST: usize = 5;
+    /// Max character length for optional moderation reason on `topic_report`.
+    pub const MAX_REPORT_REASON_CHARS: usize = 500;
 }
 
 pub const MESSAGE_SCHEMA: &str = "swarm/v1";
@@ -336,6 +338,77 @@ pub struct WalletVerificationDoc {
     pub first_verified_at: FirestoreTimestamp,
 }
 
+/// Optional moderation reason supplied by a reporter on `POST /internal/topics/report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicReportReason {
+    pub reporter: String,
+    pub reason: String,
+}
+
+/// Known webhook subscription event kinds accepted when registering a webhook.
+pub const VALID_WEBHOOK_EVENTS: [&str; 15] = [
+    "inbox_message",
+    "inbox.message",
+    "inbox_rfq",
+    "inbox.rfq",
+    "topic_post",
+    "topic.post",
+    "comms_message",
+    "comms.message",
+    "task_update",
+    "task.update",
+    "task.verified",
+    "task.finalized",
+    "match_update",
+    "match.update",
+    "*",
+];
+
+/// Validate and deduplicate optional webhook event filter kinds.
+pub fn validate_webhook_events(events: Option<&[String]>) -> Result<Vec<String>, String> {
+    let Some(list) = events else {
+        return Ok(Vec::new());
+    };
+    if list.len() > VALID_WEBHOOK_EVENTS.len() {
+        return Err(format!(
+            "events must contain at most {} entries",
+            VALID_WEBHOOK_EVENTS.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for raw in list {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() || !VALID_WEBHOOK_EVENTS.contains(&norm.as_str()) {
+            return Err(format!(
+                "unknown webhook event '{raw}' — accepted: {}",
+                VALID_WEBHOOK_EVENTS.join(", ")
+            ));
+        }
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Trim and bound an optional moderation report reason (<= 500 chars; blank -> None).
+pub fn normalize_report_reason(reason: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = reason else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > limits::MAX_REPORT_REASON_CHARS {
+        return Err(format!(
+            "reason must be <= {} characters",
+            limits::MAX_REPORT_REASON_CHARS
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// One board post: `topics/{topic_id}/posts/{post_id}`.
 ///
 /// CONDITION 2 applies here too: posts mint ZERO EigenTrust edges.
@@ -375,6 +448,9 @@ pub struct TopicPostDoc {
     /// Distinct reporter wallets (bounded at `REPORTERS_TRACK_CAP`).
     #[serde(default)]
     pub reporters: Vec<String>,
+    /// Optional per-reporter moderation reasons (trimmed, <= 500 chars, bounded at `REPORTERS_TRACK_CAP`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_reasons: Vec<TopicReportReason>,
     #[serde(default)]
     pub hidden: bool,
     pub created_at: FirestoreTimestamp,
@@ -410,6 +486,9 @@ pub struct WebhookDoc {
     pub wallet: String,
     /// HTTPS endpoint, SSRF-screened and ownership-verified at registration.
     pub url: String,
+    /// Optional subscribed event kinds (empty = default all inbox delivery events).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
     /// Transient registration-time HMAC-SHA256 key (`whsec_<hex>`), or empty
     /// string (`""`) at rest in Firestore for PRF-derived registrations.
     #[serde(default)]
@@ -1564,6 +1643,7 @@ pub fn webhook_json(doc: &WebhookDoc) -> serde_json::Value {
     serde_json::json!({
         "wallet": doc.wallet,
         "url": doc.url,
+        "events": doc.events,
         "verified": doc.verified,
         "hmac_secret": hmac_secret,
         "hmac_secret_redacted": redacted,
@@ -2302,6 +2382,23 @@ impl Inbox {
     }
 
     #[cfg(test)]
+    pub fn test_post(&self, topic_id: &str, post_id: &str) -> Option<TopicPostDoc> {
+        self.test_posts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(topic_id.to_string(), post_id.to_string()))
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub fn is_test_thread_muted(&self, wallet: &str, thread_id: &str) -> bool {
+        self.test_muted_threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&(wallet.to_string(), thread_id.to_string()))
+    }
+
+    #[cfg(test)]
     pub fn with_test_wallet_verified(self, caip10: &str) -> Self {
         self.test_wallet_verifications
             .lock()
@@ -2930,6 +3027,7 @@ impl Inbox {
         post_id: &str,
         reported_count: u32,
         hidden: bool,
+        reason: Option<&str>,
     ) {
         let mut ev = swarm_comms::ArchiveEvent::new(
             format!("topic_report:{topic_id}:{post_id}:{reporter}"),
@@ -2947,6 +3045,7 @@ impl Inbox {
             "post_id": post_id,
             "reported_count": reported_count,
             "hidden": hidden,
+            "reason": reason,
         }));
         ev.parent_event_id = Some(post_id.to_string());
         self.archive.emit(ev);
@@ -3012,6 +3111,14 @@ impl Inbox {
             return;
         };
         if !webhook.verified || webhook.disabled_at.is_some() {
+            return;
+        }
+        if !webhook.events.is_empty()
+            && !webhook
+                .events
+                .iter()
+                .any(|e| matches!(e.as_str(), "inbox_message" | "inbox.message" | "*"))
+        {
             return;
         }
         let Some(workflows) = &self.workflows else {
@@ -3214,6 +3321,7 @@ impl Inbox {
         let doc = WebhookDoc {
             wallet: wallet.to_string(),
             url: String::new(),                // masked out
+            events: Vec::new(),                // masked out
             hmac_secret: String::new(),        // masked out
             secret_salt: String::new(),        // masked out
             hmac_secret_sha256: String::new(), // masked out
@@ -3519,10 +3627,79 @@ impl Inbox {
         thread_id: &str,
         report: bool,
     ) -> Result<(), InboxError> {
+        self.set_thread_muted(me, thread_id, true, report).await
+    }
+
+    /// Mute or unmute a thread in the caller's own mailbox.
+    /// Masked write preserves `message_count` (500-msg cap) and `last_msg_at`.
+    /// When `muted == false`, clears the mute state cleanly (idempotent if not muted).
+    pub async fn set_thread_muted(
+        &self,
+        me: &str,
+        thread_id: &str,
+        muted: bool,
+        report: bool,
+    ) -> Result<(), InboxError> {
         assert!(!me.is_empty(), "owner must be resolved upstream");
         validate_thread_id(thread_id).map_err(InboxRejection::InvalidThreadId)?;
+        if !muted && report {
+            return Err(InboxRejection::InvalidRequest(
+                "cannot set report: true when unmuting (muted: false)".to_string(),
+            )
+            .into());
+        }
+
+        #[cfg(test)]
+        if self.db.get().is_none() {
+            let mut guard = self
+                .test_muted_threads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if muted {
+                guard.insert((me.to_string(), thread_id.to_string()));
+            } else {
+                guard.remove(&(me.to_string(), thread_id.to_string()));
+            }
+            return Ok(());
+        }
 
         let parent = self.mailbox_parent(me)?;
+        if !muted {
+            let existing: Option<ThreadMetaDoc> = self
+                .db
+                .fluent()
+                .select()
+                .by_id_in(INBOX_THREADS_SUBCOLLECTION)
+                .parent(&parent)
+                .obj()
+                .one(thread_id)
+                .await
+                .context("read thread meta for unmute")?;
+            if existing.is_none_or(|t| !t.muted) {
+                return Ok(());
+            }
+            let doc = ThreadMetaDoc {
+                thread_id: thread_id.to_string(),
+                message_count: 0, // masked out
+                muted: false,
+                reported: false, // masked out
+                last_msg_at: None,
+                expires_at: None,
+            };
+            self.db
+                .fluent()
+                .update()
+                .fields(["thread_id", "muted"])
+                .in_col(INBOX_THREADS_SUBCOLLECTION)
+                .document_id(thread_id)
+                .parent(&parent)
+                .object(&doc)
+                .execute::<ThreadMetaDoc>()
+                .await
+                .context("clear thread mute")?;
+            return Ok(());
+        }
+
         let doc = ThreadMetaDoc {
             thread_id: thread_id.to_string(),
             message_count: 0, // masked out
@@ -3606,6 +3783,7 @@ impl Inbox {
             reported_count: 0,
             weighted_report_count: 0,
             reporters: Vec::new(),
+            report_reasons: Vec::new(),
             hidden: false,
             created_at: FirestoreTimestamp(now),
             expires_at: FirestoreTimestamp(expires_at),
@@ -3758,10 +3936,25 @@ impl Inbox {
         topic_id: &str,
         post_id: &str,
     ) -> Result<ReportOutcome, InboxError> {
+        self.report_post_with_reason(me, topic_id, post_id, None)
+            .await
+    }
+
+    /// Report a post with an optional moderation `reason` (trimmed, <= 500 chars),
+    /// stored on the post's `report_reasons` list and forwarded to archive metadata.
+    pub async fn report_post_with_reason(
+        &self,
+        me: &str,
+        topic_id: &str,
+        post_id: &str,
+        reason: Option<&str>,
+    ) -> Result<ReportOutcome, InboxError> {
         // -- CHECKS --
         assert!(!me.is_empty(), "reporter must be resolved upstream");
         validate_topic(topic_id).map_err(InboxRejection::InvalidTopic)?;
         validate_id_token(post_id, "post_id").map_err(InboxRejection::InvalidPostRef)?;
+        let normalized_reason =
+            normalize_report_reason(reason).map_err(InboxRejection::InvalidRequest)?;
         // Sybil censorship defense: 3 $0 `SessionVerified` nonces must NEVER
         // auto-hide an honest board post. Require an on-chain wallet proof
         // (`WalletVerified`+) unless the caller is an org support wallet.
@@ -3805,8 +3998,18 @@ impl Inbox {
                     already_reported: true,
                 });
             };
+            let mut report_reasons = post.report_reasons.clone();
+            if let Some(ref reason_text) = normalized_reason {
+                if report_reasons.len() < limits::REPORTERS_TRACK_CAP {
+                    report_reasons.push(TopicReportReason {
+                        reporter: canonical_identity_key(me),
+                        reason: reason_text.clone(),
+                    });
+                }
+            }
             let updated = TopicPostDoc {
                 reporters,
+                report_reasons,
                 reported_count,
                 weighted_report_count,
                 hidden: hidden || post.hidden,
@@ -3815,7 +4018,14 @@ impl Inbox {
             let out_hidden = updated.hidden;
             guard.insert((topic_id.to_string(), post_id.to_string()), updated);
             drop(guard);
-            self.archive_topic_report(me, topic_id, post_id, reported_count, out_hidden);
+            self.archive_topic_report(
+                me,
+                topic_id,
+                post_id,
+                reported_count,
+                out_hidden,
+                normalized_reason.as_deref(),
+            );
             return Ok(ReportOutcome {
                 topic_id: topic_id.to_string(),
                 post_id: post_id.to_string(),
@@ -3859,9 +4069,20 @@ impl Inbox {
             });
         };
 
+        let mut report_reasons = post.report_reasons.clone();
+        if let Some(ref reason_text) = normalized_reason {
+            if report_reasons.len() < limits::REPORTERS_TRACK_CAP {
+                report_reasons.push(TopicReportReason {
+                    reporter: canonical_identity_key(me),
+                    reason: reason_text.clone(),
+                });
+            }
+        }
+
         // -- EFFECTS: masked write — body/author/meta fields never touched.
         let updated = TopicPostDoc {
             reporters: reporters.clone(),
+            report_reasons,
             reported_count,
             weighted_report_count,
             hidden: hidden || post.hidden,
@@ -3872,6 +4093,7 @@ impl Inbox {
             .update()
             .fields([
                 "reporters",
+                "report_reasons",
                 "reported_count",
                 "weighted_report_count",
                 "hidden",
@@ -3885,7 +4107,14 @@ impl Inbox {
             .context("write post report")?;
         // Postcondition: hiding is monotonic — a report never un-hides.
         debug_assert!(updated.hidden || !hidden, "hide is monotonic");
-        self.archive_topic_report(me, topic_id, post_id, reported_count, updated.hidden);
+        self.archive_topic_report(
+            me,
+            topic_id,
+            post_id,
+            reported_count,
+            updated.hidden,
+            normalized_reason.as_deref(),
+        );
         Ok(ReportOutcome {
             topic_id: topic_id.to_string(),
             post_id: post_id.to_string(),
@@ -3935,8 +4164,19 @@ impl Inbox {
         me: &str,
         raw_url: &str,
     ) -> Result<WebhookDoc, InboxError> {
+        self.register_webhook_with_events(me, raw_url, None).await
+    }
+
+    pub async fn register_webhook_with_events(
+        &self,
+        me: &str,
+        raw_url: &str,
+        events: Option<&[String]>,
+    ) -> Result<WebhookDoc, InboxError> {
         // -- CHECKS --
         assert!(!me.is_empty(), "owner must be resolved upstream");
+        let validated_events =
+            validate_webhook_events(events).map_err(InboxRejection::InvalidRequest)?;
         if !self.has_onchain_wallet_proof(me).await {
             return Err(InboxRejection::WalletProofRequired.into());
         }
@@ -4003,6 +4243,7 @@ impl Inbox {
         let stored_doc = WebhookDoc {
             wallet: me.to_string(),
             url: target_url,
+            events: validated_events,
             hmac_secret: String::new(),
             secret_salt,
             hmac_secret_sha256,

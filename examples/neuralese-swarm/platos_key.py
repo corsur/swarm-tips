@@ -27,7 +27,6 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import save_file as safetensors_save_file
-from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.cache_utils import DynamicCache
 
 from models import (
@@ -334,13 +333,8 @@ def cache_anchor_boundary_states(
     """Cache canonical SmolLM2 anchor boundary states in compact CPU fp16 (~150 MB)."""
     dev = torch.device(device) if device is not None else default_device()
     dt = default_dtype(dev)
-    tok = AutoTokenizer.from_pretrained(anchor_repo)
-    if tok.pad_token_id is None:
-        tok.pad_token = tok.eos_token
+    model, tok = load_hf_causal_lm(anchor_repo, device=dev, dtype=dt)
     tok.padding_side = "right"
-    model = AutoModelForCausalLM.from_pretrained(
-        anchor_repo, dtype=dt, low_cpu_mem_usage=True
-    ).to(dev).eval()
     d_tgt = int(model.config.hidden_size)
     n_anchors = len(anchor_layers)
 

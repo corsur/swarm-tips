@@ -42,7 +42,12 @@ from wire_contract import (
     MAX_SAFETENSORS_METADATA_KEYS,
     MIN_LATENT_PACKET_BYTES,
     LatentSecurityError,
+    is_forbidden_host,
+    is_forbidden_ip,
+    make_ssrf_guarded_httpx_transport,
     validate_kv_safetensors_header as _validate_kv_safetensors_header,
+    validate_ssrf_url,
+    verify_httpx_response_peer_ip,
 )
 
 DEFAULT_COMMS_URL = os.environ.get("SWARM_MCP_URL") or "https://mcp.swarm.tips"
@@ -499,6 +504,12 @@ class SwarmCommsClient:
         r.raise_for_status()
         return r.json()
 
+    def join_room(self, room_id: str) -> dict[str, Any]:
+        """Explicitly accept/join a Swarm Comms room (`POST /v1/comms/rooms/{room_id}/join`)."""
+        r = self._http.post(f"{self.base_url}/v1/comms/rooms/{room_id}/join")
+        r.raise_for_status()
+        return r.json() if r.content else {"room_id": room_id, "joined": True}
+
     def close_room(self, room_id: str) -> dict[str, Any]:
         r = self._http.post(f"{self.base_url}/v1/comms/rooms/{room_id}/close")
         r.raise_for_status()
@@ -547,7 +558,18 @@ class SwarmCommsClient:
         return r.json()
 
     def put_gcs_resumable(self, upload_url: str, raw_bytes: bytes) -> None:
-        with httpx.Client(timeout=60.0) as gcs:
+        from urllib.parse import urlparse
+
+        base_host = (urlparse(self.base_url).hostname or "").strip().lower()
+        allow_local = base_host in ("localhost", "127.0.0.1", "::1")
+        _validate_peer_direct_uri(upload_url, allow_local=allow_local)
+        client_kwargs: dict[str, Any] = {"timeout": 60.0, "follow_redirects": False}
+        if not allow_local:
+            client_kwargs["transport"] = make_ssrf_guarded_httpx_transport(
+                exc_cls=LatentSecurityError,
+                label="gcs_upload_url",
+            )
+        with httpx.Client(**client_kwargs) as gcs:
             r = gcs.put(
                 upload_url,
                 content=raw_bytes,
@@ -556,6 +578,14 @@ class SwarmCommsClient:
                     "Content-Length": str(len(raw_bytes)),
                 },
             )
+            if not allow_local:
+                verify_httpx_response_peer_ip(
+                    r, exc_cls=LatentSecurityError, label="gcs_upload_url"
+                )
+            if 300 <= r.status_code < 400:
+                raise LatentSecurityError(
+                    f"gcs_upload_url attempted HTTP {r.status_code} redirect (disallowed)"
+                )
             r.raise_for_status()
 
     def send_latent_packet(
@@ -714,35 +744,19 @@ class SwarmCommsClient:
         return r.json()
 
 
-_DNS_REBIND_SUFFIXES = (".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me")
-
-
-def _validate_peer_direct_uri(uri: str, *, allow_local: bool = False) -> None:
-    import ipaddress
-    import socket
-    from urllib.parse import urlparse
-
-    parsed = urlparse(uri)
-    host = (parsed.hostname or "").strip().lower()
-    if not host or parsed.username or parsed.password:
-        raise LatentSecurityError(f"peer_direct_uri invalid or contains userinfo: {uri!r}")
-    if not allow_local:
-        if parsed.scheme != "https":
-            raise LatentSecurityError(f"peer_direct_uri requires https: {uri!r}")
-        if host in ("localhost", "localhost.localdomain") or host.endswith(_DNS_REBIND_SUFFIXES):
-            raise LatentSecurityError(f"peer_direct_uri forbidden host: {host!r}")
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise LatentSecurityError(f"peer_direct_uri DNS resolution failed for {host!r}: {exc}") from exc
-        for _fam, _type, _proto, _canon, sockaddr in infos:
-            ip = ipaddress.ip_address(sockaddr[0])
-            if not ip.is_global:
-                raise LatentSecurityError(
-                    f"peer_direct_uri resolved to non-global IP {ip} for host {host!r}"
-                )
-    elif parsed.scheme not in ("http", "https"):
-        raise LatentSecurityError(f"peer_direct_uri unsupported scheme: {parsed.scheme!r}")
+def _validate_peer_direct_uri(
+    uri: str,
+    *,
+    allow_local: bool = False,
+    resolve_dns: bool = True,
+) -> None:
+    validate_ssrf_url(
+        uri,
+        allow_local=allow_local,
+        resolve_dns=resolve_dns,
+        exc_cls=LatentSecurityError,
+        label="peer_direct_uri",
+    )
 
 
 def fetch_peer_direct_blob(
@@ -753,9 +767,33 @@ def fetch_peer_direct_blob(
 ) -> bytes:
     _validate_peer_direct_uri(uri, allow_local=allow_local)
     chunks = bytearray()
-    with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+    client_kwargs: dict[str, Any] = {"timeout": 15.0, "follow_redirects": False}
+    if not allow_local:
+        client_kwargs["transport"] = make_ssrf_guarded_httpx_transport(
+            exc_cls=LatentSecurityError,
+            label="peer_direct_uri",
+        )
+    with httpx.Client(**client_kwargs) as client:
         with client.stream("GET", uri) as r:
+            if not allow_local:
+                verify_httpx_response_peer_ip(
+                    r, exc_cls=LatentSecurityError, label="peer_direct_uri"
+                )
+            if 300 <= r.status_code < 400:
+                raise LatentSecurityError(
+                    f"peer_direct_uri attempted HTTP {r.status_code} redirect (disallowed)"
+                )
             r.raise_for_status()
+            raw_cl = r.headers.get("content-length")
+            if raw_cl is not None:
+                try:
+                    cl_val = int(raw_cl)
+                except ValueError:
+                    cl_val = None
+                if cl_val is not None and cl_val > max_bytes:
+                    raise LatentSecurityError(
+                        f"peer_direct blob exceeded {max_bytes} byte limit"
+                    )
             for chunk in r.iter_bytes(chunk_size=65536):
                 chunks.extend(chunk)
                 if len(chunks) > max_bytes:

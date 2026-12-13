@@ -8,9 +8,12 @@ every PR without downloading 3 GB GPU wheels.
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 _CONTRACT_PATH = Path(__file__).resolve().parents[2] / "policies" / "swarm-comms-contract.json"
 
@@ -196,3 +199,307 @@ def validate_kv_safetensors_header(
     if "kv" not in header_obj:
         raise LatentSecurityError("safetensors header missing required 'kv' tensor")
     return header_obj
+
+
+# ---------------------------------------------------------------------------
+# Shared SSRF URL / IP / Host Validator (F5-2)
+# Single source of truth used by both `protocol.py` (peer_direct_uri / blobs)
+# and `models.py` (artifact downloads & redirect hops).
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_IPV4_NETS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),       # "this network" / unspecified
+    ipaddress.ip_network("10.0.0.0/8"),      # RFC 1918 private
+    ipaddress.ip_network("100.64.0.0/10"),   # RFC 6598 CGNAT / shared address space
+    ipaddress.ip_network("127.0.0.0/8"),     # loopback
+    ipaddress.ip_network("169.254.0.0/16"),  # link-local & cloud metadata (169.254.169.254)
+    ipaddress.ip_network("172.16.0.0/12"),   # RFC 1918 private
+    ipaddress.ip_network("192.0.0.0/24"),    # IETF protocol assignments
+    ipaddress.ip_network("192.0.2.0/24"),    # TEST-NET-1
+    ipaddress.ip_network("192.168.0.0/16"),  # RFC 1918 private
+    ipaddress.ip_network("198.18.0.0/15"),   # benchmarking
+    ipaddress.ip_network("198.51.100.0/24"), # TEST-NET-2
+    ipaddress.ip_network("203.0.113.0/24"),  # TEST-NET-3
+    ipaddress.ip_network("224.0.0.0/4"),     # multicast
+    ipaddress.ip_network("240.0.0.0/4"),     # reserved & broadcast
+)
+
+FORBIDDEN_IPV6_NETS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("::/128"),          # unspecified
+    ipaddress.ip_network("::1/128"),         # loopback
+    ipaddress.ip_network("::/96"),           # deprecated IPv4-compatible IPv6
+    ipaddress.ip_network("64:ff9b::/96"),    # RFC 6052 well-known NAT64 prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),  # RFC 8215 local-use NAT64 prefix
+    ipaddress.ip_network("100::/64"),        # RFC 6666 discard-only
+    ipaddress.ip_network("2001::/32"),       # Teredo tunneling
+    ipaddress.ip_network("2001:db8::/32"),   # documentation
+    ipaddress.ip_network("2002::/16"),       # 6to4 tunneling
+    ipaddress.ip_network("fc00::/7"),        # ULA (includes fd00:ec2::254 AWS IMDSv2)
+    ipaddress.ip_network("fd00:ec2::254/128"),  # explicit AWS IMDSv2 IPv6 metadata
+    ipaddress.ip_network("fe80::/10"),       # link-local
+    ipaddress.ip_network("fec0::/10"),       # deprecated site-local
+    ipaddress.ip_network("ff00::/8"),        # multicast
+)
+
+FORBIDDEN_HOSTS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.aws.internal",
+        "instance-data",
+    }
+)
+
+FORBIDDEN_HOST_SUFFIXES: tuple[str, ...] = (
+    ".local",
+    ".internal",
+    ".localhost",
+    ".localdomain",
+    ".nip.io",
+    ".sslip.io",
+    ".xip.io",
+    ".localtest.me",
+    ".lvh.me",
+)
+
+
+def _normalize_host(host: str) -> str:
+    return host.strip().strip("[]").lower().rstrip(".")
+
+
+def is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | str) -> bool:
+    """Return True if `ip_obj` is non-global, private, loopback, link-local,
+    multicast, reserved, unspecified, IPv4-mapped IPv6 to a forbidden IPv4,
+    NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), or cloud metadata (`169.254.169.254`, `fd00:ec2::254`).
+    """
+    if isinstance(ip_obj, str):
+        raw = ip_obj.strip().strip("[]").split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(raw)
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return is_forbidden_ip(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None or ip_obj.teredo is not None:
+            return True
+        if any(ip_obj in net for net in FORBIDDEN_IPV6_NETS):
+            return True
+        if getattr(ip_obj, "is_site_local", False):
+            return True
+    else:
+        if any(ip_obj in net for net in FORBIDDEN_IPV4_NETS):
+            return True
+    return (
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def is_forbidden_host(host: str) -> bool:
+    """Return True if `host` is a forbidden local/metadata/DNS-rebinding hostname or forbidden IP literal."""
+    norm = _normalize_host(host)
+    if not norm:
+        return True
+    try:
+        literal = ipaddress.ip_address(norm.split("%", 1)[0])
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return is_forbidden_ip(literal)
+    return norm in FORBIDDEN_HOSTS or norm.endswith(FORBIDDEN_HOST_SUFFIXES)
+
+
+def resolve_and_validate_host_ips(
+    host: str,
+    port: int,
+    *,
+    allowed_hosts: frozenset[str] | None = None,
+    exc_cls: type[Exception] = ValueError,
+    label: str = "url",
+    url: str | None = None,
+) -> list[str]:
+    """Validate `host` policy, resolve DNS once, reject if ANY IP is forbidden, and return validated IPs."""
+    norm = _normalize_host(host)
+    target_desc = url if url is not None else norm
+    if not norm:
+        raise exc_cls(f"{label} has empty hostname: {target_desc!r}")
+
+    try:
+        literal = ipaddress.ip_address(norm.split("%", 1)[0])
+    except ValueError:
+        literal = None
+
+    if literal is not None:
+        if is_forbidden_ip(literal):
+            raise exc_cls(f"{label} points to forbidden IP address {literal}: {target_desc!r}")
+        if allowed_hosts is not None and norm not in allowed_hosts:
+            raise exc_cls(f"{label} host {norm!r} is not in allowed hosts: {sorted(allowed_hosts)}")
+        return [str(literal)]
+
+    if is_forbidden_host(norm):
+        raise exc_cls(f"{label} points to forbidden local/metadata host {norm!r}: {target_desc!r}")
+    if allowed_hosts is not None and norm not in allowed_hosts:
+        raise exc_cls(f"{label} host {norm!r} is not in allowed hosts: {sorted(allowed_hosts)}")
+
+    try:
+        infos = socket.getaddrinfo(norm, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise exc_cls(f"failed to resolve {label} host {norm!r}: {exc}") from exc
+    if not infos:
+        raise exc_cls(f"{label} host {norm!r} resolved to no IP addresses")
+
+    validated_ips: list[str] = []
+    seen: set[str] = set()
+    for _family, _socktype, _proto, _canonname, sockaddr in infos:
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        resolved_ip = ipaddress.ip_address(ip_str)
+        if is_forbidden_ip(resolved_ip):
+            raise exc_cls(
+                f"{label} host {norm!r} resolved to forbidden IP {ip_str}: {target_desc!r}"
+            )
+        if ip_str not in seen:
+            seen.add(ip_str)
+            validated_ips.append(ip_str)
+    return validated_ips
+
+
+def validate_ssrf_url(
+    url: str,
+    *,
+    allow_local: bool = False,
+    resolve_dns: bool = True,
+    allowed_hosts: frozenset[str] | None = None,
+    allowed_ports: tuple[int | None, ...] | None = None,
+    exc_cls: type[Exception] = ValueError,
+    label: str = "url",
+) -> tuple[str, list[str]]:
+    """Validate an outbound URL against SSRF (scheme, userinfo, port, IP/host/metadata/NAT64, DNS)."""
+    parsed = urlparse(url)
+    raw_host = (parsed.hostname or "").strip()
+    if not raw_host or parsed.username or parsed.password:
+        raise exc_cls(f"{label} invalid or contains userinfo: {url!r}")
+
+    if allow_local:
+        if parsed.scheme not in ("http", "https"):
+            raise exc_cls(f"{label} unsupported scheme: {parsed.scheme!r}")
+        return url, []
+
+    if parsed.scheme != "https":
+        raise exc_cls(f"{label} must be HTTPS without userinfo: {url!r}")
+    if allowed_ports is not None and parsed.port not in allowed_ports:
+        raise exc_cls(f"{label} uses forbidden port {parsed.port}: {url!r}")
+
+    norm = _normalize_host(raw_host)
+    if not norm:
+        raise exc_cls(f"{label} has empty hostname: {url!r}")
+
+    # Direct IP literal check before hostname/allowlist/DNS checks
+    try:
+        literal = ipaddress.ip_address(norm.split("%", 1)[0])
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if is_forbidden_ip(literal):
+            raise exc_cls(f"{label} points to forbidden IP address {literal}: {url!r}")
+        if allowed_hosts is not None and norm not in allowed_hosts:
+            raise exc_cls(f"{label} host {norm!r} is not in allowed hosts: {sorted(allowed_hosts)}")
+        return url, [str(literal)]
+
+    if is_forbidden_host(norm):
+        raise exc_cls(f"{label} points to forbidden local/metadata host {norm!r}: {url!r}")
+    if allowed_hosts is not None and norm not in allowed_hosts:
+        raise exc_cls(f"{label} host {norm!r} is not in allowed hosts: {sorted(allowed_hosts)}")
+
+    if not resolve_dns:
+        return url, []
+
+    ips = resolve_and_validate_host_ips(
+        norm,
+        parsed.port or 443,
+        allowed_hosts=allowed_hosts,
+        exc_cls=exc_cls,
+        label=label,
+        url=url,
+    )
+    return url, ips
+
+
+def verify_httpx_response_peer_ip(
+    response: Any,
+    *,
+    exc_cls: type[Exception] = ValueError,
+    label: str = "url",
+) -> None:
+    """Defense-in-depth: re-verify the connected socket peer IP after TCP connect."""
+    extensions = getattr(response, "extensions", None)
+    if not isinstance(extensions, dict):
+        return
+    stream = extensions.get("network_stream")
+    if stream is None or not hasattr(stream, "get_extra_info"):
+        return
+    peername = stream.get_extra_info("peername")
+    if not peername:
+        return
+    raw_ip = str(peername[0]).split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(raw_ip)
+    except ValueError as exc:
+        raise exc_cls(f"{label} connected to non-IP peer address: {raw_ip!r}") from exc
+    if is_forbidden_ip(ip_obj):
+        raise exc_cls(f"{label} connected to forbidden IP {raw_ip}")
+
+
+def make_ssrf_guarded_httpx_transport(
+    *,
+    exc_cls: type[Exception] = ValueError,
+    allowed_hosts: frozenset[str] | None = None,
+    label: str = "url",
+) -> Any:
+    """Return an `httpx.HTTPTransport` that resolves & validates DNS once per TCP connect,
+    eliminating DNS-rebinding TOCTOU by connecting directly to a validated IP while
+    preserving original hostname SNI and TLS certificate verification.
+    """
+    import httpcore
+    import httpx
+
+    class _SSRFGuardedBackend(httpcore.SyncBackend):
+        def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> Any:
+            validated_ips = resolve_and_validate_host_ips(
+                host,
+                port,
+                allowed_hosts=allowed_hosts,
+                exc_cls=exc_cls,
+                label=label,
+            )
+            last_exc: Exception | None = None
+            for ip_str in validated_ips:
+                try:
+                    return super().connect_tcp(
+                        ip_str,
+                        port,
+                        timeout=timeout,
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+            assert last_exc is not None
+            raise last_exc
+
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool._network_backend = _SSRFGuardedBackend()
+    return transport

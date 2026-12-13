@@ -14,9 +14,10 @@ import argparse
 import base64
 import json
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Optional, Tuple
-
-import requests
 
 from .decoders.shillbot import SHILLBOT_PROTOCOL
 from .verify import verify_v1
@@ -26,6 +27,27 @@ _DEFAULT_RPC = {
     "mainnet": "https://api.mainnet-beta.solana.com",
     "devnet": "https://api.devnet.solana.com",
 }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP 3xx redirects rather than following them (SSRF guard)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError(
+            f"RPC endpoint {req.full_url} attempted HTTP {code} redirect (disallowed)"
+        )
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if fp is not None:
+            fp.close()
+        raise RuntimeError(
+            f"RPC endpoint {req.full_url} attempted HTTP {code} redirect (disallowed)"
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_RPC_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def main() -> int:
@@ -99,51 +121,77 @@ def _post_rpc_json(
     *,
     max_bytes: int = MAX_RPC_RESPONSE_BYTES,
 ) -> dict:
-    resp = requests.post(
+    parsed = urllib.parse.urlparse(rpc_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise RuntimeError(f"RPC endpoint {rpc_url!r} must use http:// or https://")
+
+    req = urllib.request.Request(
         rpc_url,
-        json=body,
-        timeout=15,
-        allow_redirects=False,
-        stream=True,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
     )
     try:
-        if 300 <= getattr(resp, "status_code", 200) < 400:
+        resp = _RPC_OPENER.open(req, timeout=15)
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
             raise RuntimeError(
-                f"RPC endpoint {rpc_url} attempted HTTP {resp.status_code} redirect (disallowed)"
+                f"RPC endpoint {rpc_url} attempted HTTP {exc.code} redirect (disallowed)"
+            ) from exc
+        raise RuntimeError(
+            f"RPC HTTP {exc.code} error from {rpc_url}: {exc.reason}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"RPC request to {rpc_url} failed: {exc.reason}"
+        ) from exc
+
+    try:
+        status = getattr(resp, "status", None)
+        if status is None:
+            status = getattr(resp, "status_code", 200)
+        if 300 <= status < 400:
+            raise RuntimeError(
+                f"RPC endpoint {rpc_url} attempted HTTP {status} redirect (disallowed)"
             )
-        resp.raise_for_status()
+        if status >= 400:
+            raise RuntimeError(f"RPC HTTP {status} error from {rpc_url}")
+
         headers = getattr(resp, "headers", None)
         if headers is not None and hasattr(headers, "get"):
-            raw_cl = headers.get("content-length") or headers.get("Content-Length")
+            raw_cl = headers.get("Content-Length") or headers.get("content-length")
             if raw_cl is not None:
                 try:
-                    if int(raw_cl) > max_bytes:
-                        raise RuntimeError(
-                            f"RPC response from {rpc_url} exceeds {max_bytes} byte limit"
-                        )
+                    cl_val = int(raw_cl)
                 except ValueError:
-                    pass
-        if hasattr(resp, "iter_content"):
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65_536):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > max_bytes:
+                    cl_val = None
+                if cl_val is not None and cl_val > max_bytes:
                     raise RuntimeError(
                         f"RPC response from {rpc_url} exceeds {max_bytes} byte limit"
                     )
-                chunks.append(chunk)
-            raw_bytes = b"".join(chunks)
-            try:
-                payload = json.loads(raw_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65_536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
                 raise RuntimeError(
-                    f"Malformed JSON-RPC response from {rpc_url}: {exc}"
-                ) from exc
-        else:
-            payload = resp.json()
+                    f"RPC response from {rpc_url} exceeds {max_bytes} byte limit"
+                )
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Malformed JSON-RPC response from {rpc_url}: {exc}"
+            ) from exc
     finally:
         if hasattr(resp, "close"):
             resp.close()

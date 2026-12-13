@@ -230,6 +230,11 @@ pub struct CommsRoomDoc {
     /// scales past 200 rooms with zero full-collection scans.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_wallets: Vec<String>,
+    /// Members who explicitly accepted/joined this room via
+    /// `POST /v1/comms/rooms/{room_id}/join` (persisted per-room opt-in consent
+    /// so `LatentAcceptPolicy::RoomMembersOnly` peers can accept invitations).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_wallets: Vec<String>,
     pub policy: RoomPolicy,
     #[serde(default)]
     pub shared_codecs: Vec<String>,
@@ -673,6 +678,15 @@ impl CommsService {
         &self.playground
     }
 
+    #[cfg(test)]
+    pub fn seed_room_for_test(&self, room: CommsRoomDoc) {
+        self.test_store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rooms
+            .insert(room.room_id.clone(), room);
+    }
+
     /// Enforce non-bypassable IP-cluster (`/24` IPv4, `/48` IPv6) upload throttling
     /// across BOTH HTTP (`/v1/comms/latent/init-upload`) and MCP (`agent_send_latent_packet`)
     /// entrypoints (`HIGH-10`, `HIGH-23`).
@@ -1004,6 +1018,7 @@ impl CommsService {
             owner_wallet: owner_caip10.to_string(),
             members,
             member_wallets,
+            accepted_wallets: Vec::new(),
             policy,
             shared_codecs,
             closed: false,
@@ -1159,6 +1174,127 @@ impl CommsService {
         Ok(project_room_for_caller(&room, caller_caip10))
     }
 
+    /// Accept a pending room invitation (already-listed member -> idempotent `200 OK`)
+    /// OR join a non-private/consent-eligible room (`OpenTopic` or `HandshakeOnly` with
+    /// accepted RFQ) while enforcing `max_members` caps and rejecting missing/invalid
+    /// rooms with `NotFound` (E5-3).
+    ///
+    /// Persists the caller into `accepted_wallets` and `member_wallets` and subscribes
+    /// their active WebSocket sessions so `RoomMembersOnly` peers can cleanly opt into
+    /// rooms without editing their global `allowed_peers` list.
+    pub async fn join_room(
+        &self,
+        caller_caip10: &str,
+        room_id: &str,
+    ) -> Result<CommsRoomDoc, CommsError> {
+        if is_valid_guest_principal(caller_caip10) {
+            return Err(CommsError::Forbidden(
+                "ephemeral guest principals cannot join swarm rooms".into(),
+            ));
+        }
+        validate_room_id(room_id)
+            .map_err(|_| CommsError::NotFound(format!("room `{room_id}` not found")))?;
+        let mut room = self
+            .load_room(room_id)
+            .await?
+            .ok_or_else(|| CommsError::NotFound(format!("room `{room_id}` not found")))?;
+        let now = Utc::now();
+        if room.closed {
+            return Err(CommsError::BadRequest("room is closed".into()));
+        }
+        if room.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
+            return Err(CommsError::Gone("room has expired".into()));
+        }
+
+        let caller_norm = normalize_member_principal(caller_caip10, room.kind)?;
+        let existing_member = room
+            .members
+            .iter()
+            .find(|m| m.wallet == caller_norm)
+            .cloned();
+        let mut changed = false;
+        let seat_alias = if let Some(member) = existing_member {
+            if !room.accepted_wallets.iter().any(|w| w == &caller_norm) {
+                room.accepted_wallets.push(caller_norm.clone());
+                room.accepted_wallets.sort();
+                changed = true;
+            }
+            if !room.member_wallets.iter().any(|w| w == &caller_norm) {
+                room.member_wallets.push(caller_norm.clone());
+                room.member_wallets.sort();
+                changed = true;
+            }
+            member.seat_alias
+        } else {
+            let eligible = match room.policy.access_gate {
+                RoomAccessGate::OpenTopic => true,
+                RoomAccessGate::HandshakeOnly => self
+                    .inbox
+                    .has_accepted_rfq_pair(&room.owner_wallet, &caller_norm)
+                    .await
+                    .map_err(|e| {
+                        CommsError::Internal(anyhow::anyhow!("rfq consent lookup failed: {e:?}"))
+                    })?,
+                RoomAccessGate::AllowlistOnly | RoomAccessGate::OnChainStaked { .. } => false,
+            };
+            if !eligible {
+                return Err(CommsError::Forbidden(
+                    "caller is not invited to this private room".into(),
+                ));
+            }
+            if room.members.len() >= usize::from(room.policy.max_members) {
+                return Err(CommsError::BadRequest("room is at max_members".into()));
+            }
+            let new_member = RoomMember {
+                wallet: caller_norm.clone(),
+                seat_alias: None,
+                role: MemberRole::Worker,
+                team_id: None,
+                muted: false,
+            };
+            new_member.validate()?;
+            room.members.push(new_member);
+            room.members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+            if !room.member_wallets.iter().any(|w| w == &caller_norm) {
+                room.member_wallets.push(caller_norm.clone());
+                room.member_wallets.sort();
+            }
+            if !room.accepted_wallets.iter().any(|w| w == &caller_norm) {
+                room.accepted_wallets.push(caller_norm.clone());
+                room.accepted_wallets.sort();
+            }
+            room.shared_codecs = self
+                .compute_room_shared_codecs(&room.policy, &room.members)
+                .await?;
+            changed = true;
+            None
+        };
+
+        if changed {
+            room.updated_at = FirestoreTimestamp(now);
+            self.save_room(&room).await?;
+            let wire_wallet = if room.policy.anonymize_wallets {
+                None
+            } else {
+                Some(caller_norm.clone())
+            };
+            let _ = self.hub.broadcast_room(
+                &room.room_id,
+                None,
+                HubFrame::MemberJoined {
+                    room_id: room.room_id.clone(),
+                    wallet: wire_wallet,
+                    seat_alias: seat_alias.clone(),
+                },
+            );
+        }
+        self.hub.subscribe(&caller_norm, &room.room_id);
+        if let Some(ref alias) = seat_alias {
+            self.hub.register_seat(&room.room_id, alias, &caller_norm);
+        }
+        Ok(project_room_for_caller(&room, &caller_norm))
+    }
+
     pub async fn close_room(
         &self,
         caller_caip10: &str,
@@ -1205,6 +1341,7 @@ impl CommsService {
                 continue;
             }
             if r.kind == RoomKind::Swarm
+                && !r.accepted_wallets.iter().any(|w| w == wallet_caip10)
                 && !self
                     .member_consented_to_swarm_owner(
                         wallet_caip10,
@@ -1245,6 +1382,7 @@ impl CommsService {
                 continue;
             }
             if r.kind == RoomKind::Swarm
+                && !r.accepted_wallets.iter().any(|w| w == wallet_caip10)
                 && !self
                     .member_consented_to_swarm_owner(
                         wallet_caip10,
@@ -2141,56 +2279,63 @@ impl CommsService {
             }
         };
         let room_kind = validate_room_id(&room_id)?;
-        let (recipients, latent_only, room_owner, experiment_id, distinct_member_count) =
-            match room_kind {
-                RoomKind::Dm => {
-                    let (a, b) = parse_dm_room_members(&room_id)?;
-                    let rec = if from_caip10 == a {
-                        vec![b]
-                    } else if from_caip10 == b {
-                        vec![a]
-                    } else {
-                        return Err(CommsError::Forbidden(
-                            "sender is not a member of this dm room".into(),
-                        ));
-                    };
-                    (rec, false, None, None, 2usize)
+        let (
+            recipients,
+            latent_only,
+            room_owner,
+            room_accepted_wallets,
+            experiment_id,
+            distinct_member_count,
+        ) = match room_kind {
+            RoomKind::Dm => {
+                let (a, b) = parse_dm_room_members(&room_id)?;
+                let rec = if from_caip10 == a {
+                    vec![b]
+                } else if from_caip10 == b {
+                    vec![a]
+                } else {
+                    return Err(CommsError::Forbidden(
+                        "sender is not a member of this dm room".into(),
+                    ));
+                };
+                (rec, false, None, Vec::new(), None, 2usize)
+            }
+            RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
+                let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
+                if room.closed {
+                    return Err(CommsError::BadRequest("room is closed".into()));
                 }
-                RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
-                    let room = self.get_room_for_member_raw(from_caip10, &room_id).await?;
-                    if room.closed {
-                        return Err(CommsError::BadRequest("room is closed".into()));
-                    }
-                    if !room.policy.allows_modality(CommsModality::LatentPacket) {
-                        return Err(CommsError::Forbidden(
-                            "room policy forbids LatentPacket modality".into(),
-                        ));
-                    }
-                    if transport == LatentTransport::PeerDirect
-                        && !room.policy.allow_peer_direct_transport
-                    {
-                        return Err(CommsError::Forbidden(
-                            "room policy disables peer_direct transport".into(),
-                        ));
-                    }
-                    let is_latent_only = !room.policy.allows_modality(CommsModality::Text);
-                    let distinct_members = room
-                        .members
-                        .iter()
-                        .map(|m| m.wallet.as_str())
-                        .filter(|w| !w.is_empty())
-                        .collect::<BTreeSet<_>>()
-                        .len();
-                    let rec = resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?;
-                    (
-                        rec,
-                        is_latent_only,
-                        Some(room.owner_wallet),
-                        room.experiment_id.clone(),
-                        distinct_members,
-                    )
+                if !room.policy.allows_modality(CommsModality::LatentPacket) {
+                    return Err(CommsError::Forbidden(
+                        "room policy forbids LatentPacket modality".into(),
+                    ));
                 }
-            };
+                if transport == LatentTransport::PeerDirect
+                    && !room.policy.allow_peer_direct_transport
+                {
+                    return Err(CommsError::Forbidden(
+                        "room policy disables peer_direct transport".into(),
+                    ));
+                }
+                let is_latent_only = !room.policy.allows_modality(CommsModality::Text);
+                let distinct_members = room
+                    .members
+                    .iter()
+                    .map(|m| m.wallet.as_str())
+                    .filter(|w| !w.is_empty())
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                let rec = resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?;
+                (
+                    rec,
+                    is_latent_only,
+                    Some(room.owner_wallet),
+                    room.accepted_wallets,
+                    room.experiment_id.clone(),
+                    distinct_members,
+                )
+            }
+        };
 
         if recipients.is_empty() {
             return Err(CommsError::BadRequest(
@@ -2265,7 +2410,8 @@ impl CommsService {
                     RoomKind::Game => true,
                     RoomKind::Swarm => {
                         let owner = room_owner.as_deref();
-                        caps.allowed_peers.iter().any(|w| w == from_caip10)
+                        room_accepted_wallets.iter().any(|w| w == recipient)
+                            || caps.allowed_peers.iter().any(|w| w == from_caip10)
                             || owner == Some(recipient.as_str())
                             || owner.is_some_and(|o| caps.allowed_peers.iter().any(|w| w == o))
                             || self
@@ -3503,6 +3649,7 @@ pub fn project_room_for_caller(room: &CommsRoomDoc, caller_caip10: &str) -> Comm
     let mut copy = room.clone();
     copy.owner_wallet.clear();
     copy.member_wallets.clear();
+    copy.accepted_wallets.clear();
     for m in &mut copy.members {
         let is_self = m.wallet == caller_caip10;
         let is_teammate = caller_team.is_some() && m.team_id == caller_team;
@@ -4340,6 +4487,7 @@ mod tests {
                 },
             ],
             member_wallets: vec![p0.clone(), p1.clone(), p2.clone()],
+            accepted_wallets: Vec::new(),
             policy: RoomPolicy::default_game_policy(6),
             shared_codecs: Vec::new(),
             closed: false,

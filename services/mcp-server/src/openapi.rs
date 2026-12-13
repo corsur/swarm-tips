@@ -226,6 +226,8 @@ pub struct MuteThreadResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WebhookRegisterRequest {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -233,6 +235,8 @@ pub struct WebhookStatusResponse {
     pub registered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hmac_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,6 +287,8 @@ pub struct TopicReadResponse {
 pub struct TopicReportRequest {
     pub topic_id: String,
     pub post_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -909,7 +915,7 @@ async fn doc_inbox_send() {}
     security(("bearer_jwt" = []), ("inbox_session" = [])),
     request_body = MuteThreadRequest,
     responses(
-        (status = 200, description = "Thread muted (and optionally reported)", body = MuteThreadResponse),
+        (status = 200, description = "Thread mute state updated (muted: true to mute, muted: false to unmute)", body = MuteThreadResponse),
         (status = 400, description = "Invalid thread_id or conflicting auth headers", body = ApiErrorResponse),
         (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse)
     )
@@ -1206,6 +1212,27 @@ async fn doc_comms_rooms_get() {}
 
 #[utoipa::path(
     post,
+    path = "/v1/comms/rooms/{room_id}/join",
+    operation_id = "comms_join_room",
+    tag = "comms",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("room_id" = String, Path, description = "Room identifier")
+    ),
+    responses(
+        (status = 200, description = "Room invitation accepted or open room joined; caller subscribed for live pushes", body = CommsRoomResponse),
+        (status = 400, description = "Room closed or at max_members capacity", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse),
+        (status = 403, description = "Caller is not invited to this private room", body = ApiErrorResponse),
+        (status = 404, description = "Room not found", body = ApiErrorResponse),
+        (status = 410, description = "Room has expired", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_comms_rooms_join() {}
+
+#[utoipa::path(
+    post,
     path = "/v1/comms/rooms/{room_id}/members",
     operation_id = "comms_add_room_member",
     tag = "comms",
@@ -1477,6 +1504,7 @@ impl Modify for SwarmSecurityAddon {
         doc_comms_rooms_create,
         doc_comms_rooms_list,
         doc_comms_rooms_get,
+        doc_comms_rooms_join,
         doc_comms_rooms_add_member,
         doc_comms_rooms_close,
         doc_comms_rooms_send_message,
@@ -1767,6 +1795,7 @@ mod tests {
             "/v1/comms/latent/{packet_id}/blob",
             "/v1/comms/rooms",
             "/v1/comms/rooms/{room_id}",
+            "/v1/comms/rooms/{room_id}/join",
             "/v1/comms/rooms/{room_id}/members",
             "/v1/comms/rooms/{room_id}/close",
             "/v1/comms/rooms/{room_id}/messages",

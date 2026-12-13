@@ -941,6 +941,7 @@ fn hidden_and_expired_posts_are_dropped_on_read() {
         reported_count: if hidden { 3 } else { 0 },
         weighted_report_count: 0,
         reporters: vec![],
+        report_reasons: vec![],
         hidden,
         created_at: ts("2026-08-24T00:00:00Z"),
         expires_at: ts("2126-01-01T00:00:00Z"),
@@ -990,6 +991,7 @@ fn topic_post_doc_roundtrip_and_moderation_defaults() {
         reported_count: 2,
         weighted_report_count: 1,
         reporters: vec!["w1".to_string(), "w2".to_string()],
+        report_reasons: vec![],
         hidden: false,
         created_at: ts("2026-08-24T00:00:00Z"),
         expires_at: ts("2026-09-23T00:00:00Z"),
@@ -1544,6 +1546,7 @@ fn webhook_doc_roundtrip_and_defaults() {
     let doc = WebhookDoc {
         wallet: format!("{}:{SOL_B58}", chain_registry::SOLANA_MAINNET_CAIP2),
         url: "https://agent.example.com/hook".to_string(),
+        events: Vec::new(),
         hmac_secret: String::new(),
         secret_salt: "ab".repeat(32),
         hmac_secret_sha256: "ef".repeat(32),
@@ -1639,6 +1642,7 @@ fn report_and_webhook_json_shapes() {
     let doc = WebhookDoc {
         wallet: "w".to_string(),
         url: "https://agent.example.com/hook".to_string(),
+        events: Vec::new(),
         hmac_secret: "sek".to_string(),
         secret_salt: "salt-1".to_string(),
         hmac_secret_sha256: sha256_hex("sek"),
@@ -1809,6 +1813,7 @@ fn board_responder_plans_external_posts_and_skips_only_seed_and_support() {
         reported_count: 0,
         weighted_report_count: 0,
         reporters: vec![],
+        report_reasons: vec![],
         hidden: false,
         created_at: ts("2026-11-01T14:00:00Z"),
         expires_at: ts("2026-12-01T14:00:00Z"),
@@ -1919,6 +1924,7 @@ async fn evm_verified_wallets_with_settlements_or_eigentrust_advance_tier_regist
         reported_count: 0,
         weighted_report_count: 0,
         reporters: Vec::new(),
+        report_reasons: Vec::new(),
         hidden: false,
         created_at: ts("2026-11-15T00:00:00Z"),
         expires_at: ts("2026-12-15T00:00:00Z"),
@@ -2040,6 +2046,7 @@ async fn subcontract_report_post_blocks_3_sybil_wallet_verified_ring_and_hides_o
         reported_count: 0,
         weighted_report_count: 0,
         reporters: Vec::new(),
+        report_reasons: Vec::new(),
         hidden: false,
         created_at: ts("2026-11-28T00:00:00Z"),
         expires_at: ts("2026-12-28T00:00:00Z"),
@@ -2144,6 +2151,7 @@ async fn inbox_and_topic_boards_archive_events_and_isolate_sensitive_prefixes() 
         reported_count: 0,
         weighted_report_count: 0,
         reporters: Vec::new(),
+        report_reasons: Vec::new(),
     };
     let inbox = Inbox::new_for_test()
         .with_archive(Arc::clone(&archive))
@@ -2362,4 +2370,98 @@ fn high10_reputable_eigentrust_floor_rejects_dust_and_admits_anchored_contributo
     assert!(reputation_qualifies_for_reputable_tier(0.0053, 0));
     // Anchor-awarded bug bounty still qualifies regardless of EigenTrust score:
     assert!(reputation_qualifies_for_reputable_tier(0.0, 1));
+}
+
+#[tokio::test]
+async fn storage_persists_report_reason_webhook_events_and_thread_unmute() {
+    struct EchoChallenge;
+    impl wiremock::Respond for EchoChallenge {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            wiremock::ResponseTemplate::new(200)
+                .set_body_raw(request.body.clone(), "application/json")
+        }
+    }
+
+    let mock_server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/hook"))
+        .respond_with(EchoChallenge)
+        .mount(&mock_server)
+        .await;
+
+    let wallet = mailbox_address(SOL_B58).expect("valid");
+    let post = TopicPostDoc {
+        schema: MESSAGE_SCHEMA.to_string(),
+        post_id: "post-reason-1".to_string(),
+        topic_id: "town-square".to_string(),
+        author_wallet: wallet.clone(),
+        body: "test body".to_string(),
+        reply_to: None,
+        intent: None,
+        ref_id: None,
+        reported_count: 0,
+        weighted_report_count: 0,
+        reporters: Vec::new(),
+        report_reasons: Vec::new(),
+        hidden: false,
+        created_at: ts("2026-12-01T00:00:00Z"),
+        expires_at: ts("2027-01-01T00:00:00Z"),
+        seed: false,
+    };
+    let inbox = Inbox::new_for_test()
+        .with_test_loopback_webhooks()
+        .with_test_wallet_verified(&wallet)
+        .with_test_post("town-square", post);
+
+    // 1. Report post with reason stores trimmed reason on TopicPostDoc.
+    let outcome = inbox
+        .report_post_with_reason(
+            &wallet,
+            "town-square",
+            "post-reason-1",
+            Some("  off-topic spam  "),
+        )
+        .await
+        .expect("report succeeds");
+    assert_eq!(outcome.reported_count, 1);
+    let stored_post = inbox
+        .test_post("town-square", "post-reason-1")
+        .expect("post");
+    assert_eq!(stored_post.report_reasons.len(), 1);
+    assert_eq!(stored_post.report_reasons[0].reason, "off-topic spam");
+
+    // 2. Register webhook with validated events stores events on WebhookDoc and exposes via webhook_json.
+    let events = vec!["inbox_message".to_string(), "task.verified".to_string()];
+    let hook = inbox
+        .register_webhook_with_events(
+            &wallet,
+            &format!("{}/hook", mock_server.uri()),
+            Some(&events),
+        )
+        .await
+        .expect("register webhook with events");
+    assert_eq!(hook.events, events);
+    assert_eq!(webhook_json(&hook)["events"], serde_json::json!(events));
+
+    // Invalid event rejected at storage chokepoint too.
+    assert!(inbox
+        .register_webhook_with_events(
+            &wallet,
+            &format!("{}/hook", mock_server.uri()),
+            Some(&["bogus.event".to_string()]),
+        )
+        .await
+        .is_err());
+
+    // 3. Mute then unmute thread updates in-memory mute set cleanly.
+    inbox
+        .set_thread_muted(&wallet, "task:55", true, false)
+        .await
+        .expect("mute");
+    assert!(inbox.is_test_thread_muted(&wallet, "task:55"));
+    inbox
+        .set_thread_muted(&wallet, "task:55", false, false)
+        .await
+        .expect("unmute");
+    assert!(!inbox.is_test_thread_muted(&wallet, "task:55"));
 }

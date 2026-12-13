@@ -85,14 +85,12 @@ impl SwarmTipsMcp {
             .tournament_id
             .unwrap_or_else(|| default_tournament_id(None));
 
-        let is_evm_wallet = target_wallet.starts_with("0x")
-            || target_wallet.starts_with("0X")
-            || target_wallet.starts_with("eip155:");
-        let normalized_rep_wallet = if is_evm_wallet {
-            target_wallet.to_ascii_lowercase()
-        } else {
-            target_wallet.clone()
-        };
+        let normalized_rep_wallet = normalize_reputation_wallet(&target_wallet);
+        let is_evm_wallet = normalized_rep_wallet.starts_with("0x")
+            || target_wallet
+                .trim()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("eip155:"));
 
         let agent_state = if is_evm_wallet {
             None
@@ -100,7 +98,7 @@ impl SwarmTipsMcp {
             crate::solana_reads::read_agent_state(
                 &self.state.rpc_client,
                 &self.state.solana_rpc_url,
-                &target_wallet,
+                &normalized_rep_wallet,
             )
             .await
             .map_err(|e| to_mcp_error(&e))?
@@ -113,7 +111,7 @@ impl SwarmTipsMcp {
         let credit_web = if is_evm_wallet {
             None
         } else {
-            self.read_credit_web_input(&target_wallet).await
+            self.read_credit_web_input(&normalized_rep_wallet).await
         };
 
         // eigentrust (WS2): settlement-graph record from Firestore
@@ -575,6 +573,19 @@ impl SwarmTipsMcp {
             position,
             extensions_count,
         })
+    }
+}
+
+/// Normalize a wallet identifier (native or CAIP-10) to the document key used
+/// in Firestore `agent_reputation/{wallet}` (matching `inbox::lookup_agent_reputation`):
+/// strips any CAIP-10 prefix via `crate::inbox::caip10_address` before lowercasing
+/// EVM `0x...` addresses while preserving Solana base58 case (E6-6).
+pub(super) fn normalize_reputation_wallet(target_wallet: &str) -> String {
+    let native = crate::inbox::caip10_address(target_wallet.trim());
+    if native.starts_with("0x") || native.starts_with("0X") {
+        native.to_ascii_lowercase()
+    } else {
+        native.to_string()
     }
 }
 
@@ -1154,5 +1165,25 @@ mod reputation_v1_tests {
         assert!(payload.get("deprecated_inputs_ignored").is_none());
         assert_eq!(payload["inputs_present"]["game"], false);
         assert_eq!(payload["inputs_present"]["credit_web"], true);
+    }
+
+    #[test]
+    fn evm_caip10_and_mixed_case_normalize_to_canonical_lowercase_reputation_key() {
+        let lower = "0xabcdef0123456789abcdef0123456789abcdef01";
+        let mixed = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01";
+        let caip10_base = format!("eip155:8453:{mixed}");
+        let caip10_sepolia = "eip155:84532:0XABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        assert_eq!(normalize_reputation_wallet(&caip10_base), lower);
+        assert_eq!(normalize_reputation_wallet(mixed), lower);
+        assert_eq!(normalize_reputation_wallet(caip10_sepolia), lower);
+        assert_eq!(
+            normalize_reputation_wallet(&caip10_base),
+            normalize_reputation_wallet(lower)
+        );
+
+        let sol = "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu";
+        let sol_caip = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{sol}");
+        assert_eq!(normalize_reputation_wallet(sol), sol);
+        assert_eq!(normalize_reputation_wallet(&sol_caip), sol);
     }
 }

@@ -37,12 +37,12 @@
 #   #   --disproof                       Verify a bidirectional refutation (`Not statementProp`)
 #   #   --challenge /work/challenge.ndjson --con-leche /path/to/con-leche --con-ron /path/to/con-ron
 
-FROM rust:1-bookworm AS lean-check-builder
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS lean-check-builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p lean-check --bin lean-verify-local
 
-FROM rust:1-bookworm AS nanoda-builder
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS nanoda-builder
 ARG NANODA_REPO=https://github.com/ammkrn/nanoda_lib.git
 ARG NANODA_REVISION=3a2407216ee84a75f9e1aead6803d0578be06ae7
 WORKDIR /build
@@ -51,7 +51,7 @@ RUN git clone --quiet "${NANODA_REPO}" nanoda \
     && cd nanoda \
     && cargo build --release --locked --bin nanoda_bin
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates zstd \
     && rm -rf /var/lib/apt/lists/*

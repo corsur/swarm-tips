@@ -58,6 +58,7 @@ from models import (
     default_dtype,
     extract_worker_states,
     file_sha256,
+    load_hf_causal_lm,
     score_kv_candidates,
     sync_device,
 )
@@ -557,10 +558,7 @@ def run_eval_matrix(args: argparse.Namespace) -> dict[str, Any]:
             proc_bytes = proc_path.stat().st_size
 
         # Load model once for encoding MBPP (intact + stripped), optional dossier, and English baseline
-        tok = AutoTokenizer.from_pretrained(repo)
-        if tok.pad_token_id is None:
-            tok.pad_token = tok.eos_token
-        model = AutoModelForCausalLM.from_pretrained(repo, dtype=dtype, low_cpu_mem_usage=True).to(device).eval()
+        model, tok = load_hf_causal_lm(repo, device=device, dtype=dtype)
 
         enc_intact, lat_ms = encode_texts_batched(
             model, tok, translator, mbpp_intact_texts, tap_layers, pmaps, device, batch_size=1
@@ -674,11 +672,8 @@ def run_eval_matrix(args: argparse.Namespace) -> dict[str, Any]:
     # Stage 2: Score ALL models + Mixed 10-Family + Null-KV + English on frozen Qwen2.5-1.5B
     # -----------------------------------------------------------------------
     print(f"\n=== STAGE 2: Scoring {len(lineup)} families + Mixed + Anti-Leakage Controls on Frozen {QWEN_RECEIVER_REPO} ===", flush=True)
-    qwen_tok = AutoTokenizer.from_pretrained(QWEN_RECEIVER_REPO)
-    if qwen_tok.pad_token_id is None:
-        qwen_tok.pad_token = qwen_tok.eos_token
+    qwen, qwen_tok = load_hf_causal_lm(QWEN_RECEIVER_REPO, device=device, dtype=dtype)
     qwen_tok.padding_side = "left"
-    qwen = AutoModelForCausalLM.from_pretrained(QWEN_RECEIVER_REPO, dtype=dtype, low_cpu_mem_usage=True).to(device).eval()
 
     def eval_kv_suite(
         tasks_list: list[dict[str, Any]],

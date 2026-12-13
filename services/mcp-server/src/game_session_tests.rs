@@ -1346,7 +1346,7 @@ async fn ws_listener_closes_sink_and_clears_maps_on_game_resolved() {
     from_game_tx
         .send(Ok(WsMessage::Text(
             r#"{"type":"game_resolved","p1_guess":0,"p2_guess":0,"matchup_type":0,"first_committer":1}"#
-                .to_string(),
+                .into(),
         )))
         .await
         .unwrap();

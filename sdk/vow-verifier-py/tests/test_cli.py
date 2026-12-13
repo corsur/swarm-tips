@@ -1,53 +1,69 @@
-"""Flow tests for the CLI's Solana RPC fetcher (mocked I/O, no network).
+"""Flow tests for the CLI's Solana RPC fetcher (mocked I/O + localhost HTTP server).
 
 The fetcher is the CLI's one I/O orchestrator (HTTP POST -> status check ->
 JSON decode -> base64 decode); these cover its happy path and each error
 path, including the JSON-RPC-error-as-HTTP-200 shape that must abort the
-verification rather than read as "account doesn't exist".
+verification rather than read as "account doesn't exist", plus real
+urllib.request _NoRedirectHandler and >16 MiB streaming byte-cap enforcement.
 """
 
 from __future__ import annotations
 
 import base64
+import http.server
+import io
+import json
+import threading
+import urllib.error
+from pathlib import Path
 
 import pytest
 
-from vow_verifier.cli import make_solana_rpc_fetcher
+from vow_verifier import cli as cli_mod
+from vow_verifier.cli import MAX_RPC_RESPONSE_BYTES, _NoRedirectHandler, make_solana_rpc_fetcher
 
 
 class _FakeResponse:
     def __init__(self, payload, status=200, *, raw_bytes: bytes | None = None, headers: dict | None = None):
-        import json as _json
-
         self._payload = payload
-        self.status_code = status
+        self.status = status
         self.headers = dict(headers or {})
-        self._raw = raw_bytes if raw_bytes is not None else _json.dumps(payload).encode("utf-8")
+        self._raw = raw_bytes if raw_bytes is not None else json.dumps(payload).encode("utf-8")
+        self._buf = io.BytesIO(self._raw)
         self.closed = False
 
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
-
-    def iter_content(self, chunk_size=65536):
-        for i in range(0, len(self._raw), chunk_size):
-            yield self._raw[i : i + chunk_size]
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
 
     def close(self):
         self.closed = True
 
-    def json(self):
-        return self._payload
 
-
-def _post_returning(payload, status=200, *, raw_bytes: bytes | None = None, headers: dict | None = None, seen_kwargs: list | None = None):
-    def post(url, json=None, timeout=None, allow_redirects=None, stream=None):  # noqa: A002
-        if seen_kwargs is not None:
-            seen_kwargs.append({"url": url, "allow_redirects": allow_redirects, "stream": stream})
-        assert allow_redirects is False, "RPC POST must disable HTTP redirects (MED-21)"
+def _open_returning(
+    payload,
+    status=200,
+    *,
+    raw_bytes: bytes | None = None,
+    headers: dict | None = None,
+    seen_requests: list | None = None,
+):
+    def fake_open(req, timeout=None):
+        if seen_requests is not None:
+            seen_requests.append(
+                {
+                    "url": req.full_url,
+                    "method": req.get_method(),
+                    "timeout": timeout,
+                    "body": json.loads(req.data.decode("utf-8")) if req.data else None,
+                }
+            )
+        if status >= 400:
+            raise urllib.error.HTTPError(
+                req.full_url, status, f"HTTP {status}", hdrs=headers or {}, fp=None
+            )
         return _FakeResponse(payload, status, raw_bytes=raw_bytes, headers=headers)
 
-    return post
+    return fake_open
 
 
 def test_fetch_happy_path_decodes_owner_and_data(monkeypatch):
@@ -63,15 +79,15 @@ def test_fetch_happy_path_decodes_owner_and_data(monkeypatch):
         },
     }
     seen = []
-    monkeypatch.setattr("vow_verifier.cli.requests.post", _post_returning(payload, seen_kwargs=seen))
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", _open_returning(payload, seen_requests=seen))
     fetch = make_solana_rpc_fetcher("http://rpc.test")
     assert fetch("acct") == ("own3rB58", data)
-    assert seen and seen[0]["allow_redirects"] is False and seen[0]["stream"] is True
+    assert seen and seen[0]["method"] == "POST" and seen[0]["timeout"] == 15
 
 
 def test_fetch_missing_account_returns_none(monkeypatch):
     payload = {"jsonrpc": "2.0", "id": 1, "result": {"value": None}}
-    monkeypatch.setattr("vow_verifier.cli.requests.post", _post_returning(payload))
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", _open_returning(payload))
     fetch = make_solana_rpc_fetcher("http://rpc.test")
     assert fetch("acct") is None
 
@@ -84,7 +100,7 @@ def test_fetch_jsonrpc_error_raises_not_none(monkeypatch):
         "id": 1,
         "error": {"code": -32005, "message": "node is behind"},
     }
-    monkeypatch.setattr("vow_verifier.cli.requests.post", _post_returning(payload))
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", _open_returning(payload))
     fetch = make_solana_rpc_fetcher("http://rpc.test")
     with pytest.raises(RuntimeError, match="RPC error"):
         fetch("acct")
@@ -92,7 +108,7 @@ def test_fetch_jsonrpc_error_raises_not_none(monkeypatch):
 
 def test_fetch_http_error_raises(monkeypatch):
     monkeypatch.setattr(
-        "vow_verifier.cli.requests.post", _post_returning({}, status=503)
+        cli_mod._RPC_OPENER, "open", _open_returning({}, status=503)
     )
     fetch = make_solana_rpc_fetcher("http://rpc.test")
     with pytest.raises(RuntimeError, match="HTTP 503"):
@@ -102,13 +118,13 @@ def test_fetch_http_error_raises(monkeypatch):
 def test_p2_26_fetcher_exposes_get_genesis_hash_and_cli_pins_mainnet_by_default(
     monkeypatch, tmp_path, capsys
 ):
-    import json
     from vow_verifier.cli import main
 
     mainnet_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
     monkeypatch.setattr(
-        "vow_verifier.cli.requests.post",
-        _post_returning({"jsonrpc": "2.0", "id": 1, "result": mainnet_hash}),
+        cli_mod._RPC_OPENER,
+        "open",
+        _open_returning({"jsonrpc": "2.0", "id": 1, "result": mainnet_hash}),
     )
     fetch = make_solana_rpc_fetcher("http://rpc.test")
     assert fetch.get_genesis_hash() == mainnet_hash
@@ -117,11 +133,11 @@ def test_p2_26_fetcher_exposes_get_genesis_hash_and_cli_pins_mainnet_by_default(
     # and MUST NOT switch RPC to devnet!
     seen_urls = []
 
-    def fail_if_called(url, json=None, timeout=None, allow_redirects=None, stream=None):  # noqa: A002
-        seen_urls.append(url)
-        raise AssertionError(f"should not call RPC on network mismatch: {url}")
+    def fail_if_called(req, timeout=None):
+        seen_urls.append(req.full_url)
+        raise AssertionError(f"should not call RPC on network mismatch: {req.full_url}")
 
-    monkeypatch.setattr("vow_verifier.cli.requests.post", fail_if_called)
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", fail_if_called)
 
     att_file = tmp_path / "devnet.json"
     att_file.write_text(
@@ -162,8 +178,9 @@ def test_p2_26_fetcher_exposes_get_genesis_hash_and_cli_pins_mainnet_by_default(
 def test_med_21_rejects_http_redirect_and_oversized_rpc_response(monkeypatch):
     # 1. 302 redirect MUST be rejected (not followed)
     monkeypatch.setattr(
-        "vow_verifier.cli.requests.post",
-        _post_returning({}, status=302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}),
+        cli_mod._RPC_OPENER,
+        "open",
+        _open_returning({}, status=302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}),
     )
     fetch = make_solana_rpc_fetcher("http://rpc.test")
     with pytest.raises(RuntimeError, match="redirect"):
@@ -171,25 +188,130 @@ def test_med_21_rejects_http_redirect_and_oversized_rpc_response(monkeypatch):
 
     # 2. Oversized Content-Length header rejected before streaming
     monkeypatch.setattr(
-        "vow_verifier.cli.requests.post",
-        _post_returning({}, status=200, headers={"Content-Length": str(20 * 1024 * 1024)}),
+        cli_mod._RPC_OPENER,
+        "open",
+        _open_returning({}, status=200, headers={"Content-Length": str(20 * 1024 * 1024)}),
     )
     with pytest.raises(RuntimeError, match="exceeds .* byte limit"):
         fetch("acct")
 
     # 3. Oversized streamed body rejected even without Content-Length header
     monkeypatch.setattr(
-        "vow_verifier.cli.requests.post",
-        _post_returning({}, status=200, raw_bytes=b"x" * (16 * 1024 * 1024 + 1)),
+        cli_mod._RPC_OPENER,
+        "open",
+        _open_returning({}, status=200, raw_bytes=b"x" * (MAX_RPC_RESPONSE_BYTES + 1)),
     )
     with pytest.raises(RuntimeError, match="exceeds .* byte limit"):
         fetch("acct")
+
+    # 4. Non-HTTP(S) schemes (e.g. file://) rejected before opening
+    with pytest.raises(RuntimeError, match="must use http:// or https://"):
+        make_solana_rpc_fetcher("file:///etc/passwd")("acct")
+
+
+def test_urllib_real_server_rejects_redirects_and_oversized_over_16mib():
+    """End-to-end test against a real local HTTP server proving _NoRedirectHandler & 16 MiB cap."""
+    target_hits: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            target_hits.append(f"GET {self.path}")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"should never be reached")
+
+        def do_POST(self):
+            cl = int(self.headers.get("Content-Length", "0"))
+            if cl:
+                self.rfile.read(cl)
+
+            if self.path.startswith("/redirect/"):
+                code = int(self.path.rsplit("/", 1)[-1])
+                self.send_response(code)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/secret")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            if self.path == "/oversized-header":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(MAX_RPC_RESPONSE_BYTES + 1024))
+                self.end_headers()
+                return
+
+            if self.path == "/oversized-stream":
+                # HTTP/1.0 close-delimited stream (no Content-Length) exceeding 16 MiB.
+                self.protocol_version = "HTTP/1.0"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                chunk = b"a" * (256 * 1024)
+                sent = 0
+                try:
+                    while sent <= MAX_RPC_RESPONSE_BYTES + 65_536:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        sent += len(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+
+            if self.path == "/secret":
+                target_hits.append("POST /secret")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"value": None}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Sanity check: normal POST succeeds and _NoRedirectHandler is installed
+        assert any(isinstance(h, _NoRedirectHandler) for h in cli_mod._RPC_OPENER.handlers)
+        assert make_solana_rpc_fetcher(f"http://127.0.0.1:{port}/ok")("acct") is None
+
+        # All standard HTTP redirect status codes MUST be refused without contacting /secret
+        for code in (301, 302, 303, 307, 308):
+            with pytest.raises(RuntimeError, match=rf"HTTP {code} redirect \(disallowed\)"):
+                make_solana_rpc_fetcher(f"http://127.0.0.1:{port}/redirect/{code}")("acct")
+        assert target_hits == [], f"redirect target was contacted: {target_hits}"
+
+        # Oversized Content-Length (>16 MiB) MUST be rejected
+        with pytest.raises(RuntimeError, match="exceeds .* byte limit"):
+            make_solana_rpc_fetcher(f"http://127.0.0.1:{port}/oversized-header")("acct")
+
+        # Oversized streamed body (>16 MiB, no Content-Length) MUST be rejected
+        with pytest.raises(RuntimeError, match="exceeds .* byte limit"):
+            make_solana_rpc_fetcher(f"http://127.0.0.1:{port}/oversized-stream")("acct")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_zero_requests_dependency():
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    assert "requests" not in text
+    assert not hasattr(cli_mod, "requests")
 
 
 def test_med_21_malformed_non_null_account_value_raises_instead_of_account_closed(
     monkeypatch, tmp_path, capsys
 ):
-    import json
     from vow_verifier.cli import main
 
     bad_payloads = [
@@ -201,22 +323,22 @@ def test_med_21_malformed_non_null_account_value_raises_instead_of_account_close
     ]
     fetch = make_solana_rpc_fetcher("http://rpc.test")
     for payload in bad_payloads:
-        monkeypatch.setattr("vow_verifier.cli.requests.post", _post_returning(payload))
+        monkeypatch.setattr(cli_mod._RPC_OPENER, "open", _open_returning(payload))
         with pytest.raises(RuntimeError):
             fetch("acct")
 
     # End-to-end CLI MUST exit 2 (RPC error), NEVER exit 1 (account_closed)!
     mainnet_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
 
-    def post_malformed_account(url, json=None, timeout=None, allow_redirects=None, stream=None):  # noqa: A002
-        assert allow_redirects is False
-        if json and json.get("method") == "getGenesisHash":
+    def open_malformed_account(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8"))
+        if body.get("method") == "getGenesisHash":
             return _FakeResponse({"jsonrpc": "2.0", "id": 1, "result": mainnet_hash})
         return _FakeResponse(
             {"jsonrpc": "2.0", "id": 1, "result": {"value": {"owner": "own3r", "data": ["AA==", "base58"]}}}
         )
 
-    monkeypatch.setattr("vow_verifier.cli.requests.post", post_malformed_account)
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", open_malformed_account)
     att_file = tmp_path / "mainnet.json"
     att_file.write_text(
         json.dumps(
@@ -245,5 +367,3 @@ def test_med_21_malformed_non_null_account_value_raises_instead_of_account_close
     monkeypatch.setattr("sys.argv", ["vow-verify", str(att_file)])
     assert main() == 2
     assert "account_closed" not in capsys.readouterr().out
-
-

@@ -1,4 +1,4 @@
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 RUN rustup component add rustfmt clippy
 WORKDIR /app
@@ -10,7 +10,7 @@ RUN cargo fmt --check
 RUN cargo clippy --release --locked --no-deps -p mcp-server -- -D warnings
 RUN cargo test --release --locked -p mcp-server -p shillbot-chain
 
-FROM node:22-bookworm-slim AS node-assets
+FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS node-assets
 RUN npm install -g tsx@4.23.15
 WORKDIR /home/appuser
 # Install the unified client and thin Switchboard wrapper as one workspace so
@@ -27,7 +27,7 @@ RUN npm install -g "$(node -p "require('./package.json').packageManager")" \
 # dependencies load without making a blockchain call.
 RUN node -e 'const cp=require("node:child_process"); const r=cp.spawnSync("tsx",["services/mcp-server/scripts/build-verify-client.ts"],{encoding:"utf8"}); if(r.status!==1 || !r.stderr.includes("missing required --task-id")) throw Error("MCP transaction builder smoke test failed");'
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 libstdc++6 libatomic1 && rm -rf /var/lib/apt/lists/*
 RUN useradd -r -m -s /bin/false appuser
 COPY --from=node-assets /usr/local/bin/node /usr/local/bin/node

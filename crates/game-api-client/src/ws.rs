@@ -17,7 +17,7 @@ pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 /// Create a WebSocket text message. Convenience wrapper so callers don't
 /// need to import `tungstenite::Message` directly.
 pub fn text_message(text: String) -> Message {
-    Message::Text(text)
+    Message::Text(text.into())
 }
 
 /// A realtime connection can use a network socket or a bounded in-process
@@ -431,7 +431,7 @@ impl WsConnection {
         let json =
             serde_json::to_string(&ChatMsg { kind: "chat", text }).context("serialize chat")?;
         self.sink
-            .send(Message::Text(json))
+            .send(Message::Text(json.into()))
             .await
             .context("WebSocket send failed")?;
         Ok(())
@@ -463,7 +463,7 @@ impl WsConnection {
         })
         .context("serialize latent_packet")?;
         self.sink
-            .send(Message::Text(json))
+            .send(Message::Text(json.into()))
             .await
             .context("WebSocket send failed")?;
         Ok(())
@@ -678,9 +678,15 @@ mod tests {
             from_client.recv().await.unwrap(),
             text_message(r#"{"type":"chat","text":"first"}"#.to_string())
         );
-        to_client.send(Ok(Message::Ping(vec![1, 2]))).await.unwrap();
+        to_client
+            .send(Ok(Message::Ping(vec![1, 2].into())))
+            .await
+            .unwrap();
         let reply = tokio::spawn(async move {
-            assert_eq!(from_client.recv().await.unwrap(), Message::Pong(vec![1, 2]));
+            assert_eq!(
+                from_client.recv().await.unwrap(),
+                Message::Pong(vec![1, 2].into())
+            );
             to_client
                 .send(Ok(text_message(r#"{"type":"chat","text":"reply"}"#.into())))
                 .await

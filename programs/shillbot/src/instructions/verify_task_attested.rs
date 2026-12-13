@@ -109,10 +109,10 @@ fn apply_reopen_agent_strike(
         expected_pda,
         ShillbotError::MissingAgentState
     );
-    if *agent_info.owner == anchor_lang::system_program::ID
-        && agent_info.lamports() == 0
-        && agent_info.data_is_empty()
-    {
+    // F1-1: Any System-owned `AgentState` PDA (whether 0 lamports, dusted with
+    // lamports, or allocated) is NOT an initialized shillbot `AgentState` account;
+    // skip the strike write so dusting/allocating cannot brick task reopen.
+    if *agent_info.owner == anchor_lang::system_program::ID {
         return Ok(());
     }
     require!(agent_info.is_writable, ShillbotError::MissingAgentState);
@@ -318,5 +318,57 @@ mod tests {
         apply_strike_to_agent_state(&mut st, 12_400);
         assert_eq!(st.claimed_count, 2);
         assert_eq!(st.last_strike_at, 12_400);
+    }
+
+    #[test]
+    fn f1_1_reopen_agent_strike_skips_system_owned_pda_even_with_dust_or_allocated_data() {
+        let program_id = crate::ID;
+        let agent = Pubkey::new_unique();
+        let (expected_pda, _) =
+            Pubkey::find_program_address(&[b"agent_state", agent.as_ref()], &program_id);
+        let sys_owner = anchor_lang::system_program::ID;
+
+        // Dusted + 1-byte allocated System-owned PDA must still skip cleanly (not brick reopen).
+        let mut lamports = 1u64;
+        let mut data = vec![0u8; 1];
+        let pda_info = AccountInfo::new(
+            &expected_pda,
+            false,
+            false,
+            &mut lamports,
+            &mut data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert!(apply_reopen_agent_strike(
+            std::slice::from_ref(&pda_info),
+            &program_id,
+            &agent,
+            1_000,
+        )
+        .is_ok());
+
+        // Wrong owner (neither system_program nor shillbot program) still fails closed.
+        let rogue_owner = Pubkey::new_unique();
+        let mut rogue_lamports = 1u64;
+        let mut rogue_data = vec![];
+        let rogue_info = AccountInfo::new(
+            &expected_pda,
+            false,
+            true,
+            &mut rogue_lamports,
+            &mut rogue_data,
+            &rogue_owner,
+            false,
+            0,
+        );
+        assert!(apply_reopen_agent_strike(
+            std::slice::from_ref(&rogue_info),
+            &program_id,
+            &agent,
+            1_000,
+        )
+        .is_err());
     }
 }

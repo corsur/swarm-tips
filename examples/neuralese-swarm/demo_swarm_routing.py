@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from models import load_hf_causal_lm
 from platos_key import (
     fit_multilayer_platos_key,
     pack_dynamic_cache,
@@ -276,9 +277,7 @@ def run_same_family_swarm(
     print(f"model={model_id} device={device} dtype={dtype} workers={len(files)} transport={transport} comms={comms_url}")
 
     t_load0 = time.perf_counter()
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=dtype).to(device)
-    model.eval()
+    model, tokenizer = load_hf_causal_lm(model_id, device=device, dtype=dtype)
     print(f"[1/5] Loaded {model_id} on {device} in {(time.perf_counter() - t_load0):.1f}s")
 
     # Warmup MPS kernels

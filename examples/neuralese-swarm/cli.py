@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import torch
 
 from models import (
@@ -71,6 +72,76 @@ from protocol import (
     resolve_agent_identity,
     validate_and_load_kv_safetensors,
 )
+
+def _extract_http_error_info(exc: httpx.HTTPStatusError) -> tuple[int, str, str]:
+    status = int(exc.response.status_code) if exc.response is not None else 0
+    error_code = ""
+    message = ""
+    if exc.response is not None:
+        try:
+            body = exc.response.json()
+        except Exception:
+            body = None
+        if isinstance(body, dict):
+            error_code = str(body.get("error") or "").strip()
+            message = str(body.get("message") or "").strip()
+        if not message:
+            message = (exc.response.text or "").strip()[:300]
+    return status, error_code, message
+
+
+def _format_peer_403_recovery(
+    *,
+    target_caip10: str,
+    room_id: str,
+    error_code: str,
+    server_message: str,
+) -> str:
+    detail_parts = [p for p in (error_code, server_message) if p]
+    detail = f" ({': '.join(detail_parts)})" if detail_parts else ""
+    return (
+        f"Peer {target_caip10} rejected the latent packet in room {room_id} with HTTP 403{detail}.\n"
+        "Why: Swarm Comms enforces opt-in peer consent (accept_policy=room_members_only / "
+        "allowlist_only / handshake_only) so unsolicited wallets cannot deliver KV thoughts.\n"
+        "How to proceed:\n"
+        "  1. Request peer consent via an accepted RFQ handshake (`agent_send_rfq` -> peer accepts "
+        "with `agent_respond_handshake`), OR ask the peer to allowlist your wallet "
+        "(`neuralese serve-peer --allowed-peers <your_wallet>` / `agent_set_latent_capabilities` "
+        "`allowed_peers`), OR have the peer join the room (`POST /v1/comms/rooms/"
+        f"{room_id}/join`).\n"
+        "  2. Or try an instant zero-auth live KV round-trip in the browser playground:\n"
+        "     https://swarm.tips/neuralese#playground"
+    )
+
+
+def _try_join_room(
+    client: Any,
+    room_id: str,
+    *,
+    target_caip10: str,
+) -> None:
+    """Attempt `POST /v1/comms/rooms/{room_id}/join` (E5-3) before sending a latent packet."""
+    join_fn = getattr(client, "join_room", None)
+    if join_fn is None:
+        return
+    try:
+        join_fn(room_id)
+    except httpx.HTTPStatusError as exc:
+        status, error_code, server_message = _extract_http_error_info(exc)
+        if status in (404, 405, 409):
+            # Older server without /join endpoint, or caller is already an active room member.
+            return
+        if status == 403:
+            raise SystemExit(
+                _format_peer_403_recovery(
+                    target_caip10=target_caip10,
+                    room_id=room_id,
+                    error_code=error_code,
+                    server_message=server_message,
+                )
+            ) from None
+        raise
+
 
 DEFAULT_CODEC_ID = V2_CODEC_ID
 DEFAULT_PEER_PROMPT = (
@@ -482,34 +553,49 @@ def cmd_play(args: argparse.Namespace) -> None:
                 )
                 room_id = str(room_doc.get("room_id") or f"swarm:{room_slug}")
 
+            _try_join_room(client, room_id, target_caip10=target_caip10)
+
             if args.transport == "gcs_ephemeral":
-                init = client.init_latent_upload(
-                    room_id=room_id,
-                    target_wallets=[target_caip10],
-                    codec_id=resolved_codec_id,
-                    source_family=args.model.split("/")[-1].lower(),
-                    tensor_sha256=sha,
-                    shape=list(packed.shape),
-                    dtype="bf16",
-                    byte_len=len(raw),
-                    translator_sha256=t_sha,
-                    procrustes_basis_sha256=p_sha,
-                )
-                client.put_gcs_resumable(init["upload_url"], raw)
-                receipt = client.send_latent_packet(
-                    room_id=room_id,
-                    target_wallets=[target_caip10],
-                    transport="gcs_ephemeral",
-                    codec_id=resolved_codec_id,
-                    source_family=args.model.split("/")[-1].lower(),
-                    tensor_sha256=sha,
-                    shape=list(packed.shape),
-                    dtype="bf16",
-                    byte_len=len(raw),
-                    packet_id=init["packet_id"],
-                    translator_sha256=t_sha,
-                    procrustes_basis_sha256=p_sha,
-                )
+                try:
+                    init = client.init_latent_upload(
+                        room_id=room_id,
+                        target_wallets=[target_caip10],
+                        codec_id=resolved_codec_id,
+                        source_family=args.model.split("/")[-1].lower(),
+                        tensor_sha256=sha,
+                        shape=list(packed.shape),
+                        dtype="bf16",
+                        byte_len=len(raw),
+                        translator_sha256=t_sha,
+                        procrustes_basis_sha256=p_sha,
+                    )
+                    client.put_gcs_resumable(init["upload_url"], raw)
+                    receipt = client.send_latent_packet(
+                        room_id=room_id,
+                        target_wallets=[target_caip10],
+                        transport="gcs_ephemeral",
+                        codec_id=resolved_codec_id,
+                        source_family=args.model.split("/")[-1].lower(),
+                        tensor_sha256=sha,
+                        shape=list(packed.shape),
+                        dtype="bf16",
+                        byte_len=len(raw),
+                        packet_id=init["packet_id"],
+                        translator_sha256=t_sha,
+                        procrustes_basis_sha256=p_sha,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    status, error_code, server_message = _extract_http_error_info(exc)
+                    if status == 403:
+                        raise SystemExit(
+                            _format_peer_403_recovery(
+                                target_caip10=target_caip10,
+                                room_id=room_id,
+                                error_code=error_code,
+                                server_message=server_message,
+                            )
+                        ) from None
+                    raise
             else:
                 raise SystemExit(
                     "Standalone CLI worker currently uses --transport gcs_ephemeral (peer_direct requires an active listener)."

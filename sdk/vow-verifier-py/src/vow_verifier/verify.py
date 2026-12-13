@@ -9,7 +9,7 @@ Mirrors ``sdk/client/src/vow/verify.ts``. Steps split:
 The RPC abstraction is a callable that takes a base58 pubkey and
 returns ``(owner_b58, data_bytes) | None``. This keeps the verifier
 HTTP-library-agnostic — the CLI in ``cli.py`` ships a default
-implementation against ``requests`` + Solana's JSON-RPC.
+implementation against stdlib ``urllib.request`` + Solana's JSON-RPC.
 """
 
 from __future__ import annotations

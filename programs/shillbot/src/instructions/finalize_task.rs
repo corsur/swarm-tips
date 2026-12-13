@@ -70,7 +70,11 @@ pub(crate) fn is_valid_payout_destination_info(acc: &AccountInfo, expected_agent
     {
         return false;
     }
-    if acc.owner == &anchor_lang::system_program::ID && acc.data_is_empty() {
+    // F1-1: Drop `data_is_empty()` for System-owned payout accounts so an agent
+    // calling `SystemProgram::allocate(agent, 1)` cannot brick `finalize_task` /
+    // `resolve_challenge` (direct lamport transfer succeeds on any non-executable
+    // System-owned account).
+    if acc.owner == &anchor_lang::system_program::ID {
         return true;
     }
     // Also permit a live `extension-credit` `Advance` vault PDA bound to `expected_agent`.
@@ -139,8 +143,7 @@ pub(crate) fn validate_payout_recipient_with_rent_floor(
         require!(
             !agent.executable
                 && !crate::instructions::set_payout_to::is_forbidden_payout_pubkey(&agent.key())
-                && agent.owner == &anchor_lang::system_program::ID
-                && agent.data_is_empty(),
+                && agent.owner == &anchor_lang::system_program::ID,
             ShillbotError::InvalidPayoutTarget
         );
         return Ok(());
@@ -167,8 +170,7 @@ pub(crate) fn validate_payout_recipient_with_rent_floor(
         require!(
             !agent.executable
                 && !crate::instructions::set_payout_to::is_forbidden_payout_pubkey(&agent.key())
-                && agent.owner == &anchor_lang::system_program::ID
-                && agent.data_is_empty(),
+                && agent.owner == &anchor_lang::system_program::ID,
             ShillbotError::InvalidPayoutTarget
         );
         return Ok(());
@@ -450,5 +452,146 @@ mod tests {
             zero_byte_rent,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn f1_1_system_owned_agent_with_allocated_data_passes_payout_validation() {
+        let zero_byte_rent: u64 = 890_880;
+        let agent_key = Pubkey::new_unique();
+        let payout_to_key = Pubkey::new_unique();
+        let sys_owner = anchor_lang::system_program::ID;
+
+        // Malicious/griefing agent allocates 1 byte on their System-owned wallet
+        // via SystemProgram::allocate(agent, 1). Payout validation MUST still pass
+        // so finalize_task / resolve_challenge cannot be bricked.
+        let mut agent_lamports = 2_000_000u64;
+        let mut agent_data = vec![0u8; 1];
+        let allocated_agent = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut agent_lamports,
+            &mut agent_data,
+            &sys_owner,
+            false,
+            0,
+        );
+
+        // 1. Direct task.agent payout (payout_to == default) passes.
+        let direct_task = sample_task_with_route(
+            agent_key,
+            Pubkey::default(),
+            PAYOUT_ROUTE_UNSET_OR_LEGACY,
+            5_000_000,
+        );
+        assert!(validate_payout_recipient_with_rent_floor(
+            &allocated_agent,
+            &direct_task,
+            &[],
+            zero_byte_rent,
+        )
+        .is_ok());
+
+        // 2. Explicit routed System-owned destination with 1 allocated byte passes.
+        let mut routed_lamports = 2_000_000u64;
+        let mut routed_data = vec![42u8; 1];
+        let allocated_routed = AccountInfo::new(
+            &payout_to_key,
+            false,
+            true,
+            &mut routed_lamports,
+            &mut routed_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        let routed_task = sample_task_with_route(
+            agent_key,
+            payout_to_key,
+            PAYOUT_ROUTE_SYSTEM_WALLET,
+            5_000_000,
+        );
+        assert!(validate_payout_recipient_with_rent_floor(
+            &allocated_routed,
+            &routed_task,
+            &[],
+            zero_byte_rent,
+        )
+        .is_ok());
+
+        // 3. Closed Advance PDA fallback to 1-byte-allocated task.agent passes.
+        let mut closed_vault_lamports = 0u64;
+        let mut closed_vault_data = vec![];
+        let closed_vault = AccountInfo::new(
+            &payout_to_key,
+            false,
+            false,
+            &mut closed_vault_lamports,
+            &mut closed_vault_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        let credit_task = sample_task_with_route(
+            agent_key,
+            payout_to_key,
+            PAYOUT_ROUTE_EXTENSION_CREDIT,
+            5_000_000,
+        );
+        assert!(validate_payout_recipient_with_rent_floor(
+            &allocated_agent,
+            &credit_task,
+            std::slice::from_ref(&closed_vault),
+            zero_byte_rent,
+        )
+        .is_ok());
+
+        // 4. Executable or forbidden System-owned accounts remain rejected.
+        let mut exec_lamports = 2_000_000u64;
+        let mut exec_data = vec![0u8; 1];
+        let exec_agent = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut exec_lamports,
+            &mut exec_data,
+            &sys_owner,
+            true,
+            0,
+        );
+        assert!(validate_payout_recipient_with_rent_floor(
+            &exec_agent,
+            &direct_task,
+            &[],
+            zero_byte_rent,
+        )
+        .is_err());
+
+        let forbidden_key = anchor_lang::solana_program::sysvar::clock::ID;
+        let mut forb_lamports = 2_000_000u64;
+        let mut forb_data = vec![0u8; 1];
+        let forbidden_agent = AccountInfo::new(
+            &forbidden_key,
+            false,
+            true,
+            &mut forb_lamports,
+            &mut forb_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        let forbidden_task = sample_task_with_route(
+            forbidden_key,
+            Pubkey::default(),
+            PAYOUT_ROUTE_UNSET_OR_LEGACY,
+            5_000_000,
+        );
+        assert!(validate_payout_recipient_with_rent_floor(
+            &forbidden_agent,
+            &forbidden_task,
+            &[],
+            zero_byte_rent,
+        )
+        .is_err());
     }
 }

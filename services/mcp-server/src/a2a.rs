@@ -573,6 +573,7 @@ mod tests {
         let doc = WebhookDoc {
             wallet: "solana:x:ME".to_string(),
             url: "https://a.example/hook".to_string(),
+            events: Vec::new(),
             hmac_secret: "deadbeefsecret".to_string(),
             secret_salt: "salt".to_string(),
             hmac_secret_sha256: String::new(),
