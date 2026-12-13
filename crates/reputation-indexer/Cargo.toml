@@ -12,5 +12,4 @@ all = "deny"
 [dependencies]
 serde = { workspace = true }
 chrono = { workspace = true }
-thiserror = { workspace = true }
 eigentrust = { path = "../../services/eigentrust" }

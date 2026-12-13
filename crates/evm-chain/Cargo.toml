@@ -20,7 +20,6 @@ arithmetic_side_effects = "deny"
 alloy-sol-types = "1"
 alloy-primitives = "1"
 chain-core = { path = "../chain-core" }
-thiserror = { workspace = true }
 
 [dev-dependencies]
 chain-core = { path = "../chain-core", features = ["keccak"] }

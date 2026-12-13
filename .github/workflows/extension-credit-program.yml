@@ -137,8 +137,9 @@ jobs:
     # Staged pipeline: test -> devnet -> mainnet, automatic on push to main when
     # the program changed (mainnet allowlist: .github/mainnet-auto-deploy.yml).
     if: >-
+      github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' &&
         needs.changes.outputs.program == 'true') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'devnet'))
     needs: [test, changes]
