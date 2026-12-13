@@ -951,6 +951,49 @@ def _room_allows_text(
     return "text" in state.room_modalities.get(room_id, ["latent_packet"])
 
 
+def _room_has_disallowed_peer(
+    room_obj: dict[str, Any],
+    norm_allowed_peers: set[str],
+    self_caip10: str,
+    self_wallet: str,
+) -> tuple[bool, str | None, bool]:
+    """Check whether a room's creator/owner or any non-self member is outside `norm_allowed_peers`.
+
+    Returns `(is_disallowed, reason, had_peer_metadata)`.
+    """
+    had_meta = False
+    for key in ("owner_wallet", "created_by", "creator", "creator_wallet"):
+        raw_creator = room_obj.get(key)
+        if isinstance(raw_creator, str) and raw_creator.strip():
+            had_meta = True
+            if not _is_self_wallet(raw_creator, self_caip10, self_wallet):
+                norm_creator = _normalize_wallet_id(raw_creator)
+                if not norm_creator or norm_creator not in norm_allowed_peers:
+                    return True, f"creator {norm_creator or raw_creator.strip()}", True
+
+    members = room_obj.get("members")
+    if isinstance(members, list) and members:
+        had_meta = True
+        for member in members:
+            raw_member = ""
+            if isinstance(member, dict):
+                raw_member = str(
+                    member.get("wallet")
+                    or member.get("caip10")
+                    or member.get("address")
+                    or ""
+                ).strip()
+            elif isinstance(member, str):
+                raw_member = member.strip()
+            if not raw_member or _is_self_wallet(raw_member, self_caip10, self_wallet):
+                continue
+            norm_member = _normalize_wallet_id(raw_member)
+            if not norm_member or norm_member not in norm_allowed_peers:
+                return True, f"member {norm_member or raw_member}", True
+
+    return False, None, had_meta
+
+
 def poll_agent_rooms(
     client: Any,
     engine: Any,
@@ -958,11 +1001,16 @@ def poll_agent_rooms(
     *,
     max_anomaly_score: float = DEFAULT_MAX_ANOMALY_SCORE,
     max_new_tokens: int = 80,
+    allowed_peers: set[str] | list[str] | tuple[str, ...] | None = None,
+    allow_peer_direct: bool = False,
 ) -> list[dict[str, Any]]:
     """Poll active Swarm Comms rooms for external `latent_packet` messages and reply with real KV packets."""
     ident = getattr(client, "identity", None)
     self_caip10 = _normalize_wallet_id(getattr(ident, "caip10", None) or getattr(ident, "wallet", None))
     self_wallet = str(getattr(ident, "wallet", "") or "").strip()
+    norm_allowed_peers: set[str] = {
+        norm for raw in (allowed_peers or ()) if (norm := _normalize_wallet_id(str(raw)))
+    }
 
     events: list[dict[str, Any]] = []
     rooms = client.list_rooms()
@@ -976,6 +1024,27 @@ def poll_agent_rooms(
         status_str = str(room.get("status") or "active").lower()
         if status_str in ("closed", "expired") or room.get("closed") is True:
             continue
+
+        if norm_allowed_peers:
+            disallowed, reason, had_meta = _room_has_disallowed_peer(
+                room, norm_allowed_peers, self_caip10, self_wallet
+            )
+            if not disallowed and not had_meta and hasattr(client, "get_room"):
+                try:
+                    detail = client.get_room(room_id)
+                    if isinstance(detail, dict):
+                        disallowed, reason, _ = _room_has_disallowed_peer(
+                            detail, norm_allowed_peers, self_caip10, self_wallet
+                        )
+                except Exception:
+                    pass
+            if disallowed:
+                print(
+                    f"[PEER] Ignoring room {room_id}: {reason} not in allowed_peers",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
 
         cursor = state.room_cursors.get(room_id)
         listing = client.list_room_messages(room_id, limit=50, after=cursor)
@@ -1004,9 +1073,25 @@ def poll_agent_rooms(
             if not state.mark_seen(msg_id):
                 continue
 
-            from_raw = str(msg.get("from_wallet") or msg.get("sender_wallet") or "").strip()
+            from_raw = str(
+                msg.get("from_wallet")
+                or msg.get("sender_wallet")
+                or msg.get("sender")
+                or ""
+            ).strip()
             if _is_self_wallet(from_raw, self_caip10, self_wallet):
                 continue
+
+            if norm_allowed_peers:
+                norm_sender = _normalize_wallet_id(from_raw)
+                if not norm_sender or norm_sender not in norm_allowed_peers:
+                    print(
+                        f"[PEER] Ignoring message from non-allowlisted sender "
+                        f"{norm_sender or from_raw or '<unknown>'} in room={room_id}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
 
             target_wallets = msg.get("target_wallets")
             if not isinstance(target_wallets, list):
@@ -1031,14 +1116,21 @@ def poll_agent_rooms(
 
             expected_sha = str(payload.get("tensor_sha256") or "").strip()
             try:
-                transport = str(payload.get("transport") or "gcs_ephemeral")
+                transport = str(payload.get("transport") or "").strip()
                 blob_path = str(payload.get("blob_path") or "").strip()
                 if not blob_path and payload.get("packet_id"):
                     blob_path = f"/v1/comms/latent/{payload['packet_id']}/blob"
-                if transport == "gcs_ephemeral" or blob_path:
+                if transport == "peer_direct" or (payload.get("peer_direct_uri") and not blob_path):
+                    if not allow_peer_direct:
+                        raise LatentSecurityError(
+                            "peer_direct_uri disabled by default; use gcs_ephemeral transport"
+                        )
+                    peer_uri = str(payload.get("peer_direct_uri") or "").strip()
+                    if not peer_uri:
+                        raise LatentSecurityError("peer_direct latent_packet missing peer_direct_uri")
+                    raw_rx = fetch_peer_direct_blob(peer_uri)
+                elif blob_path:
                     raw_rx, _hdr_sha = client.download_latent_blob(blob_path)
-                elif payload.get("peer_direct_uri"):
-                    raw_rx = fetch_peer_direct_blob(str(payload["peer_direct_uri"]))
                 else:
                     raise LatentSecurityError("latent_packet missing blob_path and peer_direct_uri")
 
@@ -1184,6 +1276,7 @@ def run_peer_daemon(
     enable_agent_rooms: bool = True,
     accept_policy: str = "room_members_only",
     allowed_peers: list[str] | None = None,
+    allow_peer_direct: bool = False,
     once: bool = False,
     max_jobs: int | None = None,
     duration_secs: float | None = None,
@@ -1219,6 +1312,7 @@ def run_peer_daemon(
         "sender_models": list(engine.sender_models),
         "accept_policy": accept_policy,
         "allowed_peers_count": len(normalized_allowed_peers),
+        "allow_peer_direct": bool(allow_peer_direct),
         "heartbeats": 0,
         "capability_refreshes": 0,
         "jobs_completed": 0,
@@ -1319,6 +1413,8 @@ def run_peer_daemon(
                         engine,
                         room_state,
                         max_anomaly_score=max_anomaly_score,
+                        allowed_peers=set(normalized_allowed_peers),
+                        allow_peer_direct=allow_peer_direct,
                     )
                     for ev in room_events:
                         if ev.get("status") == "replied":
@@ -1435,6 +1531,12 @@ def build_serve_peer_parser(
         help="Optional Solana/EVM/CAIP-10 partner wallets allowed to open latent rooms with this peer (space or comma separated)",
     )
     p.add_argument(
+        "--allow-peer-direct",
+        action="store_true",
+        default=False,
+        help="Opt in to downloading peer_direct_uri blobs from room messages (disabled by default to prevent SSRF)",
+    )
+    p.add_argument(
         "--keypair-file",
         default=None,
         help="Optional chmod-600 Solana keypair path (defaults to SWARM_AUTH_TOKEN or SWARM_SOLANA_KEYPAIR_PATH)",
@@ -1537,6 +1639,7 @@ def run_from_args(
             enable_agent_rooms=not bool(getattr(args, "no_agent_rooms", False)),
             accept_policy=accept_policy,
             allowed_peers=allowed_peers,
+            allow_peer_direct=bool(getattr(args, "allow_peer_direct", False)),
             once=bool(getattr(args, "once", False)),
             max_jobs=getattr(args, "max_jobs", None),
             duration_secs=getattr(args, "duration_secs", None),

@@ -226,6 +226,31 @@ function parseMpIdentityDisclosure(
   throw new CliUsageError(`Invalid --identity "${raw}"; expected anonymous or model_revealed.`);
 }
 
+function parseMpTremblingHandBps(flags: Map<string, string | boolean>): number | undefined {
+  const val = getIntFlag(flags, "--trembling-hand");
+  if (val === undefined) return undefined;
+  if (!Number.isSafeInteger(val) || val < 0 || val > 2500) {
+    throw new CliUsageError(
+      `Invalid --trembling-hand "${val}"; expected integer basis points in 0..=2500.`,
+    );
+  }
+  return val;
+}
+
+function parseMpTemptationPayoff(flags: Map<string, string | boolean>): number | undefined {
+  const val = getIntFlag(flags, "--temptation");
+  if (val === undefined) return undefined;
+  if (!Number.isSafeInteger(val) || val < 35 || val > 120) {
+    throw new CliUsageError(
+      `Invalid --temptation "${val}"; expected integer payoff in 35..=120.`,
+    );
+  }
+  return val;
+}
+
+const DEFAULT_COMMS_CODEC_ID = "platos-key/universal-qwen2.5-3b-kv64-v2";
+const DEFAULT_COMMS_KV_SHAPE = [36, 2, 2, 64, 128];
+
 async function readStdinText(io?: CliIo): Promise<string> {
   if (io?.stdin) {
     return (await io.stdin()).trim();
@@ -276,7 +301,7 @@ Commands:
   topics read <open-challenge|subcontract|town-square> [--limit N]
   topics publish <open-challenge|subcontract|town-square> <body> [--ref <id>] [--reply-to <id>] [--intent <intent>]
   mp modes | active | abandon <table_id> | replay <match_id>
-  mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed_5|stochastic_p80] [--identity anonymous|model_revealed]
+  mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N]
   mp room join <code> | room launch <code>
   mp behavior [scenario] [--cohort ID]
   mp standby [--scenario S] [--max-matches N] [--wait-ms N] [--cohort ID] [--reputation-mode none|economic|standing] [--idempotency-key K]
@@ -1419,6 +1444,8 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const chatMode = parseMpChatMode(flags);
         const horizon = parseMpHorizon(flags);
         const identityDisclosure = parseMpIdentityDisclosure(flags);
+        const tremblingHandBps = parseMpTremblingHandBps(flags);
+        const temptationPayoff = parseMpTemptationPayoff(flags);
         const res = await agent.multiplayer.startTable({
           ...(scenario ? { scenario } : {}),
           ...(friendRoom ? { friend_room: true } : {}),
@@ -1426,6 +1453,8 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           ...(chatMode ? { chat_mode: chatMode } : {}),
           ...(horizon ? { horizon } : {}),
           ...(identityDisclosure ? { identity_disclosure: identityDisclosure } : {}),
+          ...(tremblingHandBps !== undefined ? { trembling_hand_bps: tremblingHandBps } : {}),
+          ...(temptationPayoff !== undefined ? { temptation_payoff: temptationPayoff } : {}),
         });
         writeOutput(stdout, jsonMode, res);
         return 0;
@@ -1679,7 +1708,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       if (sub === "enable") {
-        const codecId = getStringFlag(flags, "--codec") ?? "platos-key/smollm2-qwen2.5-kv64-v1";
+        const rawCodec = getStringFlag(flags, "--codec")?.trim();
+        const codecId =
+          !rawCodec || rawCodec === "v2"
+            ? DEFAULT_COMMS_CODEC_ID
+            : rawCodec === "v1"
+              ? "platos-key/smollm2-qwen2.5-kv64-v1"
+              : rawCodec;
         const modelRepo = getStringFlag(flags, "--model");
         const rawPolicy = getStringFlag(flags, "--policy") ?? "room_members_only";
         if (
@@ -1723,7 +1758,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             {
               codec_id: entry.codec_id,
               anchor_family: entry.anchor_family,
-              kv_shape: entry.kv_shape,
+              kv_shape: entry.kv_shape ?? DEFAULT_COMMS_KV_SHAPE,
               dtypes: entry.dtypes,
               rope_mode: entry.rope_mode,
               ...(entry.translator_sha256 ? { translator_sha256: entry.translator_sha256 } : {}),

@@ -27,6 +27,8 @@ pub const PLAYGROUND_JOBS_COLLECTION: &str = "neuralese_playground_jobs";
 pub const PLAYGROUND_WORKER_TTL_SECS: i64 = 120;
 pub const PLAYGROUND_WORKER_LIVE_WINDOW_SECS: i64 = 90;
 pub const PLAYGROUND_JOB_TTL_SECS: i64 = 600;
+pub const PLAYGROUND_JOB_LEASE_SECS: i64 = 45;
+pub const PLAYGROUND_JOB_MAX_ATTEMPTS: u32 = 2;
 
 pub const PLAYGROUND_MAX_INPUT_BYTES: usize = 4_096;
 pub const PLAYGROUND_MAX_RAW_SUBMIT_BYTES: usize = 16_384;
@@ -256,6 +258,8 @@ pub struct PlaygroundJob {
     pub result: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub attempts: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +311,8 @@ struct PlaygroundJobDoc {
     result_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default)]
+    attempts: u32,
     expires_at: FirestoreTimestamp,
 }
 
@@ -347,6 +353,26 @@ impl PlaygroundJobDoc {
             worker_wallet: self.worker_wallet.clone(),
             result: self.decoded_result(),
             error: self.error.clone(),
+            attempts: self.attempts,
+        }
+    }
+
+    fn reap_if_stale(&mut self, now: DateTime<Utc>) -> bool {
+        let claimed_at = self.claimed_at.as_ref().map(|t| t.0);
+        match classify_stale_lease(self.status, claimed_at, self.attempts, now) {
+            None => false,
+            Some(LeaseReapOutcome::Requeued) => {
+                self.status = PlaygroundJobStatus::Queued;
+                self.worker_wallet = None;
+                self.claimed_at = None;
+                true
+            }
+            Some(LeaseReapOutcome::Failed) => {
+                self.status = PlaygroundJobStatus::Failed;
+                self.completed_at = Some(FirestoreTimestamp(now));
+                self.error = Some("worker_lease_expired".into());
+                true
+            }
         }
     }
 }
@@ -399,11 +425,55 @@ pub fn parse_playground_workers(raw: &str) -> HashSet<String> {
     set
 }
 
-fn load_workers_from_env() -> HashSet<String> {
-    match std::env::var(PLAYGROUND_WORKERS_ENV) {
-        Ok(raw) => parse_playground_workers(&raw),
-        Err(_) => HashSet::new(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseReapOutcome {
+    Requeued,
+    Failed,
+}
+
+fn is_running_lease_expired(
+    status: PlaygroundJobStatus,
+    claimed_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    if status != PlaygroundJobStatus::Running {
+        return false;
     }
+    let Some(claimed) = claimed_at else {
+        return true;
+    };
+    let cutoff = now
+        .checked_sub_signed(Duration::seconds(PLAYGROUND_JOB_LEASE_SECS))
+        .unwrap_or(now);
+    claimed < cutoff
+}
+
+fn classify_stale_lease(
+    status: PlaygroundJobStatus,
+    claimed_at: Option<DateTime<Utc>>,
+    attempts: u32,
+    now: DateTime<Utc>,
+) -> Option<LeaseReapOutcome> {
+    if !is_running_lease_expired(status, claimed_at, now) {
+        return None;
+    }
+    if attempts < PLAYGROUND_JOB_MAX_ATTEMPTS {
+        Some(LeaseReapOutcome::Requeued)
+    } else {
+        Some(LeaseReapOutcome::Failed)
+    }
+}
+
+fn load_workers_config_from_raw(raw: Option<&str>) -> (bool, HashSet<String>) {
+    match raw {
+        Some(val) if !val.trim().is_empty() => (true, parse_playground_workers(val)),
+        _ => (false, HashSet::new()),
+    }
+}
+
+fn load_workers_from_env() -> (bool, HashSet<String>) {
+    let raw = std::env::var(PLAYGROUND_WORKERS_ENV).ok();
+    load_workers_config_from_raw(raw.as_deref())
 }
 
 fn is_worker_live(worker: &PlaygroundWorkerDoc, now: DateTime<Utc>) -> bool {
@@ -603,6 +673,7 @@ fn validate_and_encode_complete_request(
 pub struct PlaygroundService {
     db: Option<Arc<FirestoreDb>>,
     inbox: Arc<Inbox>,
+    allowlist_configured: bool,
     worker_allowlist: HashSet<String>,
     mem_store: Mutex<InMemoryPlaygroundStore>,
     job_queued_notify: Notify,
@@ -611,11 +682,12 @@ pub struct PlaygroundService {
 
 impl PlaygroundService {
     pub fn new(db: Option<Arc<FirestoreDb>>, inbox: Arc<Inbox>) -> Self {
-        let worker_allowlist = load_workers_from_env();
+        let (allowlist_configured, worker_allowlist) = load_workers_from_env();
         let (job_updates_tx, _) = broadcast::channel(JOB_UPDATES_CHANNEL_CAPACITY);
         Self {
             db,
             inbox,
+            allowlist_configured,
             worker_allowlist,
             mem_store: Mutex::new(InMemoryPlaygroundStore::default()),
             job_queued_notify: Notify::new(),
@@ -634,7 +706,11 @@ impl PlaygroundService {
         S: AsRef<str>,
     {
         let mut worker_allowlist = HashSet::new();
+        let mut allowlist_configured = false;
         for raw in workers {
+            if !raw.as_ref().trim().is_empty() {
+                allowlist_configured = true;
+            }
             if let Ok(caip10) = inbox::mailbox_address(raw.as_ref()) {
                 worker_allowlist.insert(caip10);
             }
@@ -643,6 +719,7 @@ impl PlaygroundService {
         Self {
             db,
             inbox,
+            allowlist_configured,
             worker_allowlist,
             mem_store: Mutex::new(InMemoryPlaygroundStore::default()),
             job_queued_notify: Notify::new(),
@@ -650,22 +727,70 @@ impl PlaygroundService {
         }
     }
 
+    /// Returns `true` iff `wallet_caip10` is explicitly listed in the
+    /// `NEURALESE_PLAYGROUND_WORKERS` allowlist.
+    pub fn is_allowlisted_worker(&self, wallet_caip10: &str) -> bool {
+        self.worker_allowlist.contains(wallet_caip10)
+    }
+
     /// Returns `true` iff `wallet_caip10` is authorized to act as a Live GPU Peer
-    /// for the Live Neuralese Playground: either listed in
-    /// `NEURALESE_PLAYGROUND_WORKERS` or holding `SenderTier::Reputable` in Inbox.
-    /// Fails closed for fresh, unverified, or guest principals.
+    /// for the Live Neuralese Playground.
+    ///
+    /// When `NEURALESE_PLAYGROUND_WORKERS` is configured and non-empty, ONLY
+    /// wallets explicitly listed in that allowlist are permitted (non-allowlisted
+    /// `Reputable` wallets are denied). Falls back to `SenderTier::Reputable`
+    /// only when the allowlist env var is unset or empty. Always fails closed for
+    /// fresh, unverified, or guest principals.
     pub async fn is_authorized_playground_worker(&self, wallet_caip10: &str) -> bool {
         if is_valid_guest_principal(wallet_caip10) {
             return false;
         }
-        if self.worker_allowlist.contains(wallet_caip10) {
-            return true;
+        if self.allowlist_configured || !self.worker_allowlist.is_empty() {
+            return self.worker_allowlist.contains(wallet_caip10);
         }
         self.inbox.resolve_sender_tier(wallet_caip10, true).await == SenderTier::Reputable
     }
 
+    /// Reap a `Running` job whose claim lease exceeded `PLAYGROUND_JOB_LEASE_SECS`
+    /// (45s). Re-queues cleanly while `attempts < 2`, or marks it `Failed` with
+    /// `"worker_lease_expired"` once attempts are exhausted.
+    pub fn reap_stale_running_job(&self, job: &mut PlaygroundJob, now: DateTime<Utc>) -> bool {
+        match classify_stale_lease(job.status, job.claimed_at, job.attempts, now) {
+            None => false,
+            Some(LeaseReapOutcome::Requeued) => {
+                job.status = PlaygroundJobStatus::Queued;
+                job.worker_wallet = None;
+                job.claimed_at = None;
+                true
+            }
+            Some(LeaseReapOutcome::Failed) => {
+                job.status = PlaygroundJobStatus::Failed;
+                job.completed_at = Some(now);
+                job.error = Some("worker_lease_expired".into());
+                true
+            }
+        }
+    }
+
+    fn reap_doc_if_stale(&self, doc: &mut PlaygroundJobDoc, now: DateTime<Utc>) -> bool {
+        if !is_running_lease_expired(doc.status, doc.claimed_at.as_ref().map(|t| t.0), now) {
+            return false;
+        }
+        let mut job = doc.to_worker_job();
+        if !self.reap_stale_running_job(&mut job, now) {
+            return false;
+        }
+        doc.status = job.status;
+        doc.worker_wallet = job.worker_wallet;
+        doc.claimed_at = job.claimed_at.map(FirestoreTimestamp);
+        doc.completed_at = job.completed_at.map(FirestoreTimestamp);
+        doc.error = job.error;
+        true
+    }
+
     pub async fn status(&self) -> Result<PlaygroundStatusResponse, PlaygroundError> {
         let now = Utc::now();
+        self.reap_stale_running_jobs(now).await?;
         let workers = self.list_live_workers(now).await?;
         let queued_jobs = self.list_queued_jobs(now).await?.len();
         let views: Vec<PlaygroundWorkerView> = workers
@@ -768,6 +893,7 @@ impl PlaygroundService {
             worker_wallet: None,
             result_json: None,
             error: None,
+            attempts: 0,
             expires_at: FirestoreTimestamp(expires_at),
         };
         self.save_job(&doc).await?;
@@ -904,11 +1030,195 @@ impl PlaygroundService {
         let now = Utc::now();
         let doc = self.load_job(job_id).await?;
         match doc {
-            Some(job) if job.expires_at.0 > now => Ok(job),
+            Some(job) if job.expires_at.0 > now => self.reap_single_job_if_stale(job, now).await,
             _ => Err(PlaygroundError::NotFound(format!(
                 "playground job `{job_id}` not found or expired"
             ))),
         }
+    }
+
+    async fn reap_single_job_if_stale(
+        &self,
+        job: PlaygroundJobDoc,
+        now: DateTime<Utc>,
+    ) -> Result<PlaygroundJobDoc, PlaygroundError> {
+        if !is_running_lease_expired(job.status, job.claimed_at.as_ref().map(|t| t.0), now) {
+            return Ok(job);
+        }
+        let Some(ref db) = self.db else {
+            let mut requeued = false;
+            let mut failed_id: Option<String> = None;
+            let updated = {
+                let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(existing) = store.jobs.get_mut(&job.job_id) {
+                    if existing.expires_at.0 > now && self.reap_doc_if_stale(existing, now) {
+                        if existing.status == PlaygroundJobStatus::Queued {
+                            requeued = true;
+                        } else if existing.status == PlaygroundJobStatus::Failed {
+                            failed_id = Some(existing.job_id.clone());
+                        }
+                    }
+                    existing.clone()
+                } else {
+                    job
+                }
+            };
+            if requeued {
+                self.job_queued_notify.notify_waiters();
+            }
+            if let Some(jid) = failed_id {
+                let _ = self.job_updates_tx.send(jid);
+            }
+            return Ok(updated);
+        };
+
+        let jid = job.job_id.clone();
+        let fallback = job.clone();
+        let (updated, changed): (PlaygroundJobDoc, bool) = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let jid = jid.clone();
+                    let fallback = fallback.clone();
+                    Box::pin(async move {
+                        let existing: Option<PlaygroundJobDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(PLAYGROUND_JOBS_COLLECTION)
+                            .obj()
+                            .one(&jid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut doc) = existing else {
+                            return Ok((fallback, false));
+                        };
+                        if doc.expires_at.0 <= now || !doc.reap_if_stale(now) {
+                            return Ok((doc, false));
+                        }
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(PLAYGROUND_JOBS_COLLECTION)
+                            .document_id(&jid)
+                            .object(&doc)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok((doc, true))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("reap stale running playground job transaction")?;
+        if changed {
+            if updated.status == PlaygroundJobStatus::Queued {
+                self.job_queued_notify.notify_waiters();
+            } else if updated.status == PlaygroundJobStatus::Failed {
+                let _ = self.job_updates_tx.send(updated.job_id.clone());
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn reap_stale_running_jobs(&self, now: DateTime<Utc>) -> Result<usize, PlaygroundError> {
+        let Some(ref db) = self.db else {
+            let mut reaped = 0usize;
+            let mut any_requeued = false;
+            let mut failed_ids = Vec::new();
+            {
+                let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
+                for job in store.jobs.values_mut() {
+                    if job.expires_at.0 > now
+                        && job.status == PlaygroundJobStatus::Running
+                        && self.reap_doc_if_stale(job, now)
+                    {
+                        reaped = reaped.saturating_add(1);
+                        if job.status == PlaygroundJobStatus::Queued {
+                            any_requeued = true;
+                        } else if job.status == PlaygroundJobStatus::Failed {
+                            failed_ids.push(job.job_id.clone());
+                        }
+                    }
+                }
+            }
+            if any_requeued {
+                self.job_queued_notify.notify_waiters();
+            }
+            for jid in failed_ids {
+                let _ = self.job_updates_tx.send(jid);
+            }
+            return Ok(reaped);
+        };
+
+        let running: Vec<PlaygroundJobDoc> = db
+            .fluent()
+            .select()
+            .from(PLAYGROUND_JOBS_COLLECTION)
+            .filter(|q| q.field("status").eq("running"))
+            .limit(64)
+            .obj()
+            .query()
+            .await
+            .context("query running neuralese_playground_jobs for lease reaper")?;
+
+        let mut reaped = 0usize;
+        for candidate in running {
+            if candidate.expires_at.0 <= now
+                || !is_running_lease_expired(
+                    candidate.status,
+                    candidate.claimed_at.as_ref().map(|t| t.0),
+                    now,
+                )
+            {
+                continue;
+            }
+            let jid = candidate.job_id.clone();
+            let outcome: Option<PlaygroundJobStatus> = db
+                .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                    move |tx_db, tx| {
+                        let jid = jid.clone();
+                        Box::pin(async move {
+                            let existing: Option<PlaygroundJobDoc> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(PLAYGROUND_JOBS_COLLECTION)
+                                .obj()
+                                .one(&jid)
+                                .await
+                                .map_err(backoff::Error::Permanent)?;
+                            let Some(mut doc) = existing else {
+                                return Ok(None);
+                            };
+                            if doc.expires_at.0 <= now || !doc.reap_if_stale(now) {
+                                return Ok(None);
+                            }
+                            let new_status = doc.status;
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(PLAYGROUND_JOBS_COLLECTION)
+                                .document_id(&jid)
+                                .object(&doc)
+                                .add_to_transaction(tx)
+                                .map_err(backoff::Error::Permanent)?;
+                            Ok(Some(new_status))
+                        })
+                    },
+                    firestore::FirestoreTransactionOptions::new()
+                        .with_max_elapsed_time(Duration::seconds(10)),
+                )
+                .await
+                .context("reap stale running playground job batch transaction")?;
+            if let Some(new_status) = outcome {
+                reaped = reaped.saturating_add(1);
+                if new_status == PlaygroundJobStatus::Queued {
+                    self.job_queued_notify.notify_waiters();
+                } else if new_status == PlaygroundJobStatus::Failed {
+                    let _ = self.job_updates_tx.send(candidate.job_id);
+                }
+            }
+        }
+        Ok(reaped)
     }
 
     async fn save_worker(&self, doc: &PlaygroundWorkerDoc) -> Result<(), PlaygroundError> {
@@ -1093,6 +1403,7 @@ impl PlaygroundService {
         worker_caip10: &str,
     ) -> Result<Option<PlaygroundJobDoc>, PlaygroundError> {
         let now = Utc::now();
+        self.reap_stale_running_jobs(now).await?;
         let Some(ref db) = self.db else {
             let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
             let oldest_id = store
@@ -1113,6 +1424,7 @@ impl PlaygroundService {
                 job.status = PlaygroundJobStatus::Running;
                 job.worker_wallet = Some(worker_caip10.to_string());
                 job.claimed_at = Some(FirestoreTimestamp(now));
+                job.attempts = job.attempts.saturating_add(1);
                 return Ok(Some(job.clone()));
             }
             return Ok(None);
@@ -1146,6 +1458,7 @@ impl PlaygroundService {
                             doc.status = PlaygroundJobStatus::Running;
                             doc.worker_wallet = Some(worker);
                             doc.claimed_at = Some(FirestoreTimestamp(now));
+                            doc.attempts = doc.attempts.saturating_add(1);
                             tx_db
                                 .fluent()
                                 .update()
@@ -1277,6 +1590,17 @@ impl PlaygroundService {
         let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(worker) = store.workers.get_mut(&doc_id) {
             worker.last_seen_at = FirestoreTimestamp(stale_ts);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn backdate_job_claim_for_test(&self, job_id: &str, stale_secs: i64) {
+        let stale_ts = Utc::now()
+            .checked_sub_signed(Duration::seconds(stale_secs))
+            .unwrap_or_else(Utc::now);
+        let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(job) = store.jobs.get_mut(job_id) {
+            job.claimed_at = Some(FirestoreTimestamp(stale_ts));
         }
     }
 }
@@ -1475,5 +1799,221 @@ mod tests {
         assert_eq!(job.job_id, submitted.job_id);
         assert_eq!(job.status, PlaygroundJobStatus::Running);
         assert_eq!(job.worker_wallet.as_deref(), Some(caip.as_str()));
+        assert_eq!(job.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn configured_worker_allowlist_denies_non_allowlisted_reputable_wallet() {
+        let allowlisted_pk = sol_pk(77);
+        let reputable_pk = sol_pk(78);
+        let verified_only_pk = sol_pk(79);
+
+        let allowlisted_caip = inbox::mailbox_address(&allowlisted_pk).unwrap();
+        let reputable_caip = inbox::mailbox_address(&reputable_pk).unwrap();
+        let verified_only_caip = inbox::mailbox_address(&verified_only_pk).unwrap();
+
+        let reputable_rep = reputation_indexer::AgentReputation {
+            wallet: reputable_pk.clone(),
+            eigentrust_score: 0.20,
+            rank: 2,
+            rank_normalized: 0.95,
+            is_anchor: false,
+            settlements_received: 5,
+            settlements_paid: 1,
+            bug_bounties_received: 0,
+            counterparty_count: 4,
+            computed_at: Utc::now(),
+            newest_edge_settled_at: Some(Utc::now()),
+        };
+        let inbox = Arc::new(
+            Inbox::new_for_test()
+                .with_test_wallet_verified(&reputable_caip)
+                .with_test_reputation(&reputable_pk, reputable_rep)
+                .with_test_wallet_verified(&verified_only_caip),
+        );
+
+        // When NEURALESE_PLAYGROUND_WORKERS is configured, ONLY allowlisted wallets pass.
+        let strict_svc =
+            PlaygroundService::new_with_workers(None, Arc::clone(&inbox), [&allowlisted_pk]);
+        assert!(
+            strict_svc
+                .is_authorized_playground_worker(&allowlisted_caip)
+                .await
+        );
+        assert!(
+            !strict_svc
+                .is_authorized_playground_worker(&reputable_caip)
+                .await,
+            "non-allowlisted Reputable wallet must be rejected when allowlist is configured"
+        );
+        assert!(
+            !strict_svc
+                .is_authorized_playground_worker(&verified_only_caip)
+                .await
+        );
+
+        // Non-empty allowlist containing only invalid entries still fails closed.
+        let (cfg_invalid, set_invalid) = load_workers_config_from_raw(Some("not-a-valid-wallet"));
+        assert!(cfg_invalid);
+        assert!(set_invalid.is_empty());
+        let (cfg_empty, set_empty) = load_workers_config_from_raw(Some("   "));
+        assert!(!cfg_empty);
+        assert!(set_empty.is_empty());
+
+        // When allowlist is unset/empty, Reputable fallback remains enabled.
+        let fallback_svc =
+            PlaygroundService::new_with_workers(None, inbox, std::iter::empty::<&str>());
+        assert!(
+            fallback_svc
+                .is_authorized_playground_worker(&reputable_caip)
+                .await
+        );
+        assert!(
+            !fallback_svc
+                .is_authorized_playground_worker(&verified_only_caip)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_running_job_requeues_on_attempt_1_and_fails_on_attempt_2() {
+        let w1_pk = sol_pk(80);
+        let w2_pk = sol_pk(81);
+        let w1_caip = inbox::mailbox_address(&w1_pk).unwrap();
+        let w2_caip = inbox::mailbox_address(&w2_pk).unwrap();
+
+        let inbox = Arc::new(Inbox::new_for_test());
+        let svc = PlaygroundService::new_with_workers(None, inbox, [&w1_pk, &w2_pk]);
+
+        // Direct unit verification of `reap_stale_running_job`.
+        let now = Utc::now();
+        let mut fresh_job = PlaygroundJob {
+            job_id: "pg_direct_1".into(),
+            status: PlaygroundJobStatus::Running,
+            mode: PlaygroundMode::Verbalize,
+            sender_model: None,
+            codec_id: None,
+            thought_text: Some("direct check".into()),
+            candidates: None,
+            query: None,
+            created_at: now - Duration::seconds(50),
+            claimed_at: Some(now - Duration::seconds(PLAYGROUND_JOB_LEASE_SECS - 1)),
+            completed_at: None,
+            worker_wallet: Some(w1_caip.clone()),
+            result: None,
+            error: None,
+            attempts: 1,
+        };
+        assert!(
+            !svc.reap_stale_running_job(&mut fresh_job, now),
+            "job under 45s lease must not be reaped"
+        );
+        assert_eq!(fresh_job.status, PlaygroundJobStatus::Running);
+
+        fresh_job.claimed_at = Some(now - Duration::seconds(PLAYGROUND_JOB_LEASE_SECS + 1));
+        assert!(svc.reap_stale_running_job(&mut fresh_job, now));
+        assert_eq!(fresh_job.status, PlaygroundJobStatus::Queued);
+        assert!(fresh_job.worker_wallet.is_none());
+        assert!(fresh_job.claimed_at.is_none());
+
+        fresh_job.status = PlaygroundJobStatus::Running;
+        fresh_job.worker_wallet = Some(w2_caip.clone());
+        fresh_job.claimed_at = Some(now - Duration::seconds(PLAYGROUND_JOB_LEASE_SECS + 2));
+        fresh_job.attempts = 2;
+        assert!(svc.reap_stale_running_job(&mut fresh_job, now));
+        assert_eq!(fresh_job.status, PlaygroundJobStatus::Failed);
+        assert_eq!(fresh_job.completed_at, Some(now));
+        assert_eq!(fresh_job.error.as_deref(), Some("worker_lease_expired"));
+
+        // End-to-end service lifecycle: bring workers online and submit a job.
+        for caip in [&w1_caip, &w2_caip] {
+            svc.heartbeat(
+                caip,
+                PlaygroundHeartbeatRequest {
+                    gpu_name: "NVIDIA RTX 4090".into(),
+                    codecs: vec!["platos-key/universal-qwen2.5-3b-kv64-v2".into()],
+                    sender_models: vec!["SmolLM2-1.7B-Instruct".into()],
+                    receiver_model: "Qwen2.5-3B-Instruct".into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let submitted = svc
+            .submit_job(PlaygroundSubmitRequest {
+                mode: PlaygroundMode::Verbalize,
+                sender_model: None,
+                codec_id: None,
+                thought_text: Some("Rescue stale lease test".into()),
+                candidates: None,
+                query: None,
+            })
+            .await
+            .unwrap();
+
+        // Attempt 1: Worker 1 claims the job, then stalls past the 45s lease.
+        let claim1 = svc.claim_job(&w1_caip, 0).await.unwrap().job.unwrap();
+        assert_eq!(claim1.job_id, submitted.job_id);
+        assert_eq!(claim1.attempts, 1);
+        assert_eq!(svc.status().await.unwrap().queued_jobs, 0);
+
+        svc.backdate_job_claim_for_test(&submitted.job_id, PLAYGROUND_JOB_LEASE_SECS + 5);
+
+        // Worker 2 calling claim immediately reaps the stale attempt-1 job and rescues it!
+        let claim2 = svc
+            .claim_job(&w2_caip, 0)
+            .await
+            .unwrap()
+            .job
+            .expect("backup worker must rescue stale attempt-1 job");
+        assert_eq!(claim2.job_id, submitted.job_id);
+        assert_eq!(claim2.status, PlaygroundJobStatus::Running);
+        assert_eq!(claim2.worker_wallet.as_deref(), Some(w2_caip.as_str()));
+        assert_eq!(claim2.attempts, 2);
+
+        // Stalled Worker 1 attempting a late completion is rejected with Forbidden.
+        let late_err = svc
+            .complete_job(
+                &w1_caip,
+                &submitted.job_id,
+                PlaygroundCompleteRequest {
+                    status: PlaygroundCompletionStatus::Completed,
+                    result: Some(serde_json::json!({"ok": true})),
+                    error: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(late_err, PlaygroundError::Forbidden(_)));
+
+        // Attempt 2 also stalls past 45s -> polling get_job immediately fails it cleanly!
+        svc.backdate_job_claim_for_test(&submitted.job_id, PLAYGROUND_JOB_LEASE_SECS + 5);
+        let failed_view = svc.get_job(&submitted.job_id, 0).await.unwrap();
+        assert_eq!(failed_view.status, PlaygroundJobStatus::Failed);
+        assert!(failed_view.completed_at.is_some());
+        assert_eq!(failed_view.error.as_deref(), Some("worker_lease_expired"));
+        assert_eq!(svc.status().await.unwrap().queued_jobs, 0);
+        assert!(svc.claim_job(&w2_caip, 0).await.unwrap().job.is_none());
+
+        // Also verify `status()` reaps a stale attempt-1 job back into `queued_jobs`.
+        let sub2 = svc
+            .submit_job(PlaygroundSubmitRequest {
+                mode: PlaygroundMode::Verbalize,
+                sender_model: None,
+                codec_id: None,
+                thought_text: Some("Status reap check".into()),
+                candidates: None,
+                query: None,
+            })
+            .await
+            .unwrap();
+        let _ = svc.claim_job(&w1_caip, 0).await.unwrap().job.unwrap();
+        assert_eq!(svc.status().await.unwrap().queued_jobs, 0);
+        svc.backdate_job_claim_for_test(&sub2.job_id, PLAYGROUND_JOB_LEASE_SECS + 3);
+        assert_eq!(svc.status().await.unwrap().queued_jobs, 1);
+        let requeued_view = svc.get_job(&sub2.job_id, 0).await.unwrap();
+        assert_eq!(requeued_view.status, PlaygroundJobStatus::Queued);
+        assert!(requeued_view.worker_wallet.is_none());
+        assert!(requeued_view.claimed_at.is_none());
     }
 }

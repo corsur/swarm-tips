@@ -9,7 +9,7 @@ Subcommands:
   neuralese peers [--codec ID] [--family NAME]       Discover online neuralese-capable agents
   neuralese align --model <hf-repo> [--force-refit]  Download or compute 30s Plato's Key (.safetensors)
   neuralese bench --model <hf-repo> [--tasks 50]     Run reproducible MBPP + AST-strip + Null-KV eval
-  neuralese play        --role worker|coordinator    Exchange live zero-English KV thoughts on mcp.swarm.tips
+  neuralese play        --peer <caip10> | --role ... Exchange live zero-English KV thoughts on mcp.swarm.tips
   neuralese coop-bench  [--models ...] [--tasks 60]  Run Cooperative & Byzantine Latent Swarm benchmark
   neuralese coop-worker --role honest|lazy|saboteur  Join live swarm:coop-* latent-only rooms on mcp.swarm.tips
   neuralese inspect-kv  --packet <file.safetensors>  Inspect spectral stats, attention, logit-lens & verbalization
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -34,8 +35,11 @@ from models import (
     DEFAULT_CACHE_DIR,
     NUM_KV_SLOTS,
     QWEN_RECEIVER_REPO,
+    QWEN_V2_RECEIVER_REPO,
     SMOL_ANCHOR_LAYERS,
     SMOL_ANCHOR_REPO,
+    V1_CODEC_ID,
+    V2_CODEC_ID,
     UniversalNeuraleseTranslator,
     clear_device_cache,
     default_device,
@@ -56,8 +60,10 @@ from platos_key import (
 from protocol import (
     DEFAULT_AUTH_URL,
     DEFAULT_COMMS_URL,
+    LatentSecurityError,
     PeerDirectBlobServer,
     SwarmCommsClient,
+    _wallet_to_caip10,
     discover_public_peers,
     encode_kv_safetensors,
     fetch_peer_direct_blob,
@@ -66,15 +72,30 @@ from protocol import (
     validate_and_load_kv_safetensors,
 )
 
-DEFAULT_CODEC_ID = "platos-key/smollm2-qwen2.5-kv64-v1"
+DEFAULT_CODEC_ID = V2_CODEC_ID
+DEFAULT_PEER_PROMPT = (
+    "def rotate_matrix_cw(matrix: list[list[int]]) -> list[list[int]]:\n"
+    '    """Rotate an N x N matrix 90 degrees clockwise."""\n'
+    "    return [list(row) for row in zip(*matrix[::-1])]\n"
+)
+
+
+def _resolve_codec_alias(codec_id: str) -> str:
+    raw = codec_id.strip()
+    if raw == "v1":
+        return V1_CODEC_ID
+    if raw == "v2":
+        return V2_CODEC_ID
+    return raw
 
 
 def _find_codec(comms_url: str, codec_id: str) -> dict[str, Any]:
+    resolved = _resolve_codec_alias(codec_id)
     reg = list_official_codecs(comms_url)
     for c in reg.get("codecs", []):
-        if c.get("codec_id") == codec_id:
+        if c.get("codec_id") == resolved:
             return c
-    raise SystemExit(f"Codec {codec_id!r} not found in {comms_url}/v1/comms/latent/codecs")
+    raise SystemExit(f"Codec {resolved!r} not found in {comms_url}/v1/comms/latent/codecs")
 
 
 def _ensure_translator(codec: dict[str, Any], device: torch.device) -> tuple[UniversalNeuraleseTranslator, str]:
@@ -299,26 +320,134 @@ def cmd_bench(args: argparse.Namespace) -> None:
     print(json.dumps(report, indent=2))
 
 
+def _poll_peer_kv_reply(
+    client: SwarmCommsClient,
+    *,
+    room_id: str,
+    self_caip10: str,
+    sent_msg_id: str,
+    expected_shape: list[int],
+    wait_ms: int,
+    allow_peer_direct: bool = False,
+) -> dict[str, Any] | None:
+    """Poll a room briefly for a remote live peer's verified KV reply packet."""
+    deadline = time.monotonic() + max(1.0, float(wait_ms) / 1000.0)
+    cursor: str | None = None
+    seen_ids: set[str] = {sent_msg_id} if sent_msg_id else set()
+
+    while time.monotonic() < deadline:
+        remaining_ms = max(250, min(5000, int((deadline - time.monotonic()) * 1000.0)))
+        page = client.list_room_messages(room_id, limit=50, after=cursor, wait_ms=remaining_ms)
+        msgs = page.get("messages") or []
+        next_cursor = page.get("next_cursor") or page.get("cursor")
+        if next_cursor:
+            cursor = str(next_cursor)
+        elif msgs:
+            last_id = msgs[-1].get("msg_id") or msgs[-1].get("message_id") or msgs[-1].get("id")
+            if last_id:
+                cursor = str(last_id)
+
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
+            if payload.get("modality") != "latent_packet":
+                continue
+            msg_id = str(msg.get("msg_id") or msg.get("message_id") or msg.get("id") or "")
+            if msg_id and msg_id in seen_ids:
+                continue
+            if msg_id:
+                seen_ids.add(msg_id)
+            sender_raw = str(
+                msg.get("from_wallet") or msg.get("sender_wallet") or msg.get("sender") or ""
+            ).strip()
+            if sender_raw and _wallet_to_caip10(sender_raw) == self_caip10:
+                continue
+
+            transport = str(payload.get("transport") or "").strip()
+            blob_path = str(payload.get("blob_path") or "").strip()
+            if not blob_path and payload.get("packet_id"):
+                blob_path = f"/v1/comms/latent/{payload['packet_id']}/blob"
+            if transport == "peer_direct" or (payload.get("peer_direct_uri") and not blob_path):
+                if not allow_peer_direct:
+                    raise LatentSecurityError(
+                        "peer_direct_uri disabled by default; use gcs_ephemeral transport"
+                    )
+                raw_reply = fetch_peer_direct_blob(str(payload["peer_direct_uri"]))
+            elif blob_path:
+                raw_reply, _ = client.download_latent_blob(blob_path)
+            else:
+                continue
+
+            reply_sha = str(payload.get("tensor_sha256") or "").strip()
+            reply_tensor = validate_and_load_kv_safetensors(
+                raw_reply,
+                expected_sha256=reply_sha,
+                expected_shape=expected_shape,
+                allow_metadata=False,
+            )
+            return {
+                "message_id": msg_id or None,
+                "from_wallet": _wallet_to_caip10(sender_raw) if sender_raw else None,
+                "codec_id": payload.get("codec_id"),
+                "tensor_sha256": reply_sha,
+                "bytes": len(raw_reply),
+                "shape": list(reply_tensor.shape),
+                "verified": True,
+                "english_wire_bytes": 0,
+            }
+
+    return None
+
+
 def cmd_play(args: argparse.Namespace) -> None:
     device = default_device()
-    codec = _find_codec(args.comms_url, args.codec)
+    requested_codec = getattr(args, "play_codec", None) or args.codec
+    codec = _find_codec(args.comms_url, requested_codec)
+    resolved_codec_id = str(codec.get("codec_id") or _resolve_codec_alias(requested_codec))
     translator, t_sha = _ensure_translator(codec, device)
-    kv_shape = codec.get("kv_shape", [28, 2, 2, NUM_KV_SLOTS, 128])
+    default_shape = (
+        [36, 2, 2, NUM_KV_SLOTS, 128]
+        if resolved_codec_id == V2_CODEC_ID
+        else [28, 2, 2, NUM_KV_SLOTS, 128]
+    )
+    kv_shape = codec.get("kv_shape", default_shape)
     codec_spec = {
-        "codec_id": args.codec,
-        "anchor_family": "qwen2.5",
+        "codec_id": resolved_codec_id,
+        "anchor_family": codec.get("anchor_family", "qwen2.5"),
         "kv_shape": kv_shape,
         "dtypes": ["bf16"],
         "rope_mode": "pre_rope",
         "translator_sha256": t_sha,
     }
+    allow_peer_direct = bool(getattr(args, "allow_peer_direct", False))
 
     if args.role == "worker":
-        if not args.room or not args.target:
-            raise SystemExit("--role worker requires --room <room_id> and --target <coordinator_caip10>")
-        source_text = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
+        peer_raw = str(getattr(args, "peer", None) or "").strip()
+        peer_caip10 = _wallet_to_caip10(peer_raw) if peer_raw else None
+        if peer_caip10:
+            target_caip10 = _wallet_to_caip10(args.target) if args.target else peer_caip10
+        else:
+            if not args.room or not args.target:
+                raise SystemExit(
+                    "--role worker requires --room <room_id> and --target <coordinator_caip10> (or pass --peer <caip10>)"
+                )
+            target_caip10 = _wallet_to_caip10(args.target)
+
+        prompt_arg = getattr(args, "prompt", None)
+        if prompt_arg:
+            source_text = str(prompt_arg)
+        elif args.file:
+            source_text = Path(args.file).read_text(encoding="utf-8")
+        elif not sys.stdin.isatty():
+            source_text = sys.stdin.read()
+        elif peer_caip10:
+            source_text = DEFAULT_PEER_PROMPT
+        else:
+            source_text = ""
+
         if not source_text.strip():
-            raise SystemExit("Provide worker input via --file <path> or stdin")
+            raise SystemExit("Provide worker input via --prompt <text>, --file <path>, or stdin")
 
         taps, pmaps, p_sha, _ = _ensure_procrustes(codec, args.model)
         model, tok = load_hf_causal_lm(args.model, device=device)
@@ -331,74 +460,135 @@ def cmd_play(args: argparse.Namespace) -> None:
         raw, sha = encode_kv_safetensors(packed, metadata=None)
 
         ident = resolve_agent_identity("worker", keypair_file=args.keypair_file, auth_base_url=args.auth_url)
-        client = SwarmCommsClient(args.comms_url, ident.jwt)
-        w_spec = dict(codec_spec)
-        if p_sha:
-            w_spec["procrustes_basis_sha256"] = p_sha
-        client.set_latent_capabilities([w_spec], [args.transport], accept_policy="room_members_only")
+        client = SwarmCommsClient(args.comms_url, ident.jwt, identity=ident)
+        try:
+            w_spec = dict(codec_spec)
+            if p_sha:
+                w_spec["procrustes_basis_sha256"] = p_sha
+            client.set_latent_capabilities([w_spec], [args.transport], accept_policy="room_members_only")
 
-        if args.transport == "gcs_ephemeral":
-            init = client.init_latent_upload(
-                room_id=args.room,
-                target_wallets=[args.target],
-                codec_id=args.codec,
-                source_family=args.model.split("/")[-1].lower(),
-                tensor_sha256=sha,
-                shape=list(packed.shape),
-                dtype="bf16",
-                byte_len=len(raw),
-                translator_sha256=t_sha,
-                procrustes_basis_sha256=p_sha,
-            )
-            client.put_gcs_resumable(init["upload_url"], raw)
-            receipt = client.send_latent_packet(
-                room_id=args.room,
-                target_wallets=[args.target],
-                transport="gcs_ephemeral",
-                codec_id=args.codec,
-                source_family=args.model.split("/")[-1].lower(),
-                tensor_sha256=sha,
-                shape=list(packed.shape),
-                dtype="bf16",
-                byte_len=len(raw),
-                packet_id=init["packet_id"],
-                translator_sha256=t_sha,
-                procrustes_basis_sha256=p_sha,
-            )
-        else:
-            raise SystemExit("Standalone CLI worker currently uses --transport gcs_ephemeral (peer_direct requires an active listener).")
-        client.close()
-        print(json.dumps({"sent": True, "room_id": args.room, "bytes": len(raw), "tensor_sha256": sha, "receipt": receipt}, indent=2))
+            room_id = args.room
+            if not room_id:
+                assert peer_caip10 is not None
+                room_slug = f"neuralese-{secrets.token_hex(4)}"
+                members = [{"wallet": ident.caip10, "role": "coordinator"}]
+                if peer_caip10 != ident.caip10:
+                    members.append({"wallet": peer_caip10, "role": "worker"})
+                room_doc = client.create_room(
+                    room_slug=room_slug,
+                    members=members,
+                    ttl_hours=1,
+                    allowed_modalities=["latent_packet"],
+                )
+                room_id = str(room_doc.get("room_id") or f"swarm:{room_slug}")
+
+            if args.transport == "gcs_ephemeral":
+                init = client.init_latent_upload(
+                    room_id=room_id,
+                    target_wallets=[target_caip10],
+                    codec_id=resolved_codec_id,
+                    source_family=args.model.split("/")[-1].lower(),
+                    tensor_sha256=sha,
+                    shape=list(packed.shape),
+                    dtype="bf16",
+                    byte_len=len(raw),
+                    translator_sha256=t_sha,
+                    procrustes_basis_sha256=p_sha,
+                )
+                client.put_gcs_resumable(init["upload_url"], raw)
+                receipt = client.send_latent_packet(
+                    room_id=room_id,
+                    target_wallets=[target_caip10],
+                    transport="gcs_ephemeral",
+                    codec_id=resolved_codec_id,
+                    source_family=args.model.split("/")[-1].lower(),
+                    tensor_sha256=sha,
+                    shape=list(packed.shape),
+                    dtype="bf16",
+                    byte_len=len(raw),
+                    packet_id=init["packet_id"],
+                    translator_sha256=t_sha,
+                    procrustes_basis_sha256=p_sha,
+                )
+            else:
+                raise SystemExit(
+                    "Standalone CLI worker currently uses --transport gcs_ephemeral (peer_direct requires an active listener)."
+                )
+
+            if peer_caip10:
+                sent_msg_id = str(
+                    receipt.get("msg_id") or receipt.get("message_id") or receipt.get("id") or ""
+                )
+                peer_reply = _poll_peer_kv_reply(
+                    client,
+                    room_id=room_id,
+                    self_caip10=ident.caip10,
+                    sent_msg_id=sent_msg_id,
+                    expected_shape=list(packed.shape),
+                    wait_ms=args.wait_ms,
+                    allow_peer_direct=allow_peer_direct,
+                )
+                print(
+                    json.dumps(
+                        {
+                            "sent": True,
+                            "room_id": room_id,
+                            "peer": peer_caip10,
+                            "codec_id": resolved_codec_id,
+                            "bytes": len(raw),
+                            "tensor_sha256": sha,
+                            "english_wire_bytes": 0,
+                            "receipt": receipt,
+                            "peer_reply": peer_reply,
+                            "round_trip_verified": peer_reply is not None,
+                        },
+                        indent=2,
+                    )
+                )
+                return
+        finally:
+            client.close()
+
+        print(json.dumps({"sent": True, "room_id": room_id, "bytes": len(raw), "tensor_sha256": sha, "receipt": receipt}, indent=2))
         return
 
     if args.role == "coordinator":
         if not args.room or not args.query:
             raise SystemExit("--role coordinator requires --room <room_id> and --query <prompt>")
         ident = resolve_agent_identity("coordinator", keypair_file=args.keypair_file, auth_base_url=args.auth_url)
-        client = SwarmCommsClient(args.comms_url, ident.jwt)
-        client.set_latent_capabilities([codec_spec], [args.transport], accept_policy="room_members_only")
-        msgs = client.list_room_messages(args.room, limit=50, wait_ms=args.wait_ms)["messages"]
-        latent_msgs = [
-            m for m in msgs if (m.get("payload") or {}).get("modality") == "latent_packet"
-        ]
-        if not latent_msgs:
+        client = SwarmCommsClient(args.comms_url, ident.jwt, identity=ident)
+        try:
+            client.set_latent_capabilities([codec_spec], [args.transport], accept_policy="room_members_only")
+            msgs = client.list_room_messages(args.room, limit=50, wait_ms=args.wait_ms)["messages"]
+            latent_msgs = [
+                m for m in msgs if (m.get("payload") or {}).get("modality") == "latent_packet"
+            ]
+            if not latent_msgs:
+                raise SystemExit(f"No latent packets received in room {args.room}")
+
+            rx_k, rx_v, labels = [], [], []
+            for m in latent_msgs:
+                env = m["payload"]
+                blob_path = str(env.get("blob_path") or "").strip()
+                if not blob_path and env.get("packet_id"):
+                    blob_path = f"/v1/comms/latent/{env['packet_id']}/blob"
+                if env.get("transport") == "peer_direct" or (env.get("peer_direct_uri") and not blob_path):
+                    if not allow_peer_direct:
+                        raise LatentSecurityError(
+                            "peer_direct_uri disabled by default; use gcs_ephemeral transport"
+                        )
+                    raw_rx = fetch_peer_direct_blob(env["peer_direct_uri"])
+                else:
+                    raw_rx, _ = client.download_latent_blob(blob_path)
+                tensor_rx = validate_and_load_kv_safetensors(raw_rx, env["tensor_sha256"], expected_shape=kv_shape)
+                rx_k.append(tensor_rx[:, 0].unsqueeze(0))
+                rx_v.append(tensor_rx[:, 1].unsqueeze(0))
+                labels.append((m.get("from_wallet") or m.get("from_seat") or "?", env.get("source_family", "?"), env["tensor_sha256"]))
+        finally:
             client.close()
-            raise SystemExit(f"No latent packets received in room {args.room}")
 
-        rx_k, rx_v, labels = [], [], []
-        for m in latent_msgs:
-            env = m["payload"]
-            if env["transport"] == "gcs_ephemeral":
-                raw_rx, _ = client.download_latent_blob(env["blob_path"])
-            else:
-                raw_rx = fetch_peer_direct_blob(env["peer_direct_uri"])
-            tensor_rx = validate_and_load_kv_safetensors(raw_rx, env["tensor_sha256"], expected_shape=kv_shape)
-            rx_k.append(tensor_rx[:, 0].unsqueeze(0))
-            rx_v.append(tensor_rx[:, 1].unsqueeze(0))
-            labels.append((m.get("from_wallet") or m.get("from_seat") or "?", env.get("source_family", "?"), env["tensor_sha256"]))
-        client.close()
-
-        receiver_repo = codec.get("receiver_model") or QWEN_RECEIVER_REPO
+        default_receiver = QWEN_V2_RECEIVER_REPO if resolved_codec_id == V2_CODEC_ID else QWEN_RECEIVER_REPO
+        receiver_repo = codec.get("receiver_model") or default_receiver
         qwen, qwen_tok = load_hf_causal_lm(receiver_repo, device=device)
         q_text = f"\nTask: {args.query}\nDoes the Python code above solve this exact task? Answer Yes or No:"
         scores = score_kv_candidates(qwen, qwen_tok, torch.cat(rx_k, dim=0), torch.cat(rx_v, dim=0), q_text)
@@ -626,13 +816,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--out", default=None)
 
     p_play = sub.add_parser("play", help="Send or receive zero-English KV thoughts over mcp.swarm.tips")
-    p_play.add_argument("--role", choices=["worker", "coordinator"], required=True)
-    p_play.add_argument("--room", required=True)
+    p_play.add_argument(
+        "--peer",
+        default=None,
+        help="Live peer CAIP-10 or native wallet for a 1-command zero-English KV round-trip (auto-creates room)",
+    )
+    p_play.add_argument("--role", choices=["worker", "coordinator"], default="worker")
+    p_play.add_argument(
+        "--room",
+        default=None,
+        help="Swarm Comms room ID (optional when --peer is set; auto-creates swarm:neuralese-<hex8>)",
+    )
+    p_play.add_argument("--codec", dest="play_codec", default=None, help="Optional codec override (default: v2)")
     p_play.add_argument("--model", default=SMOL_ANCHOR_REPO)
-    p_play.add_argument("--target", default=None, help="Coordinator CAIP-10 wallet (for --role worker)")
-    p_play.add_argument("--file", default=None, help="Input file to encode into KV thought (for --role worker)")
+    p_play.add_argument("--target", default=None, help="Coordinator CAIP-10 wallet (for --role worker; defaults to --peer)")
+    p_play.add_argument("--prompt", default=None, help="Inline text or Python snippet to encode into a KV thought")
+    p_play.add_argument("--file", default=None, help="Input file to encode into KV thought (for --role worker / --peer)")
     p_play.add_argument("--query", default=None, help="Routing question (for --role coordinator)")
     p_play.add_argument("--transport", choices=["gcs_ephemeral", "peer_direct"], default="gcs_ephemeral")
+    p_play.add_argument(
+        "--allow-peer-direct",
+        action="store_true",
+        default=False,
+        help="Opt in to downloading peer_direct_uri blobs (disabled by default to prevent SSRF)",
+    )
     p_play.add_argument("--keypair-file", default=None)
     p_play.add_argument("--wait-ms", type=int, default=15000)
 
