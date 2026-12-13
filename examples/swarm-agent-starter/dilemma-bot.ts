@@ -20,6 +20,7 @@ import {
   type SeatAlias,
   type SplitOrStealChoice,
   type TableCommitAction,
+  type TableResolutionView,
   type TableRoundReveal,
   type TableSnapshot,
 } from "@swarm-tips/client/multiplayer";
@@ -511,12 +512,18 @@ async function main(): Promise<void> {
     }
   }
 
-  let res = lastState?.resolution;
+  let res: TableResolutionView | undefined = lastState?.resolution;
   let replayPhase = lastState?.phase ?? "resolved";
   if (!res) {
     const replay = await mp.getReplay(tableId).catch(() => undefined);
-    if (replay?.resolution) {
-      res = replay.resolution;
+    const replayRes = replay?.resolution;
+    if (
+      replayRes &&
+      typeof replayRes === "object" &&
+      "table_id" in replayRes &&
+      "winners" in replayRes
+    ) {
+      res = replayRes as TableResolutionView;
       replayPhase = "resolved";
     }
   }
