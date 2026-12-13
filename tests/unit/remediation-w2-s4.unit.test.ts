@@ -103,7 +103,10 @@ describe("Wave-2 S4 security remediation regressions", () => {
           failed = true;
           assert.match(String(err), /got success/);
         }
-        assert.isTrue(failed, "boundary helper MUST fail when closed gate succeeds");
+        assert.isTrue(
+          failed,
+          "boundary helper MUST fail when closed gate succeeds"
+        );
       }
     });
   });
@@ -156,14 +159,8 @@ describe("Wave-2 S4 security remediation regressions", () => {
       const sepoliaProxy = (
         devnetEntries[0].spec.predicate as { target_contract: string }
       ).target_contract;
-      assert.equal(
-        mainnetProxy,
-        "0xd585bae48901513202daeb7d4fee4af508a96234"
-      );
-      assert.equal(
-        sepoliaProxy,
-        "0x4fbbceb96d2814b5d4ac26089eb7e43471533253"
-      );
+      assert.equal(mainnetProxy, "0xd585bae48901513202daeb7d4fee4af508a96234");
+      assert.equal(sepoliaProxy, "0x4fbbceb96d2814b5d4ac26089eb7e43471533253");
       assert.notEqual(mainnetProxy, sepoliaProxy);
       assert.include(devnetEntries[0].cta, "eip155:84532");
       assert.include(
@@ -254,7 +251,11 @@ describe("Wave-2 S4 security remediation regressions", () => {
         () =>
           buildSeason(
             [
-              { account: addrA.toUpperCase().replace("0X", "0x"), wins: 10n, games: 10n },
+              {
+                account: addrA.toUpperCase().replace("0X", "0x"),
+                wins: 10n,
+                games: 10n,
+              },
               { account: addrA.toLowerCase(), wins: 10n, games: 10n },
             ],
             1000n,
@@ -388,7 +389,9 @@ describe("Wave-2 S4 security remediation regressions", () => {
         });
       });
 
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve)
+      );
       const addr = server.address();
       assert.isObject(addr);
       const mockRpc = `http://127.0.0.1:${(addr as { port: number }).port}`;
@@ -414,8 +417,8 @@ describe("Wave-2 S4 security remediation regressions", () => {
                 err && typeof (err as { code?: unknown }).code === "number"
                   ? ((err as { code: number }).code as number)
                   : err
-                    ? 1
-                    : 0;
+                  ? 1
+                  : 0;
               resolve({ code, stdout: String(stdout), stderr: String(stderr) });
             }
           );

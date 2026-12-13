@@ -71,7 +71,8 @@ async function signSubmit(
       `${tool} returned no tx: ${JSON.stringify(built).slice(0, 200)}`
     );
   const expectedTaskPda =
-    taskPda ?? (typeof built.task_pda === "string" ? built.task_pda : undefined);
+    taskPda ??
+    (typeof built.task_pda === "string" ? built.task_pda : undefined);
   verifyBuiltTransaction(
     unsigned,
     {

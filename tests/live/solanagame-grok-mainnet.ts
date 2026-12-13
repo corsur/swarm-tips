@@ -194,13 +194,10 @@ class MatchWs {
       Ctor,
       "global WebSocket unavailable — need Node >= 20 with WebSocket"
     );
-    const ticketRes = await fetch(
-      `${gameApi.replace(/\/$/, "")}/ws-ticket`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${jwt}` },
-      }
-    );
+    const ticketRes = await fetch(`${gameApi.replace(/\/$/, "")}/ws-ticket`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${jwt}` },
+    });
     if (!ticketRes.ok) {
       throw new Error(
         `/ws-ticket -> HTTP ${ticketRes.status}: ${await ticketRes.text()}`
