@@ -213,7 +213,11 @@ async function main(): Promise<void> {
   })) as {
     trust_score: number;
     confidence: number;
-    eigentrust: { rank: number; rank_normalized: number } | null;
+    eigentrust: {
+      rank: number;
+      rank_normalized: number;
+      is_anchor?: boolean;
+    } | null;
     inputs_present: { eigentrust: boolean };
   };
   check(
@@ -223,8 +227,11 @@ async function main(): Promise<void> {
     `agent_trust_score returns a composite in (0, 1] (${trust.trust_score})`
   );
   check(
-    trust.eigentrust !== null && trust.eigentrust.rank >= 1,
-    "agent_trust_score carries the eigentrust settlement record"
+    trust.eigentrust !== null &&
+      trust.eigentrust.is_anchor === true &&
+      trust.eigentrust.rank === 0 &&
+      trust.eigentrust.rank_normalized > 0,
+    "agent_trust_score carries the anchor eigentrust settlement record (is_anchor=true, rank=0)"
   );
   check(
     trust.inputs_present.eigentrust === true,
@@ -279,6 +286,7 @@ async function main(): Promise<void> {
     inputs_present: { eigentrust: boolean };
     eigentrust: {
       rank: number;
+      is_anchor?: boolean;
       settlements_received: number;
       bug_bounties_received: number;
     } | null;
@@ -287,6 +295,8 @@ async function main(): Promise<void> {
     bountyTrust.trust_score > 0 &&
       bountyTrust.inputs_present.eigentrust === true &&
       bountyTrust.eigentrust !== null &&
+      bountyTrust.eigentrust.is_anchor !== true &&
+      bountyTrust.eigentrust.rank >= 1 &&
       bountyTrust.eigentrust.bug_bounties_received >= 1,
     `agent_trust_score surfaces bug-bounty EigenTrust standing (score=${bountyTrust.trust_score.toFixed(
       4
