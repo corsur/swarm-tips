@@ -1,0 +1,12 @@
+{
+  "$comment": "Canonical pinned toolchain versions and default Neuralese codec across CI, Dockerfiles, and SDKs. Validated by `cargo xtask sync-unity --check`.",
+  "version": 1,
+  "rust": "1.91.0",
+  "node": "22",
+  "pnpm": "12.11.2",
+  "python": "3.13",
+  "solc": "0.8.30",
+  "agave": "4.3.0",
+  "anchor": "0.32.1",
+  "neuralese_default_codec": "platos-key/universal-qwen2.5-3b-kv64-v2"
+}

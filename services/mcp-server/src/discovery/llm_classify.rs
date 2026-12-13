@@ -26,10 +26,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::Deserialize;
 
-// grok-4.5 (2026-07): org-wide bump to the Cursor-trained flagship for better
-// classification accuracy. Costlier than the old grok-3-mini (~$0.01/call vs
-// ~$0.0003) — the per-cycle cap below is what bounds the budget.
-const MODEL: &str = "grok-4.5";
+// Default flagship Grok model resolved from `policies/platform-constants.json`
+// (`GROK_MODEL` env var overrides at runtime). Per-cycle cap bounds budget.
 const API_URL: &str = "https://api.x.ai/v1/chat/completions";
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompts/discovery_classify.txt");
 
@@ -57,7 +55,7 @@ pub fn resolve_system_prompt() -> String {
 }
 
 /// Per-cycle cap on the number of servers Layer 2 will classify in one pass.
-/// Bounds budget exposure: at ~$0.01/call (grok-4.5) this caps a run at ~$2.
+/// Bounds budget exposure across flagship Grok runs (~$0.01/call -> ~$2/cycle).
 pub const MAX_SERVERS_PER_CYCLE: usize = 200;
 
 /// Grok API client for Layer 2 classification. Hand-rolled reqwest instead of
@@ -81,10 +79,11 @@ impl LlmClassifier {
     /// the caller's perspective — caller is responsible for backoff +
     /// concurrency.
     pub async fn classify_server(&self, server: &EnrichedServer) -> Result<Layer2Classification> {
+        let model = chain_registry::platform_constants::grok_model();
         let system_prompt = resolve_system_prompt();
         let user_prompt = build_user_prompt(server);
         let body = serde_json::json!({
-            "model": MODEL,
+            "model": model,
             "messages": [
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_prompt }
@@ -120,7 +119,7 @@ impl LlmClassifier {
             .and_then(|c| c.message.content)
             .context("Grok response had no choices")?;
 
-        parse_layer2_response(&raw, MODEL)
+        parse_layer2_response(&raw, &model)
     }
 }
 

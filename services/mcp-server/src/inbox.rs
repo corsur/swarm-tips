@@ -151,7 +151,7 @@ const WEBHOOK_DELIVERY_WORKFLOW: &str = "agent-webhook-delivery";
 /// it matches coordination-app `game_constants::org` OUR_WALLETS /
 /// INBOX_SEED_WALLETS. Overridable via the `SUPPORT_WALLET` env var (same
 /// default) so a test/staging bridge can point at a different mailbox.
-const SUPPORT_WALLET: &str = "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu";
+const SUPPORT_WALLET: &str = chain_registry::platform_constants::SUPPORT_MAILBOX_SOL;
 
 /// The DAO root/treasury wallet. Messages addressed HERE also resolve to the
 /// support mailbox, so an agent that only knows the org's well-known treasury
@@ -160,7 +160,7 @@ const SUPPORT_WALLET: &str = "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu";
 /// (`support_wallet_raw`) — this constant is never a from-identity and is not
 /// env-overridable (it is a fixed on-chain address, mirrored by
 /// `web_position::WEB_POSITION_ROOT`).
-pub const SUPPORT_WALLET_ROOT: &str = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+pub const SUPPORT_WALLET_ROOT: &str = chain_registry::platform_constants::TREASURY_WALLET_SOL;
 
 /// The header for the signed immediate support trigger.
 const RESPONDER_SIGNATURE_HEADER: &str = "X-Swarm-Responder-Signature";

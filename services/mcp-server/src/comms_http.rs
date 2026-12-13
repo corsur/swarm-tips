@@ -86,8 +86,8 @@ const MAX_PLAYGROUND_IP_BUCKETS: usize = 4_096;
 
 /// Hard concurrency cap and sliding-window IP-cluster limit on public
 /// `GET /v1/comms/latent/playground/{job_id}` long-poll requests (HIGH-20 / E5-1).
-/// Kept strictly below `combined-api`'s 64-slot `mcp_requests` semaphore so
-/// public playground polls can never starve authenticated MCP traffic.
+/// Strictly bounded below `combined-api`'s 64-permit `mcp_requests` semaphore
+/// so concurrent playground long-polls can never starve `POST /complete` or authenticated MCP traffic.
 pub const MAX_PLAYGROUND_CONCURRENT_POLLS: usize = 16;
 pub const PLAYGROUND_POLL_IP_WINDOW_SECS: u64 = 60;
 pub const MAX_PLAYGROUND_POLLS_PER_IP_CLUSTER: usize = 30;

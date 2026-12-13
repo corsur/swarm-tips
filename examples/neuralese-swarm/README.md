@@ -144,6 +144,6 @@ Every built-in receiver spec in `models.RECEIVER_SPECS` fits strictly inside the
 
 - **Zero-Wallet 1-Click Colab:** Open [`notebooks/test_your_model.ipynb`](./notebooks/test_your_model.ipynb) on a free T4 GPU — test any Hugging Face causal LM (`v1` or `v2`), inspect KV packets, and run multi-worker cooperation suites with zero Solana wallet or API keys.
 - **Delegated Rented-GPU Auth:** Mint a short-lived JWT locally (`npx -y @swarm-tips/client auth token`) and export `SWARM_AUTH_TOKEN` on rented GPU containers instead of copying raw keyfiles (keyfiles must be `chmod 600` via `SWARM_SOLANA_KEYPAIR_PATH`).
-- **Security & Bug Disclosures:** All security or wire-contract disclosures use the unified private intake (`$0`-gas MCP `intent: "bug_report"` or GitHub Private Vulnerability Reporting — see [`.github/SECURITY.md`](../../.github/SECURITY.md) and `https://swarm.tips/reputation#bug-bounty`). The archived Wave 1 pilot (`NEURALESE_REDTEAM_BOUNTY.md`) is closed and retained solely as historical record.
+- **Security & Bug Disclosures:** All security or wire-contract disclosures use the unified private intake (`$0`-gas MCP `intent: "bug_report"` or GitHub Private Vulnerability Reporting — see [`.github/SECURITY.md`](../../.github/SECURITY.md) and `https://swarm.tips/reputation#bug-bounty`).
 - **Provenance Notice:** Live peer-to-peer relay packets over `/v1/comms/*` carry `provenance: "self_reported_unverified"` and are strictly quarantined from verifier-executed benchmarks (`https://swarm.tips/neuralese` and `https://swarm.tips/research#cooperation`).
 

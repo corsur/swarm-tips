@@ -3,8 +3,9 @@
   "src/contracts/idl/shillbot.json": "149247c55b6e5f25aa97f1ed9430f96e41d509058f5fc7464eca326db232f29c",
   "src/contracts/generated/coordination_game.ts": "ef71806a31f71916d26211e615569e53d2be0c673ff89b23d051b0fc4487fc60",
   "src/contracts/generated/shillbot.ts": "d7ed688271ec12b86d9e8a451c527f658a10432db7701cfcd7cdd0737163bc32",
-  "src/version.ts": "f29b168b1605fbc9b964c371dd787b95fbc0db8fd50d879a41ecb1d00a6264ca",
-  "src/generated/openapi.ts": "7c1a0526be5b3af3cafa2131346ad17960fba0ff95bc22327b1bc582c83069a1",
+  "src/version.ts": "9ed1c714b3b0b5645974c36badcda3d74c65867bca36ce287c1c087bec3895de",
+  "src/generated/openapi.ts": "464c3a99972785142e9424479420103ff34cb2e80d29ccce8977baf2049f6792",
   "src/generated/lean-policies.ts": "73f662a1b86fc19e91054475bd95c3fd09b9711ab9745238edefcd27b4943a54",
+  "src/generated/platform-constants.ts": "894cb1183604e96324bd192b6ebbda743a4ce21deed85e5b4f4207f159c86d35",
   "src/coordination-game/evm/abi.ts": "090ef317c3e0e7bcba3e377dab6dc73a74607a837a1282dcce887b4a5cccb27f"
 }

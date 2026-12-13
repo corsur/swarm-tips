@@ -12,13 +12,14 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_SHILLBOT_API: &str = "https://api.shillbot.org";
+pub const DEFAULT_SHILLBOT_API: &str = chain_registry::platform_constants::HOST_SHILLBOT_API;
 pub const DEFAULT_NETWORK: &str = "mainnet";
 pub const DEFAULT_ARTIFACT_BUCKET: &str = "coordination-game-prod-swarm-tips";
 pub const DEFAULT_GCP_PROJECT: &str = "coordination-game-prod";
 pub const DEFAULT_PUBLIC_REGISTRY_BASE_URL: &str =
     "https://storage.googleapis.com/coordination-game-prod-swarm-proof-registry-public";
-pub const PINNED_POSTER_WALLETS: &[&str] = &["CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY"];
+pub const PINNED_POSTER_WALLETS: &[&str] =
+    &[chain_registry::platform_constants::TREASURY_WALLET_SOL];
 const LEAN_PROOF_PLATFORM: u64 = 10;
 const PASSING_COMPOSITE_SCORE: u64 = 1_000_000;
 const MAX_FIRESTORE_SCAN_PAGES: usize = 20;

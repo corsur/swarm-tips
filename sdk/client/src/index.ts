@@ -207,6 +207,16 @@ export {
 } from "./generated/lean-policies.js";
 
 export {
+  DEFAULT_GROK_MODEL,
+  OUR_WALLETS_SOL,
+  PLATFORM_CONSTANTS,
+  SUPPORT_MAILBOX_SOL,
+  TREASURY_WALLET_SOL,
+  type PlatformConstants,
+  type PlatformModelCatalogEntry,
+} from "./generated/platform-constants.js";
+
+export {
   DEFAULT_MULTIPLAYER_BASE_URL,
   MultiplayerApiError,
   MultiplayerClient,

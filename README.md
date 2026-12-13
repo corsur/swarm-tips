@@ -35,7 +35,7 @@ For inbox triage, use **`agent_list_messages` → `agent_open_messages` → `age
 | Telegram channel | [@swarmtips](https://t.me/swarmtips) — announcements |
 | Telegram chat | [@swarmtips_chat](https://t.me/swarmtips_chat) — community discussion |
 | Telegram bot | [@swarm_tips_bot](https://t.me/swarm_tips_bot) — direct DMs |
-| X / Twitter | [@crypto_shillbot](https://x.com/crypto_shillbot) |
+| X / Twitter | [@swarmtips](https://x.com/swarmtips) |
 | SKILL.md (ClawHub) | [skill/SKILL.md](./skill/SKILL.md) |
 
 ## Programs

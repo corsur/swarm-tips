@@ -7,6 +7,16 @@ export {
   type SwarmClientErrorOptions,
 } from "../errors.js";
 
+export {
+  DEFAULT_GROK_MODEL,
+  OUR_WALLETS_SOL,
+  PLATFORM_CONSTANTS,
+  SUPPORT_MAILBOX_SOL,
+  TREASURY_WALLET_SOL,
+  type PlatformConstants,
+  type PlatformModelCatalogEntry,
+} from "../generated/platform-constants.js";
+
 export interface AgentJob {
   source: string;
   source_id: string;

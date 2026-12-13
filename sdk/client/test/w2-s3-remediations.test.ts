@@ -624,7 +624,9 @@ describe("Wave-2 S3 Security & Protocol Remediations", () => {
       expect(starterIndex).toContain("isSymbolicLink");
       expect(dilemmaBot).toContain("lstatSync");
       expect(dilemmaBot).toContain("isSymbolicLink");
-      expect(starterPkg.dependencies["@swarm-tips/client"]).toBe("^0.4.36");
+      expect(starterPkg.dependencies["@swarm-tips/client"]).toMatch(
+        /^\^0\.4\.(3[6-9]|[4-9]\d|\d{3,})/,
+      );
     });
   });
 });
