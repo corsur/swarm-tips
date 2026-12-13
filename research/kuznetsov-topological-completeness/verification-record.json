@@ -59,9 +59,9 @@
     "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
     "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
     "task_pda": "FG7BQZTBXPNDU9xbMYweEmcaaxgfjupjcX2BJTFfbEyd",
-    "subject_id_u64": 4090622083252806287,
+    "subject_id_u64": "4090622083252806287",
     "subject_id_hex": "0x38c4cf1c96a6e28f",
-    "policy_v4_id_sha256": "d6a00cfb261c7136c74c6f29d53a2cfcdbbca12d520c63c25b09b90569f20533",
+    "policy_v4_id_keccak256": "d6a00cfb261c7136c74c6f29d53a2cfcdbbca12d520c63c25b09b90569f20533",
     "transactions": {
       "create_task": {
         "signature": "5wkmw4kZo8pXVLbnTYUP8PMQ52DTZuXng5jj1i8bzNZ19mnMHTQ95gzyBj3s8jzv5NQbuDRVsR58ErPr1TsyqwWP",
@@ -75,7 +75,7 @@
         "timestamp_utc": "2026-12-12T13:31:10Z",
         "work_submitted_content_id_hash": "d517fe876bf3af796fa69355d5febe74257d2a2dec8cdc19247406f0ac7c6f3b",
         "task_verified_verification_hash": "ab5573bc915f7b8ac301f8435a155328072debe199df49b384dc00284afe8701",
-        "digest_formula": "keccak256(AttestationCert::encode(ATTEST_MAGIC, schema_v1, keccak256(chain), program_id, subject_id_u64, kind=1, statement_sha256, policy_v4_id_sha256, sanitized_proof_sha256, score=1000000))"
+        "digest_formula": "keccak256(AttestationCert::encode(ATTEST_MAGIC, schema_v1, keccak256(chain), program_id, subject_id_u64, kind=1, statement_sha256, policy_v4_id_keccak256, sanitized_proof_sha256, score=1000000))"
       },
       "finalize_task": {
         "signature": "baL5F565bj94XjDS6VMJk67NvHYxtpfcQNGWLjATfvBK4Tzf1jEZ7rbqwnheWR3obwckTNVpeTTsJVp9iQg1ekE",
