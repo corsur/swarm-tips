@@ -1,0 +1,13 @@
+[package]
+name = "aeneas-cert"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pure no_std Aeneas-verified dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"
+arithmetic_side_effects = "deny"

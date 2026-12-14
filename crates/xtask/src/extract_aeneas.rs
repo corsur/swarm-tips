@@ -232,6 +232,38 @@ pub const EXTRACT_TARGETS: &[ExtractTarget] = &[
         ],
         include: CORE_RESULT_OPTION_INCLUDES,
     },
+    ExtractTarget {
+        crate_name: "aeneas-cert",
+        llbc_stem: "aeneas_cert",
+        generated_lean_filename: "AeneasCert.lean",
+        rust_source_rel: "crates/aeneas-cert/src/lib.rs",
+        output_lean_rel: "proofs/SoftwareFV/Aeneas/AeneasCert.lean",
+        start_from: &[
+            "aeneas_cert::dyadic_cmp",
+            "aeneas_cert::dyadic_add_lo",
+            "aeneas_cert::dyadic_add_hi",
+            "aeneas_cert::dyadic_sub_lo",
+            "aeneas_cert::dyadic_sub_hi",
+            "aeneas_cert::dyadic_neg",
+            "aeneas_cert::dyadic_mul_lo",
+            "aeneas_cert::dyadic_mul_hi",
+            "aeneas_cert::dyadic_div_lo",
+            "aeneas_cert::dyadic_div_hi",
+            "aeneas_cert::iv_is_valid",
+            "aeneas_cert::iv_contains",
+            "aeneas_cert::iv_contains_strict",
+            "aeneas_cert::iv_add",
+            "aeneas_cert::iv_sub",
+            "aeneas_cert::iv_neg",
+            "aeneas_cert::iv_mul",
+            "aeneas_cert::iv_div",
+            "aeneas_cert::poly_eval_iv",
+            "aeneas_cert::poly_deriv_eval_iv",
+            "aeneas_cert::check_ivt_root",
+            "aeneas_cert::check_krawczyk_root",
+        ],
+        include: CORE_RESULT_OPTION_INCLUDES,
+    },
 ];
 
 #[derive(Debug, Clone)]
@@ -1172,18 +1204,20 @@ end protocol_math
     #[test]
     fn select_targets_filters_by_crate_and_rejects_unknown() {
         let all = select_targets(None).unwrap();
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.len(), 6);
         assert_eq!(all[0].crate_name, "protocol-math");
         assert_eq!(all[1].crate_name, "chain-core");
         assert_eq!(all[2].crate_name, "shillbot-core");
         assert_eq!(all[3].crate_name, "extension-credit-core");
         assert_eq!(all[4].crate_name, "xchain-core");
+        assert_eq!(all[5].crate_name, "aeneas-cert");
 
         assert_eq!(all[0].start_from.len(), 7);
         assert_eq!(all[1].start_from.len(), 5);
         assert_eq!(all[2].start_from.len(), 36);
         assert_eq!(all[3].start_from.len(), 9);
         assert_eq!(all[4].start_from.len(), 48);
+        assert_eq!(all[5].start_from.len(), 22);
 
         let expected = [
             (
@@ -1200,6 +1234,7 @@ end protocol_math
                 "proofs/SoftwareFV/Aeneas/ExtensionCreditCore.lean",
             ),
             ("xchain-core", "proofs/SoftwareFV/Aeneas/XchainCore.lean"),
+            ("aeneas-cert", "proofs/SoftwareFV/Aeneas/AeneasCert.lean"),
         ];
         for (crate_name, lean_rel) in expected {
             let selected = select_targets(Some(crate_name)).unwrap();
