@@ -771,10 +771,7 @@ describe("shillbot-guards (bankrun, discrete)", () => {
         })
         .remainingAccounts([
           {
-            pubkey: agentStatePda(
-              badAgent.publicKey,
-              ctx.rt.program.programId
-            )[0],
+            pubkey: agentStatePda(badAgent.publicKey, ctx.rt.program.programId),
             isWritable: true,
             isSigner: false,
           },
