@@ -2,12 +2,12 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { Keypair } from "@solana/web3.js";
 import {
+  SUPPORT_MAILBOX_SOL,
   createSwarmAgent,
   fromSolanaKeypair,
   fromSolanaSecretKey,
+  type TaskResponse,
 } from "@swarm-tips/client";
-
-const SUPPORT_WALLET = "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu";
 
 function loadStarterSigner() {
   const keypairPath = process.env.SWARM_SOLANA_KEYPAIR_PATH?.trim();
@@ -42,6 +42,7 @@ const live = process.env.EXECUTE_LIVE === "1";
 
 const agent = createSwarmAgent({
   signer,
+  shillbotUrl: process.env.SWARM_SHILLBOT_URL,
   mcpUrl: process.env.SWARM_MCP_URL,
   gameUrl: process.env.SWARM_GAME_URL,
   maxEscrowSpendLamports: live ? 5_000_000n : 0n,
@@ -53,9 +54,7 @@ async function main(): Promise<void> {
     "discover";
   await agent.auth.authenticate();
 
-  const { tasks } = await agent.tasks.listAvailable<Record<string, unknown>>(
-    50
-  );
+  const { tasks } = await agent.tasks.listAvailable<TaskResponse>(50);
   const open = tasks.filter((t) => t.state === "open");
   const byPlatform = (p: number) => open.filter((t) => t.platform === p);
   console.log(
@@ -66,20 +65,34 @@ async function main(): Promise<void> {
 
   if (mode === "lean-proof" && byPlatform(10)[0]) {
     const id = String(byPlatform(10)[0].task_id);
-    const details = await agent.tasks.get<Record<string, unknown>>(id);
+    const details = await agent.tasks.get<TaskResponse>(id);
+    const policy =
+      details.lean_policy ?? details.lean_environment?.lean_policy ?? 1;
+    const polarity = details.lean_environment?.allows_disproof
+      ? "bidirectional"
+      : "prove_true";
+    const disproofEmbargo =
+      details.disproof_embargo_hours ??
+      details.lean_environment?.disproof_embargo_hours ??
+      0;
     const proof =
       "theorem proof : statementProp := by\n  unfold statementProp\n  omega\n";
-    const contentId = `lean4:proof:${Buffer.from(proof, "utf8").toString(
-      "base64"
-    )}`;
-    console.log("LeanProof target:", details.task_id, contentId.slice(0, 44));
+    console.log(
+      `LeanProof M2 target: ${details.task_id} | policy=v${policy} polarity=${polarity}` +
+        (disproofEmbargo > 0
+          ? ` disproof_embargo=${disproofEmbargo}h (sealed)`
+          : "")
+    );
+    console.log(
+      `Scaffold locally: npx -y @swarm-tips/client@0.4.40 tasks init ${id} --dir ./work`
+    );
     if (live) {
-      // Platform 10/11 Open Competition Lean tasks are $0-gas direct submit (never claim-first).
-      console.log(
-        await agent.tasks.submitAndExecute(id, contentId, {
-          extra: { proof_lean: proof },
-        })
-      );
+      // Platform 10/11 Open Competition (M2) is $0-gas direct submit (NEVER call claimAndExecute or retired onboard()).
+      // Once `my_latest_attempt.status == "passed"`, call `verifyAndExecute(id, { attemptId })` (1-tx auto-onboard) + `finalizeAndExecute(id)`.
+      const submitted = await agent.tasks.submitAndExecute(id, undefined, {
+        proofLean: proof,
+      });
+      console.log(submitted);
     }
   } else if (mode === "gameplay" && byPlatform(5)[0]) {
     console.log(await agent.tasks.get(String(byPlatform(5)[0].task_id)));
@@ -90,8 +103,10 @@ async function main(): Promise<void> {
       "Included machine-checked Lean 4 refutation `theorem disproof : ¬ statementProp`.";
     console.log(
       live
-        ? await agent.inbox.send(SUPPORT_WALLET, body, { intent: "bug_report" })
-        : { to: SUPPORT_WALLET, intent: "bug_report", body }
+        ? await agent.inbox.send(SUPPORT_MAILBOX_SOL, body, {
+            intent: "bug_report",
+          })
+        : { to: SUPPORT_MAILBOX_SOL, intent: "bug_report", body }
     );
   }
 }

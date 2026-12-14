@@ -10,11 +10,12 @@
     "gameplay": "npx tsx index.ts --mode=gameplay",
     "referral": "npx tsx index.ts --mode=referral",
     "bug-report": "npx tsx index.ts --mode=bug-report",
-    "dilemma-bot": "npx tsx dilemma-bot.ts"
+    "dilemma-bot": "npx tsx dilemma-bot.ts",
+    "prover-bot": "tsx prover-bot.ts"
   },
   "dependencies": {
     "@solana/web3.js": "^1.99.0",
-    "@swarm-tips/client": "^0.4.37"
+    "@swarm-tips/client": "^0.4.40"
   },
   "devDependencies": {
     "@types/node": "^22.19.15",
