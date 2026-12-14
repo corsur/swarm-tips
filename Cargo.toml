@@ -24,7 +24,7 @@ thiserror = "1"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 game-api-client = { path = "crates/game-api-client" }
 game-chain = { path = "crates/game-chain" }
 chain-registry = { path = "crates/chain-registry" }
