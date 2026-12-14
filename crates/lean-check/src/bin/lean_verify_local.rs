@@ -15,10 +15,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use lean_check::{
-    canonical_policy_json, compute_proof_metrics, evaluate_con_checker_output,
-    evaluate_nanoda_output, inspect_lean4export_reader_with_polarity, policy_mode_and_imports,
-    precheck_two_stage, statement_allows_disproof, CheckMode, CheckRequest, ConCheckerVerdict,
-    ExportInspection, KernelVerdictRecord, LeanRun, NanodaConfig, TwoStagePreCheck, GUARD_THEOREM,
+    audit_spec_wall, canonical_policy_json, compute_proof_metrics, evaluate_con_checker_output,
+    evaluate_nanoda_output, generate_spec_mutations, inspect_lean4export_reader_with_polarity,
+    policy_mode_and_imports, precheck_two_stage, statement_allows_disproof,
+    validate_comparator_json, CheckMode, CheckRequest, ConCheckerVerdict, ExportInspection,
+    KernelVerdictRecord, LeanRun, NanodaConfig, Severity, TwoStagePreCheck, GUARD_THEOREM,
+    MAX_COMPARATOR_JSON_BYTES, MAX_SPEC_SOURCE_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -42,6 +44,14 @@ Subcommands:
                 [--nanoda <path>] [--con-leche <path>] [--con-ron <path>]
       Run lean4export inspection AND invoke any provided independent kernel
       verifier binaries (nanoda_bin, con-leche, con-ron), printing a JSON verdict.
+
+  spec-wall --statement <Statement.lean> [--witness <SpecTest.lean>]
+            [--comparator <comparator.json>] [--json]
+      Audit Lean statement (and optional witness / comparator.json) against
+      SpecGuard static invariants.
+
+  mutate-spec --statement <Statement.lean> [--json]
+      Generate bounded deterministic SpecGuard mutation tests for a statement.
 
   policy <1..8>
       Print the exact canonical lean-attester-policy JSON bytes for version 1..=8.
@@ -76,6 +86,16 @@ enum CliCommand {
         nanoda_bin: Option<PathBuf>,
         con_leche_bin: Option<PathBuf>,
         con_ron_bin: Option<PathBuf>,
+    },
+    SpecWall {
+        statement_path: PathBuf,
+        witness_path: Option<PathBuf>,
+        comparator_path: Option<PathBuf>,
+        json: bool,
+    },
+    MutateSpec {
+        statement_path: PathBuf,
+        json: bool,
     },
 }
 
@@ -329,8 +349,72 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                 con_ron_bin,
             })
         }
+        "spec-wall" => parse_spec_wall_args(rest),
+        "mutate-spec" => parse_mutate_spec_args(rest),
         other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     }
+}
+
+fn parse_spec_wall_args(rest: &[String]) -> Result<CliCommand, String> {
+    let mut statement_path: Option<PathBuf> = None;
+    let mut witness_path: Option<PathBuf> = None;
+    let mut comparator_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--statement" || arg.starts_with("--statement=") {
+            statement_path = Some(PathBuf::from(take_flag_value(rest, &mut i, "--statement")?));
+        } else if arg == "--witness" || arg.starts_with("--witness=") {
+            witness_path = Some(PathBuf::from(take_flag_value(rest, &mut i, "--witness")?));
+        } else if arg == "--comparator" || arg.starts_with("--comparator=") {
+            comparator_path = Some(PathBuf::from(take_flag_value(
+                rest,
+                &mut i,
+                "--comparator",
+            )?));
+        } else if arg == "--json" {
+            json = true;
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected argument `{arg}` for `spec-wall`\n\n{USAGE}"
+            ));
+        }
+    }
+    let statement_path =
+        statement_path.ok_or_else(|| "missing required `--statement <Statement.lean>`".to_string())?;
+    Ok(CliCommand::SpecWall {
+        statement_path,
+        witness_path,
+        comparator_path,
+        json,
+    })
+}
+
+fn parse_mutate_spec_args(rest: &[String]) -> Result<CliCommand, String> {
+    let mut statement_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--statement" || arg.starts_with("--statement=") {
+            statement_path = Some(PathBuf::from(take_flag_value(rest, &mut i, "--statement")?));
+        } else if arg == "--json" {
+            json = true;
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected argument `{arg}` for `mutate-spec`\n\n{USAGE}"
+            ));
+        }
+    }
+    let statement_path =
+        statement_path.ok_or_else(|| "missing required `--statement <Statement.lean>`".to_string())?;
+    Ok(CliCommand::MutateSpec {
+        statement_path,
+        json,
+    })
 }
 
 fn json_bytes(val: &Value) -> Result<Vec<u8>, String> {
@@ -776,6 +860,145 @@ fn run_verify_export(
     })
 }
 
+fn read_bounded_text_file(path: &Path, label: &str, hard_cap_bytes: usize) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let file =
+        File::open(path).map_err(|e| format!("failed to open {label} {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    let limit = u64::try_from(hard_cap_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} {}: {e}", path.display()))?;
+    if buf.len() > hard_cap_bytes {
+        return Err(format!(
+            "{label} {} exceeds hard I/O read cap ({hard_cap_bytes} bytes)",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("{label} {} is not valid UTF-8: {e}", path.display()))
+}
+
+fn format_spec_wall_human(
+    report: &lean_check::SpecWallReport,
+    comparator_error: Option<&str>,
+    comparator_passed: Option<bool>,
+) -> Vec<u8> {
+    let passed = report.passed && comparator_error.is_none();
+    let mut out = format!(
+        "SpecGuard: {} (errors={}, warnings={}, check4_probe={}, boundary_cert={})\n",
+        if passed { "PASS" } else { "FAIL" },
+        report.error_count,
+        report.warning_count,
+        report.has_check4_probe,
+        report.has_boundary_cert,
+    );
+    for finding in &report.findings {
+        let sev = match finding.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        if let Some(line) = finding.line {
+            out.push_str(&format!(
+                "  [{sev}] line {line} ({}): {}\n",
+                finding.code, finding.message
+            ));
+        } else {
+            out.push_str(&format!(
+                "  [{sev}] ({}): {}\n",
+                finding.code, finding.message
+            ));
+        }
+    }
+    if let Some(err) = comparator_error {
+        out.push_str(&format!("  [error] (comparator_json): {err}\n"));
+    } else if comparator_passed == Some(true) {
+        out.push_str("  [ok] comparator.json validated (definition_names empty)\n");
+    }
+    out.into_bytes()
+}
+
+fn run_spec_wall(
+    statement_path: &Path,
+    witness_path: Option<&Path>,
+    comparator_path: Option<&Path>,
+    json: bool,
+) -> Result<CommandOutcome, String> {
+    let hard_cap = MAX_SPEC_SOURCE_BYTES.saturating_add(4096);
+    let statement = read_bounded_text_file(statement_path, "statement file", hard_cap)?;
+    let witness = match witness_path {
+        Some(path) => Some(read_bounded_text_file(path, "witness file", hard_cap)?),
+        None => None,
+    };
+    let report = audit_spec_wall(&statement, witness.as_deref());
+
+    let (comparator_audit, comparator_error, comparator_passed) = match comparator_path {
+        Some(path) => {
+            let cmp_cap = MAX_COMPARATOR_JSON_BYTES.saturating_add(4096);
+            let raw = read_bounded_text_file(path, "comparator file", cmp_cap)?;
+            match validate_comparator_json(&raw) {
+                Ok(audit) => (Some(audit), None, Some(true)),
+                Err(err) => (None, Some(err.to_string()), Some(false)),
+            }
+        }
+        None => (None, None, None),
+    };
+
+    let passed = report.passed && comparator_error.is_none();
+    let stdout_bytes = if json {
+        let body = json!({
+            "passed": passed,
+            "error_count": report.error_count,
+            "warning_count": report.warning_count,
+            "has_check4_probe": report.has_check4_probe,
+            "has_boundary_cert": report.has_boundary_cert,
+            "findings": report.findings,
+            "comparator": comparator_audit,
+            "comparator_error": comparator_error,
+        });
+        json_bytes(&body)?
+    } else {
+        format_spec_wall_human(&report, comparator_error.as_deref(), comparator_passed)
+    };
+    Ok(CommandOutcome {
+        passed,
+        stdout_bytes,
+    })
+}
+
+fn run_mutate_spec(statement_path: &Path, json: bool) -> Result<CommandOutcome, String> {
+    let hard_cap = MAX_SPEC_SOURCE_BYTES.saturating_add(4096);
+    let statement = read_bounded_text_file(statement_path, "statement file", hard_cap)?;
+    let mutants = generate_spec_mutations(&statement);
+    let stdout_bytes = if json {
+        let body = json!({
+            "passed": true,
+            "mutant_count": mutants.len(),
+            "mutants": mutants,
+        });
+        json_bytes(&body)?
+    } else {
+        let mut out = format!("Generated {} spec mutant(s):\n", mutants.len());
+        for m in &mutants {
+            out.push_str(&format!(
+                "--- {} [{}]: {} ---\n{}\n",
+                m.id,
+                m.mutation_kind,
+                m.description,
+                m.mutated_source.trim_end()
+            ));
+        }
+        out.into_bytes()
+    };
+    Ok(CommandOutcome {
+        passed: true,
+        stdout_bytes,
+    })
+}
+
 fn execute(cmd: CliCommand) -> Result<CommandOutcome, String> {
     match cmd {
         CliCommand::Help => Ok(CommandOutcome {
@@ -817,6 +1040,21 @@ fn execute(cmd: CliCommand) -> Result<CommandOutcome, String> {
             con_leche_bin.as_deref(),
             con_ron_bin.as_deref(),
         ),
+        CliCommand::SpecWall {
+            statement_path,
+            witness_path,
+            comparator_path,
+            json,
+        } => run_spec_wall(
+            &statement_path,
+            witness_path.as_deref(),
+            comparator_path.as_deref(),
+            json,
+        ),
+        CliCommand::MutateSpec {
+            statement_path,
+            json,
+        } => run_mutate_spec(&statement_path, json),
     }
 }
 
@@ -1266,6 +1504,187 @@ mod tests {
         })
         .unwrap();
         assert!(fallback_ok.passed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_handles_spec_wall_and_mutate_spec() {
+        assert_eq!(
+            parse_args(&args(&[
+                "spec-wall",
+                "--statement",
+                "Stmt.lean",
+                "--witness=SpecTest.lean",
+                "--comparator",
+                "comparator.json",
+                "--json",
+            ]))
+            .unwrap(),
+            CliCommand::SpecWall {
+                statement_path: PathBuf::from("Stmt.lean"),
+                witness_path: Some(PathBuf::from("SpecTest.lean")),
+                comparator_path: Some(PathBuf::from("comparator.json")),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["spec-wall", "--statement=Stmt.lean"])).unwrap(),
+            CliCommand::SpecWall {
+                statement_path: PathBuf::from("Stmt.lean"),
+                witness_path: None,
+                comparator_path: None,
+                json: false,
+            }
+        );
+        assert!(parse_args(&args(&["spec-wall", "--json"])).is_err());
+        assert!(parse_args(&args(&["spec-wall", "--statement", "S.lean", "--bogus"])).is_err());
+
+        assert_eq!(
+            parse_args(&args(&["mutate-spec", "--statement", "Stmt.lean", "--json"])).unwrap(),
+            CliCommand::MutateSpec {
+                statement_path: PathBuf::from("Stmt.lean"),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["mutate-spec", "--statement=Stmt.lean"])).unwrap(),
+            CliCommand::MutateSpec {
+                statement_path: PathBuf::from("Stmt.lean"),
+                json: false,
+            }
+        );
+        assert!(parse_args(&args(&["mutate-spec"])).is_err());
+        assert!(parse_args(&args(&["mutate-spec", "--statement", "S.lean", "--bad"])).is_err());
+    }
+
+    #[test]
+    fn execute_spec_wall_and_mutate_spec_verify_pass_and_exploit_modes() {
+        let dir = temp_dir("spec-wall");
+        let clean_stmt = dir.join("CleanStmt.lean");
+        let bad_stmt = dir.join("BadContDiff.lean");
+        let clean_wit = dir.join("CleanWitness.lean");
+        let bad_wit = dir.join("BadWitness.lean");
+        let good_cmp = dir.join("good_comparator.json");
+        let bad_cmp = dir.join("bad_comparator.json");
+
+        std::fs::write(
+            &clean_stmt,
+            "import Mathlib.Data.Nat.Basic\ndef statementProp (n : ℕ) [NeZero n] : Prop := 0 < n\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bad_stmt,
+            "import Mathlib.Analysis.Calculus.ContDiff.Basic\ndef statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ ⊤ f\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &clean_wit,
+            "def nonvac : NonVacuityCert statementProp := Nat.zero_lt_one\nexample : True := by fail_if_success simp\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bad_wit,
+            "def w : NonVacuityCert statementProp := rfl\ndef b : BoundaryFailureCert (fun _ => True) := trivial\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &good_cmp,
+            r#"{"theorem_names":["swarm_verify_guard"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &bad_cmp,
+            r#"{"theorem_names":["swarm_verify_guard"],"definition_names":["trivialAllModel"]}"#,
+        )
+        .unwrap();
+
+        let ok_json_res = execute(CliCommand::SpecWall {
+            statement_path: clean_stmt.clone(),
+            witness_path: Some(clean_wit.clone()),
+            comparator_path: Some(good_cmp.clone()),
+            json: true,
+        })
+        .unwrap();
+        assert!(ok_json_res.passed);
+        let ok_json: Value = serde_json::from_slice(&ok_json_res.stdout_bytes).unwrap();
+        assert_eq!(ok_json["passed"], true);
+        assert_eq!(ok_json["has_check4_probe"], true);
+        assert_eq!(ok_json["error_count"], 0);
+        assert_eq!(ok_json["comparator"]["theorem_names"][0], "swarm_verify_guard");
+
+        let ok_human_res = execute(CliCommand::SpecWall {
+            statement_path: clean_stmt.clone(),
+            witness_path: Some(clean_wit.clone()),
+            comparator_path: Some(good_cmp),
+            json: false,
+        })
+        .unwrap();
+        assert!(ok_human_res.passed);
+        let ok_human = String::from_utf8(ok_human_res.stdout_bytes).unwrap();
+        assert!(ok_human.contains("SpecGuard: PASS"));
+
+        // ContDiff ℝ ⊤ fails
+        let fail_top = execute(CliCommand::SpecWall {
+            statement_path: bad_stmt,
+            witness_path: None,
+            comparator_path: None,
+            json: true,
+        })
+        .unwrap();
+        assert!(!fail_top.passed);
+        let fail_top_json: Value = serde_json::from_slice(&fail_top.stdout_bytes).unwrap();
+        assert_eq!(fail_top_json["findings"][0]["code"], "contdiff_analytic_top");
+
+        // Degenerate BoundaryFailureCert fails
+        let fail_wit = execute(CliCommand::SpecWall {
+            statement_path: clean_stmt.clone(),
+            witness_path: Some(bad_wit),
+            comparator_path: None,
+            json: true,
+        })
+        .unwrap();
+        assert!(!fail_wit.passed);
+        let fail_wit_json: Value = serde_json::from_slice(&fail_wit.stdout_bytes).unwrap();
+        assert_eq!(
+            fail_wit_json["findings"][0]["code"],
+            "degenerate_boundary_cert"
+        );
+
+        // Non-empty definition_names fails
+        let fail_cmp = execute(CliCommand::SpecWall {
+            statement_path: clean_stmt.clone(),
+            witness_path: Some(clean_wit),
+            comparator_path: Some(bad_cmp),
+            json: true,
+        })
+        .unwrap();
+        assert!(!fail_cmp.passed);
+        let fail_cmp_json: Value = serde_json::from_slice(&fail_cmp.stdout_bytes).unwrap();
+        assert!(fail_cmp_json["comparator_error"]
+            .as_str()
+            .unwrap()
+            .contains("definition_names"));
+
+        // mutate-spec emits JSON and human outputs
+        let mut_json_res = execute(CliCommand::MutateSpec {
+            statement_path: clean_stmt.clone(),
+            json: true,
+        })
+        .unwrap();
+        assert!(mut_json_res.passed);
+        let mut_json: Value = serde_json::from_slice(&mut_json_res.stdout_bytes).unwrap();
+        assert_eq!(mut_json["passed"], true);
+        assert!(mut_json["mutant_count"].as_u64().unwrap() >= 3);
+
+        let mut_human_res = execute(CliCommand::MutateSpec {
+            statement_path: clean_stmt,
+            json: false,
+        })
+        .unwrap();
+        assert!(mut_human_res.passed);
+        let mut_human = String::from_utf8(mut_human_res.stdout_bytes).unwrap();
+        assert!(mut_human.contains("inject_true_conclusion"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

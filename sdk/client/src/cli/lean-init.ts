@@ -478,7 +478,7 @@ function buildReadmeMd(spec: LeanWorkspaceSpec): string {
     : "Proof only (`theorem proof : statementProp`)";
   const limitsSummary = formatLimitsSummary(spec.limits);
   const isExportKernel = isExportKernelSpec(spec);
-  const isBuiltinLeanExport = spec.lean_policy === 7;
+  const isBuiltinLeanExport = spec.lean_policy === 6 || spec.lean_policy === 7;
   const isVerityExport = spec.lean_policy === 8;
   const kernelsLabel = (spec.kernel_checkers?.length ? spec.kernel_checkers : ["con-leche", "con-ron"])
     .map((k) => `\`${k}\``)

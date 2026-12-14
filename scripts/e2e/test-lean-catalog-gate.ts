@@ -15,6 +15,7 @@ import { spawnSync } from "node:child_process";
 import * as catalogModule from "./seed-lean-catalog";
 import {
   ALLOWED_SWARM_LIBRARY_IMPORTS,
+  assertBountyScopeEligibleForMainnet,
   assertMainnetEntryAllowed,
   assertMainnetPolicyCoverage,
   assertNotPreviouslySettled,
@@ -22,6 +23,7 @@ import {
   assertExternalPolicyStatementValid,
   assertSeedingAllowedForEntry,
   assertValidProbeResponse,
+  BountyScopeManifest,
   BRIDGE_LEMMAS_BY_DEFS_MODULE,
   buildMathlibProbeSpecsForEntry,
   buildTrivialityProbes,
@@ -36,6 +38,7 @@ import {
   hasExistentialUniversalStructure,
   inlineSwarmProofsImportsForCompat,
   isStrictFvEnvEnabled,
+  loadBountyScope,
   loadCatalog,
   loadMainnetPolicy,
   loadProofRegistry,
@@ -1829,15 +1832,26 @@ async function runUnitTests(): Promise<void> {
   {
     const openByName = new Map(openEntries.map((e) => [e.name, e]));
     const mainnetPolicy = loadMainnetPolicy();
+    const liveBountyScope = loadBountyScope();
+    const promotedBountyScope: BountyScopeManifest = {
+      ...liveBountyScope,
+      components: liveBountyScope.components.map((c) =>
+        c.id === "extension-programs-solana" || c.id === "shillbot-escrow-evm"
+          ? { ...c, status: "in_scope", cash_bounty_eligible: true }
+          : c
+      ),
+    };
     const expectedSmartContractFv: Array<{
       slug: string;
       policy: 7 | 8;
       disproofEmbargoHours: number;
+      expectedPreAuditComponent?: string;
     }> = [
       {
         slug: "bidir-aeneas-shillbot-extension-credit-multitx-solvency",
         policy: 7,
         disproofEmbargoHours: 336,
+        expectedPreAuditComponent: "extension-programs-solana",
       },
       {
         slug: "bidir-aeneas-xchain-byzantine-pool-solvency",
@@ -1848,6 +1862,7 @@ async function runUnitTests(): Promise<void> {
         slug: "bidir-verity-shillbot-escrow-multitask-solvency",
         policy: 8,
         disproofEmbargoHours: 336,
+        expectedPreAuditComponent: "shillbot-escrow-evm",
       },
     ];
     for (const spec of expectedSmartContractFv) {
@@ -1864,9 +1879,24 @@ async function runUnitTests(): Promise<void> {
         `${spec.slug} must configure FRONTIER_TASK_CONFIG escrowLamports`
       );
       assertExternalPolicyStatementValid(entry, spec.policy);
+      if (spec.expectedPreAuditComponent) {
+        assert.throws(
+          () =>
+            assertMainnetEntryAllowed(entry, mainnetPolicy, {
+              requireRedteam: true,
+              requireSignedAttestation: false,
+            }),
+          new RegExp(
+            `\\[BOUNTY-SCOPE GUARD\\].*${spec.expectedPreAuditComponent}.*status='pre_audit'.*roles/pre-bounty-audit\\.md`
+          )
+        );
+      }
       const polEntry = assertMainnetEntryAllowed(entry, mainnetPolicy, {
         requireRedteam: true,
         requireSignedAttestation: false,
+        bountyScope: spec.expectedPreAuditComponent
+          ? promotedBountyScope
+          : liveBountyScope,
       });
       assert.equal(polEntry.status, "novel-unpublished");
       assert.equal(polEntry.lean_policy, spec.policy);
@@ -2312,6 +2342,327 @@ async function runUnitTests(): Promise<void> {
   }
   console.log(
     "  [PASS] HIGH-16 (LEAN-5): runTrivialClosureAttack baseline elaboration fail-closed, Policy v7/v8 Lake root guard & --strict-fv-env"
+  );
+
+  // 18. policies/bounty-scope.json Mainnet governance guard (assertBountyScopeEligibleForMainnet)
+  {
+    const openByName = new Map(openEntries.map((e) => [e.name, e]));
+    const liveScope = loadBountyScope();
+    const scopeWithAeneasCert: BountyScopeManifest = {
+      ...liveScope,
+      components: [
+        ...liveScope.components,
+        {
+          id: "aeneas-cert",
+          name: "AeneasCert Pre-Audit Crate",
+          status: "pre_audit",
+          cash_bounty_eligible: false,
+          paths: ["crates/aeneas-cert"],
+        },
+        {
+          id: "tampered-ineligible-in-scope",
+          name: "Inconsistent in_scope with cash_bounty_eligible=false",
+          status: "in_scope",
+          cash_bounty_eligible: false,
+          paths: ["crates/tampered-ineligible"],
+        },
+      ],
+    };
+
+    // 18a. In-scope fixtures & pure math tasks pass cleanly
+    const xchainMatched = assertBountyScopeEligibleForMainnet(
+      openByName.get("bidir-aeneas-xchain-byzantine-pool-solvency")!,
+      liveScope
+    );
+    assert.deepEqual(
+      xchainMatched.map((c) => c.id),
+      ["coordination-game-solana"]
+    );
+
+    const eigentrustMatched = assertBountyScopeEligibleForMainnet(
+      openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
+      liveScope
+    );
+    assert.deepEqual(
+      eigentrustMatched.map((c) => c.id),
+      ["mcp-server-and-reputation"]
+    );
+
+    const leanCheckMatched = assertBountyScopeEligibleForMainnet(
+      openByName.get("bidir-software-fv-lean-check-ndjson-dag-soundness")!,
+      liveScope
+    );
+    assert.deepEqual(
+      leanCheckMatched.map((c) => c.id),
+      ["shillbot-solana"]
+    );
+
+    const pureMathMatched = assertBountyScopeEligibleForMainnet(
+      openByName.get("open-pnp-3col-superlinear-b2")!,
+      liveScope
+    );
+    assert.deepEqual(pureMathMatched, []);
+
+    const inScopeSyntheticEntries: CatalogEntry[] = [
+      {
+        name: "synthetic-aeneas-shillbot-core",
+        kind: "open",
+        program: "general",
+        declaredLeanPolicy: 7,
+        statement:
+          "-- @lean-policy: 7\n-- @aeneas-crate: shillbot-core\nimport Aeneas\ndef statementProp : Prop := True\n",
+      },
+      {
+        name: "synthetic-aeneas-protocol-math",
+        kind: "open",
+        program: "general",
+        declaredLeanPolicy: 7,
+        statement:
+          "-- @lean-policy: 7\nimport Aeneas\nnamespace protocol_math\ndef statementProp : Prop := True\nend protocol_math\n",
+      },
+      {
+        name: "synthetic-verity-coordination-game-v4",
+        kind: "open",
+        program: "general",
+        declaredLeanPolicy: 8,
+        statement:
+          "-- @lean-policy: 8\n-- @verity-contract: CoordinationGameV4\nimport Compiler.CompilationModel\ndef statementProp : Prop := True\n",
+      },
+    ];
+    for (const okEntry of inScopeSyntheticEntries) {
+      const comps = assertBountyScopeEligibleForMainnet(okEntry, liveScope);
+      assert.ok(comps.length >= 1, `expected in_scope match for ${okEntry.name}`);
+      assert.ok(
+        comps.every((c) => c.status === "in_scope" && c.cash_bounty_eligible)
+      );
+    }
+
+    // 18b. Pre-audit, out-of-scope, unlisted, and cash_bounty_eligible=false targets MUST hard-reject
+    const rejectedCases: Array<{
+      label: string;
+      entry: CatalogEntry;
+      scope?: BountyScopeManifest;
+      expectedComponent: string;
+      expectedStatus: string;
+    }> = [
+      {
+        label: "synthetic pre_audit aeneas-cert via @aeneas-crate",
+        entry: {
+          name: "synthetic-aeneas-cert-tag",
+          kind: "open",
+          program: "general",
+          declaredLeanPolicy: 7,
+          statement:
+            "-- @lean-policy: 7\n-- @aeneas-crate: aeneas-cert\nimport Aeneas\ndef statementProp : Prop := True\n",
+        },
+        scope: scopeWithAeneasCert,
+        expectedComponent: "aeneas-cert",
+        expectedStatus: "pre_audit",
+      },
+      {
+        label: "synthetic pre_audit aeneas-cert via @scope-component",
+        entry: {
+          name: "synthetic-aeneas-cert-scope",
+          kind: "open",
+          program: "general",
+          statement:
+            "-- @scope-component: aeneas-cert\ndef statementProp : Prop := True\n",
+        },
+        scope: scopeWithAeneasCert,
+        expectedComponent: "aeneas-cert",
+        expectedStatus: "pre_audit",
+      },
+      {
+        label: "headerless Policy v7 namespace aeneas_cert",
+        entry: {
+          name: "synthetic-v7-ns-aeneas-cert",
+          kind: "open",
+          program: "general",
+          declaredLeanPolicy: 7,
+          statement:
+            "-- @lean-policy: 7\nimport Aeneas\nnamespace aeneas_cert\ndef statementProp : Prop := True\nend aeneas_cert\n",
+        },
+        scope: scopeWithAeneasCert,
+        expectedComponent: "aeneas-cert",
+        expectedStatus: "pre_audit",
+      },
+      {
+        label: "headerless Policy v7 import AeneasCert",
+        entry: {
+          name: "synthetic-v7-import-aeneas-cert",
+          kind: "open",
+          program: "general",
+          declaredLeanPolicy: 7,
+          statement:
+            "-- @lean-policy: 7\nimport Aeneas\nimport AeneasCert\ndef statementProp : Prop := True\n",
+        },
+        scope: scopeWithAeneasCert,
+        expectedComponent: "aeneas-cert",
+        expectedStatus: "pre_audit",
+      },
+      {
+        label: "headerless Policy v7 namespace extension_credit_core",
+        entry: {
+          name: "synthetic-v7-ns-ext-credit",
+          kind: "open",
+          program: "general",
+          declaredLeanPolicy: 7,
+          statement:
+            "-- @lean-policy: 7\nimport Aeneas\nnamespace extension_credit_core\ndef statementProp : Prop := True\nend extension_credit_core\n",
+        },
+        expectedComponent: "extension-programs-solana",
+        expectedStatus: "pre_audit",
+      },
+      {
+        label: "headerless Policy v8 Verity CompilationModel name ShillbotEscrow",
+        entry: {
+          name: "synthetic-v8-model-shillbot-escrow",
+          kind: "open",
+          program: "general",
+          declaredLeanPolicy: 8,
+          statement:
+            '-- @lean-policy: 8\nimport Compiler.CompilationModel\ndef m := { name := "ShillbotEscrow" }\ndef statementProp : Prop := True\n',
+        },
+        expectedComponent: "shillbot-escrow-evm",
+        expectedStatus: "pre_audit",
+      },
+      {
+        label: "out_of_scope legacy CoordinationGame.sol via @verity-contract",
+        entry: {
+          name: "synthetic-v8-legacy-coordination-game",
+          kind: "open",
+          program: "general",
+          declaredLeanPolicy: 8,
+          statement:
+            "-- @lean-policy: 8\n-- @verity-contract: CoordinationGame\nimport Compiler.CompilationModel\ndef statementProp : Prop := True\n",
+        },
+        expectedComponent: "coordination-game-evm-legacy-v3",
+        expectedStatus: "out_of_scope",
+      },
+      {
+        label: "out_of_scope internal-tooling xtask via @aeneas-crate",
+        entry: {
+          name: "synthetic-v7-xtask",
+          kind: "open",
+          program: "general",
+          declaredLeanPolicy: 7,
+          statement:
+            "-- @lean-policy: 7\n-- @aeneas-crate: xtask\nimport Aeneas\ndef statementProp : Prop := True\n",
+        },
+        expectedComponent: "internal-tooling",
+        expectedStatus: "out_of_scope",
+      },
+      {
+        label: "pre_audit swarm-comms-neuralese via @scope-component",
+        entry: {
+          name: "synthetic-swarm-comms",
+          kind: "open",
+          program: "general",
+          statement:
+            "-- @scope-component: swarm-comms-neuralese\ndef statementProp : Prop := True\n",
+        },
+        expectedComponent: "swarm-comms-neuralese",
+        expectedStatus: "pre_audit",
+      },
+      {
+        label: "unlisted @aeneas-crate fails closed (default_policy=deny)",
+        entry: {
+          name: "synthetic-unlisted-crate",
+          kind: "open",
+          program: "general",
+          declaredLeanPolicy: 7,
+          statement:
+            "-- @lean-policy: 7\n-- @aeneas-crate: brand-new-unaudited-crate\nimport Aeneas\ndef statementProp : Prop := True\n",
+        },
+        expectedComponent: "brand-new-unaudited-crate",
+        expectedStatus: "unlisted",
+      },
+      {
+        label: "in_scope with cash_bounty_eligible=false still rejected",
+        entry: {
+          name: "synthetic-cash-false",
+          kind: "open",
+          program: "general",
+          statement:
+            "-- @scope-component: tampered-ineligible-in-scope\ndef statementProp : Prop := True\n",
+        },
+        scope: scopeWithAeneasCert,
+        expectedComponent: "tampered-ineligible-in-scope",
+        expectedStatus: "in_scope",
+      },
+    ];
+
+    for (const tc of rejectedCases) {
+      assert.throws(
+        () =>
+          assertBountyScopeEligibleForMainnet(tc.entry, tc.scope ?? liveScope),
+        new RegExp(
+          `\\[BOUNTY-SCOPE GUARD\\].*${tc.expectedComponent}.*status='${tc.expectedStatus}'.*roles/pre-bounty-audit\\.md`
+        ),
+        `expected BOUNTY-SCOPE GUARD rejection for: ${tc.label}`
+      );
+    }
+
+    // 18c. CLI --check-only --network=mainnet hard-rejects pre_audit tasks and allows in_scope tasks
+    for (const [slug, expectedComp] of [
+      [
+        "bidir-verity-shillbot-escrow-multitask-solvency",
+        "shillbot-escrow-evm",
+      ],
+      [
+        "bidir-aeneas-shillbot-extension-credit-multitx-solvency",
+        "extension-programs-solana",
+      ],
+    ] as const) {
+      const preAuditCli = spawnSync(
+        "npx",
+        [
+          "tsx",
+          path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
+          "--check-only",
+          "--mathlib-only",
+          "--network=mainnet",
+          `--tasks=${slug}`,
+        ],
+        { cwd: REPO_ROOT, env: process.env, encoding: "utf8" }
+      );
+      assert.notEqual(
+        preAuditCli.status,
+        0,
+        `seed-lean-catalog.ts --check-only --network=mainnet must reject pre_audit task ${slug}`
+      );
+      assert.match(
+        preAuditCli.stderr,
+        new RegExp(
+          `\\[BOUNTY-SCOPE GUARD\\].*${expectedComp}.*status='pre_audit'.*roles/pre-bounty-audit\\.md`
+        )
+      );
+    }
+
+    const inScopeCli = spawnSync(
+      "npx",
+      [
+        "tsx",
+        path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
+        "--check-only",
+        "--mathlib-only",
+        "--network=mainnet",
+        "--tasks=bidir-aeneas-xchain-byzantine-pool-solvency",
+      ],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, SWARM_AENEAS_LAKE_ROOT: "", SWARM_STRICT_FV_ENV: "" },
+        encoding: "utf8",
+      }
+    );
+    assert.equal(
+      inScopeCli.status,
+      0,
+      `in_scope xchain task must pass --check-only --network=mainnet:\n${inScopeCli.stderr}`
+    );
+  }
+  console.log(
+    "  [PASS] policies/bounty-scope.json Mainnet governance guard (assertBountyScopeEligibleForMainnet + CLI --check-only --network=mainnet)"
   );
   console.log("=== All offline unit tests PASSED ===\n");
 }

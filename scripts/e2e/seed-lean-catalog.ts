@@ -73,6 +73,11 @@ export const DEFAULT_MAINNET_POLICY_PATH = path.join(
   CATALOG_DIR,
   "mainnet-policy.json"
 );
+export const DEFAULT_BOUNTY_SCOPE_PATH = path.join(
+  REPO_ROOT,
+  "policies",
+  "bounty-scope.json"
+);
 
 export const ALLOWED_SWARM_LIBRARY_IMPORTS = new Set([
   "SwarmProofs.Chains.BSD.Defs.V1",
@@ -1079,6 +1084,10 @@ export interface CatalogEntry {
   embargoHours?: number;
   disproofEmbargoHours?: number;
   parentLinkVisibility?: "public" | "private";
+  aeneasCrates?: string[];
+  verityContracts?: string[];
+  scopeComponents?: string[];
+  sourcePaths?: string[];
 }
 
 export interface ProofRegistryModule {
@@ -1110,14 +1119,29 @@ export interface RunnerHealthInfo {
 
 export const MAX_DISPROOF_EMBARGO_HOURS = 2160; // 90 days
 
+function parseCsvHeaderList(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
 export function parseStatementHeaderMeta(statement: string): {
   leanPolicy?: LeanPolicyVersion;
   dependsOn?: string;
   disproofEmbargoHours?: number;
+  aeneasCrates?: string[];
+  verityContracts?: string[];
+  scopeComponents?: string[];
+  sourcePaths?: string[];
 } {
   let leanPolicy: LeanPolicyVersion | undefined;
   let dependsOn: string | undefined;
   let disproofEmbargoHours: number | undefined;
+  const aeneasCrates: string[] = [];
+  const verityContracts: string[] = [];
+  const scopeComponents: string[] = [];
+  const sourcePaths: string[] = [];
   for (const line of statement.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("--")) {
@@ -1148,9 +1172,43 @@ export function parseStatementHeaderMeta(statement: string): {
         );
       }
       disproofEmbargoHours = raw;
+    } else if (
+      meta.startsWith("@aeneas-crate:") ||
+      meta.startsWith("@aeneas-crates:")
+    ) {
+      const raw = meta.slice(meta.indexOf(":") + 1);
+      aeneasCrates.push(...parseCsvHeaderList(raw));
+    } else if (
+      meta.startsWith("@verity-contract:") ||
+      meta.startsWith("@verity-contracts:")
+    ) {
+      const raw = meta.slice(meta.indexOf(":") + 1);
+      verityContracts.push(...parseCsvHeaderList(raw));
+    } else if (
+      meta.startsWith("@scope-component:") ||
+      meta.startsWith("@scope-components:")
+    ) {
+      const raw = meta.slice(meta.indexOf(":") + 1);
+      scopeComponents.push(...parseCsvHeaderList(raw));
+    } else if (
+      meta.startsWith("@rust-source:") ||
+      meta.startsWith("@rust-sources:") ||
+      meta.startsWith("@solidity-source:") ||
+      meta.startsWith("@solidity-sources:")
+    ) {
+      const raw = meta.slice(meta.indexOf(":") + 1);
+      sourcePaths.push(...parseCsvHeaderList(raw));
     }
   }
-  return { leanPolicy, dependsOn, disproofEmbargoHours };
+  return {
+    leanPolicy,
+    dependsOn,
+    disproofEmbargoHours,
+    ...(aeneasCrates.length > 0 ? { aeneasCrates } : {}),
+    ...(verityContracts.length > 0 ? { verityContracts } : {}),
+    ...(scopeComponents.length > 0 ? { scopeComponents } : {}),
+    ...(sourcePaths.length > 0 ? { sourcePaths } : {}),
+  };
 }
 
 export function loadProofRegistry(
@@ -1459,6 +1517,447 @@ function parseIsoDayAgeDays(isoDate: string, now: Date): number {
   return (now.getTime() - ms) / (24 * 60 * 60 * 1000);
 }
 
+export interface BountyScopeComponent {
+  id: string;
+  name: string;
+  status: "in_scope" | "pre_audit" | "out_of_scope" | string;
+  cash_bounty_eligible: boolean;
+  eigentrust_scope?: string;
+  networks?: string[];
+  paths: string[];
+  notes?: string;
+}
+
+export interface BountyScopeManifest {
+  version: number;
+  default_policy: string;
+  promotion_rule?: string;
+  components: BountyScopeComponent[];
+}
+
+export interface BountyScopeMatch {
+  component: BountyScopeComponent;
+  source: string;
+  matchedValue: string;
+}
+
+const GENERIC_SCOPE_BASENAMES = new Set([
+  "base",
+  "client",
+  "shared",
+  "examples",
+  "src",
+  "lib",
+  "core",
+  "utils",
+]);
+
+const STANDARD_LEAN_IMPORT_ROOTS = new Set([
+  "Aeneas",
+  "Verity",
+  "Mathlib",
+  "Compiler",
+  "SwarmProofs",
+  "Std",
+  "Init",
+  "Lean",
+  "Batteries",
+  "Aesop",
+  "Qq",
+  "ProofWidgets",
+]);
+
+export function loadBountyScope(
+  scopePath: string = DEFAULT_BOUNTY_SCOPE_PATH
+): BountyScopeManifest {
+  if (!fs.existsSync(scopePath)) {
+    throw new Error(
+      `[BOUNTY-SCOPE GUARD] Missing bounty-scope.json at ${scopePath}`
+    );
+  }
+  const parsed = JSON.parse(
+    fs.readFileSync(scopePath, "utf8")
+  ) as BountyScopeManifest;
+  if (
+    parsed.version !== 1 ||
+    parsed.default_policy !== "deny" ||
+    !Array.isArray(parsed.components) ||
+    parsed.components.length === 0
+  ) {
+    throw new Error(
+      `[BOUNTY-SCOPE GUARD] Invalid bounty-scope.json at ${scopePath}: expected version=1, default_policy="deny", and non-empty components`
+    );
+  }
+  return parsed;
+}
+
+function normalizeScopeToken(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\.(?:sol|rs|lean)$/i, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+    .replace(/[_\s]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .toLowerCase();
+}
+
+function normalizeRepoPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/^\/+/, "")
+    .replace(/^coordination-app\//, "")
+    .replace(/\/+$/, "");
+}
+
+function isSolidityScopePath(normPath: string): boolean {
+  return normPath.startsWith("evm/src/") || normPath.endsWith(".sol");
+}
+
+function findComponentsByPath(
+  rawPath: string,
+  components: readonly BountyScopeComponent[]
+): BountyScopeComponent[] {
+  const norm = normalizeRepoPath(rawPath);
+  if (!norm) return [];
+  const matches: BountyScopeComponent[] = [];
+  for (const comp of components) {
+    for (const compPath of comp.paths) {
+      const normComp = normalizeRepoPath(compPath);
+      if (
+        norm === normComp ||
+        norm.startsWith(`${normComp}/`) ||
+        normComp.startsWith(`${norm}/`)
+      ) {
+        matches.push(comp);
+        break;
+      }
+    }
+  }
+  return matches;
+}
+
+function findComponentsByName(
+  rawName: string,
+  components: readonly BountyScopeComponent[],
+  kind: "any" | "rust" | "solidity",
+  allowGenericBasename: boolean
+): BountyScopeComponent[] {
+  const norm = normalizeScopeToken(rawName);
+  if (!norm) return [];
+  const candidates = new Set<string>([norm]);
+  if (kind !== "rust" && norm.endsWith("-model") && norm.length > 6) {
+    candidates.add(norm.slice(0, -"-model".length));
+  }
+  const matches: BountyScopeComponent[] = [];
+  for (const comp of components) {
+    const compIdNorm = normalizeScopeToken(comp.id);
+    if (candidates.has(compIdNorm)) {
+      matches.push(comp);
+      continue;
+    }
+    let pathMatched = false;
+    for (const compPath of comp.paths) {
+      const normComp = normalizeRepoPath(compPath);
+      const isSol = isSolidityScopePath(normComp);
+      if (kind === "rust" && isSol) continue;
+      if (kind === "solidity" && !isSol) continue;
+      const base = normComp.split("/").pop() ?? "";
+      const baseNorm = normalizeScopeToken(base);
+      if (!baseNorm) continue;
+      if (!allowGenericBasename && GENERIC_SCOPE_BASENAMES.has(baseNorm)) {
+        continue;
+      }
+      if (candidates.has(baseNorm)) {
+        pathMatched = true;
+        break;
+      }
+    }
+    if (pathMatched) {
+      matches.push(comp);
+    }
+  }
+  return matches;
+}
+
+function extractInlineRepoPaths(statement: string): string[] {
+  const found = new Set<string>();
+  const pathRegex =
+    /\b(?:(?:crates|programs|services|sdk|examples)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*|evm\/src\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = pathRegex.exec(statement)) !== null) {
+    const cleaned = m[0].replace(/[.,:;)'"`]+$/, "");
+    if (cleaned.length > 0) found.add(cleaned);
+  }
+  return [...found];
+}
+
+function extractPolicyExternalIdentifiers(
+  statement: string,
+  leanPolicy: 7 | 8
+): Array<{ source: string; value: string }> {
+  const stripped = stripLeanComments(statement);
+  const out: Array<{ source: string; value: string }> = [];
+  const seen = new Set<string>();
+  const push = (source: string, value: string): void => {
+    const key = `${source}:${value}`;
+    if (value && !seen.has(key)) {
+      seen.add(key);
+      out.push({ source, value });
+    }
+  };
+
+  for (const modName of extractLeanImports(statement)) {
+    const root = modName.split(".")[0] ?? "";
+    if (!STANDARD_LEAN_IMPORT_ROOTS.has(root)) {
+      push("import", modName);
+      if (root !== modName) push("import", root);
+    }
+  }
+
+  if (leanPolicy === 7) {
+    const nsRegex = /^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)/gm;
+    let m: RegExpExecArray | null;
+    while ((m = nsRegex.exec(stripped)) !== null) {
+      const fullNs = m[1];
+      const rootNs = fullNs.split(".")[0] ?? fullNs;
+      if (!STANDARD_LEAN_IMPORT_ROOTS.has(rootNs)) {
+        push("namespace", rootNs);
+      }
+    }
+  }
+
+  if (leanPolicy === 8) {
+    const modelNameRegex = /\bname\s*:=\s*"([A-Za-z_][A-Za-z0-9_]*)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = modelNameRegex.exec(statement)) !== null) {
+      push("verity-model-name", m[1]);
+    }
+    const modelDefRegex =
+      /^\s*(?:noncomputable\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)Model\b/gm;
+    while ((m = modelDefRegex.exec(stripped)) !== null) {
+      push("verity-model-def", m[1]);
+    }
+  }
+
+  return out;
+}
+
+export function matchBountyScopeComponents(
+  entry: CatalogEntry,
+  scope: BountyScopeManifest,
+  opts: { leanPolicy?: LeanPolicyVersion } = {}
+): {
+  matched: BountyScopeMatch[];
+  unmatchedExplicit: Array<{ source: string; value: string }>;
+} {
+  const headerMeta = parseStatementHeaderMeta(entry.statement);
+  const effectivePolicy =
+    opts.leanPolicy ?? entry.declaredLeanPolicy ?? headerMeta.leanPolicy;
+  const scopeComponents = [
+    ...new Set([
+      ...(entry.scopeComponents ?? []),
+      ...(headerMeta.scopeComponents ?? []),
+    ]),
+  ];
+  const aeneasCrates = [
+    ...new Set([
+      ...(entry.aeneasCrates ?? []),
+      ...(headerMeta.aeneasCrates ?? []),
+    ]),
+  ];
+  const verityContracts = [
+    ...new Set([
+      ...(entry.verityContracts ?? []),
+      ...(headerMeta.verityContracts ?? []),
+    ]),
+  ];
+  const explicitPaths = [
+    ...new Set([
+      ...(entry.sourcePaths ?? []),
+      ...(headerMeta.sourcePaths ?? []),
+    ]),
+  ];
+
+  const matchedById = new Map<string, BountyScopeMatch>();
+  const unmatchedExplicit: Array<{ source: string; value: string }> = [];
+  const record = (
+    comps: BountyScopeComponent[],
+    source: string,
+    matchedValue: string
+  ): void => {
+    for (const comp of comps) {
+      if (!matchedById.has(comp.id)) {
+        matchedById.set(comp.id, { component: comp, source, matchedValue });
+      }
+    }
+  };
+
+  for (const compId of scopeComponents) {
+    const normId = normalizeScopeToken(compId);
+    const found = scope.components.filter(
+      (c) => normalizeScopeToken(c.id) === normId
+    );
+    if (found.length === 0) {
+      unmatchedExplicit.push({ source: "@scope-component", value: compId });
+    } else {
+      record(found, "@scope-component", compId);
+    }
+  }
+
+  for (const crate of aeneasCrates) {
+    const found = findComponentsByName(crate, scope.components, "rust", true);
+    if (found.length === 0) {
+      unmatchedExplicit.push({ source: "@aeneas-crate", value: crate });
+    } else {
+      record(found, "@aeneas-crate", crate);
+    }
+  }
+
+  for (const contract of verityContracts) {
+    const found = findComponentsByName(
+      contract,
+      scope.components,
+      "solidity",
+      true
+    );
+    if (found.length === 0) {
+      unmatchedExplicit.push({ source: "@verity-contract", value: contract });
+    } else {
+      record(found, "@verity-contract", contract);
+    }
+  }
+
+  for (const srcPath of explicitPaths) {
+    const found = findComponentsByPath(srcPath, scope.components);
+    if (found.length === 0) {
+      unmatchedExplicit.push({ source: "@source-path", value: srcPath });
+    } else {
+      record(found, "@source-path", srcPath);
+    }
+  }
+
+  for (const inlinePath of extractInlineRepoPaths(entry.statement)) {
+    const found = findComponentsByPath(inlinePath, scope.components);
+    if (found.length > 0) {
+      record(found, "repo-path", inlinePath);
+    } else if (effectivePolicy === 7 || effectivePolicy === 8) {
+      unmatchedExplicit.push({ source: "repo-path", value: inlinePath });
+    }
+  }
+
+  if (effectivePolicy === 7 || effectivePolicy === 8) {
+    const kind = effectivePolicy === 8 ? "solidity" : "rust";
+    for (const item of extractPolicyExternalIdentifiers(
+      entry.statement,
+      effectivePolicy
+    )) {
+      const found = findComponentsByName(
+        item.value,
+        scope.components,
+        kind,
+        false
+      );
+      if (found.length > 0) {
+        record(found, item.source, item.value);
+      }
+    }
+
+    const paddedSlug = `-${normalizeScopeToken(entry.name)}-`;
+    const slugCandidates: Array<{
+      start: number;
+      end: number;
+      comp: BountyScopeComponent;
+      key: string;
+    }> = [];
+    const addSlugCandidate = (comp: BountyScopeComponent, key: string): void => {
+      const needle = `-${key}-`;
+      let pos = paddedSlug.indexOf(needle);
+      while (pos >= 0) {
+        slugCandidates.push({
+          start: pos + 1,
+          end: pos + 1 + key.length,
+          comp,
+          key,
+        });
+        pos = paddedSlug.indexOf(needle, pos + 1);
+      }
+    };
+    for (const comp of scope.components) {
+      const compKey = normalizeScopeToken(comp.id);
+      if (compKey.length >= 5) {
+        addSlugCandidate(comp, compKey);
+      }
+      for (const compPath of comp.paths) {
+        const normComp = normalizeRepoPath(compPath);
+        const isSol = isSolidityScopePath(normComp);
+        if (kind === "rust" && isSol) continue;
+        if (kind === "solidity" && !isSol) continue;
+        const baseNorm = normalizeScopeToken(normComp.split("/").pop() ?? "");
+        if (
+          baseNorm.includes("-") &&
+          baseNorm.length >= 5 &&
+          !GENERIC_SCOPE_BASENAMES.has(baseNorm)
+        ) {
+          addSlugCandidate(comp, baseNorm);
+        }
+      }
+    }
+    slugCandidates.sort((a, b) => b.end - b.start - (a.end - a.start));
+    const acceptedSpans: Array<{ start: number; end: number }> = [];
+    for (const cand of slugCandidates) {
+      const subsumed = acceptedSpans.some(
+        (s) => cand.start >= s.start && cand.end <= s.end
+      );
+      if (subsumed) continue;
+      acceptedSpans.push({ start: cand.start, end: cand.end });
+      record([cand.comp], "slug", cand.key);
+    }
+  }
+
+  return { matched: [...matchedById.values()], unmatchedExplicit };
+}
+
+export function assertBountyScopeEligibleForMainnet(
+  entry: CatalogEntry,
+  scope: BountyScopeManifest = loadBountyScope(),
+  opts: { leanPolicy?: LeanPolicyVersion } = {}
+): BountyScopeComponent[] {
+  const { matched, unmatchedExplicit } = matchBountyScopeComponents(
+    entry,
+    scope,
+    opts
+  );
+
+  if (unmatchedExplicit.length > 0) {
+    const desc = unmatchedExplicit
+      .map((u) => `${u.source}='${u.value}'`)
+      .join(", ");
+    throw new Error(
+      `[BOUNTY-SCOPE GUARD] Refusing to seed '${entry.name}' on mainnet: referenced repo component(s) [${desc}] are unlisted in policies/bounty-scope.json (status='unlisted', default_policy='deny', cash_bounty_eligible=false). Follow roles/pre-bounty-audit.md (blind internal adversarial audit + founder promotion to status="in_scope", cash_bounty_eligible=true in policies/bounty-scope.json) before Mainnet funding.`
+    );
+  }
+
+  for (const m of matched) {
+    const comp = m.component;
+    if (comp.status !== "in_scope" || comp.cash_bounty_eligible !== true) {
+      throw new Error(
+        `[BOUNTY-SCOPE GUARD] Refusing to seed '${entry.name}' on mainnet: component '${comp.id}' has status='${comp.status}' and cash_bounty_eligible=${String(
+          comp.cash_bounty_eligible
+        )} in policies/bounty-scope.json (matched via ${m.source}='${
+          m.matchedValue
+        }'). Complete the blind internal audit in roles/pre-bounty-audit.md and promote '${
+          comp.id
+        }' to status="in_scope" with cash_bounty_eligible=true before funding a Mainnet cash SOL bounty.`
+      );
+    }
+  }
+
+  return matched.map((m) => m.component);
+}
+
 export function assertMainnetEntryAllowed(
   entry: CatalogEntry,
   policy: MainnetPolicyManifest,
@@ -1470,6 +1969,8 @@ export function assertMainnetEntryAllowed(
     escrowLamports?: number;
     pinnedSignerPubkey?: string;
     catalogDir?: string;
+    bountyScope?: BountyScopeManifest;
+    leanPolicy?: LeanPolicyVersion;
   } = {}
 ): MainnetPolicyEntry {
   const now = opts.now ?? new Date();
@@ -1526,6 +2027,10 @@ export function assertMainnetEntryAllowed(
       }' on mainnet: unsupported status '${String(pol.status)}'.`
     );
   }
+
+  assertBountyScopeEligibleForMainnet(entry, opts.bountyScope ?? loadBountyScope(), {
+    leanPolicy: opts.leanPolicy ?? entry.declaredLeanPolicy ?? pol.lean_policy,
+  });
 
   const actualSha = sha256Hex(entry.statement);
   if (pol.statement_sha256 !== actualSha) {
@@ -2124,6 +2629,10 @@ export function loadCatalog(includeSolvable = false): CatalogEntry[] {
         embargoHours: frontierMeta?.embargoHours,
         disproofEmbargoHours,
         parentLinkVisibility: frontierMeta?.parentLinkVisibility,
+        aeneasCrates: headerMeta.aeneasCrates,
+        verityContracts: headerMeta.verityContracts,
+        scopeComponents: headerMeta.scopeComponents,
+        sourcePaths: headerMeta.sourcePaths,
       });
     }
   }
@@ -3963,6 +4472,15 @@ async function main(): Promise<void> {
     ? Number(escrowArg.replace("--escrow-lamports=", "").trim())
     : Number(ESCROW.toString());
 
+  const bountyScope = isMainnet ? loadBountyScope() : undefined;
+  if (isMainnet && bountyScope) {
+    for (const entry of catalog) {
+      assertBountyScopeEligibleForMainnet(entry, bountyScope, {
+        leanPolicy: resolveEntryLeanPolicy(entry),
+      });
+    }
+  }
+
   if (checkOnly && mathlibOnly) {
     for (const entry of catalog) {
       const policyEntry = mainnetPolicy.entries[entry.name];
@@ -3996,6 +4514,8 @@ async function main(): Promise<void> {
         requireSignedAttestation: !checkOnly || requireSigned,
         allowVerifiedFrontierBenchmark,
         escrowLamports: entryEscrow,
+        bountyScope,
+        leanPolicy: resolveEntryLeanPolicy(entry),
       });
       assertNotPreviouslySettled(entry, settledIndex, registry);
       if (!runnerOnly) {

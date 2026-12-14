@@ -310,7 +310,9 @@ describe("Lean 4 Workspace Scaffolder (buildLeanWorkspaceFiles & scaffoldLeanWor
       expect(readme).not.toContain("`nanoda`");
       expect(readme).toContain("`con-leche`");
       expect(readme).toContain("`con-ron`");
-      expect(readme).toContain("lean4export --export-unsafe Check -- swarm_verify_guard");
+      expect(readme).toContain(
+        "$(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst",
+      );
       expect(readme).toContain("zero untrusted code execution");
       expect(readme).toContain("tasks submit camp6:erdos --export proof.ndjson.zst");
 
@@ -1229,6 +1231,9 @@ describe("CLI tasks init, tasks check --compile, tasks submit --proof-file, and 
       });
       expect(code).toBe(0);
       expect(humanOut).toContain("Policy: v6 | Toolchain: leanprover/lean4:v4.35.0");
+      expect(humanOut).toContain(
+        "lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst",
+      );
       expect(humanOut).toContain("--export proof.ndjson.zst");
       const lakefile = readFileSync(join(dir, "lakefile.toml"), "utf8");
       expect(lakefile).toContain(DEFAULT_MATHLIB_REV_V6);
