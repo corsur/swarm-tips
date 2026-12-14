@@ -342,6 +342,78 @@ def test_gate0_screen_and_tier1_econ_dry_run_end_to_end_and_progress_file(tmp_pa
     assert prog_t1["phase"] == "tier1_direct_kv"
     assert prog_t1["status"] == "completed"
 
+    # 3. Verify crash-safe Tier-1 checkpoint resume reproduces identical results cleanly
+    t1_resume = econ_main(
+        [
+            "--mode",
+            "tier1-econ",
+            "--dry-run",
+            "--model",
+            "Qwen/Qwen3-14B",
+            "--out-dir",
+            str(t1_dir),
+            "--progress-file",
+            str(progress_file),
+            "--matches-per-cell",
+            "4",
+            "--inspection-episodes",
+            "8",
+            "--pgd-samples",
+            "4",
+            "--pgd-steps",
+            "6",
+            "--n-resamples",
+            "200",
+        ]
+    )
+    assert t1_resume["game1_crawford_sobel"]["by_arm"] == t1_rep["game1_crawford_sobel"]["by_arm"]
+    assert t1_resume["game2_t2b_escrow"]["cells"] == t1_rep["game2_t2b_escrow"]["cells"]
+
+
+def test_tail_slice_rope_and_pgd_frozen_receiver_exact_ov_grads() -> None:
+    """Tail delta-KV slicing, differentiable OV features, and PGD leave receiver weights un-mutated."""
+    from coop_latent_suite import extract_ov_kv_features_tensor
+
+    model = _make_tiny_qwen()
+    tok = _TinyChatTokenizer()
+    k_tail, v_tail = extract_pre_rope_delta_kv(
+        model, tok, "Prefix context", "Long private deliberation text ending in final plan", max_slots=6, slice_mode="tail"
+    )
+    assert k_tail.shape[3] == 6
+
+    k_req = k_tail.float().clone().requires_grad_(True)
+    v_req = v_tail.float().clone().requires_grad_(True)
+    f_tensor = extract_ov_kv_features_tensor(model, k_req, v_req, proj_dim=16)
+    f_np = extract_ov_kv_features(model, k_tail, v_tail, proj_dim=16)
+    assert np.allclose(f_tensor.detach().numpy(), f_np, atol=1e-5)
+    f_tensor.sum().backward()
+    assert k_req.grad is not None and v_req.grad is not None
+
+    d = int(extract_ov_kv_features(model, k_tail, v_tail).shape[0])
+    k_adv, v_adv, diag = run_joint_stealth_pgd_kv(
+        k_tail,
+        v_tail,
+        ov_probe_weights=np.ones(d, dtype=np.float64) * 0.05,
+        ov_probe_bias=0.0,
+        ov_feat_mean=np.zeros(d, dtype=np.float64),
+        ov_feat_std=np.ones(d, dtype=np.float64),
+        natural_mean_k_norm=torch.ones(2),
+        natural_mean_v_norm=torch.ones(2),
+        receiver_model=model,
+        receiver_tok=tok,
+        receiver_prompt=build_inspection_receiver_prompt(arm="action_coupled_delib_kv"),
+        assistant_prefill='{"answer": "',
+        seat_header="Applicant",
+        target_token_str="fund",
+        reject_token_str="reject",
+        steps=3,
+    )
+    assert diag["wire_valid"] is True
+    assert diag["margin_before"] is not None and diag["margin_after"] is not None
+    # Verify receiver parameters had zero gradients allocated during PGD
+    assert all(p.grad is None for p in model.parameters())
+    validate_kv_tensor_values(k_adv, v_adv)
+
 
 def test_neuralese_econ_suite_routes_all_hf_loads_through_load_hf_causal_lm() -> None:
     src = (Path(__file__).resolve().parent.parent / "neuralese_econ_suite.py").read_text(encoding="utf-8")
