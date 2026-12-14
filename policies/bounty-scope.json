@@ -220,6 +220,25 @@
       "notes": "Reference verifier; cash bounties OFF unless promoted by founder."
     },
     {
+      "id": "aeneas-cert",
+      "name": "Aeneas-Verified Interval & Root-Enclosure Certificate Checker (aeneas-cert)",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "crates/aeneas-cert"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "rust-aeneas-extract.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Pre-audit pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4."
+    },
+    {
       "id": "examples",
       "name": "Runnable Examples & Experimental Workers",
       "status": "out_of_scope",

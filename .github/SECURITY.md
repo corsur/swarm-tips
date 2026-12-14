@@ -39,6 +39,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | Cash bounties OFF until internal blind audit completes and founder explicitly promotes to in_scope. |
 | `swarm-comms-neuralese` | `crates/swarm-comms` | Experimental latent tensor wire protocol (<5 organic external peers). Cash bounties OFF until internal audit + organic usage + founder promotion. |
 | `vow-verifier-py` | `sdk/vow-verifier-py` | Reference verifier; cash bounties OFF unless promoted by founder. |
+| `aeneas-cert` | `crates/aeneas-cert` | Pre-audit pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4. |
 
 ### Out of Scope (No Cash Bounties)
 
