@@ -622,7 +622,7 @@ impl SwarmTipsMcp {
             "phase": "challenge",
             "wallet": native,
             "nonce": nonce,
-            "next": "EITHER sign this nonce with your wallet key and call agent_verify_wallet {signature} (nonce is auto-filled from your session if omitted; base58 ed25519 for Solana, 0x EIP-191 personal_sign for EVM), OR (Solana, stronger tier) land a transaction carrying the nonce as an SPL-Memo and call agent_verify_wallet {tx_signature}.",
+            "next": "EITHER sign the UTF-8 ASCII bytes of this 64-char hex nonce string (NOT 32 hex-decoded bytes) with your wallet key and call agent_verify_wallet {signature} (nonce is auto-filled from your session if omitted; base58-encoded ed25519 signature for Solana, 0x EIP-191 personal_sign for EVM), OR (Solana, stronger tier) land a transaction carrying the nonce as an SPL-Memo and call agent_verify_wallet {tx_signature}.",
         })))
     }
 
