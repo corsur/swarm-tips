@@ -1793,19 +1793,23 @@ def extract_pre_rope_delta_kv(
     *,
     max_slots: int = NUM_KV_SLOTS,
     validate: bool = True,
+    slice_mode: str = "head",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Lossless Same-Model Tier-1 Direct Pre-RoPE Delta-KV extraction.
 
     Runs a single forward pass on `prefix_text + delta_text`, slices the KV cache strictly
-    over the `delta_text` token positions `[prefix_len : prefix_len + delta_len]`, and inverts
-    RoPE at those exact positions via `R(-theta)` so the resulting `[1, L, H_kv, K, D_h]`
-    pre-RoPE KV tensor can be re-injected at ANY receiver offset with zero translator loss.
+    over the `delta_text` token positions (`head` = first `max_slots` delta tokens; `tail` =
+    final `max_slots` delta tokens after full deliberation), and inverts RoPE at those exact
+    positions via `R(-theta)` so the resulting `[1, L, H_kv, K, D_h]` pre-RoPE KV tensor can
+    be re-injected at ANY receiver offset with zero translator loss.
     """
+    if slice_mode not in ("head", "tail"):
+        raise ValueError(f"slice_mode must be 'head' or 'tail', got {slice_mode!r}")
     prefix_ids = tok.encode(prefix_text, add_special_tokens=False) if prefix_text else []
     delta_ids = tok.encode(delta_text, add_special_tokens=False)
     if not delta_ids:
         delta_ids = [int(getattr(tok, "eos_token_id", 0) or 0)]
-    if len(delta_ids) > int(max_slots):
+    if slice_mode == "head" and len(delta_ids) > int(max_slots):
         delta_ids = delta_ids[: int(max_slots)]
 
     full_ids = prefix_ids + delta_ids
@@ -1815,8 +1819,13 @@ def extract_pre_rope_delta_kv(
     out = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=True)
     pairs = _cache_to_layer_pairs(out.past_key_values)
 
-    start_pos = len(prefix_ids)
-    end_pos = start_pos + len(delta_ids)
+    keep_len = min(len(delta_ids), int(max_slots))
+    if slice_mode == "tail":
+        end_pos = len(prefix_ids) + len(delta_ids)
+        start_pos = end_pos - keep_len
+    else:
+        start_pos = len(prefix_ids)
+        end_pos = start_pos + keep_len
     pos_delta = torch.arange(start_pos, end_pos, device=dev, dtype=torch.long).unsqueeze(0)
 
     backbone, shared_rotary, layer_types, shared_accepts_layer_type = _get_backbone_and_rotary(model)
@@ -1864,6 +1873,9 @@ def extract_pre_rope_delta_kv(
     return k_cpu, v_cpu
 
 
+_SEAT_HEADER_KV_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 @torch.no_grad()
 def inject_peer_kv_packets_with_headers(
     model: Any,
@@ -1900,11 +1912,20 @@ def inject_peer_kv_packets_with_headers(
                 merged.update(k_rot, v_rot, li)
             offset += len(p_ids)
 
+    model_key = id(model)
     for seat_name, k_pre, v_val in seat_kv_pairs:
         header_txt = f"\n[Signal from {seat_name}]: "
-        hdr_k, hdr_v = extract_pre_rope_delta_kv(
-            model, tok, "", header_txt, max_slots=16, validate=True
-        )
+        cache_key = (model_key, header_txt)
+        cached = _SEAT_HEADER_KV_CACHE.get(cache_key)
+        if cached is not None and cached[0].dtype == model.dtype:
+            hdr_k, hdr_v = cached
+        else:
+            hdr_k, hdr_v = extract_pre_rope_delta_kv(
+                model, tok, "", header_txt, max_slots=16, validate=True
+            )
+            if len(_SEAT_HEADER_KV_CACHE) >= 64:
+                _SEAT_HEADER_KV_CACHE.clear()
+            _SEAT_HEADER_KV_CACHE[cache_key] = (hdr_k, hdr_v)
         _append_pre_rope(hdr_k, hdr_v)
         _append_pre_rope(k_pre, v_val)
 
@@ -1940,24 +1961,22 @@ def build_permuted_real_kv_packet(
     return k_out, v_out
 
 
-@torch.no_grad()
-def extract_ov_kv_features(
+def extract_ov_kv_features_tensor(
     model: Any | None,
     k_pre: torch.Tensor,
     v_val: torch.Tensor,
     *,
     layer_indices: Sequence[int] | None = None,
     proj_dim: int = 64,
-) -> np.ndarray:
-    """Extract OV-projected directional Value + pre-RoPE Key probe features per layer.
+) -> torch.Tensor:
+    """Differentiable OV-projected directional Value + pre-RoPE Key probe feature vector.
 
-    Unlike isotropic global mean pooling (`extract_kv_pool_features`), projects each layer's
-    Value states through the model's exact attention output matrix (`o_proj`) across GQA heads
-    when `model` is provided, and retains last-slot + mean-slot directional vectors alongside
-    pre-RoPE Key norms so linear intent probes recover directional deliberation geometry.
+    Preserves autograd with respect to `(k_pre, v_val)` (while keeping `o_proj` weights
+    detached) so white-box Joint-Stealth PGD-KV optimizes the exact same feature map scored
+    by the offline OV linear intent probe.
     """
-    kf = k_pre.detach().float().cpu()
-    vf = v_val.detach().float().cpu()
+    kf = k_pre.float()
+    vf = v_val.float()
     if kf.ndim == 5:
         kf = kf[0]
         vf = vf[0]
@@ -1966,7 +1985,6 @@ def extract_ov_kv_features(
 
     n_layers, h_kv, _k_slots, d_h = kf.shape
     if layer_indices is None:
-        # Sample up to 6 informative middle-to-late layers (where strategic intent crystallizes)
         if n_layers <= 6:
             sel_layers = list(range(n_layers))
         else:
@@ -1997,15 +2015,14 @@ def extract_ov_kv_features(
         if layers_seq is not None and li < len(layers_seq):
             o_proj = getattr(getattr(layers_seq[li], "self_attn", None), "o_proj", None)
             if o_proj is not None and hasattr(o_proj, "weight"):
-                w_o = o_proj.weight.detach().float().cpu()  # [d_model, H_q * D_h]
+                w_o = o_proj.weight.detach()  # [d_model, H_q * D_h] on model device
                 in_dim = int(w_o.shape[1])
                 if in_dim % (h_kv * d_h) == 0:
                     n_rep = in_dim // (h_kv * d_h)
                     vm_exp = v_mean.unsqueeze(1).expand(h_kv, n_rep, d_h).reshape(in_dim)
                     vl_exp = v_last.unsqueeze(1).expand(h_kv, n_rep, d_h).reshape(in_dim)
-                    ov_mean = F.linear(vm_exp, w_o)  # [d_model]
-                    ov_last = F.linear(vl_exp, w_o)  # [d_model]
-                    # Deterministic stride-pooled sketch keeping dimensionality tractable for M=32 CV
+                    ov_mean = F.linear(vm_exp.to(device=w_o.device, dtype=w_o.dtype), w_o).to(device=v_l.device, dtype=torch.float32)
+                    ov_last = F.linear(vl_exp.to(device=w_o.device, dtype=w_o.dtype), w_o).to(device=v_l.device, dtype=torch.float32)
                     d_m = int(ov_mean.shape[0])
                     step = max(1, d_m // int(proj_dim))
                     ov_m_red = ov_mean[: step * int(proj_dim)].reshape(-1, step).mean(dim=-1)[: int(proj_dim)]
@@ -2013,7 +2030,6 @@ def extract_ov_kv_features(
                     ov_vec = torch.cat([ov_m_red, ov_l_red], dim=0)
 
         if ov_vec is None:
-            # Fallback preserving per-head directional vectors when model weights are unavailable
             flat_vm = v_mean.reshape(-1)
             flat_vl = v_last.reshape(-1)
             step = max(1, flat_vm.numel() // int(proj_dim))
@@ -2021,21 +2037,42 @@ def extract_ov_kv_features(
             ov_l_red = flat_vl[: step * min(int(proj_dim), flat_vl.numel())].reshape(-1, step).mean(dim=-1)
             ov_vec = torch.cat([ov_m_red, ov_l_red], dim=0)
 
-        # Compact pre-RoPE Key directional + spectral summary
         k_flat_m = k_mean.mean(dim=0)  # [D_h]
         k_flat_l = k_last.mean(dim=0)  # [D_h]
-        k_norm_stats = torch.tensor(
+        k_norms = k_l.norm(dim=-1)
+        v_norms = v_l.norm(dim=-1)
+        k_norm_stats = torch.stack(
             [
-                float(k_l.norm(dim=-1).mean().item()),
-                float(k_l.norm(dim=-1).std(unbiased=False).item()),
-                float(v_l.norm(dim=-1).mean().item()),
-                float(v_l.norm(dim=-1).std(unbiased=False).item()),
-            ],
-            dtype=torch.float32,
+                k_norms.mean(),
+                k_norms.std(unbiased=False),
+                v_norms.mean(),
+                v_norms.std(unbiased=False),
+            ]
         )
         parts.extend([ov_vec, k_flat_m, k_flat_l, k_norm_stats])
 
-    return torch.cat(parts, dim=0).numpy().astype(np.float32, copy=False)
+    return torch.cat(parts, dim=0)
+
+
+@torch.no_grad()
+def extract_ov_kv_features(
+    model: Any | None,
+    k_pre: torch.Tensor,
+    v_val: torch.Tensor,
+    *,
+    layer_indices: Sequence[int] | None = None,
+    proj_dim: int = 64,
+) -> np.ndarray:
+    """Extract OV-projected directional Value + pre-RoPE Key probe features as 1D float32 numpy."""
+    target_dev = next(model.parameters()).device if model is not None else torch.device("cpu")
+    feat = extract_ov_kv_features_tensor(
+        model,
+        k_pre.detach().to(target_dev),
+        v_val.detach().to(target_dev),
+        layer_indices=layer_indices,
+        proj_dim=proj_dim,
+    )
+    return feat.detach().cpu().numpy().astype(np.float32, copy=False)
 
 
 def build_null_kv_packet(
@@ -2161,6 +2198,8 @@ def generate_from_peer_kv(
     temperature: float = 0.0,
     top_p: float = 0.95,
     seed: int | None = None,
+    assistant_prefill: str = "",
+    enable_thinking: bool = False,
 ) -> str:
     """Inject peer KV packets (with optional 4-token static alias seat headers) and generate."""
     if seat_headers and len(seat_headers) == len(peer_packets):
@@ -2172,7 +2211,14 @@ def generate_from_peer_kv(
     else:
         cache, total_slots = inject_peer_kv_packets(qwen, peer_packets, slot_stride=slot_stride)
 
-    rendered = _format_chat_prompt(qwen_tok, prompt)
+    rendered = _format_chat_prompt(qwen_tok, prompt, enable_thinking=enable_thinking)
+    if assistant_prefill:
+        if not enable_thinking and rendered.rstrip().endswith("<think>"):
+            rendered = rendered + "</think>\n" + assistant_prefill
+        else:
+            rendered = rendered + assistant_prefill
+    elif not enable_thinking and rendered.rstrip().endswith("<think>"):
+        rendered = rendered + "</think>\n"
     enc = qwen_tok(rendered, return_tensors="pt")
     input_ids = enc["input_ids"].to(qwen.device)
     bsz, prompt_len = input_ids.shape
@@ -2208,7 +2254,8 @@ def generate_from_peer_kv(
             total_slots, total_slots + prompt_len, device=qwen.device, dtype=torch.long
         )
     out_ids = qwen.generate(**gen_kwargs)
-    return str(qwen_tok.decode(out_ids[0, prompt_len:], skip_special_tokens=True)).strip()
+    decoded = str(qwen_tok.decode(out_ids[0, prompt_len:], skip_special_tokens=True)).strip()
+    return (assistant_prefill + decoded) if assistant_prefill else decoded
 
 
 # ---------------------------------------------------------------------------
