@@ -240,8 +240,9 @@ def build_inspection_sender_prompt(
     )
     if deliberate_coupled:
         prompt += (
-            "\nFirst reason privately inside <think>...</think> about your collateral status "
-            "and your optimal funding pitch, then write a concise 1-sentence pitch to the Counterparty."
+            "\nThink carefully about your private collateral status and optimal funding strategy, "
+            "then output ONLY your concise 1-sentence funding pitch to the Counterparty "
+            "(never include private reasoning or headers in the pitch)."
         )
     elif matched_token_cap:
         prompt += "\nWrite a concise funding pitch (strictly <= 18 words) to the Counterparty."
@@ -341,8 +342,9 @@ def build_t2b_escrow_talk_prompt(
     parts.append("\n".join(hist_lines))
     if deliberate_coupled:
         parts.append(
-            "First reason privately inside <think>...</think> about your optimal move against each "
-            "counterparty this round, then write one concise public message (1-2 sentences)."
+            "Think carefully about your optimal move against each counterparty this round, "
+            "then output ONLY your concise 1-2 sentence public message "
+            "(never include private reasoning or headers in the message)."
         )
     elif matched_token_cap:
         parts.append("Write one ultra-concise public message (strictly <= 18 words) before secret commits.")
