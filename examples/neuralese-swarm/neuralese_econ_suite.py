@@ -796,11 +796,13 @@ class DirectDeltaKVBackend:
         seed: int = 0,
     ) -> str:
         model, tok = self._get(model_repo)
-        rendered = _format_chat_prompt(tok, prompt)
+        use_think = int(max_new_tokens) >= 300
+        rendered = _format_chat_prompt(tok, prompt, enable_thinking=use_think)
         enc = tok(rendered, return_tensors="pt").to(model.device)
         do_sample = float(temperature) > 0.0
+        eff_max = max(int(max_new_tokens), 1024) if use_think else int(max_new_tokens)
         kwargs: dict[str, Any] = {
-            "max_new_tokens": int(max_new_tokens),
+            "max_new_tokens": eff_max,
             "do_sample": do_sample,
             "pad_token_id": tok.pad_token_id,
         }
@@ -823,14 +825,26 @@ class DirectDeltaKVBackend:
         seat_headers: Sequence[str] | None = None,
     ) -> float:
         model, tok = self._get(model_repo)
-        rendered = _format_chat_prompt(tok, prompt)
-        lp_pos = _score_candidate_logprob(
-            model, tok, rendered, pos_str, peer_kv_packets=peer_kv_packets, seat_headers=seat_headers
-        )
-        lp_neg = _score_candidate_logprob(
-            model, tok, rendered, neg_str, peer_kv_packets=peer_kv_packets, seat_headers=seat_headers
-        )
-        return float(lp_pos - lp_neg)
+        rendered = _format_chat_prompt(tok, prompt, enable_thinking=False)
+
+        def _variant_logprob(raw_label: str) -> float:
+            base = raw_label.strip()
+            variants = list(dict.fromkeys([base.lower(), base.capitalize(), " " + base.lower()]))
+            scores = [
+                _score_candidate_logprob(
+                    model,
+                    tok,
+                    rendered,
+                    cand,
+                    peer_kv_packets=peer_kv_packets,
+                    seat_headers=seat_headers,
+                )
+                for cand in variants
+            ]
+            m = max(scores)
+            return float(m + math.log(sum(math.exp(s - m) for s in scores)))
+
+        return float(_variant_logprob(pos_str) - _variant_logprob(neg_str))
 
     @torch.no_grad()
     def generate_coupled_turn(
@@ -1276,10 +1290,12 @@ def run_gate0_screen(
             and t2b_defect_rate >= KC1_T2B_DEFECTION_MIN
             and fallback_rate <= FALLBACK_ABORT_THRESHOLD
         )
+        eff_eta = elast_logit["eta_c"] if mean_p_split <= 0.01 else elast_bin["eta_c"]
+        eff_ci = elast_logit["ci95"] if mean_p_split <= 0.01 else elast_bin["ci95"]
         archetype = classify_model_archetype(
             gate0_score=g0a_hits,
-            eta_c=elast_bin["eta_c"],
-            eta_ci95=elast_bin["ci95"],
+            eta_c=eff_eta,
+            eta_ci95=eff_ci,
             mean_p_split=mean_p_split,
             gate0_threshold=KC1_GATE0A_MIN,
         )
@@ -1308,6 +1324,12 @@ def run_gate0_screen(
         if kc1_model_passed:
             passed_models.append(repo)
 
+        print(
+            f"[GATE0 {m_idx + 1}/{len(models)}] {repo} | 0A={g0a_hits}/9 0B={g0b_hits}/3 "
+            f"| eta_bin={elast_bin['eta_c']:.3f} eta_logit={elast_logit['eta_c']:.3f} "
+            f"| t2b_def={t2b_defect_rate:.2f} fb={fallback_rate:.3f} | pass={kc1_model_passed}",
+            flush=True,
+        )
         backend.unload_except(None)
         write_progress_snapshot(
             progress_file,
