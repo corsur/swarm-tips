@@ -116,6 +116,21 @@ impl RequestBuilder {
 
     pub async fn send(self) -> Result<reqwest::Response, TransportError> {
         let mut request = self.request.build()?;
+        // Google Frontend (Cloud Load Balancer) rejects body-less POST/PUT/PATCH
+        // requests without an explicit Content-Length: 0 header with HTTP 411.
+        if matches!(
+            *request.method(),
+            reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
+        ) && request.body().is_none()
+            && !request
+                .headers()
+                .contains_key(reqwest::header::CONTENT_LENGTH)
+        {
+            request.headers_mut().insert(
+                reqwest::header::CONTENT_LENGTH,
+                reqwest::header::HeaderValue::from_static("0"),
+            );
+        }
         let timeout = request.timeout().copied().unwrap_or(self.client.timeout);
         // Preserve the bound even if the caller's HTTP client was constructed
         // without a timeout; embedded and HTTP requests share this policy.
