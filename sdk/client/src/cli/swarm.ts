@@ -923,7 +923,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           writeOutput(stdout, true, result);
         } else {
           const exportCmd =
-            result.lean_policy === 7
+            result.lean_policy === 6 || result.lean_policy === 7
               ? "lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst"
               : "lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst";
           const nextHint =

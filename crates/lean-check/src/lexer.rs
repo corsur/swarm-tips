@@ -664,6 +664,204 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
         has_interpolated_string,
     }
 }
+
+fn push_masked_preserving_bytes(out: &mut String, ch: char) {
+    if ch == '\n' {
+        out.push('\n');
+    } else {
+        for _ in 0..ch.len_utf8() {
+            out.push(' ');
+        }
+    }
+}
+
+fn scan_block_comment_preserving_offsets(source: &str, out: &mut String, i: &mut usize) -> bool {
+    let bytes = source.as_bytes();
+    let start = *i;
+    let mut depth = 1usize;
+    out.push_str("  ");
+    *i += 2;
+    while *i < bytes.len() && depth > 0 {
+        if *i + 1 < bytes.len() && bytes[*i] == b'/' && bytes[*i + 1] == b'-' {
+            depth = depth.saturating_add(1);
+            out.push_str("  ");
+            *i += 2;
+        } else if *i + 1 < bytes.len() && bytes[*i] == b'-' && bytes[*i + 1] == b'/' {
+            depth -= 1;
+            out.push_str("  ");
+            *i += 2;
+        } else {
+            let Some(ch) = source[*i..].chars().next() else {
+                break;
+            };
+            push_masked_preserving_bytes(out, ch);
+            *i += ch.len_utf8();
+        }
+    }
+    if depth > 0 {
+        out.truncate(start);
+        out.push_str(&source[start..]);
+        *i = bytes.len();
+        return false;
+    }
+    true
+}
+
+fn scan_string_preserving_offsets(source: &str, out: &mut String, i: &mut usize) {
+    let bytes = source.as_bytes();
+    out.push('"');
+    *i += 1;
+    while *i < bytes.len() {
+        let Some(ch) = source[*i..].chars().next() else {
+            break;
+        };
+        if ch == '\\' && *i + 1 < bytes.len() {
+            out.push(' ');
+            *i += 1;
+            if let Some(next_ch) = source[*i..].chars().next() {
+                push_masked_preserving_bytes(out, next_ch);
+                *i += next_ch.len_utf8();
+            }
+            continue;
+        }
+        if ch == '"' {
+            out.push('"');
+            *i += 1;
+            return;
+        }
+        push_masked_preserving_bytes(out, ch);
+        *i += ch.len_utf8();
+    }
+}
+
+fn scan_raw_string_preserving_offsets(
+    source: &str,
+    hashes: usize,
+    out: &mut String,
+    i: &mut usize,
+) {
+    let bytes = source.as_bytes();
+    let opener_len = 1usize.saturating_add(hashes).saturating_add(1);
+    out.push_str(&source[*i..*i + opener_len]);
+    *i += opener_len;
+    while *i < bytes.len() {
+        let Some(ch) = source[*i..].chars().next() else {
+            break;
+        };
+        if ch == '"'
+            && *i + 1 + hashes <= bytes.len()
+            && bytes[*i + 1..*i + 1 + hashes].iter().all(|&b| b == b'#')
+        {
+            out.push_str(&source[*i..*i + 1 + hashes]);
+            *i += 1 + hashes;
+            return;
+        }
+        push_masked_preserving_bytes(out, ch);
+        *i += ch.len_utf8();
+    }
+}
+
+fn copy_guillemet_preserving_offsets(source: &str, out: &mut String, i: &mut usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut ended_with_bang = false;
+    let mut prev_ch = '«';
+    out.push('«');
+    *i += '«'.len_utf8();
+    while *i < bytes.len() {
+        let Some(gc) = source[*i..].chars().next() else {
+            break;
+        };
+        out.push(gc);
+        *i += gc.len_utf8();
+        if gc == '»' {
+            ended_with_bang = prev_ch == '!';
+            break;
+        }
+        if gc == '\n' {
+            break;
+        }
+        prev_ch = gc;
+    }
+    ended_with_bang
+}
+
+/// Mask Lean comments (`--` and nested `/- ... -/`), string literals (`"..."`,
+/// `r#"..."#`), and char literal interiors with ASCII spaces while keeping
+/// exact 1:1 UTF-8 byte offsets and preserving `«guillemet»` identifiers.
+pub(crate) fn mask_comments_and_strings_preserving_offsets(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut prev_src_char: Option<char> = None;
+    let mut prev_is_ident = false;
+    let mut prev_was_ident_bang = false;
+    let mut has_interpolated_string = false;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            if !scan_block_comment_preserving_offsets(source, &mut out, &mut i) {
+                break;
+            }
+            (prev_src_char, prev_is_ident, prev_was_ident_bang) = (Some(' '), false, false);
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            (prev_src_char, prev_is_ident, prev_was_ident_bang) = (Some(' '), false, false);
+            continue;
+        }
+        if !prev_src_char.is_some_and(is_ident_continue_char) {
+            if let Some(hashes) = match_raw_string_opener(&source[i..]) {
+                scan_raw_string_preserving_offsets(source, hashes, &mut out, &mut i);
+                (prev_src_char, prev_is_ident, prev_was_ident_bang) = (Some('#'), false, false);
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if let Some(lit_len) = match_char_literal_len(&source[i..]) {
+                    out.push('\'');
+                    for _ in 0..lit_len.saturating_sub(2) {
+                        out.push(' ');
+                    }
+                    out.push('\'');
+                    i += lit_len;
+                    (prev_src_char, prev_is_ident, prev_was_ident_bang) =
+                        (Some('\''), false, false);
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = source[i..].chars().next() else {
+            break;
+        };
+        if ch == '"' {
+            if prev_was_ident_bang {
+                has_interpolated_string = true;
+            }
+            if !has_interpolated_string {
+                scan_string_preserving_offsets(source, &mut out, &mut i);
+            } else {
+                out.push('"');
+                i += 1;
+            }
+            (prev_src_char, prev_is_ident, prev_was_ident_bang) = (Some('"'), false, false);
+            continue;
+        }
+        if ch == '«' {
+            prev_was_ident_bang = copy_guillemet_preserving_offsets(source, &mut out, &mut i);
+            (prev_src_char, prev_is_ident) = (Some('_'), true);
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+        prev_src_char = Some(ch);
+        prev_was_ident_bang = prev_is_ident && ch == '!';
+        prev_is_ident = is_ident_continue_char(ch) || (prev_is_ident && ch == '!');
+    }
+    out
+}
 /// Dedicated lexer-safe comment-only stripper for verified deliverables and
 /// `SwarmProofs` archival.
 ///

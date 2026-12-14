@@ -32,6 +32,7 @@ mod kernel;
 mod lexer;
 pub mod policy;
 mod precheck;
+pub mod spec_wall;
 mod types;
 
 #[cfg(test)]
@@ -60,6 +61,12 @@ pub use precheck::{
     extract_statement_preamble, first_declaration_name, has_entry_declaration,
     policy_mode_and_imports, precheck, precheck_two_stage, resolve_guard_target,
     validate_and_compose_target_statement, validate_lake_project_lean_file, GuardTarget,
+};
+pub use spec_wall::{
+    audit_spec_wall, generate_spec_mutations, validate_comparator_json, ComparatorAudit, Severity,
+    SpecFinding, SpecMutant, SpecWallError, SpecWallReport, MAX_COMPARATOR_ENTRIES,
+    MAX_COMPARATOR_JSON_BYTES, MAX_SPEC_MUTANTS, MAX_SPEC_SOURCE_BYTES,
+    STANDARD_PERMITTED_AXIOMS,
 };
 pub use types::{
     check_proof_limits, compute_proof_metrics, parse_proof_limits, statement_allows_disproof,
