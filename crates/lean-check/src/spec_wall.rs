@@ -197,12 +197,28 @@ fn validate_comparator_ident_list(field: &str, items: &[String]) -> Result<(), S
     Ok(())
 }
 
-fn check_comparator_auxiliary_fields(val: &serde_json::Value) -> Result<(), SpecWallError> {
-    let Some(obj) = val.as_object() else {
-        return Err(SpecWallError::InvalidJson(
-            "expected top-level JSON object".to_string(),
-        ));
-    };
+fn check_comparator_critical_aux_fields(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), SpecWallError> {
+    if let Some(arr) = obj
+        .get("definition_names")
+        .and_then(serde_json::Value::as_array)
+    {
+        if !arr.is_empty()
+            && arr
+                .iter()
+                .take(MAX_COMPARATOR_ENTRIES.saturating_add(1))
+                .all(serde_json::Value::is_string)
+        {
+            let names = arr
+                .iter()
+                .take(MAX_COMPARATOR_ENTRIES)
+                .filter_map(serde_json::Value::as_str)
+                .map(String::from)
+                .collect();
+            return Err(SpecWallError::NonEmptyDefinitionNames { names });
+        }
+    }
     if let Some(def_val) = obj.get("definitionNames") {
         if let Some(arr) = def_val.as_array() {
             if !arr.is_empty() {
@@ -229,17 +245,6 @@ fn check_comparator_auxiliary_fields(val: &serde_json::Value) -> Result<(), Spec
             });
         }
     }
-    for key in ["enable_nanoda", "enableNanoda"] {
-        if obj
-            .get(key)
-            .is_some_and(|v| v != &serde_json::Value::Bool(true))
-        {
-            return Err(SpecWallError::InvalidEntry {
-                field: key.to_string(),
-                detail: "independent nanoda kernel check must not be disabled".to_string(),
-            });
-        }
-    }
     for key in ["allow_sorry", "enable_sorry", "sorry"] {
         if obj
             .get(key)
@@ -248,6 +253,23 @@ fn check_comparator_auxiliary_fields(val: &serde_json::Value) -> Result<(), Spec
             return Err(SpecWallError::InvalidEntry {
                 field: key.to_string(),
                 detail: "sorry escape hatch must not be enabled".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_comparator_nanoda_fields(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), SpecWallError> {
+    for key in ["enable_nanoda", "enableNanoda"] {
+        if obj
+            .get(key)
+            .is_some_and(|v| v != &serde_json::Value::Bool(true))
+        {
+            return Err(SpecWallError::InvalidEntry {
+                field: key.to_string(),
+                detail: "independent nanoda kernel check must not be disabled".to_string(),
             });
         }
     }
@@ -275,7 +297,8 @@ fn validate_permitted_axioms(axioms: &[String]) -> Result<(), SpecWallError> {
 /// strictly empty `definition_names` (preventing vacuous-definition swaps),
 /// fail-closed presence of `permitted_axioms` as a strict subset of
 /// `["propext", "Classical.choice", "Quot.sound"]`, and blocks `enable_nanoda: false`
-/// and sorry/camelCase bypass fields.
+/// and sorry/camelCase bypass fields. Critical soundness checks always run before
+/// `enable_nanoda` so critical violations are never masked.
 pub fn validate_comparator_json(raw: &str) -> Result<ComparatorAudit, SpecWallError> {
     if raw.len() > MAX_COMPARATOR_JSON_BYTES {
         return Err(SpecWallError::InputTooLarge {
@@ -288,7 +311,13 @@ pub fn validate_comparator_json(raw: &str) -> Result<ComparatorAudit, SpecWallEr
     }
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| SpecWallError::InvalidJson(e.to_string()))?;
-    check_comparator_auxiliary_fields(&val)?;
+    let Some(obj) = val.as_object() else {
+        return Err(SpecWallError::InvalidJson(
+            "expected top-level JSON object".to_string(),
+        ));
+    };
+    let nanoda_check = check_comparator_nanoda_fields(obj);
+    check_comparator_critical_aux_fields(obj)?;
     let cfg: RawComparatorConfig =
         serde_json::from_value(val).map_err(|e| SpecWallError::InvalidJson(e.to_string()))?;
 
@@ -310,6 +339,7 @@ pub fn validate_comparator_json(raw: &str) -> Result<ComparatorAudit, SpecWallEr
         });
     };
     validate_permitted_axioms(axioms)?;
+    nanoda_check?;
 
     Ok(ComparatorAudit {
         theorem_names: cfg.theorem_names,
@@ -318,6 +348,321 @@ pub fn validate_comparator_json(raw: &str) -> Result<ComparatorAudit, SpecWallEr
         challenge_module: cfg.challenge_module,
         solution_module: cfg.solution_module,
     })
+}
+
+fn push_comparator_finding(findings: &mut Vec<SpecFinding>, code: &str, message: String) {
+    push_finding(
+        findings,
+        SpecFinding {
+            severity: Severity::Error,
+            code: code.to_string(),
+            message,
+            line: None,
+        },
+    );
+}
+
+fn check_json_string_array<'a>(
+    val: &'a serde_json::Value,
+    field: &str,
+    findings: &mut Vec<SpecFinding>,
+) -> Option<&'a [serde_json::Value]> {
+    let Some(arr) = val.as_array() else {
+        push_comparator_finding(
+            findings,
+            "comparator_invalid_json",
+            format!("comparator.json `{field}` must be a JSON array"),
+        );
+        return None;
+    };
+    if arr
+        .iter()
+        .take(MAX_COMPARATOR_ENTRIES.saturating_add(1))
+        .any(|v| !v.is_string())
+    {
+        push_comparator_finding(
+            findings,
+            "comparator_invalid_json",
+            format!("comparator.json `{field}` entries must be strings"),
+        );
+        return None;
+    }
+    Some(arr.as_slice())
+}
+
+fn audit_comparator_definition_names_findings(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    findings: &mut Vec<SpecFinding>,
+) {
+    if let Some(def_val) = obj.get("definition_names") {
+        if let Some(arr) = check_json_string_array(def_val, "definition_names", findings) {
+            if !arr.is_empty() {
+                let names: Vec<String> = arr
+                    .iter()
+                    .take(MAX_COMPARATOR_ENTRIES)
+                    .filter_map(serde_json::Value::as_str)
+                    .map(String::from)
+                    .collect();
+                push_comparator_finding(
+                    findings,
+                    "comparator_non_empty_definition_names",
+                    SpecWallError::NonEmptyDefinitionNames { names }.to_string(),
+                );
+            }
+        }
+    }
+    if let Some(def_val) = obj.get("definitionNames") {
+        if let Some(arr) = def_val.as_array() {
+            if !arr.is_empty() {
+                let names: Vec<String> = arr
+                    .iter()
+                    .take(MAX_COMPARATOR_ENTRIES)
+                    .filter_map(serde_json::Value::as_str)
+                    .map(String::from)
+                    .collect();
+                push_comparator_finding(
+                    findings,
+                    "comparator_non_empty_definition_names",
+                    SpecWallError::NonEmptyDefinitionNames { names }.to_string(),
+                );
+            }
+        }
+        push_comparator_finding(
+            findings,
+            "comparator_camelcase_bypass",
+            "camelCase `definitionNames` is disallowed; use canonical `definition_names`"
+                .to_string(),
+        );
+    }
+}
+
+fn audit_comparator_aux_findings(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    findings: &mut Vec<SpecFinding>,
+) {
+    audit_comparator_definition_names_findings(obj, findings);
+    for key in ["permittedAxioms", "theoremNames", "allowSorry", "enableSorry"] {
+        if obj.contains_key(key) {
+            push_comparator_finding(
+                findings,
+                "comparator_camelcase_bypass",
+                format!("camelCase bypass key `{key}` is disallowed in comparator.json"),
+            );
+        }
+    }
+    for key in ["allow_sorry", "enable_sorry", "sorry"] {
+        if obj
+            .get(key)
+            .is_some_and(|v| v != &serde_json::Value::Bool(false))
+        {
+            push_comparator_finding(
+                findings,
+                "comparator_sorry_enabled",
+                format!("comparator.json `{key}` sorry escape hatch must not be enabled"),
+            );
+        }
+    }
+    for key in ["challenge_module", "solution_module"] {
+        if obj
+            .get(key)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            push_comparator_finding(
+                findings,
+                "comparator_invalid_json",
+                format!("comparator.json `{key}` must be a string or null"),
+            );
+        }
+    }
+}
+
+fn audit_comparator_theorem_names_finding(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    findings: &mut Vec<SpecFinding>,
+) {
+    let Some(thm_val) = obj.get("theorem_names") else {
+        push_comparator_finding(
+            findings,
+            "comparator_invalid_json",
+            "comparator.json missing required field `theorem_names`".to_string(),
+        );
+        return;
+    };
+    let Some(arr) = check_json_string_array(thm_val, "theorem_names", findings) else {
+        return;
+    };
+    if arr.is_empty() {
+        push_comparator_finding(
+            findings,
+            "comparator_empty_theorem_names",
+            SpecWallError::EmptyTheoremNames.to_string(),
+        );
+        return;
+    }
+    let names: Vec<String> = arr
+        .iter()
+        .take(MAX_COMPARATOR_ENTRIES.saturating_add(1))
+        .filter_map(serde_json::Value::as_str)
+        .map(String::from)
+        .collect();
+    if let Err(err) = validate_comparator_ident_list("theorem_names", &names) {
+        let code = match err {
+            SpecWallError::TooManyEntries { .. } => "comparator_too_many_entries",
+            _ => "comparator_invalid_entry",
+        };
+        push_comparator_finding(findings, code, err.to_string());
+    }
+}
+
+fn audit_single_comparator_axiom(ax: &str, findings: &mut Vec<SpecFinding>) {
+    if ax.is_empty()
+        || ax.len() > MAX_COMPARATOR_IDENT_BYTES
+        || ax.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        push_comparator_finding(
+            findings,
+            "comparator_invalid_entry",
+            SpecWallError::InvalidEntry {
+                field: "permitted_axioms".to_string(),
+                detail: format!("malformed identifier `{ax}`"),
+            }
+            .to_string(),
+        );
+    } else if ALWAYS_FORBIDDEN_AXIOMS.contains(&ax)
+        || matches!(ax, "ofReduceBool" | "trustCompiler")
+    {
+        push_comparator_finding(
+            findings,
+            "comparator_forbidden_axiom",
+            SpecWallError::ForbiddenAxiom {
+                axiom: ax.to_string(),
+            }
+            .to_string(),
+        );
+    } else if !STANDARD_PERMITTED_AXIOMS.contains(&ax) {
+        push_comparator_finding(
+            findings,
+            "comparator_unpermitted_axiom",
+            SpecWallError::UnpermittedAxiom {
+                axiom: ax.to_string(),
+            }
+            .to_string(),
+        );
+    }
+}
+
+fn audit_comparator_permitted_axioms_findings(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    findings: &mut Vec<SpecFinding>,
+) {
+    let Some(ax_val) = obj.get("permitted_axioms").filter(|v| !v.is_null()) else {
+        push_comparator_finding(
+            findings,
+            "comparator_missing_permitted_axioms",
+            "comparator.json `permitted_axioms` must be explicitly present as an array subset of [propext, Classical.choice, Quot.sound]".to_string(),
+        );
+        return;
+    };
+    let Some(arr) = check_json_string_array(ax_val, "permitted_axioms", findings) else {
+        return;
+    };
+    if arr.len() > MAX_COMPARATOR_ENTRIES {
+        push_comparator_finding(
+            findings,
+            "comparator_too_many_entries",
+            SpecWallError::TooManyEntries {
+                field: "permitted_axioms".to_string(),
+                count: arr.len(),
+                max: MAX_COMPARATOR_ENTRIES,
+            }
+            .to_string(),
+        );
+    }
+    for ax in arr
+        .iter()
+        .take(MAX_COMPARATOR_ENTRIES)
+        .filter_map(serde_json::Value::as_str)
+    {
+        audit_single_comparator_axiom(ax, findings);
+    }
+}
+
+fn parse_comparator_json_object(
+    raw: &str,
+    findings: &mut Vec<SpecFinding>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if raw.len() > MAX_COMPARATOR_JSON_BYTES {
+        push_comparator_finding(
+            findings,
+            "comparator_input_too_large",
+            SpecWallError::InputTooLarge {
+                bytes: raw.len(),
+                max_bytes: MAX_COMPARATOR_JSON_BYTES,
+            }
+            .to_string(),
+        );
+        return None;
+    }
+    if raw.trim().is_empty() {
+        push_comparator_finding(
+            findings,
+            "comparator_invalid_json",
+            SpecWallError::InvalidJson("input is empty".to_string()).to_string(),
+        );
+        return None;
+    }
+    let val: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            push_comparator_finding(
+                findings,
+                "comparator_invalid_json",
+                SpecWallError::InvalidJson(err.to_string()).to_string(),
+            );
+            return None;
+        }
+    };
+    match val {
+        serde_json::Value::Object(obj) => Some(obj),
+        _ => {
+            push_comparator_finding(
+                findings,
+                "comparator_invalid_json",
+                SpecWallError::InvalidJson("expected top-level JSON object".to_string())
+                    .to_string(),
+            );
+            None
+        }
+    }
+}
+
+/// Audit a `comparator.json` payload and return ALL [`SpecFinding`] violations
+/// without masking critical soundness errors behind `enable_nanoda: false`.
+pub fn audit_comparator_json_findings(raw: &str) -> Vec<SpecFinding> {
+    let mut findings = Vec::new();
+    let Some(obj) = parse_comparator_json_object(raw, &mut findings) else {
+        return findings;
+    };
+
+    audit_comparator_aux_findings(&obj, &mut findings);
+    audit_comparator_theorem_names_finding(&obj, &mut findings);
+    audit_comparator_permitted_axioms_findings(&obj, &mut findings);
+
+    for key in ["enable_nanoda", "enableNanoda"] {
+        if obj
+            .get(key)
+            .is_some_and(|v| v != &serde_json::Value::Bool(true))
+        {
+            push_comparator_finding(
+                &mut findings,
+                "comparator_nanoda_disabled",
+                format!(
+                    "comparator.json `{key}`: independent nanoda kernel check must not be disabled"
+                ),
+            );
+        }
+    }
+    findings
 }
 
 #[derive(Debug, Clone)]
@@ -633,56 +978,62 @@ fn push_finding(findings: &mut Vec<SpecFinding>, finding: SpecFinding) {
     }
 }
 
+const FORBIDDEN_CATEGORY_GROUPS: &[(&str, &[&str], &str)] = &[
+    (
+        "unsound_sorry",
+        &["sorry", "sorryAx", "admit"],
+        "uses `sorry` / `admit` placeholder",
+    ),
+    (
+        "unsound_axiom",
+        &["axiom"],
+        "declares an unconstrained `axiom`",
+    ),
+    (
+        "unsound_native_decide",
+        &["native_decide"],
+        "relies on unverified compiler reduction (`native_decide`)",
+    ),
+    (
+        "unsound_csimp",
+        &["@[csimp", "csimp"],
+        "uses `@[csimp]` runtime/lemma rewrite hook",
+    ),
+    (
+        "unsound_implemented_by",
+        &["@[implemented_by", "implemented_by"],
+        "uses `@[implemented_by]` external code replacement",
+    ),
+    (
+        "unsound_compiler_or_ffi",
+        &[
+            "@[extern",
+            "extern",
+            "ofReduceBool",
+            "trustCompiler",
+            "Lean.ofReduceBool",
+            "Lean.trustCompiler",
+            "unsafe",
+            "unsafeBaseIO",
+            "unsafeIO",
+            "unsafeEIO",
+        ],
+        "uses unsafe FFI or compiler-trust primitive",
+    ),
+    (
+        "forbidden_opaque_or_partial",
+        &["opaque", "partial"],
+        "uses non-kernel `opaque` or `partial` declaration (kernel-checked `partial_fixpoint` is permitted)",
+    ),
+    (
+        "metaprogramming_escape",
+        &["run_cmd", "Lean.modifyEnv"],
+        "invokes Lean metaprogramming / environment-mutation escape hatch",
+    ),
+];
+
 fn audit_forbidden_categories(src: &str, findings: &mut Vec<SpecFinding>, scope: &str) {
-    const GROUPS: &[(&str, &[&str], &str)] = &[
-        (
-            "unsound_sorry",
-            &["sorry", "sorryAx", "admit"],
-            "uses `sorry` / `admit` placeholder",
-        ),
-        (
-            "unsound_axiom",
-            &["axiom"],
-            "declares an unconstrained `axiom`",
-        ),
-        (
-            "unsound_native_decide",
-            &["native_decide"],
-            "relies on unverified compiler reduction (`native_decide`)",
-        ),
-        (
-            "unsound_csimp",
-            &["@[csimp", "csimp"],
-            "uses `@[csimp]` runtime/lemma rewrite hook",
-        ),
-        (
-            "unsound_implemented_by",
-            &["@[implemented_by", "implemented_by"],
-            "uses `@[implemented_by]` external code replacement",
-        ),
-        (
-            "unsound_compiler_or_ffi",
-            &[
-                "@[extern",
-                "extern",
-                "ofReduceBool",
-                "trustCompiler",
-                "Lean.ofReduceBool",
-                "Lean.trustCompiler",
-                "unsafe",
-                "unsafeBaseIO",
-                "unsafeIO",
-                "unsafeEIO",
-            ],
-            "uses unsafe FFI or compiler-trust primitive",
-        ),
-        (
-            "forbidden_opaque_or_partial",
-            &["opaque", "partial"],
-            "uses non-kernel `opaque` or `partial` declaration (kernel-checked `partial_fixpoint` is permitted)",
-        ),
-    ];
-    for &(code, tokens, desc) in GROUPS {
+    for &(code, tokens, desc) in FORBIDDEN_CATEGORY_GROUPS {
         if let Some((tok, line_no)) = forbidden_token_with_line(src, tokens) {
             push_finding(
                 findings,
@@ -740,6 +1091,9 @@ fn is_integrability_guard_token(tok: &str) -> bool {
         "Integrable",
         "IntegrableOn",
         "IntegrableAtFilter",
+        "UniformIntegrable",
+        "MeasureTheory.UniformIntegrable",
+        "IntervalIntegrable",
         "HasFiniteIntegral",
     ];
     GUARD_NAMES.iter().any(|g| token_tail_matches(tok, g))
@@ -749,50 +1103,73 @@ fn is_decl_boundary_keyword(tok: &str) -> bool {
     is_decl_keyword(tok) || tok == "axiom"
 }
 
-fn audit_bochner_segment(cleaned: &str, segment: &[LexToken<'_>], findings: &mut Vec<SpecFinding>) {
-    let mut integral_count = 0usize;
-    let mut first_integral_line: Option<usize> = None;
-    let mut guard_count = 0usize;
-
-    for tok in segment {
-        if is_bochner_integral_token(cleaned, tok) {
-            integral_count = integral_count.saturating_add(1);
-            if first_integral_line.is_none() {
-                first_integral_line = Some(tok.line);
+fn slice_before_tactic_proof_body<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexToken<'a>] {
+    let Some(head) = segment.first().map(|t| t.text) else {
+        return segment;
+    };
+    if !matches!(
+        head,
+        "theorem" | "lemma" | "example" | "def" | "abbrev" | "instance"
+    ) {
+        return segment;
+    }
+    let mut depth = 0usize;
+    let mut local_assign_pending = 0usize;
+    for (idx, tok) in segment.iter().enumerate() {
+        match tok.text {
+            "(" | "{" | "[" => depth = depth.saturating_add(1),
+            ")" | "}" | "]" => depth = depth.saturating_sub(1),
+            "let" | "letI" | "have" | "haveI" | "suffices" if depth == 0 => {
+                local_assign_pending = local_assign_pending.saturating_add(1);
             }
+            "where" if depth == 0 => return segment,
+            ":=" if depth == 0 => {
+                if local_assign_pending > 0 {
+                    local_assign_pending = local_assign_pending.saturating_sub(1);
+                    continue;
+                }
+                if segment
+                    .get(idx.saturating_add(1))
+                    .is_some_and(|next| next.text == "by")
+                {
+                    return &segment[..idx];
+                }
+                return segment;
+            }
+            _ => {}
+        }
+    }
+    segment
+}
+
+fn audit_bochner_segment(cleaned: &str, segment: &[LexToken<'_>], findings: &mut Vec<SpecFinding>) {
+    let scan_slice = slice_before_tactic_proof_body(segment);
+    let mut first_integral_line: Option<usize> = None;
+    let mut has_guard = false;
+
+    for tok in scan_slice {
+        if first_integral_line.is_none() && is_bochner_integral_token(cleaned, tok) {
+            first_integral_line = Some(tok.line);
         }
         if is_integrability_guard_token(tok.text) {
-            guard_count = guard_count.saturating_add(1);
+            has_guard = true;
         }
     }
 
-    if integral_count == 0 {
-        return;
-    }
-    if guard_count == 0 {
-        push_finding(
-            findings,
-            SpecFinding {
-                severity: Severity::Error,
-                code: "bochner_integral_without_guard".to_string(),
-                message:
-                    "Bochner integral `∫` without declaration-local `MemLp` / `Integrable` / `HasFiniteIntegral` guard risks junk-zero vacuity"
-                        .to_string(),
-                line: first_integral_line,
-            },
-        );
-    } else if integral_count > guard_count {
-        push_finding(
-            findings,
-            SpecFinding {
-                severity: Severity::Warning,
-                code: "bochner_integral_guard_count_mismatch".to_string(),
-                message: format!(
-                    "declaration contains {integral_count} Bochner integral(s) with only {guard_count} integrability guard(s); verify every integrand is guarded"
-                ),
-                line: first_integral_line,
-            },
-        );
+    if let Some(line) = first_integral_line {
+        if !has_guard {
+            push_finding(
+                findings,
+                SpecFinding {
+                    severity: Severity::Error,
+                    code: "bochner_integral_without_guard".to_string(),
+                    message:
+                        "Bochner integral `∫` without declaration-local `MemLp` / `Integrable` / `IntervalIntegrable` / `UniformIntegrable` / `HasFiniteIntegral` guard risks junk-zero vacuity"
+                            .to_string(),
+                    line: Some(line),
+                },
+            );
+        }
     }
 }
 
@@ -2672,16 +3049,18 @@ def statementProp (u : ℝ → ℝ) (h : HasFiniteIntegral u volume) : Prop := �
         let rep_lin = audit_spec_wall(lintegral, None);
         assert!(rep_lin.passed && rep_lin.findings.is_empty(), "{:?}", rep_lin.findings);
 
-        // Count-aware warning: 2 integrals with only 1 guard emits warning (while 2 guards emits 0)
+        // Calibrated behavior: declaration with integrability guard and multiple `∫` passes cleanly
+        // without the removed 100%-FP `bochner_integral_guard_count_mismatch` warning.
         let two_int_one_guard = r#"
 def statementProp (u v : ℝ → ℝ) (hu : Integrable u volume) : Prop :=
   (∫ x, u x) + (∫ x, v x) ≤ 1
 "#;
-        let rep_warn = audit_spec_wall(two_int_one_guard, None);
-        assert!(rep_warn.passed);
-        assert!(rep_warn.findings.iter().any(|f| {
-            f.severity == Severity::Warning && f.code == "bochner_integral_guard_count_mismatch"
-        }));
+        let rep_one_guard = audit_spec_wall(two_int_one_guard, None);
+        assert!(
+            rep_one_guard.passed && rep_one_guard.findings.is_empty(),
+            "calibrated Bochner check should not emit guard-count-mismatch warning, got {:?}",
+            rep_one_guard.findings
+        );
 
         let two_int_two_guards = r#"
 def statementProp (u v : ℝ → ℝ) (hu : Integrable u volume) (hv : Integrable v volume) : Prop :=
@@ -2854,6 +3233,233 @@ def statementProp : Prop := ∀ n : U64, protocol_math.loop_step n = ok n
         assert!(
             rep_ok.passed && rep_ok.findings.is_empty(),
             "Policy v7 partial_fixpoint must pass cleanly, got {:?}",
+            rep_ok.findings
+        );
+    }
+
+    #[test]
+    fn calibration_comparator_never_masks_critical_errors_behind_nanoda_off() {
+        // ElementaryPositivity.json pattern: BOTH `enable_nanoda: false` AND non-empty `definition_names`
+        let elementary_positivity = r#"{
+            "challenge_module": "Challenge",
+            "solution_module": "Solution",
+            "theorem_names": ["OAI.elementary_positivity"],
+            "definition_names": ["OAI.witness"],
+            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "enable_nanoda": false
+        }"#;
+        assert_eq!(
+            validate_comparator_json(elementary_positivity),
+            Err(SpecWallError::NonEmptyDefinitionNames {
+                names: vec!["OAI.witness".to_string()],
+            }),
+            "NonEmptyDefinitionNames must NOT be masked behind enable_nanoda: false"
+        );
+
+        let all_findings = audit_comparator_json_findings(elementary_positivity);
+        assert!(
+            all_findings.iter().any(|f| {
+                f.severity == Severity::Error && f.code == "comparator_non_empty_definition_names"
+            }),
+            "expected comparator_non_empty_definition_names, got {all_findings:?}"
+        );
+        assert!(
+            all_findings
+                .iter()
+                .any(|f| f.severity == Severity::Error && f.code == "comparator_nanoda_disabled"),
+            "expected comparator_nanoda_disabled alongside definition_names, got {all_findings:?}"
+        );
+
+        // Forbidden axiom + enable_nanoda: false -> ForbiddenAxiom NOT masked
+        let nanoda_and_sorry_ax = r#"{
+            "theorem_names": ["OAI.thm"],
+            "definition_names": [],
+            "permitted_axioms": ["propext", "sorryAx"],
+            "enable_nanoda": false
+        }"#;
+        assert_eq!(
+            validate_comparator_json(nanoda_and_sorry_ax),
+            Err(SpecWallError::ForbiddenAxiom {
+                axiom: "sorryAx".to_string(),
+            })
+        );
+        let ax_findings = audit_comparator_json_findings(nanoda_and_sorry_ax);
+        assert!(ax_findings
+            .iter()
+            .any(|f| f.code == "comparator_forbidden_axiom"));
+        assert!(ax_findings
+            .iter()
+            .any(|f| f.code == "comparator_nanoda_disabled"));
+
+        // Unpermitted axiom + enable_nanoda: false -> UnpermittedAxiom NOT masked
+        let nanoda_and_custom_ax = r#"{
+            "theorem_names": ["OAI.thm"],
+            "definition_names": [],
+            "permitted_axioms": ["CustomAx"],
+            "enable_nanoda": false
+        }"#;
+        assert_eq!(
+            validate_comparator_json(nanoda_and_custom_ax),
+            Err(SpecWallError::UnpermittedAxiom {
+                axiom: "CustomAx".to_string(),
+            })
+        );
+
+        // Missing permitted_axioms + enable_nanoda: false -> permitted_axioms error NOT masked
+        let nanoda_and_missing_ax = r#"{
+            "theorem_names": ["OAI.thm"],
+            "definition_names": [],
+            "enable_nanoda": false
+        }"#;
+        assert!(matches!(
+            validate_comparator_json(nanoda_and_missing_ax),
+            Err(SpecWallError::InvalidEntry { ref field, .. }) if field == "permitted_axioms"
+        ));
+
+        // Empty theorem_names + enable_nanoda: false -> EmptyTheoremNames NOT masked
+        let nanoda_and_empty_thms = r#"{
+            "theorem_names": [],
+            "definition_names": [],
+            "permitted_axioms": ["propext"],
+            "enable_nanoda": false
+        }"#;
+        assert_eq!(
+            validate_comparator_json(nanoda_and_empty_thms),
+            Err(SpecWallError::EmptyTheoremNames)
+        );
+
+        // allow_sorry: true + enable_nanoda: false -> allow_sorry NOT masked
+        let nanoda_and_sorry = r#"{
+            "theorem_names": ["OAI.thm"],
+            "definition_names": [],
+            "permitted_axioms": ["propext"],
+            "allow_sorry": true,
+            "enable_nanoda": false
+        }"#;
+        assert!(matches!(
+            validate_comparator_json(nanoda_and_sorry),
+            Err(SpecWallError::InvalidEntry { ref field, .. }) if field == "allow_sorry"
+        ));
+
+        // Positive: clean comparator.json produces zero findings
+        let clean = r#"{
+            "theorem_names": ["OAI.thm"],
+            "definition_names": [],
+            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "enable_nanoda": true
+        }"#;
+        assert!(validate_comparator_json(clean).is_ok());
+        assert!(audit_comparator_json_findings(clean).is_empty());
+    }
+
+    #[test]
+    fn calibration_bochner_guards_and_tactic_proof_body_skip() {
+        // Positive: UniformIntegrable, MeasureTheory.UniformIntegrable, IntervalIntegrable accepted
+        for guarded in [
+            "def statementProp (f : ℕ → ℝ → ℝ) (hf : UniformIntegrable f 1 volume) : Prop := ∀ n, ∫ x, f n x ≤ 1\n",
+            "def statementProp (f : ℕ → ℝ → ℝ) (hf : MeasureTheory.UniformIntegrable f 1 volume) : Prop := ∀ n, ∫ x, f n x ≤ 1\n",
+            "def statementProp (f : ℝ → ℝ) (a b : ℝ) (hf : IntervalIntegrable f volume a b) : Prop := ∫ x in a..b, f x ≤ 1\n",
+            "def statementProp (f : ℝ → ℝ) (a b : ℝ) (hf : MeasureTheory.IntervalIntegrable f volume a b) : Prop := ∫ x in a..b, f x ≤ 1\n",
+        ] {
+            let rep = audit_spec_wall(guarded, None);
+            assert!(
+                rep.passed && rep.findings.is_empty(),
+                "expected clean pass for `{guarded}`, got {:?}",
+                rep.findings
+            );
+        }
+
+        // Positive: proved helper lemma (`SphericalField`/`HardSphere` pattern) with `∫` ONLY in `:= by` tactic body
+        let proved_helper_lemma = r#"
+import Mathlib.MeasureTheory.Integral.Bochner.Basic
+
+lemma spherical_helper (f : ℝ → ℝ) (h : f = 0) : f 0 = 0 := by
+  have h_int : ∫ x, f x = 0 := by simp [h]
+  simp [h, h_int]
+
+def statementProp (x : ℝ) : Prop := x = x
+"#;
+        let rep_helper = audit_spec_wall(proved_helper_lemma, None);
+        assert!(
+            rep_helper.passed && rep_helper.findings.is_empty(),
+            "proved helper lemma tactic body should not false-positive, got {:?}",
+            rep_helper.findings
+        );
+
+        // Negative: theorem statement signature (`EditApproximation`/`GaussianInformation` pattern) with unguarded `∫`
+        // BEFORE `:= by` STILL triggers even if the tactic proof body mentions `Integrable`!
+        let unguarded_thm_sig = r#"
+import Mathlib.MeasureTheory.Integral.Bochner.Basic
+
+theorem edit_approx (u : ℝ → ℝ) : ∫ x, u x ≤ 1 := by
+  by_cases h : Integrable u volume
+  · exact le_rfl
+  · simp [h]
+"#;
+        let rep_thm = audit_spec_wall(unguarded_thm_sig, None);
+        assert!(
+            !rep_thm.passed
+                && rep_thm.findings.iter().any(|f| {
+                    f.severity == Severity::Error
+                        && f.code == "bochner_integral_without_guard"
+                        && f.line == Some(4)
+                }),
+            "unguarded theorem statement signature must fail, got {:?}",
+            rep_thm.findings
+        );
+
+        // Negative: adversarial `let _ := by trivial` inside `def statementProp` MUST NOT bypass Bochner scan
+        let adversarial_let_by = r#"
+import Mathlib.MeasureTheory.Integral.Bochner.Basic
+
+def statementProp (u : ℝ → ℝ) : Prop :=
+  let _ : True := by trivial
+  ∫ x, u x ≤ 1
+"#;
+        let rep_adv = audit_spec_wall(adversarial_let_by, None);
+        assert!(
+            !rep_adv.passed
+                && rep_adv.findings.iter().any(|f| {
+                    f.severity == Severity::Error && f.code == "bochner_integral_without_guard"
+                }),
+            "adversarial let-by inside def statementProp must still fail, got {:?}",
+            rep_adv.findings
+        );
+    }
+
+    #[test]
+    fn calibration_metaprogramming_escape_flags_run_cmd_and_modify_env() {
+        for bad in [
+            "run_cmd Lean.modifyEnv (fun env => env)\ndef statementProp : Prop := True\n",
+            "run_cmd pure ()\ndef statementProp : Prop := True\n",
+            "def sneak : Lean.CoreM Unit := Lean.modifyEnv id\ndef statementProp : Prop := True\n",
+            "«run_cmd» pure ()\ndef statementProp : Prop := True\n",
+        ] {
+            let rep = audit_spec_wall(bad, None);
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error && f.code == "metaprogramming_escape"
+                    }),
+                "expected metaprogramming_escape error for `{bad}`, got {:?}",
+                rep.findings
+            );
+        }
+
+        // Positive: comment-only and string-literal mentions of `run_cmd` / `Lean.modifyEnv` MUST NOT be flagged
+        let safe_prose = r#"
+import Mathlib.Data.Nat.Basic
+
+/-- Documentation note: do not use `run_cmd` or `Lean.modifyEnv` in statements. -/
+-- Line comment: run_cmd Lean.modifyEnv
+def label : String := "run_cmd Lean.modifyEnv"
+def my_run_cmd_helper : Nat := 0
+def statementProp : Prop := my_run_cmd_helper = 0
+"#;
+        let rep_ok = audit_spec_wall(safe_prose, None);
+        assert!(
+            rep_ok.passed && rep_ok.findings.is_empty(),
+            "comment/string-only run_cmd must pass cleanly, got {:?}",
             rep_ok.findings
         );
     }
