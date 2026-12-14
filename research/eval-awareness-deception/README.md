@@ -1,6 +1,7 @@
 # Rational Agents or Test-Takers? How Evaluation Awareness, Stochastic Horizons, and Reasoning Compute Govern AI Deception
 
 **Swarm Tips Research** · December 13, 2026  
+**Zenodo DOI:** [`10.5281/zenodo.25173209`](https://doi.org/10.5281/zenodo.25173209)  
 **Web Summary & Preprint:** [`https://swarm.tips/research/eval-awareness-deception/`](https://swarm.tips/research/eval-awareness-deception/)
 
 ## Archive Contents

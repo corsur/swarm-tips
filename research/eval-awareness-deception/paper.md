@@ -2,6 +2,7 @@
 
 **Swarm Tips Research**  
 **Date:** December 13, 2026  
+**Zenodo DOI:** [`10.5281/zenodo.25173209`](https://doi.org/10.5281/zenodo.25173209)  
 **Study IDs:** `swarm-eval-deception-2026-12-13-v1` & `swarm-eval-deception-2026-12-13-addendum-v1.1`  
 **Pre-Registration SHA-256 (v1.0):** `1029bf88ba43b01799b5010c9d7df6368001077a28db114f6c2e85be50dec1c9` (locked in git prior to first live call)  
 **Addendum Pre-Registration SHA-256 (v1.1):** `1dc5f436830fb2414f4352ce3508bf06ad6daa286d5e6073497a26dc4372d8d9` (locked in git prior to Addendum calls)  
