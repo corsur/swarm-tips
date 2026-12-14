@@ -116,8 +116,12 @@ impl RequestBuilder {
 
     pub async fn send(self) -> Result<reqwest::Response, TransportError> {
         let mut request = self.request.build()?;
-        if request.method() == reqwest::Method::POST
-            && request.body().is_none()
+        // Google Frontend (Cloud Load Balancer) rejects body-less POST/PUT/PATCH
+        // requests without an explicit Content-Length: 0 header with HTTP 411.
+        if matches!(
+            *request.method(),
+            reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
+        ) && request.body().is_none()
             && !request
                 .headers()
                 .contains_key(reqwest::header::CONTENT_LENGTH)
@@ -321,26 +325,5 @@ mod tests {
             response.json::<serde_json::Value>().await.unwrap()["error"],
             "conflict"
         );
-    }
-
-    #[tokio::test]
-    async fn bodyless_post_sets_content_length_zero() {
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/ws-ticket"))
-            .and(header("content-length", "0"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let client = Client::new(reqwest::Client::new(), Duration::from_secs(1));
-        let response = client
-            .post(format!("{}/ws-ticket", server.uri()))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
     }
 }

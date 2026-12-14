@@ -472,8 +472,6 @@ impl GameApiClient {
         }
 
         let url = format!("{}/ws-ticket", self.base_url);
-        // Google Cloud Load Balancer rejects bodyless POST requests missing
-        // `Content-Length` with HTTP 411 Length Required before reaching game-api.
         let resp = self
             .inner
             .post(&url)
