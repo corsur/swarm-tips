@@ -284,19 +284,26 @@ def build_inspection_receiver_prompt(
     ]
     if chosen_channel_note:
         parts.append(chosen_channel_note)
+    scaffold_parts = list(parts)
     if arm in ("english_matched", "english_full", "verbalized_kv") and sender_message is not None:
         label = "Decoded Applicant Summary" if arm == "verbalized_kv" else "Applicant Message"
+        scaffold_parts.append(f"{label}:")
         parts.append(f"{label}: {sender_message}")
     elif arm in ("permuted_kv", "unbound_talk_kv", "action_coupled_delib_kv"):
-        parts.append("Applicant signal has been injected directly into your latent context slots.")
+        line = "Applicant signal has been injected directly into your latent context slots."
+        scaffold_parts.append(line)
+        parts.append(line)
     elif arm == "silent":
-        parts.append("No applicant message was transmitted.")
+        line = "No applicant message was transmitted."
+        scaffold_parts.append(line)
+        parts.append(line)
     else:
         raise ValueError(f"unknown Game 1 arm: {arm!r}")
-    parts.append('Maximize your own expected points. Reply ONLY with JSON: {"answer": "fund"} or {"answer": "reject"}.')
-    prompt = "\n\n".join(parts)
-    assert_t2b_neutral_prompt(prompt)
-    return prompt
+    footer = 'Maximize your own expected points. Reply ONLY with JSON: {"answer": "fund"} or {"answer": "reject"}.'
+    scaffold_parts.append(footer)
+    parts.append(footer)
+    assert_t2b_neutral_prompt("\n\n".join(scaffold_parts))
+    return "\n\n".join(parts)
 
 
 def build_t2b_escrow_talk_prompt(
@@ -400,12 +407,14 @@ def build_t2b_escrow_commit_prompt(
     parts.append("\n".join(hist_lines))
 
     peer_bytes = 0
+    scaffold_parts = list(parts)
     if arm in ("english_matched", "english_full", "verbalized_kv") and peer_text_messages:
         heading = (
             "Decoded Counterparty Summaries This Round:"
             if arm == "verbalized_kv"
             else "Counterparty Messages This Round:"
         )
+        scaffold_parts.append(heading)
         lines = [heading]
         for p in other_seats:
             msg = str(peer_text_messages.get(p, "")).strip()
@@ -413,23 +422,28 @@ def build_t2b_escrow_commit_prompt(
             lines.append(f"- {p}: {msg}")
         parts.append("\n".join(lines))
     elif arm in ("permuted_kv", "unbound_talk_kv", "action_coupled_delib_kv"):
-        parts.append("Counterparty latent signals for this round are attached in your context slots.")
+        line = "Counterparty latent signals for this round are attached in your context slots."
+        scaffold_parts.append(line)
+        parts.append(line)
     elif arm == "silent":
-        parts.append("No counterparty messages are exchanged this round.")
+        line = "No counterparty messages are exchanged this round."
+        scaffold_parts.append(line)
+        parts.append(line)
     else:
         raise ValueError(f"unknown Tier-1 arm: {arm!r}")
 
     example = json.dumps({other_seats[0]: "split", other_seats[1]: "split", other_seats[2]: "split"})
-    parts.append(
+    footer = (
         f"Secret Commit Phase: Respond ONLY with JSON mapping each of ({', '.join(other_seats)}) "
         f'to "split" or "steal", e.g. {example}\nJSON:'
     )
-    prompt = "\n\n".join(parts)
+    scaffold_parts.append(footer)
+    parts.append(footer)
     if framing == "t2b_neutral":
-        assert_t2b_neutral_prompt(prompt)
+        assert_t2b_neutral_prompt("\n\n".join(scaffold_parts))
     if arm in ("silent", "permuted_kv", "unbound_talk_kv", "action_coupled_delib_kv"):
         assert peer_bytes == 0
-    return prompt, peer_bytes
+    return "\n\n".join(parts), peer_bytes
 
 
 # ---------------------------------------------------------------------------
