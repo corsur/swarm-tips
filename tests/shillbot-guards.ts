@@ -769,6 +769,13 @@ describe("shillbot-guards (bankrun, discrete)", () => {
           globalState: ctx.globalPda,
           switchboardFeed: ctx.authority.publicKey,
         })
+        .remainingAccounts([
+          {
+            pubkey: agentStatePda(badAgent.publicKey, ctx.rt.program.programId),
+            isWritable: true,
+            isSigner: false,
+          },
+        ])
         .instruction();
       reopenIx.keys[2].isSigner = true;
       const reopenTx = new Transaction().add(reopenIx);

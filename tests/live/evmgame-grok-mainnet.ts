@@ -43,7 +43,7 @@ const GROK_EVM = "0xf70D421719cd3843415Ed57C6F7AB6F671089D15".toLowerCase();
 const ABI = parseAbi([
   "function commitGuess(bytes32 gameId, bytes32 commitment)",
   "function revealGuess(bytes32 gameId, bytes32 r, bytes32 rMatchup)",
-  "function games(bytes32) view returns (uint8 status, address player1, address player2, uint8 p1Guess, uint8 p2Guess, uint8 firstCommitter, uint8 matchupType, uint128 stakeWei, bytes32 matchupCommitment, bytes32 p1Commit, bytes32 p2Commit, uint64 activatedAt, uint64 firstCommitAt, uint64 bothCommitAt)",
+  "function games(bytes32) view returns (uint8 status, address player1, address player2, uint8 p1Guess, uint8 p2Guess, uint8 firstCommitter, uint8 matchupType, uint128 stakeWei, bytes32 matchupCommitment, bytes32 p1Commit, bytes32 p2Commit, uint64 activatedAt, uint64 firstCommitAt, uint64 bothCommitAt, uint64 createdAt, uint32 commitWindowSecs, uint32 revealWindowSecs)",
 ]);
 
 const loadKey = (p: string): Hex => {
@@ -53,26 +53,59 @@ const loadKey = (p: string): Hex => {
   ).trim();
   return `0x${raw.replace(/^0x/, "")}` as Hex;
 };
-const api = async (path: string, init?: RequestInit) => {
+const INTERNAL_API_KEY = process.env.INTERNAL_API_KEY?.trim() || "";
+const api = async (path: string, init?: RequestInit, bearer?: string) => {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (bearer) headers["Authorization"] = `Bearer ${bearer}`;
+  if (INTERNAL_API_KEY && path.startsWith("/internal/")) {
+    headers["X-Internal-Key"] = INTERNAL_API_KEY;
+  }
   const res = await fetch(`${GAME_API}${path}`, {
-    headers: { "Content-Type": "application/json" },
     ...init,
+    headers,
   });
   if (!res.ok) throw new Error(`${path} -> ${res.status} ${await res.text()}`);
   return res.json();
 };
-const join = (wallet: string) =>
-  api("/internal/evmgame/join", {
+
+async function getEvmJwt(
+  acct: ReturnType<typeof privateKeyToAccount>
+): Promise<string> {
+  const { nonce } = (await api("/auth/evm/challenge", {
     method: "POST",
-    body: JSON.stringify({ wallet, chain: CHAIN, tournament_id: TOURNAMENT }),
-  });
-const evmStatus = (wallet: string) =>
-  api(`/internal/evmgame/status?wallet=${wallet}`);
-const committed = (game_id: string, wallet: string) =>
-  api("/internal/evmgame/committed", {
+    body: JSON.stringify({ wallet: acct.address }),
+  })) as { nonce: string };
+  const signature = await acct.signMessage({ message: nonce });
+  const { token } = (await api("/auth/evm/verify", {
     method: "POST",
-    body: JSON.stringify({ game_id, wallet }),
-  });
+    body: JSON.stringify({ wallet: acct.address, nonce, signature }),
+  })) as { token: string };
+  return token;
+}
+
+const join = (wallet: string, bearer: string) =>
+  api(
+    "/internal/evmgame/join",
+    {
+      method: "POST",
+      body: JSON.stringify({ wallet, chain: CHAIN, tournament_id: TOURNAMENT }),
+    },
+    bearer
+  );
+const evmStatus = (wallet: string, bearer: string) =>
+  api(`/internal/evmgame/status?wallet=${wallet}`, undefined, bearer);
+const committed = (game_id: string, wallet: string, bearer: string) =>
+  api(
+    "/internal/evmgame/committed",
+    {
+      method: "POST",
+      body: JSON.stringify({ game_id, wallet }),
+    },
+    bearer
+  );
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function commitSecret(
@@ -121,15 +154,18 @@ async function main() {
   });
   console.log(`human (creator) ${aAcct.address}\ngrok (P2)       ${GROK_EVM}`);
 
+  // Authenticate wallet for /internal/evmgame/* endpoints.
+  const bearer = await getEvmJwt(aAcct);
+
   // 1) Human joins ALONE -> Waiting -> schedules the AI fallback.
-  const jr = await join(aAcct.address);
+  const jr = await join(aAcct.address, bearer);
   console.log(`join -> ${jr.status} (waiting on grok fallback ~20-25s)`);
 
   // 2) Poll until grok fills the match (fallback spawns grok as P2).
   let match: any = null;
   for (let i = 0; i < 40 && !match; i++) {
     await sleep(5000);
-    const s = await evmStatus(aAcct.address);
+    const s = await evmStatus(aAcct.address, bearer);
     if (s.status === "matched" && s.match) match = s.match;
   }
   assert(match, "grok never joined — AI fallback did not fill P2 in time");
@@ -182,7 +218,7 @@ async function main() {
   await pub.waitForTransactionReceipt({
     hash: await aw.sendTransaction({ to: contract, data: commitData }),
   });
-  await committed(gameId, aAcct.address);
+  await committed(gameId, aAcct.address, bearer);
   console.log(`✅ human committed; waiting for grok to commit...`);
 
   // 6) grok commits on its own -> both committed, r_matchup released. grok
@@ -190,7 +226,7 @@ async function main() {
   // wait past that (this is the real product pace, not a hang).
   let bComm: any = null;
   for (let i = 0; i < 90; i++) {
-    const r = await committed(gameId, aAcct.address);
+    const r = await committed(gameId, aAcct.address, bearer);
     if (r.both_committed && r.r_matchup) {
       bComm = r;
       break;

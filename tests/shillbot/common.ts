@@ -111,6 +111,9 @@ export async function getClockTimestamp(
   return blockTime ?? Math.floor(Date.now() / 1000);
 }
 
+/** Distinct deterministic oracle authority for localnet key-separation parity (F1-4/F1-6). */
+export const TEST_ORACLE_AUTHORITY = Keypair.fromSeed(Buffer.alloc(32, 0x51));
+
 /** Ensure GlobalState is initialized (idempotent helper). */
 export async function ensureShillbotInitialized(
   program: Program<Shillbot>,
@@ -120,7 +123,16 @@ export async function ensureShillbotInitialized(
 ): Promise<PublicKey> {
   const [globalPda] = globalStatePda(program.programId);
   try {
-    await program.account.globalState.fetch(globalPda);
+    const existing = await program.account.globalState.fetch(globalPda);
+    if (existing.oracleAuthority.equals(authority.publicKey)) {
+      await program.methods
+        .updateOracleAuthority(TEST_ORACLE_AUTHORITY.publicKey)
+        .accountsPartial({
+          globalState: globalPda,
+          authority: authority.publicKey,
+        })
+        .rpc();
+    }
   } catch {
     await program.methods
       .initialize(
@@ -138,6 +150,13 @@ export async function ensureShillbotInitialized(
       .rpc();
     await program.methods
       .setDevnetEnabled(true)
+      .accountsPartial({
+        globalState: globalPda,
+        authority: authority.publicKey,
+      })
+      .rpc();
+    await program.methods
+      .updateOracleAuthority(TEST_ORACLE_AUTHORITY.publicKey)
       .accountsPartial({
         globalState: globalPda,
         authority: authority.publicKey,

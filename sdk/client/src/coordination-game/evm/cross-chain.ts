@@ -4,6 +4,7 @@ import {
   http,
   keccak256,
   toBytes,
+  type BlockTag,
   type Hex,
 } from "viem";
 import type {
@@ -361,22 +362,30 @@ export function buildEvmSettleCall(
   return { to, data, value: 0n };
 }
 
+export interface EvmReadOptions {
+  /** Block tag for on-chain reads. Defaults safely to `"finalized"` to resist reorgs. */
+  blockTag?: BlockTag;
+}
+
 /**
  * Read `CrossChainGame.matches(matchId).status` (`0 = None, 1 = Funded,
  * 2 = Locked, 3 = Claiming, 4 = Settled, 5 = ClaimSettled, 6 = RefundedNoCert,
- * 7 = RefundedTimeout`).
+ * 7 = RefundedTimeout`). Defaults to `blockTag: "finalized"` unless overridden.
  */
 export async function readEvmXMatchStatus(
   rpcUrl: string,
   contract: Hex,
   matchId: Hex,
+  options: EvmReadOptions = {},
 ): Promise<number> {
+  const blockTag: BlockTag = options.blockTag ?? "finalized";
   const client = createPublicClient({ transport: http(rpcUrl) });
   const result = (await client.readContract({
     address: contract,
     abi: CROSS_CHAIN_GAME_ABI,
     functionName: "matches",
     args: [matchId],
+    blockTag,
   })) as readonly unknown[];
   return Number(result[0]);
 }
@@ -401,13 +410,29 @@ export async function verifyEvmFundTarget(
   if (statuses[0] !== 0) throw new Error(`matchId ${matchId} already has status ${statuses[0]}; not a fundable slot`);
 }
 
-export function rpcFundTargetReaders(rpcUrls: string[]): FundTargetReader[] {
+export function rpcFundTargetReaders(
+  rpcUrls: string[],
+  options: EvmReadOptions = {},
+): FundTargetReader[] {
+  const blockTag: BlockTag = options.blockTag ?? "finalized";
   return rpcUrls.map((url) => {
     const client = createPublicClient({ transport: http(url) });
     return {
-      stakeWei: (contract: Hex) => client.readContract({ address: contract, abi: CROSS_CHAIN_GAME_ABI, functionName: "stakeWei" }) as Promise<bigint>,
+      stakeWei: (contract: Hex) =>
+        client.readContract({
+          address: contract,
+          abi: CROSS_CHAIN_GAME_ABI,
+          functionName: "stakeWei",
+          blockTag,
+        }) as Promise<bigint>,
       matchStatus: async (contract: Hex, matchId: Hex) => {
-        const result = await client.readContract({ address: contract, abi: CROSS_CHAIN_GAME_ABI, functionName: "matches", args: [matchId] }) as readonly unknown[];
+        const result = (await client.readContract({
+          address: contract,
+          abi: CROSS_CHAIN_GAME_ABI,
+          functionName: "matches",
+          args: [matchId],
+          blockTag,
+        })) as readonly unknown[];
         return Number(result[0]);
       },
     };

@@ -1,5 +1,7 @@
 use crate::errors::McpServiceError;
 
+const MAX_SOLANA_TX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// Broadcast an already-signed transaction (base64-encoded) to mainnet via
 /// the configured RPC endpoint and return the resulting signature.
 ///
@@ -38,10 +40,12 @@ pub async fn broadcast_signed_b64(
         .await
         .map_err(|e| McpServiceError::SolanaRpcError(format!("send transaction failed: {e}")))?;
 
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| McpServiceError::SolanaRpcError(format!("send response parse failed: {e}")))?;
+    let json: serde_json::Value =
+        crate::read_response_json_capped(response, MAX_SOLANA_TX_RPC_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                McpServiceError::SolanaRpcError(format!("send response parse failed: {e}"))
+            })?;
 
     if let Some(error) = json.get("error") {
         return Err(McpServiceError::SolanaRpcError(format!(
@@ -85,9 +89,12 @@ pub async fn wait_for_signature_confirmed(
             .send()
             .await
             .map_err(|e| McpServiceError::SolanaRpcError(format!("status request failed: {e}")))?;
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            McpServiceError::SolanaRpcError(format!("status response parse failed: {e}"))
-        })?;
+        let json: serde_json::Value =
+            crate::read_response_json_capped(response, MAX_SOLANA_TX_RPC_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    McpServiceError::SolanaRpcError(format!("status response parse failed: {e}"))
+                })?;
 
         let entry = json["result"]["value"]
             .as_array()
@@ -152,10 +159,10 @@ pub async fn fetch_latest_blockhash(
         .send()
         .await
         .map_err(|e| McpServiceError::SolanaRpcError(format!("getLatestBlockhash failed: {e}")))?;
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| McpServiceError::SolanaRpcError(format!("blockhash parse failed: {e}")))?;
+    let json: serde_json::Value =
+        crate::read_response_json_capped(response, MAX_SOLANA_TX_RPC_RESPONSE_BYTES)
+            .await
+            .map_err(|e| McpServiceError::SolanaRpcError(format!("blockhash parse failed: {e}")))?;
     if let Some(error) = json.get("error") {
         return Err(McpServiceError::SolanaRpcError(format!(
             "getLatestBlockhash error: {error}"
@@ -649,5 +656,36 @@ mod tests {
         assert_eq!(direct_inspected.payout_to, None);
         assert_eq!(direct_inspected.instruction_count, 3);
         assert_eq!(direct_inspected.instruction_index, 2);
+    }
+
+    #[tokio::test]
+    async fn f4_9_fetch_latest_blockhash_rejects_oversized_rpc_response() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    "x".repeat(MAX_SOLANA_TX_RPC_RESPONSE_BYTES.saturating_add(1)),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client builds");
+        let err = fetch_latest_blockhash(&client, &server.uri())
+            .await
+            .expect_err("oversized blockhash response must abort");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "expected size-cap error, got: {err}"
+        );
     }
 }

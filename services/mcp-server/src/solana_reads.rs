@@ -267,9 +267,14 @@ pub async fn read_all_player_profiles_for_tournament(
         )));
     }
 
-    let body: serde_json::Value = resp.json().await.map_err(|e| {
-        McpServiceError::OrchestratorError(format!("getProgramAccounts JSON parse failed: {e}"))
-    })?;
+    let body: serde_json::Value =
+        crate::read_response_json_capped(resp, MAX_PROGRAM_ACCOUNTS_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                McpServiceError::OrchestratorError(format!(
+                    "getProgramAccounts JSON parse failed: {e}"
+                ))
+            })?;
 
     let result_arr = body
         .get("result")
@@ -378,9 +383,14 @@ pub async fn read_all_extensions(
             resp.status()
         )));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| {
-        McpServiceError::OrchestratorError(format!("getProgramAccounts(extensions) JSON: {e}"))
-    })?;
+    let body: serde_json::Value =
+        crate::read_response_json_capped(resp, MAX_PROGRAM_ACCOUNTS_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                McpServiceError::OrchestratorError(format!(
+                    "getProgramAccounts(extensions) JSON: {e}"
+                ))
+            })?;
     let result_arr = body
         .get("result")
         .and_then(|v| v.as_array())
@@ -435,6 +445,9 @@ pub async fn read_all_extensions(
 // Helpers
 // ---------------------------------------------------------------------------
 
+const MAX_PROGRAM_ACCOUNTS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ACCOUNT_INFO_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 /// JSON-RPC `getAccountInfo` with base64 encoding. Returns the data
 /// bytes AFTER the 8-byte Anchor discriminator (caller works with
 /// the body), or `None` if the account doesn't exist.
@@ -478,10 +491,10 @@ async fn fetch_account_data(
         )));
     }
 
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| McpServiceError::OrchestratorError(format!("RPC parse failed: {e}")))?;
+    let body: serde_json::Value =
+        crate::read_response_json_capped(resp, MAX_ACCOUNT_INFO_RESPONSE_BYTES)
+            .await
+            .map_err(|e| McpServiceError::OrchestratorError(format!("RPC parse failed: {e}")))?;
 
     let value = body.get("result").and_then(|r| r.get("value"));
     let value = match value {
@@ -706,5 +719,40 @@ mod tests {
         assert_ne!(task_disc, agent_state_disc);
         assert_ne!(agent_state_disc, player_disc);
         assert_ne!(player_disc, task_disc);
+    }
+
+    #[tokio::test]
+    async fn f4_9_fetch_account_data_rejects_oversized_rpc_response() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("x".repeat(MAX_ACCOUNT_INFO_RESPONSE_BYTES.saturating_add(1))),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client builds");
+        let err = fetch_account_data(
+            &client,
+            &server.uri(),
+            "11111111111111111111111111111111",
+            None,
+        )
+        .await
+        .expect_err("oversized getAccountInfo response must abort");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "expected size-cap error, got: {err}"
+        );
     }
 }

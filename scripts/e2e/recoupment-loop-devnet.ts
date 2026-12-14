@@ -46,6 +46,7 @@ import { createPrivateKey, sign as cryptoSign } from "crypto";
 import { homedir } from "os";
 import { join } from "path";
 import type { ExtensionCredit } from "../../target/types/extension_credit";
+import type { ExtensionRegistry } from "../../target/types/extension_registry";
 import type { Shillbot } from "../../target/types/shillbot";
 import { waitAccountsClosed } from "./devnet-harness";
 
@@ -63,6 +64,9 @@ const SHILLBOT = new PublicKey("2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi");
 // advance: the backer fully recoups and the agent keeps a visible surplus.
 const ADVANCE = new BN(1_000_000); // 0.001 SOL = MIN_ADVANCE_LAMPORTS
 const ADVANCE_SPACE = 113;
+const TYPE_CAPABILITY_VALIDATION = 0;
+const EXTENSION_BOND = new BN(5_000_000); // >= MIN_BOND_LAMPORTS (0.001 SOL)
+const UNBOND_COOLDOWN_SECS = 7 * 86_400;
 
 let failures = 0;
 function check(cond: boolean, msg: string): void {
@@ -307,6 +311,10 @@ async function main(): Promise<void> {
     }
   );
   anchor.setProvider(provider);
+  const registry = new anchor.Program(
+    loadIdl("extension_registry"),
+    provider
+  ) as unknown as anchor.Program<ExtensionRegistry>;
   const credit = new anchor.Program(
     loadIdl("extension_credit"),
     provider
@@ -359,6 +367,68 @@ async function main(): Promise<void> {
   console.log(`  claimed by agent ${agentPubkey}`);
 
   // --- 2. open_advance: backer fronts capital to the agent's vault. ---
+  // Ensure an active, non-unbonding Extension PDA backs (root, agent) (HIGH-16).
+  const [globalState] = PublicKey.findProgramAddressSync(
+    [Buffer.from("extension_global")],
+    registry.programId
+  );
+  try {
+    await registry.methods
+      .initialize(root.publicKey, root.publicKey)
+      .accountsPartial({
+        globalState,
+        payer: root.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc({ commitment: "confirmed" });
+  } catch {
+    /* registry GlobalState already initialized */
+  }
+  const [extension] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("extension"),
+      root.publicKey.toBuffer(),
+      agent.publicKey.toBuffer(),
+    ],
+    registry.programId
+  );
+  const existingExt = await connection.getAccountInfo(extension);
+  if (existingExt !== null) {
+    const extAcct = await registry.account.extension.fetch(extension);
+    const reqAt = extAcct.unbondRequestedAt.toNumber();
+    if (reqAt > 0) {
+      const withdrawableAt = reqAt + UNBOND_COOLDOWN_SECS;
+      const nowSecs = Math.floor(Date.now() / 1000);
+      if (nowSecs < withdrawableAt) {
+        throw new Error(
+          `backing extension (root->agent) is unbonding until ${new Date(
+            withdrawableAt * 1000
+          ).toISOString()}; cannot open_advance`
+        );
+      }
+      await registry.methods
+        .withdrawExtension()
+        .accountsPartial({
+          extension,
+          extender: root.publicKey,
+          recipient: agent.publicKey,
+        })
+        .rpc({ commitment: "confirmed" });
+    }
+  }
+  if ((await connection.getAccountInfo(extension)) === null) {
+    await registry.methods
+      .submitExtension(TYPE_CAPABILITY_VALIDATION, EXTENSION_BOND)
+      .accountsPartial({
+        extension,
+        extender: root.publicKey,
+        recipient: agent.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc({ commitment: "confirmed" });
+    console.log("  submitted active backing extension for (root, agent)");
+  }
+
   const [advance] = PublicKey.findProgramAddressSync(
     [
       Buffer.from("advance"),
@@ -367,10 +437,14 @@ async function main(): Promise<void> {
     ],
     credit.programId
   );
+  const rentFloor = await connection.getMinimumBalanceForRentExemption(
+    ADVANCE_SPACE
+  );
   // Idempotency: an interrupted prior run can leave this (backer, recipient)
   // advance open, so open_advance fails "already in use". mark_default lets the
-  // backer close a not-fully-recouped advance (routed earnings + rent → backer;
-  // it eats the unrecouped principal), clearing the orphan so the run is repeatable.
+  // backer close a not-fully-recouped advance ONLY when available < outstanding
+  // (SOL-02: if routed earnings already cover outstanding, mark_default reverts
+  // AlreadyFullyRecouped and route_and_recoup + close_advance must be used).
   // Only act on a LIVE advance (owned by the credit program with lamports): a
   // closed advance lingers as a 0-lamport System-owned ghost that getAccountInfo
   // still returns — mark_default on that fails AccountOwnedByWrongProgram.
@@ -382,16 +456,21 @@ async function main(): Promise<void> {
   ) {
     const acct = await credit.account.advance.fetch(advance);
     const fullyRecouped = acct.recoupedLamports.gte(acct.advanceLamports);
+    const outstanding = Math.max(
+      0,
+      acct.advanceLamports.toNumber() - acct.recoupedLamports.toNumber()
+    );
+    const available = Math.max(0, existingAdvance.lamports - rentFloor);
     const accts = {
       advance,
       backer: root.publicKey,
       recipient: agent.publicKey,
     };
-    if (fullyRecouped) {
-      // mark_default rejects a fully-recouped advance (AlreadyFullyRecouped):
-      // distribute anything routed, then close normally.
+    if (fullyRecouped || available >= outstanding) {
+      // SOL-02: mark_default rejects when already recouped or when available >=
+      // outstanding (AlreadyFullyRecouped) — distribute routed earnings and close.
       console.log(
-        "  [cleanup] pre-existing fully-recouped advance — route + close"
+        "  [cleanup] pre-existing recouped/coverable advance — route + close"
       );
       await credit.methods
         .routeAndRecoup()
@@ -404,7 +483,7 @@ async function main(): Promise<void> {
         .rpc({ commitment: "confirmed" });
     } else {
       console.log(
-        "  [cleanup] pre-existing advance found — mark_default to clear it"
+        "  [cleanup] pre-existing advance with available < outstanding — mark_default to clear it"
       );
       await credit.methods
         .markDefault()
@@ -415,14 +494,12 @@ async function main(): Promise<void> {
     await waitAccountsClosed(connection, [advance]);
   }
 
-  const rentFloor = await connection.getMinimumBalanceForRentExemption(
-    ADVANCE_SPACE
-  );
   const agentBeforeOpen = await bal(agent.publicKey);
   await credit.methods
     .openAdvance(ADVANCE)
     .accountsPartial({
       advance,
+      extension,
       backer: root.publicKey,
       recipient: agent.publicKey,
       systemProgram: anchor.web3.SystemProgram.programId,

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
+
 /// @title ChainTagged — CAIP-2 chain-tag domain binding
 /// @notice Pins the deployment to one chain: `CHAIN_TAG` is the keccak256 of
 ///         the CAIP-2 string (e.g. keccak256("eip155:84532") for Base
@@ -16,7 +18,8 @@ abstract contract ChainTagged {
     error BadChainTag();
 
     constructor(bytes32 chainTag) {
-        if (chainTag == bytes32(0)) revert BadChainTag();
+        bytes32 expected = keccak256(abi.encodePacked("eip155:", Strings.toString(block.chainid)));
+        if (chainTag == bytes32(0) || chainTag != expected) revert BadChainTag();
         CHAIN_TAG = chainTag;
     }
 

@@ -60,9 +60,10 @@ pub fn compute_route_and_recoup(
 }
 
 /// Exact `extension-credit::mark_default` arithmetic split:
-/// rejects already-recouped advances (`outstanding == 0`), sweeps routed earnings
-/// to `backer` capped at `outstanding`, returns any surplus above `outstanding` to
-/// `recipient` (preventing backer front-running), and leaves `rent_floor` for `close = backer`.
+/// rejects already-recouped advances (`outstanding == 0`) and vaults whose
+/// routed balance already covers remaining principal (`available >= outstanding`,
+/// `SOL-02` / `LOW-03`), sweeps `available` (`< outstanding`) to `backer` with
+/// `to_recipient = 0`, and leaves `rent_floor` for `close = backer`.
 pub fn compute_mark_default(
     balance: u64,
     rent_floor: u64,
@@ -74,11 +75,12 @@ pub fn compute_mark_default(
     if outstanding == 0 {
         return None;
     }
-    let to_backer = available.min(outstanding);
+    if available >= outstanding {
+        return None;
+    }
+    let to_backer = available;
     let to_recipient = available.checked_sub(to_backer)?;
-    let new_recouped = recouped_lamports
-        .saturating_add(to_backer)
-        .min(advance_lamports);
+    let new_recouped = recouped_lamports.checked_add(to_backer)?;
     let after_backer = balance.checked_sub(to_backer)?;
     let remaining_balance = after_backer.checked_sub(to_recipient)?;
     Some(AdvanceSplit {
@@ -473,12 +475,18 @@ mod tests {
     }
 
     #[test]
-    fn mark_default_rejects_fully_recouped_and_protects_recipient_surplus() {
+    fn mark_default_rejects_fully_recouped_and_covered_vaults() {
+        // Already recouped (outstanding == 0) -> None
         assert!(compute_mark_default(1_224_280, 1_224_280, 2_600_000, 2_600_000).is_none());
-        let s = compute_mark_default(6_624_280, 1_224_280, 2_600_000, 1_000_000).unwrap();
-        assert_eq!(s.to_backer, 1_600_000);
-        assert_eq!(s.to_recipient, 3_800_000);
-        assert_eq!(s.new_recouped, 2_600_000);
+        // LOW-03: available == outstanding (1_600_000) -> None
+        assert!(compute_mark_default(2_824_280, 1_224_280, 2_600_000, 1_000_000).is_none());
+        // LOW-03: available > outstanding (5_400_000 > 1_600_000) -> None
+        assert!(compute_mark_default(6_624_280, 1_224_280, 2_600_000, 1_000_000).is_none());
+        // Partial balance (available = 600_000 < outstanding = 1_600_000) -> sweeps available to backer
+        let s = compute_mark_default(1_824_280, 1_224_280, 2_600_000, 1_000_000).unwrap();
+        assert_eq!(s.to_backer, 600_000);
+        assert_eq!(s.to_recipient, 0);
+        assert_eq!(s.new_recouped, 1_600_000);
         assert_eq!(s.remaining_balance, 1_224_280);
     }
 
@@ -772,11 +780,16 @@ mod kani_proofs {
                 compute_mark_default(balance, rent_floor, advance_lamports, recouped_lamports)
             {
                 assert!(advance_lamports > recouped_lamports);
+                assert!(
+                    balance.saturating_sub(rent_floor)
+                        < advance_lamports.saturating_sub(recouped_lamports)
+                );
                 let total = u128::from(s.to_backer)
                     .saturating_add(u128::from(s.to_recipient))
                     .saturating_add(u128::from(s.remaining_balance));
                 assert!(total == u128::from(balance));
-                assert!(s.new_recouped <= advance_lamports);
+                assert!(s.to_recipient == 0);
+                assert!(s.new_recouped < advance_lamports);
             }
         }
 

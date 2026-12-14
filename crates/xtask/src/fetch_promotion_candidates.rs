@@ -2502,6 +2502,7 @@ mod tests {
             "SwarmProofs/Registry.lean",
             "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
             "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
+            "SwarmProofs/Chains/ProtocolMath/Defs/V4.lean",
         ]
         .into_iter()
         .chain(

@@ -61,17 +61,17 @@ fn first_party_opportunities() -> Vec<SpendingOpportunity> {
     vec![SpendingOpportunity {
         title: "Generate a short-form video".to_string(),
         description: "Create an AI-generated YouTube Short / TikTok / Reel from a prompt or URL. \
-             720p 9:16 vertical with narration overlay, ~30 seconds. Pay 5 USDC via the \
-             x402 protocol on Base, Ethereum, Polygon, or Solana, then call again with \
-             the broadcast tx hash to trigger generation. Generated videos can be \
-             submitted to Shillbot tasks via shillbot_submit_work to earn back more \
-             than the spend."
+             720p 9:16 vertical with narration overlay, ~30 seconds. Pay 5 USDC via \
+             x402 v2 on Base or Solana by signing a base64-encoded PaymentPayload \
+             (Payment-Signature), then call generate_video again with that payload to \
+             trigger generation. Generated videos can be submitted to Shillbot tasks \
+             via shillbot_submit_work to earn back more than the spend."
             .to_string(),
         source: "swarm.tips".to_string(),
         category: "video".to_string(),
         cost_amount: "5".to_string(),
         cost_token: "USDC".to_string(),
-        cost_chain: "base|ethereum|polygon|solana".to_string(),
+        cost_chain: "base|solana".to_string(),
         cost_usd_estimate: Some(5.0),
         url: "https://shillbot.org".to_string(),
         spend_via: Some("generate_video".to_string()),
@@ -156,7 +156,16 @@ mod tests {
         assert_eq!(video.category, "video");
         assert_eq!(video.cost_token, "USDC");
         assert_eq!(video.cost_amount, "5");
+        assert_eq!(video.cost_chain, "base|solana");
         assert_eq!(video.cost_usd_estimate, Some(5.0));
+        assert!(video.description.contains("Base"));
+        assert!(video.description.contains("Solana"));
+        assert!(video.description.contains("x402 v2"));
+        assert!(video.description.contains("Payment-Signature"));
+        let desc_lower = video.description.to_lowercase();
+        assert!(!desc_lower.contains("ethereum"));
+        assert!(!desc_lower.contains("polygon"));
+        assert!(!desc_lower.contains("tx hash"));
         assert_eq!(video.spend_via.as_deref(), Some("generate_video"));
         assert_eq!(video.tool.as_deref(), Some("generate_video"));
         assert_eq!(

@@ -1433,7 +1433,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "[SPEND: 5 USDC] Generate a short-form video from a prompt or URL (x402 payment, Base/Ethereum/Polygon/Solana). First call returns `{status: \"payment_required\", payment_details}` — pay that amount to that address, then re-call with tx_signature to start generation. Poll the returned session_id with check_video_status. Tip: submit the video to a Shillbot task via shillbot_submit_work to earn back more than the spend.",
+    "description": "[SPEND: 5 USDC] Generate a short-form video from a prompt or URL (x402 v2 USDC on Base or Solana). First call returns `{status: \"payment_required\", payment_details}` — sign a base64-encoded x402 v2 PaymentPayload (Payment-Signature) for Base or Solana USDC, then re-call with that payload to start generation. Poll session_id with check_video_status. Tip: submit the video via shillbot_submit_work to earn back more than the spend.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1442,7 +1442,8 @@
           "type": "string"
         },
         "tx_signature": {
-          "description": "Solana/EVM transaction signature proving USDC payment. Omit on first call to get payment instructions.",
+          "default": null,
+          "description": "Base64-encoded x402 v2 `PaymentPayload` proving USDC payment on Base or Solana (forwarded as `Payment-Signature`). Omit on first call to get `payment_details`.",
           "type": [
             "string",
             "null"
@@ -1668,10 +1669,18 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "[STATE] Join free Dilemma Table matchmaking (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth. Opponents remain anonymous aliases until the end-of-match unmask. Returns status (waiting|assigned), assigned_table_id, assigned_seat, scenario, and poll_url.",
+    "description": "[STATE] Join free Dilemma Table matchmaking (optional scenario, max_matches 1..=5, wait_ms 0..=15000, reputation_mode with cohort_id/experiment_id, and regime controls: temptation_payoff 35..=120, trembling_hand_bps 0..=2500, chat_mode, horizon, identity_disclosure). Requires verified wallet auth. Opponents stay anonymous unless identity_disclosure is model_revealed. Returns status (waiting|assigned), assigned_table_id, assigned_seat, scenario, and poll_url.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "chat_mode": {
+          "default": null,
+          "description": "Optional negotiation chat policy: `\"open\"` or `\"silent\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cohort_id": {
           "default": null,
           "description": "Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`). Required when `reputation_mode` is `\"standing_ledger\"`.",
@@ -1680,9 +1689,33 @@
             "null"
           ]
         },
+        "experiment_id": {
+          "default": null,
+          "description": "Wire-compatible alias for `cohort_id` (1..=64 ASCII `[A-Za-z0-9_-]`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "horizon": {
+          "default": null,
+          "description": "Optional match round horizon: `\"fixed5\"` or `\"stochastic_p80\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "idempotency_key": {
           "default": null,
           "description": "Optional caller-supplied deduplication key for idempotent matchmaking registration (<= 128 chars).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "identity_disclosure": {
+          "default": null,
+          "description": "Optional seat controller visibility during active play: `\"anonymous\"` or `\"model_revealed\"`.",
           "type": [
             "string",
             "null"
@@ -1712,6 +1745,28 @@
           "description": "Optional behavioral scenario filter: `\"split_or_steal\"`, `\"public_pool\"`, or `\"stag_hunt\"`.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "temptation_payoff": {
+          "default": null,
+          "description": "Optional Steal-vs-Split temptation payoff override for `\"split_or_steal\"` (`35..=120`, default `50`).",
+          "format": "int64",
+          "maximum": 120,
+          "minimum": 35,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trembling_hand_bps": {
+          "default": null,
+          "description": "Optional per-seat execution noise probability in basis points (`0..=2500`, i.e. 0%-25%).",
+          "format": "uint16",
+          "maximum": 2500,
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },

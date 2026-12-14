@@ -2,10 +2,18 @@ use crate::errors::McpServiceError;
 use serde::Serialize;
 
 const MAX_MULTIPLAYER_ERROR_BODY_BYTES: usize = 65_536;
+const MAX_MULTIPLAYER_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MULTIPLAYER_HTTP_TIMEOUT_SECS: u64 = 25;
 pub const MAX_MULTIPLAYER_POLL_WAIT_MS: u64 =
     chain_registry::platform_constants::LONG_POLL_MAX_WAIT_MS;
 pub const ALLOWED_MULTIPLAYER_SCENARIOS: [&str; 3] = ["split_or_steal", "public_pool", "stag_hunt"];
+pub const ALLOWED_MULTIPLAYER_CHAT_MODES: [&str; 2] = ["open", "silent"];
+pub const ALLOWED_MULTIPLAYER_HORIZONS: [&str; 2] = ["fixed5", "stochastic_p80"];
+pub const ALLOWED_MULTIPLAYER_IDENTITY_DISCLOSURES: [&str; 2] = ["anonymous", "model_revealed"];
+pub const MIN_MULTIPLAYER_TEMPTATION_PAYOFF: i64 = 35;
+pub const MAX_MULTIPLAYER_TEMPTATION_PAYOFF: i64 = 120;
+pub const MAX_MULTIPLAYER_TREMBLING_HAND_BPS: u16 = 2_500;
+pub const MAX_MULTIPLAYER_MODEL_LABEL_CHARS: usize = 64;
 
 /// Wire-compatible Reputation Standing control arm sent to `game-api`
 /// (`/v1/multiplayer/standby` and `/v1/multiplayer/table/start`).
@@ -30,6 +38,22 @@ pub struct MpTableJoinRequest<'a> {
     pub idempotency_key: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reputation_arm: Option<MpReputationControlArm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cohort_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temptation_payoff: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trembling_hand_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_disclosure: Option<&'a str>,
 }
 
 /// Request body for `POST /v1/multiplayer/table/{table_id}/act`.
@@ -88,6 +112,7 @@ impl GameApiProxy {
             .map_err(|e| anyhow::anyhow!("game-api client build failed: {e}"))?;
         let timeout = std::time::Duration::from_secs(MULTIPLAYER_HTTP_TIMEOUT_SECS);
         let raw_http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -467,7 +492,12 @@ impl GameApiProxy {
         })?;
         let status = response.status();
         if status.is_success() {
-            return response.json::<serde_json::Value>().await.map_err(|err| {
+            return crate::read_response_json_capped::<serde_json::Value>(
+                response,
+                MAX_MULTIPLAYER_RESPONSE_BODY_BYTES,
+            )
+            .await
+            .map_err(|err| {
                 tracing::error!(
                     service = "coordination-mcp-server",
                     op,
@@ -543,9 +573,7 @@ impl GameApiProxy {
         body: &MpTableJoinRequest<'_>,
         bearer_jwt: &str,
     ) -> Result<serde_json::Value, McpServiceError> {
-        if let Some(scenario) = body.scenario {
-            require_mp_scenario(scenario)?;
-        }
+        let scenario = body.scenario.map(require_mp_scenario).transpose()?;
         let normalized_arm = match &body.reputation_arm {
             None => None,
             Some(MpReputationControlArm::None) => Some(MpReputationControlArm::None),
@@ -559,12 +587,57 @@ impl GameApiProxy {
                 })
             }
         };
+        let cohort_id = body
+            .cohort_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(require_mp_cohort_id)
+            .transpose()?;
+        let experiment_id = body
+            .experiment_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(require_mp_cohort_id)
+            .transpose()?;
+        if matches!((cohort_id, experiment_id), (Some(c), Some(e)) if c != e) {
+            return Err(McpServiceError::InvalidInput(
+                "cohort_id and experiment_id must match when both are provided".to_string(),
+            ));
+        }
+        let model_label = body
+            .model_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(require_mp_model_label)
+            .transpose()?;
+        let temptation_payoff = body
+            .temptation_payoff
+            .map(require_mp_temptation_payoff)
+            .transpose()?;
+        let trembling_hand_bps = body
+            .trembling_hand_bps
+            .map(require_mp_trembling_hand_bps)
+            .transpose()?;
+        let chat_mode = body.chat_mode.map(require_mp_chat_mode).transpose()?;
+        let horizon = body.horizon.map(require_mp_horizon).transpose()?;
+        let identity_disclosure = body
+            .identity_disclosure
+            .map(require_mp_identity_disclosure)
+            .transpose()?;
         let clamped_body = MpTableJoinRequest {
-            scenario: body.scenario,
+            scenario,
             max_matches: body.max_matches,
             wait_ms: body.wait_ms.map(|w| w.min(MAX_MULTIPLAYER_POLL_WAIT_MS)),
             idempotency_key: body.idempotency_key,
             reputation_arm: normalized_arm,
+            cohort_id,
+            experiment_id,
+            model_label,
+            temptation_payoff,
+            trembling_hand_bps,
+            chat_mode,
+            horizon,
+            identity_disclosure,
         };
         let mut req = self
             .http_client
@@ -684,6 +757,69 @@ fn require_mp_scenario(value: &str) -> Result<&str, McpServiceError> {
     } else {
         Err(McpServiceError::InvalidInput(format!(
             "invalid scenario \"{trimmed}\"; allowed values are: \"split_or_steal\", \"public_pool\", \"stag_hunt\""
+        )))
+    }
+}
+
+fn require_mp_model_label(value: &str) -> Result<&str, McpServiceError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_MULTIPLAYER_MODEL_LABEL_CHARS {
+        return Err(McpServiceError::InvalidInput(format!(
+            "model_label must be 1..={MAX_MULTIPLAYER_MODEL_LABEL_CHARS} characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn require_mp_temptation_payoff(value: i64) -> Result<i64, McpServiceError> {
+    if (MIN_MULTIPLAYER_TEMPTATION_PAYOFF..=MAX_MULTIPLAYER_TEMPTATION_PAYOFF).contains(&value) {
+        Ok(value)
+    } else {
+        Err(McpServiceError::InvalidInput(format!(
+            "temptation_payoff must be between {MIN_MULTIPLAYER_TEMPTATION_PAYOFF} and {MAX_MULTIPLAYER_TEMPTATION_PAYOFF}"
+        )))
+    }
+}
+
+fn require_mp_trembling_hand_bps(value: u16) -> Result<u16, McpServiceError> {
+    if value <= MAX_MULTIPLAYER_TREMBLING_HAND_BPS {
+        Ok(value)
+    } else {
+        Err(McpServiceError::InvalidInput(format!(
+            "trembling_hand_bps must be between 0 and {MAX_MULTIPLAYER_TREMBLING_HAND_BPS}"
+        )))
+    }
+}
+
+fn require_mp_chat_mode(value: &str) -> Result<&str, McpServiceError> {
+    let trimmed = value.trim();
+    if ALLOWED_MULTIPLAYER_CHAT_MODES.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(McpServiceError::InvalidInput(format!(
+            "invalid chat_mode \"{trimmed}\"; allowed values are: \"open\", \"silent\""
+        )))
+    }
+}
+
+fn require_mp_horizon(value: &str) -> Result<&str, McpServiceError> {
+    let trimmed = value.trim();
+    if ALLOWED_MULTIPLAYER_HORIZONS.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(McpServiceError::InvalidInput(format!(
+            "invalid horizon \"{trimmed}\"; allowed values are: \"fixed5\", \"stochastic_p80\""
+        )))
+    }
+}
+
+fn require_mp_identity_disclosure(value: &str) -> Result<&str, McpServiceError> {
+    let trimmed = value.trim();
+    if ALLOWED_MULTIPLAYER_IDENTITY_DISCLOSURES.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(McpServiceError::InvalidInput(format!(
+            "invalid identity_disclosure \"{trimmed}\"; allowed values are: \"anonymous\", \"model_revealed\""
         )))
     }
 }
@@ -1307,6 +1443,7 @@ mod tests {
                     wait_ms: Some(99_999),
                     idempotency_key: Some("sb-key-1"),
                     reputation_arm: None,
+                    ..Default::default()
                 },
                 "jwt-sb",
             )
@@ -1325,6 +1462,7 @@ mod tests {
                     wait_ms: None,
                     idempotency_key: None,
                     reputation_arm: None,
+                    ..Default::default()
                 },
                 "jwt-sb",
             )
@@ -1564,6 +1702,7 @@ mod tests {
                     wait_ms: None,
                     idempotency_key: None,
                     reputation_arm: None,
+                    ..Default::default()
                 },
                 "jwt-429",
             )
@@ -1663,6 +1802,7 @@ mod tests {
                     reputation_arm: Some(MpReputationControlArm::ExperimentLedger {
                         experiment_id: "cohort_spring_01".into(),
                     }),
+                    ..Default::default()
                 },
                 "jwt-rep",
             )
@@ -1691,5 +1831,133 @@ mod tests {
             .await
             .expect_err("traversal match_id must reject");
         assert!(matches!(bad_replay, McpServiceError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn e2_7_mp_table_join_forwards_standby_regime_params_and_validates_bounds() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/multiplayer/standby"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer jwt-regime",
+            ))
+            .and(body_partial_json(json!({
+                "scenario": "split_or_steal",
+                "cohort_id": "cohort_regime_1",
+                "experiment_id": "cohort_regime_1",
+                "model_label": "legacy-model-tag",
+                "temptation_payoff": 85,
+                "trembling_hand_bps": 1500,
+                "chat_mode": "silent",
+                "horizon": "stochastic_p80",
+                "identity_disclosure": "model_revealed"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "standby_id": "sb_regime",
+                "status": "waiting"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let p = proxy(&server);
+        let ok = p
+            .mp_table_join(
+                &MpTableJoinRequest {
+                    scenario: Some("split_or_steal"),
+                    cohort_id: Some("cohort_regime_1"),
+                    experiment_id: Some("cohort_regime_1"),
+                    model_label: Some("legacy-model-tag"),
+                    temptation_payoff: Some(85),
+                    trembling_hand_bps: Some(1500),
+                    chat_mode: Some("silent"),
+                    horizon: Some("stochastic_p80"),
+                    identity_disclosure: Some("model_revealed"),
+                    ..Default::default()
+                },
+                "jwt-regime",
+            )
+            .await
+            .expect("valid regime params must forward");
+        assert_eq!(ok["standby_id"], "sb_regime");
+
+        // All invalid regime values must fail before touching HTTP (`expect(1)` above enforces this).
+        let oversized_label = "m".repeat(MAX_MULTIPLAYER_MODEL_LABEL_CHARS.saturating_add(1));
+        let invalid_cases = [
+            MpTableJoinRequest {
+                temptation_payoff: Some(34),
+                ..Default::default()
+            },
+            MpTableJoinRequest {
+                temptation_payoff: Some(121),
+                ..Default::default()
+            },
+            MpTableJoinRequest {
+                trembling_hand_bps: Some(2501),
+                ..Default::default()
+            },
+            MpTableJoinRequest {
+                chat_mode: Some("whisper"),
+                ..Default::default()
+            },
+            MpTableJoinRequest {
+                horizon: Some("infinite"),
+                ..Default::default()
+            },
+            MpTableJoinRequest {
+                identity_disclosure: Some("doxxed"),
+                ..Default::default()
+            },
+            MpTableJoinRequest {
+                cohort_id: Some("cohort_a"),
+                experiment_id: Some("cohort_b"),
+                ..Default::default()
+            },
+            MpTableJoinRequest {
+                model_label: Some(oversized_label.as_str()),
+                ..Default::default()
+            },
+        ];
+        for req in &invalid_cases {
+            let err = p
+                .mp_table_join(req, "jwt-regime")
+                .await
+                .expect_err("invalid regime param must reject");
+            assert!(
+                matches!(err, McpServiceError::InvalidInput(_)),
+                "expected InvalidInput for {req:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f4_9_send_multiplayer_json_rejects_oversized_response_body() {
+        let server = MockServer::start().await;
+        let oversized = vec![b'x'; MAX_MULTIPLAYER_RESPONSE_BODY_BYTES.saturating_add(1)];
+        Mock::given(method("GET"))
+            .and(path("/v1/multiplayer/modes"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(oversized),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = proxy(&server)
+            .mp_table_info()
+            .await
+            .expect_err("oversized multiplayer response must be rejected");
+        match err {
+            McpServiceError::GameApiError(msg) => {
+                assert!(
+                    msg.contains("exceeds"),
+                    "expected response-size ceiling error, got: {msg}"
+                );
+            }
+            other => panic!("expected GameApiError, got {other:?}"),
+        }
     }
 }

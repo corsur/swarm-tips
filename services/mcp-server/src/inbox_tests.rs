@@ -2438,3 +2438,203 @@ async fn f4_7_disabled_webhooks_cannot_crowd_out_or_evade_max_webhooks_per_host(
         "disabled webhooks must not distort or evade MAX_WEBHOOKS_PER_HOST"
     );
 }
+
+#[tokio::test]
+async fn e6_7_infer_caip10_network_uses_chain_registry_and_preserves_raw_pre_canonicalization() {
+    let base_mainnet = format!("{}:{EVM_ADDR}", chain_registry::BASE_MAINNET_CAIP2);
+    let eth_mainnet = format!("{}:{EVM_ADDR}", chain_registry::ETHEREUM_MAINNET_CAIP2);
+    let bsc_mainnet = format!("{}:{EVM_ADDR}", chain_registry::BSC_MAINNET_CAIP2);
+    let base_sepolia = format!("{}:{EVM_ADDR}", chain_registry::BASE_SEPOLIA_CAIP2);
+    let eth_sepolia = format!("{}:{EVM_ADDR}", chain_registry::ETHEREUM_SEPOLIA_CAIP2);
+    let sol_mainnet = format!("{}:{SOL_B58}", chain_registry::SOLANA_MAINNET_CAIP2);
+    let sol_devnet = format!("{}:{SOL_B58}", chain_registry::SOLANA_DEVNET_CAIP2);
+    let unknown_chain = format!("eip155:999999:{EVM_ADDR}");
+
+    assert_eq!(infer_caip10_network(&base_mainnet, ""), "mainnet");
+    assert_eq!(infer_caip10_network(&eth_mainnet, ""), "mainnet");
+    assert_eq!(infer_caip10_network(&bsc_mainnet, ""), "mainnet");
+    assert_eq!(infer_caip10_network(&sol_mainnet, ""), "mainnet");
+    assert_eq!(infer_caip10_network(&base_sepolia, ""), "testnet");
+    assert_eq!(infer_caip10_network(&eth_sepolia, ""), "testnet");
+    assert_eq!(infer_caip10_network(&sol_devnet, ""), "devnet");
+    assert_eq!(infer_caip10_network(&unknown_chain, ""), "offchain");
+    assert_eq!(infer_caip10_network("sys:matchmaker", ""), "offchain");
+
+    // Explicit testnet/devnet CAIP-10 takes precedence over canonicalized mainnet on the other side.
+    assert_eq!(
+        infer_caip10_network(&base_mainnet, &base_sepolia),
+        "testnet"
+    );
+    assert_eq!(infer_caip10_network(&sol_mainnet, &sol_devnet), "devnet");
+
+    // Preserving raw pre-canonicalization string prevents canonicalized eip155:8453 from tagging
+    // Base Sepolia archive traffic as "mainnet", while bare 0x falls back to canonical mainnet.
+    assert_eq!(
+        infer_caip10_network_preserving_raw(Some(&base_sepolia), &base_mainnet, None, &sol_mainnet),
+        "testnet"
+    );
+    assert_eq!(
+        infer_caip10_network_preserving_raw(
+            Some(EVM_ADDR),
+            &base_mainnet,
+            Some(&base_sepolia),
+            &base_mainnet
+        ),
+        "testnet"
+    );
+    assert_eq!(
+        infer_caip10_network_preserving_raw(
+            Some(EVM_ADDR),
+            &base_mainnet,
+            Some(&eth_mainnet),
+            &base_mainnet
+        ),
+        "mainnet"
+    );
+
+    // End-to-end archive emission: canonicalized doc with raw eip155:84532 recipient tags "testnet".
+    let sink = Arc::new(swarm_comms::InMemoryArchiveSink::new("test-e6-7-bucket"));
+    let archive =
+        swarm_comms::ArchiveWriter::with_sink(sink.clone(), swarm_comms::ArchiveConfig::default());
+    let inbox = Inbox::new_for_test().with_archive(Arc::clone(&archive));
+    let doc = InboxMessageDoc {
+        schema: MESSAGE_SCHEMA.to_string(),
+        msg_id: "00000000000000000100_abcdef01".to_string(),
+        from_wallet: base_mainnet.clone(),
+        to_wallet: base_mainnet.clone(),
+        thread_id: pairwise_thread_id(&base_mainnet, &sol_mainnet),
+        intent: Some("task_offer".to_string()),
+        body: "sepolia probe".to_string(),
+        sent_at: ts("2026-12-14T00:00:00Z"),
+        seed: false,
+        direction: DIRECTION_RECEIVED.to_string(),
+    };
+    inbox.archive_inbox_message_with_raw(
+        &doc,
+        Some(SenderTier::WalletVerified),
+        Some(&base_sepolia),
+        Some(EVM_ADDR),
+    );
+    archive.flush_and_shutdown().await;
+    let events = sink.all_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].network, "testnet");
+}
+
+#[test]
+fn e6_7_legacy_evm_aliases_empty_check_and_deduped_multi_source_pagination() {
+    let canonical = format!("{}:{EVM_ADDR}", chain_registry::BASE_MAINNET_CAIP2);
+    let legacy_eth = format!("{}:{EVM_ADDR}", chain_registry::ETHEREUM_MAINNET_CAIP2);
+    let legacy_sepolia = format!("{}:{EVM_ADDR}", chain_registry::BASE_SEPOLIA_CAIP2);
+    let sol_peer = format!("{}:{SOL_B58}", chain_registry::SOLANA_MAINNET_CAIP2);
+
+    assert_eq!(
+        legacy_evm_mailbox_aliases(&canonical),
+        vec![legacy_eth.clone(), legacy_sepolia.clone()]
+    );
+    assert!(legacy_evm_mailbox_aliases(&sol_peer).is_empty());
+    assert!(legacy_evm_mailbox_aliases("session:anon").is_empty());
+
+    // Pairwise dm: thread translation across legacy aliases; non-dm threads stay untouched.
+    let canonical_dm = pairwise_thread_id(&canonical, &sol_peer);
+    assert_eq!(
+        legacy_thread_id_for_alias(&canonical, &legacy_eth, &canonical_dm),
+        Some(pairwise_thread_id(&legacy_eth, &sol_peer))
+    );
+    assert_eq!(
+        legacy_thread_id_for_alias(&canonical, &legacy_sepolia, &canonical_dm),
+        Some(pairwise_thread_id(&legacy_sepolia, &sol_peer))
+    );
+    assert_eq!(
+        legacy_thread_id_for_alias(&canonical, &legacy_eth, "task:123"),
+        None
+    );
+
+    // Fast-path empty predicate must NOT skip reads when a legacy alias has unacked mail.
+    let legacy_unread = MailboxMetaDoc {
+        wallet: legacy_eth.clone(),
+        unread_count: 1,
+        latest_cursor: "00000000000000000005_aaaa0005".to_string(),
+        read_watermark: String::new(),
+        updated_at: ts("2026-12-10T00:00:00Z"),
+    };
+    assert!(!mailbox_and_aliases_empty(
+        None,
+        &[Some(legacy_unread.clone()), None]
+    ));
+    let canonical_acked = MailboxMetaDoc {
+        wallet: canonical.clone(),
+        unread_count: 0,
+        latest_cursor: "00000000000000000005_aaaa0005".to_string(),
+        read_watermark: "00000000000000000005_aaaa0005".to_string(),
+        updated_at: ts("2026-12-14T00:00:00Z"),
+    };
+    assert!(mailbox_and_aliases_empty(
+        Some(&canonical_acked),
+        &[Some(legacy_unread), None]
+    ));
+
+    // Multi-source merge across canonical + eip155:1 + eip155:84532 deduplicates by msg_id,
+    // prefers canonical received over legacy/sent, and paginates every message once with zero skips.
+    let mk = |n: u32, to: &str, dir: &str, body: &str| InboxMessageDoc {
+        schema: MESSAGE_SCHEMA.to_string(),
+        msg_id: format!("{n:020}_abcd0000"),
+        from_wallet: sol_peer.clone(),
+        to_wallet: to.to_string(),
+        thread_id: "task:shared".to_string(),
+        intent: None,
+        body: body.to_string(),
+        sent_at: ts("2026-12-14T00:00:00Z"),
+        seed: false,
+        direction: dir.to_string(),
+    };
+
+    let canonical_in = vec![
+        mk(5, &canonical, DIRECTION_RECEIVED, "canonical-5"),
+        mk(3, &canonical, DIRECTION_RECEIVED, "canonical-3"),
+    ];
+    let eth_in = vec![
+        mk(4, &legacy_eth, DIRECTION_RECEIVED, "eth-4"),
+        mk(3, &legacy_eth, DIRECTION_RECEIVED, "dup-eth-3"),
+    ];
+    let sepolia_in = vec![mk(2, &legacy_sepolia, DIRECTION_RECEIVED, "sepolia-2")];
+    let sepolia_sent = vec![
+        mk(4, &legacy_sepolia, DIRECTION_SENT, "dup-sent-4"),
+        mk(1, &legacy_sepolia, DIRECTION_SENT, "sepolia-sent-1"),
+    ];
+
+    // Walk full dataset with page_size = 2 across all 4 sources.
+    let all_in = [canonical_in, eth_in, sepolia_in];
+    let all_sent = [sepolia_sent];
+    let mut visited = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let slice_src = |src: &[InboxMessageDoc]| -> Vec<InboxMessageDoc> {
+            src.iter()
+                .filter(|m| cursor.as_ref().is_none_or(|c| m.msg_id < *c))
+                .take(2)
+                .cloned()
+                .collect()
+        };
+        let in_pages = all_in.iter().map(|s| slice_src(s.as_slice())).collect();
+        let sent_pages = all_sent.iter().map(|s| slice_src(s.as_slice())).collect();
+        let (page, next) = merge_page_sources_desc(in_pages, sent_pages, 2);
+        visited.extend(page);
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+
+    let bodies: Vec<&str> = visited.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(
+        bodies,
+        vec![
+            "canonical-5",
+            "eth-4",
+            "canonical-3",
+            "sepolia-2",
+            "sepolia-sent-1",
+        ]
+    );
+}

@@ -459,14 +459,40 @@ contract CoordinationGameV4Test is Test {
         game.acceptOwnership();
         assertEq(game.owner(), owner);
 
-        // sweepUnclaimed rejects address(0) recipient.
+        // LOW-04: sweepUnclaimed rejects address(0), arbitrary non-treasury addresses,
+        // and even owner != treasury; only the configured treasury is admitted.
+        // Accrue real season pot wei first via a forfeited game so sweepUnclaimed moves nonzero value.
+        bytes32 sweepGameId = keccak256("low04-sweep-seed");
+        bytes32 sweepRMatchup = bytes32(uint256(2)); // LSB = 0 (homogeneous)
+        bytes32 sweepMc = sha256(abi.encodePacked(sweepRMatchup));
+        vm.prank(alice);
+        game.createGame{value: STAKE}(sweepGameId, sweepMc, _createSig(sweepGameId, alice, sweepMc), alice);
+        vm.prank(bob);
+        game.joinGame{value: STAKE}(sweepGameId, bob, _joinSig(sweepGameId, bob));
+        vm.warp(block.timestamp + 3601);
+        game.resolveTimeout(sweepGameId); // both forfeit -> 50% treasury, 50% season 1 pot
+
         vm.warp(block.timestamp + 366 days);
         vm.prank(owner);
         game.finalizeSeason(1, bytes32(uint256(1)), 0);
         vm.warp(block.timestamp + 91 days);
+
         vm.prank(owner);
         vm.expectRevert(CoordinationGameV4.BadConfig.selector);
         game.sweepUnclaimed(1, address(0));
+
+        vm.prank(owner);
+        vm.expectRevert(CoordinationGameV4.BadConfig.selector);
+        game.sweepUnclaimed(1, mallory);
+
+        vm.prank(owner);
+        vm.expectRevert(CoordinationGameV4.BadConfig.selector);
+        game.sweepUnclaimed(1, owner);
+
+        uint256 treasuryBefore = game.withdrawable(treasury);
+        vm.prank(owner);
+        game.sweepUnclaimed(1, treasury);
+        assertGt(game.withdrawable(treasury), treasuryBefore, "unclaimed pot swept exclusively to treasury");
     }
 
     // ----- MED-03: withdrawFor access control + session cap sync ------------

@@ -4573,6 +4573,7 @@ mod tests {
             .send_message_with_key(
                 inbox::SendRequest {
                     from: alice.into(),
+                    raw_from: None,
                     to_wallet: bob.into(),
                     body: "spoofed latent body".into(),
                     thread_id: None,
@@ -4593,6 +4594,7 @@ mod tests {
         let topic_err = inbox
             .publish_post(inbox::PublishPostRequest {
                 from: alice.into(),
+                raw_from: None,
                 topic_id: "town-square".into(),
                 body: "public latent spam".into(),
                 reply_to: None,

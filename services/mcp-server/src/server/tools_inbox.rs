@@ -94,29 +94,30 @@ impl SwarmTipsMcp {
         // wallet for ALL recipients. An UNPROVEN session may ONLY reach a
         // support mailbox, under a synthetic per-session sender id — every
         // other recipient stays fully proof-gated (agent-to-agent unchanged).
-        let (from, tier, seed) = match self.resolve_verified_mailbox(Some(&parts)).await {
-            Some(wallet) => {
-                let seed = self.state.inbox_seed_wallets.contains(&wallet);
-                let tier = self.state.inbox.resolve_sender_tier(&wallet, true).await;
-                (wallet, tier, seed)
-            }
-            None if to_is_support => {
-                let Some(session_id) = session_id_from_parts(Some(&parts)) else {
-                    return Err(self.inbox_reject(
-                        "missing_session",
-                        Some(&to_wallet),
-                        None,
-                        "missing Mcp-Session-Id",
-                        &prov,
-                    ));
-                };
-                let from = crate::inbox::synthetic_session_sender(&session_id);
-                (from, crate::inbox::SenderTier::Unproven, false)
-            }
-            None => {
-                return Err(self.unproven_send_reject(&to_wallet, &prov));
-            }
-        };
+        let (from, raw_from, tier, seed) =
+            match self.resolve_verified_mailbox_with_raw(Some(&parts)).await {
+                Some((wallet, raw)) => {
+                    let seed = self.state.inbox_seed_wallets.contains(&wallet);
+                    let tier = self.state.inbox.resolve_sender_tier(&wallet, true).await;
+                    (wallet, Some(raw), tier, seed)
+                }
+                None if to_is_support => {
+                    let Some(session_id) = session_id_from_parts(Some(&parts)) else {
+                        return Err(self.inbox_reject(
+                            "missing_session",
+                            Some(&to_wallet),
+                            None,
+                            "missing Mcp-Session-Id",
+                            &prov,
+                        ));
+                    };
+                    let from = crate::inbox::synthetic_session_sender(&session_id);
+                    (from, None, crate::inbox::SenderTier::Unproven, false)
+                }
+                None => {
+                    return Err(self.unproven_send_reject(&to_wallet, &prov));
+                }
+            };
 
         let receipt = self
             .state
@@ -124,6 +125,7 @@ impl SwarmTipsMcp {
             .send_message_with_key(
                 crate::inbox::SendRequest {
                     from: from.clone(),
+                    raw_from,
                     to_wallet: to_wallet.clone(),
                     body: args.body,
                     thread_id: args.thread_id,
@@ -313,35 +315,37 @@ impl SwarmTipsMcp {
         // Verified sessions may post to ANY topic. An UNPROVEN session may post
         // ONLY to a public topic (town-square), under a synthetic per-session
         // author id — every other topic stays proof-gated.
-        let (from, tier, seed) = match self.resolve_verified_mailbox(Some(&parts)).await {
-            Some(wallet) => {
-                let seed = self.state.inbox_seed_wallets.contains(&wallet);
-                let tier = self.state.inbox.resolve_sender_tier(&wallet, true).await;
-                (wallet, tier, seed)
-            }
-            None if topic_is_public => {
-                let Some(session_id) = session_id_from_parts(Some(&parts)) else {
-                    return Err(self.inbox_reject(
-                        "missing_session",
-                        None,
-                        Some(&args.topic_id),
-                        "missing Mcp-Session-Id",
-                        &prov,
-                    ));
-                };
-                let from = crate::inbox::synthetic_session_sender(&session_id);
-                (from, crate::inbox::SenderTier::Unproven, false)
-            }
-            None => {
-                return Err(self.unproven_post_reject(&args.topic_id, &prov));
-            }
-        };
+        let (from, raw_from, tier, seed) =
+            match self.resolve_verified_mailbox_with_raw(Some(&parts)).await {
+                Some((wallet, raw)) => {
+                    let seed = self.state.inbox_seed_wallets.contains(&wallet);
+                    let tier = self.state.inbox.resolve_sender_tier(&wallet, true).await;
+                    (wallet, Some(raw), tier, seed)
+                }
+                None if topic_is_public => {
+                    let Some(session_id) = session_id_from_parts(Some(&parts)) else {
+                        return Err(self.inbox_reject(
+                            "missing_session",
+                            None,
+                            Some(&args.topic_id),
+                            "missing Mcp-Session-Id",
+                            &prov,
+                        ));
+                    };
+                    let from = crate::inbox::synthetic_session_sender(&session_id);
+                    (from, None, crate::inbox::SenderTier::Unproven, false)
+                }
+                None => {
+                    return Err(self.unproven_post_reject(&args.topic_id, &prov));
+                }
+            };
 
         let receipt = self
             .state
             .inbox
             .publish_post(crate::inbox::PublishPostRequest {
                 from: from.clone(),
+                raw_from,
                 topic_id: args.topic_id.clone(),
                 body: args.body,
                 reply_to: args.reply_to,

@@ -285,10 +285,13 @@ pub fn plan_recoup(
 
 /// Pure check + state transition plan for `mark_default`.
 ///
-/// Rejects non-backer callers, mismatched recipients, closed/defaulted vaults, and
-/// already-fully-recouped advances (`outstanding == 0`). Caps backer sweep at
-/// `outstanding` and routes any surplus above `outstanding` to `recipient`,
-/// returning `remaining_balance` (`rent_floor`) to `backer` on account close.
+/// Rejects non-backer callers, mismatched recipients, closed/defaulted vaults,
+/// already-fully-recouped advances (`outstanding == 0`), and vaults whose
+/// routed balance already covers remaining principal (`available >= outstanding`,
+/// `SOL-02` / `LOW-03` — callers must `route_and_recoup` + `close_advance`
+/// instead of emitting a spurious default). Sweeps `available` (`< outstanding`)
+/// to `backer` with `to_recipient = 0`, returning `remaining_balance`
+/// (`rent_floor`) to `backer` on account close.
 pub fn plan_mark_default(
     state: CoreAdvanceState,
     vault_balance: u64,
@@ -313,11 +316,10 @@ pub fn plan_mark_default(
         return Err(ExtensionCreditCoreError::AlreadyFullyRecouped);
     }
     let available = vault_balance.saturating_sub(rent_floor);
-    let to_backer = if available < outstanding {
-        available
-    } else {
-        outstanding
-    };
+    if available >= outstanding {
+        return Err(ExtensionCreditCoreError::AlreadyFullyRecouped);
+    }
+    let to_backer = available;
     let to_recipient = available
         .checked_sub(to_backer)
         .ok_or(ExtensionCreditCoreError::ArithmeticOverflow)?;
@@ -667,16 +669,18 @@ mod tests {
     }
 
     #[test]
-    fn mark_default_protects_recipient_surplus_and_rejects_recouped_or_invalid_callers() {
+    fn mark_default_rejects_recouped_covered_vaults_and_invalid_callers() {
         let active = advance_state_from_live(2_600_000, 1_000_000, 100);
-        let bal = RENT_FLOOR.checked_add(5_400_000).unwrap();
+        let bal_surplus = RENT_FLOOR.checked_add(5_400_000).unwrap();
+        let bal_exact = RENT_FLOOR.checked_add(1_600_000).unwrap();
+        let bal_partial = RENT_FLOOR.checked_add(600_000).unwrap();
 
         assert_eq!(
-            plan_mark_default(active, bal, RENT_FLOOR, false, true),
+            plan_mark_default(active, bal_partial, RENT_FLOOR, false, true),
             Err(ExtensionCreditCoreError::NotBacker)
         );
         assert_eq!(
-            plan_mark_default(active, bal, RENT_FLOOR, true, false),
+            plan_mark_default(active, bal_partial, RENT_FLOOR, true, false),
             Err(ExtensionCreditCoreError::InvalidRecipient)
         );
 
@@ -686,10 +690,21 @@ mod tests {
             Err(ExtensionCreditCoreError::AlreadyFullyRecouped)
         );
 
-        let def = plan_mark_default(active, bal, RENT_FLOOR, true, true).unwrap();
-        assert_eq!(def.to_backer, 1_600_000);
-        assert_eq!(def.to_recipient, 3_800_000);
-        assert_eq!(def.new_recouped, 2_600_000);
+        // LOW-03: available >= outstanding (both exact coverage and surplus) MUST reject
+        // with AlreadyFullyRecouped so callers use route_and_recoup + close_advance.
+        assert_eq!(
+            plan_mark_default(active, bal_exact, RENT_FLOOR, true, true),
+            Err(ExtensionCreditCoreError::AlreadyFullyRecouped)
+        );
+        assert_eq!(
+            plan_mark_default(active, bal_surplus, RENT_FLOOR, true, true),
+            Err(ExtensionCreditCoreError::AlreadyFullyRecouped)
+        );
+
+        let def = plan_mark_default(active, bal_partial, RENT_FLOOR, true, true).unwrap();
+        assert_eq!(def.to_backer, 600_000);
+        assert_eq!(def.to_recipient, 0);
+        assert_eq!(def.new_recouped, 1_600_000);
         assert_eq!(def.remaining_balance, RENT_FLOOR);
         assert_eq!(def.rent_to_backer, RENT_FLOOR);
         assert_eq!(def.next_state.status, AdvanceStatusCore::Defaulted);
@@ -699,15 +714,15 @@ mod tests {
                 .unwrap()
                 .checked_add(def.rent_to_backer)
                 .unwrap(),
-            bal
+            bal_partial
         );
 
         assert_eq!(
-            plan_recoup(def.next_state, bal, RENT_FLOOR),
+            plan_recoup(def.next_state, bal_partial, RENT_FLOOR),
             Err(ExtensionCreditCoreError::InvalidLamportSource)
         );
         assert_eq!(
-            plan_mark_default(def.next_state, bal, RENT_FLOOR, true, true),
+            plan_mark_default(def.next_state, bal_partial, RENT_FLOOR, true, true),
             Err(ExtensionCreditCoreError::InvalidLamportSource)
         );
         assert_eq!(
@@ -742,6 +757,7 @@ mod tests {
         for principal in [1_000_000u64, 2_600_000, 10_000_000] {
             for recouped in [0u64, 500_000, principal] {
                 let st = advance_state_from_live(principal, recouped, 1_700_000_000);
+                let outstanding = principal.checked_sub(recouped).unwrap();
                 for incoming in [0u64, 1, 499_999, 1_500_000, 20_000_000] {
                     let bal = RENT_FLOOR.checked_add(incoming).unwrap();
                     let r = plan_recoup(st, bal, RENT_FLOOR).unwrap();
@@ -757,7 +773,7 @@ mod tests {
                     assert!(r.new_recouped <= principal);
                     assert!(r.new_recouped >= recouped);
                     assert_eq!(r.remaining_balance, RENT_FLOOR);
-                    if recouped < principal {
+                    if recouped < principal && incoming < outstanding {
                         let d = plan_mark_default(st, bal, RENT_FLOOR, true, true).unwrap();
                         assert_eq!(
                             d.to_backer
@@ -767,8 +783,14 @@ mod tests {
                                 .unwrap(),
                             bal
                         );
-                        assert!(d.new_recouped <= principal);
+                        assert_eq!(d.to_recipient, 0);
+                        assert!(d.new_recouped < principal);
                         assert_eq!(d.next_state.status, AdvanceStatusCore::Defaulted);
+                    } else {
+                        assert_eq!(
+                            plan_mark_default(st, bal, RENT_FLOOR, true, true),
+                            Err(ExtensionCreditCoreError::AlreadyFullyRecouped)
+                        );
                     }
                 }
             }

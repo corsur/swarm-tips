@@ -276,7 +276,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "generate_video",
-        description = "[SPEND: 5 USDC] Generate a short-form video from a prompt or URL (x402 payment, Base/Ethereum/Polygon/Solana). First call returns `{status: \"payment_required\", payment_details}` — pay that amount to that address, then re-call with tx_signature to start generation. Poll the returned session_id with check_video_status. Tip: submit the video to a Shillbot task via shillbot_submit_work to earn back more than the spend.",
+        description = "[SPEND: 5 USDC] Generate a short-form video from a prompt or URL (x402 v2 USDC on Base or Solana). First call returns `{status: \"payment_required\", payment_details}` — sign a base64-encoded x402 v2 PaymentPayload (Payment-Signature) for Base or Solana USDC, then re-call with that payload to start generation. Poll session_id with check_video_status. Tip: submit the video via shillbot_submit_work to earn back more than the spend.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn generate_video(
@@ -1283,5 +1283,38 @@ mod reputation_v1_tests {
         assert_eq!(cw["solana_only"], true);
         assert_eq!(cw["has_standing"], false);
         assert!(cw["position"].is_null());
+    }
+
+    #[test]
+    fn e7_4_generate_video_docs_and_args_describe_base_solana_x402_v2() {
+        let tool = SwarmTipsMcp::declared_tools()
+            .into_iter()
+            .find(|t| t.name == "generate_video")
+            .expect("generate_video declared");
+        let desc = tool.description.as_deref().expect("description present");
+        assert!(desc.contains("Base"));
+        assert!(desc.contains("Solana"));
+        assert!(desc.contains("x402 v2"));
+        assert!(desc.contains("Payment-Signature"));
+        let lower = desc.to_lowercase();
+        assert!(!lower.contains("ethereum"));
+        assert!(!lower.contains("polygon"));
+        assert!(!lower.contains("tx_signature"));
+
+        let schema = serde_json::to_value(&tool.input_schema).expect("schema json");
+        let tx_doc = schema["properties"]["tx_signature"]["description"]
+            .as_str()
+            .expect("tx_signature description present");
+        assert!(tx_doc.contains("x402 v2"));
+        assert!(tx_doc.contains("Payment-Signature"));
+        assert!(tx_doc.contains("Base or Solana"));
+
+        // Wire compatibility: both `payment_signature` alias and `tx_signature` deserialize.
+        let by_alias: GenerateVideoArgs = serde_json::from_value(serde_json::json!({
+            "prompt": "demo",
+            "payment_signature": "b64-payload"
+        }))
+        .expect("payment_signature alias deserializes");
+        assert_eq!(by_alias.tx_signature.as_deref(), Some("b64-payload"));
     }
 }

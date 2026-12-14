@@ -42,6 +42,10 @@
 use crate::inbox::{MessageOut, ReadPage, SendReceipt, WebhookDoc};
 use serde_json::{json, Value};
 
+/// Advertised Google-A2A protocol version (matched by `agent_card_json()`
+/// and `/.well-known/agent-card.json`).
+pub const PROTOCOL_VERSION: &str = "0.3.0";
+
 // JSON-RPC 2.0 error codes (A2A uses the standard set for envelope errors).
 pub const PARSE_ERROR: i64 = -32700;
 pub const INVALID_REQUEST: i64 = -32600;
@@ -607,5 +611,12 @@ mod tests {
         };
         let redacted_cfg = webhook_to_push_config(Some("task:42"), &redacted_doc);
         assert!(redacted_cfg["pushNotificationConfig"]["token"].is_null());
+    }
+
+    #[test]
+    fn e6_7_a2a_protocol_version_matches_agent_card_v0_3_0() {
+        assert_eq!(PROTOCOL_VERSION, "0.3.0");
+        let card = crate::openapi::agent_card_json();
+        assert_eq!(card["protocolVersion"], "0.3.0");
     }
 }

@@ -414,6 +414,7 @@ impl SwarmTipsMcp {
             .inbox
             .send_message(crate::inbox::SendRequest {
                 from: from_mailbox.clone(),
+                raw_from: None,
                 to_wallet: args.to_wallet.clone(),
                 body: notice,
                 thread_id: args.thread_id,

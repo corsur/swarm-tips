@@ -193,6 +193,8 @@ async fn fetch_web_section(state: &TrafficStatsState) -> Value {
     json!({ "available": any_ok, "sites": sites })
 }
 
+const MAX_UMAMI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 async fn fetch_site(
     state: &TrafficStatsState,
     umami_base_url: &str,
@@ -201,14 +203,14 @@ async fn fetch_site(
 ) -> Result<Value, anyhow::Error> {
     // Share handshake: the share id resolves to the website id plus a
     // short-lived token that authenticates the stats endpoints.
-    let share: Value = state
+    let share_resp = state
         .http
         .get(format!("{umami_base_url}/api/share/{share_id}"))
         .send()
         .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .error_for_status()?;
+    let share: Value =
+        crate::read_response_json_capped(share_resp, MAX_UMAMI_RESPONSE_BYTES).await?;
     // Umami v3 field name; older releases used `id`.
     let website_id = share["websiteId"]
         .as_str()
@@ -273,7 +275,7 @@ async fn umami_get(
 ) -> Result<Value, anyhow::Error> {
     // v3 rejects share tokens presented outside a "share context" — the
     // context header is a literal "1" (mirrors useApi.ts in umami source).
-    Ok(state
+    let resp = state
         .http
         .get(url)
         .header("x-umami-share-token", share_token)
@@ -281,9 +283,8 @@ async fn umami_get(
         .query(query)
         .send()
         .await?
-        .error_for_status()?
-        .json()
-        .await?)
+        .error_for_status()?;
+    crate::read_response_json_capped(resp, MAX_UMAMI_RESPONSE_BYTES).await
 }
 
 /// Shape one site window from the three raw Umami responses. Pure — unit
@@ -688,5 +689,41 @@ mod tests {
         assert_eq!(web["available"], false);
         assert_eq!(web["sites"][0]["domain"], "swarm.tips");
         assert_eq!(web["sites"][0]["available"], false);
+    }
+
+    #[tokio::test]
+    async fn f4_9_umami_fetch_rejects_oversized_response_body() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/share/tok"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("x".repeat(MAX_UMAMI_RESPONSE_BYTES.saturating_add(1))),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let state = TrafficStatsState::new(
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("client builds"),
+            "test-project".to_string(),
+            Some(server.uri()),
+            Some(r#"{"swarm.tips": "tok"}"#.to_string()),
+        );
+        let err = fetch_site(&state, &server.uri(), "swarm.tips", "tok")
+            .await
+            .expect_err("oversized Umami share body must abort");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "expected size-cap error, got: {err}"
+        );
     }
 }

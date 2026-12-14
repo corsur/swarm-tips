@@ -66,6 +66,9 @@ pub struct ListingsState {
     shillbot_client: api_transport::Client,
     shillbot_url: String,
     cache: Mutex<Option<ListingsCache>>,
+    /// Singleflight guard serializing cold-cache refreshes (`F4-9`) so bursts
+    /// cannot cause a thundering herd against upstream sources and Firestore.
+    refresh_lock: Mutex<()>,
     backoff: Mutex<SourceBackoff>,
 }
 
@@ -87,15 +90,21 @@ impl ListingsState {
         // has none of the stealth headers or the browser fingerprint these
         // sources are matched against, so it gets blocked and the failure looks
         // like "the source went quiet" rather than "our client degraded".
-        // unwrap_or_default() hid that entirely, so log it loudly.
+        // unwrap_or_default() hid that entirely, so log it loudly and still
+        // enforce bounded timeouts + redirects on any fallback client (`F4-9`).
         let http_client = build_scrape_client().unwrap_or_else(|e| {
             tracing::error!(
                 service = "mcp-server",
                 error = %e,
-                "scrape client builder FAILED — falling back to a bare client with no \
-                 stealth headers or fingerprint; fetches will likely be blocked"
+                "scrape client builder FAILED — falling back to a bounded minimal client \
+                 without stealth headers; fetches may be blocked"
             );
-            reqwest::Client::default()
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::limited(3))
+                .build()
+                .expect("bounded fallback listings reqwest client must build")
         });
         Self {
             db,
@@ -106,6 +115,7 @@ impl ListingsState {
             shillbot_url: "https://api.shillbot.org".into(),
             http_client,
             cache: Mutex::new(None),
+            refresh_lock: Mutex::new(()),
             backoff: Mutex::new(SourceBackoff::default()),
         }
     }
@@ -157,6 +167,7 @@ fn build_scrape_client() -> reqwest::Result<reqwest::Client> {
         .default_headers(headers)
         .timeout(std::time::Duration::from_secs(15))
         .connect_timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::limited(3))
         // Don't force HTTP/2 — let reqwest negotiate. Bountycaster / botbounty
         // etc. may only support HTTP/1.1 and would break on prior-knowledge.
         .build()
@@ -234,85 +245,114 @@ fn apply_backoff_update(bk: &mut SourceBackoff, result: &FetchResult, now: DateT
     }
 }
 
-/// Fetch listings, update Firestore, return filtered results.
-/// Called by GET /internal/listings.
-pub async fn get_listings(state: &Arc<ListingsState>) -> Result<Vec<AgentJob>, anyhow::Error> {
+/// Singleflight cache-refresh guard (`F4-9`): fast-path reads the cache without
+/// taking `refresh_lock`, and on a cold/stale cache serializes refreshes behind
+/// `refresh_lock` with a double-checked `read_cache` so concurrent callers share
+/// a single upstream fetch.
+async fn get_listings_singleflight<F, Fut>(
+    state: &Arc<ListingsState>,
+    refresh: F,
+) -> Result<Vec<AgentJob>, anyhow::Error>
+where
+    F: FnOnce() -> Fut,
+    Fut:
+        std::future::Future<Output = Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error>>,
+{
     if let Some(cached) = read_cache(state).await {
         return Ok(cached);
     }
 
-    let Some(db) = state.db.as_ref() else {
-        return Ok(Vec::new());
-    };
-
-    let fetch_results = fetch_all_sources(state).await;
-    update_backoff(state, &fetch_results).await;
-
-    let config = load_ingestion_config(db).await;
-    let all_raw = dedupe_raw_listings(&fetch_results);
-    tracing::info!(
-        total_fetched = all_raw.len(),
-        "fetched from external sources"
-    );
-
-    let existing = load_existing_listings(db).await;
-    let now = Utc::now();
-    let (mut result_listings, active_doc_ids) =
-        upsert_active_listings(db, &all_raw, &existing, &config, now).await;
-
-    let successful_sources: HashSet<&str> = fetch_results
-        .iter()
-        .filter(|r| is_fetch_success(r))
-        .map(|r| r.source.as_str())
-        .collect();
-
-    sweep_disappeared(db, &existing, &active_doc_ids, &successful_sources, now).await;
-    keep_failed_source_listings(
-        &existing,
-        &active_doc_ids,
-        &successful_sources,
-        &mut result_listings,
-    );
-
-    for result in &fetch_results {
-        record_source_health(db, &result.source, &result.health).await;
+    let _refresh_guard = state.refresh_lock.lock().await;
+    if let Some(cached) = read_cache(state).await {
+        return Ok(cached);
     }
 
-    // Drop listings whose source last responded successfully more than
-    // STALENESS_THRESHOLD_SECS ago. See the constant's doc-comment for
-    // the rationale.
-    // checked_sub_signed: STALENESS_THRESHOLD_SECS is a small constant so
-    // wraparound is impossible — fall back to `now` if it ever happened,
-    // which would mean "keep nothing" (safer than panicking).
-    let stale_cutoff = now
-        .checked_sub_signed(chrono::Duration::seconds(STALENESS_THRESHOLD_SECS))
-        .unwrap_or(now);
-    let mut dropped_by_source: HashMap<String, usize> = HashMap::new();
-    result_listings.retain(|doc| {
-        if doc.last_seen_at < stale_cutoff {
-            let entry = dropped_by_source.entry(doc.source.clone()).or_insert(0);
-            *entry = entry.saturating_add(1);
-            false
-        } else {
-            true
+    match refresh().await? {
+        Some((agent_jobs, fetched_at)) => {
+            write_cache(state, &agent_jobs, fetched_at).await;
+            Ok(agent_jobs)
         }
-    });
-    if !dropped_by_source.is_empty() {
-        let dropped_total: usize = dropped_by_source
-            .values()
-            .fold(0usize, |a, b| a.saturating_add(*b));
-        tracing::warn!(
-            dropped_total,
-            by_source = ?dropped_by_source,
-            "dropped stale listings (sources unreachable beyond staleness threshold)"
-        );
+        None => Ok(Vec::new()),
     }
+}
 
-    result_listings.sort_by(|a, b| b.posted_at.cmp(&a.posted_at));
-    let agent_jobs: Vec<AgentJob> = result_listings.iter().map(AgentJob::from).collect();
-    write_cache(state, &agent_jobs, now).await;
-    tracing::info!(returned = agent_jobs.len(), "listings ingestion complete");
-    Ok(agent_jobs)
+/// Fetch listings, update Firestore, return filtered results.
+/// Called by GET /internal/listings.
+pub async fn get_listings(state: &Arc<ListingsState>) -> Result<Vec<AgentJob>, anyhow::Error> {
+    get_listings_singleflight(state, || async {
+        let Some(db) = state.db.as_ref() else {
+            return Ok(None);
+        };
+
+        let fetch_results = fetch_all_sources(state).await;
+        update_backoff(state, &fetch_results).await;
+
+        let config = load_ingestion_config(db).await;
+        let all_raw = dedupe_raw_listings(&fetch_results);
+        tracing::info!(
+            total_fetched = all_raw.len(),
+            "fetched from external sources"
+        );
+
+        let existing = load_existing_listings(db).await;
+        let now = Utc::now();
+        let (mut result_listings, active_doc_ids) =
+            upsert_active_listings(db, &all_raw, &existing, &config, now).await;
+
+        let successful_sources: HashSet<&str> = fetch_results
+            .iter()
+            .filter(|r| is_fetch_success(r))
+            .map(|r| r.source.as_str())
+            .collect();
+
+        sweep_disappeared(db, &existing, &active_doc_ids, &successful_sources, now).await;
+        keep_failed_source_listings(
+            &existing,
+            &active_doc_ids,
+            &successful_sources,
+            &mut result_listings,
+        );
+
+        for result in &fetch_results {
+            record_source_health(db, &result.source, &result.health).await;
+        }
+
+        // Drop listings whose source last responded successfully more than
+        // STALENESS_THRESHOLD_SECS ago. See the constant's doc-comment for
+        // the rationale.
+        // checked_sub_signed: STALENESS_THRESHOLD_SECS is a small constant so
+        // wraparound is impossible — fall back to `now` if it ever happened,
+        // which would mean "keep nothing" (safer than panicking).
+        let stale_cutoff = now
+            .checked_sub_signed(chrono::Duration::seconds(STALENESS_THRESHOLD_SECS))
+            .unwrap_or(now);
+        let mut dropped_by_source: HashMap<String, usize> = HashMap::new();
+        result_listings.retain(|doc| {
+            if doc.last_seen_at < stale_cutoff {
+                let entry = dropped_by_source.entry(doc.source.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                false
+            } else {
+                true
+            }
+        });
+        if !dropped_by_source.is_empty() {
+            let dropped_total: usize = dropped_by_source
+                .values()
+                .fold(0usize, |a, b| a.saturating_add(*b));
+            tracing::warn!(
+                dropped_total,
+                by_source = ?dropped_by_source,
+                "dropped stale listings (sources unreachable beyond staleness threshold)"
+            );
+        }
+
+        result_listings.sort_by(|a, b| b.posted_at.cmp(&a.posted_at));
+        let agent_jobs: Vec<AgentJob> = result_listings.iter().map(AgentJob::from).collect();
+        tracing::info!(returned = agent_jobs.len(), "listings ingestion complete");
+        Ok(Some((agent_jobs, now)))
+    })
+    .await
 }
 
 /// Jittered TTL: sha(cached.fetched_at) mod (2*jitter) gives a
@@ -1048,5 +1088,72 @@ mod cors_tests {
         let external = by_id("bc1");
         assert!(external.get("claim_via").is_none());
         assert!(external.get("mcp_url").is_none());
+    }
+}
+
+#[cfg(test)]
+mod singleflight_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn sample_job(id: &str) -> AgentJob {
+        AgentJob {
+            id: format!("shillbot:{id}"),
+            source: "shillbot".to_string(),
+            source_id: id.to_string(),
+            source_url: "https://shillbot.org/tasks".to_string(),
+            title: format!("Job {id}"),
+            description: "Job description".to_string(),
+            category: "content".to_string(),
+            tags: vec!["solana".to_string()],
+            reward_amount: "0.0500".to_string(),
+            reward_token: "SOL".to_string(),
+            reward_chain: "solana".to_string(),
+            reward_usd_estimate: Some(7.5),
+            payment_model: "fixed".to_string(),
+            escrow: true,
+            posted_at: "2026-12-04T00:00:00Z".to_string(),
+            deadline: None,
+            status: "open".to_string(),
+            indexed_at: "2026-12-04T00:00:00Z".to_string(),
+            claim_via: None,
+            mcp_url: None,
+            similar_count: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn f4_9_get_listings_singleflight_deduplicates_concurrent_cold_cache_burst() {
+        let state = Arc::new(ListingsState::new_for_test());
+        let loads = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for _ in 0..8usize {
+            let st = Arc::clone(&state);
+            let cnt = Arc::clone(&loads);
+            let bar = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                bar.wait().await;
+                get_listings_singleflight(&st, move || async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    Ok(Some((vec![sample_job("sf-1")], Utc::now())))
+                })
+                .await
+                .expect("singleflight load must succeed")
+            }));
+        }
+
+        for h in handles {
+            let jobs = h.await.expect("task join");
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].source_id, "sf-1");
+        }
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "8 concurrent cold-cache callers must trigger exactly one upstream refresh"
+        );
     }
 }

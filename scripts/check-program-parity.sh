@@ -19,9 +19,9 @@ set -euo pipefail
 
 PROGRAMS=(
   "coordination_game:2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P:16384"
-  "shillbot:2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi:256"
-  "extension_credit:Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh:256"
-  "extension_registry:H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j:256"
+  "shillbot:2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi:4096"
+  "extension_credit:Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh:4096"
+  "extension_registry:H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j:4096"
 )
 
 drift_count=0

@@ -306,7 +306,12 @@ impl Inbox {
             .await
             .context("commit keyed inbox delivery")??;
         if fresh {
-            self.archive_inbox_message(&proposed.message, Some(req.tier));
+            self.archive_inbox_message_with_raw(
+                &proposed.message,
+                Some(req.tier),
+                req.raw_from.as_deref(),
+                Some(&req.to_wallet),
+            );
             self.notify_recipient_webhook(&to, &req.from, &thread_id, &receipt.msg_id, now)
                 .await;
             self.notify_support_responder(
@@ -358,6 +363,7 @@ mod tests {
         let inbox = Inbox::new(db.clone(), None, String::new(), String::new(), None);
         let request = |body: &str| SendRequest {
             from: sender.clone(),
+            raw_from: None,
             to_wallet: recipient.clone(),
             body: body.into(),
             thread_id: Some("delivery-check".into()),

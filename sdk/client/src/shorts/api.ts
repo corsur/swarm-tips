@@ -1,13 +1,11 @@
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import { HttpClient, type HttpClientOptions } from "../http.js";
 
-export type ShortGenMode = "marketing" | "story";
 export type ShortStatus = "pending_payment" | "generating" | "complete" | "failed";
 
 export interface CreateShortRequest {
   prompt?: string;
   url?: string;
-  mode?: ShortGenMode;
 }
 
 export interface CreateShortResponse {
@@ -18,12 +16,14 @@ export interface CreateShortResponse {
 export interface CreateShortCryptoRequest {
   prompt?: string;
   url?: string;
-  mode?: ShortGenMode;
-  tx_signature?: string;
 }
 
 export interface CreateShortCryptoOptions {
-  /** Base64 x402 `Payment-Signature` header for paid USDC requests. */
+  /**
+   * Base64-encoded x402 v2 `Payment-Signature` request header authorizing a USDC
+   * payment on Base (`eip155:8453`) or Solana (`solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`).
+   * Obtain payment requirements first by calling `createCrypto` without this header (HTTP 402).
+   */
   paymentSignature?: string;
   /** Optional explicit Bearer token override. */
   token?: string | null;
@@ -60,6 +60,7 @@ export const DEFAULT_SHORTS_BASE_URL = PLATFORM_CONSTANTS.hosts.shillbot_api;
 
 /**
  * Pure-HTTP, zero-Web3 client for Short-Form Video generation (`/shorts/*` & `/campaigns/:id/shorts`).
+ * Supports Stripe Checkout (`/shorts/create`) and x402 v2 Base + Solana USDC (`/shorts/create-crypto`).
  */
 export class ShortsClient {
   readonly http: HttpClient;
@@ -80,8 +81,11 @@ export class ShortsClient {
   }
 
   /**
-   * Initiate or settle an x402 USDC crypto short video session (`POST /shorts/create-crypto`).
-   * Supports both the `Payment-Signature` header and structured `402 Payment Required` discovery.
+   * Initiate or settle an x402 v2 USDC crypto short video session (`POST /shorts/create-crypto`)
+   * payable in USDC on Base (`eip155:8453`) or Solana (`solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`).
+   * Call once without `paymentSignature` to receive structured HTTP 402 `PAYMENT-REQUIRED`
+   * discovery details, then retry with the signed x402 payload in `options.paymentSignature`
+   * (sent as the `Payment-Signature` HTTP header; never put a raw tx signature in the JSON body).
    */
   async createCrypto(
     body: CreateShortCryptoRequest,

@@ -27,6 +27,7 @@
 import { execFileSync } from "child_process";
 import { readFileSync } from "fs";
 import { homedir } from "os";
+import { resolve } from "path";
 import { expect } from "chai";
 import { Connection, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import {
@@ -72,7 +73,7 @@ const CONTRACT = (process.env.CONTRACT ??
 const SOLANA_CHAIN_ID = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
 const IDL_PATH =
   process.env.IDL_PATH ??
-  `${homedir()}/swarm/swarm-tips-repo/target/idl/coordination_game.json`;
+  resolve(__dirname, "../../target/idl/coordination_game.json");
 // Tournament 2 on devnet is current-layout (122 bytes); tournament 1 is a stale
 // 98-byte account from an older program version that the current program can't
 // deserialize (AccountDidNotDeserialize). settle_xmatch derives the tournament

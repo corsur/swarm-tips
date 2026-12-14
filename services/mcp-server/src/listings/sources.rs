@@ -6,6 +6,9 @@ use std::time::Instant;
 /// orchestrator's own 100 max-per-request cap so the whole open queue surfaces,
 /// while still bounding the loop against an unbounded upstream response.
 const MAX_SHILLBOT_TASKS: usize = 200;
+const MAX_BOUNTY_API_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SHILLBOT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DEFILLAMA_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Result of fetching from one source: listings + health check data.
 pub struct FetchResult {
@@ -76,10 +79,11 @@ pub async fn fetch_botbounty(client: &reqwest::Client) -> FetchResult {
         let status = res.status().as_u16();
         if !res.status().is_success() {
             tracing::warn!(source = "botbounty", status, "non-success response");
-            return Ok::<(Vec<RawListing>, u16), reqwest::Error>((vec![], status));
+            return Ok::<(Vec<RawListing>, u16), anyhow::Error>((vec![], status));
         }
 
-        let data: serde_json::Value = res.json().await?;
+        let data: serde_json::Value =
+            crate::read_response_json_capped(res, MAX_BOUNTY_API_BYTES).await?;
         let bounties = if data.is_array() {
             data.as_array().cloned().unwrap_or_default()
         } else {
@@ -185,10 +189,11 @@ pub async fn fetch_shillbot(client: &api_transport::Client, base_url: &str) -> F
         let status = res.status().as_u16();
         if !res.status().is_success() {
             tracing::warn!(source = "shillbot", status, "non-success response");
-            return Ok::<(Vec<RawListing>, u16), api_transport::TransportError>((vec![], status));
+            return Ok::<(Vec<RawListing>, u16), anyhow::Error>((vec![], status));
         }
 
-        let data: serde_json::Value = res.json().await?;
+        let data: serde_json::Value =
+            crate::read_response_json_capped(res, MAX_SHILLBOT_RESPONSE_BYTES).await?;
         let tasks = data
             .get("tasks")
             .and_then(|t| t.as_array())
@@ -349,10 +354,11 @@ pub async fn fetch_defillama_ai_agents(client: &reqwest::Client) -> FetchResult 
         let status = res.status().as_u16();
         if !res.status().is_success() {
             tracing::warn!(source = "defillama-ai", status, "non-success response");
-            return Ok::<(Vec<RawListing>, u16), reqwest::Error>((vec![], status));
+            return Ok::<(Vec<RawListing>, u16), anyhow::Error>((vec![], status));
         }
 
-        let data: serde_json::Value = res.json().await?;
+        let data: serde_json::Value =
+            crate::read_response_json_capped(res, MAX_DEFILLAMA_RESPONSE_BYTES).await?;
         let protocols = data.as_array().cloned().unwrap_or_default();
 
         // Bounded loop: DefiLlama returns ~7K protocols, we filter on category.
@@ -477,10 +483,11 @@ pub async fn fetch_bountycaster(client: &reqwest::Client) -> FetchResult {
         let status = res.status().as_u16();
         if !res.status().is_success() {
             tracing::warn!(source = "bountycaster", status, "non-success response");
-            return Ok::<(Vec<RawListing>, u16), reqwest::Error>((vec![], status));
+            return Ok::<(Vec<RawListing>, u16), anyhow::Error>((vec![], status));
         }
 
-        let data: serde_json::Value = res.json().await?;
+        let data: serde_json::Value =
+            crate::read_response_json_capped(res, MAX_BOUNTY_API_BYTES).await?;
         let bounties = if data.is_array() {
             data.as_array().cloned().unwrap_or_default()
         } else {
@@ -569,10 +576,11 @@ pub async fn fetch_0xwork(client: &reqwest::Client) -> FetchResult {
         let status = res.status().as_u16();
         if !res.status().is_success() {
             tracing::warn!(source = "0xwork", status, "non-success response");
-            return Ok::<(Vec<RawListing>, u16), reqwest::Error>((vec![], status));
+            return Ok::<(Vec<RawListing>, u16), anyhow::Error>((vec![], status));
         }
 
-        let data: serde_json::Value = res.json().await?;
+        let data: serde_json::Value =
+            crate::read_response_json_capped(res, MAX_BOUNTY_API_BYTES).await?;
         let tasks = if data.is_array() {
             data.as_array().cloned().unwrap_or_default()
         } else {
@@ -1098,5 +1106,38 @@ mod tests {
         let listing = parse_defillama_protocol(&json).expect("should parse");
         assert!(listing.description.contains("Quietproto"));
         assert!(listing.description.contains("(no description)"));
+    }
+
+    #[tokio::test]
+    async fn f4_9_fetch_shillbot_rejects_oversized_response_body() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let oversized = vec![b'x'; MAX_SHILLBOT_RESPONSE_BYTES.saturating_add(1)];
+        Mock::given(method("GET"))
+            .and(path("/tasks"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(oversized),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            api_transport::Client::new(reqwest::Client::new(), std::time::Duration::from_secs(5));
+        let result = fetch_shillbot(&client, &server.uri()).await;
+        assert!(result.listings.is_empty());
+        let err = result
+            .health
+            .error
+            .as_deref()
+            .expect("oversized response must record error");
+        assert!(
+            err.contains("exceeds"),
+            "expected response-size ceiling error, got: {err}"
+        );
     }
 }

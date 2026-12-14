@@ -33,8 +33,12 @@ pub const PROTOCOL_MATH_V2_REL_LEAN: &str =
     "proofs/SwarmProofs/SwarmProofs/Chains/ProtocolMath/Defs/V2.lean";
 pub const PROTOCOL_MATH_V2_FROZEN_SHA256: &str =
     "c2ed0edefe871ee8ab937cc96b09b5605f74163c8fcdd0f26ba1a899f724fdf2";
-pub const PROTOCOL_MATH_REL_LEAN: &str =
+pub const PROTOCOL_MATH_V3_REL_LEAN: &str =
     "proofs/SwarmProofs/SwarmProofs/Chains/ProtocolMath/Defs/V3.lean";
+pub const PROTOCOL_MATH_V3_FROZEN_SHA256: &str =
+    "065e96fe21d41b9fd0c6bce132bb46b901332e3df0d55cf40cd67e7ef03b0b5f";
+pub const PROTOCOL_MATH_REL_LEAN: &str =
+    "proofs/SwarmProofs/SwarmProofs/Chains/ProtocolMath/Defs/V4.lean";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RustType {
@@ -1037,7 +1041,7 @@ SPDX-License-Identifier: Apache-2.0
 -/
 
 /-!
-# Mechanically Extracted Rust Settlement Core (`crates/protocol-math/src/lib.rs`, V3)
+# Mechanically Extracted Rust Settlement Core (`crates/protocol-math/src/lib.rs`, V4)
 
 DO NOT EDIT BY HAND.
 Generated deterministically by `cargo xtask extract-protocol-math-lean` directly
@@ -1051,13 +1055,14 @@ Source SHA-256: `",
 Models exact Rust `u64` (`0 .. 2^64 - 1`) and `u128` (`0 .. 2^128 - 1`) checked/saturating
 arithmetic semantics (`Option UInt64` for overflow/underflow/div-by-zero rejection),
 including live-contract-aligned V2 payout (`compute_task_payout_v2`), 9-outcome
-cross-chain leg settlement (`compute_xleg_split_v2`), and explicit `u64::MAX`-guarded
+cross-chain leg settlement (`compute_xleg_split_v2`), `available >= outstanding`
+rejection in `compute_mark_default` (`LOW-03`), and explicit `u64::MAX`-guarded
 `mul_div_u64` (aligned with zero-axiom Charon + Aeneas extraction), inside
-`namespace ProtocolMathV3` so frozen `Defs.V1` and `Defs.V2` remain immutable and
-collision-free.
+`namespace ProtocolMathV4` so frozen `Defs.V1`, `Defs.V2`, and `Defs.V3` remain
+immutable and collision-free.
 -/
 
-namespace ProtocolMathV3
+namespace ProtocolMathV4
 
 /-- Exact `2^64` modulus matching Rust `u64::MAX + 1`. -/
 def U64_MOD : Nat := 18446744073709551616
@@ -1201,8 +1206,9 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
   some { to_backer := 2600000, to_recipient := 2800000, new_recouped := 2600000, remaining_balance := 1224280 }\n\
 #guard compute_route_and_recoup 2000000 1224280 100 101 = none\n\
 #guard compute_mark_default 1224280 1224280 2600000 2600000 = none\n\
-#guard compute_mark_default 6624280 1224280 2600000 1000000 =\n\
-  some { to_backer := 1600000, to_recipient := 3800000, new_recouped := 2600000, remaining_balance := 1224280 }\n\
+#guard compute_mark_default 6624280 1224280 2600000 1000000 = none\n\
+#guard compute_mark_default 1824280 1224280 2600000 1000000 =\n\
+  some { to_backer := 600000, to_recipient := 0, new_recouped := 1600000, remaining_balance := 1224280 }\n\
 #guard compute_task_payout 10000000 1000000 700000 1000000 1000 =\n\
   some { payment_amount := 9000000, fee_amount := 1000000, client_refund := 0 }\n\
 #guard compute_task_payout 10000000 699999 700000 1000000 1000 =\n\
@@ -1232,18 +1238,18 @@ def u128ToU64 (x : Nat) : Option UInt64 :=
         );
     }
 
-    out.push_str("\nend ProtocolMathV3\n");
+    out.push_str("\nend ProtocolMathV4\n");
     Ok(out)
 }
 
 /// Mechanically extract `crates/protocol-math/src/lib.rs` source bytes into a
-/// self-contained Lean 4 (`v4.33.0-rc2`) `Defs/V3.lean` module.
+/// self-contained Lean 4 (`v4.33.0-rc2`) `Defs/V4.lean` module.
 pub fn extract_rust_source_to_lean(rust_source: &str) -> Result<String> {
     extract_rust_source_to_lean_internal(rust_source, true)
 }
 
 pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Result<()> {
-    // Always verify frozen V1.lean and V2.lean remain untouched.
+    // Always verify frozen V1.lean, V2.lean, and V3.lean remain untouched.
     for (label, rel_path, expected_sha) in [
         (
             "V1",
@@ -1254,6 +1260,11 @@ pub fn run_extract_protocol_math_lean(repo_root: &Path, check_only: bool) -> Res
             "V2",
             PROTOCOL_MATH_V2_REL_LEAN,
             PROTOCOL_MATH_V2_FROZEN_SHA256,
+        ),
+        (
+            "V3",
+            PROTOCOL_MATH_V3_REL_LEAN,
+            PROTOCOL_MATH_V3_FROZEN_SHA256,
         ),
     ] {
         let frozen_path = repo_root.join(rel_path);

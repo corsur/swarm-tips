@@ -1496,6 +1496,8 @@ fn events_from_logs(logs: &[String]) -> Vec<ChainEvent> {
     events_from_logs_for_program(logs, crate::solana_reads::SHILLBOT_PROGRAM_ID_BASE58)
 }
 
+const MAX_REPUTATION_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 async fn rpc_call(
     http: &reqwest::Client,
     rpc_url: &str,
@@ -1505,7 +1507,9 @@ async fn rpc_call(
     let body = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
     });
-    let resp: serde_json::Value = http.post(rpc_url).json(&body).send().await?.json().await?;
+    let raw_resp = http.post(rpc_url).json(&body).send().await?;
+    let resp: serde_json::Value =
+        crate::read_response_json_capped(raw_resp, MAX_REPUTATION_RPC_RESPONSE_BYTES).await?;
     if let Some(err) = resp.get("error") {
         anyhow::bail!("{method} RPC error: {err}");
     }

@@ -1,17 +1,17 @@
 /**
- * MAINNET LeanProof e2e via mcp.swarm.tips (non-custodial): register → claim →
- * submit a real proof → WAIT FOR SETTLEMENT AND ASSERT THE AGENT WAS PAID.
- * Agent = worker wallet (NOT the attester/client, clears both on-chain guards).
- * verify+finalize run server-side (attestation-pipeline).
- *   AGENT_KEYPAIR=… TASK_ID=… PROOF_URL=… npx tsx tests/live/shillbot-mcp-lean-mainnet.ts
+ * MAINNET LeanProof (platform 10, Open-Competition M2) e2e via mcp.swarm.tips
+ * (non-custodial):
+ *   register_wallet → agent_verify_wallet → shillbot_submit_work ($0 gas M2 attempt)
+ *   → poll attempt to "passed" → shillbot_verify_task (1-tx Open->Verified bundle)
+ *   → shillbot_submit_tx action="verify" → wait for settlement & assert payment > 0.
  *
- * This is the ONLY mainnet LeanProof path — the attester cells are devnet — so
- * it is worth keeping, but it previously ended at "submit_work broadcast" and
- * printed "Poll task state / agent balance". It asserted NOTHING. A proof the
- * runner rejects scores 0, refunds the client, and still reaches `finalized`;
- * this script exited 0 either way, on mainnet, having spent real SOL on the
- * claim. The settlement wait below is the whole point of the file.
+ * Agent = worker wallet (NOT the attester/client, clears both on-chain guards).
+ * Usage:
+ *   AGENT_KEYPAIR=… TASK_ID=… (PROOF_URL=… | PROOF_FILE=… | UPLOAD_ID=…) \
+ *     npx tsx tests/live/shillbot-mcp-lean-mainnet.ts
  */
+import { createPrivateKey, sign as cryptoSign } from "node:crypto";
+import { utils } from "@coral-xyz/anchor";
 import { Keypair, Transaction, VersionedTransaction } from "@solana/web3.js";
 import { verifyBuiltTransaction } from "@swarm-tips/client";
 import { readFileSync } from "fs";
@@ -19,26 +19,44 @@ import { McpClient } from "./mcp-client";
 
 const MCP_URL = process.env.MCP_URL ?? "https://mcp.swarm.tips";
 const NETWORK = "mainnet";
-/** Required env, rejected at the boundary. Non-null assertions turned an unset
- *  var into the string "undefined" reaching the MCP server, or a
- *  readFileSync(undefined) stack — both after connecting, neither naming the
- *  actual mistake. */
+
 function required(name: string): string {
   const v = process.env[name];
   if (!v)
     throw new Error(
       `${name} is required. Usage: AGENT_KEYPAIR=<path> TASK_ID=<id> ` +
-        `PROOF_URL=<https url> npx tsx tests/live/shillbot-mcp-lean-mainnet.ts`
+        `(PROOF_URL=<https url> | PROOF_FILE=<path.lean> | UPLOAD_ID=<id>) ` +
+        `npx tsx tests/live/shillbot-mcp-lean-mainnet.ts`
     );
   return v;
 }
 
 const TASK_ID = required("TASK_ID");
-const PROOF_URL = required("PROOF_URL");
+const PROOF_URL = process.env.PROOF_URL?.trim() || undefined;
+const PROOF_FILE = process.env.PROOF_FILE?.trim() || undefined;
+const UPLOAD_ID = process.env.UPLOAD_ID?.trim() || undefined;
+const ARTIFACT_KIND = process.env.ARTIFACT_KIND?.trim() || undefined;
+if (!PROOF_URL && !PROOF_FILE && !UPLOAD_ID) {
+  throw new Error(
+    "One of PROOF_URL, PROOF_FILE, or UPLOAD_ID is required to submit a LeanProof M2 attempt."
+  );
+}
 const agent = Keypair.fromSecretKey(
   Uint8Array.from(JSON.parse(readFileSync(required("AGENT_KEYPAIR"), "utf8")))
 );
 const wallet = agent.publicKey.toBase58();
+
+function signEd25519Nonce(secretKey: Uint8Array, nonce: string): string {
+  const secret = Buffer.from(secretKey).subarray(0, 32);
+  const derPrivPrefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const privKey = createPrivateKey({
+    key: Buffer.concat([derPrivPrefix, secret]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const sig = cryptoSign(null, Buffer.from(nonce, "utf8"), privKey);
+  return utils.bytes.bs58.encode(sig);
+}
 
 function signBase64(unsigned: string, signer: Keypair): string {
   const raw = Buffer.from(unsigned, "base64");
@@ -53,23 +71,25 @@ function signBase64(unsigned: string, signer: Keypair): string {
   }
 }
 
-async function signSubmit(
+async function signSubmitTx(
   mcp: McpClient,
-  action: "claim" | "submit",
-  tool: string,
-  args: Record<string, unknown>,
-  taskPda?: string
-): Promise<unknown> {
-  const built = (await mcp.call(tool, args)) as {
+  action: "submit" | "verify" | "finalize",
+  built: {
     unsigned_tx?: string;
     transaction?: string;
     task_pda?: string;
-  };
+  },
+  taskPda?: string,
+  contentId?: string
+): Promise<unknown> {
   const unsigned = built.unsigned_tx ?? built.transaction;
-  if (!unsigned)
+  if (!unsigned) {
     throw new Error(
-      `${tool} returned no tx: ${JSON.stringify(built).slice(0, 200)}`
+      `${action} returned no unsigned transaction: ${JSON.stringify(
+        built
+      ).slice(0, 200)}`
     );
+  }
   const expectedTaskPda =
     taskPda ??
     (typeof built.task_pda === "string" ? built.task_pda : undefined);
@@ -80,16 +100,13 @@ async function signSubmit(
       network: NETWORK,
       wallet,
       taskPda: expectedTaskPda,
-      contentId:
-        action === "submit" && typeof args.content_id === "string"
-          ? args.content_id
-          : undefined,
+      contentId: action === "submit" ? contentId : undefined,
     },
     `live.shillbotMcpLeanMainnet.${action}`
   );
   const signed = signBase64(unsigned, agent);
   return mcp.call("shillbot_submit_tx", {
-    task_id: args.task_id,
+    task_id: TASK_ID,
     action,
     signed_transaction: signed,
     network: NETWORK,
@@ -100,49 +117,138 @@ async function main(): Promise<void> {
   console.log(`MCP: ${MCP_URL}\nagent: ${wallet}\ntask: ${TASK_ID}`);
   const mcp = new McpClient(MCP_URL);
   await mcp.connect();
+
+  // 1) Register and verify wallet ownership via `agent_verify_wallet` (required
+  //    for private Shillbot task submission/verify tools).
   const reg = (await mcp.call("register_wallet", { pubkey: wallet })) as {
     status?: string;
+    verify_nonce?: string;
   };
   console.log(`register_wallet → ${reg.status}`);
+  let nonce = typeof reg.verify_nonce === "string" ? reg.verify_nonce : null;
+  if (!nonce) {
+    const challenge = (await mcp.call("agent_verify_wallet", {})) as {
+      nonce?: string;
+    };
+    nonce = typeof challenge.nonce === "string" ? challenge.nonce : null;
+  }
+  if (!nonce) {
+    throw new Error("agent_verify_wallet did not return a challenge nonce");
+  }
+  const sig = signEd25519Nonce(agent.secretKey, nonce);
+  const verified = (await mcp.call("agent_verify_wallet", {
+    nonce,
+    signature: sig,
+  })) as { verified?: boolean; sender_tier?: string };
+  if (!verified.verified) {
+    throw new Error(`agent_verify_wallet failed: ${JSON.stringify(verified)}`);
+  }
+  console.log(
+    `✓ agent_verify_wallet → verified (tier=${
+      verified.sender_tier ?? "unknown"
+    })`
+  );
+
+  // 2) Inspect target task details.
   const details = (await mcp.call("shillbot_get_task_details", {
     task_id: TASK_ID,
     network: NETWORK,
-  })) as {
-    platform?: number;
-    state?: string;
-    lean_policy?: number;
-    task_pda?: string;
-  };
+  })) as LeanTaskDetails;
   console.log(
     `task → platform ${details.platform} state ${details.state} policy ${details.lean_policy}`
   );
-  await signSubmit(
-    mcp,
-    "claim",
-    "shillbot_claim_task",
-    {
-      task_id: TASK_ID,
-      network: NETWORK,
-    },
-    details.task_pda
-  );
-  console.log("✓ claim broadcast + confirmed");
-  await signSubmit(
-    mcp,
-    "submit",
-    "shillbot_submit_work",
-    {
-      task_id: TASK_ID,
-      content_id: PROOF_URL,
-      network: NETWORK,
-    },
-    details.task_pda
-  );
-  console.log("✓ submit_work broadcast + confirmed (proof submitted)");
 
-  // The attestation pipeline runs server-side (attest → challenge → finalize).
-  // Wait for it and assert the SETTLEMENT, not the submission.
-  console.log("waiting for settlement (attest → challenge → finalize)…");
+  // 3) Open-Competition (M2) $0-gas submission: do NOT call shillbot_claim_task
+  //    for LeanProof (platform 10). Submit directly via shillbot_submit_work.
+  const submitArgs: Record<string, unknown> = {
+    task_id: TASK_ID,
+    network: NETWORK,
+  };
+  if (PROOF_FILE) {
+    submitArgs.proof_lean = readFileSync(PROOF_FILE, "utf8");
+  } else if (UPLOAD_ID) {
+    submitArgs.upload_id = UPLOAD_ID;
+    submitArgs.artifact_kind = ARTIFACT_KIND ?? "export-ndjson-zst";
+  } else if (PROOF_URL) {
+    submitArgs.content_id = PROOF_URL;
+  }
+
+  const submitted = (await mcp.call("shillbot_submit_work", submitArgs)) as {
+    mode?: string;
+    attempt_id?: string;
+    status?: string;
+    unsigned_tx?: string;
+    transaction?: string;
+    task_pda?: string;
+  };
+
+  if (submitted.mode === "open_competition" || submitted.attempt_id) {
+    const attemptId = submitted.attempt_id;
+    console.log(
+      `✓ Open-Competition M2 attempt queued at $0 gas (attempt_id=${attemptId}, status=${submitted.status})`
+    );
+
+    // 4) Poll shillbot_get_task_details until my_latest_attempt.status == "passed".
+    const verifyDeadline = Date.now() + VERIFY_ATTEMPT_TIMEOUT_MS;
+    let attemptStatus = submitted.status ?? "verifying";
+    let passedAttemptId = attemptId;
+    while (Date.now() < verifyDeadline) {
+      const polled = (await mcp.call("shillbot_get_task_details", {
+        task_id: TASK_ID,
+        network: NETWORK,
+      })) as LeanTaskDetails;
+      const latest = polled.my_latest_attempt;
+      if (latest?.attempt_id) {
+        passedAttemptId = latest.attempt_id;
+      }
+      if (latest?.status && latest.status !== attemptStatus) {
+        attemptStatus = latest.status;
+        console.log(`  attempt ${passedAttemptId ?? "?"} → ${attemptStatus}`);
+      }
+      if (attemptStatus === "passed") break;
+      if (attemptStatus === "failed" || attemptStatus === "rejected") {
+        throw new Error(
+          `Open-Competition attempt ${
+            passedAttemptId ?? "?"
+          } ${attemptStatus}: ${
+            latest?.detail ?? latest?.error ?? "no diagnostic"
+          }`
+        );
+      }
+      await new Promise((r) => setTimeout(r, 15_000));
+    }
+    if (attemptStatus !== "passed") {
+      throw new Error(
+        `Open-Competition attempt ${
+          passedAttemptId ?? "?"
+        } did not pass within ${
+          VERIFY_ATTEMPT_TIMEOUT_MS / 60_000
+        }m (status=${attemptStatus})`
+      );
+    }
+
+    // 5) Build, locally verify, sign, and broadcast the 1-tx M2 Open->Verified bundle.
+    const verifyBuilt = (await mcp.call("shillbot_verify_task", {
+      task_id: TASK_ID,
+      ...(passedAttemptId ? { attempt_id: passedAttemptId } : {}),
+      network: NETWORK,
+    })) as {
+      unsigned_tx?: string;
+      transaction?: string;
+      task_pda?: string;
+    };
+    await signSubmitTx(mcp, "verify", verifyBuilt, details.task_pda);
+    console.log(
+      "✓ M2 shillbot_verify_task 1-tx Open->Verified bundle confirmed"
+    );
+  } else {
+    // Legacy tx-returning submit fallback (non-M2 task).
+    await signSubmitTx(mcp, "submit", submitted, details.task_pda, PROOF_URL);
+    console.log("✓ submit_work broadcast + confirmed");
+  }
+
+  // 6) Wait for challenge window + settlement (finalized) and assert payment > 0.
+  console.log("waiting for settlement (challenge → finalize)…");
   const deadline = Date.now() + SETTLE_TIMEOUT_MS;
   let last = "";
   let settled: LeanTaskDetails = {};
@@ -166,42 +272,47 @@ async function main(): Promise<void> {
       `task did not finalize within ${
         SETTLE_TIMEOUT_MS / 60_000
       }m (state=${state}) — ` +
-        `the proof was submitted but the attestation pipeline never settled it`
+        `the proof was verified but settlement did not complete`
     );
   }
 
   const score = Number(settled.composite_score ?? 0);
   const payment = Number(settled.payment_amount ?? 0);
-  // The PAYMENT is the pass condition. The orchestrator mirror never
-  // backfills composite_score for attested-path tasks (verified live
-  // 2026-08-14 on BOTH networks: paid tasks finalize with score=null/0 while
-  // payment_amount carries the real payout — the mainnet spot-check paid
-  // 1_800_000 lamports, balance-verified, yet the old score>0 gate FAILed it).
-  // A rejected proof pays 0, so payment>0 is the discriminator; score stays
-  // in the message as a diagnostic.
   if (!(payment > 0)) {
     throw new Error(
       `proof REJECTED: score=${score} payment=${payment}. The task still reached ` +
         `\`finalized\` and the client was refunded — reaching a terminal state is ` +
-        `never evidence of payment. Check the artifact contains the THEOREM ONLY ` +
-        `(the runner prepends the campaign statement).`
+        `never evidence of payment.`
     );
   }
 
   console.log(
-    `PASS — mainnet LeanProof settled and PAID: state=${state} score=${score} ` +
+    `PASS — mainnet LeanProof M2 settled and PAID: state=${state} score=${score} ` +
       `payment=${payment} lamports to ${wallet}`
   );
 }
 
-/** Server-side attest + 1h challenge window + finalize. Generous: a cold
- *  lean-runner plus a mathlib elaboration is minutes on its own. */
+/** Off-chain lean-runner elaboration + attestation budget for an M2 attempt. */
+const VERIFY_ATTEMPT_TIMEOUT_MS = 30 * 60 * 1000;
+
+/** Server-side challenge window + finalize budget. */
 const SETTLE_TIMEOUT_MS = 90 * 60 * 1000;
 
+interface LeanTaskAttempt {
+  attempt_id?: string;
+  status?: string;
+  detail?: string;
+  error?: string;
+}
+
 interface LeanTaskDetails {
+  platform?: number;
   state?: string;
+  lean_policy?: number;
+  task_pda?: string;
   composite_score?: number | null;
   payment_amount?: number | null;
+  my_latest_attempt?: LeanTaskAttempt | null;
 }
 
 main().catch((e) => {

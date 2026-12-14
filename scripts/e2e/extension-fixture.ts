@@ -1,10 +1,12 @@
 /**
- * Devnet extension fixture for the human reputation-UI e2e: open or close a
- * live root -> agent extension so the served /reputation page has something to
- * render. Idempotent.
+ * Devnet extension fixture for the human reputation-UI e2e: open, request
+ * unbond, or finalize withdrawal of a live root -> agent extension so the
+ * served /reputation page has something to render. Idempotent and aligned with
+ * the 2-step `request_unbond` + 7-day cooldown (HIGH-16).
  *
  *   npx tsx scripts/e2e/extension-fixture.ts open    # submit_extension (if absent)
- *   npx tsx scripts/e2e/extension-fixture.ts close   # withdraw_extension (if present)
+ *   npx tsx scripts/e2e/extension-fixture.ts unbond  # request_unbond (starts 7-day cooldown)
+ *   npx tsx scripts/e2e/extension-fixture.ts close   # request_unbond if active; withdraw_extension once cooldown elapsed
  *
  * Signers: id.json = root (= web-position root). The recipient never signs
  * (only the extender attests), so it can be any pubkey: defaults to test.json,
@@ -20,9 +22,13 @@ import { homedir } from "os";
 import { join } from "path";
 import type { ExtensionRegistry } from "../../target/types/extension_registry";
 
-const DEVNET = "https://api.devnet.solana.com";
+const DEVNET =
+  process.env.DEVNET_RPC ??
+  process.env.RPC_URL ??
+  "https://api.devnet.solana.com";
 const TYPE_CAPABILITY_VALIDATION = 0;
 const BOND = new BN(5_000_000);
+export const UNBOND_COOLDOWN_SECS = 7 * 86_400;
 
 function loadKeypair(path: string): Keypair {
   return Keypair.fromSecretKey(
@@ -40,8 +46,8 @@ function loadIdl(name: string): anchor.Idl {
 
 async function main(): Promise<void> {
   const mode = process.argv[2];
-  if (mode !== "open" && mode !== "close") {
-    throw new Error("usage: extension-fixture.ts <open|close>");
+  if (mode !== "open" && mode !== "unbond" && mode !== "close") {
+    throw new Error("usage: extension-fixture.ts <open|unbond|close>");
   }
   const root = loadKeypair(join(homedir(), ".config/solana/id.json"));
   // Recipient is account-only (never a signer): prefer RECIPIENT_PUBKEY, else
@@ -88,10 +94,36 @@ async function main(): Promise<void> {
     ],
     registry.programId
   );
-  const exists = (await connection.getAccountInfo(extension)) !== null;
+  const info = await connection.getAccountInfo(extension);
+  const exists = info !== null;
+  const nowSecs = Math.floor(Date.now() / 1000);
 
   if (mode === "open") {
-    if (!exists) {
+    if (exists) {
+      const acct = await registry.account.extension.fetch(extension);
+      const reqAt = acct.unbondRequestedAt.toNumber();
+      if (reqAt > 0) {
+        const withdrawableAt = reqAt + UNBOND_COOLDOWN_SECS;
+        if (nowSecs < withdrawableAt) {
+          throw new Error(
+            `extension is unbonding until ${new Date(
+              withdrawableAt * 1000
+            ).toISOString()} (${
+              withdrawableAt - nowSecs
+            }s remaining); cannot re-open yet`
+          );
+        }
+        await registry.methods
+          .withdrawExtension()
+          .accountsPartial({
+            extension,
+            extender: root.publicKey,
+            recipient: recipientPubkey,
+          })
+          .rpc({ commitment: "confirmed" });
+      }
+    }
+    if ((await connection.getAccountInfo(extension)) === null) {
       await registry.methods
         .submitExtension(TYPE_CAPABILITY_VALIDATION, BOND)
         .accountsPartial({
@@ -107,16 +139,60 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (exists) {
+  if (!exists) {
+    console.error("extension already closed");
+    return;
+  }
+
+  const acct = await registry.account.extension.fetch(extension);
+  const reqAt = acct.unbondRequestedAt.toNumber();
+  if (reqAt === 0) {
     await registry.methods
-      .withdrawExtension()
+      .requestUnbond()
       .accountsPartial({
         extension,
         extender: root.publicKey,
         recipient: recipientPubkey,
       })
       .rpc({ commitment: "confirmed" });
+    const withdrawableAt = nowSecs + UNBOND_COOLDOWN_SECS;
+    console.error(
+      `unbond requested (7-day cooldown active until ${new Date(
+        withdrawableAt * 1000
+      ).toISOString()}). Re-run 'extension-fixture.ts close' after cooldown to finalize withdraw_extension.`
+    );
+    return;
   }
+
+  if (mode === "unbond") {
+    const withdrawableAt = reqAt + UNBOND_COOLDOWN_SECS;
+    console.error(
+      `unbond already requested; withdrawable at ${new Date(
+        withdrawableAt * 1000
+      ).toISOString()}`
+    );
+    return;
+  }
+
+  const withdrawableAt = reqAt + UNBOND_COOLDOWN_SECS;
+  if (nowSecs < withdrawableAt) {
+    throw new Error(
+      `unbond cooldown still active until ${new Date(
+        withdrawableAt * 1000
+      ).toISOString()} (${
+        withdrawableAt - nowSecs
+      }s remaining); withdraw_extension cannot execute yet`
+    );
+  }
+
+  await registry.methods
+    .withdrawExtension()
+    .accountsPartial({
+      extension,
+      extender: root.publicKey,
+      recipient: recipientPubkey,
+    })
+    .rpc({ commitment: "confirmed" });
   console.error("extension closed");
 }
 

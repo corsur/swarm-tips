@@ -3,10 +3,10 @@
   "src/contracts/idl/shillbot.json": "149247c55b6e5f25aa97f1ed9430f96e41d509058f5fc7464eca326db232f29c",
   "src/contracts/generated/coordination_game.ts": "d8fd680e19871e7dbbc73e7897e0943088b4d0438a61d6a5a260dac25b9d52f6",
   "src/contracts/generated/shillbot.ts": "d7ed688271ec12b86d9e8a451c527f658a10432db7701cfcd7cdd0737163bc32",
-  "src/version.ts": "82618223439af20631d2fe13b47f708a4835823a5077fca495926ed746d230ea",
-  "src/generated/openapi.ts": "81d6421c850992c2ac57e84948ed3f6c795383d8059514d8536758d0363e800a",
+  "src/version.ts": "ee51827b924337ff3108a771cdc589c45537429db4ce807645e7f75c6d7d5a1b",
+  "src/generated/openapi.ts": "18d74c70370dc0014a9166f5d86735b5c0a931c21d487b658a0f45793cc83c71",
   "src/generated/lean-policies.ts": "73f662a1b86fc19e91054475bd95c3fd09b9711ab9745238edefcd27b4943a54",
   "src/generated/platform-constants.ts": "fd05f4bb61965e13c714a5111bf0202581439e3278b36f4d21dc0bdf79098261",
   "src/generated/swarm-comms-contract.ts": "10b889cab92c009191e7e6038add137bf0e8a1176c8eb8991190b223e4fbd1d8",
-  "src/coordination-game/evm/abi.ts": "090ef317c3e0e7bcba3e377dab6dc73a74607a837a1282dcce887b4a5cccb27f"
+  "src/coordination-game/evm/abi.ts": "4755b38ed35f31bd3ecb0ada4456e90f70bec30a1816fab9496b3b307ff4dc0f"
 }
