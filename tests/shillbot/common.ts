@@ -123,7 +123,16 @@ export async function ensureShillbotInitialized(
 ): Promise<PublicKey> {
   const [globalPda] = globalStatePda(program.programId);
   try {
-    await program.account.globalState.fetch(globalPda);
+    const existing = await program.account.globalState.fetch(globalPda);
+    if (existing.oracleAuthority.equals(authority.publicKey)) {
+      await program.methods
+        .updateOracleAuthority(TEST_ORACLE_AUTHORITY.publicKey)
+        .accountsPartial({
+          globalState: globalPda,
+          authority: authority.publicKey,
+        })
+        .rpc();
+    }
   } catch {
     await program.methods
       .initialize(
