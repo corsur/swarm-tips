@@ -472,7 +472,15 @@ impl GameApiClient {
         }
 
         let url = format!("{}/ws-ticket", self.base_url);
-        let resp = self.inner.post(&url).bearer_auth(token).send().await?;
+        // Google Cloud Load Balancer rejects bodyless POST requests missing
+        // `Content-Length` with HTTP 411 Length Required before reaching game-api.
+        let resp = self
+            .inner
+            .post(&url)
+            .bearer_auth(token)
+            .header("content-length", "0")
+            .send()
+            .await?;
 
         let mut parsed: WsTicketResponse = Self::check_status(resp).await?.json().await?;
         let trimmed = parsed.ticket.trim().to_string();
@@ -1862,6 +1870,7 @@ mod tests {
             Mock::given(method("POST"))
                 .and(path("/ws-ticket"))
                 .and(header("authorization", "Bearer jwt-secret-1"))
+                .and(header("content-length", "0"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                     "ticket": "  tkt-single-use-99  ",
                     "expires_in_secs": 30,

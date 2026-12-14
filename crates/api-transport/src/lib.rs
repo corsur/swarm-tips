@@ -116,6 +116,17 @@ impl RequestBuilder {
 
     pub async fn send(self) -> Result<reqwest::Response, TransportError> {
         let mut request = self.request.build()?;
+        if request.method() == reqwest::Method::POST
+            && request.body().is_none()
+            && !request
+                .headers()
+                .contains_key(reqwest::header::CONTENT_LENGTH)
+        {
+            request.headers_mut().insert(
+                reqwest::header::CONTENT_LENGTH,
+                reqwest::header::HeaderValue::from_static("0"),
+            );
+        }
         let timeout = request.timeout().copied().unwrap_or(self.client.timeout);
         // Preserve the bound even if the caller's HTTP client was constructed
         // without a timeout; embedded and HTTP requests share this policy.
@@ -310,5 +321,26 @@ mod tests {
             response.json::<serde_json::Value>().await.unwrap()["error"],
             "conflict"
         );
+    }
+
+    #[tokio::test]
+    async fn bodyless_post_sets_content_length_zero() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ws-ticket"))
+            .and(header("content-length", "0"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = Client::new(reqwest::Client::new(), Duration::from_secs(1));
+        let response = client
+            .post(format!("{}/ws-ticket", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
     }
 }
