@@ -93,7 +93,7 @@ pub fn verify_task_attested(
 /// PDA after `submit_work` (system-owned, 0 lamports, empty data), verify the
 /// passed key is still the exact derived `AgentState` PDA and skip the strike
 /// write so `reopen_task_in_place` cannot be stranded until task deadline.
-fn apply_reopen_agent_strike(
+pub(crate) fn apply_reopen_agent_strike(
     remaining_accounts: &[AccountInfo],
     program_id: &Pubkey,
     expected_agent: &Pubkey,

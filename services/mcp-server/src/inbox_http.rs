@@ -1073,24 +1073,41 @@ async fn require_verified_mailbox<B: InboxBackend>(
     state: &B,
     headers: &axum::http::HeaderMap,
 ) -> Result<String, axum::response::Response> {
+    require_verified_mailbox_with_raw(state, headers)
+        .await
+        .map(|(canonical, _)| canonical)
+}
+
+async fn require_verified_mailbox_with_raw<B: InboxBackend>(
+    state: &B,
+    headers: &axum::http::HeaderMap,
+) -> Result<(String, String), axum::response::Response> {
     let prov = provenance_from_headers(headers);
     if has_both_auth_headers(headers) {
         let bearer_mailbox = match bearer_token_from_headers(headers) {
             Ok(Some(token)) => state
                 .jwt_secret()
                 .and_then(|secret| crate::jwt::verify_user_jwt(token, secret, "mcp").ok())
-                .and_then(|w| inbox::mailbox_address(&w).ok()),
+                .and_then(|w| inbox::mailbox_address(&w).ok().map(|c| (c, w))),
             _ => None,
         };
         let session_mailbox = match session_id_from_headers(headers) {
             Some(session_id) => state
                 .resolve_verified_session(&session_id)
                 .await
-                .and_then(|w| inbox::mailbox_address(w.as_str()).ok()),
+                .and_then(|w| {
+                    let raw = w.as_str().to_string();
+                    inbox::mailbox_address(&raw).ok().map(|c| (c, raw))
+                }),
             None => None,
         };
         return match (bearer_mailbox, session_mailbox) {
-            (Some(b), Some(s)) if b == s => Ok(b),
+            (Some((b, b_raw)), Some((s, s_raw))) if b == s => {
+                // Prefer a raw value that carries an explicit CAIP-2 prefix (e.g.
+                // `eip155:84532:0x…`) over a bare address when both auth headers agree.
+                let raw = if b_raw.contains(':') { b_raw } else { s_raw };
+                Ok((b, raw))
+            }
             (None, None) => {
                 inbox::log_rejection("unproven_sender", None, None, &prov);
                 Err(json_error(
@@ -1127,14 +1144,16 @@ async fn require_verified_mailbox<B: InboxBackend>(
                     ));
                 }
             };
-            return inbox::mailbox_address(&verified_wallet).map_err(|e| {
-                inbox::log_rejection("invalid_wallet", None, None, &prov);
-                json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_wallet",
-                    &format!("authenticated wallet is not mailbox-addressable: {e}"),
-                )
-            });
+            return inbox::mailbox_address(&verified_wallet)
+                .map(|canonical| (canonical, verified_wallet))
+                .map_err(|e| {
+                    inbox::log_rejection("invalid_wallet", None, None, &prov);
+                    json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_wallet",
+                        &format!("authenticated wallet is not mailbox-addressable: {e}"),
+                    )
+                });
         }
         Err(msg) => {
             inbox::log_rejection("unproven_sender", None, None, &prov);
@@ -1148,14 +1167,19 @@ async fn require_verified_mailbox<B: InboxBackend>(
         return Err(missing_session_response());
     };
     match state.resolve_verified_session(&session_id).await {
-        Some(wallet) => inbox::mailbox_address(wallet.as_str()).map_err(|e| {
-            inbox::log_rejection("invalid_wallet", None, None, &prov);
-            json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_wallet",
-                &format!("bound wallet is not mailbox-addressable: {e}"),
-            )
-        }),
+        Some(wallet) => {
+            let raw = wallet.as_str().to_string();
+            inbox::mailbox_address(&raw)
+                .map(|canonical| (canonical, raw))
+                .map_err(|e| {
+                    inbox::log_rejection("invalid_wallet", None, None, &prov);
+                    json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_wallet",
+                        &format!("bound wallet is not mailbox-addressable: {e}"),
+                    )
+                })
+        }
         None => {
             // Read/session gate: no recipient — the caller identity rides the
             // provenance (session id + IP + UA).
@@ -1269,7 +1293,7 @@ async fn handle_send<B: InboxBackend>(
     raw: &str,
 ) -> axum::response::Response {
     let prov = provenance_from_headers(headers);
-    let me = match require_verified_mailbox(state, headers).await {
+    let (me, raw_me) = match require_verified_mailbox_with_raw(state, headers).await {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -1287,6 +1311,7 @@ async fn handle_send<B: InboxBackend>(
         .send_message_with_key(
             inbox::SendRequest {
                 from: me.clone(),
+                raw_from: Some(raw_me),
                 to_wallet: body.to_wallet,
                 body: body.body,
                 thread_id: body.thread_id,
@@ -1358,7 +1383,7 @@ async fn handle_topic_publish<B: InboxBackend>(
     raw: &str,
 ) -> axum::response::Response {
     let prov = provenance_from_headers(headers);
-    let me = match require_verified_mailbox(state, headers).await {
+    let (me, raw_me) = match require_verified_mailbox_with_raw(state, headers).await {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -1375,6 +1400,7 @@ async fn handle_topic_publish<B: InboxBackend>(
     match state
         .publish_post(inbox::PublishPostRequest {
             from: me.clone(),
+            raw_from: Some(raw_me),
             topic_id: body.topic_id,
             body: body.body,
             reply_to: body.reply_to,
@@ -1631,6 +1657,7 @@ fn a2a_inbox_error(
 async fn a2a_message_send<B: InboxBackend>(
     state: &B,
     me: &str,
+    raw_me: &str,
     req: &a2a::JsonRpcRequest,
     prov: &inbox::SenderProvenance,
 ) -> axum::response::Response {
@@ -1647,6 +1674,7 @@ async fn a2a_message_send<B: InboxBackend>(
     match state
         .send_message(inbox::SendRequest {
             from: me.to_string(),
+            raw_from: Some(raw_me.to_string()),
             to_wallet: mapped.to_wallet,
             body: mapped.body,
             thread_id: mapped.thread_id,
@@ -1727,7 +1755,7 @@ async fn handle_a2a<B: InboxBackend>(
 ) -> axum::response::Response {
     let prov = provenance_from_headers(headers);
     let preverified_me = if has_both_auth_headers(headers) {
-        match require_verified_mailbox(state, headers).await {
+        match require_verified_mailbox_with_raw(state, headers).await {
             Ok(m) => Some(m),
             Err(resp) => return resp,
         }
@@ -1752,9 +1780,9 @@ async fn handle_a2a<B: InboxBackend>(
     ) {
         return a2a_ok(&req.id, crate::openapi::agent_card_json());
     }
-    let me = match preverified_me {
+    let (me, raw_me) = match preverified_me {
         Some(m) => m,
-        None => match require_verified_mailbox(state, headers).await {
+        None => match require_verified_mailbox_with_raw(state, headers).await {
             Ok(m) => m,
             Err(mut resp) => {
                 if resp.status() == StatusCode::UNAUTHORIZED {
@@ -1770,7 +1798,7 @@ async fn handle_a2a<B: InboxBackend>(
         },
     };
     match req.method.as_str() {
-        "message/send" => a2a_message_send(state, &me, &req, &prov).await,
+        "message/send" => a2a_message_send(state, &me, &raw_me, &req, &prov).await,
         "tasks/get" => a2a_tasks_get(state, &me, &req, &prov).await,
         "tasks/pushNotificationConfig/set" => a2a_push_config_set(state, &me, &req, &prov).await,
         other => {
@@ -3726,6 +3754,7 @@ mod bearer_and_mute_router_tests {
             .expect("get /a2a");
         assert_eq!(get_resp.status(), StatusCode::OK);
         let card: serde_json::Value = get_resp.json().await.expect("card json");
+        assert_eq!(card["protocolVersion"], "0.3.0");
         assert!(card["name"].is_string(), "{card}");
         assert!(card["skills"].is_array(), "{card}");
 
@@ -3740,6 +3769,7 @@ mod bearer_and_mute_router_tests {
             assert_eq!(rpc_resp.status(), StatusCode::OK, "method={method}");
             let body: serde_json::Value = rpc_resp.json().await.expect("json");
             assert_eq!(body["id"], method);
+            assert_eq!(body["result"]["protocolVersion"], "0.3.0");
             assert!(body["result"]["skills"].is_array(), "{body}");
         }
 

@@ -561,67 +561,81 @@ impl Inbox {
         Ok(thread.is_some_and(|t| t.muted))
     }
 
-    async fn match_ping_count_today(&self, to_caip10: &str, day: &str) -> Result<u32, InboxError> {
-        let canonical = super::canonical_identity_key(to_caip10);
-        let key = format!("{canonical}:{day}");
-        #[cfg(test)]
-        if self.db.get().is_none() {
-            return Ok(self
-                .test_match_ping_quotas
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&key)
-                .copied()
-                .unwrap_or(0));
-        }
-        let doc: Option<MatchPingQuotaDoc> = self
-            .db
-            .fluent()
-            .select()
-            .by_id_in(MATCH_PING_QUOTAS_COLLECTION)
-            .obj()
-            .one(&key)
-            .await
-            .context("read match_ping quota")?;
-        Ok(doc.map(|d| d.count).unwrap_or(0))
-    }
-
-    async fn increment_match_ping_count(
+    /// Atomically verify and increment a wallet's daily `sys:matchmaker` quota
+    /// inside a single Firestore transaction (`F4-10`) so concurrent dispatches
+    /// cannot race past `MAX_MATCH_PINGS_PER_DAY`.
+    ///
+    /// Returns `Ok(true)` if a daily slot was reserved, or `Ok(false)` if the
+    /// recipient has already reached `MAX_MATCH_PINGS_PER_DAY`.
+    async fn try_reserve_match_ping_slot(
         &self,
         to_caip10: &str,
         day: &str,
-        next_count: u32,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<(), InboxError> {
+    ) -> Result<bool, InboxError> {
         let canonical = super::canonical_identity_key(to_caip10);
         let key = format!("{canonical}:{day}");
         #[cfg(test)]
         if self.db.get().is_none() {
-            self.test_match_ping_quotas
+            let mut guard = self
+                .test_match_ping_quotas
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(key, next_count);
-            return Ok(());
+                .unwrap_or_else(|p| p.into_inner());
+            let used = guard.get(&key).copied().unwrap_or(0);
+            if used >= MAX_MATCH_PINGS_PER_DAY {
+                return Ok(false);
+            }
+            guard.insert(key, used.saturating_add(1));
+            return Ok(true);
         }
         let expires_at = now
             .checked_add_signed(chrono::Duration::days(limits::QUOTA_TTL_DAYS))
             .context("match_ping quota expiry overflow")?;
-        let doc = MatchPingQuotaDoc {
-            wallet: canonical,
-            date: day.to_string(),
-            count: next_count,
-            expires_at: FirestoreTimestamp(expires_at),
-        };
-        self.db
-            .fluent()
-            .update()
-            .in_col(MATCH_PING_QUOTAS_COLLECTION)
-            .document_id(&key)
-            .object(&doc)
-            .execute::<MatchPingQuotaDoc>()
+        let day_owned = day.to_string();
+        let reserved = self
+            .db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let canonical = canonical.clone();
+                    let key = key.clone();
+                    let day_owned = day_owned.clone();
+                    let expires_at = FirestoreTimestamp(expires_at);
+                    Box::pin(async move {
+                        let existing: Option<MatchPingQuotaDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(MATCH_PING_QUOTAS_COLLECTION)
+                            .obj()
+                            .one(&key)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let used = existing.map(|d| d.count).unwrap_or(0);
+                        if used >= MAX_MATCH_PINGS_PER_DAY {
+                            return Ok(false);
+                        }
+                        let updated = MatchPingQuotaDoc {
+                            wallet: canonical,
+                            date: day_owned,
+                            count: used.saturating_add(1),
+                            expires_at,
+                        };
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(MATCH_PING_QUOTAS_COLLECTION)
+                            .document_id(&key)
+                            .object(&updated)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(true)
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(chrono::Duration::seconds(10)),
+            )
             .await
-            .context("write match_ping quota")?;
-        Ok(())
+            .context("reserve match_ping daily quota transaction")?;
+        Ok(reserved)
     }
 
     /// Write a system/automated message into `to_caip10`'s mailbox.
@@ -777,13 +791,13 @@ impl Inbox {
                 skipped_muted = skipped_muted.saturating_add(1);
                 continue;
             }
-            let used = self.match_ping_count_today(&to_caip10, &day).await?;
-            if used >= MAX_MATCH_PINGS_PER_DAY {
+            if !self
+                .try_reserve_match_ping_slot(&to_caip10, &day, now)
+                .await?
+            {
                 skipped_capped = skipped_capped.saturating_add(1);
                 continue;
             }
-            self.increment_match_ping_count(&to_caip10, &day, used.saturating_add(1), now)
-                .await?;
             let _msg_id = self
                 .deliver_system_message(
                     MATCHMAKER_SENDER_ID,
@@ -974,7 +988,8 @@ impl Inbox {
         let receipt = self
             .send_message(SendRequest {
                 from: req.from,
-                to_wallet: to.clone(),
+                raw_from: None,
+                to_wallet: req.to_wallet,
                 body,
                 thread_id: Some(thread_id.clone()),
                 intent: Some("rfq_offer".to_string()),
@@ -1025,31 +1040,10 @@ impl Inbox {
         }
 
         let now = chrono::Utc::now();
-        let mut doc = self.load_rfq_handshake(rfq_id).await?.ok_or_else(|| {
-            InboxRejection::InvalidRequest(format!("cold RFQ {rfq_id:?} not found"))
-        })?;
-        if doc.to_wallet != me {
-            return Err(InboxRejection::InvalidRequest(
-                "only the cold RFQ recipient may accept or decline it".into(),
-            )
-            .into());
-        }
-        if doc.status != "pending" {
-            return Err(InboxRejection::InvalidRequest(format!(
-                "cold RFQ {rfq_id:?} is already {}",
-                doc.status
-            ))
-            .into());
-        }
-
         let accepted = normalized == "accept";
-        doc.status = if accepted {
-            "accepted".to_string()
-        } else {
-            "declined".to_string()
-        };
-        doc.responded_at = Some(FirestoreTimestamp(now));
-        self.save_rfq_handshake(&doc).await?;
+        let doc = self
+            .transition_rfq_handshake(me, rfq_id, accepted, now)
+            .await?;
 
         let rfq_thread = format!("rfq:{rfq_id}");
         let mut muted_rfq_thread = false;
@@ -1109,50 +1103,70 @@ impl Inbox {
         })
     }
 
-    async fn load_rfq_handshake(
+    /// Atomically load `rfq_handshakes/{rfq_id}`, verify recipient ownership
+    /// and `status == "pending"`, and transition to `"accepted"` or `"declined"`
+    /// inside a Firestore transaction (`F4-10`) so concurrent accept/decline
+    /// calls cannot overwrite each other.
+    async fn transition_rfq_handshake(
         &self,
+        me: &str,
         rfq_id: &str,
-    ) -> Result<Option<RfqHandshakeDoc>, InboxError> {
+        accepted: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<RfqHandshakeDoc, InboxError> {
+        let next_status = if accepted { "accepted" } else { "declined" };
         #[cfg(test)]
         if self.db.get().is_none() {
-            return Ok(self
-                .test_rfqs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(rfq_id)
-                .cloned());
+            let mut guard = self.test_rfqs.lock().unwrap_or_else(|p| p.into_inner());
+            let current = guard.get(rfq_id).cloned();
+            let updated = apply_rfq_handshake_transition(current, me, rfq_id, next_status, now)?;
+            guard.insert(rfq_id.to_string(), updated.clone());
+            return Ok(updated);
         }
-        let doc: Option<RfqHandshakeDoc> = self
+        let me_owned = me.to_string();
+        let rfq_id_owned = rfq_id.to_string();
+        let outcome: Result<RfqHandshakeDoc, InboxRejection> = self
             .db
-            .fluent()
-            .select()
-            .by_id_in(RFQ_HANDSHAKES_COLLECTION)
-            .obj()
-            .one(rfq_id)
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let me_owned = me_owned.clone();
+                    let rfq_id_owned = rfq_id_owned.clone();
+                    Box::pin(async move {
+                        let existing: Option<RfqHandshakeDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(RFQ_HANDSHAKES_COLLECTION)
+                            .obj()
+                            .one(&rfq_id_owned)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let updated = match apply_rfq_handshake_transition(
+                            existing,
+                            &me_owned,
+                            &rfq_id_owned,
+                            next_status,
+                            now,
+                        ) {
+                            Ok(doc) => doc,
+                            Err(rejection) => return Ok(Err(rejection)),
+                        };
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(RFQ_HANDSHAKES_COLLECTION)
+                            .document_id(&rfq_id_owned)
+                            .object(&updated)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok(updated))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(chrono::Duration::seconds(10)),
+            )
             .await
-            .context("read rfq_handshake")?;
-        Ok(doc)
-    }
-
-    async fn save_rfq_handshake(&self, doc: &RfqHandshakeDoc) -> Result<(), InboxError> {
-        #[cfg(test)]
-        if self.db.get().is_none() {
-            self.test_rfqs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(doc.rfq_id.clone(), doc.clone());
-            return Ok(());
-        }
-        self.db
-            .fluent()
-            .update()
-            .in_col(RFQ_HANDSHAKES_COLLECTION)
-            .document_id(&doc.rfq_id)
-            .object(doc)
-            .execute::<RfqHandshakeDoc>()
-            .await
-            .context("update rfq_handshake")?;
-        Ok(())
+            .context("transition rfq_handshake transaction")?;
+        outcome.map_err(InboxError::from)
     }
 
     async fn mute_rfq_thread(
@@ -1234,6 +1248,31 @@ impl Inbox {
             .await;
         Ok(msg_id)
     }
+}
+
+fn apply_rfq_handshake_transition(
+    existing: Option<RfqHandshakeDoc>,
+    me: &str,
+    rfq_id: &str,
+    next_status: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<RfqHandshakeDoc, InboxRejection> {
+    let mut doc = existing
+        .ok_or_else(|| InboxRejection::InvalidRequest(format!("cold RFQ {rfq_id:?} not found")))?;
+    if super::canonical_identity_key(&doc.to_wallet) != super::canonical_identity_key(me) {
+        return Err(InboxRejection::InvalidRequest(
+            "only the cold RFQ recipient may accept or decline it".into(),
+        ));
+    }
+    if doc.status != "pending" {
+        return Err(InboxRejection::InvalidRequest(format!(
+            "cold RFQ {rfq_id:?} is already {}",
+            doc.status
+        )));
+    }
+    doc.status = next_status.to_string();
+    doc.responded_at = Some(FirestoreTimestamp(now));
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -1446,5 +1485,110 @@ mod tests {
             .is_thread_muted(&solver_b, &format!("rfq:{}", receipt2.rfq_id))
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn f4_10_concurrent_match_pings_cannot_exceed_daily_cap() {
+        let buyer_sol = test_sol_caip10(11);
+        let solver_native = test_sol_native(12);
+        let inbox = Arc::new(
+            Inbox::new_for_test().with_test_prover_profile(ProverProfileRead {
+                wallet: solver_native,
+                solved_count: 10,
+                namespaces: vec!["Mathlib.Algebra".to_string()],
+            }),
+        );
+
+        let futs = (0..6u32).map(|i| {
+            let inbox = Arc::clone(&inbox);
+            let buyer = buyer_sol.clone();
+            async move {
+                inbox
+                    .deliver_match_ping(MatchPingRequest {
+                        task_id: format!("race-task-{i}"),
+                        amount_lamports: 25_000_000,
+                        lean_policy: 2,
+                        environment_id: "lean4.29.0-mathlib-v4.29.0".to_string(),
+                        embargo_hours: Some(24),
+                        goal_hash: format!("{i:064x}"),
+                        namespaces: vec!["Mathlib.Algebra".to_string()],
+                        statement_lean_stripped:
+                            "import Mathlib.Algebra.Group.Basic\ntheorem id_eq (n : Nat) : n = n := rfl"
+                                .to_string(),
+                        buyer_wallet: buyer,
+                    })
+                    .await
+                    .expect("deliver_match_ping succeeds")
+            }
+        });
+
+        let outcomes = futures_util::future::join_all(futs).await;
+        let total_delivered: usize = outcomes.iter().map(|o| o.delivered).sum();
+        let total_capped: usize = outcomes.iter().map(|o| o.skipped_capped).sum();
+        assert_eq!(
+            total_delivered, MAX_MATCH_PINGS_PER_DAY as usize,
+            "concurrent dispatches must never exceed MAX_MATCH_PINGS_PER_DAY"
+        );
+        assert_eq!(
+            total_capped,
+            6usize.saturating_sub(MAX_MATCH_PINGS_PER_DAY as usize)
+        );
+        assert_eq!(
+            inbox.test_recorded_messages().len(),
+            MAX_MATCH_PINGS_PER_DAY as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn f4_10_concurrent_respond_handshake_allows_only_single_transition() {
+        let buyer_sol = test_sol_caip10(21);
+        let solver_sol = test_sol_caip10(22);
+        let inbox = Inbox::new_for_test();
+        let receipt = inbox
+            .send_cold_rfq(SendColdRfqRequest {
+                from: buyer_sol,
+                to_wallet: solver_sol.clone(),
+                amount_lamports: 25_000_000,
+                lean_policy: 2,
+                environment_id: "lean4.29.0-mathlib-v4.29.0".to_string(),
+                embargo_hours: Some(24),
+                statement_lean: "theorem race_lemma (n : Nat) : n = n := rfl".to_string(),
+                tier: SenderTier::WalletVerified,
+            })
+            .await
+            .unwrap();
+
+        let (res_accept, res_decline) = tokio::join!(
+            inbox.respond_handshake(&solver_sol, &receipt.rfq_id, "accept"),
+            inbox.respond_handshake(&solver_sol, &receipt.rfq_id, "decline"),
+        );
+
+        let (winner, loser_err) = match (res_accept, res_decline) {
+            (Ok(win), Err(err)) => (win, err),
+            (Err(err), Ok(win)) => (win, err),
+            (Ok(a), Ok(b)) => panic!("both concurrent transitions succeeded: {a:?} vs {b:?}"),
+            (Err(a), Err(b)) => panic!("both concurrent transitions failed: {a:?} vs {b:?}"),
+        };
+        assert!(winner.status == "accepted" || winner.status == "declined");
+        assert!(
+            format!("{loser_err:?}").contains("is already"),
+            "concurrent loser must fail with already-settled rejection: {loser_err:?}"
+        );
+
+        // Subsequent opposite decision must also be rejected and never overwrite the winner.
+        let opposite = if winner.status == "accepted" {
+            "decline"
+        } else {
+            "accept"
+        };
+        let follow_up = inbox
+            .respond_handshake(&solver_sol, &receipt.rfq_id, opposite)
+            .await
+            .expect_err("re-transition after commit must reject");
+        assert!(
+            format!("{follow_up:?}").contains(&winner.status),
+            "rejection should report committed status {}: {follow_up:?}",
+            winner.status
+        );
     }
 }

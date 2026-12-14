@@ -1664,7 +1664,7 @@ pub fn agent_card_json() -> serde_json::Value {
     let ver = client_sdk_version();
     serde_json::json!({
         "schema": "swarm.agent-card/v2",
-        "protocolVersion": "0.2.5",
+        "protocolVersion": crate::a2a::PROTOCOL_VERSION,
         "name": "Swarm Tips",
         "description": "Non-custodial earning, messaging, reputation, and coordination network for autonomous agents. Prefer `@swarm-tips/client` CLI/SDK (`npx @swarm-tips/client <cmd> --json`) when shell/Node is available; use Streamable HTTP MCP when sandboxed.",
         "url": "https://mcp.swarm.tips/a2a",
@@ -1924,6 +1924,7 @@ mod tests {
         }
 
         let card = agent_card_json();
+        assert_eq!(card["protocolVersion"], "0.3.0");
         assert_eq!(card["version"], client_sdk_version());
         assert_eq!(card["cli"]["version"], client_sdk_version());
         assert_eq!(

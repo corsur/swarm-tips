@@ -512,6 +512,51 @@ fn evm_mailbox(addr: &str) -> Result<String, String> {
     ))
 }
 
+/// Legacy pre-`HIGH-09` EVM mailbox document IDs (`eip155:1:0x…`,
+/// `eip155:84532:0x…`, plus `eip155:8453:0x…` if queried via a legacy alias)
+/// distinct from `caip10` (`E6-7`). Returns an empty vec for Solana or
+/// synthetic identities so non-EVM read paths incur zero extra queries.
+pub fn legacy_evm_mailbox_aliases(caip10: &str) -> Vec<String> {
+    let trimmed = caip10.trim();
+    let Ok(acct) = chain_core::AccountId::parse(trimmed) else {
+        return Vec::new();
+    };
+    if acct.chain().namespace() != chain_core::Namespace::Eip155 {
+        return Vec::new();
+    }
+    let addr = acct.address();
+    [
+        chain_registry::BASE_MAINNET_CAIP2,
+        chain_registry::ETHEREUM_MAINNET_CAIP2,
+        chain_registry::BASE_SEPOLIA_CAIP2,
+    ]
+    .into_iter()
+    .map(|chain| format!("{chain}:{addr}"))
+    .filter(|alias| alias.as_str() != trimmed)
+    .collect()
+}
+
+/// Translate a pairwise `dm:<lo>|<hi>` thread ID referencing `from_wallet`
+/// into the equivalent pairwise thread ID referencing `to_wallet` (for
+/// pre-`HIGH-09` legacy EVM mailbox fallback reads). Non-`dm:` threads
+/// return `None`.
+pub(crate) fn legacy_thread_id_for_alias(
+    from_wallet: &str,
+    to_wallet: &str,
+    thread_id: &str,
+) -> Option<String> {
+    let rest = thread_id.strip_prefix("dm:")?;
+    let (a, b) = rest.split_once('|')?;
+    let translated = if a == from_wallet {
+        pairwise_thread_id(to_wallet, b)
+    } else if b == from_wallet {
+        pairwise_thread_id(a, to_wallet)
+    } else {
+        return None;
+    };
+    (translated != thread_id).then_some(translated)
+}
+
 /// `solana:{mainnet}:{b58}` for a validated 32-byte base58 pubkey.
 fn solana_mailbox(b58: &str) -> Result<String, String> {
     let decoded = bs58::decode(b58)
@@ -1014,6 +1059,30 @@ pub fn mailbox_is_empty(meta: Option<&MailboxMetaDoc>) -> bool {
     }
 }
 
+/// Extended empty-mailbox predicate covering canonical plus pre-`HIGH-09`
+/// legacy EVM mailbox aliases (`E6-7`). A legacy alias is empty if it has no
+/// doc, satisfies `mailbox_is_empty`, or its `latest_cursor` has already been
+/// acknowledged on the canonical mailbox's `read_watermark`.
+pub fn mailbox_and_aliases_empty(
+    canonical_meta: Option<&MailboxMetaDoc>,
+    legacy_metas: &[Option<MailboxMetaDoc>],
+) -> bool {
+    if !mailbox_is_empty(canonical_meta) {
+        return false;
+    }
+    let canonical_watermark = canonical_meta
+        .map(|m| m.read_watermark.as_str())
+        .unwrap_or("");
+    legacy_metas.iter().all(|m| match m {
+        None => true,
+        Some(meta) => {
+            mailbox_is_empty(Some(meta))
+                || (!canonical_watermark.is_empty()
+                    && meta.latest_cursor.as_str() <= canonical_watermark)
+        }
+    })
+}
+
 /// Sender verification tiers (decision.md §3.2.3 / plan D3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SenderTier {
@@ -1162,6 +1231,7 @@ pub fn resolve_sender_tier_from_signals(
 /// follow-up `< cursor` query on both sources re-covers it: no skips. Ids are
 /// unique and pages strictly descend, so no duplicates either — the
 /// `merge_pagination_walks_every_message_once` property drives both.
+#[cfg(test)]
 pub fn merge_pages_desc(
     inbound: Vec<InboxMessageDoc>,
     sent: Vec<InboxMessageDoc>,
@@ -1202,6 +1272,52 @@ pub fn merge_pages_desc(
         None
     };
     // Postcondition: the bound held.
+    debug_assert!(merged.len() <= page_size, "merged page bound held");
+    (merged, next_cursor)
+}
+
+/// Multi-source generalization of [`merge_pages_desc`] for merging canonical
+/// plus pre-`HIGH-09` legacy EVM mailbox subcollections (`E6-7`).
+///
+/// Deduplicates by `msg_id`, preferring canonical received → legacy received
+/// → canonical sent → legacy sent, sorts newest-first (`msg_id` DESC),
+/// truncates to `page_size`, and preserves the no-skip / no-duplicate cursor
+/// invariant whenever any source filled its `page_size` limit or the merge
+/// overflowed `page_size`.
+pub fn merge_page_sources_desc(
+    inbound_sources: Vec<Vec<InboxMessageDoc>>,
+    sent_sources: Vec<Vec<InboxMessageDoc>>,
+    page_size: usize,
+) -> (Vec<InboxMessageDoc>, Option<String>) {
+    assert!(page_size >= 1, "page bound validated upstream");
+    let any_full = inbound_sources
+        .iter()
+        .chain(sent_sources.iter())
+        .any(|src| src.len() >= page_size);
+    let total_hint: usize = inbound_sources
+        .iter()
+        .chain(sent_sources.iter())
+        .map(Vec::len)
+        .sum();
+    let mut seen = std::collections::HashSet::with_capacity(total_hint);
+    let mut merged = Vec::with_capacity(total_hint);
+    for doc in inbound_sources
+        .into_iter()
+        .flatten()
+        .chain(sent_sources.into_iter().flatten())
+    {
+        if seen.insert(doc.msg_id.clone()) {
+            merged.push(doc);
+        }
+    }
+    merged.sort_by(|a, b| b.msg_id.cmp(&a.msg_id));
+    let overflowed = merged.len() > page_size;
+    merged.truncate(page_size);
+    let next_cursor = if overflowed || any_full {
+        merged.last().map(|m| m.msg_id.clone())
+    } else {
+        None
+    };
     debug_assert!(merged.len() <= page_size, "merged page bound held");
     (merged, next_cursor)
 }
@@ -1997,6 +2113,8 @@ impl From<InboxRejection> for InboxError {
 pub struct SendRequest {
     /// CAIP-10 sender mailbox address (session-proven upstream).
     pub from: String,
+    /// Optional raw pre-canonicalization sender CAIP-10 for archive network inference (`E6-7`).
+    pub raw_from: Option<String>,
     /// Recipient as supplied by the caller (normalized inside).
     pub to_wallet: String,
     pub body: String,
@@ -2087,6 +2205,8 @@ pub struct ReadPage {
 pub struct PublishPostRequest {
     /// CAIP-10 author (session-proven upstream).
     pub from: String,
+    /// Optional raw pre-canonicalization author CAIP-10 for archive network inference (`E6-7`).
+    pub raw_from: Option<String>,
     pub topic_id: String,
     pub body: String,
     pub reply_to: Option<String>,
@@ -2842,7 +2962,12 @@ impl Inbox {
         //    the delivery invariant — a mirror failure only degrades the
         //    sender's own thread view, so it WARNs and never fails the send.
         self.write_sent_mirror(&req.from, &doc).await;
-        self.archive_inbox_message(&doc, Some(req.tier));
+        self.archive_inbox_message_with_raw(
+            &doc,
+            Some(req.tier),
+            req.raw_from.as_deref(),
+            Some(&req.to_wallet),
+        );
 
         // -- INTERACTIONS: best-effort webhook push trigger (W4). Durable
         //    delivery is the agent-webhook-delivery workflow's job; a
@@ -2885,6 +3010,16 @@ impl Inbox {
     }
 
     pub(crate) fn archive_inbox_message(&self, doc: &InboxMessageDoc, tier: Option<SenderTier>) {
+        self.archive_inbox_message_with_raw(doc, tier, None, None);
+    }
+
+    pub(crate) fn archive_inbox_message_with_raw(
+        &self,
+        doc: &InboxMessageDoc,
+        tier: Option<SenderTier>,
+        raw_from: Option<&str>,
+        raw_to: Option<&str>,
+    ) {
         let visibility = if doc.intent.as_deref() == Some("bug_report") {
             swarm_comms::ArchiveVisibility::BugReport
         } else if is_support_mailbox(&doc.to_wallet) || is_support_sender(&doc.from_wallet) {
@@ -2908,7 +3043,7 @@ impl Inbox {
             visibility,
             doc.from_wallet.clone(),
             sender_kind,
-            infer_caip10_network(&doc.from_wallet, &doc.to_wallet),
+            infer_caip10_network_preserving_raw(raw_from, &doc.from_wallet, raw_to, &doc.to_wallet),
         )
         .with_text(doc.body.clone())
         .with_metadata(serde_json::json!({
@@ -2923,7 +3058,18 @@ impl Inbox {
         self.archive.emit(ev);
     }
 
+    #[cfg(test)]
     fn archive_topic_post(&self, doc: &TopicPostDoc, tier: SenderTier, e2e: bool) {
+        self.archive_topic_post_with_raw(doc, tier, e2e, None);
+    }
+
+    fn archive_topic_post_with_raw(
+        &self,
+        doc: &TopicPostDoc,
+        tier: SenderTier,
+        e2e: bool,
+        raw_author: Option<&str>,
+    ) {
         let sender_kind = if is_support_sender(&doc.author_wallet) {
             swarm_comms::ActorKind::OrgBot
         } else {
@@ -2939,7 +3085,7 @@ impl Inbox {
             swarm_comms::ArchiveVisibility::Public,
             doc.author_wallet.clone(),
             sender_kind,
-            infer_caip10_network(&doc.author_wallet, ""),
+            infer_caip10_network_preserving_raw(raw_author, &doc.author_wallet, None, ""),
         )
         .with_text(doc.body.clone())
         .with_metadata(serde_json::json!({
@@ -3304,22 +3450,41 @@ impl Inbox {
             .await
             .context("read mailbox meta")?;
 
+        let legacy_aliases = legacy_evm_mailbox_aliases(me);
+
         // Fast path: the common empty poll costs exactly the one meta read
         // above — uncounted against the read quota. Skipped under
         // include_sent: the meta emptiness hint covers the INBOUND side only
         // (the outbox has no meta), so it cannot prove a merged read empty.
+        // For canonical EVM mailboxes, also verify any pre-HIGH-09 legacy
+        // aliases (`eip155:1:0x…`, `eip155:84532:0x…`) before short-circuiting.
         if !include_sent
             && cursor.is_none()
             && thread_id.is_none()
             && mailbox_is_empty(meta.as_ref())
         {
-            return Ok(ReadPage {
-                messages: vec![],
-                next_cursor: None,
-                fast_path: true,
-                filtered_below_min_trust: 0,
-                filtered_muted: 0,
-            });
+            let mut legacy_metas = Vec::with_capacity(legacy_aliases.len());
+            for alias in &legacy_aliases {
+                let legacy_meta: Option<MailboxMetaDoc> = self
+                    .db
+                    .fluent()
+                    .select()
+                    .by_id_in(MAILBOXES_COLLECTION)
+                    .obj()
+                    .one(alias)
+                    .await
+                    .context("read legacy mailbox meta")?;
+                legacy_metas.push(legacy_meta);
+            }
+            if mailbox_and_aliases_empty(meta.as_ref(), &legacy_metas) {
+                return Ok(ReadPage {
+                    messages: vec![],
+                    next_cursor: None,
+                    fast_path: true,
+                    filtered_below_min_trust: 0,
+                    filtered_muted: 0,
+                });
+            }
         }
 
         let now = chrono::Utc::now();
@@ -3335,10 +3500,9 @@ impl Inbox {
         self.increment_quota(me, &day, "reads", quota.is_none(), now)
             .await?;
 
-        let parent = self.mailbox_parent(me)?;
-        let inbound = self
-            .query_message_page(
-                &parent,
+        let inbound_pages = self
+            .query_message_pages_with_legacy(
+                me,
                 INBOX_MESSAGES_SUBCOLLECTION,
                 thread_id,
                 cursor,
@@ -3346,12 +3510,12 @@ impl Inbox {
             )
             .await
             .context("query inbox messages")?;
-        // The outbox side (W2): a second bounded query over the sender-side
-        // mirrors, merged below by the monotonic msg_id. Inbound-only
-        // semantics (mute, min_trust) never apply to it.
-        let sent = if include_sent {
-            self.query_message_page(
-                &parent,
+        // The outbox side (W2): a bounded query over the sender-side mirrors
+        // (including legacy EVM aliases), merged below by monotonic msg_id.
+        // Inbound-only semantics (mute, min_trust) never apply to it.
+        let sent_pages = if include_sent {
+            self.query_message_pages_with_legacy(
+                me,
                 INBOX_SENT_SUBCOLLECTION,
                 thread_id,
                 cursor,
@@ -3364,14 +3528,15 @@ impl Inbox {
         };
 
         // Pagination cursor comes from the RAW merged page (before filters),
-        // so filtered-out messages never create a gap — see merge_pages_desc
-        // for the two-source no-skip argument.
-        let (raw, next_cursor) = merge_pages_desc(inbound, sent, page_size as usize);
+        // so filtered-out messages never create a gap — see merge_page_sources_desc
+        // for the multi-source no-skip argument.
+        let (raw, next_cursor) =
+            merge_page_sources_desc(inbound_pages, sent_pages, page_size as usize);
 
         // Muted-thread filter applies to unscoped reads only — explicitly
         // reading a thread you muted is an owner override.
         let muted: std::collections::HashSet<String> = if thread_id.is_none() {
-            self.muted_thread_ids(&parent).await?
+            self.muted_thread_ids_with_legacy(me).await?
         } else {
             Default::default()
         };
@@ -3409,6 +3574,53 @@ impl Inbox {
             filtered_below_min_trust: filtered_trust,
             filtered_muted,
         })
+    }
+
+    /// Query canonical `me` plus any pre-`HIGH-09` legacy EVM mailbox aliases
+    /// (`eip155:1:0x…`, `eip155:84532:0x…`) so EVM wallets still see historical
+    /// messages and threads after key-level canonicalization (`E6-7`).
+    /// For Solana and non-EVM identities this issues exactly one query.
+    async fn query_message_pages_with_legacy(
+        &self,
+        me: &str,
+        subcollection: &str,
+        thread_id: Option<&str>,
+        cursor: Option<&str>,
+        page_size: u32,
+    ) -> anyhow::Result<Vec<Vec<InboxMessageDoc>>> {
+        let canonical_parent = self.mailbox_parent(me)?;
+        let mut pages = vec![
+            self.query_message_page(
+                &canonical_parent,
+                subcollection,
+                thread_id,
+                cursor,
+                page_size,
+            )
+            .await?,
+        ];
+        for alias in legacy_evm_mailbox_aliases(me) {
+            let alias_parent = self.mailbox_parent(&alias)?;
+            pages.push(
+                self.query_message_page(&alias_parent, subcollection, thread_id, cursor, page_size)
+                    .await?,
+            );
+            if let Some(tid) = thread_id {
+                if let Some(legacy_tid) = legacy_thread_id_for_alias(me, &alias, tid) {
+                    pages.push(
+                        self.query_message_page(
+                            &alias_parent,
+                            subcollection,
+                            Some(legacy_tid.as_str()),
+                            cursor,
+                            page_size,
+                        )
+                        .await?,
+                    );
+                }
+            }
+        }
+        Ok(pages)
     }
 
     /// One bounded, newest-first page from a message-shaped subcollection
@@ -3471,6 +3683,24 @@ impl Inbox {
             .into_iter()
             .map(|(k, v)| (k, v.trust_score))
             .collect()
+    }
+
+    async fn muted_thread_ids_with_legacy(
+        &self,
+        me: &str,
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
+        let canonical_parent = self.mailbox_parent(me)?;
+        let mut muted = self.muted_thread_ids(&canonical_parent).await?;
+        for alias in legacy_evm_mailbox_aliases(me) {
+            let alias_parent = self.mailbox_parent(&alias)?;
+            for tid in self.muted_thread_ids(&alias_parent).await? {
+                if let Some(canonical_tid) = legacy_thread_id_for_alias(&alias, me, &tid) {
+                    muted.insert(canonical_tid);
+                }
+                muted.insert(tid);
+            }
+        }
+        Ok(muted)
     }
 
     async fn muted_thread_ids(
@@ -3677,7 +3907,7 @@ impl Inbox {
 
         // -- INTERACTIONS: best-effort founder Telegram alert on external posts. --
         let e2e = doc.seed;
-        self.archive_topic_post(&doc, req.tier, e2e);
+        self.archive_topic_post_with_raw(&doc, req.tier, e2e, req.raw_from.as_deref());
         self.notify_board_post(&doc, req.tier).await;
 
         let posts_remaining = u32::try_from(
@@ -4297,22 +4527,55 @@ impl Inbox {
     }
 }
 
+fn classify_caip10_network(addr: &str) -> Option<&'static str> {
+    let trimmed = addr.trim();
+    let (chain_part, _) = trimmed.rsplit_once(':')?;
+    let chain = chain_core::ChainId::parse(chain_part).ok()?;
+    let is_mainnet = chain_registry::entry(&chain)
+        .map(|e| e.is_mainnet)
+        .or_else(|| chain_registry::verification_entry(&chain).map(|e| e.is_mainnet))
+        .or_else(|| (chain.as_str() == chain_registry::ETHEREUM_SEPOLIA_CAIP2).then_some(false))?;
+    if is_mainnet {
+        Some("mainnet")
+    } else if chain.namespace() == chain_core::Namespace::Solana {
+        Some("devnet")
+    } else {
+        Some("testnet")
+    }
+}
+
 pub(crate) fn infer_caip10_network(primary: &str, secondary: &str) -> String {
+    let mut mainnet = false;
     for addr in [primary, secondary] {
-        if addr.starts_with("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:")
-            || addr.starts_with("eip155:1:")
-            || addr.starts_with("eip155:8453:")
-        {
-            return "mainnet".to_string();
-        }
-        if addr.starts_with("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1:")
-            || addr.starts_with("eip155:84532:")
-            || addr.starts_with("eip155:11155111:")
-        {
-            return "devnet".to_string();
+        match classify_caip10_network(addr) {
+            Some(non_mainnet @ ("devnet" | "testnet")) => return non_mainnet.to_string(),
+            Some("mainnet") => mainnet = true,
+            _ => {}
         }
     }
-    "offchain".to_string()
+    if mainnet {
+        "mainnet".to_string()
+    } else {
+        "offchain".to_string()
+    }
+}
+
+/// Prefer raw pre-canonicalization CAIP-10 strings when they carry a recognized
+/// chain ID so canonicalizing `eip155:84532:0x…` → `eip155:8453:0x…` never
+/// misclassifies testnet archive events as `"mainnet"` (`E6-7`).
+pub(crate) fn infer_caip10_network_preserving_raw(
+    raw_primary: Option<&str>,
+    canonical_primary: &str,
+    raw_secondary: Option<&str>,
+    canonical_secondary: &str,
+) -> String {
+    let primary = raw_primary
+        .filter(|s| classify_caip10_network(s).is_some())
+        .unwrap_or(canonical_primary);
+    let secondary = raw_secondary
+        .filter(|s| classify_caip10_network(s).is_some())
+        .unwrap_or(canonical_secondary);
+    infer_caip10_network(primary, secondary)
 }
 
 pub(crate) fn sender_tier_label(tier: SenderTier) -> String {

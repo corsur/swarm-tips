@@ -1,17 +1,28 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import { decodeFunctionData, keccak256, parseTransaction, toBytes, toHex } from "viem";
+import {
+  decodeFunctionData,
+  encodeAbiParameters,
+  encodePacked,
+  keccak256,
+  parseTransaction,
+  toBytes,
+  toHex,
+} from "viem";
 import { baseSepolia } from "viem/chains";
 import { CoordinationGameApiClient, type EvmMatchPayload } from "../api.js";
 import {
+  buildClaimPrizeCall,
   buildEvmFundCall,
   buildEvmLockTrancheCall,
   buildEvmSettleCall,
   certTupleFromMatchPayload,
+  claimPrize,
   clearEvmGuess,
   clearEvmSession,
   conservativeBalance,
+  COORDINATION_GAME_ABI,
   CROSS_CHAIN_GAME_ABI,
   deriveResumeState,
   EVM_SESSION_STORAGE_KEY,
@@ -26,8 +37,13 @@ import {
   loadSessionKey,
   normalizeEvmSigV,
   persistEvmGuess,
+  readEvmSeason,
+  readEvmSeasonRecord,
+  readEvmXMatchStatus,
   revealMatchupArg,
+  rpcFundTargetReaders,
   saveSessionKey,
+  seasonPrizeLeaf,
   storeEvmSession,
   SWEEP_GAS_LIMIT,
   sweepEvmSession,
@@ -567,5 +583,257 @@ describe("coordination-game EVM", () => {
     ).toThrow(/65-byte/);
     expect(() => normalizeEvmSigV(`0x${"aa".repeat(64)}02`)).toThrow(/recovery id/);
     expect(() => normalizeEvmSigV(`0x${"aa".repeat(64)}1d`)).toThrow(/recovery id/);
+  });
+
+  it("LOW-05: defaults blockTag to finalized in readEvmXMatchStatus and rpcFundTargetReaders while allowing explicit caller override", async () => {
+    const contract = `0x${"34".repeat(20)}` as const;
+    const matchId = `0x${"11".repeat(32)}` as const;
+    const observedTags: Array<{ fn: string; tag: unknown }> = [];
+
+    const matchesResult = encodeAbiParameters(
+      [
+        { type: "uint8" },
+        { type: "address" },
+        { type: "address" },
+        { type: "address" },
+        { type: "bool" },
+        { type: "bool" },
+        { type: "bool" },
+        { type: "uint128" },
+        { type: "uint128" },
+        { type: "uint64" },
+        { type: "uint64" },
+        { type: "uint64" },
+        { type: "uint64" },
+        { type: "bytes32" },
+        { type: "uint8" },
+        { type: "uint8" },
+        { type: "uint64" },
+      ],
+      [
+        4,
+        contract,
+        contract,
+        contract,
+        true,
+        false,
+        false,
+        3200n,
+        3200n,
+        100n,
+        200n,
+        110n,
+        150n,
+        `0x${"22".repeat(32)}`,
+        4,
+        0,
+        0n,
+      ],
+    );
+    const stakeResult = encodeAbiParameters([{ type: "uint128" }], [3200n]);
+
+    const rpcServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as
+        | { id: number; method: string; params?: unknown[] }
+        | Array<{ id: number; method: string; params?: unknown[] }>;
+
+      const handleOne = (item: { id: number; method: string; params?: unknown[] }) => {
+        if (item.method === "eth_call") {
+          const callObj = (item.params?.[0] ?? {}) as { data?: string };
+          const tag = item.params?.[1];
+          const decoded = decodeFunctionData({
+            abi: CROSS_CHAIN_GAME_ABI,
+            data: (callObj.data ?? "0x") as `0x${string}`,
+          });
+          observedTags.push({ fn: decoded.functionName, tag });
+          const result = decoded.functionName === "stakeWei" ? stakeResult : matchesResult;
+          return { jsonrpc: "2.0", id: item.id, result };
+        }
+        return {
+          jsonrpc: "2.0",
+          id: item.id,
+          error: { code: -32601, message: `Method not supported: ${item.method}` },
+        };
+      };
+
+      const bodyOut = Array.isArray(payload) ? payload.map(handleOne) : handleOne(payload);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(bodyOut));
+    });
+
+    await new Promise<void>((resolve) => rpcServer.listen(0, "127.0.0.1", () => resolve()));
+    const rpcUrl = `http://127.0.0.1:${(rpcServer.address() as AddressInfo).port}`;
+
+    try {
+      // Default reads MUST request blockTag "finalized"
+      expect(await readEvmXMatchStatus(rpcUrl, contract, matchId)).toBe(4);
+      const [defaultReader] = rpcFundTargetReaders([rpcUrl]);
+      expect(await defaultReader.stakeWei(contract)).toBe(3200n);
+      expect(await defaultReader.matchStatus(contract, matchId)).toBe(4);
+
+      // Explicit overrides MUST be forwarded verbatim
+      expect(await readEvmXMatchStatus(rpcUrl, contract, matchId, { blockTag: "safe" })).toBe(4);
+      const [latestReader] = rpcFundTargetReaders([rpcUrl], { blockTag: "latest" });
+      expect(await latestReader.stakeWei(contract)).toBe(3200n);
+      expect(await latestReader.matchStatus(contract, matchId)).toBe(4);
+
+      expect(observedTags).toEqual([
+        { fn: "matches", tag: "finalized" },
+        { fn: "stakeWei", tag: "finalized" },
+        { fn: "matches", tag: "finalized" },
+        { fn: "matches", tag: "safe" },
+        { fn: "stakeWei", tag: "latest" },
+        { fn: "matches", tag: "latest" },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => rpcServer.close(() => resolve()));
+    }
+  });
+
+  it("E1-6: exports SeasonPot ABI functions (claimPrize, seasons, records, leafFor), encodes/submits claimPrize, and reads seasons/records at finalized blockTag", async () => {
+    const abiNames = new Set(COORDINATION_GAME_ABI.map((item) => item.name));
+    expect(abiNames.has("claimPrize")).toBe(true);
+    expect(abiNames.has("seasons")).toBe(true);
+    expect(abiNames.has("records")).toBe(true);
+    expect(abiNames.has("leafFor")).toBe(true);
+
+    const contract = `0x${"ab".repeat(20)}` as const;
+    const player = `0x${"cd".repeat(20)}` as const;
+    const proof = [`0x${"11".repeat(32)}`, `0x${"22".repeat(32)}`] as const;
+
+    // Canonical leaf matches SeasonPot.leafFor: keccak256(0x00 || address || uint256)
+    expect(seasonPrizeLeaf(player, 1_500_000_000_000_000n)).toBe(
+      keccak256(encodePacked(["uint8", "address", "uint256"], [0, player, 1_500_000_000_000_000n])),
+    );
+
+    // Valid buildClaimPrizeCall encodes zero-value claimPrize(seasonId, amount, proof)
+    const call = buildClaimPrizeCall({
+      contract,
+      seasonId: 3,
+      amountWei: "1500000000000000",
+      proof,
+    });
+    expect(call.to).toBe(contract);
+    expect(call.value).toBe(0n);
+    const decoded = decodeFunctionData({ abi: COORDINATION_GAME_ABI, data: call.data });
+    expect(decoded.functionName).toBe("claimPrize");
+    expect(decoded.args).toEqual([3n, 1_500_000_000_000_000n, [...proof]]);
+
+    // Input validation fails closed on invalid contract, seasonId, amountWei, or proof
+    expect(() =>
+      buildClaimPrizeCall({ contract: `0x${"00".repeat(20)}`, seasonId: 1, amountWei: 1n, proof: [] }),
+    ).toThrow(/zero address/);
+    expect(() =>
+      buildClaimPrizeCall({ contract, seasonId: 0, amountWei: 1n, proof: [] }),
+    ).toThrow(/seasonId/);
+    expect(() =>
+      buildClaimPrizeCall({ contract, seasonId: 1, amountWei: 0n, proof: [] }),
+    ).toThrow(/amountWei/);
+    expect(() =>
+      buildClaimPrizeCall({
+        contract,
+        seasonId: 1,
+        amountWei: 1n,
+        proof: Array.from({ length: 21 }, () => `0x${"aa".repeat(32)}` as const),
+      }),
+    ).toThrow(/MAX_SEASON_PROOF_LEN/);
+    expect(() =>
+      buildClaimPrizeCall({ contract, seasonId: 1, amountWei: 1n, proof: ["0x1234"] }),
+    ).toThrow(/32-byte/);
+
+    // claimPrize submits via wallet and validates receipt status
+    const sent: Array<Record<string, unknown>> = [];
+    const txHash = `0x${"99".repeat(32)}` as const;
+    const res = await claimPrize(
+      {
+        account: { address: player },
+        sendTransaction: async (args) => {
+          sent.push(args);
+          return txHash;
+        },
+      },
+      { contract, seasonId: 3, amountWei: 1_500_000_000_000_000n, proof },
+      {
+        chain: baseSepolia,
+        waitForReceipt: async () => ({ status: "success" } as never),
+      },
+    );
+    expect(res.hash).toBe(txHash);
+    expect(res.call).toEqual(call);
+    expect(sent[0]).toMatchObject({ to: contract, data: call.data, value: 0n, chain: baseSepolia });
+
+    await expect(
+      claimPrize(
+        { sendTransaction: async () => txHash },
+        { contract, seasonId: 3, amountWei: 1n, proof: [] },
+        { waitForReceipt: async () => ({ status: "reverted" } as never) },
+      ),
+    ).rejects.toThrow(/reverted/);
+
+    // readEvmSeason and readEvmSeasonRecord decode ABI outputs and default to finalized blockTag
+    const seenTags: Array<{ fn: string; tag: unknown }> = [];
+    const seasonEncoded = encodeAbiParameters(
+      [
+        { type: "uint64" },
+        { type: "uint64" },
+        { type: "bool" },
+        { type: "bytes32" },
+        { type: "uint256" },
+        { type: "uint256" },
+        { type: "uint256" },
+      ],
+      [1000n, 2000n, true, `0x${"ee".repeat(32)}`, 500n, 400n, 150n],
+    );
+    const recordEncoded = encodeAbiParameters(
+      [{ type: "uint64" }, { type: "uint64" }, { type: "bool" }],
+      [7n, 10n, false],
+    );
+    const rpcServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as
+        | { id: number; method: string; params?: unknown[] }
+        | Array<{ id: number; method: string; params?: unknown[] }>;
+      const handleOne = (item: { id: number; method: string; params?: unknown[] }) => {
+        const callObj = (item.params?.[0] ?? {}) as { data?: string };
+        const decodedCall = decodeFunctionData({
+          abi: COORDINATION_GAME_ABI,
+          data: (callObj.data ?? "0x") as `0x${string}`,
+        });
+        seenTags.push({ fn: decodedCall.functionName, tag: item.params?.[1] });
+        return {
+          jsonrpc: "2.0",
+          id: item.id,
+          result: decodedCall.functionName === "seasons" ? seasonEncoded : recordEncoded,
+        };
+      };
+      const bodyOut = Array.isArray(payload) ? payload.map(handleOne) : handleOne(payload);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(bodyOut));
+    });
+    await new Promise<void>((resolve) => rpcServer.listen(0, "127.0.0.1", () => resolve()));
+    const rpcUrl = `http://127.0.0.1:${(rpcServer.address() as AddressInfo).port}`;
+    try {
+      const season = await readEvmSeason(rpcUrl, contract, 3);
+      expect(season).toEqual({
+        startTime: 1000n,
+        endTime: 2000n,
+        finalized: true,
+        root: `0x${"ee".repeat(32)}`,
+        accruedWei: 500n,
+        prizeWei: 400n,
+        remainingWei: 150n,
+      });
+      const rec = await readEvmSeasonRecord(rpcUrl, contract, 3, player);
+      expect(rec).toEqual({ wins: 7n, games: 10n, claimed: false });
+      expect(seenTags).toEqual([
+        { fn: "seasons", tag: "finalized" },
+        { fn: "records", tag: "finalized" },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => rpcServer.close(() => resolve()));
+    }
   });
 });

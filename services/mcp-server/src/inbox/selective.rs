@@ -193,10 +193,15 @@ fn thread_reference(me: &str, thread: &str) -> String {
 }
 
 fn available(m: &InboxMessageDoc, me: &str, reference: &MessageRef) -> bool {
+    let me_key = canonical_identity_key(me);
     m.msg_id == reference.msg_id
         && match reference.direction {
-            Direction::Received => m.to_wallet == me && m.direction == DIRECTION_RECEIVED,
-            Direction::Sent => m.from_wallet == me && m.direction == DIRECTION_SENT,
+            Direction::Received => {
+                canonical_identity_key(&m.to_wallet) == me_key && m.direction == DIRECTION_RECEIVED
+            }
+            Direction::Sent => {
+                canonical_identity_key(&m.from_wallet) == me_key && m.direction == DIRECTION_SENT
+            }
         }
 }
 
@@ -462,20 +467,19 @@ impl SelectiveStore for Inbox {
         Ok(())
     }
     async fn page(&self, me: &str, args: &ListMessagesArgs) -> Result<VisiblePage, InboxError> {
-        let parent = self.mailbox_parent(me)?;
         let size = args.limit.unwrap_or(limits::PAGE_DEFAULT);
-        let inbound = self
-            .query_message_page(
-                &parent,
+        let inbound_pages = self
+            .query_message_pages_with_legacy(
+                me,
                 INBOX_MESSAGES_SUBCOLLECTION,
                 args.thread_id.as_deref(),
                 args.cursor.as_deref(),
                 size,
             )
             .await?;
-        let sent = if args.include_sent {
-            self.query_message_page(
-                &parent,
+        let sent_pages = if args.include_sent {
+            self.query_message_pages_with_legacy(
+                me,
                 INBOX_SENT_SUBCOLLECTION,
                 args.thread_id.as_deref(),
                 args.cursor.as_deref(),
@@ -485,9 +489,9 @@ impl SelectiveStore for Inbox {
         } else {
             Vec::new()
         };
-        let (raw, next_cursor) = merge_pages_desc(inbound, sent, size as usize);
+        let (raw, next_cursor) = merge_page_sources_desc(inbound_pages, sent_pages, size as usize);
         let muted = if args.thread_id.is_none() {
-            self.muted_thread_ids(&parent).await?
+            self.muted_thread_ids_with_legacy(me).await?
         } else {
             HashSet::new()
         };
@@ -529,7 +533,8 @@ impl SelectiveStore for Inbox {
             Direction::Received => INBOX_MESSAGES_SUBCOLLECTION,
             Direction::Sent => INBOX_SENT_SUBCOLLECTION,
         };
-        self.db
+        if let Some(doc) = self
+            .db
             .fluent()
             .select()
             .by_id_in(collection)
@@ -537,10 +542,30 @@ impl SelectiveStore for Inbox {
             .obj()
             .one(&reference.msg_id)
             .await
-            .context("read selected message")
+            .context("read selected message")?
+        {
+            return Ok(Some(doc));
+        }
+        for alias in legacy_evm_mailbox_aliases(me) {
+            if let Some(doc) = self
+                .db
+                .fluent()
+                .select()
+                .by_id_in(collection)
+                .parent(self.mailbox_parent(&alias)?)
+                .obj()
+                .one(&reference.msg_id)
+                .await
+                .context("read legacy selected message")?
+            {
+                return Ok(Some(doc));
+            }
+        }
+        Ok(None)
     }
     async fn receipt(&self, me: &str, id: &str) -> anyhow::Result<Option<AckReceipt>> {
-        self.db
+        if let Some(receipt) = self
+            .db
             .fluent()
             .select()
             .by_id_in(ACKS)
@@ -548,7 +573,26 @@ impl SelectiveStore for Inbox {
             .obj()
             .one(id)
             .await
-            .context("read message acknowledgment")
+            .context("read message acknowledgment")?
+        {
+            return Ok(Some(receipt));
+        }
+        for alias in legacy_evm_mailbox_aliases(me) {
+            if let Some(receipt) = self
+                .db
+                .fluent()
+                .select()
+                .by_id_in(ACKS)
+                .parent(self.mailbox_parent(&alias)?)
+                .obj()
+                .one(id)
+                .await
+                .context("read legacy message acknowledgment")?
+            {
+                return Ok(Some(receipt));
+            }
+        }
+        Ok(None)
     }
     async fn acknowledge(&self, me: &str, receipt: &AckReceipt) -> anyhow::Result<()> {
         self.db
@@ -928,5 +972,40 @@ mod tests {
                 .unwrap()["results"][0]["status"],
             "unavailable"
         );
+    }
+
+    #[test]
+    fn e6_7_selective_available_accepts_legacy_evm_aliases_and_isolates_other_wallets() {
+        let addr = "0x996213ed4099707059b8b5d7489fff23dac9770d";
+        let other = "0x1111111111111111111111111111111111111111";
+        let canonical = format!("{}:{addr}", chain_registry::BASE_MAINNET_CAIP2);
+        let legacy_eth = format!("{}:{addr}", chain_registry::ETHEREUM_MAINNET_CAIP2);
+        let legacy_sepolia = format!("{}:{addr}", chain_registry::BASE_SEPOLIA_CAIP2);
+        let other_canonical = format!("{}:{other}", chain_registry::BASE_MAINNET_CAIP2);
+
+        let mut received_eth = doc(10);
+        received_eth.to_wallet = legacy_eth;
+        received_eth.direction = DIRECTION_RECEIVED.into();
+        let ref10 = reference(10);
+        assert!(available(&received_eth, &canonical, &ref10));
+        assert!(!available(&received_eth, &other_canonical, &ref10));
+
+        let mut received_sep = doc(11);
+        received_sep.to_wallet = legacy_sepolia.clone();
+        received_sep.direction = DIRECTION_RECEIVED.into();
+        let ref11 = reference(11);
+        assert!(available(&received_sep, &canonical, &ref11));
+        assert!(!available(&received_sep, &other_canonical, &ref11));
+
+        let mut sent_sep = doc(12);
+        sent_sep.from_wallet = legacy_sepolia;
+        sent_sep.to_wallet = other_canonical.clone();
+        sent_sep.direction = DIRECTION_SENT.into();
+        let sent_ref = MessageRef {
+            msg_id: sent_sep.msg_id.clone(),
+            direction: Direction::Sent,
+        };
+        assert!(available(&sent_sep, &canonical, &sent_ref));
+        assert!(!available(&sent_sep, &other_canonical, &sent_ref));
     }
 }

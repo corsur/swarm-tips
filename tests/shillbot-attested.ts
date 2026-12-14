@@ -67,7 +67,8 @@ describe("shillbot-attested (bankrun)", () => {
   let provider: BankrunProvider;
   let program: Program<Shillbot>;
 
-  const authority = Keypair.generate(); // also the initial oracle_authority
+  const authority = Keypair.generate();
+  const oracleAttester = Keypair.generate();
   const client = Keypair.generate();
   const agent = Keypair.generate();
   const challenger = Keypair.generate();
@@ -212,7 +213,7 @@ describe("shillbot-attested (bankrun)", () => {
     }
   ): Promise<void> {
     const solver = opts?.solver ?? agent;
-    const attester = opts?.attester ?? authority;
+    const attester = opts?.attester ?? oracleAttester;
     const score = opts?.score ?? MAX_SCORE;
     const hash = opts?.verificationHash ?? attestationHash(taskId, score);
     const agentState = pda(
@@ -352,7 +353,14 @@ describe("shillbot-attested (bankrun)", () => {
     provider = new BankrunProvider(context);
     program = new Program<Shillbot>(IDL, provider);
     globalPda = pda([Buffer.from("shillbot_global")], program.programId);
-    for (const kp of [authority, client, agent, challenger, treasury]) {
+    for (const kp of [
+      authority,
+      oracleAttester,
+      client,
+      agent,
+      challenger,
+      treasury,
+    ]) {
       const tx = new Transaction().add(
         SystemProgram.transfer({
           fromPubkey: provider.wallet.publicKey,
@@ -374,6 +382,14 @@ describe("shillbot-attested (bankrun)", () => {
         authority: authority.publicKey,
         treasury: treasury.publicKey,
         systemProgram: SystemProgram.programId,
+      })
+      .signers([authority])
+      .rpc();
+    await program.methods
+      .updateOracleAuthority(oracleAttester.publicKey)
+      .accountsPartial({
+        globalState: globalPda,
+        authority: authority.publicKey,
       })
       .signers([authority])
       .rpc();
@@ -559,7 +575,7 @@ describe("shillbot-attested (bankrun)", () => {
       const { taskPda, taskId } = await createTask({ requiresApproval: true });
       await claimAndSubmit(taskPda);
       await approveTask(taskPda);
-      await verifyAttested(taskPda, taskId, 0, authority);
+      await verifyAttested(taskPda, taskId, 0, oracleAttester);
       const task = await program.account.task.fetch(taskPda);
       assert.deepEqual(task.state, { verified: {} });
       assert.equal(task.paymentAmount.toNumber(), 0);
@@ -571,7 +587,7 @@ describe("shillbot-attested (bankrun)", () => {
       await claimAndSubmit(taskPda);
       await approveTask(taskPda);
       await expectError(
-        verifyAttested(taskPda, taskId, 500_000, authority),
+        verifyAttested(taskPda, taskId, 500_000, oracleAttester),
         /AttestedScoreNotBinary/
       );
     });
@@ -609,18 +625,31 @@ describe("shillbot-attested (bankrun)", () => {
       const { taskPda, taskId } = await createTask({ requiresApproval: true });
       await claimAndSubmit(taskPda);
       await approveTask(taskPda);
-      // Old attester (authority) now rejected; the rotated key verifies.
+      // Old attester now rejected; the rotated key verifies.
       await expectError(
-        verifyAttested(taskPda, taskId, MAX_SCORE, authority),
+        verifyAttested(taskPda, taskId, MAX_SCORE, oracleAttester),
         /OracleAuthorityMismatch/
       );
       await verifyAttested(taskPda, taskId, MAX_SCORE, newAttester);
       const task = await program.account.task.fetch(taskPda);
       assert.deepEqual(task.state, { verified: {} });
 
-      // Restore for subsequent tests.
+      // F1-4/F1-6: rotating oracle_authority to authority itself is rejected.
+      await expectError(
+        program.methods
+          .updateOracleAuthority(authority.publicKey)
+          .accountsPartial({
+            globalState: globalPda,
+            authority: authority.publicKey,
+          })
+          .signers([authority])
+          .rpc(),
+        /InvalidParameter/
+      );
+
+      // Restore distinct oracleAttester for subsequent tests.
       await program.methods
-        .updateOracleAuthority(authority.publicKey)
+        .updateOracleAuthority(oracleAttester.publicKey)
         .accountsPartial({
           globalState: globalPda,
           authority: authority.publicKey,
@@ -639,9 +668,9 @@ describe("shillbot-attested (bankrun)", () => {
           .accountsPartial({
             task: taskPda,
             globalState: globalPda,
-            attester: authority.publicKey,
+            attester: oracleAttester.publicKey,
           })
-          .signers([authority])
+          .signers([oracleAttester])
           .rpc(),
         /InvalidVerificationHash/
       );
@@ -674,7 +703,7 @@ describe("shillbot-attested (bankrun)", () => {
       });
       await claimAndSubmit(taskPda);
       await expectError(
-        verifyAttested(taskPda, taskId, MAX_SCORE, authority),
+        verifyAttested(taskPda, taskId, MAX_SCORE, oracleAttester),
         /VerificationKindMismatch/
       );
     });

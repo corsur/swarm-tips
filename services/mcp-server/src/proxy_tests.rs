@@ -1086,6 +1086,15 @@ mod video_and_attestation_flow_tests {
         assert_eq!(result["status"], "payment_required");
         assert_eq!(result["payment_details"]["address"], "PayHere111");
         assert_eq!(result["payment_details"]["amount"], "5");
+        let instructions = result["instructions"]
+            .as_str()
+            .expect("instructions string");
+        assert!(instructions.contains("Base"));
+        assert!(instructions.contains("Solana"));
+        assert!(instructions.contains("x402 v2"));
+        assert!(instructions.contains("Payment-Signature"));
+        assert!(!instructions.to_lowercase().contains("ethereum"));
+        assert!(!instructions.to_lowercase().contains("polygon"));
     }
 
     #[tokio::test]

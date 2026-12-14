@@ -86,6 +86,76 @@ jobs:
           FOUNDRY_PROFILE: halmos
         run: halmos --contract '.*Halmos$' --solver-timeout-assertion 30000 --loop 4
 
+  slither:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: evm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: stable
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Install pinned Slither
+        run: |
+          uv tool install --python 3.13 "slither-analyzer==0.11.3"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run Slither static analysis (fail on high-severity findings)
+        run: |
+          set -euo pipefail
+          REPORT=/tmp/slither-report.json
+          rm -f "$REPORT"
+          set +e
+          slither . \
+            --exclude-dependencies \
+            --filter-paths "lib/|test/|script/" \
+            --exclude-informational \
+            --exclude-low \
+            --exclude-optimization \
+            --fail-high \
+            --json "$REPORT"
+          rc=$?
+          set -e
+          if [ ! -s "$REPORT" ] || [ "$(jq -r '.success' "$REPORT")" != "true" ]; then
+            echo "::error::Slither failed to complete cleanly (exit=$rc)"
+            exit "${rc:-1}"
+          fi
+          # Audited false-positive high-impact findings (all Medium confidence):
+          # 1. arbitrary-send-eth|src/CoordinationGame.sol|_pay: legacy v3 onlyOwner sweep (out of scope).
+          # 2. arbitrary-send-eth|src/CrossChainGame.sol|_pay: private helper called only by onlyOwner nonReentrant sweeps.
+          # 3. reentrancy-eth|src/CoordinationGameV4.sol|_resolve: private helper called only by nonReentrant revealGuess/resolveTimeout; _settle uses _PUSH_GAS cap + pull fallback post-effects.
+          UNEXPECTED_HIGH="$(jq -r '
+            .results.detectors // []
+            | map(select(.impact == "High"))
+            | map("\(.check)|\(.elements[0].source_mapping.filename_relative // "")|\(.elements[0].name // "")")
+            | map(select(
+                . != "arbitrary-send-eth|src/CoordinationGame.sol|_pay" and
+                . != "arbitrary-send-eth|src/CrossChainGame.sol|_pay" and
+                . != "reentrancy-eth|src/CoordinationGameV4.sol|_resolve"
+              ))
+            | .[]
+          ' "$REPORT")"
+          if [ -n "$UNEXPECTED_HIGH" ]; then
+            echo "::error::Slither detected unexpected High-severity finding(s):"
+            printf '%s\n' "$UNEXPECTED_HIGH"
+            exit 1
+          fi
+
   cert-schema-parity:
     # Belt-and-suspenders: regenerate the golden vectors from the Rust
     # encoder and fail if they differ from what's committed. The forge job

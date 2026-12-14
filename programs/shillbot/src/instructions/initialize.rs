@@ -18,7 +18,12 @@ pub fn initialize(
     switchboard_feed: Pubkey,
 ) -> Result<()> {
     // Checks
-    validate_initialize_inputs(protocol_fee_bps, quality_threshold, switchboard_feed)?;
+    validate_initialize_inputs(
+        protocol_fee_bps,
+        quality_threshold,
+        switchboard_feed,
+        ctx.accounts.treasury.key(),
+    )?;
 
     // Effects
     init_global_state(
@@ -47,16 +52,19 @@ pub fn initialize(
     Ok(())
 }
 
-/// Pure check phase. Bounds + non-default-feed.
+/// Pure check phase. Bounds + non-default feed + non-default treasury.
 ///
 /// The Switchboard feed must be non-default at initialize so `verify_task`
 /// has a valid feed from the first task. Operators pre-deploy a feed for
 /// the target network and pass its pubkey here; `Pubkey::default()` is
-/// rejected as a "deployment is incomplete" tripwire.
+/// rejected as a "deployment is incomplete" tripwire. Treasury must likewise
+/// be non-default (`F1-4`/`F1-6`) so protocol fees are never routed to the
+/// system program address.
 fn validate_initialize_inputs(
     protocol_fee_bps: u16,
     quality_threshold: u64,
     switchboard_feed: Pubkey,
+    treasury: Pubkey,
 ) -> Result<()> {
     require!(
         protocol_fee_bps >= shared::MIN_PROTOCOL_FEE_BPS,
@@ -74,6 +82,7 @@ fn validate_initialize_inputs(
         switchboard_feed != Pubkey::default(),
         ShillbotError::SwitchboardFeedNotConfigured
     );
+    require!(treasury != Pubkey::default(), ShillbotError::ZeroPubkey);
     Ok(())
 }
 
@@ -133,4 +142,29 @@ pub struct Initialize<'info> {
     /// CHECK: Treasury address stored in GlobalState for fee collection.
     pub treasury: AccountInfo<'info>,
     pub system_program: Program<'info, System>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f1_4_initialize_rejects_zero_treasury_and_accepts_valid_inputs() {
+        let feed = Pubkey::new_unique();
+        let treasury = Pubkey::new_unique();
+        assert_eq!(
+            validate_initialize_inputs(
+                shared::MIN_PROTOCOL_FEE_BPS,
+                200_000,
+                feed,
+                Pubkey::default()
+            )
+            .unwrap_err(),
+            ShillbotError::ZeroPubkey.into()
+        );
+        assert!(
+            validate_initialize_inputs(shared::MIN_PROTOCOL_FEE_BPS, 200_000, feed, treasury)
+                .is_ok()
+        );
+    }
 }

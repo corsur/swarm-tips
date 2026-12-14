@@ -369,7 +369,7 @@ contract CoordinationGameV4Handler is Test {
         if (remainingWei + unalloc == 0) return;
 
         vm.prank(owner);
-        game.sweepUnclaimed(sid, sweepSink);
+        game.sweepUnclaimed(sid, treasury);
     }
 
     function withdrawOne(uint256 actorSeed) external {

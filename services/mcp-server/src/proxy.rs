@@ -1856,7 +1856,7 @@ async fn parse_payment_required_response(
         // No hardcoded amount: the authoritative price arrives dynamically in
         // payment_details, and restating it here meant a price change silently
         // left the agent-facing instruction wrong.
-        "instructions": "Pay the amount shown in payment_details to the address below, then call generate_video again with your tx_signature (a base64-encoded x402 v2 PaymentPayload).",
+        "instructions": "Sign an x402 v2 PaymentPayload (Payment-Signature) for Base or Solana USDC matching payment_details below, then call generate_video again with that base64-encoded payload in payment_signature (or tx_signature).",
         "payment_details": payment_details,
     });
     if let Some(reason) = failure_reason {

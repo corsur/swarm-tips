@@ -94,6 +94,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         uint64 qualityThreshold; // snapshotted at create (P2-09)
         uint16 protocolFeeBps; // snapshotted at create (P2-09)
         uint16 bondSlashTreasuryBps; // snapshotted at create (P2-09)
+        uint8 challengeBondMultiplier; // snapshotted at create (SE-02)
     }
 
     /// Owner-tunable protocol parameters, validated as one unit by
@@ -237,7 +238,10 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
             revert BadConfig();
         }
         if (cfg.bondSlashTreasuryBps > BPS_DENOM) revert BadConfig();
-        if (cfg.minEscrowWei == 0 || cfg.maxEscrowWei < cfg.minEscrowWei) revert BadConfig();
+        if (
+            cfg.minEscrowWei == 0 || cfg.maxEscrowWei < cfg.minEscrowWei
+                || cfg.maxEscrowWei > type(uint128).max / MAX_BOND_MULTIPLIER
+        ) revert BadConfig();
     }
 
     function _applyConfig(Config memory cfg) private {
@@ -269,6 +273,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         bool requiresApproval
     ) external payable whenNotPaused returns (uint64 taskId) {
         // Checks
+        if (msg.sender == attesterSigner()) revert NotParticipant();
         if (verificationKind > VerifyLib.KIND_DETERMINISTIC_ATTESTED) revert BadKind();
         if (msg.value < minEscrowWei || msg.value > maxEscrowWei) revert BadEscrow();
         if (deadline <= block.timestamp) revert DeadlinePassed();
@@ -288,14 +293,15 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         t.statementCommitment = statementCommitment;
         t.policyId = policyId;
         t.deadline = deadline;
-        // Freeze this task's timing schedule and pricing/slash parameters at
-        // creation so a later setConfig can never reprice or move live tasks (P2-09).
+        // Freeze this task's timing schedule and pricing/slash/bond parameters at
+        // creation so a later setConfig can never reprice or move live tasks (P2-09, SE-02).
         t.challengeWindowSecs = challengeWindowSecs;
         t.disputeWindowSecs = disputeWindowSecs;
         t.verificationTimeoutSecs = verificationTimeoutSecs;
         t.qualityThreshold = qualityThreshold;
         t.protocolFeeBps = protocolFeeBps;
         t.bondSlashTreasuryBps = bondSlashTreasuryBps;
+        t.challengeBondMultiplier = challengeBondMultiplier;
         emit TaskCreated(taskId, msg.sender, uint128(msg.value), deadline, verificationKind);
     }
 
@@ -306,7 +312,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     function claimTask(uint64 taskId) external whenNotPaused {
         Task storage t = _existing(taskId);
         if (t.state != TaskState.Open) revert InvalidStatus();
-        if (msg.sender == t.client) revert NotParticipant();
+        if (msg.sender == t.client || msg.sender == attesterSigner()) revert NotParticipant();
         // Strict `<`: at the deadline second a task is neither claimable nor
         // yet expirable (expireTask opens strictly after) — dead-second parity
         // with the Solana program.
@@ -453,9 +459,11 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         Task storage t = _existing(taskId);
         if (t.state != TaskState.Verified) revert InvalidStatus();
         if (block.timestamp >= t.challengeDeadline) revert DeadlinePassed();
-        // Bond from the LIVE multiplier (Solana parity: computed at challenge
-        // time), exact-value only.
-        uint256 bond = uint256(t.escrowWei) * challengeBondMultiplier;
+        if (t.paymentWei == 0 && t.feeWei == 0) revert InvalidStatus();
+        if (msg.sender == t.worker) revert NotParticipant();
+        // Bond from the SNAPSHOTTED multiplier (SE-02) so live setConfig cannot
+        // price out in-flight disputes; exact-value only.
+        uint256 bond = uint256(t.escrowWei) * t.challengeBondMultiplier;
         if (bond > type(uint128).max) revert BadBond();
         if (msg.value != bond) revert BadBond();
 
@@ -641,9 +649,5 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
 
     /// @notice Per-worker strike timestamp set on CRIT-04 `OnChainAction` score-0
     ///         reopen (`MED-05`, mirrors Solana `AgentState.last_strike_at`).
-    ///         Consumes 1 slot from `__gap` to preserve all prior storage slots.
     mapping(address => uint64) public workerLastStrikeAt;
-
-    /// @dev Reserved storage gap for future upgradeability / storage extensions.
-    uint256[49] private __gap;
 }

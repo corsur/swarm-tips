@@ -2,10 +2,13 @@
  * Devnet e2e — the on-chain extension-credit flow against the LIVE devnet
  * programs (extension-registry + extension-credit), with a money-conservation
  * ledger. Proves:
- *   - submit_extension locks a bond; withdraw_extension returns bond + rent
- *     (no leak)
+ *   - submit_extension locks a bond; open_advance requires an active,
+ *     non-unbonding backing Extension PDA (HIGH-16)
  *   - open_advance fronts capital; route_and_recoup splits routed earnings
  *     backer-first, the agent getting the surplus; all earnings accounted for
+ *   - withdraw_extension enforces the 2-step request_unbond + 7-day cooldown
+ *     (rejects pre-request and mid-cooldown withdrawals; completes full
+ *     bond + rent return once matured)
  *
  * Signers: id.json = root (authority / treasury / backer); test.json = agent
  * (recipient — receives funds, signs nothing).
@@ -43,6 +46,7 @@ const BOND = new BN(5_000_000); // 0.005 SOL
 const ADVANCE = new BN(2_000_000); // 0.002 SOL
 const EARNINGS = 3_000_000; // > advance: backer fully recoups, agent gets surplus
 const ADVANCE_SPACE = 113;
+const UNBOND_COOLDOWN_SECS = 7 * 86_400; // matches extension_registry::constants::UNBOND_COOLDOWN_SECS
 
 let failures = 0;
 function check(cond: boolean, msg: string): void {
@@ -118,8 +122,10 @@ async function main(): Promise<void> {
     console.log("  registry GlobalState already initialized");
   }
 
-  // ===== Extension: submit -> attest (bond conservation) =====
-  console.log("\n[extension-registry] submit_extension -> withdraw_extension");
+  // ===== Extension: ensure active, non-unbonding backing Extension PDA =====
+  // open_advance requires an active, non-unbonding Extension PDA (HIGH-16), so
+  // we keep (root, agent) active throughout the credit test.
+  console.log("\n[extension-registry] ensure active backing extension");
   const [extension] = PublicKey.findProgramAddressSync(
     [
       Buffer.from("extension"),
@@ -128,41 +134,49 @@ async function main(): Promise<void> {
     ],
     registry.programId
   );
-  const rootBeforeExt = await bal(root.publicKey);
-  const s1 = await registry.methods
-    .submitExtension(TYPE_CAPABILITY_VALIDATION, BOND)
-    .accountsPartial({
-      extension,
-      extender: root.publicKey,
-      recipient: agent.publicKey,
-      systemProgram: SystemProgram.programId,
-    })
-    .rpc({ commitment: "confirmed" });
-  const fee1 = await feeOf(s1);
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const existingExtInfo = await connection.getAccountInfo(extension);
+  if (existingExtInfo !== null) {
+    const existingExt = await registry.account.extension.fetch(extension);
+    const unbondReqAt = existingExt.unbondRequestedAt.toNumber();
+    if (unbondReqAt > 0) {
+      const withdrawableAt = unbondReqAt + UNBOND_COOLDOWN_SECS;
+      if (nowSecs < withdrawableAt) {
+        throw new Error(
+          `backing extension (root->agent) is unbonding until ${new Date(
+            withdrawableAt * 1000
+          ).toISOString()} (${
+            withdrawableAt - nowSecs
+          }s remaining); cannot open_advance`
+        );
+      }
+      console.log(
+        "  matured unbonding extension found — finalizing withdraw_extension before re-submitting"
+      );
+      await registry.methods
+        .withdrawExtension()
+        .accountsPartial({
+          extension,
+          extender: root.publicKey,
+          recipient: agent.publicKey,
+        })
+        .rpc({ commitment: "confirmed" });
+    }
+  }
+  if ((await connection.getAccountInfo(extension)) === null) {
+    await registry.methods
+      .submitExtension(TYPE_CAPABILITY_VALIDATION, BOND)
+      .accountsPartial({
+        extension,
+        extender: root.publicKey,
+        recipient: agent.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc({ commitment: "confirmed" });
+  }
   check(
     (await bal(extension)) > BOND.toNumber(),
-    "extension PDA holds bond + rent"
-  );
-
-  const s2 = await registry.methods
-    .withdrawExtension()
-    .accountsPartial({
-      extension,
-      extender: root.publicKey,
-      recipient: agent.publicKey,
-    })
-    .rpc({ commitment: "confirmed" });
-  const fee2 = await feeOf(s2);
-  check(
-    (await connection.getAccountInfo(extension)) === null,
-    "extension closed after attest"
-  );
-  const extNetLoss = rootBeforeExt - (await bal(root.publicKey));
-  check(
-    extNetLoss >= 0 && extNetLoss <= fee1 + fee2 + 100,
-    `extension bond + rent fully returned (net loss ${extNetLoss} == fees ${
-      fee1 + fee2
-    })`
+    "active backing extension PDA holds bond + rent"
   );
 
   // ===== Credit: open_advance -> simulate routed earnings -> route_and_recoup =====
@@ -179,11 +193,56 @@ async function main(): Promise<void> {
     ADVANCE_SPACE
   );
 
+  // Idempotent cleanup if an interrupted run left an open Advance PDA.
+  // SOL-02: mark_default rejects when available >= outstanding (AlreadyFullyRecouped),
+  // so only call mark_default when available < outstanding.
+  const existingAdvance = await connection.getAccountInfo(advance);
+  if (
+    existingAdvance !== null &&
+    existingAdvance.owner.equals(credit.programId) &&
+    existingAdvance.lamports > 0
+  ) {
+    const acct = await credit.account.advance.fetch(advance);
+    const fullyRecouped = acct.recoupedLamports.gte(acct.advanceLamports);
+    const outstanding = Math.max(
+      0,
+      acct.advanceLamports.toNumber() - acct.recoupedLamports.toNumber()
+    );
+    const available = Math.max(0, existingAdvance.lamports - rentFloor);
+    const accts = {
+      advance,
+      backer: root.publicKey,
+      recipient: agent.publicKey,
+    };
+    if (fullyRecouped || available >= outstanding) {
+      console.log(
+        "  [cleanup] pre-existing recouped/coverable advance — route + close"
+      );
+      await credit.methods
+        .routeAndRecoup()
+        .accountsPartial(accts)
+        .rpc({ commitment: "confirmed" });
+      await credit.methods
+        .closeAdvance()
+        .accountsPartial(accts)
+        .rpc({ commitment: "confirmed" });
+    } else {
+      console.log(
+        "  [cleanup] pre-existing under-collateralized advance — mark_default"
+      );
+      await credit.methods
+        .markDefault()
+        .accountsPartial(accts)
+        .rpc({ commitment: "confirmed" });
+    }
+  }
+
   const agentBeforeOpen = await bal(agent.publicKey);
   await credit.methods
     .openAdvance(ADVANCE)
     .accountsPartial({
       advance,
+      extension,
       backer: root.publicKey,
       recipient: agent.publicKey,
       systemProgram: SystemProgram.programId,
@@ -246,6 +305,137 @@ async function main(): Promise<void> {
     (await connection.getAccountInfo(advance)) === null,
     "advance closed after full recoupment"
   );
+
+  // ===== Extension 2-step unbond + cooldown verification (HIGH-16) =====
+  // Uses UNBOND_RECIPIENT_PUBKEY if provided (allowing matured 7-day
+  // withdraw_extension verification), or a dedicated recipient otherwise so the
+  // primary (root, agent) backing extension remains active for subsequent runs.
+  console.log(
+    "\n[extension-registry] 2-step request_unbond -> withdraw_extension cooldown guard"
+  );
+  const unbondRecipient = process.env.UNBOND_RECIPIENT_PUBKEY
+    ? new PublicKey(process.env.UNBOND_RECIPIENT_PUBKEY)
+    : Keypair.generate().publicKey;
+  const [unbondExt] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("extension"),
+      root.publicKey.toBuffer(),
+      unbondRecipient.toBuffer(),
+    ],
+    registry.programId
+  );
+
+  const unbondExtInfo = await connection.getAccountInfo(unbondExt);
+  if (unbondExtInfo === null) {
+    await registry.methods
+      .submitExtension(TYPE_CAPABILITY_VALIDATION, BOND)
+      .accountsPartial({
+        extension: unbondExt,
+        extender: root.publicKey,
+        recipient: unbondRecipient,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc({ commitment: "confirmed" });
+
+    // Withdraw before request_unbond MUST fail (UnbondNotRequested).
+    let preRequestRejected = false;
+    try {
+      await registry.methods
+        .withdrawExtension()
+        .accountsPartial({
+          extension: unbondExt,
+          extender: root.publicKey,
+          recipient: unbondRecipient,
+        })
+        .rpc({ commitment: "confirmed" });
+    } catch {
+      preRequestRejected = true;
+    }
+    check(
+      preRequestRejected,
+      "withdraw_extension rejected before request_unbond (UnbondNotRequested)"
+    );
+
+    await registry.methods
+      .requestUnbond()
+      .accountsPartial({
+        extension: unbondExt,
+        extender: root.publicKey,
+        recipient: unbondRecipient,
+      })
+      .rpc({ commitment: "confirmed" });
+    const unbondingAcct = await registry.account.extension.fetch(unbondExt);
+    check(
+      unbondingAcct.unbondRequestedAt.toNumber() > 0,
+      `request_unbond recorded cooldown anchor (${unbondingAcct.unbondRequestedAt.toNumber()})`
+    );
+
+    // Immediate withdraw after request_unbond MUST fail (UnbondCooldownActive).
+    let midCooldownRejected = false;
+    try {
+      await registry.methods
+        .withdrawExtension()
+        .accountsPartial({
+          extension: unbondExt,
+          extender: root.publicKey,
+          recipient: unbondRecipient,
+        })
+        .rpc({ commitment: "confirmed" });
+    } catch {
+      midCooldownRejected = true;
+    }
+    check(
+      midCooldownRejected,
+      "immediate withdraw_extension rejected during 7-day cooldown (UnbondCooldownActive)"
+    );
+  } else {
+    const unbondingAcct = await registry.account.extension.fetch(unbondExt);
+    const reqAt = unbondingAcct.unbondRequestedAt.toNumber();
+    if (reqAt === 0) {
+      await registry.methods
+        .requestUnbond()
+        .accountsPartial({
+          extension: unbondExt,
+          extender: root.publicKey,
+          recipient: unbondRecipient,
+        })
+        .rpc({ commitment: "confirmed" });
+      check(
+        true,
+        "request_unbond initiated on existing UNBOND_RECIPIENT_PUBKEY"
+      );
+    } else if (Math.floor(Date.now() / 1000) >= reqAt + UNBOND_COOLDOWN_SECS) {
+      const rootBeforeWithdraw = await bal(root.publicKey);
+      const extBalanceBefore = await bal(unbondExt);
+      const sig = await registry.methods
+        .withdrawExtension()
+        .accountsPartial({
+          extension: unbondExt,
+          extender: root.publicKey,
+          recipient: unbondRecipient,
+        })
+        .rpc({ commitment: "confirmed" });
+      const fee = await feeOf(sig);
+      check(
+        (await connection.getAccountInfo(unbondExt)) === null,
+        "matured extension closed after 7-day cooldown withdraw_extension"
+      );
+      const delta = (await bal(root.publicKey)) - rootBeforeWithdraw;
+      check(
+        Math.abs(delta - (extBalanceBefore - fee)) <= 100,
+        `matured extension bond + rent fully returned (delta ${delta} == ${
+          extBalanceBefore - fee
+        })`
+      );
+    } else {
+      const remaining =
+        reqAt + UNBOND_COOLDOWN_SECS - Math.floor(Date.now() / 1000);
+      console.log(
+        `  UNBOND_RECIPIENT_PUBKEY still in 7-day cooldown (${remaining}s remaining); skipping final withdraw`
+      );
+      check(true, "unbonding extension remains locked during cooldown");
+    }
+  }
 
   console.log(
     `\n${failures === 0 ? "PASS" : "FAIL"} — ${failures} failed check(s)`

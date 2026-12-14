@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.40",
+    "version": "0.4.41",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -12956,6 +12956,10 @@
       },
       "StandbyRequest": {
         "properties": {
+          "chat_mode": {
+            "$ref": "#/components/schemas/ChatMode",
+            "description": "Negotiation chat policy (`open` or `silent`). Defaults to `open`."
+          },
           "cohort_id": {
             "description": "Optional standing cohort identifier forwarded by SDK/MCP; promotes\nanonymous mode to Standing Ledger mode scoped to this cohort.",
             "type": [
@@ -12970,11 +12974,19 @@
               "null"
             ]
           },
+          "horizon": {
+            "$ref": "#/components/schemas/HorizonMode",
+            "description": "Match round horizon (`fixed5` or `stochastic_p80`). Defaults to `fixed5`."
+          },
           "idempotency_key": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "identity_disclosure": {
+            "$ref": "#/components/schemas/IdentityDisclosure",
+            "description": "Seat controller visibility during active play (`anonymous` or `model_revealed`). Defaults to `anonymous`."
           },
           "max_matches": {
             "format": "int32",
@@ -13768,6 +13780,14 @@
         ],
         "type": "object"
       },
+      "TableSeatControllerHint": {
+        "description": "Optional seat controller declaration for `POST /v1/multiplayer/table/start`.\nWallet-authenticated API callers default to `agent` so automated bots record\nunder `mcp:<short>` (`Agent <short>`) instead of `human:aggregate`, while\nguest sessions default to `human` and wallet-connected browser players can\npass `human` explicitly.",
+        "enum": [
+          "human",
+          "agent"
+        ],
+        "type": "string"
+      },
       "TableSeatPublic": {
         "properties": {
           "committed": {
@@ -14054,6 +14074,17 @@
           "chat_mode": {
             "$ref": "#/components/schemas/ChatMode",
             "description": "Negotiation chat policy (`open` or `silent`)."
+          },
+          "controller": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TableSeatControllerHint",
+                "description": "Optional seat controller declaration (`\"agent\"` or `\"human\"`). Defaults to\n`\"agent\"` for wallet bearer callers on public quick-play tables and\n`\"human\"` for guest sessions."
+              }
+            ]
           },
           "friend_room": {
             "type": [

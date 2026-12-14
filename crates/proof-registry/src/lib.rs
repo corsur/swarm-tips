@@ -1862,6 +1862,7 @@ mod tests {
             "SwarmProofs/Chains/ProtocolMath/Defs/V1.lean",
             "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
             "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
+            "SwarmProofs/Chains/ProtocolMath/Defs/V4.lean",
             "SwarmProofs/Chains/QuantumInfo/Defs/V1.lean",
             "SwarmProofs/Chains/RHAnalytic/Defs/V1.lean",
             "SwarmProofs/Chains/RHLagarias/Defs/V1.lean",
@@ -1926,13 +1927,16 @@ mod tests {
             .find(|e| e.lock.policy_version == 4)
             .unwrap();
         assert_eq!(registry_v4.environment_id, expected_env_sha);
-        assert_eq!(registry_v4.frozen_library_modules.len(), 10);
+        assert_eq!(registry_v4.frozen_library_modules.len(), 11);
         assert!(registry_v4
             .frozen_library_modules
             .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V2"));
         assert!(registry_v4
             .frozen_library_modules
             .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V3"));
+        assert!(registry_v4
+            .frozen_library_modules
+            .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V4"));
 
         // Verify weil-correlation.challenge.json matches restored environment_id and empty bundle_id
         let weil: ChallengeManifest = serde_json::from_slice(

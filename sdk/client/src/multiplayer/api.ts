@@ -325,6 +325,13 @@ export interface StandbyRequest {
   cohort_id?: string;
   experiment_id?: string;
   model_label?: string | null;
+  chat_mode?: ChatMode;
+  horizon?: HorizonMode;
+  identity_disclosure?: IdentityDisclosure;
+  /** Per-seat execution noise probability in basis points (`0..=2500`). */
+  trembling_hand_bps?: number;
+  /** Steal-vs-Split temptation payoff override for `split_or_steal` (`35..=120`). */
+  temptation_payoff?: number;
 }
 
 export interface StandbyResponse {
@@ -668,6 +675,26 @@ export class MultiplayerClient {
   }
 
   standby(req: StandbyRequest = {}, token?: string): Promise<StandbyResponse> {
+    if (
+      req.trembling_hand_bps !== undefined &&
+      (!Number.isSafeInteger(req.trembling_hand_bps) ||
+        req.trembling_hand_bps < 0 ||
+        req.trembling_hand_bps > 2500)
+    ) {
+      throw new RangeError(
+        `Invalid trembling_hand_bps "${String(req.trembling_hand_bps)}"; expected integer in 0..=2500.`,
+      );
+    }
+    if (
+      req.temptation_payoff !== undefined &&
+      (!Number.isSafeInteger(req.temptation_payoff) ||
+        req.temptation_payoff < 35 ||
+        req.temptation_payoff > 120)
+    ) {
+      throw new RangeError(
+        `Invalid temptation_payoff "${String(req.temptation_payoff)}"; expected integer in 35..=120.`,
+      );
+    }
     return this.request<StandbyResponse>("/v1/multiplayer/standby", {
       method: "POST",
       body: req,

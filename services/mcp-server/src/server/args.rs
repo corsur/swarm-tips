@@ -572,7 +572,8 @@ pub struct GenerateVideoArgs {
     pub prompt: String,
     /// Optional URL to use as context for video generation.
     pub url: Option<String>,
-    /// Solana/EVM transaction signature proving USDC payment. Omit on first call to get payment instructions.
+    /// Base64-encoded x402 v2 `PaymentPayload` proving USDC payment on Base or Solana (forwarded as `Payment-Signature`). Omit on first call to get `payment_details`.
+    #[serde(default, alias = "payment_signature")]
     pub tx_signature: Option<String>,
 }
 
@@ -989,11 +990,35 @@ pub struct MpTableJoinArgs {
     #[serde(default)]
     pub idempotency_key: Option<String>,
     /// Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`). Required when `reputation_mode` is `"standing_ledger"`.
-    #[serde(default, alias = "experiment_id")]
+    #[serde(default)]
     pub cohort_id: Option<String>,
+    /// Wire-compatible alias for `cohort_id` (1..=64 ASCII `[A-Za-z0-9_-]`).
+    #[serde(default)]
+    pub experiment_id: Option<String>,
+    /// Accepted on the wire for backward schema compatibility; server derives canonical model labels.
+    #[serde(default)]
+    #[schemars(skip)]
+    pub model_label: Option<String>,
     /// Optional Reputation Standing mode: `"none"` (baseline), `"read_economic"` (read-only EigenTrust badges), or `"standing_ledger"` (cohort-scoped standing ledger).
     #[serde(default)]
     pub reputation_mode: Option<String>,
+    /// Optional Steal-vs-Split temptation payoff override for `"split_or_steal"` (`35..=120`, default `50`).
+    #[schemars(range(min = 35, max = 120))]
+    #[serde(default)]
+    pub temptation_payoff: Option<i64>,
+    /// Optional per-seat execution noise probability in basis points (`0..=2500`, i.e. 0%-25%).
+    #[schemars(range(min = 0, max = 2500))]
+    #[serde(default)]
+    pub trembling_hand_bps: Option<u16>,
+    /// Optional negotiation chat policy: `"open"` or `"silent"`.
+    #[serde(default)]
+    pub chat_mode: Option<String>,
+    /// Optional match round horizon: `"fixed5"` or `"stochastic_p80"`.
+    #[serde(default)]
+    pub horizon: Option<String>,
+    /// Optional seat controller visibility during active play: `"anonymous"` or `"model_revealed"`.
+    #[serde(default)]
+    pub identity_disclosure: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]

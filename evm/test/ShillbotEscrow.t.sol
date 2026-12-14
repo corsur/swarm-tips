@@ -46,6 +46,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
     uint64 internal batteryId;
 
     function setUp() public {
+        vm.chainId(84532);
         vm.warp(1_765_000_000);
         attester = vm.addr(attesterPk);
         esc = new ShillbotEscrow(CHAIN_TAG, owner, _cfg());
@@ -503,12 +504,32 @@ contract ShillbotEscrowTest is BoundaryBattery {
     }
 
     function test_revert_verify_armsLength_attesterIsWorker() public {
+        // Worker claims and submits before attester rotation; rotating
+        // attesterSigner to worker still blocks self-attestation at verifyTaskAttested.
         uint64 id = _create(1, false);
-        vm.prank(attester);
-        esc.claimTask(id);
-        vm.prank(attester);
-        esc.submitWork(id, CONTENT, ARTIFACT);
-        _verifyExpectRevert(id, VerifyLib.MAX_SCORE, ShillbotEscrow.NotParticipant.selector);
+        _claim(id);
+        _submit(id);
+        uint256 workerPk = 0xB0B0;
+        address workerKey = vm.addr(workerPk);
+        // Create a second task worked by `workerKey`, then rotate attesterSigner to `workerKey`.
+        uint64 id2 = _create(1, false);
+        vm.prank(workerKey);
+        esc.claimTask(id2);
+        vm.prank(workerKey);
+        esc.submitWork(id2, CONTENT, ARTIFACT);
+
+        ShillbotEscrow.Config memory rotated = _cfg();
+        rotated.attesterSigner = workerKey;
+        vm.prank(owner);
+        esc.setConfig(rotated);
+
+        bytes memory sig = _sign(workerPk, _digestOn(esc, id2, VerifyLib.MAX_SCORE));
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.verifyTaskAttested(id2, VerifyLib.MAX_SCORE, sig);
+        // Restore original config so helper invariants stay clean.
+        vm.prank(owner);
+        esc.setConfig(_cfg());
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Submitted));
     }
 
     // ----- signature tamper battery ----------------------------------------
@@ -571,7 +592,9 @@ contract ShillbotEscrowTest is BoundaryBattery {
         // Same lifecycle on two more escrows: one on another chain tag, one
         // on the same tag (different address). An attestation authored for
         // THIS escrow must verify on neither.
+        vm.chainId(1);
         ShillbotEscrow otherChain = new ShillbotEscrow(keccak256("eip155:1"), owner, _cfg());
+        vm.chainId(84532);
         ShillbotEscrow sameChain = new ShillbotEscrow(CHAIN_TAG, owner, _cfg());
 
         uint64 id = _create(1, false);
@@ -1297,5 +1320,88 @@ contract ShillbotEscrowTest is BoundaryBattery {
         esc.finalizeTask(id);
         assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Finalized));
         assertEq(esc.withdrawable(prover2) + esc.withdrawable(treasury), ESCROW, "exact wei conservation");
+    }
+
+    // ----- SE-01 / SE-02 / SE-03 pre-bounty audit hardening -----------------
+
+    function test_SE01_maxEscrowWeiOverflowCap() public {
+        uint128 maxAllowed = type(uint128).max / 10;
+
+        ShillbotEscrow.Config memory tooHigh = _cfg();
+        tooHigh.maxEscrowWei = maxAllowed + 1;
+        _expectBadConfig(tooHigh);
+
+        vm.prank(owner);
+        vm.expectRevert(ShillbotEscrow.BadConfig.selector);
+        esc.setConfig(tooHigh);
+
+        ShillbotEscrow.Config memory exactCap = _cfg();
+        exactCap.maxEscrowWei = maxAllowed;
+        vm.prank(owner);
+        esc.setConfig(exactCap);
+        assertEq(esc.maxEscrowWei(), maxAllowed, "exact uint128.max / MAX_BOND_MULTIPLIER admitted");
+    }
+
+    function test_SE02_attesterRejectedEarlyInCreateAndClaim() public {
+        vm.deal(attester, 10 ether);
+
+        vm.prank(attester);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.createTask{value: ESCROW}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+
+        uint64 id = _create(1, false);
+        vm.prank(attester);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.claimTask(id);
+    }
+
+    function test_SE02_challengeBondMultiplierSnapshottedAtCreate() public {
+        uint64 id = _toVerified();
+        assertEq(esc.getTask(id).challengeBondMultiplier, BOND_MULTIPLIER, "bond multiplier snapshotted");
+
+        // Owner increases live challengeBondMultiplier from 2x to 10x after task creation.
+        ShillbotEscrow.Config memory updated = _cfg();
+        updated.challengeBondMultiplier = 10;
+        vm.prank(owner);
+        esc.setConfig(updated);
+
+        // Live 10x bond is rejected; snapshotted 2x bond succeeds.
+        vm.prank(challenger);
+        vm.expectRevert(ShillbotEscrow.BadBond.selector);
+        esc.challengeTask{value: uint256(ESCROW) * 10}(id);
+
+        vm.prank(challenger);
+        esc.challengeTask{value: BOND}(id);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Disputed));
+        assertEq(esc.getTask(id).bondWei, BOND, "bond pinned from task snapshot");
+    }
+
+    function test_SE02_challengeTask_rejectsZeroPayoutAndWorkerSelfChallenge() public {
+        // 1) Verified zero-payout task (kind-0 below threshold) cannot be challenged.
+        uint64 zeroId = _create(0, false);
+        _claim(zeroId);
+        _submit(zeroId);
+        _verify(zeroId, THRESHOLD - 1);
+        assertEq(esc.getTask(zeroId).paymentWei, 0);
+        assertEq(esc.getTask(zeroId).feeWei, 0);
+
+        vm.prank(challenger);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.challengeTask{value: BOND}(zeroId);
+
+        // 2) Worker cannot self-challenge their own verified task.
+        uint64 paidId = _toVerified();
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.challengeTask{value: BOND}(paidId);
+    }
+
+    function test_SE03_revert_mismatchedChainTagForBlockChainId() public {
+        // block.chainid is 84532 in setUp; passing eip155:1 or eip155:31337 must revert.
+        vm.expectRevert(ChainTagged.BadChainTag.selector);
+        new ShillbotEscrow(keccak256("eip155:1"), owner, _cfg());
+
+        vm.expectRevert(ChainTagged.BadChainTag.selector);
+        new ShillbotEscrow(keccak256("eip155:31337"), owner, _cfg());
     }
 }

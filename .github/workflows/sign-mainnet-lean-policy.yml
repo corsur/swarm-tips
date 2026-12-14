@@ -59,7 +59,8 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Enforce Policy v7/v8 pinned Lake workspace requirement
+      - name: Detect target Lean policy and read pinned policy metadata
+        id: detect-policy
         env:
           SLUG: ${{ inputs.slug }}
         run: |
@@ -90,6 +91,168 @@ jobs:
             exit 1
           fi
           EFFECTIVE_POLICY="${HEADER_POLICY:-${MANIFEST_POLICY}}"
+          echo "effective_policy=${EFFECTIVE_POLICY}" >> "${GITHUB_OUTPUT}"
+          if [ "${EFFECTIVE_POLICY}" = "7" ]; then
+            POLICY_JSON="policies/lean-attester-policy-v7.json"
+            TOOLCHAIN="$(jq -er '.toolchain' "${POLICY_JSON}")"
+            AENEAS_REV="$(jq -er '.aeneas_rev' "${POLICY_JSON}")"
+            MATHLIB_REV="$(jq -er '.mathlib_rev' "${POLICY_JSON}")"
+            echo "toolchain=${TOOLCHAIN}" >> "${GITHUB_OUTPUT}"
+            echo "aeneas_rev=${AENEAS_REV}" >> "${GITHUB_OUTPUT}"
+            echo "mathlib_rev=${MATHLIB_REV}" >> "${GITHUB_OUTPUT}"
+            echo "Detected Policy v7 (Aeneas): toolchain=${TOOLCHAIN} aeneas_rev=${AENEAS_REV} mathlib_rev=${MATHLIB_REV}"
+          elif [ "${EFFECTIVE_POLICY}" = "8" ]; then
+            POLICY_JSON="policies/lean-attester-policy-v8.json"
+            TOOLCHAIN="$(jq -er '.toolchain' "${POLICY_JSON}")"
+            VERITY_REV="$(jq -er '.verity_rev' "${POLICY_JSON}")"
+            MATHLIB_REV="$(jq -er '.mathlib_rev' "${POLICY_JSON}")"
+            echo "toolchain=${TOOLCHAIN}" >> "${GITHUB_OUTPUT}"
+            echo "verity_rev=${VERITY_REV}" >> "${GITHUB_OUTPUT}"
+            echo "mathlib_rev=${MATHLIB_REV}" >> "${GITHUB_OUTPUT}"
+            echo "Detected Policy v8 (Verity): toolchain=${TOOLCHAIN} verity_rev=${VERITY_REV} mathlib_rev=${MATHLIB_REV}"
+          else
+            echo "Detected standard SwarmProofs policy: effective_policy=${EFFECTIVE_POLICY:-default}"
+          fi
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: lts/*
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @swarm-tips/client build
+
+      - name: Install elan and pinned Lean toolchain (Policy v7/v8)
+        if: steps.detect-policy.outputs.effective_policy == '7' || steps.detect-policy.outputs.effective_policy == '8'
+        env:
+          POLICY_TOOLCHAIN: ${{ steps.detect-policy.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/a39a93da45933cf1244b1cda1a300b5804366a15/elan-init.sh -o /tmp/elan-init.sh
+          echo "4e745b036b1b79a11c88efd607032cf10bf81ed51eada7a8428078975cb26727  /tmp/elan-init.sh" | sha256sum -c -
+          sh /tmp/elan-init.sh -y --default-toolchain "${POLICY_TOOLCHAIN}"
+          rm -f /tmp/elan-init.sh
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Cache pinned Policy v7 Aeneas Lake workspace
+        if: steps.detect-policy.outputs.effective_policy == '7'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/swarm-aeneas-lake
+          key: swarm-aeneas-lake-${{ runner.os }}-${{ runner.arch }}-${{ steps.detect-policy.outputs.aeneas_rev }}-${{ steps.detect-policy.outputs.mathlib_rev }}-${{ steps.detect-policy.outputs.toolchain }}
+
+      - name: Prepare pinned Policy v7 Aeneas Lake workspace and export SWARM_AENEAS_LAKE_ROOT
+        if: steps.detect-policy.outputs.effective_policy == '7'
+        env:
+          AENEAS_REV: ${{ steps.detect-policy.outputs.aeneas_rev }}
+          MATHLIB_REV: ${{ steps.detect-policy.outputs.mathlib_rev }}
+          POLICY_TOOLCHAIN: ${{ steps.detect-policy.outputs.toolchain }}
+          AENEAS_RELEASE_TAG: "nightly-2026.12.05-7d2dc39"
+          AENEAS_LEAN_BUILD_X86_64_SHA256: "f5d348fa1146816548a6ef6a9d6262d797d3d2525f0e6cb4f187d51a51e1cffb"
+        run: |
+          set -euo pipefail
+          AENEAS_REPO="$HOME/.cache/swarm-aeneas-lake/${AENEAS_REV}"
+          AENEAS_LAKE_DIR="${AENEAS_REPO}/backends/lean"
+          if [ ! -d "${AENEAS_REPO}/.git" ]; then
+            mkdir -p "$HOME/.cache/swarm-aeneas-lake"
+            git -c advice.detachedHead=false clone --filter=blob:none https://github.com/AeneasVerif/aeneas.git "${AENEAS_REPO}"
+            git -C "${AENEAS_REPO}" checkout --detach "${AENEAS_REV}"
+          fi
+          ACTUAL_REV="$(git -C "${AENEAS_REPO}" rev-parse HEAD)"
+          if [ "${ACTUAL_REV}" != "${AENEAS_REV}" ]; then
+            echo "::error::Aeneas rev mismatch: expected ${AENEAS_REV}, got ${ACTUAL_REV}"
+            exit 1
+          fi
+          ACTUAL_TC="$(tr -d '\r\n' < "${AENEAS_LAKE_DIR}/lean-toolchain")"
+          if [ "${ACTUAL_TC}" != "${POLICY_TOOLCHAIN}" ]; then
+            echo "::error::Aeneas lean-toolchain mismatch: expected ${POLICY_TOOLCHAIN}, got ${ACTUAL_TC}"
+            exit 1
+          fi
+          grep -q "\"rev\": \"${MATHLIB_REV}\"" "${AENEAS_LAKE_DIR}/lake-manifest.json"
+          if [ ! -f "${AENEAS_LAKE_DIR}/.lake/build/lib/lean/Aeneas.olean" ]; then
+            (
+              cd "${AENEAS_LAKE_DIR}"
+              for attempt in 1 2 3 4; do
+                CI=1 lake exe cache get && break
+                [ "${attempt}" -lt 4 ] || exit 1
+                sleep 5
+              done
+              if [ "$(uname -m)" = "x86_64" ] && [ "${AENEAS_REV}" = "7d2dc3990a5947c7769da8ef5e16c028fc49b592" ]; then
+                mkdir -p "${AENEAS_LAKE_DIR}/.lake/build"
+                curl -sSfL "https://github.com/AeneasVerif/aeneas/releases/download/${AENEAS_RELEASE_TAG}/lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/aeneas-lean-build.tar.gz
+                printf '%s  /tmp/aeneas-lean-build.tar.gz\n' "${AENEAS_LEAN_BUILD_X86_64_SHA256}" | sha256sum -c -
+                tar -xzf /tmp/aeneas-lean-build.tar.gz -C "${AENEAS_LAKE_DIR}/.lake/build"
+                rm -f /tmp/aeneas-lean-build.tar.gz
+              else
+                CI=1 lake build Aeneas
+              fi
+            )
+          fi
+          test -f "${AENEAS_LAKE_DIR}/.lake/build/lib/lean/Aeneas.olean"
+          echo "SWARM_AENEAS_LAKE_ROOT=${AENEAS_LAKE_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Cache pinned Policy v8 Verity Lake workspace
+        if: steps.detect-policy.outputs.effective_policy == '8'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/swarm-verity
+          key: swarm-verity-policy-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.detect-policy.outputs.verity_rev }}-${{ steps.detect-policy.outputs.mathlib_rev }}-${{ steps.detect-policy.outputs.toolchain }}
+
+      - name: Prepare pinned Policy v8 Verity Lake workspace and export SWARM_VERITY_LAKE_ROOT
+        if: steps.detect-policy.outputs.effective_policy == '8'
+        env:
+          VERITY_REV: ${{ steps.detect-policy.outputs.verity_rev }}
+          MATHLIB_REV: ${{ steps.detect-policy.outputs.mathlib_rev }}
+          POLICY_TOOLCHAIN: ${{ steps.detect-policy.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          VERITY_DIR="$HOME/.cache/swarm-verity/${VERITY_REV}"
+          if [ ! -d "${VERITY_DIR}/.git" ]; then
+            mkdir -p "$HOME/.cache/swarm-verity"
+            git -c advice.detachedHead=false clone --filter=blob:none https://github.com/lfglabs-dev/verity.git "${VERITY_DIR}"
+            git -C "${VERITY_DIR}" checkout --detach "${VERITY_REV}"
+          fi
+          ACTUAL_REV="$(git -C "${VERITY_DIR}" rev-parse HEAD)"
+          if [ "${ACTUAL_REV}" != "${VERITY_REV}" ]; then
+            echo "::error::Verity rev mismatch: expected ${VERITY_REV}, got ${ACTUAL_REV}"
+            exit 1
+          fi
+          ACTUAL_TC="$(tr -d '\r\n' < "${VERITY_DIR}/lean-toolchain")"
+          if [ "${ACTUAL_TC}" != "${POLICY_TOOLCHAIN}" ]; then
+            echo "::error::Verity lean-toolchain mismatch: expected ${POLICY_TOOLCHAIN}, got ${ACTUAL_TC}"
+            exit 1
+          fi
+          grep -q "\"rev\": \"${MATHLIB_REV}\"" "${VERITY_DIR}/lake-manifest.json"
+          if [ ! -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/CompilationModel.olean" ] || \
+             [ ! -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/SolidityImport/Transactions.olean" ]; then
+            (
+              cd "${VERITY_DIR}"
+              for attempt in 1 2 3 4; do
+                CI=1 lake exe cache get && break
+                [ "${attempt}" -lt 4 ] || exit 1
+                sleep 5
+              done
+              LAKE_CONFIG=./lake-cache.toml LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true CI=1 lake build \
+                +Verity \
+                +Compiler.CompilationModel \
+                +Compiler.SolidityImport.EntryPointInvariants \
+                +Compiler.SolidityImport.Transactions \
+                +Compiler.SolidityImport.Access \
+                +Compiler.SolidityImport.Coverage \
+                +Compiler.SolidityImport.Report
+            )
+          fi
+          test -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/CompilationModel.olean"
+          test -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/SolidityImport/Transactions.olean"
+          echo "SWARM_VERITY_LAKE_ROOT=${VERITY_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Enforce Policy v7/v8 pinned Lake workspace requirement
+        env:
+          SLUG: ${{ inputs.slug }}
+          EFFECTIVE_POLICY: ${{ steps.detect-policy.outputs.effective_policy }}
+        run: |
+          set -euo pipefail
           if [ "${EFFECTIVE_POLICY}" = "7" ]; then
             if [ -z "${SWARM_AENEAS_LAKE_ROOT:-}" ] || [ ! -d "${SWARM_AENEAS_LAKE_ROOT}/.lake" ]; then
               echo "::error::Target slug '${SLUG}' requires Policy v7 (Aeneas), but no built pinned Aeneas Lake workspace is available (SWARM_AENEAS_LAKE_ROOT is unset or lacks .lake/). Refusing to run Policy v7 verification against proofs/SwarmProofs or static-only checks."
@@ -102,15 +265,8 @@ jobs:
             fi
           fi
 
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: lts/*
-          cache: "pnpm"
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @swarm-tips/client build
-
       - name: Install pinned Lean environment
+        if: steps.detect-policy.outputs.effective_policy != '7' && steps.detect-policy.outputs.effective_policy != '8'
         uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
         with:
           lake-package-directory: proofs/SwarmProofs
@@ -118,6 +274,7 @@ jobs:
           test: false
 
       - name: Fetch Mathlib cache and build SwarmProofs
+        if: steps.detect-policy.outputs.effective_policy != '7' && steps.detect-policy.outputs.effective_policy != '8'
         working-directory: proofs/SwarmProofs
         run: lake exe cache get && lake build SwarmProofs
 

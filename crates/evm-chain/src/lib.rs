@@ -100,6 +100,28 @@ sol! {
             bytes[2] cpSigs
         ) external;
 
+        function supersedeClaim(
+            MatchLiveCert cert,
+            Checkpoint cp,
+            bytes[2] cpSigs
+        ) external;
+
+        function submitEquivocationProof(
+            MatchLiveCert cert,
+            Checkpoint cpA,
+            Checkpoint cpB,
+            bytes sigA,
+            bytes sigB
+        ) external;
+
+        function proveLocalEquivocation(
+            bytes32 matchId,
+            Checkpoint cpA,
+            Checkpoint cpB,
+            bytes sigA,
+            bytes sigB
+        ) external;
+
         function settleClaim(bytes32 matchId) external;
 
         function refundNoCert(bytes32 matchId) external;
@@ -232,6 +254,61 @@ pub fn build_create_match(
     call(contract, data, U256::from(stake_wei))
 }
 
+/// Fallible variant of [`build_create_match`] that validates `operator_sig`
+/// via [`validate_eth_signature`] before ABI-encoding (`LOW-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_create_match(
+    contract: Address,
+    match_id: [u8; 32],
+    session_key: Address,
+    counter_session_key: Address,
+    player_is_p1: bool,
+    fund_deadline: u64,
+    match_deadline: u64,
+    operator_sig: [u8; 65],
+    stake_wei: u128,
+) -> Result<UnsignedEvmCall, &'static str> {
+    validate_eth_signature(&operator_sig)?;
+    Ok(build_create_match(
+        contract,
+        match_id,
+        session_key,
+        counter_session_key,
+        player_is_p1,
+        fund_deadline,
+        match_deadline,
+        operator_sig,
+        stake_wei,
+    ))
+}
+
+/// Fallible byte-array variant of [`build_create_match_parts`] validating
+/// `operator_sig` via [`validate_eth_signature`] (`LOW-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_create_match_parts(
+    contract: [u8; 20],
+    match_id: [u8; 32],
+    session_key: [u8; 20],
+    counter_session_key: [u8; 20],
+    player_is_p1: bool,
+    fund_deadline: u64,
+    match_deadline: u64,
+    operator_sig: [u8; 65],
+    stake_wei: u128,
+) -> Result<UnsignedEvmCall, &'static str> {
+    try_build_create_match(
+        Address::from(contract),
+        match_id,
+        Address::from(session_key),
+        Address::from(counter_session_key),
+        player_is_p1,
+        fund_deadline,
+        match_deadline,
+        operator_sig,
+        stake_wei,
+    )
+}
+
 /// Build an unsigned permissionless `lockTranche` call. The caller submits and
 /// pays gas; authorization is `operator_sig` — the operator's match-live
 /// signature over the cert (relayed at pairing, no new operator action). The
@@ -248,6 +325,17 @@ pub fn build_lock_tranche(
     }
     .abi_encode();
     call(contract, data, U256::ZERO)
+}
+
+/// Fallible variant of [`build_lock_tranche`] validating `operator_sig` via
+/// [`validate_eth_signature`] before ABI-encoding (`LOW-05`).
+pub fn try_build_lock_tranche(
+    contract: Address,
+    cert: MatchLiveCert,
+    operator_sig: [u8; 65],
+) -> Result<UnsignedEvmCall, &'static str> {
+    validate_eth_signature(&operator_sig)?;
+    Ok(build_lock_tranche(contract, cert, operator_sig))
 }
 
 /// Raw (alloy-free) cert leg for callers — e.g. the MCP server — that hold bytes
@@ -319,6 +407,16 @@ pub fn build_lock_tranche_parts(
     operator_sig: [u8; 65],
 ) -> UnsignedEvmCall {
     build_lock_tranche(Address::from(contract), cert.to_sol(), operator_sig)
+}
+
+/// Fallible byte-array variant of [`build_lock_tranche_parts`] validating
+/// `operator_sig` via [`validate_eth_signature`] (`LOW-05`).
+pub fn try_build_lock_tranche_parts(
+    contract: [u8; 20],
+    cert: CertParts,
+    operator_sig: [u8; 65],
+) -> Result<UnsignedEvmCall, &'static str> {
+    try_build_lock_tranche(Address::from(contract), cert.to_sol(), operator_sig)
 }
 
 /// Upper bound on canonical secp256k1 `s` (`secp256k1_n / 2`, EIP-2 / OpenZeppelin `ECDSA.sol`).
@@ -447,6 +545,220 @@ pub fn build_settle_parts(
         .expect("build_settle_parts: invalid 65-byte [r||s||v] signature")
 }
 
+/// Raw (alloy-free) checkpoint — the `openClaim` / `supersedeClaim` /
+/// equivocation-proof calldata input for callers holding payload bytes
+/// without an alloy dependency (`LOW-05`).
+#[derive(Debug, Clone)]
+pub struct CheckpointParts {
+    pub match_live_digest: [u8; 32],
+    pub step_count: u8,
+    pub p1_commit: [u8; 32],
+    pub p2_commit: [u8; 32],
+    pub p1_guess: u8,
+    pub p2_guess: u8,
+    pub first_committer: u8,
+    pub matchup_type: u8,
+    pub transcript_hash: [u8; 32],
+    pub r_matchup: [u8; 32],
+}
+
+impl CheckpointParts {
+    fn to_sol(&self) -> Checkpoint {
+        Checkpoint {
+            matchLiveDigest: self.match_live_digest.into(),
+            stepCount: self.step_count,
+            p1Commit: self.p1_commit.into(),
+            p2Commit: self.p2_commit.into(),
+            p1Guess: self.p1_guess,
+            p2Guess: self.p2_guess,
+            firstCommitter: self.first_committer,
+            matchupType: self.matchup_type,
+            transcriptHash: self.transcript_hash.into(),
+            rMatchup: self.r_matchup.into(),
+        }
+    }
+}
+
+/// Build an unsigned permissionless `openClaim` watchtower/dispute call
+/// (`CrossChainGame.openClaim`, `LOW-05`). Validates all 3 `live_sigs` and
+/// both `cp_sigs` via [`validate_eth_signature`] before ABI-encoding.
+pub fn build_open_claim(
+    contract: Address,
+    cert: MatchLiveCert,
+    cp: Checkpoint,
+    live_sigs: [Vec<u8>; 3],
+    cp_sigs: [Vec<u8>; 2],
+) -> Result<UnsignedEvmCall, &'static str> {
+    for sig in &live_sigs {
+        validate_eth_signature(sig)?;
+    }
+    for sig in &cp_sigs {
+        validate_eth_signature(sig)?;
+    }
+    let data = CrossChainGame::openClaimCall {
+        cert,
+        cp,
+        liveSigs: live_sigs.map(Bytes::from),
+        cpSigs: cp_sigs.map(Bytes::from),
+    }
+    .abi_encode();
+    Ok(call(contract, data, U256::ZERO))
+}
+
+/// Fallible byte-array variant of [`build_open_claim`] for alloy-free callers (`LOW-05`).
+pub fn try_build_open_claim_parts(
+    contract: [u8; 20],
+    cert: CertParts,
+    cp: CheckpointParts,
+    live_sigs: [[u8; 65]; 3],
+    cp_sigs: [[u8; 65]; 2],
+) -> Result<UnsignedEvmCall, &'static str> {
+    build_open_claim(
+        Address::from(contract),
+        cert.to_sol(),
+        cp.to_sol(),
+        live_sigs.map(|s| s.to_vec()),
+        cp_sigs.map(|s| s.to_vec()),
+    )
+}
+
+/// Build an unsigned permissionless `supersedeClaim` watchtower/dispute call
+/// (`CrossChainGame.supersedeClaim`, `LOW-05`). Validates both `cp_sigs` via
+/// [`validate_eth_signature`] before ABI-encoding.
+pub fn build_supersede_claim(
+    contract: Address,
+    cert: MatchLiveCert,
+    cp: Checkpoint,
+    cp_sigs: [Vec<u8>; 2],
+) -> Result<UnsignedEvmCall, &'static str> {
+    for sig in &cp_sigs {
+        validate_eth_signature(sig)?;
+    }
+    let data = CrossChainGame::supersedeClaimCall {
+        cert,
+        cp,
+        cpSigs: cp_sigs.map(Bytes::from),
+    }
+    .abi_encode();
+    Ok(call(contract, data, U256::ZERO))
+}
+
+/// Fallible byte-array variant of [`build_supersede_claim`] for alloy-free callers (`LOW-05`).
+pub fn try_build_supersede_claim_parts(
+    contract: [u8; 20],
+    cert: CertParts,
+    cp: CheckpointParts,
+    cp_sigs: [[u8; 65]; 2],
+) -> Result<UnsignedEvmCall, &'static str> {
+    build_supersede_claim(
+        Address::from(contract),
+        cert.to_sol(),
+        cp.to_sol(),
+        cp_sigs.map(|s| s.to_vec()),
+    )
+}
+
+/// Build an unsigned permissionless `submitEquivocationProof` watchtower/dispute
+/// call (`CrossChainGame.submitEquivocationProof`, `LOW-05`). Validates `sig_a`
+/// and `sig_b` via [`validate_eth_signature`] before ABI-encoding.
+pub fn build_submit_equivocation_proof(
+    contract: Address,
+    cert: MatchLiveCert,
+    cp_a: Checkpoint,
+    cp_b: Checkpoint,
+    sig_a: Vec<u8>,
+    sig_b: Vec<u8>,
+) -> Result<UnsignedEvmCall, &'static str> {
+    validate_eth_signature(&sig_a)?;
+    validate_eth_signature(&sig_b)?;
+    let data = CrossChainGame::submitEquivocationProofCall {
+        cert,
+        cpA: cp_a,
+        cpB: cp_b,
+        sigA: Bytes::from(sig_a),
+        sigB: Bytes::from(sig_b),
+    }
+    .abi_encode();
+    Ok(call(contract, data, U256::ZERO))
+}
+
+/// Fallible byte-array variant of [`build_submit_equivocation_proof`] (`LOW-05`).
+pub fn try_build_submit_equivocation_proof_parts(
+    contract: [u8; 20],
+    cert: CertParts,
+    cp_a: CheckpointParts,
+    cp_b: CheckpointParts,
+    sig_a: [u8; 65],
+    sig_b: [u8; 65],
+) -> Result<UnsignedEvmCall, &'static str> {
+    build_submit_equivocation_proof(
+        Address::from(contract),
+        cert.to_sol(),
+        cp_a.to_sol(),
+        cp_b.to_sol(),
+        sig_a.to_vec(),
+        sig_b.to_vec(),
+    )
+}
+
+/// Build an unsigned permissionless `proveLocalEquivocation` watchtower/dispute
+/// call (`CrossChainGame.proveLocalEquivocation`, `LOW-05`). Validates `sig_a`
+/// and `sig_b` via [`validate_eth_signature`] before ABI-encoding.
+pub fn build_prove_local_equivocation(
+    contract: Address,
+    match_id: [u8; 32],
+    cp_a: Checkpoint,
+    cp_b: Checkpoint,
+    sig_a: Vec<u8>,
+    sig_b: Vec<u8>,
+) -> Result<UnsignedEvmCall, &'static str> {
+    validate_eth_signature(&sig_a)?;
+    validate_eth_signature(&sig_b)?;
+    let data = CrossChainGame::proveLocalEquivocationCall {
+        matchId: match_id.into(),
+        cpA: cp_a,
+        cpB: cp_b,
+        sigA: Bytes::from(sig_a),
+        sigB: Bytes::from(sig_b),
+    }
+    .abi_encode();
+    Ok(call(contract, data, U256::ZERO))
+}
+
+/// Fallible byte-array variant of [`build_prove_local_equivocation`] (`LOW-05`).
+pub fn try_build_prove_local_equivocation_parts(
+    contract: [u8; 20],
+    match_id: [u8; 32],
+    cp_a: CheckpointParts,
+    cp_b: CheckpointParts,
+    sig_a: [u8; 65],
+    sig_b: [u8; 65],
+) -> Result<UnsignedEvmCall, &'static str> {
+    build_prove_local_equivocation(
+        Address::from(contract),
+        match_id,
+        cp_a.to_sol(),
+        cp_b.to_sol(),
+        sig_a.to_vec(),
+        sig_b.to_vec(),
+    )
+}
+
+/// Build an unsigned permissionless `settleClaim` watchtower/dispute call
+/// (`CrossChainGame.settleClaim`, `LOW-05`).
+pub fn build_settle_claim(contract: Address, match_id: [u8; 32]) -> UnsignedEvmCall {
+    let data = CrossChainGame::settleClaimCall {
+        matchId: match_id.into(),
+    }
+    .abi_encode();
+    call(contract, data, U256::ZERO)
+}
+
+/// Byte-array variant of [`build_settle_claim`] for alloy-free callers (`LOW-05`).
+pub fn build_settle_claim_parts(contract: [u8; 20], match_id: [u8; 32]) -> UnsignedEvmCall {
+    build_settle_claim(Address::from(contract), match_id)
+}
+
 /// Build an unsigned `refundNoCert` call (permissionless).
 pub fn build_refund_no_cert(contract: Address, match_id: [u8; 32]) -> UnsignedEvmCall {
     let data = CrossChainGame::refundNoCertCall {
@@ -536,6 +848,47 @@ pub fn build_create_game_parts(
     )
 }
 
+/// Fallible variant of [`build_create_game`] validating `operator_sig` via
+/// [`validate_eth_signature`] before ABI-encoding (`LOW-05`).
+pub fn try_build_create_game(
+    contract: Address,
+    game_id: [u8; 32],
+    matchup_commitment: [u8; 32],
+    operator_sig: [u8; 65],
+    stake_wei: u128,
+    player: Address,
+) -> Result<UnsignedEvmCall, &'static str> {
+    validate_eth_signature(&operator_sig)?;
+    Ok(build_create_game(
+        contract,
+        game_id,
+        matchup_commitment,
+        operator_sig,
+        stake_wei,
+        player,
+    ))
+}
+
+/// Fallible byte-array variant of [`build_create_game_parts`] validating
+/// `operator_sig` via [`validate_eth_signature`] (`LOW-05`).
+pub fn try_build_create_game_parts(
+    contract: [u8; 20],
+    game_id: [u8; 32],
+    matchup_commitment: [u8; 32],
+    operator_sig: [u8; 65],
+    stake_wei: u128,
+    player: [u8; 20],
+) -> Result<UnsignedEvmCall, &'static str> {
+    try_build_create_game(
+        Address::from(contract),
+        game_id,
+        matchup_commitment,
+        operator_sig,
+        stake_wei,
+        Address::from(player),
+    )
+}
+
 /// Build an unsigned `joinGame` call. The matched `stake_wei` is sent as ETH;
 /// `player` is the on-chain joiner recorded (the wallet, wallet-as-player).
 pub fn build_join_game(
@@ -563,6 +916,43 @@ pub fn build_join_game_parts(
     player: [u8; 20],
 ) -> UnsignedEvmCall {
     build_join_game(
+        Address::from(contract),
+        game_id,
+        operator_sig,
+        stake_wei,
+        Address::from(player),
+    )
+}
+
+/// Fallible variant of [`build_join_game`] validating `operator_sig` via
+/// [`validate_eth_signature`] before ABI-encoding (`LOW-05`).
+pub fn try_build_join_game(
+    contract: Address,
+    game_id: [u8; 32],
+    operator_sig: [u8; 65],
+    stake_wei: u128,
+    player: Address,
+) -> Result<UnsignedEvmCall, &'static str> {
+    validate_eth_signature(&operator_sig)?;
+    Ok(build_join_game(
+        contract,
+        game_id,
+        operator_sig,
+        stake_wei,
+        player,
+    ))
+}
+
+/// Fallible byte-array variant of [`build_join_game_parts`] validating
+/// `operator_sig` via [`validate_eth_signature`] (`LOW-05`).
+pub fn try_build_join_game_parts(
+    contract: [u8; 20],
+    game_id: [u8; 32],
+    operator_sig: [u8; 65],
+    stake_wei: u128,
+    player: [u8; 20],
+) -> Result<UnsignedEvmCall, &'static str> {
+    try_build_join_game(
         Address::from(contract),
         game_id,
         operator_sig,
@@ -800,6 +1190,34 @@ pub fn build_shillbot_verify_task_attested_parts(
     attester_sig: [u8; 65],
 ) -> UnsignedEvmCall {
     build_shillbot_verify_task_attested(Address::from(contract), task_id, score, attester_sig)
+}
+
+/// Fallible variant of [`build_shillbot_verify_task_attested`] validating
+/// `attester_sig` via [`validate_eth_signature`] before ABI-encoding (`LOW-05`).
+pub fn try_build_shillbot_verify_task_attested(
+    contract: Address,
+    task_id: u64,
+    score: u64,
+    attester_sig: [u8; 65],
+) -> Result<UnsignedEvmCall, &'static str> {
+    validate_eth_signature(&attester_sig)?;
+    Ok(build_shillbot_verify_task_attested(
+        contract,
+        task_id,
+        score,
+        attester_sig,
+    ))
+}
+
+/// Fallible byte-array variant of [`build_shillbot_verify_task_attested_parts`]
+/// validating `attester_sig` via [`validate_eth_signature`] (`LOW-05`).
+pub fn try_build_shillbot_verify_task_attested_parts(
+    contract: [u8; 20],
+    task_id: u64,
+    score: u64,
+    attester_sig: [u8; 65],
+) -> Result<UnsignedEvmCall, &'static str> {
+    try_build_shillbot_verify_task_attested(Address::from(contract), task_id, score, attester_sig)
 }
 
 /// Build an unsigned `challengeTask` call. `bond_wei` must be EXACTLY
@@ -1506,5 +1924,399 @@ mod tests {
         assert_eq!(cancel_call.value, U256::ZERO);
         assert_eq!(&cancel_call.data[..4], cancel_expected);
         assert_eq!(&cancel_call.data[4..36], &game_id);
+    }
+
+    fn sample_cert_parts() -> CertParts {
+        CertParts {
+            match_id: [0xAA; 32],
+            tournament_id: 7,
+            matchup_commitment: [0xBB; 32],
+            leg_a: LegParts {
+                chain_tag: [0x10; 32],
+                contract: [0x11; 32],
+                player: [0x12; 32],
+                session_key: [0x13; 20],
+                stake: 1,
+                tranche: 2,
+            },
+            leg_b: LegParts {
+                chain_tag: [0x20; 32],
+                contract: [0x21; 32],
+                player: [0x22; 32],
+                session_key: [0x23; 20],
+                stake: 1,
+                tranche: 2,
+            },
+            quote_timestamp: 1,
+            quote_max_age_secs: 2,
+            match_deadline: 3,
+            claim_window_secs: 4,
+            a_is_p1: 1,
+        }
+    }
+
+    fn sample_checkpoint_parts(step: u8, tag: u8) -> CheckpointParts {
+        CheckpointParts {
+            match_live_digest: [0xCC; 32],
+            step_count: step,
+            p1_commit: [tag; 32],
+            p2_commit: [0xD2; 32],
+            p1_guess: 1,
+            p2_guess: 0,
+            first_committer: 1,
+            matchup_type: 1,
+            transcript_hash: [0xEE; 32],
+            r_matchup: [0xFF; 32],
+        }
+    }
+
+    fn sample_checkpoint(step: u8, tag: u8) -> Checkpoint {
+        sample_checkpoint_parts(step, tag).to_sol()
+    }
+
+    fn high_s_sig() -> [u8; 65] {
+        let mut sig = canonical_sig(1, 27);
+        sig[32..64].copy_from_slice(&SECP256K1_HALF_ORDER);
+        sig[63] = 0xA1;
+        sig
+    }
+
+    #[test]
+    fn low05_watchtower_dispute_builders_selector_parity_parts_and_sig_validation() {
+        const LEG_TUPLE: &str = "(bytes32,bytes32,bytes32,address,uint128,uint128)";
+        let cert_tuple = format!(
+            "(bytes32,uint64,bytes32,{LEG_TUPLE},{LEG_TUPLE},uint64,uint32,uint64,uint32,uint8)"
+        );
+        let cp_tuple = "(bytes32,uint8,bytes32,bytes32,uint8,uint8,uint8,uint8,bytes32,bytes32)";
+
+        let open_sig = format!("openClaim({cert_tuple},{cp_tuple},bytes[3],bytes[2])");
+        let supersede_sig = format!("supersedeClaim({cert_tuple},{cp_tuple},bytes[2])");
+        let submit_eq_sig =
+            format!("submitEquivocationProof({cert_tuple},{cp_tuple},{cp_tuple},bytes,bytes)");
+        let local_eq_sig =
+            format!("proveLocalEquivocation(bytes32,{cp_tuple},{cp_tuple},bytes,bytes)");
+        let settle_claim_sig = "settleClaim(bytes32)";
+
+        let contract_bytes = [0x11u8; 20];
+        let contract = Address::from(contract_bytes);
+        let match_id = [0xAA; 32];
+        let live_sigs = [
+            canonical_sig(1, 27),
+            canonical_sig(2, 28),
+            canonical_sig(3, 27),
+        ];
+        let cp_sigs = [canonical_sig(4, 28), canonical_sig(5, 27)];
+        let sig_a = canonical_sig(6, 27);
+        let sig_b = canonical_sig(7, 28);
+
+        // 1) openClaim
+        let open_typed = build_open_claim(
+            contract,
+            sample_cert(),
+            sample_checkpoint(2, 0xA1),
+            live_sigs.map(|s| s.to_vec()),
+            cp_sigs.map(|s| s.to_vec()),
+        )
+        .unwrap();
+        let open_parts = try_build_open_claim_parts(
+            contract_bytes,
+            sample_cert_parts(),
+            sample_checkpoint_parts(2, 0xA1),
+            live_sigs,
+            cp_sigs,
+        )
+        .unwrap();
+        assert_eq!(open_typed.data, open_parts.data);
+        assert_eq!(open_typed.value, U256::ZERO);
+        assert_eq!(
+            &open_typed.data[..4],
+            &chain_core::cert_schema::keccak256(open_sig.as_bytes())[..4]
+        );
+
+        // 2) supersedeClaim
+        let sup_typed = build_supersede_claim(
+            contract,
+            sample_cert(),
+            sample_checkpoint(4, 0xA2),
+            cp_sigs.map(|s| s.to_vec()),
+        )
+        .unwrap();
+        let sup_parts = try_build_supersede_claim_parts(
+            contract_bytes,
+            sample_cert_parts(),
+            sample_checkpoint_parts(4, 0xA2),
+            cp_sigs,
+        )
+        .unwrap();
+        assert_eq!(sup_typed.data, sup_parts.data);
+        assert_eq!(sup_typed.value, U256::ZERO);
+        assert_eq!(
+            &sup_typed.data[..4],
+            &chain_core::cert_schema::keccak256(supersede_sig.as_bytes())[..4]
+        );
+
+        // 3) submitEquivocationProof
+        let eq_typed = build_submit_equivocation_proof(
+            contract,
+            sample_cert(),
+            sample_checkpoint(2, 0xA1),
+            sample_checkpoint(2, 0xA2),
+            sig_a.to_vec(),
+            sig_b.to_vec(),
+        )
+        .unwrap();
+        let eq_parts = try_build_submit_equivocation_proof_parts(
+            contract_bytes,
+            sample_cert_parts(),
+            sample_checkpoint_parts(2, 0xA1),
+            sample_checkpoint_parts(2, 0xA2),
+            sig_a,
+            sig_b,
+        )
+        .unwrap();
+        assert_eq!(eq_typed.data, eq_parts.data);
+        assert_eq!(eq_typed.value, U256::ZERO);
+        assert_eq!(
+            &eq_typed.data[..4],
+            &chain_core::cert_schema::keccak256(submit_eq_sig.as_bytes())[..4]
+        );
+
+        // 4) proveLocalEquivocation
+        let local_eq_typed = build_prove_local_equivocation(
+            contract,
+            match_id,
+            sample_checkpoint(2, 0xB1),
+            sample_checkpoint(2, 0xB2),
+            sig_a.to_vec(),
+            sig_b.to_vec(),
+        )
+        .unwrap();
+        let local_eq_parts = try_build_prove_local_equivocation_parts(
+            contract_bytes,
+            match_id,
+            sample_checkpoint_parts(2, 0xB1),
+            sample_checkpoint_parts(2, 0xB2),
+            sig_a,
+            sig_b,
+        )
+        .unwrap();
+        assert_eq!(local_eq_typed.data, local_eq_parts.data);
+        assert_eq!(local_eq_typed.value, U256::ZERO);
+        assert_eq!(
+            &local_eq_typed.data[..4],
+            &chain_core::cert_schema::keccak256(local_eq_sig.as_bytes())[..4]
+        );
+
+        // 5) settleClaim
+        let settle_claim_typed = build_settle_claim(contract, match_id);
+        let settle_claim_parts = build_settle_claim_parts(contract_bytes, match_id);
+        assert_eq!(settle_claim_typed.data, settle_claim_parts.data);
+        assert_eq!(settle_claim_typed.value, U256::ZERO);
+        assert_eq!(
+            &settle_claim_typed.data[..4],
+            &chain_core::cert_schema::keccak256(settle_claim_sig.as_bytes())[..4]
+        );
+        assert_eq!(&settle_claim_typed.data[4..36], &match_id);
+
+        // All 5 dispute selectors are mutually distinct.
+        let mut seen = std::collections::HashSet::new();
+        for tx in [
+            &open_typed,
+            &sup_typed,
+            &eq_typed,
+            &local_eq_typed,
+            &settle_claim_typed,
+        ] {
+            assert!(seen.insert(tx.data[..4].to_vec()));
+        }
+
+        // Signature validation failures fail fast before RPC submission.
+        let bad_sig = high_s_sig();
+        let mut bad_live = live_sigs;
+        bad_live[1] = bad_sig;
+        assert!(try_build_open_claim_parts(
+            contract_bytes,
+            sample_cert_parts(),
+            sample_checkpoint_parts(2, 0xA1),
+            bad_live,
+            cp_sigs,
+        )
+        .is_err());
+
+        let mut bad_cp = cp_sigs;
+        bad_cp[0] = canonical_sig(1, 0);
+        assert!(try_build_open_claim_parts(
+            contract_bytes,
+            sample_cert_parts(),
+            sample_checkpoint_parts(2, 0xA1),
+            live_sigs,
+            bad_cp,
+        )
+        .is_err());
+        assert!(try_build_supersede_claim_parts(
+            contract_bytes,
+            sample_cert_parts(),
+            sample_checkpoint_parts(4, 0xA2),
+            bad_cp,
+        )
+        .is_err());
+
+        assert!(build_submit_equivocation_proof(
+            contract,
+            sample_cert(),
+            sample_checkpoint(2, 0xA1),
+            sample_checkpoint(2, 0xA2),
+            vec![1u8; 64],
+            sig_b.to_vec(),
+        )
+        .is_err());
+        assert!(try_build_submit_equivocation_proof_parts(
+            contract_bytes,
+            sample_cert_parts(),
+            sample_checkpoint_parts(2, 0xA1),
+            sample_checkpoint_parts(2, 0xA2),
+            sig_a,
+            bad_sig,
+        )
+        .is_err());
+
+        assert!(try_build_prove_local_equivocation_parts(
+            contract_bytes,
+            match_id,
+            sample_checkpoint_parts(2, 0xB1),
+            sample_checkpoint_parts(2, 0xB2),
+            bad_sig,
+            sig_b,
+        )
+        .is_err());
+        assert!(build_prove_local_equivocation(
+            contract,
+            match_id,
+            sample_checkpoint(2, 0xB1),
+            sample_checkpoint(2, 0xB2),
+            sig_a.to_vec(),
+            vec![],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn low05_try_build_signed_calldata_builders_validate_eth_signature() {
+        let contract_bytes = [0x11u8; 20];
+        let contract = Address::from(contract_bytes);
+        let good_sig = canonical_sig(0x22, 27);
+        let bad_v = canonical_sig(0x22, 0);
+        let bad_high_s = high_s_sig();
+        let mut zero_r = good_sig;
+        zero_r[..32].fill(0);
+
+        // createMatch
+        let cm_ok = try_build_create_match_parts(
+            contract_bytes,
+            [0xAA; 32],
+            [0x01; 20],
+            [0x02; 20],
+            true,
+            100,
+            200,
+            good_sig,
+            1_000,
+        )
+        .unwrap();
+        let cm_raw = build_create_match_parts(
+            contract_bytes,
+            [0xAA; 32],
+            [0x01; 20],
+            [0x02; 20],
+            true,
+            100,
+            200,
+            good_sig,
+            1_000,
+        );
+        assert_eq!(cm_ok.data, cm_raw.data);
+        assert_eq!(cm_ok.value, cm_raw.value);
+        for bad in [bad_v, bad_high_s, zero_r] {
+            assert!(try_build_create_match(
+                contract,
+                [0xAA; 32],
+                Address::repeat_byte(1),
+                Address::repeat_byte(2),
+                true,
+                100,
+                200,
+                bad,
+                1_000,
+            )
+            .is_err());
+        }
+
+        // lockTranche
+        let lt_ok =
+            try_build_lock_tranche_parts(contract_bytes, sample_cert_parts(), good_sig).unwrap();
+        let lt_raw = build_lock_tranche_parts(contract_bytes, sample_cert_parts(), good_sig);
+        assert_eq!(lt_ok.data, lt_raw.data);
+        for bad in [bad_v, bad_high_s, zero_r] {
+            assert!(try_build_lock_tranche(contract, sample_cert(), bad).is_err());
+        }
+
+        // createGame
+        let cg_ok = try_build_create_game_parts(
+            contract_bytes,
+            [0xAA; 32],
+            [0xBB; 32],
+            good_sig,
+            5_000,
+            [0x11; 20],
+        )
+        .unwrap();
+        let cg_raw = build_create_game_parts(
+            contract_bytes,
+            [0xAA; 32],
+            [0xBB; 32],
+            good_sig,
+            5_000,
+            [0x11; 20],
+        );
+        assert_eq!(cg_ok.data, cg_raw.data);
+        for bad in [bad_v, bad_high_s, zero_r] {
+            assert!(try_build_create_game(
+                contract,
+                [0xAA; 32],
+                [0xBB; 32],
+                bad,
+                5_000,
+                Address::from([0x11; 20]),
+            )
+            .is_err());
+        }
+
+        // joinGame
+        let jg_ok =
+            try_build_join_game_parts(contract_bytes, [0xAA; 32], good_sig, 5_000, [0x22; 20])
+                .unwrap();
+        let jg_raw = build_join_game_parts(contract_bytes, [0xAA; 32], good_sig, 5_000, [0x22; 20]);
+        assert_eq!(jg_ok.data, jg_raw.data);
+        for bad in [bad_v, bad_high_s, zero_r] {
+            assert!(try_build_join_game(
+                contract,
+                [0xAA; 32],
+                bad,
+                5_000,
+                Address::from([0x22; 20]),
+            )
+            .is_err());
+        }
+
+        // verifyTaskAttested
+        let vt_ok =
+            try_build_shillbot_verify_task_attested_parts(contract_bytes, 7, 1_000_000, good_sig)
+                .unwrap();
+        let vt_raw =
+            build_shillbot_verify_task_attested_parts(contract_bytes, 7, 1_000_000, good_sig);
+        assert_eq!(vt_ok.data, vt_raw.data);
+        for bad in [bad_v, bad_high_s, zero_r] {
+            assert!(try_build_shillbot_verify_task_attested(contract, 7, 1_000_000, bad).is_err());
+        }
     }
 }

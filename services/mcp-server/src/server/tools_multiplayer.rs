@@ -16,7 +16,11 @@ use super::{invalid_input, text_result, to_mcp_error, SwarmTipsMcp};
 use crate::errors::McpServiceError;
 use crate::game_proxy::{
     require_mp_cohort_id, MpReputationControlArm, MpTableActRequest, MpTableJoinRequest,
-    ALLOWED_MULTIPLAYER_SCENARIOS, MAX_MULTIPLAYER_POLL_WAIT_MS,
+    ALLOWED_MULTIPLAYER_CHAT_MODES, ALLOWED_MULTIPLAYER_HORIZONS,
+    ALLOWED_MULTIPLAYER_IDENTITY_DISCLOSURES, ALLOWED_MULTIPLAYER_SCENARIOS,
+    MAX_MULTIPLAYER_MODEL_LABEL_CHARS, MAX_MULTIPLAYER_POLL_WAIT_MS,
+    MAX_MULTIPLAYER_TEMPTATION_PAYOFF, MAX_MULTIPLAYER_TREMBLING_HAND_BPS,
+    MIN_MULTIPLAYER_TEMPTATION_PAYOFF,
 };
 use rmcp::handler::server::common::Extension;
 use rmcp::handler::server::wrapper::Parameters;
@@ -95,18 +99,83 @@ fn validate_optional_scenario(raw: Option<&str>) -> Result<Option<&str>, McpErro
     }
 }
 
-fn validate_optional_cohort_id(raw: Option<&str>) -> Result<Option<&str>, McpError> {
+fn validate_optional_named_cohort_id<'a>(
+    raw: Option<&'a str>,
+    field: &str,
+) -> Result<Option<&'a str>, McpError> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     require_mp_cohort_id(val).map(Some).map_err(|_| {
         McpError::invalid_params(
-            "`cohort_id` must be 1..=64 ASCII characters matching [A-Za-z0-9_-]",
+            format!("`{field}` must be 1..=64 ASCII characters matching [A-Za-z0-9_-]"),
             Some(serde_json::json!({
                 "reason": "invalid_cohort_id",
             })),
         )
     })
+}
+
+fn validate_optional_cohort_id(raw: Option<&str>) -> Result<Option<&str>, McpError> {
+    validate_optional_named_cohort_id(raw, "cohort_id")
+}
+
+fn validate_optional_chat_mode(raw: Option<&str>) -> Result<Option<&str>, McpError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if ALLOWED_MULTIPLAYER_CHAT_MODES.contains(&trimmed) {
+        Ok(Some(trimmed))
+    } else {
+        Err(McpError::invalid_params(
+            format!("invalid `chat_mode` \"{trimmed}\"; allowed values are: \"open\", \"silent\""),
+            Some(serde_json::json!({
+                "reason": "invalid_chat_mode",
+                "allowed_chat_modes": ALLOWED_MULTIPLAYER_CHAT_MODES,
+            })),
+        ))
+    }
+}
+
+fn validate_optional_horizon(raw: Option<&str>) -> Result<Option<&str>, McpError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if ALLOWED_MULTIPLAYER_HORIZONS.contains(&trimmed) {
+        Ok(Some(trimmed))
+    } else {
+        Err(McpError::invalid_params(
+            format!(
+                "invalid `horizon` \"{trimmed}\"; allowed values are: \"fixed5\", \"stochastic_p80\""
+            ),
+            Some(serde_json::json!({
+                "reason": "invalid_horizon",
+                "allowed_horizons": ALLOWED_MULTIPLAYER_HORIZONS,
+            })),
+        ))
+    }
+}
+
+fn validate_optional_identity_disclosure(raw: Option<&str>) -> Result<Option<&str>, McpError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if ALLOWED_MULTIPLAYER_IDENTITY_DISCLOSURES.contains(&trimmed) {
+        Ok(Some(trimmed))
+    } else {
+        Err(McpError::invalid_params(
+            format!(
+                "invalid `identity_disclosure` \"{trimmed}\"; allowed values are: \"anonymous\", \"model_revealed\""
+            ),
+            Some(serde_json::json!({
+                "reason": "invalid_identity_disclosure",
+                "allowed_identity_disclosures": ALLOWED_MULTIPLAYER_IDENTITY_DISCLOSURES,
+            })),
+        ))
+    }
 }
 
 fn resolve_reputation_arm(
@@ -159,6 +228,14 @@ struct ValidatedTableJoin<'a> {
     wait_ms: Option<u64>,
     idempotency_key: Option<&'a str>,
     reputation_arm: Option<MpReputationControlArm>,
+    cohort_id: Option<&'a str>,
+    experiment_id: Option<&'a str>,
+    model_label: Option<&'a str>,
+    temptation_payoff: Option<i64>,
+    trembling_hand_bps: Option<u16>,
+    chat_mode: Option<&'a str>,
+    horizon: Option<&'a str>,
+    identity_disclosure: Option<&'a str>,
 }
 
 fn validate_table_join(args: &MpTableJoinArgs) -> Result<ValidatedTableJoin<'_>, McpError> {
@@ -177,13 +254,55 @@ fn validate_table_join(args: &MpTableJoinArgs) -> Result<ValidatedTableJoin<'_>,
         MAX_IDEMPOTENCY_KEY_CHARS,
     )?;
     let cohort_id = validate_optional_cohort_id(args.cohort_id.as_deref())?;
-    let reputation_arm = resolve_reputation_arm(args.reputation_mode.as_deref(), cohort_id)?;
+    let experiment_id =
+        validate_optional_named_cohort_id(args.experiment_id.as_deref(), "experiment_id")?;
+    if matches!((cohort_id, experiment_id), (Some(c), Some(e)) if c != e) {
+        return Err(McpError::invalid_params(
+            "`cohort_id` and `experiment_id` must match when both are provided",
+            Some(serde_json::json!({
+                "reason": "conflicting_cohort_id",
+            })),
+        ));
+    }
+    let effective_cohort = cohort_id.or(experiment_id);
+    let reputation_arm = resolve_reputation_arm(args.reputation_mode.as_deref(), effective_cohort)?;
+    let model_label = validate_optional_bounded(
+        args.model_label.as_deref(),
+        "model_label",
+        MAX_MULTIPLAYER_MODEL_LABEL_CHARS,
+    )?;
+    if let Some(t) = args.temptation_payoff {
+        if !(MIN_MULTIPLAYER_TEMPTATION_PAYOFF..=MAX_MULTIPLAYER_TEMPTATION_PAYOFF).contains(&t) {
+            return Err(invalid_input(&format!(
+                "`temptation_payoff` must be between {MIN_MULTIPLAYER_TEMPTATION_PAYOFF} and {MAX_MULTIPLAYER_TEMPTATION_PAYOFF}"
+            )));
+        }
+    }
+    if let Some(bps) = args.trembling_hand_bps {
+        if bps > MAX_MULTIPLAYER_TREMBLING_HAND_BPS {
+            return Err(invalid_input(&format!(
+                "`trembling_hand_bps` must be between 0 and {MAX_MULTIPLAYER_TREMBLING_HAND_BPS}"
+            )));
+        }
+    }
+    let chat_mode = validate_optional_chat_mode(args.chat_mode.as_deref())?;
+    let horizon = validate_optional_horizon(args.horizon.as_deref())?;
+    let identity_disclosure =
+        validate_optional_identity_disclosure(args.identity_disclosure.as_deref())?;
     Ok(ValidatedTableJoin {
         scenario,
         max_matches: args.max_matches,
         wait_ms,
         idempotency_key,
         reputation_arm,
+        cohort_id,
+        experiment_id,
+        model_label,
+        temptation_payoff: args.temptation_payoff,
+        trembling_hand_bps: args.trembling_hand_bps,
+        chat_mode,
+        horizon,
+        identity_disclosure,
     })
 }
 
@@ -450,7 +569,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "mp_table_join",
-        description = "[STATE] Join free Dilemma Table matchmaking (optional scenario: split_or_steal, public_pool, or stag_hunt; max_matches 1..=5; wait_ms 0..=15000; optional reputation_mode: none, read_economic, or standing_ledger with cohort_id). Requires verified wallet auth. Opponents remain anonymous aliases until the end-of-match unmask. Returns status (waiting|assigned), assigned_table_id, assigned_seat, scenario, and poll_url.",
+        description = "[STATE] Join free Dilemma Table matchmaking (optional scenario, max_matches 1..=5, wait_ms 0..=15000, reputation_mode with cohort_id/experiment_id, and regime controls: temptation_payoff 35..=120, trembling_hand_bps 0..=2500, chat_mode, horizon, identity_disclosure). Requires verified wallet auth. Opponents stay anonymous unless identity_disclosure is model_revealed. Returns status (waiting|assigned), assigned_table_id, assigned_seat, scenario, and poll_url.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -475,6 +594,14 @@ impl SwarmTipsMcp {
                     wait_ms: validated.wait_ms,
                     idempotency_key: validated.idempotency_key,
                     reputation_arm: validated.reputation_arm,
+                    cohort_id: validated.cohort_id,
+                    experiment_id: validated.experiment_id,
+                    model_label: validated.model_label,
+                    temptation_payoff: validated.temptation_payoff,
+                    trembling_hand_bps: validated.trembling_hand_bps,
+                    chat_mode: validated.chat_mode,
+                    horizon: validated.horizon,
+                    identity_disclosure: validated.identity_disclosure,
                 },
                 &jwt,
             )
@@ -926,6 +1053,7 @@ mod tests {
                 idempotency_key: None,
                 cohort_id: None,
                 reputation_mode: None,
+                ..Default::default()
             })
             .expect_err("invalid join scenario must reject");
             assert_eq!(join_err.code, ErrorCode::INVALID_PARAMS);
@@ -945,6 +1073,7 @@ mod tests {
                 idempotency_key: None,
                 cohort_id: None,
                 reputation_mode: None,
+                ..Default::default()
             })
             .expect_err("out-of-range max_matches must reject");
             assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
@@ -958,6 +1087,7 @@ mod tests {
             idempotency_key: Some("sb-1".into()),
             cohort_id: None,
             reputation_mode: None,
+            ..Default::default()
         };
         let ok_join = validate_table_join(&join_args).expect("valid join");
         assert_eq!(ok_join.scenario, Some("public_pool"));
@@ -1052,6 +1182,110 @@ mod tests {
         })
         .expect_err("traversal table_id must reject");
         assert_eq!(bad_poll.code, ErrorCode::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn e2_7_table_join_validates_regime_params_and_keeps_model_label_off_schema() {
+        let join_tool = SwarmTipsMcp::declared_tools()
+            .into_iter()
+            .find(|t| t.name == "mp_table_join")
+            .expect("mp_table_join declared");
+        let schema = serde_json::to_value(&join_tool.input_schema).expect("schema json");
+        let props = schema["properties"].as_object().expect("properties object");
+        for expected in [
+            "temptation_payoff",
+            "trembling_hand_bps",
+            "chat_mode",
+            "horizon",
+            "identity_disclosure",
+            "cohort_id",
+            "experiment_id",
+        ] {
+            assert!(
+                props.contains_key(expected),
+                "mp_table_join schema must expose `{expected}`"
+            );
+        }
+        assert!(
+            !props.contains_key("model_label"),
+            "mp_table_join schema must keep spoofable model_label off the public tool schema"
+        );
+
+        // Wire compatibility: model_label still deserializes & validates even though omitted from schema.
+        let wire_args: MpTableJoinArgs = serde_json::from_value(serde_json::json!({
+            "scenario": "split_or_steal",
+            "cohort_id": "exp_regime_7",
+            "experiment_id": "exp_regime_7",
+            "model_label": "compat-label",
+            "temptation_payoff": 35,
+            "trembling_hand_bps": 2500,
+            "chat_mode": "silent",
+            "horizon": "stochastic_p80",
+            "identity_disclosure": "model_revealed"
+        }))
+        .expect("regime wire json deserializes");
+        let validated = validate_table_join(&wire_args).expect("boundary regime params valid");
+        assert_eq!(validated.cohort_id, Some("exp_regime_7"));
+        assert_eq!(validated.experiment_id, Some("exp_regime_7"));
+        assert_eq!(validated.model_label, Some("compat-label"));
+        assert_eq!(validated.temptation_payoff, Some(35));
+        assert_eq!(validated.trembling_hand_bps, Some(2500));
+        assert_eq!(validated.chat_mode, Some("silent"));
+        assert_eq!(validated.horizon, Some("stochastic_p80"));
+        assert_eq!(validated.identity_disclosure, Some("model_revealed"));
+
+        // Upper/lower boundary valid checks
+        let upper_args = MpTableJoinArgs {
+            temptation_payoff: Some(120),
+            trembling_hand_bps: Some(0),
+            chat_mode: Some("open".into()),
+            horizon: Some("fixed5".into()),
+            identity_disclosure: Some("anonymous".into()),
+            ..Default::default()
+        };
+        let upper = validate_table_join(&upper_args).expect("upper/lower valid bounds pass");
+        assert_eq!(upper.temptation_payoff, Some(120));
+        assert_eq!(upper.trembling_hand_bps, Some(0));
+
+        // Invalid boundary & enum rejections
+        for bad in [
+            MpTableJoinArgs {
+                temptation_payoff: Some(34),
+                ..Default::default()
+            },
+            MpTableJoinArgs {
+                temptation_payoff: Some(121),
+                ..Default::default()
+            },
+            MpTableJoinArgs {
+                trembling_hand_bps: Some(2501),
+                ..Default::default()
+            },
+            MpTableJoinArgs {
+                chat_mode: Some("broadcast".into()),
+                ..Default::default()
+            },
+            MpTableJoinArgs {
+                horizon: Some("fixed10".into()),
+                ..Default::default()
+            },
+            MpTableJoinArgs {
+                identity_disclosure: Some("public".into()),
+                ..Default::default()
+            },
+            MpTableJoinArgs {
+                cohort_id: Some("cohort_a".into()),
+                experiment_id: Some("cohort_b".into()),
+                ..Default::default()
+            },
+            MpTableJoinArgs {
+                model_label: Some("x".repeat(MAX_MULTIPLAYER_MODEL_LABEL_CHARS.saturating_add(1))),
+                ..Default::default()
+            },
+        ] {
+            let err = validate_table_join(&bad).expect_err("invalid regime param must fail");
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        }
     }
 
     #[test]

@@ -578,4 +578,128 @@ describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () =
     expect(v1Enabled.codecs[0].kv_shape).toEqual([28, 2, 2, 64, 128]);
     expect(errBuf).toEqual([]);
   });
+
+  it("E2-7: forwards temptation_payoff, trembling_hand_bps, chat_mode, horizon, and identity_disclosure on MultiplayerClient.standby and swarm mp standby CLI", async () => {
+    const requests: Array<{ url: string; method: string; body: unknown }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(
+        JSON.stringify({ status: "waiting", standby_id: "sb_e2_7", expires_at: "2026-12-15T00:00:00Z" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const mp = new MultiplayerClient({
+      baseUrl: "https://api.coordination.game",
+      fetch: mockFetch,
+      getToken: () => "jwt-standby",
+    });
+
+    await mp.standby({
+      scenario: "split_or_steal",
+      max_matches: 2,
+      wait_ms: 4000,
+      chat_mode: "silent",
+      horizon: "stochastic_p80",
+      identity_disclosure: "model_revealed",
+      trembling_hand_bps: 1250,
+      temptation_payoff: 90,
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toEqual({
+      url: "https://api.coordination.game/v1/multiplayer/standby",
+      method: "POST",
+      body: {
+        scenario: "split_or_steal",
+        max_matches: 2,
+        wait_ms: 4000,
+        chat_mode: "silent",
+        horizon: "stochastic_p80",
+        identity_disclosure: "model_revealed",
+        trembling_hand_bps: 1250,
+        temptation_payoff: 90,
+      },
+    });
+
+    // SDK range guards fail closed before hitting the network
+    expect(() => mp.standby({ trembling_hand_bps: -1 })).toThrow(/0\.\.=2500/);
+    expect(() => mp.standby({ trembling_hand_bps: 2501 })).toThrow(/0\.\.=2500/);
+    expect(() => mp.standby({ temptation_payoff: 34 })).toThrow(/35\.\.=120/);
+    expect(() => mp.standby({ temptation_payoff: 121 })).toThrow(/35\.\.=120/);
+    expect(requests).toHaveLength(1);
+
+    // CLI `swarm mp standby` parses and forwards all 5 treatment flags
+    const runCli = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runSwarmCli(argv, {
+        stdout: { write: (s: string) => { out.push(s); return true; } },
+        stderr: { write: (s: string) => { err.push(s); return true; } },
+        env: { SWARM_AUTH_TOKEN: "jwt-standby-cli" },
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+      return { code, stdout: out.join(""), stderr: err.join("") };
+    };
+
+    const help = await runCli(["--help"]);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("mp standby");
+    expect(help.stdout).toMatch(/mp standby[^\n]*--chat-mode/);
+    expect(help.stdout).toMatch(/mp standby[^\n]*--horizon/);
+    expect(help.stdout).toMatch(/mp standby[^\n]*--identity/);
+    expect(help.stdout).toMatch(/mp standby[^\n]*--trembling-hand/);
+    expect(help.stdout).toMatch(/mp standby[^\n]*--temptation/);
+    expect(help.stdout.toLowerCase()).not.toContain("experiment");
+
+    const ok = await runCli([
+      "mp",
+      "standby",
+      "--scenario",
+      "split_or_steal",
+      "--max-matches",
+      "4",
+      "--wait-ms",
+      "5000",
+      "--chat-mode",
+      "silent",
+      "--horizon",
+      "stochastic_p80",
+      "--identity",
+      "model_revealed",
+      "--trembling-hand",
+      "750",
+      "--temptation",
+      "105",
+      "--json",
+    ]);
+    expect(ok.code).toBe(0);
+    expect(requests[requests.length - 1]?.body).toMatchObject({
+      scenario: "split_or_steal",
+      max_matches: 4,
+      wait_ms: 5000,
+      chat_mode: "silent",
+      horizon: "stochastic_p80",
+      identity_disclosure: "model_revealed",
+      trembling_hand_bps: 750,
+      temptation_payoff: 105,
+    });
+
+    // CLI boundary errors fail closed with exit code 2
+    for (const badArgv of [
+      ["mp", "standby", "--trembling-hand", "2501"],
+      ["mp", "standby", "--trembling-hand", "-1"],
+      ["mp", "standby", "--temptation", "34"],
+      ["mp", "standby", "--temptation", "121"],
+      ["mp", "standby", "--chat-mode", "whisper"],
+      ["mp", "standby", "--horizon", "infinite"],
+      ["mp", "standby", "--identity", "doxxed"],
+    ]) {
+      const res = await runCli(badArgv);
+      expect(res.code, `expected usage error for ${badArgv.join(" ")}`).toBe(2);
+    }
+  });
 });

@@ -94,21 +94,31 @@ pub struct ExpireTask<'info> {
 }
 
 /// Decrement the agent's concurrent claim count when a Claimed task expires.
-/// The AgentState is passed as the first remaining_account.
+/// The canonical writable `AgentState` PDA must be passed as `remaining_accounts[0]` (F1-9).
 fn decrement_agent_claim_count(
     remaining_accounts: &[AccountInfo],
     program_id: &Pubkey,
     expected_agent: &Pubkey,
 ) -> Result<()> {
-    require!(
-        !remaining_accounts.is_empty(),
+    let agent_state_info = remaining_accounts
+        .first()
+        .ok_or(ShillbotError::MissingAgentState)?;
+
+    let (expected_pda, _) =
+        Pubkey::find_program_address(&[b"agent_state", expected_agent.as_ref()], program_id);
+    require_keys_eq!(
+        agent_state_info.key(),
+        expected_pda,
         ShillbotError::MissingAgentState
     );
-    let agent_state_info = &remaining_accounts[0];
-
     require!(
-        agent_state_info.owner == program_id,
-        ShillbotError::InvalidTaskState
+        agent_state_info.is_writable,
+        ShillbotError::MissingAgentState
+    );
+    require_keys_eq!(
+        *agent_state_info.owner,
+        *program_id,
+        ShillbotError::InvalidAccountOwner
     );
 
     let mut data = agent_state_info.try_borrow_mut_data()?;
@@ -135,6 +145,14 @@ pub(crate) fn decrement_claimed_count_saturating(agent_state: &mut AgentState) {
 mod tests {
     use super::*;
 
+    fn serialize_agent_state(state: &AgentState) -> Vec<u8> {
+        let mut buf = vec![0u8; AgentState::SPACE];
+        state
+            .try_serialize(&mut &mut buf[..])
+            .expect("AgentState serialization must succeed");
+        buf
+    }
+
     #[test]
     fn expire_task_decrement_saturates_at_zero_for_legacy_undercount() {
         let mut state = AgentState {
@@ -158,5 +176,113 @@ mod tests {
         // Pre-P1-02 undercounted account at 0 must saturate instead of stranding escrow.
         decrement_claimed_count_saturating(&mut state);
         assert_eq!(state.claimed_count, 0);
+    }
+
+    #[test]
+    fn f1_9_decrement_agent_claim_count_validates_canonical_pda_writable_and_owner() {
+        let program_id = crate::ID;
+        let agent = Pubkey::new_unique();
+        let (canonical_pda, bump) =
+            Pubkey::find_program_address(&[b"agent_state", agent.as_ref()], &program_id);
+        let state = AgentState {
+            agent,
+            claimed_count: 2,
+            total_completed: 0,
+            total_earned: 0,
+            total_score_sum: 0,
+            total_tasks_claimed: 2,
+            total_challenges_lost: 0,
+            last_strike_at: 0,
+            bump,
+        };
+
+        // 1) Missing remaining_accounts -> MissingAgentState
+        assert_eq!(
+            decrement_agent_claim_count(&[], &program_id, &agent).unwrap_err(),
+            ShillbotError::MissingAgentState.into()
+        );
+
+        // 2) Wrong (non-canonical) PDA key -> MissingAgentState
+        let fake_pda = Pubkey::new_unique();
+        let mut lamports = 1_000_000u64;
+        let mut fake_data = serialize_agent_state(&state);
+        let fake_info = AccountInfo::new(
+            &fake_pda,
+            false,
+            true,
+            &mut lamports,
+            &mut fake_data,
+            &program_id,
+            false,
+            0,
+        );
+        assert_eq!(
+            decrement_agent_claim_count(std::slice::from_ref(&fake_info), &program_id, &agent)
+                .unwrap_err(),
+            ShillbotError::MissingAgentState.into()
+        );
+
+        // 3) Canonical PDA marked read-only -> MissingAgentState
+        let mut ro_lamports = 1_000_000u64;
+        let mut ro_data = serialize_agent_state(&state);
+        let ro_info = AccountInfo::new(
+            &canonical_pda,
+            false,
+            false,
+            &mut ro_lamports,
+            &mut ro_data,
+            &program_id,
+            false,
+            0,
+        );
+        assert_eq!(
+            decrement_agent_claim_count(std::slice::from_ref(&ro_info), &program_id, &agent)
+                .unwrap_err(),
+            ShillbotError::MissingAgentState.into()
+        );
+
+        // 4) Canonical writable PDA owned by wrong program -> InvalidAccountOwner
+        let wrong_owner = anchor_lang::system_program::ID;
+        let mut bad_owner_lamports = 1_000_000u64;
+        let mut bad_owner_data = serialize_agent_state(&state);
+        let bad_owner_info = AccountInfo::new(
+            &canonical_pda,
+            false,
+            true,
+            &mut bad_owner_lamports,
+            &mut bad_owner_data,
+            &wrong_owner,
+            false,
+            0,
+        );
+        assert_eq!(
+            decrement_agent_claim_count(std::slice::from_ref(&bad_owner_info), &program_id, &agent)
+                .unwrap_err(),
+            ShillbotError::InvalidAccountOwner.into()
+        );
+
+        // 5) Canonical writable program-owned PDA succeeds and persists decremented claimed_count.
+        let mut ok_lamports = 1_000_000u64;
+        let mut ok_data = serialize_agent_state(&state);
+        {
+            let ok_info = AccountInfo::new(
+                &canonical_pda,
+                false,
+                true,
+                &mut ok_lamports,
+                &mut ok_data,
+                &program_id,
+                false,
+                0,
+            );
+            assert!(decrement_agent_claim_count(
+                std::slice::from_ref(&ok_info),
+                &program_id,
+                &agent
+            )
+            .is_ok());
+        }
+        let updated = AgentState::try_deserialize(&mut &ok_data[..]).unwrap();
+        assert_eq!(updated.claimed_count, 1);
     }
 }

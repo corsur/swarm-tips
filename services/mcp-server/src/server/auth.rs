@@ -537,10 +537,10 @@ impl SwarmTipsMcp {
         }
     }
 
-    pub(super) async fn resolve_verified_mailbox(
+    pub(super) async fn resolve_verified_mailbox_with_raw(
         &self,
         parts: Option<&http::request::Parts>,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         if let Some((verified, _)) = self.bearer_verified_from_parts(parts).ok().flatten() {
             if let Some(session_id) = session_id_from_parts(parts) {
                 if let Some(bound) = self.state.session_binding.resolve(&session_id).await {
@@ -549,7 +549,9 @@ impl SwarmTipsMcp {
                     }
                 }
             }
-            return crate::inbox::mailbox_address(verified.as_str()).ok();
+            let raw = verified.as_str().to_string();
+            let canonical = crate::inbox::mailbox_address(&raw).ok()?;
+            return Some((canonical, raw));
         }
         if parts.is_some_and(|p| p.headers.contains_key(http::header::AUTHORIZATION)) {
             return None;
@@ -560,7 +562,9 @@ impl SwarmTipsMcp {
             .session_binding
             .resolve_verified(&session_id)
             .await?;
-        crate::inbox::mailbox_address(wallet.as_str()).ok()
+        let raw = wallet.as_str().to_string();
+        let canonical = crate::inbox::mailbox_address(&raw).ok()?;
+        Some((canonical, raw))
     }
 
     /// Rejection for an UNPROVEN session addressing a NON-support recipient:

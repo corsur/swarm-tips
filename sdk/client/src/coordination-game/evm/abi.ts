@@ -604,6 +604,29 @@ export const COORDINATION_GAME_ABI = [
   },
   {
     type: "function",
+    name: "claimPrize",
+    inputs: [
+      {
+        name: "seasonId",
+        type: "uint256",
+        internalType: "uint256",
+      },
+      {
+        name: "amount",
+        type: "uint256",
+        internalType: "uint256",
+      },
+      {
+        name: "proof",
+        type: "bytes32[]",
+        internalType: "bytes32[]",
+      },
+    ],
+    outputs: [],
+    stateMutability: "nonpayable",
+  },
+  {
+    type: "function",
     name: "commitGuess",
     inputs: [
       {
@@ -779,6 +802,30 @@ export const COORDINATION_GAME_ABI = [
   },
   {
     type: "function",
+    name: "leafFor",
+    inputs: [
+      {
+        name: "player",
+        type: "address",
+        internalType: "address",
+      },
+      {
+        name: "amount",
+        type: "uint256",
+        internalType: "uint256",
+      },
+    ],
+    outputs: [
+      {
+        name: "",
+        type: "bytes32",
+        internalType: "bytes32",
+      },
+    ],
+    stateMutability: "pure",
+  },
+  {
+    type: "function",
     name: "openSession",
     inputs: [
       {
@@ -820,6 +867,40 @@ export const COORDINATION_GAME_ABI = [
   },
   {
     type: "function",
+    name: "records",
+    inputs: [
+      {
+        name: "",
+        type: "uint256",
+        internalType: "uint256",
+      },
+      {
+        name: "",
+        type: "address",
+        internalType: "address",
+      },
+    ],
+    outputs: [
+      {
+        name: "wins",
+        type: "uint64",
+        internalType: "uint64",
+      },
+      {
+        name: "games",
+        type: "uint64",
+        internalType: "uint64",
+      },
+      {
+        name: "claimed",
+        type: "bool",
+        internalType: "bool",
+      },
+    ],
+    stateMutability: "view",
+  },
+  {
+    type: "function",
     name: "resolveTimeout",
     inputs: [
       {
@@ -853,6 +934,55 @@ export const COORDINATION_GAME_ABI = [
     ],
     outputs: [],
     stateMutability: "nonpayable",
+  },
+  {
+    type: "function",
+    name: "seasons",
+    inputs: [
+      {
+        name: "",
+        type: "uint256",
+        internalType: "uint256",
+      },
+    ],
+    outputs: [
+      {
+        name: "startTime",
+        type: "uint64",
+        internalType: "uint64",
+      },
+      {
+        name: "endTime",
+        type: "uint64",
+        internalType: "uint64",
+      },
+      {
+        name: "finalized",
+        type: "bool",
+        internalType: "bool",
+      },
+      {
+        name: "root",
+        type: "bytes32",
+        internalType: "bytes32",
+      },
+      {
+        name: "accruedWei",
+        type: "uint256",
+        internalType: "uint256",
+      },
+      {
+        name: "prizeWei",
+        type: "uint256",
+        internalType: "uint256",
+      },
+      {
+        name: "remainingWei",
+        type: "uint256",
+        internalType: "uint256",
+      },
+    ],
+    stateMutability: "view",
   },
   {
     type: "function",

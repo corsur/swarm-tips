@@ -828,9 +828,11 @@ contract CoordinationGameV4 is
         _settle(msg.sender, owed);
     }
 
-    /// @notice Sweep what nobody claimed, after the grace window.
+    /// @notice Sweep what nobody claimed, after the grace window, strictly to
+    ///         the configured `treasury` (LOW-04; signature preserved for live
+    ///         UUPS ABI compatibility).
     function sweepUnclaimed(uint256 seasonId, address to) external onlyOwner nonReentrant {
-        if (to == address(0)) revert BadConfig();
+        if (to == address(0) || to != treasury) revert BadConfig();
         uint256 amount = _sweepUnclaimed(seasonId);
         _credit(to, amount);
         emit UnclaimedSwept(seasonId, to, amount);

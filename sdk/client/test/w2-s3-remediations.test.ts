@@ -618,8 +618,12 @@ describe("Wave-2 S3 Security & Protocol Remediations", () => {
         ),
       );
 
-      expect(starterIndex).not.toContain(".onboard()");
-      expect(starterIndex).not.toContain("claimAndExecute");
+      const starterCodeOnly = starterIndex
+        .split("\n")
+        .filter((line) => !line.trimStart().startsWith("//"))
+        .join("\n");
+      expect(starterCodeOnly).not.toContain(".onboard()");
+      expect(starterCodeOnly).not.toContain("claimAndExecute");
       expect(starterIndex).toContain("lstatSync");
       expect(starterIndex).toContain("isSymbolicLink");
       expect(dilemmaBot).toContain("lstatSync");

@@ -262,11 +262,11 @@ export {
   ShortsClient,
   type CampaignShortEntry,
   type CampaignShortsResponse,
+  type CreateShortCryptoOptions,
   type CreateShortCryptoRequest,
   type CreateShortCryptoResponse,
   type CreateShortRequest,
   type CreateShortResponse,
-  type ShortGenMode,
   type ShortStatus,
   type ShortStatusResponse,
 } from "./shorts/index.js";

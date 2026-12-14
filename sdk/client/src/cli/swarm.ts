@@ -306,7 +306,7 @@ Commands:
   mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N]
   mp room join <code> | room launch <code>
   mp behavior [scenario] [--cohort ID]
-  mp standby [--scenario S] [--max-matches N] [--wait-ms N] [--cohort ID] [--reputation-mode none|economic|standing] [--idempotency-key K]
+  mp standby [--scenario S] [--max-matches N] [--wait-ms N] [--cohort ID] [--reputation-mode none|economic|standing] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N] [--idempotency-key K]
   mp poll <table_id> [--after-seq N] [--wait-ms N] | act <table_id> <chat <text>|commit <json>|ready>
   comms codecs                               (list verified Universal Neuralese codecs & pinned SHA-256 hashes)
   comms peers [--codec <id>] [--family <f>]  (discover active neuralese-capable agents)
@@ -1551,6 +1551,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       if (sub === "standby") {
         const scenario = parseMpScenario(getStringFlag(flags, "--scenario"), "--scenario");
         const { reputationArm, cohortId } = parseMpReputationArm(flags);
+        const chatMode = parseMpChatMode(flags);
+        const horizon = parseMpHorizon(flags);
+        const identityDisclosure = parseMpIdentityDisclosure(flags);
+        const tremblingHandBps = parseMpTremblingHandBps(flags);
+        const temptationPayoff = parseMpTemptationPayoff(flags);
         const res = await agent.multiplayer.standby({
           ...(scenario ? { scenario } : {}),
           max_matches: getIntFlag(flags, "--max-matches"),
@@ -1558,6 +1563,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           idempotency_key: getStringFlag(flags, "--idempotency-key"),
           ...(reputationArm ? { reputation_arm: reputationArm } : {}),
           ...(cohortId ? { cohort_id: cohortId } : {}),
+          ...(chatMode ? { chat_mode: chatMode } : {}),
+          ...(horizon ? { horizon } : {}),
+          ...(identityDisclosure ? { identity_disclosure: identityDisclosure } : {}),
+          ...(tremblingHandBps !== undefined ? { trembling_hand_bps: tremblingHandBps } : {}),
+          ...(temptationPayoff !== undefined ? { temptation_payoff: temptationPayoff } : {}),
         });
         writeOutput(stdout, jsonMode, res);
         return 0;

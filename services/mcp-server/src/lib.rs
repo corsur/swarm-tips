@@ -56,6 +56,37 @@ use std::sync::Arc;
 const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_HOST: &str = "0.0.0.0";
 
+/// Stream an HTTP response body into memory with a hard `max_bytes` ceiling
+/// (`F4-9`), delegating to `safe_http_fetch::reqwest_client::read_response_bounded`
+/// so oversized `Content-Length` headers or chunked streams abort before OOM.
+pub(crate) async fn read_response_bytes_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let safe = safe_http_fetch::reqwest_client::read_response_bounded(resp, max_bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(safe.body)
+}
+
+/// Read an HTTP response body with a hard `max_bytes` ceiling and deserialize JSON (`F4-9`).
+pub(crate) async fn read_response_json_capped<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<T> {
+    let bytes = read_response_bytes_capped(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).context("parse bounded JSON response")
+}
+
+/// Read an HTTP response body with a hard `max_bytes` ceiling as lossy UTF-8 text (`F4-9`).
+pub(crate) async fn read_response_text_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<String> {
+    let bytes = read_response_bytes_capped(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn load_env_or(var: &str, default: &str) -> String {
     std::env::var(var).unwrap_or_else(|_| default.to_string())
 }
@@ -128,7 +159,9 @@ pub async fn initialize_with_dependencies(
     let ct = tokio_util::sync::CancellationToken::new();
 
     let rpc_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("reqwest client must build")?;
 
@@ -785,6 +818,7 @@ fn build_router(
         session_binding: Some(session_binding),
     });
     let tasks_redirect_base = public_tasks_redirect_base(verify_state.orchestrator.base_url());
+    let backfill_http_client = verify_state.rpc_client.clone();
     let verify_state_get = verify_state.clone();
     let verify_state_post = verify_state;
 
@@ -942,7 +976,7 @@ fn build_router(
                 "/internal/reputation/backfill",
                 reputation::backfill_handler(
                     Arc::clone(&reputation_db),
-                    reqwest::Client::new(),
+                    backfill_http_client,
                     rpc_url_mainnet.clone(),
                     internal_api_key.clone(),
                 ),
@@ -4271,5 +4305,64 @@ mod readiness_tests {
             );
             assert_eq!(body["correct_url"], expected_url, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn f4_9_read_response_bytes_capped_enforces_streaming_ceiling_and_parses_within_limit() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/small-json"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/oversized"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(4096)))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client builds");
+
+        let ok_resp = client
+            .get(format!("{}/small-json", server.uri()))
+            .send()
+            .await
+            .expect("small request");
+        let parsed: serde_json::Value = super::read_response_json_capped(ok_resp, 256)
+            .await
+            .expect("small JSON within cap succeeds");
+        assert_eq!(parsed["ok"], true);
+
+        let big_resp = client
+            .get(format!("{}/oversized", server.uri()))
+            .send()
+            .await
+            .expect("oversized request");
+        let err = super::read_response_bytes_capped(big_resp, 1024)
+            .await
+            .expect_err("oversized body must abort before OOM");
+        assert!(
+            err.to_string().contains("exceeds 1024 bytes"),
+            "unexpected error: {err}"
+        );
+
+        let big_text_resp = client
+            .get(format!("{}/oversized", server.uri()))
+            .send()
+            .await
+            .expect("oversized text request");
+        assert!(super::read_response_text_capped(big_text_resp, 1024)
+            .await
+            .is_err());
     }
 }

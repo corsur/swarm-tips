@@ -40,6 +40,14 @@ pub fn verify_task(
 
     if plan.reopened {
         let prev_agent = ctx.accounts.task.agent;
+        // F1-7: Enforce per-agent reopen strike cooldown identically to
+        // `verify_task_attested` (remaining_accounts[0] = canonical AgentState PDA).
+        crate::instructions::verify_task_attested::apply_reopen_agent_strike(
+            ctx.remaining_accounts,
+            ctx.program_id,
+            &prev_agent,
+            clock.unix_timestamp,
+        )?;
         // Effects: reset per-submission state and reopen task in-place
         reopen_task_in_place(&mut ctx.accounts.task);
         // Interactions: none
@@ -372,5 +380,75 @@ mod tests {
         assert_eq!(task.submitted_at, 0);
         assert_eq!(task.escrow_lamports, 5_000_000);
         assert_eq!(task.content_hash, [0xAB; 32]);
+    }
+
+    #[test]
+    fn f1_7_verify_task_reopen_enforces_agent_strike() {
+        let src = include_str!("verify_task.rs");
+        let cutoff = src
+            .find("#[cfg(test)]")
+            .expect("test module marker should exist");
+        let production = &src[..cutoff];
+        assert!(
+            production.contains("apply_reopen_agent_strike("),
+            "verify_task must invoke apply_reopen_agent_strike on score-0 reopen (F1-7)"
+        );
+
+        let program_id = crate::ID;
+        let agent = Pubkey::new_unique();
+        let (agent_pda, bump) =
+            Pubkey::find_program_address(&[b"agent_state", agent.as_ref()], &program_id);
+        let state = crate::state::AgentState {
+            agent,
+            claimed_count: 1,
+            total_completed: 0,
+            total_earned: 0,
+            total_score_sum: 0,
+            total_tasks_claimed: 1,
+            total_challenges_lost: 0,
+            last_strike_at: 0,
+            bump,
+        };
+        let mut raw = vec![0u8; crate::state::AgentState::SPACE];
+        state.try_serialize(&mut &mut raw[..]).unwrap();
+
+        // Missing AgentState remaining_account is rejected.
+        assert_eq!(
+            crate::instructions::verify_task_attested::apply_reopen_agent_strike(
+                &[],
+                &program_id,
+                &agent,
+                50_000,
+            )
+            .unwrap_err(),
+            ShillbotError::MissingAgentState.into()
+        );
+
+        // Canonical writable AgentState PDA records last_strike_at while preserving claimed_count.
+        let mut lamports = 1_000_000u64;
+        {
+            let info = AccountInfo::new(
+                &agent_pda,
+                false,
+                true,
+                &mut lamports,
+                &mut raw,
+                &program_id,
+                false,
+                0,
+            );
+            assert!(
+                crate::instructions::verify_task_attested::apply_reopen_agent_strike(
+                    std::slice::from_ref(&info),
+                    &program_id,
+                    &agent,
+                    50_000,
+                )
+                .is_ok()
+            );
+        }
+        let updated = crate::state::AgentState::try_deserialize(&mut &raw[..]).unwrap();
+        assert_eq!(updated.last_strike_at, 50_000);
+        assert_eq!(updated.claimed_count, 1);
     }
 }

@@ -136,7 +136,9 @@ fn process_emergency_task(
     };
     drop(data);
 
-    // Close task: transfer ALL lamports to client, zero account data
+    // Close task: transfer ALL lamports to client, zero data, reassign to System,
+    // and truncate account data length to 0 (`F1-9`: `AccountInfo::resize(0)` is
+    // Solana SDK 2.3 / Anchor 0.32's non-deprecated equivalent of `realloc(0, false)`).
     let all_lamports = plan.lamports_to_client;
     let new_client = client_info
         .lamports()
@@ -146,8 +148,9 @@ fn process_emergency_task(
     **task_info.try_borrow_mut_lamports()? = 0;
     **client_info.try_borrow_mut_lamports()? = new_client;
 
-    task_info.assign(&anchor_lang::system_program::ID);
     task_info.try_borrow_mut_data()?.fill(0);
+    task_info.assign(&anchor_lang::system_program::ID);
+    task_info.resize(0)?;
 
     Ok(Some((task_id, claimed_agent)))
 }
@@ -224,5 +227,18 @@ mod tests {
         ] {
             assert!(!is_emergency_returnable_state(post_submission));
         }
+    }
+
+    #[test]
+    fn f1_9_emergency_return_truncates_closed_task_account_data() {
+        let src = include_str!("emergency_return.rs");
+        let cutoff = src
+            .find("#[cfg(test)]")
+            .expect("test module marker should exist");
+        let production = &src[..cutoff];
+        assert!(
+            production.contains("task_info.resize(0)?;"),
+            "emergency_return must truncate closed task data to 0 bytes (F1-9)"
+        );
     }
 }

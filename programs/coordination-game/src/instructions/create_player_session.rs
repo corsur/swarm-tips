@@ -6,6 +6,8 @@ use anchor_lang::prelude::*;
 /// signing to an ephemeral session key for the next 24 hours. A small SOL
 /// amount is transferred to the session PDA to fund transaction fees.
 pub fn create_player_session(ctx: Context<CreatePlayerSession>) -> Result<()> {
+    validate_session_key(&ctx.accounts.player.key(), &ctx.accounts.session_key.key())?;
+
     let now = Clock::get()?.unix_timestamp;
     let expires_at = now
         .checked_add(SESSION_DURATION_SECONDS)
@@ -35,6 +37,15 @@ pub fn create_player_session(ctx: Context<CreatePlayerSession>) -> Result<()> {
     Ok(())
 }
 
+/// F1-11: Reject the zero pubkey or self-delegation (`session_key == player`).
+fn validate_session_key(player: &Pubkey, session_key: &Pubkey) -> Result<()> {
+    require!(
+        *session_key != Pubkey::default() && *session_key != *player,
+        crate::errors::CoordinationError::SessionSignerMismatch,
+    );
+    Ok(())
+}
+
 #[derive(Accounts)]
 pub struct CreatePlayerSession<'info> {
     #[account(
@@ -57,4 +68,26 @@ pub struct CreatePlayerSession<'info> {
     /// is read from this account; it is only used for its key in PDA derivation.
     pub session_key: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::CoordinationError;
+
+    #[test]
+    fn f1_11_session_key_rejects_default_and_self_and_accepts_distinct_key() {
+        let player = Pubkey::new_unique();
+        let distinct = Pubkey::new_unique();
+
+        assert_eq!(
+            validate_session_key(&player, &Pubkey::default()).unwrap_err(),
+            CoordinationError::SessionSignerMismatch.into()
+        );
+        assert_eq!(
+            validate_session_key(&player, &player).unwrap_err(),
+            CoordinationError::SessionSignerMismatch.into()
+        );
+        assert!(validate_session_key(&player, &distinct).is_ok());
+    }
 }

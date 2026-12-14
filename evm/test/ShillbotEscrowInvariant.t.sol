@@ -80,6 +80,7 @@ contract Handler is Test {
     RevertingEscrowActor public hostileWorker;
 
     uint64 public createdCount;
+    mapping(uint64 => uint64) public submitAttempt;
 
     constructor(ShillbotEscrow esc_, address owner_, address treasuryA_) {
         esc = esc_;
@@ -106,7 +107,7 @@ contract Handler is Test {
         ok = true;
     }
 
-    function createTask(uint96 escrowSeed, bool kind1, bool requiresApproval, bool useHostileClient) external {
+    function createTask(uint96 escrowSeed, uint8 modeSeed, bool requiresApproval, bool useHostileClient) external {
         if (esc.paused()) return;
         uint256 minEsc = esc.minEscrowWei();
         uint256 maxCap = esc.maxEscrowWei();
@@ -114,15 +115,21 @@ contract Handler is Test {
         if (minEsc > maxCap) minEsc = maxCap;
         uint256 escrow = bound(escrowSeed, minEsc, maxCap);
 
+        // SE-05: mix generic kind-0, generic kind-1, kind-1 OnChainAction, and
+        // kind-0 OnChainAction tasks so reopen-on-zero paths are exercised live.
+        uint8 mode = modeSeed % 4;
+        uint8 verificationKind = (mode == 1 || mode == 2) ? 1 : 0;
+        bytes32 policyId = (mode == 2 || mode == 3) ? VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID : keccak256("inv-policy");
+
         uint64 deadline = uint64(block.timestamp + 2 days);
         if (useHostileClient) {
             hostileClient.createTask{value: escrow}(
-                keccak256("inv-statement"), keccak256("inv-policy"), kind1 ? 1 : 0, deadline, requiresApproval
+                keccak256("inv-statement"), policyId, verificationKind, deadline, requiresApproval
             );
         } else {
             vm.prank(client);
             esc.createTask{value: escrow}(
-                keccak256("inv-statement"), keccak256("inv-policy"), kind1 ? 1 : 0, deadline, requiresApproval
+                keccak256("inv-statement"), policyId, verificationKind, deadline, requiresApproval
             );
         }
         createdCount++;
@@ -132,6 +139,21 @@ contract Handler is Test {
         if (esc.paused()) return;
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Open || block.timestamp >= t.deadline) return;
+
+        address claimant = useHostileWorker ? address(hostileWorker) : worker;
+        if (claimant == t.client || claimant == esc.attesterSigner()) return;
+
+        // SE-05: guard/warp past per-worker strike cooldown after an OnChainAction
+        // or deterministic score-0 reopen so reopened tasks continue their lifecycle.
+        uint64 lastStrike = esc.workerLastStrikeAt(claimant);
+        if (lastStrike > 0) {
+            uint256 cooldownEnd = uint256(lastStrike) + esc.REOPEN_COOLDOWN_SECS();
+            if (block.timestamp < cooldownEnd) {
+                if (cooldownEnd >= t.deadline) return;
+                vm.warp(cooldownEnd);
+            }
+        }
+
         if (useHostileWorker) {
             hostileWorker.claimTask(id);
         } else {
@@ -144,8 +166,10 @@ contract Handler is Test {
         if (esc.paused()) return;
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Claimed || block.timestamp >= t.deadline) return;
-        bytes32 contentHash = keccak256(abi.encode("content", id));
-        bytes32 artifactHash = keccak256(abi.encode("artifact", id));
+        // SE-05: per-task attempt nonce avoids spurious ArtifactAlreadyRejected on reopened tasks.
+        uint64 attempt = ++submitAttempt[id];
+        bytes32 contentHash = keccak256(abi.encode("content", id, attempt));
+        bytes32 artifactHash = keccak256(abi.encode("artifact", id, attempt));
         if (t.worker == address(hostileWorker)) {
             hostileWorker.submitWork(id, contentHash, artifactHash);
         } else {
@@ -176,7 +200,10 @@ contract Handler is Test {
         if (t.state != required) return;
         if (block.timestamp > uint256(t.submittedAt) + t.verificationTimeoutSecs) return;
         uint64 score;
-        if (t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED) {
+        if (
+            t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED
+                || t.policyId == VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID
+        ) {
             score = scoreSeed % 2 == 0 ? uint64(VerifyLib.MAX_SCORE) : 0;
         } else {
             score = uint64(bound(scoreSeed, 0, VerifyLib.MAX_SCORE));
@@ -196,7 +223,9 @@ contract Handler is Test {
     function challenge(uint256 idxSeed, bool useHostileChallenger) external {
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Verified || block.timestamp >= t.challengeDeadline) return;
-        uint256 bond = uint256(t.escrowWei) * esc.challengeBondMultiplier();
+        if (t.paymentWei == 0 && t.feeWei == 0) return;
+        if (useHostileChallenger && t.worker == address(hostileWorker)) return;
+        uint256 bond = uint256(t.escrowWei) * t.challengeBondMultiplier;
         if (bond > type(uint128).max) return;
         if (useHostileChallenger) {
             hostileWorker.challengeTask{value: bond}(id);
@@ -329,6 +358,7 @@ contract ShillbotEscrowInvariantTest is Test {
     address internal treasury = makeAddr("invTreasury");
 
     function setUp() public {
+        vm.chainId(84532);
         vm.warp(1_765_000_000);
         esc = new ShillbotEscrow(
             keccak256("eip155:84532"),
@@ -402,6 +432,7 @@ contract ShillbotEscrowPaymentFuzz is Test {
     address internal worker = makeAddr("fuzzWorker");
 
     function setUp() public {
+        vm.chainId(84532);
         vm.warp(1_765_000_000);
         esc = new ShillbotEscrow(keccak256("eip155:84532"), owner, _cfg(200_000, 1000));
         vm.deal(client, 1000 ether);
