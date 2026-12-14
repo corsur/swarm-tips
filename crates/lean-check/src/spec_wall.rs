@@ -1107,10 +1107,7 @@ fn slice_before_tactic_proof_body<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexTo
     let Some(head) = segment.first().map(|t| t.text) else {
         return segment;
     };
-    if !matches!(
-        head,
-        "theorem" | "lemma" | "example" | "def" | "abbrev" | "instance"
-    ) {
+    if !matches!(head, "theorem" | "lemma" | "example") {
         return segment;
     }
     let mut depth = 0usize;
@@ -3461,6 +3458,36 @@ def statementProp : Prop := my_run_cmd_helper = 0
             rep_ok.passed && rep_ok.findings.is_empty(),
             "comment/string-only run_cmd must pass cleanly, got {:?}",
             rep_ok.findings
+        );
+    }
+
+    #[test]
+    fn bh06_tactic_mode_def_bochner_integral_is_still_flagged() {
+        for exploit in [
+            "noncomputable def bad (u : ℝ → ℝ) : ℝ := by exact ∫ x, (u x)^2\n",
+            "noncomputable abbrev bad2 (u : ℝ → ℝ) : ℝ := by exact ∫ x, (u x)^2\n",
+            "noncomputable instance bad3 (u : ℝ → ℝ) : Inhabited ℝ := by exact ⟨∫ x, (u x)^2⟩\n",
+        ] {
+            let rep = audit_spec_wall(exploit, None);
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error
+                            && f.code == "bochner_integral_without_guard"
+                            && f.line == Some(1)
+                    }),
+                "BH-06: tactic-mode def/abbrev/instance must trigger bochner_integral_without_guard for `{exploit}`, got {:?}",
+                rep.findings
+            );
+        }
+
+        // Positive: proof-body `∫` inside `lemma ... := by ...` is still skipped
+        let helper_lemma = "lemma helper (f : ℝ → ℝ) : True := by have _ := ∫ x, f x; trivial\n";
+        let rep_lemma = audit_spec_wall(helper_lemma, None);
+        assert!(
+            rep_lemma.passed && rep_lemma.findings.is_empty(),
+            "lemma tactic proof body should still skip proof-body Bochner integral, got {:?}",
+            rep_lemma.findings
         );
     }
 }
