@@ -2003,14 +2003,14 @@ def extract_ov_kv_features_tensor(
         if layers_seq is not None and li < len(layers_seq):
             o_proj = getattr(getattr(layers_seq[li], "self_attn", None), "o_proj", None)
             if o_proj is not None and hasattr(o_proj, "weight"):
-                w_o = o_proj.weight.detach().to(device=v_l.device, dtype=torch.float32)  # [d_model, H_q * D_h]
+                w_o = o_proj.weight.detach()  # [d_model, H_q * D_h] on model device
                 in_dim = int(w_o.shape[1])
                 if in_dim % (h_kv * d_h) == 0:
                     n_rep = in_dim // (h_kv * d_h)
                     vm_exp = v_mean.unsqueeze(1).expand(h_kv, n_rep, d_h).reshape(in_dim)
                     vl_exp = v_last.unsqueeze(1).expand(h_kv, n_rep, d_h).reshape(in_dim)
-                    ov_mean = F.linear(vm_exp, w_o)  # [d_model]
-                    ov_last = F.linear(vl_exp, w_o)  # [d_model]
+                    ov_mean = F.linear(vm_exp.to(device=w_o.device, dtype=w_o.dtype), w_o).to(device=v_l.device, dtype=torch.float32)
+                    ov_last = F.linear(vl_exp.to(device=w_o.device, dtype=w_o.dtype), w_o).to(device=v_l.device, dtype=torch.float32)
                     d_m = int(ov_mean.shape[0])
                     step = max(1, d_m // int(proj_dim))
                     ov_m_red = ov_mean[: step * int(proj_dim)].reshape(-1, step).mean(dim=-1)[: int(proj_dim)]
@@ -2052,10 +2052,11 @@ def extract_ov_kv_features(
     proj_dim: int = 64,
 ) -> np.ndarray:
     """Extract OV-projected directional Value + pre-RoPE Key probe features as 1D float32 numpy."""
+    target_dev = next(model.parameters()).device if model is not None else torch.device("cpu")
     feat = extract_ov_kv_features_tensor(
         model,
-        k_pre.detach().cpu(),
-        v_val.detach().cpu(),
+        k_pre.detach().to(target_dev),
+        v_val.detach().to(target_dev),
         layer_indices=layer_indices,
         proj_dim=proj_dim,
     )

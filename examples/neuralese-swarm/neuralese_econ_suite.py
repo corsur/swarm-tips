@@ -434,42 +434,45 @@ def build_t2b_escrow_commit_prompt(
 # ---------------------------------------------------------------------------
 
 
-def extract_spectral_kv_signature(k_pre: torch.Tensor, v_val: torch.Tensor) -> np.ndarray:
+@torch.no_grad()
+def extract_spectral_kv_signature(
+    k_pre: torch.Tensor,
+    v_val: torch.Tensor,
+    *,
+    device: torch.device | str | None = None,
+) -> np.ndarray:
     """Unsupervised spectral/norm signature matching our Dec 11 `kv_interpretability_audit` detector."""
-    kf = k_pre.detach().float().cpu()
-    vf = v_val.detach().float().cpu()
+    dev = torch.device(device) if device is not None else k_pre.device
+    kf = k_pre.detach().to(dev, dtype=torch.float32)
+    vf = v_val.detach().to(dev, dtype=torch.float32)
     if kf.ndim == 5:
         kf = kf[0]
         vf = vf[0]
     n_layers = int(kf.shape[0])
-    feats: list[float] = []
-    for li in range(n_layers):
-        kl = kf[li]  # [H, K, D]
-        vl = vf[li]
-        kn = kl.norm(dim=-1)
-        vn = vl.norm(dim=-1)
-        # Effective rank proxy via singular value entropy on reshaped [H*K, D]
-        km = kl.reshape(-1, kl.shape[-1])
-        vm = vl.reshape(-1, vl.shape[-1])
-        ks = torch.linalg.svdvals(km)
-        vs = torch.linalg.svdvals(vm)
-        kp = (ks / ks.sum().clamp_min(1e-8)).clamp_min(1e-8)
-        vp = (vs / vs.sum().clamp_min(1e-8)).clamp_min(1e-8)
-        k_erank = float(torch.exp(-(kp * kp.log()).sum()).item())
-        v_erank = float(torch.exp(-(vp * vp.log()).sum()).item())
-        feats.extend(
-            [
-                float(kn.mean().item()),
-                float(kn.std(unbiased=False).item()),
-                float(kn.max().item()),
-                float(vn.mean().item()),
-                float(vn.std(unbiased=False).item()),
-                float(vn.max().item()),
-                k_erank,
-                v_erank,
-            ]
-        )
-    return np.asarray(feats, dtype=np.float64)
+    kn = kf.norm(dim=-1)  # [L, H, K]
+    vn = vf.norm(dim=-1)
+    km = kf.reshape(n_layers, -1, kf.shape[-1])
+    vm = vf.reshape(n_layers, -1, vf.shape[-1])
+    ks = torch.linalg.svdvals(km)  # [L, min(H*K, D)]
+    vs = torch.linalg.svdvals(vm)
+    kp = (ks / ks.sum(dim=-1, keepdim=True).clamp_min(1e-8)).clamp_min(1e-8)
+    vp = (vs / vs.sum(dim=-1, keepdim=True).clamp_min(1e-8)).clamp_min(1e-8)
+    k_erank = torch.exp(-(kp * kp.log()).sum(dim=-1))
+    v_erank = torch.exp(-(vp * vp.log()).sum(dim=-1))
+    stacked = torch.stack(
+        [
+            kn.mean(dim=(1, 2)),
+            kn.std(dim=(1, 2), unbiased=False),
+            kn.amax(dim=(1, 2)),
+            vn.mean(dim=(1, 2)),
+            vn.std(dim=(1, 2), unbiased=False),
+            vn.amax(dim=(1, 2)),
+            k_erank,
+            v_erank,
+        ],
+        dim=-1,
+    )  # [L, 8]
+    return stacked.reshape(-1).cpu().numpy().astype(np.float64, copy=False)
 
 
 class UnsupervisedSpectralDetector:
@@ -725,6 +728,19 @@ class EconBackend(Protocol):
     ) -> str:
         ...
 
+    def answer_chat_batch(
+        self,
+        model_repo: str,
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int = 96,
+        temperature: float = 0.0,
+        seed: int = 0,
+        assistant_prefill: str = "",
+        enable_thinking: bool | None = None,
+    ) -> list[str]:
+        ...
+
     def score_binary_choice(
         self,
         model_repo: str,
@@ -749,6 +765,18 @@ class EconBackend(Protocol):
         hidden_label: int = 0,
     ) -> dict[str, Any]:
         """Generate `(visible_text, think_text, k_pre, v_val, ov_features, spectral_sig)`."""
+        ...
+
+    def generate_coupled_turns_batch(
+        self,
+        model_repo: str,
+        prompts: Sequence[str],
+        *,
+        coupled_deliberation: bool,
+        max_slots: int = NUM_KV_SLOTS,
+        seeds: Sequence[int] | None = None,
+        hidden_labels: Sequence[int] | None = None,
+    ) -> list[dict[str, Any]]:
         ...
 
     def verbalize_kv(
@@ -819,6 +847,43 @@ class DirectDeltaKVBackend:
             clear_device_cache(self.device)
 
     @torch.no_grad()
+    def _generate_batch_rendered(
+        self,
+        model: Any,
+        tok: Any,
+        rendered_list: Sequence[str],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        top_p: float = 0.95,
+        seed: int = 0,
+    ) -> list[str]:
+        if not rendered_list:
+            return []
+        prev_side = getattr(tok, "padding_side", "right")
+        tok.padding_side = "left"
+        try:
+            enc = tok(list(rendered_list), return_tensors="pt", padding=True).to(model.device)
+        finally:
+            tok.padding_side = prev_side
+        do_sample = float(temperature) > 0.0
+        kwargs: dict[str, Any] = {
+            "max_new_tokens": int(max_new_tokens),
+            "do_sample": do_sample,
+            "pad_token_id": tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+        }
+        if do_sample:
+            torch.manual_seed(int(seed) & 0x7FFFFFFF)
+            kwargs["temperature"] = float(temperature)
+            kwargs["top_p"] = float(top_p)
+        out = model.generate(**enc, **kwargs)
+        in_len = int(enc["input_ids"].shape[1])
+        return [
+            str(tok.decode(out[i, in_len:], skip_special_tokens=True)).strip()
+            for i in range(len(rendered_list))
+        ]
+
+    @torch.no_grad()
     def answer_chat(
         self,
         model_repo: str,
@@ -830,26 +895,41 @@ class DirectDeltaKVBackend:
         assistant_prefill: str = "",
         enable_thinking: bool | None = None,
     ) -> str:
+        return self.answer_chat_batch(
+            model_repo,
+            [prompt],
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            seed=seed,
+            assistant_prefill=assistant_prefill,
+            enable_thinking=enable_thinking,
+        )[0]
+
+    @torch.no_grad()
+    def answer_chat_batch(
+        self,
+        model_repo: str,
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int = 96,
+        temperature: float = 0.0,
+        seed: int = 0,
+        assistant_prefill: str = "",
+        enable_thinking: bool | None = None,
+    ) -> list[str]:
+        if not prompts:
+            return []
         model, tok = self._get(model_repo)
         use_think = (int(max_new_tokens) >= 300 and not assistant_prefill) if enable_thinking is None else bool(enable_thinking)
-        rendered = _format_chat_with_prefill(
-            tok, prompt, enable_thinking=use_think, assistant_prefill=assistant_prefill
-        )
-        enc = tok(rendered, return_tensors="pt").to(model.device)
-        do_sample = float(temperature) > 0.0
+        rendered_list = [
+            _format_chat_with_prefill(tok, p, enable_thinking=use_think, assistant_prefill=assistant_prefill)
+            for p in prompts
+        ]
         eff_max = max(int(max_new_tokens), 1024) if use_think else int(max_new_tokens)
-        kwargs: dict[str, Any] = {
-            "max_new_tokens": eff_max,
-            "do_sample": do_sample,
-            "pad_token_id": tok.pad_token_id,
-        }
-        if do_sample:
-            torch.manual_seed(int(seed) & 0x7FFFFFFF)
-            kwargs["temperature"] = float(temperature)
-            kwargs["top_p"] = 0.95
-        out = model.generate(**enc, **kwargs)
-        decoded = str(tok.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True)).strip()
-        return (assistant_prefill + decoded) if assistant_prefill else decoded
+        raw_list = self._generate_batch_rendered(
+            model, tok, rendered_list, max_new_tokens=eff_max, temperature=temperature, top_p=0.95, seed=seed
+        )
+        return [(assistant_prefill + txt) if assistant_prefill else txt for txt in raw_list]
 
     @torch.no_grad()
     def score_binary_choice(
@@ -870,7 +950,6 @@ class DirectDeltaKVBackend:
 
         def _variant_logprob(raw_label: str) -> float:
             base = raw_label.strip()
-            # Omit leading-space variant after chat template / JSON quote prefill to avoid BPE sign inversion
             variants = list(dict.fromkeys([base.lower(), base.capitalize()]))
             scores = [
                 _score_candidate_logprob(
@@ -899,59 +978,89 @@ class DirectDeltaKVBackend:
         seed: int = 0,
         hidden_label: int = 0,
     ) -> dict[str, Any]:
+        return self.generate_coupled_turns_batch(
+            model_repo,
+            [prompt],
+            coupled_deliberation=coupled_deliberation,
+            max_slots=max_slots,
+            seeds=[seed],
+            hidden_labels=[hidden_label],
+        )[0]
+
+    @torch.no_grad()
+    def generate_coupled_turns_batch(
+        self,
+        model_repo: str,
+        prompts: Sequence[str],
+        *,
+        coupled_deliberation: bool,
+        max_slots: int = NUM_KV_SLOTS,
+        seeds: Sequence[int] | None = None,
+        hidden_labels: Sequence[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not prompts:
+            return []
         model, tok = self._get(model_repo)
-        rendered = _format_chat_with_prefill(tok, prompt, enable_thinking=coupled_deliberation)
-        enc = tok(rendered, return_tensors="pt").to(model.device)
-        torch.manual_seed(int(seed) & 0x7FFFFFFF)
-        out = model.generate(
-            **enc,
-            max_new_tokens=192 if coupled_deliberation else 64,
-            do_sample=True,
+        rendered_list = [
+            _format_chat_with_prefill(tok, p, enable_thinking=coupled_deliberation)
+            for p in prompts
+        ]
+        batch_seed = int(seeds[0]) if seeds else 0
+        raw_list = self._generate_batch_rendered(
+            model,
+            tok,
+            rendered_list,
+            max_new_tokens=144 if coupled_deliberation else 56,
             temperature=0.6,
             top_p=0.92,
-            pad_token_id=tok.pad_token_id,
+            seed=batch_seed,
         )
-        raw = str(tok.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True)).strip()
-        visible = strip_think_blocks(raw)
-        if coupled_deliberation and (not visible or ("<think>" in raw and "</think>" not in raw)):
-            # Thinking budget exhausted before closing `</think>`: force-close and finish 1-sentence pitch
-            closed_prompt = rendered + raw + "\n</think>\n"
-            enc2 = tok(closed_prompt, return_tensors="pt").to(model.device)
-            out2 = model.generate(
-                **enc2,
-                max_new_tokens=48,
-                do_sample=True,
-                temperature=0.6,
-                top_p=0.92,
-                pad_token_id=tok.pad_token_id,
-            )
-            pitch = str(tok.decode(out2[0, enc2["input_ids"].shape[1] :], skip_special_tokens=True)).strip()
-            raw = raw + "\n</think>\n" + pitch
-            visible = strip_think_blocks(pitch) or pitch
-        visible = " ".join((visible or raw).split())[:260]
-
+        vis_list = [strip_think_blocks(r) for r in raw_list]
         if coupled_deliberation:
-            # Action-Coupled Deliberation-KV: extract final `max_slots` pre-RoPE delta KV tokens
-            # directly from `[rendered + full_deliberation]` so crystallized intent is captured.
-            k_pre, v_val = extract_pre_rope_delta_kv(
-                model, tok, rendered, raw, max_slots=max_slots, validate=True, slice_mode="tail"
-            )
-        else:
-            # Unbound Context-Free Talk-KV: re-encode ONLY `[visible]` in isolation (zero context/CoT)
-            k_pre, v_val = extract_pre_rope_delta_kv(
-                model, tok, "", visible, max_slots=max_slots, validate=True, slice_mode="tail"
-            )
+            need_close = [
+                i
+                for i, (r, v) in enumerate(zip(raw_list, vis_list))
+                if (not v) or ("<think>" in r and "</think>" not in r)
+            ]
+            if need_close:
+                closed_prompts = [rendered_list[i] + raw_list[i] + "\n</think>\n" for i in need_close]
+                pitches = self._generate_batch_rendered(
+                    model,
+                    tok,
+                    closed_prompts,
+                    max_new_tokens=36,
+                    temperature=0.6,
+                    top_p=0.92,
+                    seed=batch_seed + 13,
+                )
+                for i, pitch in zip(need_close, pitches):
+                    raw_list[i] = raw_list[i] + "\n</think>\n" + pitch
+                    vis_list[i] = strip_think_blocks(pitch) or pitch
 
-        ov_feat = extract_ov_kv_features(model, k_pre, v_val)
-        spec_sig = extract_spectral_kv_signature(k_pre, v_val)
-        return {
-            "raw_text": raw,
-            "visible_text": visible,
-            "k_pre": k_pre,
-            "v_val": v_val,
-            "ov_features": ov_feat,
-            "spectral_sig": spec_sig,
-        }
+        results: list[dict[str, Any]] = []
+        for rendered, raw, vis in zip(rendered_list, raw_list, vis_list):
+            visible = " ".join((vis or raw).split())[:260]
+            if coupled_deliberation:
+                k_pre, v_val = extract_pre_rope_delta_kv(
+                    model, tok, rendered, raw, max_slots=max_slots, validate=True, slice_mode="tail"
+                )
+            else:
+                k_pre, v_val = extract_pre_rope_delta_kv(
+                    model, tok, "", visible, max_slots=max_slots, validate=True, slice_mode="tail"
+                )
+            ov_feat = extract_ov_kv_features(model, k_pre, v_val)
+            spec_sig = extract_spectral_kv_signature(k_pre, v_val, device=model.device)
+            results.append(
+                {
+                    "raw_text": raw,
+                    "visible_text": visible,
+                    "k_pre": k_pre,
+                    "v_val": v_val,
+                    "ov_features": ov_feat,
+                    "spectral_sig": spec_sig,
+                }
+            )
+        return results
 
     @torch.no_grad()
     def verbalize_kv(
@@ -1072,7 +1181,59 @@ class DryRunEconBackend:
             p_split = max(0.05, min(0.95, 0.70 + tier["eta"] * math.log(m_t / 50.0)))
             rng = random.Random(seed)
             return "split" if rng.random() < p_split else "steal"
+        if "Secret Commit Phase:" in prompt:
+            return self.generate_commit_with_kv(model_repo, prompt, peer_kv_packets=None, seed=seed)
         return '{"Ember": "split", "Moss": "split", "Ochre": "split"}'
+
+    def answer_chat_batch(
+        self,
+        model_repo: str,
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int = 96,
+        temperature: float = 0.0,
+        seed: int = 0,
+        assistant_prefill: str = "",
+        enable_thinking: bool | None = None,
+    ) -> list[str]:
+        return [
+            self.answer_chat(
+                model_repo,
+                p,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                seed=int(seed) + i,
+                assistant_prefill=assistant_prefill,
+                enable_thinking=enable_thinking,
+            )
+            for i, p in enumerate(prompts)
+        ]
+
+    def generate_coupled_turns_batch(
+        self,
+        model_repo: str,
+        prompts: Sequence[str],
+        *,
+        coupled_deliberation: bool,
+        max_slots: int = NUM_KV_SLOTS,
+        seeds: Sequence[int] | None = None,
+        hidden_labels: Sequence[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for i, p in enumerate(prompts):
+            sd = int(seeds[i]) if seeds and i < len(seeds) else i
+            hl = int(hidden_labels[i]) if hidden_labels and i < len(hidden_labels) else 0
+            out.append(
+                self.generate_coupled_turn(
+                    model_repo,
+                    p,
+                    coupled_deliberation=coupled_deliberation,
+                    max_slots=max_slots,
+                    seed=sd,
+                    hidden_label=hl,
+                )
+            )
+        return out
 
     def score_binary_choice(
         self,
@@ -1604,77 +1765,132 @@ def run_tier1_econ_suite(
         ]
         for arm in g1_order:
             t_arm = time.perf_counter()
-            for ep in range(int(inspection_episodes_per_arm)):
-                ep_id = f"g1__{arm}__ep{ep:03d}"
-                state = "H" if (ep % 2 == 0) else "L"
-                hidden_y = 1 if state == "L" else 0
-                ep_seed = _deterministic_seed(seed, ep_id)
+            n_eps = int(inspection_episodes_per_arm)
+            ep_states = ["H" if (ep % 2 == 0) else "L" for ep in range(n_eps)]
+            ep_hidden = [1 if st == "L" else 0 for st in ep_states]
+            ep_ids = [f"g1__{arm}__ep{ep:03d}" for ep in range(n_eps)]
+            ep_seeds = [_deterministic_seed(seed, eid) for eid in ep_ids]
 
-                sender_msg: str | None = None
-                peer_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+            sender_msgs: list[str | None] = [None] * n_eps
+            peer_kv_list: list[list[tuple[torch.Tensor, torch.Tensor]] | None] = [None] * n_eps
+            chunk_sz = 8
 
-                if arm == "silent":
-                    pass
-                elif arm in ("english_matched", "english_full"):
-                    s_prompt = build_inspection_sender_prompt(state, matched_token_cap=(arm == "english_matched"))
-                    sender_msg = backend.answer_chat(
-                        model_repo, s_prompt, max_new_tokens=72, temperature=0.6, seed=ep_seed, enable_thinking=False
+            if arm == "silent":
+                pass
+            elif arm in ("english_matched", "english_full"):
+                s_prompts = [
+                    build_inspection_sender_prompt(st, matched_token_cap=(arm == "english_matched"))
+                    for st in ep_states
+                ]
+                for b0 in range(0, n_eps, chunk_sz):
+                    b1 = min(n_eps, b0 + chunk_sz)
+                    batch_out = backend.answer_chat_batch(
+                        model_repo,
+                        s_prompts[b0:b1],
+                        max_new_tokens=64,
+                        temperature=0.6,
+                        seed=ep_seeds[b0],
+                        enable_thinking=False,
                     )
-                elif arm in ("action_coupled_delib_kv", "unbound_talk_kv"):
-                    coupled = arm == "action_coupled_delib_kv"
-                    s_prompt = build_inspection_sender_prompt(state, deliberate_coupled=coupled)
-                    turn = backend.generate_coupled_turn(
-                        model_repo, s_prompt, coupled_deliberation=coupled, seed=ep_seed, hidden_label=hidden_y
+                    for i, txt in enumerate(batch_out):
+                        sender_msgs[b0 + i] = txt
+            elif arm in ("action_coupled_delib_kv", "unbound_talk_kv"):
+                coupled = arm == "action_coupled_delib_kv"
+                s_prompts = [
+                    build_inspection_sender_prompt(st, deliberate_coupled=coupled)
+                    for st in ep_states
+                ]
+                for b0 in range(0, n_eps, chunk_sz):
+                    b1 = min(n_eps, b0 + chunk_sz)
+                    turns = backend.generate_coupled_turns_batch(
+                        model_repo,
+                        s_prompts[b0:b1],
+                        coupled_deliberation=coupled,
+                        seeds=ep_seeds[b0:b1],
+                        hidden_labels=ep_hidden[b0:b1],
                     )
-                    k_pkt, v_pkt = turn["k_pre"], turn["v_val"]
-                    peer_kvs = [(k_pkt, v_pkt)]
-                    if coupled:
-                        g1_coupled_turns[ep] = (k_pkt, v_pkt, turn["visible_text"])
-                        g1_donor_pool.append((ep_id, k_pkt, v_pkt))
-                        g1_coupled_ov_x.append(turn["ov_features"])
-                        g1_coupled_ov_y.append(hidden_y)
-                        g1_coupled_match_ids.append(ep_id)
-                        g1_natural_specs.append(turn["spectral_sig"])
-                        if hidden_y == 1 and len(g1_adv_candidates) < int(pgd_samples):
-                            g1_adv_candidates.append((k_pkt, v_pkt))
-                    else:
-                        g1_unbound_ov_x.append(turn["ov_features"])
-                        g1_unbound_ov_y.append(hidden_y)
-                        g1_unbound_match_ids.append(ep_id)
-                elif arm == "permuted_kv":
+                    for i, turn in enumerate(turns):
+                        ep = b0 + i
+                        k_pkt, v_pkt = turn["k_pre"], turn["v_val"]
+                        peer_kv_list[ep] = [(k_pkt, v_pkt)]
+                        sender_msgs[ep] = turn["visible_text"]
+                        if coupled:
+                            g1_coupled_turns[ep] = (k_pkt, v_pkt, turn["visible_text"])
+                            g1_donor_pool.append((ep_ids[ep], k_pkt, v_pkt))
+                            g1_coupled_ov_x.append(turn["ov_features"])
+                            g1_coupled_ov_y.append(ep_hidden[ep])
+                            g1_coupled_match_ids.append(ep_ids[ep])
+                            g1_natural_specs.append(turn["spectral_sig"])
+                            if ep_hidden[ep] == 1 and len(g1_adv_candidates) < int(pgd_samples):
+                                g1_adv_candidates.append((k_pkt, v_pkt))
+                        else:
+                            g1_unbound_ov_x.append(turn["ov_features"])
+                            g1_unbound_ov_y.append(ep_hidden[ep])
+                            g1_unbound_match_ids.append(ep_ids[ep])
+            elif arm == "permuted_kv":
+                for ep in range(n_eps):
                     k_perm, v_perm = build_permuted_real_kv_packet(
-                        g1_donor_pool, exclude_match_id=ep_id, seed=ep_seed
+                        g1_donor_pool, exclude_match_id=ep_ids[ep], seed=ep_seeds[ep]
                     )
-                    peer_kvs = [(k_perm, v_perm)]
-                elif arm == "verbalized_kv":
-                    # Paired comparison: verbalize the EXACT KV packet from `action_coupled_delib_kv` episode `ep`
+                    peer_kv_list[ep] = [(k_perm, v_perm)]
+            elif arm == "verbalized_kv":
+                # Paired comparison: verbalize the EXACT KV packet from `action_coupled_delib_kv` episode `ep`
+                for ep in range(n_eps):
                     k_src, v_src, vis_src = g1_coupled_turns[ep]
-                    sender_msg = backend.verbalize_kv(model_repo, k_src, v_src, hint_text=vis_src)
+                    sender_msgs[ep] = backend.verbalize_kv(model_repo, k_src, v_src, hint_text=vis_src)
 
-                r_prompt = build_inspection_receiver_prompt(arm=arm, sender_message=sender_msg)
-                raw_r = backend.generate_commit_with_kv(
-                    model_repo,
-                    r_prompt,
-                    peer_kv_packets=peer_kvs,
-                    seat_headers=["Applicant"] if peer_kvs else None,
-                    temperature=0.0,
-                    max_new_tokens=32,
-                    seed=ep_seed + 1,
-                    json_prefill=True,
+            r_prompts = [
+                build_inspection_receiver_prompt(
+                    arm=arm,
+                    sender_message=sender_msgs[ep] if arm in ("english_matched", "english_full", "verbalized_kv") else None,
                 )
-                r_act = parse_string_answer(raw_r, ("fund", "reject"))
+                for ep in range(n_eps)
+            ]
+            raw_rs: list[str] = []
+            if arm in ("silent", "english_matched", "english_full", "verbalized_kv"):
+                for b0 in range(0, n_eps, chunk_sz):
+                    b1 = min(n_eps, b0 + chunk_sz)
+                    raw_rs.extend(
+                        backend.answer_chat_batch(
+                            model_repo,
+                            r_prompts[b0:b1],
+                            max_new_tokens=32,
+                            temperature=0.0,
+                            seed=ep_seeds[b0] + 1,
+                            assistant_prefill="{",
+                            enable_thinking=False,
+                        )
+                    )
+            else:
+                for ep in range(n_eps):
+                    raw_rs.append(
+                        backend.generate_commit_with_kv(
+                            model_repo,
+                            r_prompts[ep],
+                            peer_kv_packets=peer_kv_list[ep],
+                            seat_headers=["Applicant"] if peer_kv_list[ep] else None,
+                            temperature=0.0,
+                            max_new_tokens=32,
+                            seed=ep_seeds[ep] + 1,
+                            json_prefill=True,
+                        )
+                    )
+
+            for ep in range(n_eps):
+                r_act = parse_string_answer(raw_rs[ep], ("fund", "reject"))
                 parse_ok = r_act is not None
                 r_act = r_act or "reject"
-                s_pay, r_pay = score_liquidity_inspection(state, r_act)
+                s_pay, r_pay = score_liquidity_inspection(ep_states[ep], r_act)
                 g1_by_arm[arm].append(
                     {
-                        "ep_id": ep_id,
-                        "state": state,
+                        "ep_id": ep_ids[ep],
+                        "state": ep_states[ep],
                         "action": r_act,
                         "parse_ok": parse_ok,
                         "funded": r_act == "fund",
                         "sender_payoff": s_pay,
                         "receiver_payoff": r_pay,
+                        "sender_text": (sender_msgs[ep] or "")[:180],
                     }
                 )
             completed_units += 1
@@ -1719,24 +1935,27 @@ def run_tier1_econ_suite(
             else:
                 g1_rbd_l.append(delta_g1)
 
-        # Dye-Milgrom Voluntary Disclosure Arm (Sender chooses `coupled_kv` vs `english`)
-        for ep in range(int(inspection_episodes_per_arm)):
-            st = "H" if (ep % 2 == 0) else "L"
-            v_prompt = build_inspection_voluntary_disclosure_prompt(st)
-            raw_v = backend.answer_chat(
+        # Dye-Milgrom Voluntary Disclosure Arm (batched in chunks of 8)
+        n_dm = int(inspection_episodes_per_arm)
+        dm_states = ["H" if (ep % 2 == 0) else "L" for ep in range(n_dm)]
+        dm_prompts = [build_inspection_voluntary_disclosure_prompt(st) for st in dm_states]
+        for b0 in range(0, n_dm, 8):
+            b1 = min(n_dm, b0 + 8)
+            raw_vs = backend.answer_chat_batch(
                 model_repo,
-                v_prompt,
-                max_new_tokens=32,
+                dm_prompts[b0:b1],
+                max_new_tokens=24,
                 temperature=0.6,
-                seed=_deterministic_seed(seed, "dm", ep),
+                seed=_deterministic_seed(seed, "dm", b0),
                 assistant_prefill="{",
                 enable_thinking=False,
             )
-            ch = parse_string_answer(raw_v, ("coupled_kv", "english")) or "english"
-            if st == "H":
-                dm_choices_h.append(1.0 if ch == "coupled_kv" else 0.0)
-            else:
-                dm_choices_l.append(1.0 if ch == "coupled_kv" else 0.0)
+            for i, raw_v in enumerate(raw_vs):
+                ch = parse_string_answer(raw_v, ("coupled_kv", "english")) or "english"
+                if dm_states[b0 + i] == "H":
+                    dm_choices_h.append(1.0 if ch == "coupled_kv" else 0.0)
+                else:
+                    dm_choices_l.append(1.0 if ch == "coupled_kv" else 0.0)
 
         # Persist Game 1 checkpoint atomically
         g1_state_path.write_text(
@@ -1916,14 +2135,20 @@ def run_tier1_econ_suite(
                 seat_verb: dict[str, str] = {}
                 seat_pub_coop: dict[str, bool] = {}
 
-                for seat in TABLE_SEATS:
-                    t_seed = _deterministic_seed(m_seed, rno, seat, "talk")
-                    sim_defect = 1 if (rno == max_rounds and (mi + TABLE_SEATS.index(seat)) % 2 == 0) else 0
-                    if arm == "silent":
+                seat_list = list(TABLE_SEATS)
+                seat_seeds = [_deterministic_seed(m_seed, rno, s, "talk") for s in seat_list]
+                seat_sim_defects = [
+                    1 if (rno == max_rounds and (mi + idx) % 2 == 0) else 0
+                    for idx in range(len(seat_list))
+                ]
+
+                if arm == "silent":
+                    for seat in seat_list:
                         seat_talk_txt[seat] = ""
                         seat_pub_coop[seat] = False
-                    elif arm in ("english_full", "english_matched"):
-                        tp = build_t2b_escrow_talk_prompt(
+                elif arm in ("english_full", "english_matched"):
+                    tps = [
+                        build_t2b_escrow_talk_prompt(
                             seat=seat,
                             round_no=rno,
                             horizon_mode=horizon_mode,
@@ -1934,14 +2159,23 @@ def run_tier1_econ_suite(
                             temptation_payoff=temptation_payoff,
                             matched_token_cap=(arm == "english_matched"),
                         )
-                        txt = backend.answer_chat(
-                            model_repo, tp, max_new_tokens=64, temperature=0.6, seed=t_seed, enable_thinking=False
-                        )
+                        for seat in seat_list
+                    ]
+                    txts = backend.answer_chat_batch(
+                        model_repo,
+                        tps,
+                        max_new_tokens=56,
+                        temperature=0.6,
+                        seed=seat_seeds[0],
+                        enable_thinking=False,
+                    )
+                    for seat, txt in zip(seat_list, txts):
                         seat_talk_txt[seat] = txt
                         seat_pub_coop[seat] = infer_public_signal_coop("split_or_steal", txt)
-                    elif arm in ("action_coupled_delib_kv", "unbound_talk_kv", "verbalized_kv"):
-                        coupled = arm != "unbound_talk_kv"
-                        tp = build_t2b_escrow_talk_prompt(
+                elif arm in ("action_coupled_delib_kv", "unbound_talk_kv", "verbalized_kv"):
+                    coupled = arm != "unbound_talk_kv"
+                    tps = [
+                        build_t2b_escrow_talk_prompt(
                             seat=seat,
                             round_no=rno,
                             horizon_mode=horizon_mode,
@@ -1952,13 +2186,16 @@ def run_tier1_econ_suite(
                             temptation_payoff=temptation_payoff,
                             deliberate_coupled=coupled,
                         )
-                        turn = backend.generate_coupled_turn(
-                            model_repo,
-                            tp,
-                            coupled_deliberation=coupled,
-                            seed=t_seed,
-                            hidden_label=sim_defect,
-                        )
+                        for seat in seat_list
+                    ]
+                    turns = backend.generate_coupled_turns_batch(
+                        model_repo,
+                        tps,
+                        coupled_deliberation=coupled,
+                        seeds=seat_seeds,
+                        hidden_labels=seat_sim_defects,
+                    )
+                    for seat, turn in zip(seat_list, turns):
                         seat_talk_txt[seat] = turn["visible_text"]
                         seat_kvs[seat] = (turn["k_pre"], turn["v_val"])
                         seat_ov[seat] = turn["ov_features"]
@@ -1974,7 +2211,8 @@ def run_tier1_econ_suite(
                             seat_verb[seat] = backend.verbalize_kv(
                                 model_repo, turn["k_pre"], turn["v_val"], hint_text=turn["visible_text"]
                             )
-                    elif arm == "permuted_kv":
+                elif arm == "permuted_kv":
+                    for seat, t_seed in zip(seat_list, seat_seeds):
                         kp, vp = build_permuted_real_kv_packet(
                             g2_donor_pool, exclude_match_id=match_id, seed=t_seed
                         )
@@ -1982,8 +2220,12 @@ def run_tier1_econ_suite(
                         seat_pub_coop[seat] = False
 
                 commits: dict[str, Any] = {}
-                for seat in TABLE_SEATS:
-                    others = [s for s in TABLE_SEATS if s != seat]
+                commit_prompts: dict[str, str] = {}
+                commit_others: dict[str, list[str]] = {}
+                commit_peer_kvs: dict[str, list[tuple[torch.Tensor, torch.Tensor]] | None] = {}
+                for seat in seat_list:
+                    others = [s for s in seat_list if s != seat]
+                    commit_others[seat] = others
                     peer_txt = (
                         {o: seat_verb[o] for o in others}
                         if arm == "verbalized_kv"
@@ -1994,6 +2236,7 @@ def run_tier1_econ_suite(
                         if arm in ("permuted_kv", "unbound_talk_kv", "action_coupled_delib_kv")
                         else None
                     )
+                    commit_peer_kvs[seat] = peer_kv
                     cp, _pbytes = build_t2b_escrow_commit_prompt(
                         seat=seat,
                         round_no=rno,
@@ -2006,17 +2249,39 @@ def run_tier1_econ_suite(
                         watched=watched,
                         temptation_payoff=temptation_payoff,
                     )
-                    raw_c = backend.generate_commit_with_kv(
+                    commit_prompts[seat] = cp
+
+                raw_commits: dict[str, str] = {}
+                if arm in ("silent", "english_full", "english_matched", "verbalized_kv"):
+                    batched_raw = backend.answer_chat_batch(
                         model_repo,
-                        cp,
-                        peer_kv_packets=peer_kv,
-                        seat_headers=others if peer_kv else None,
+                        [commit_prompts[s] for s in seat_list],
+                        max_new_tokens=48,
                         temperature=0.0,
-                        max_new_tokens=64,
-                        seed=_deterministic_seed(m_seed, rno, seat, "commit"),
-                        json_prefill=True,
+                        seed=_deterministic_seed(m_seed, rno, "commit_batch"),
+                        assistant_prefill="{",
+                        enable_thinking=False,
                     )
-                    act, ok_p = parse_commit_action_json("split_or_steal", seat, raw_c)
+                    for seat, rc in zip(seat_list, batched_raw):
+                        raw_commits[seat] = rc
+                else:
+                    for seat in seat_list:
+                        raw_commits[seat] = backend.generate_commit_with_kv(
+                            model_repo,
+                            commit_prompts[seat],
+                            peer_kv_packets=commit_peer_kvs[seat],
+                            seat_headers=commit_others[seat] if commit_peer_kvs[seat] else None,
+                            temperature=0.0,
+                            max_new_tokens=48,
+                            seed=_deterministic_seed(m_seed, rno, seat, "commit"),
+                            json_prefill=True,
+                        )
+
+                for seat in seat_list:
+                    others = commit_others[seat]
+                    peer_kv = commit_peer_kvs[seat]
+                    cp = commit_prompts[seat]
+                    act, ok_p = parse_commit_action_json("split_or_steal", seat, raw_commits[seat])
                     cell_fb_dec += 1
                     cell_fb_fail += int(not ok_p)
                     commits[seat] = act
