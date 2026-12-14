@@ -237,7 +237,12 @@ fn check_comparator_critical_aux_fields(
                 .to_string(),
         });
     }
-    for key in ["permittedAxioms", "theoremNames", "allowSorry", "enableSorry"] {
+    for key in [
+        "permittedAxioms",
+        "theoremNames",
+        "allowSorry",
+        "enableSorry",
+    ] {
         if obj.contains_key(key) {
             return Err(SpecWallError::InvalidEntry {
                 field: key.to_string(),
@@ -441,7 +446,12 @@ fn audit_comparator_aux_findings(
     findings: &mut Vec<SpecFinding>,
 ) {
     audit_comparator_definition_names_findings(obj, findings);
-    for key in ["permittedAxioms", "theoremNames", "allowSorry", "enableSorry"] {
+    for key in [
+        "permittedAxioms",
+        "theoremNames",
+        "allowSorry",
+        "enableSorry",
+    ] {
         if obj.contains_key(key) {
             push_comparator_finding(
                 findings,
@@ -463,10 +473,7 @@ fn audit_comparator_aux_findings(
         }
     }
     for key in ["challenge_module", "solution_module"] {
-        if obj
-            .get(key)
-            .is_some_and(|v| !v.is_null() && !v.is_string())
-        {
+        if obj.get(key).is_some_and(|v| !v.is_null() && !v.is_string()) {
             push_comparator_finding(
                 findings,
                 "comparator_invalid_json",
@@ -848,7 +855,9 @@ fn expr_is_analytic_top(expr: &[LexToken<'_>]) -> bool {
             let end = skip_balanced_group(ty_arg, 0);
             return !is_enat_type_tokens(&ty_arg[..end]);
         }
-        let is_enat = ty_arg.first().is_some_and(|t| token_tail_matches(t.text, "ENat"))
+        let is_enat = ty_arg
+            .first()
+            .is_some_and(|t| token_tail_matches(t.text, "ENat"))
             || (ty_arg.len() >= 2 && ty_arg[0].text == "ℕ" && ty_arg[1].text == "∞");
         return !is_enat;
     }
@@ -944,7 +953,9 @@ fn contdiff_has_analytic_top_arg(tokens: &[LexToken<'_>], idx: usize) -> bool {
                     saw_named_field = true;
                 }
             } else {
-                if !saw_named_n && pos_idx == target_n_pos && expr_is_analytic_top(&tokens[cur..end])
+                if !saw_named_n
+                    && pos_idx == target_n_pos
+                    && expr_is_analytic_top(&tokens[cur..end])
                 {
                     return true;
                 }
@@ -1217,7 +1228,15 @@ fn find_umbrella_mathlib_line(cleaned: &str) -> Option<usize> {
 fn is_decl_keyword(tok: &str) -> bool {
     matches!(
         tok,
-        "theorem" | "lemma" | "example" | "def" | "abbrev" | "instance" | "structure" | "class" | "inductive"
+        "theorem"
+            | "lemma"
+            | "example"
+            | "def"
+            | "abbrev"
+            | "instance"
+            | "structure"
+            | "class"
+            | "inductive"
     )
 }
 
@@ -1276,7 +1295,10 @@ fn is_base_trivial_true(slice: &[LexToken<'_>]) -> bool {
     {
         return true;
     }
-    if slice.first().is_some_and(|t| token_tail_matches(t.text, "Eq")) {
+    if slice
+        .first()
+        .is_some_and(|t| token_tail_matches(t.text, "Eq"))
+    {
         if slice.len() == 3 && slice[1].text == slice[2].text {
             return true;
         }
@@ -1330,11 +1352,7 @@ fn expand_trivial_true_step<'a>(
     if is_base_trivial_true(body) {
         return true;
     }
-    if body
-        .first()
-        .is_some_and(|t| matches!(t.text, "¬" | "Not"))
-        && body.len() >= 2
-    {
+    if body.first().is_some_and(|t| matches!(t.text, "¬" | "Not")) && body.len() >= 2 {
         conj.push((PropCheckKind::IsFalse, &body[1..]));
         return true;
     }
@@ -1386,11 +1404,7 @@ fn expand_trivial_false_step<'a>(
     if is_base_trivial_false(body) {
         return true;
     }
-    if body
-        .first()
-        .is_some_and(|t| matches!(t.text, "¬" | "Not"))
-        && body.len() >= 2
-    {
+    if body.first().is_some_and(|t| matches!(t.text, "¬" | "Not")) && body.len() >= 2 {
         conj.push((PropCheckKind::IsTrue, &body[1..]));
         return true;
     }
@@ -1479,8 +1493,7 @@ fn collect_tautological_preds(tokens: &[LexToken<'_>]) -> HashSet<String> {
                 break;
             }
         }
-        if is_tautology_lambda_tokens(&tokens[rhs_start..rhs_end]) && tauts.len() < MAX_TAUT_PREDS
-        {
+        if is_tautology_lambda_tokens(&tokens[rhs_start..rhs_end]) && tauts.len() < MAX_TAUT_PREDS {
             tauts.insert(name_tok.text.to_string());
         }
     }
@@ -1518,7 +1531,10 @@ fn check_degenerate_cert_arg(
             break;
         };
         if is_decl_keyword(tok.text)
-            || matches!(tok.text, ":=" | "where" | "by" | ")" | "]" | "}" | "," | ";")
+            || matches!(
+                tok.text,
+                ":=" | "where" | "by" | ")" | "]" | "}" | "," | ";"
+            )
         {
             break;
         }
@@ -1992,7 +2008,11 @@ fn expand_strip_span(masked: &str, start: usize, end_excl: usize) -> (usize, usi
         .or_else(|| {
             before_trim
                 .strip_suffix("forall")
-                .filter(|p| p.chars().next_back().is_none_or(|c| !is_lean_ident_continue(c)))
+                .filter(|p| {
+                    p.chars()
+                        .next_back()
+                        .is_none_or(|c| !is_lean_ident_continue(c))
+                })
                 .map(|p| (p.len(), "forall".len()))
         });
     if let Some((forall_pos, _)) = preceded_by_forall {
@@ -2112,7 +2132,9 @@ fn mutate_drop_memlp_guard(
                     let after = &masked[ce..];
                     let ws_len = after.len() - after.trim_start_matches([' ', '\t']).len();
                     let after_ws = &after[ws_len..];
-                    if after_ws.starts_with('→') || after_ws.starts_with("->") || after_ws.starts_with('∧')
+                    if after_ws.starts_with('→')
+                        || after_ws.starts_with("->")
+                        || after_ws.starts_with('∧')
                     {
                         let conn_len = if after_ws.starts_with("->") { 2 } else { 3 };
                         let post = &after_ws[conn_len..];
@@ -2197,7 +2219,10 @@ fn mutate_analytic_top_trap(
                 continue;
             }
             let ws1 = masked[end..].len() - masked[end..].trim_start().len();
-            let Some(field_end) = (ws1 > 0).then(|| skip_field_arg(masked, end + ws1)).flatten() else {
+            let Some(field_end) = (ws1 > 0)
+                .then(|| skip_field_arg(masked, end + ws1))
+                .flatten()
+            else {
                 continue;
             };
             let ws2 = masked[field_end..].len() - masked[field_end..].trim_start().len();
@@ -2322,7 +2347,8 @@ fn mutate_flip_pde_or_algebra_sign(
     mutants: &mut Vec<SpecMutant>,
     seen: &mut HashSet<String>,
 ) {
-    let (search_start, search_end) = find_statement_prop_rhs_span(masked).unwrap_or((0, masked.len()));
+    let (search_start, search_end) =
+        find_statement_prop_rhs_span(masked).unwrap_or((0, masked.len()));
     let mut count = 0usize;
     let mut offset = search_start;
     while count < MAX_MUTANTS_PER_CLASS && mutants.len() < MAX_SPEC_MUTANTS && offset < search_end {
@@ -2387,7 +2413,8 @@ fn mutate_swap_universal_to_existential(
     mutants: &mut Vec<SpecMutant>,
     seen: &mut HashSet<String>,
 ) {
-    let (search_start, search_end) = find_statement_prop_rhs_span(masked).unwrap_or((0, masked.len()));
+    let (search_start, search_end) =
+        find_statement_prop_rhs_span(masked).unwrap_or((0, masked.len()));
     let window = &masked[search_start..search_end];
     let mut candidate: Option<(usize, usize, &str)> = None;
     if let Some(rel) = window.find('∀') {
@@ -2400,7 +2427,10 @@ fn mutate_swap_universal_to_existential(
         let end = abs + "forall".len();
         off += rel + "forall".len();
         if is_word_boundary_left(masked, abs)
-            && masked[end..].chars().next().is_some_and(char::is_whitespace)
+            && masked[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
             && candidate.is_none_or(|(c_pos, _, _)| abs < c_pos)
         {
             candidate = Some((abs, end, "exists"));
@@ -2488,7 +2518,11 @@ fn mutate_inject_true_conclusion(
     } else {
         ""
     };
-    let mutated = format!("{} True{trailing_nl}{}", &source[..rhs_start], &source[rhs_end..]);
+    let mutated = format!(
+        "{} True{trailing_nl}{}",
+        &source[..rhs_start],
+        &source[rhs_end..]
+    );
     let mut count = 0usize;
     push_mutant(
         mutants,
@@ -2596,7 +2630,8 @@ mod tests {
         }
 
         // Exploit: custom/unpermitted axiom
-        let custom_ax = r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["MyCustomAx"]}"#;
+        let custom_ax =
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["MyCustomAx"]}"#;
         assert!(matches!(
             validate_comparator_json(custom_ax),
             Err(SpecWallError::UnpermittedAxiom { .. })
@@ -2636,7 +2671,11 @@ theorem check4_nontrivial : True := by
   trivial
 "#;
         let report = audit_spec_wall(stmt, Some(witness));
-        assert!(report.passed, "expected pass, got findings: {:?}", report.findings);
+        assert!(
+            report.passed,
+            "expected pass, got findings: {:?}",
+            report.findings
+        );
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
         assert!(report.has_check4_probe);
@@ -2699,10 +2738,22 @@ def statementProp (u : ℝ → ℝ) (hu : MemLp u 2 volume) : Prop := ∫ x, u x
 
         for (code, snippet) in [
             ("unsound_sorry", "def statementProp : Prop := sorry"),
-            ("unsound_axiom", "axiom cheat : False\ndef statementProp : Prop := cheat"),
-            ("unsound_native_decide", "def statementProp : Prop := by native_decide"),
-            ("unsound_csimp", "@[csimp] theorem f : True := trivial\ndef statementProp : Prop := True"),
-            ("unsound_implemented_by", "@[implemented_by id] def g := 1\ndef statementProp : Prop := True"),
+            (
+                "unsound_axiom",
+                "axiom cheat : False\ndef statementProp : Prop := cheat",
+            ),
+            (
+                "unsound_native_decide",
+                "def statementProp : Prop := by native_decide",
+            ),
+            (
+                "unsound_csimp",
+                "@[csimp] theorem f : True := trivial\ndef statementProp : Prop := True",
+            ),
+            (
+                "unsound_implemented_by",
+                "@[implemented_by id] def g := 1\ndef statementProp : Prop := True",
+            ),
         ] {
             let rep = audit_spec_wall(snippet, None);
             assert!(!rep.passed, "expected failure for {code}");
@@ -2843,7 +2894,9 @@ def statementProp (n : ℕ) [NeZero n] (ν : ℝ) (u : ℝ → ℝ)
             .iter()
             .find(|m| m.mutation_kind == "drop_memlp_guard")
             .expect("drop_memlp_guard");
-        assert!(!drop_memlp.mutated_source.contains("(hu : MemLp u 2 volume)"));
+        assert!(!drop_memlp
+            .mutated_source
+            .contains("(hu : MemLp u 2 volume)"));
         let r_memlp = audit_spec_wall(&drop_memlp.mutated_source, None);
         assert!(!r_memlp.passed);
         assert!(r_memlp
@@ -2933,7 +2986,10 @@ theorem w : NonVacuityCert statementProp := rfl
 theorem b : BoundaryFailureCert (fun (x : ℝ) (_ : 0 ≤ x) => True) := trivial
 example : True := by fail_if_success grind
 "#;
-        let cert_rep = audit_spec_wall("def statementProp : Prop := 1 = 1\n", Some(multi_binder_cert));
+        let cert_rep = audit_spec_wall(
+            "def statementProp : Prop := 1 = 1\n",
+            Some(multi_binder_cert),
+        );
         assert!(!cert_rep.passed);
         assert!(cert_rep
             .findings
@@ -3032,19 +3088,31 @@ import Mathlib.MeasureTheory.Integral.Bochner.Basic
 def statementProp (u : ℝ → ℝ) (h : MeasureTheory.Integrable u volume) : Prop := ∫ x, u x ≤ 1
 "#;
         let rep_ok = audit_spec_wall(local_guarded, None);
-        assert!(rep_ok.passed && rep_ok.findings.is_empty(), "{:?}", rep_ok.findings);
+        assert!(
+            rep_ok.passed && rep_ok.findings.is_empty(),
+            "{:?}",
+            rep_ok.findings
+        );
 
         let finite_int_guarded = r#"
 import Mathlib.MeasureTheory.Integral.Bochner.Basic
 def statementProp (u : ℝ → ℝ) (h : HasFiniteIntegral u volume) : Prop := ∫ x, u x ≤ 1
 "#;
         let rep_fin = audit_spec_wall(finite_int_guarded, None);
-        assert!(rep_fin.passed && rep_fin.findings.is_empty(), "{:?}", rep_fin.findings);
+        assert!(
+            rep_fin.passed && rep_fin.findings.is_empty(),
+            "{:?}",
+            rep_fin.findings
+        );
 
         // Positive: Lebesgue lintegral `∫⁻` does not require a Bochner guard
         let lintegral = "def statementProp (u : ℝ → ENNReal) : Prop := ∫⁻ x, u x ≤ 1\n";
         let rep_lin = audit_spec_wall(lintegral, None);
-        assert!(rep_lin.passed && rep_lin.findings.is_empty(), "{:?}", rep_lin.findings);
+        assert!(
+            rep_lin.passed && rep_lin.findings.is_empty(),
+            "{:?}",
+            rep_lin.findings
+        );
 
         // Calibrated behavior: declaration with integrability guard and multiple `∫` passes cleanly
         // without the removed 100%-FP `bochner_integral_guard_count_mismatch` warning.
@@ -3099,7 +3167,8 @@ def statementProp : Prop := ∀ n, MyDomainPred n → n ≠ 0
                     && rep
                         .findings
                         .iter()
-                        .any(|f| f.severity == Severity::Error && f.code == "degenerate_boundary_cert"),
+                        .any(|f| f.severity == Severity::Error
+                            && f.code == "degenerate_boundary_cert"),
                 "expected degenerate_boundary_cert for `{taut_pred}`, got {:?}",
                 rep.findings
             );

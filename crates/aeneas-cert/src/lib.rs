@@ -105,7 +105,11 @@ fn pack_i128(val: i128, exp: i32, round_up: bool) -> Option<Dyadic> {
         let drop = MIN_EXP.checked_sub(e)?;
         if drop > 127 {
             v = if v > 0 {
-                if round_up { 1 } else { 0 }
+                if round_up {
+                    1
+                } else {
+                    0
+                }
             } else if round_up {
                 0
             } else {
@@ -713,8 +717,14 @@ mod tests {
         let neg_div_lo = dyadic_div_lo(d(5, 0), d(-3, 0)).unwrap();
         let neg_div_hi = dyadic_div_hi(d(5, 0), d(-3, 0)).unwrap();
         assert_eq!(dyadic_cmp(neg_div_lo, neg_div_hi), Some(-1));
-        assert_eq!(dyadic_cmp(dyadic_mul_lo(neg_div_lo, d(3, 0)).unwrap(), d(-5, 0)), Some(-1));
-        assert_eq!(dyadic_cmp(d(-5, 0), dyadic_mul_hi(neg_div_hi, d(3, 0)).unwrap()), Some(-1));
+        assert_eq!(
+            dyadic_cmp(dyadic_mul_lo(neg_div_lo, d(3, 0)).unwrap(), d(-5, 0)),
+            Some(-1)
+        );
+        assert_eq!(
+            dyadic_cmp(d(-5, 0), dyadic_mul_hi(neg_div_hi, d(3, 0)).unwrap()),
+            Some(-1)
+        );
 
         // Sub-MIN_EXP underflow rounds outward to [0, 2^-60] or [-2^-60, 0].
         let tiny_pos = d(1, -50);
@@ -734,7 +744,10 @@ mod tests {
         let small = d(1, MIN_EXP);
         assert_eq!(dyadic_cmp(dyadic_add_lo(big, small).unwrap(), big), Some(0));
         assert_eq!(dyadic_cmp(dyadic_add_hi(big, small).unwrap(), big), Some(1));
-        assert_eq!(dyadic_cmp(dyadic_sub_lo(big, small).unwrap(), big), Some(-1));
+        assert_eq!(
+            dyadic_cmp(dyadic_sub_lo(big, small).unwrap(), big),
+            Some(-1)
+        );
         assert_eq!(dyadic_cmp(dyadic_sub_hi(big, small).unwrap(), big), Some(0));
 
         // Interval inclusion monotonicity: inner subseteq outer => op(inner) subseteq op(outer).
@@ -785,7 +798,10 @@ mod tests {
         let precond_m = d(2_966_422, -20); // p'(y) = 2*y ~ 2.829
 
         assert_eq!(check_ivt_root(&coeffs, 2, a, b), Some(true));
-        assert_eq!(check_krawczyk_root(&coeffs, 2, x_box, y_pt, precond_m), Some(true));
+        assert_eq!(
+            check_krawczyk_root(&coeffs, 2, x_box, y_pt, precond_m),
+            Some(true)
+        );
 
         // Derivative enclosure on x_box must exclude 0 and bracket 2*x.
         let df = poly_deriv_eval_iv(&coeffs, 2, x_box).unwrap();
@@ -810,7 +826,10 @@ mod tests {
         let precond_m = d(11_702_900, -20); // p'(y) ~ 11.16075
 
         assert_eq!(check_ivt_root(&coeffs, 3, a, b), Some(true));
-        assert_eq!(check_krawczyk_root(&coeffs, 3, x_box, y_pt, precond_m), Some(true));
+        assert_eq!(
+            check_krawczyk_root(&coeffs, 3, x_box, y_pt, precond_m),
+            Some(true)
+        );
     }
 
     #[test]
@@ -825,11 +844,14 @@ mod tests {
         let b = d(1_158_676, -20); // ~ 1.1049995
         let x_box = iv(a, b);
         let y_pt = d(1_157_722, -20); // ~ 1.1040897
-        // p'(y) = 7 * y^6 ~ 12.68
+                                      // p'(y) = 7 * y^6 ~ 12.68
         let precond_m = d(13_296_000, -20); // ~ 12.680
 
         assert_eq!(check_ivt_root(&coeffs, 7, a, b), Some(true));
-        assert_eq!(check_krawczyk_root(&coeffs, 7, x_box, y_pt, precond_m), Some(true));
+        assert_eq!(
+            check_krawczyk_root(&coeffs, 7, x_box, y_pt, precond_m),
+            Some(true)
+        );
     }
 
     #[test]
@@ -842,7 +864,10 @@ mod tests {
         let no_root_a = d(3, -1); // 1.5
         let no_root_b = d(7, -2); // 1.75
         let no_root_box = iv(no_root_a, no_root_b);
-        assert_eq!(check_ivt_root(&coeffs, 2, no_root_a, no_root_b), Some(false));
+        assert_eq!(
+            check_ivt_root(&coeffs, 2, no_root_a, no_root_b),
+            Some(false)
+        );
         assert_eq!(
             check_krawczyk_root(&coeffs, 2, no_root_box, d(13, -3), d(3, 0)),
             Some(false)
@@ -887,7 +912,10 @@ mod tests {
         // 7. Constant polynomial has derivative 0 -> both reject.
         let mut const_coeffs = zero_coeffs();
         const_coeffs[0] = d(0, 0);
-        assert_eq!(check_ivt_root(&const_coeffs, 0, d(-1, 0), d(1, 0)), Some(false));
+        assert_eq!(
+            check_ivt_root(&const_coeffs, 0, d(-1, 0), d(1, 0)),
+            Some(false)
+        );
         assert_eq!(
             check_krawczyk_root(&const_coeffs, 0, iv(d(-1, 0), d(1, 0)), d(0, 0), d(1, 0)),
             Some(false)
@@ -1450,7 +1478,12 @@ mod tests {
             }
             let mut acc = Self::ZERO;
             let mut x_pow = Self::from_i128(1, 0);
-            for (idx, c) in coeffs.iter().enumerate().take(degree.saturating_add(1)).skip(1) {
+            for (idx, c) in coeffs
+                .iter()
+                .enumerate()
+                .take(degree.saturating_add(1))
+                .skip(1)
+            {
                 let k_exact = Self::from_i128(idx as i128, 0);
                 let term = k_exact.mul(&Self::from_dyadic(*c))?.mul(&x_pow)?;
                 acc = acc.add(&term)?;
@@ -1912,8 +1945,14 @@ mod tests {
                 }
             }
         }
-        assert!(mod_p_some > 1_900, "too few poly_eval_iv Some: {mod_p_some}");
-        assert!(mod_dp_some > 1_900, "too few poly_deriv_eval_iv Some: {mod_dp_some}");
+        assert!(
+            mod_p_some > 1_900,
+            "too few poly_eval_iv Some: {mod_p_some}"
+        );
+        assert!(
+            mod_dp_some > 1_900,
+            "too few poly_deriv_eval_iv Some: {mod_dp_some}"
+        );
 
         // 64 extreme-exponent trials x 8 degrees = 512 evaluations over full [-60, 60].
         for _ in 0..64usize {
@@ -1959,7 +1998,13 @@ mod tests {
         let tight_b = d(1_483_735, -20);
         assert_eq!(check_ivt_root(&coeffs, 2, tight_a, tight_b), Some(true));
         assert_eq!(
-            check_krawczyk_root(&coeffs, 2, iv(tight_a, tight_b), d(1_483_211, -20), d(2_966_422, -20)),
+            check_krawczyk_root(
+                &coeffs,
+                2,
+                iv(tight_a, tight_b),
+                d(1_483_211, -20),
+                d(2_966_422, -20)
+            ),
             Some(true)
         );
         // Verify exact sign change at tight endpoints and no rational root n/k for 1 <= k <= 64.
@@ -1970,7 +2015,10 @@ mod tests {
         assert_eq!(p_a.cmp_i8(&ExactDyadic::ZERO), -1);
         assert_eq!(p_b.cmp_i8(&ExactDyadic::ZERO), 1);
         for den in 1u64..=64 {
-            let two_den_sq = den.checked_mul(den).and_then(|v| v.checked_mul(2)).expect("2*d^2");
+            let two_den_sq = den
+                .checked_mul(den)
+                .and_then(|v| v.checked_mul(2))
+                .expect("2*d^2");
             for num in den..=den.saturating_mul(2) {
                 assert_ne!(num.checked_mul(num), Some(two_den_sq));
             }
@@ -1984,8 +2032,14 @@ mod tests {
         assert_eq!(div_pow2_outward(i128::MIN, 127, true), Some(-1));
         assert_eq!(div_pow2_outward(i128::MIN, 128, false), Some(-1));
         assert_eq!(div_pow2_outward(i128::MIN, 128, true), Some(0));
-        assert_eq!(div_pow2_outward(i128::MIN.saturating_add(1), 127, false), Some(-1));
-        assert_eq!(div_pow2_outward(i128::MIN.saturating_add(1), 127, true), Some(0));
+        assert_eq!(
+            div_pow2_outward(i128::MIN.saturating_add(1), 127, false),
+            Some(-1)
+        );
+        assert_eq!(
+            div_pow2_outward(i128::MIN.saturating_add(1), 127, true),
+            Some(0)
+        );
         assert_eq!(div_pow2_outward(i128::MAX, 127, false), Some(0));
         assert_eq!(div_pow2_outward(i128::MAX, 127, true), Some(1));
 
@@ -2001,8 +2055,14 @@ mod tests {
         assert_eq!(pack_i128(i128::MIN, -187, true), Some(d(-1, MIN_EXP)));
         assert_eq!(pack_i128(i128::MIN, -188, false), Some(d(-1, MIN_EXP)));
         assert_eq!(pack_i128(i128::MIN, -188, true), Some(d(0, 0)));
-        assert_eq!(pack_i128(i128::MIN.saturating_add(1), -187, false), Some(d(-1, MIN_EXP)));
-        assert_eq!(pack_i128(i128::MIN.saturating_add(1), -187, true), Some(d(0, 0)));
+        assert_eq!(
+            pack_i128(i128::MIN.saturating_add(1), -187, false),
+            Some(d(-1, MIN_EXP))
+        );
+        assert_eq!(
+            pack_i128(i128::MIN.saturating_add(1), -187, true),
+            Some(d(0, 0))
+        );
     }
 
     #[test]
@@ -2085,18 +2145,27 @@ mod tests {
         assert!(poly_eval_iv(&coeffs, 2, box_12).is_some());
         assert!(poly_deriv_eval_iv(&coeffs, 2, box_12).is_some());
         assert_eq!(check_ivt_root(&coeffs, 2, d(1, 0), d(2, 0)), Some(true));
-        assert_eq!(check_krawczyk_root(&coeffs, 2, box_12, d(3, -1), d(3, 0)), Some(true));
+        assert_eq!(
+            check_krawczyk_root(&coeffs, 2, box_12, d(3, -1), d(3, 0)),
+            Some(true)
+        );
         assert_eq!(poly_eval_iv(&coeffs, 3, box_12), None);
         assert_eq!(poly_deriv_eval_iv(&coeffs, 3, box_12), None);
         assert_eq!(check_ivt_root(&coeffs, 3, d(1, 0), d(2, 0)), None);
-        assert_eq!(check_krawczyk_root(&coeffs, 3, box_12, d(3, -1), d(3, 0)), None);
+        assert_eq!(
+            check_krawczyk_root(&coeffs, 3, box_12, d(3, -1), d(3, 0)),
+            None
+        );
 
         let mut bad_c0 = coeffs;
         bad_c0[0] = d(-2, MAX_EXP + 1);
         assert_eq!(poly_eval_iv(&bad_c0, 2, box_12), None);
         assert_eq!(poly_deriv_eval_iv(&bad_c0, 2, box_12), None);
         assert_eq!(check_ivt_root(&bad_c0, 2, d(1, 0), d(2, 0)), None);
-        assert_eq!(check_krawczyk_root(&bad_c0, 2, box_12, d(3, -1), d(3, 0)), None);
+        assert_eq!(
+            check_krawczyk_root(&bad_c0, 2, box_12, d(3, -1), d(3, 0)),
+            None
+        );
 
         // Non-normalized zero d(0, 60) vs d(0, -60): equal in value, fail-closed as divisor,
         // and invalid-exponent zero still fails closed with None.
@@ -2120,8 +2189,14 @@ mod tests {
         assert_eq!(iv_contains_zero(iv(z_hi, z_lo)), Some(true));
         assert_eq!(iv_div(box_12, iv(z_hi, d(1, 0))), None);
         assert_eq!(iv_div(box_12, iv(d(-1, 0), z_lo)), None);
-        assert_eq!(check_krawczyk_root(&coeffs, 2, box_12, d(3, -1), z_hi), None);
-        assert_eq!(check_krawczyk_root(&coeffs, 2, box_12, d(3, -1), z_lo), None);
+        assert_eq!(
+            check_krawczyk_root(&coeffs, 2, box_12, d(3, -1), z_hi),
+            None
+        );
+        assert_eq!(
+            check_krawczyk_root(&coeffs, 2, box_12, d(3, -1), z_lo),
+            None
+        );
 
         let bad_z = d(0, MAX_EXP + 1);
         assert_eq!(dyadic_cmp(bad_z, z_0), None);
@@ -2129,5 +2204,3 @@ mod tests {
         assert_eq!(dyadic_neg(bad_z), None);
     }
 }
-
-

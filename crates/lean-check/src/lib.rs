@@ -65,8 +65,7 @@ pub use precheck::{
 pub use spec_wall::{
     audit_spec_wall, generate_spec_mutations, validate_comparator_json, ComparatorAudit, Severity,
     SpecFinding, SpecMutant, SpecWallError, SpecWallReport, MAX_COMPARATOR_ENTRIES,
-    MAX_COMPARATOR_JSON_BYTES, MAX_SPEC_MUTANTS, MAX_SPEC_SOURCE_BYTES,
-    STANDARD_PERMITTED_AXIOMS,
+    MAX_COMPARATOR_JSON_BYTES, MAX_SPEC_MUTANTS, MAX_SPEC_SOURCE_BYTES, STANDARD_PERMITTED_AXIOMS,
 };
 pub use types::{
     check_proof_limits, compute_proof_metrics, parse_proof_limits, statement_allows_disproof,

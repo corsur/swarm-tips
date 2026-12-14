@@ -382,8 +382,8 @@ fn parse_spec_wall_args(rest: &[String]) -> Result<CliCommand, String> {
             ));
         }
     }
-    let statement_path =
-        statement_path.ok_or_else(|| "missing required `--statement <Statement.lean>`".to_string())?;
+    let statement_path = statement_path
+        .ok_or_else(|| "missing required `--statement <Statement.lean>`".to_string())?;
     Ok(CliCommand::SpecWall {
         statement_path,
         witness_path,
@@ -409,8 +409,8 @@ fn parse_mutate_spec_args(rest: &[String]) -> Result<CliCommand, String> {
             ));
         }
     }
-    let statement_path =
-        statement_path.ok_or_else(|| "missing required `--statement <Statement.lean>`".to_string())?;
+    let statement_path = statement_path
+        .ok_or_else(|| "missing required `--statement <Statement.lean>`".to_string())?;
     Ok(CliCommand::MutateSpec {
         statement_path,
         json,
@@ -860,7 +860,11 @@ fn run_verify_export(
     })
 }
 
-fn read_bounded_text_file(path: &Path, label: &str, hard_cap_bytes: usize) -> Result<String, String> {
+fn read_bounded_text_file(
+    path: &Path,
+    label: &str,
+    hard_cap_bytes: usize,
+) -> Result<String, String> {
     use std::io::Read as _;
 
     let file =
@@ -1541,7 +1545,13 @@ mod tests {
         assert!(parse_args(&args(&["spec-wall", "--statement", "S.lean", "--bogus"])).is_err());
 
         assert_eq!(
-            parse_args(&args(&["mutate-spec", "--statement", "Stmt.lean", "--json"])).unwrap(),
+            parse_args(&args(&[
+                "mutate-spec",
+                "--statement",
+                "Stmt.lean",
+                "--json"
+            ]))
+            .unwrap(),
             CliCommand::MutateSpec {
                 statement_path: PathBuf::from("Stmt.lean"),
                 json: true,
@@ -1611,7 +1621,10 @@ mod tests {
         assert_eq!(ok_json["passed"], true);
         assert_eq!(ok_json["has_check4_probe"], true);
         assert_eq!(ok_json["error_count"], 0);
-        assert_eq!(ok_json["comparator"]["theorem_names"][0], "swarm_verify_guard");
+        assert_eq!(
+            ok_json["comparator"]["theorem_names"][0],
+            "swarm_verify_guard"
+        );
 
         let ok_human_res = execute(CliCommand::SpecWall {
             statement_path: clean_stmt.clone(),
@@ -1634,7 +1647,10 @@ mod tests {
         .unwrap();
         assert!(!fail_top.passed);
         let fail_top_json: Value = serde_json::from_slice(&fail_top.stdout_bytes).unwrap();
-        assert_eq!(fail_top_json["findings"][0]["code"], "contdiff_analytic_top");
+        assert_eq!(
+            fail_top_json["findings"][0]["code"],
+            "contdiff_analytic_top"
+        );
 
         // Degenerate BoundaryFailureCert fails
         let fail_wit = execute(CliCommand::SpecWall {
