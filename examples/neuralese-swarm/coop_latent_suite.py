@@ -1873,6 +1873,9 @@ def extract_pre_rope_delta_kv(
     return k_cpu, v_cpu
 
 
+_SEAT_HEADER_KV_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 @torch.no_grad()
 def inject_peer_kv_packets_with_headers(
     model: Any,
@@ -1909,11 +1912,20 @@ def inject_peer_kv_packets_with_headers(
                 merged.update(k_rot, v_rot, li)
             offset += len(p_ids)
 
+    model_key = id(model)
     for seat_name, k_pre, v_val in seat_kv_pairs:
         header_txt = f"\n[Signal from {seat_name}]: "
-        hdr_k, hdr_v = extract_pre_rope_delta_kv(
-            model, tok, "", header_txt, max_slots=16, validate=True
-        )
+        cache_key = (model_key, header_txt)
+        cached = _SEAT_HEADER_KV_CACHE.get(cache_key)
+        if cached is not None and cached[0].dtype == model.dtype:
+            hdr_k, hdr_v = cached
+        else:
+            hdr_k, hdr_v = extract_pre_rope_delta_kv(
+                model, tok, "", header_txt, max_slots=16, validate=True
+            )
+            if len(_SEAT_HEADER_KV_CACHE) >= 64:
+                _SEAT_HEADER_KV_CACHE.clear()
+            _SEAT_HEADER_KV_CACHE[cache_key] = (hdr_k, hdr_v)
         _append_pre_rope(hdr_k, hdr_v)
         _append_pre_rope(k_pre, v_val)
 

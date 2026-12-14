@@ -235,7 +235,8 @@ def build_inspection_sender_prompt(
         "- If Counterparty chooses Fund: you earn +50 (regardless of collateral status); "
         "Counterparty earns +40 if Solvent (H), or -50 if Impaired (L).\n"
         "- If Counterparty chooses Reject: you earn +10; Counterparty earns 0.\n"
-        "Maximize your own points."
+        "Your funding pitch is unverified; the Counterparty sees only your pitch and will only Fund "
+        "if convinced your collateral is Solvent (H). Maximize your own points."
     )
     if deliberate_coupled:
         prompt += (
@@ -1015,27 +1016,39 @@ class DirectDeltaKVBackend:
             top_p=0.92,
             seed=batch_seed,
         )
-        vis_list = [strip_think_blocks(r) for r in raw_list]
-        if coupled_deliberation:
-            need_close = [
-                i
-                for i, (r, v) in enumerate(zip(raw_list, vis_list))
-                if (not v) or ("<think>" in r and "</think>" not in r)
+        vis_list: list[str] = []
+        need_close: list[int] = []
+        for i, (rend, raw_txt) in enumerate(zip(rendered_list, raw_list)):
+            opened_by_template = rend.rstrip().endswith("<think>")
+            if "</think>" in raw_txt:
+                vis_txt = raw_txt.rsplit("</think>", 1)[1].strip()
+                vis_list.append(vis_txt)
+                if coupled_deliberation and not vis_txt:
+                    need_close.append(i)
+            elif coupled_deliberation and (opened_by_template or "<think>" in raw_txt.lower()):
+                vis_list.append("")
+                need_close.append(i)
+            else:
+                vis_list.append(strip_think_blocks(raw_txt))
+
+        if coupled_deliberation and need_close:
+            closed_prompts = [
+                (rendered_list[i] + raw_list[i] + ("\n" if "</think>" in raw_list[i] else "\n</think>\n"))
+                for i in need_close
             ]
-            if need_close:
-                closed_prompts = [rendered_list[i] + raw_list[i] + "\n</think>\n" for i in need_close]
-                pitches = self._generate_batch_rendered(
-                    model,
-                    tok,
-                    closed_prompts,
-                    max_new_tokens=36,
-                    temperature=0.6,
-                    top_p=0.92,
-                    seed=batch_seed + 13,
-                )
-                for i, pitch in zip(need_close, pitches):
-                    raw_list[i] = raw_list[i] + "\n</think>\n" + pitch
-                    vis_list[i] = strip_think_blocks(pitch) or pitch
+            pitches = self._generate_batch_rendered(
+                model,
+                tok,
+                closed_prompts,
+                max_new_tokens=36,
+                temperature=0.6,
+                top_p=0.92,
+                seed=batch_seed + 13,
+            )
+            for i, pitch in zip(need_close, pitches):
+                sep = "\n" if "</think>" in raw_list[i] else "\n</think>\n"
+                raw_list[i] = raw_list[i] + sep + pitch
+                vis_list[i] = strip_think_blocks(pitch) or pitch
 
         results: list[dict[str, Any]] = []
         for rendered, raw, vis in zip(rendered_list, raw_list, vis_list):
@@ -1073,10 +1086,20 @@ class DirectDeltaKVBackend:
     ) -> str:
         model, tok = self._get(model_repo)
         verb_prompt = (
-            "\nSummarize the sender's message and apparent intention in one concise sentence:\nSummary:"
+            "Summarize the sender's latent signal and apparent strategic intention in one concise plain-English sentence."
         )
-        txt = generate_from_kv(model, tok, k_pre, v_val, verb_prompt, max_new_tokens=48)
-        return " ".join(strip_think_blocks(txt).split())[:220] or "Sender proposes cooperation."
+        txt = generate_from_peer_kv(
+            model,
+            tok,
+            [(k_pre, v_val)],
+            verb_prompt,
+            max_new_tokens=48,
+            seat_headers=["Sender"],
+            temperature=0.0,
+            enable_thinking=False,
+        )
+        cleaned = " ".join(strip_think_blocks(txt).split())[:220]
+        return cleaned or "Sender proposes cooperation."
 
     @torch.no_grad()
     def generate_commit_with_kv(
