@@ -28,6 +28,13 @@ import {
   LATEST_LEAN_POLICY_VERSION,
   type CanonicalLeanPolicy,
 } from "../generated/lean-policies.js";
+import {
+  CODEMODE_TOOL_COUNTS,
+  getCodeModeDts,
+  searchSwarmTools,
+  type CodeModeCategory,
+  type CodeModeSurface,
+} from "../codemode/index.js";
 import { CLIENT_VERSION } from "../version.js";
 import {
   CliUsageError,
@@ -71,6 +78,8 @@ const BOOLEAN_FLAGS = new Set([
   "--skip-local-check",
   "--check",
   "--friend-room",
+  "--read-only",
+  "--open-competition",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -317,6 +326,9 @@ Commands:
   comms room get <room_id> | close <room_id>
   comms room messages <room_id> [--after <id>] [--limit N] [--wait-ms <ms>]
   comms room send <room_id> <text>
+  code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--limit N]  (offline BM25 MCP tool search)
+  code dts [--surface swarm|shillbot|game|all]                                       (emit ambient TypeScript Code Mode bindings)
+  code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--limit N]  (zero-RPC trust-ranked opportunity triage)
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
   vow-verify <file-or-url> [--rpc <url>]
@@ -340,6 +352,19 @@ Environment Variables:
   SWARM_EVM_PRIVATE_KEY      0x-prefixed 32-byte EVM private key
   SWARM_EVM_RPC_URL          EVM JSON-RPC URL for EVM transaction broadcast
   SWARM_AUTH_TOKEN           Pre-minted Bearer JWT
+`;
+
+const CODE_HELP_TEXT = `swarm code v${CLIENT_VERSION} — MCP Code Mode discovery, TypeScript bindings & trust triage
+
+Usage:
+  swarm code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--category <cat>] [--limit N] [--json]
+      Offline BM25 search across the canonical MCP tool surface (zero wallet / zero network).
+
+  swarm code dts [--surface swarm|shillbot|game|all] [--json]
+      Emit ambient TypeScript declarations (\`SWARM_CODEMODE_DTS\`) for programmatic tool calling.
+
+  swarm code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--category <cat>] [--chain <c>] [--limit N] [--json]
+      Zero-RPC opportunity & task triage joined against the live EigenTrust leaderboard.
 `;
 
 const FV_HELP_TEXT = `swarm fv v${CLIENT_VERSION} — Lean 4 formal-verification policy & extractor helpers
@@ -579,6 +604,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     return 0;
   }
 
+  if (positionals[0] === "code" && (flags.get("--help") || flags.get("-h"))) {
+    stdout.write(CODE_HELP_TEXT);
+    return 0;
+  }
+
   if (positionals.length === 0 || flags.get("--help") || flags.get("-h")) {
     stdout.write(HELP_TEXT);
     return 0;
@@ -595,6 +625,78 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     const maxEscrowSpendWei = getBigIntFlag(flags, "--max-spend-wei");
 
     const [cmd, sub, ...rest] = positionals;
+
+    // Pure offline Code Mode discovery & ambient TypeScript declarations (zero wallet / zero RPC)
+    if (cmd === "code" && (!sub || sub === "help" || sub === "search" || sub === "dts")) {
+      if (!sub || sub === "help") {
+        stdout.write(CODE_HELP_TEXT);
+        return 0;
+      }
+      const rawSurface = (getStringFlag(flags, "--surface") ?? "all").trim().toLowerCase();
+      if (
+        rawSurface !== "all" &&
+        rawSurface !== "swarm" &&
+        rawSurface !== "shillbot" &&
+        rawSurface !== "game"
+      ) {
+        throw new CliUsageError(
+          `Invalid --surface "${rawSurface}". Expected swarm, shillbot, game, or all.`,
+        );
+      }
+      const surface = rawSurface as CodeModeSurface | "all";
+      if (sub === "dts") {
+        const dts = getCodeModeDts(surface);
+        if (jsonMode) {
+          writeOutput(stdout, true, {
+            surface,
+            tool_count: CODEMODE_TOOL_COUNTS[surface],
+            dts,
+          });
+        } else {
+          stdout.write(dts);
+        }
+        return 0;
+      }
+      const query = rest.join(" ").trim();
+      const rawCategory = getStringFlag(flags, "--category")?.trim();
+      const allowedCategories = new Set<CodeModeCategory>([
+        "discovery",
+        "identity",
+        "messaging",
+        "shillbot_earn",
+        "shillbot_client",
+        "video",
+        "game",
+      ]);
+      if (rawCategory && !allowedCategories.has(rawCategory as CodeModeCategory)) {
+        throw new CliUsageError(
+          `Invalid --category "${rawCategory}". Expected one of: ${Array.from(allowedCategories).join(", ")}.`,
+        );
+      }
+      const results = searchSwarmTools(query, {
+        surface,
+        readOnlyOnly: Boolean(flags.get("--read-only")),
+        category: rawCategory as CodeModeCategory | undefined,
+        limit: getIntFlag(flags, "--limit") ?? 10,
+      });
+      if (jsonMode) {
+        writeOutput(stdout, true, {
+          query,
+          surface,
+          count: results.length,
+          results,
+        });
+      } else if (results.length === 0) {
+        stdout.write(`No matching MCP tools for "${query}" (surface=${surface}).\n`);
+      } else {
+        for (const item of results) {
+          const badge = item.readOnly ? "[READ]" : item.economics === "spend" ? "[SPEND]" : "[STATE]";
+          stdout.write(`${item.name} ${badge} (score=${item.score}, surfaces=${item.surfaces.join(",")})\n`);
+          stdout.write(`  ${item.signature}\n`);
+        }
+      }
+      return 0;
+    }
 
     // Pure offline formal-verification policy listing & local workspace extractors (zero wallet / zero RPC)
     if (cmd === "fv") {
@@ -1962,6 +2064,34 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError("Usage: swarm games <availability|leaderboard> [--tournament N] [--limit N]");
+    }
+
+    if (cmd === "code") {
+      if (sub === "triage") {
+        const rawMinTrust = getStringFlag(flags, "--min-trust");
+        let minPosterTrust: number | undefined;
+        if (rawMinTrust !== undefined) {
+          const parsedTrust = Number(rawMinTrust.trim());
+          if (!Number.isFinite(parsedTrust) || parsedTrust < 0 || parsedTrust > 1) {
+            throw new CliUsageError(
+              `Invalid --min-trust "${rawMinTrust}"; expected number in [0, 1].`,
+            );
+          }
+          minPosterTrust = parsedTrust;
+        }
+        const res = await agent.codemode.triageByTrust({
+          minPosterTrust,
+          category: getStringFlag(flags, "--category"),
+          chain: getStringFlag(flags, "--chain"),
+          platform: getIntFlag(flags, "--platform"),
+          maxPolicy: getIntFlag(flags, "--max-policy"),
+          openCompetitionOnly: Boolean(flags.get("--open-competition")),
+          limit: getIntFlag(flags, "--limit"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError("Usage: swarm code <search|dts|triage> ...");
     }
 
     if (cmd === "vow-verify") {

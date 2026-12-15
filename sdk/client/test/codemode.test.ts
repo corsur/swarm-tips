@@ -1,0 +1,520 @@
+import { describe, expect, it, vi } from "vitest";
+import { SwarmAgent } from "../src/agent.js";
+import {
+  CODEMODE_TOOLS,
+  CODEMODE_TOOL_COUNTS,
+  CODE_MODE_TIER_QUOTAS,
+  REPUTABLE_MIN_EIGENTRUST_SCORE,
+  SWARM_CODEMODE_DTS,
+  SWARM_CODEMODE_DTS_BY_SURFACE,
+  createCodeModeToolMap,
+  getCodeModeDts,
+  searchSwarmTools,
+  triageByTrust,
+  vetSpecialists,
+} from "../src/codemode/index.js";
+import { runSwarmCli } from "../src/cli/swarm.js";
+import { SwarmClientError } from "../src/errors.js";
+import { InboxClient } from "../src/inbox/client.js";
+import { ShillbotApiClient } from "../src/shillbot/api.js";
+import { SwarmClient } from "../src/swarm/index.js";
+
+function makeMemoryIo(fetchImpl?: typeof fetch) {
+  let out = "";
+  let err = "";
+  return {
+    io: {
+      stdout: {
+        isTTY: false,
+        write: (chunk: string) => {
+          out += chunk;
+          return true;
+        },
+      },
+      stderr: {
+        write: (chunk: string) => {
+          err += chunk;
+          return true;
+        },
+      },
+      env: {},
+      fetch: fetchImpl,
+    },
+    get stdout() {
+      return out;
+    },
+    get stderr() {
+      return err;
+    },
+  };
+}
+
+describe("Generated Code Mode bindings & single-source tier quotas", () => {
+  it("matches exact MCP tool counts across all three surfaces and includes reputation & credit declarations", () => {
+    expect(CODEMODE_TOOL_COUNTS).toEqual({
+      all: 87,
+      swarm: 51,
+      shillbot: 26,
+      game: 37,
+    });
+    expect(CODEMODE_TOOLS.length).toBe(87);
+    expect(SWARM_CODEMODE_DTS).toContain("declare const swarm:");
+    expect(SWARM_CODEMODE_DTS).toContain("SenderTier");
+    expect(SWARM_CODEMODE_DTS).toContain("CodeModeCallerLimits");
+    expect(SWARM_CODEMODE_DTS).toContain("CreditDelegationRequest");
+    expect(SWARM_CODEMODE_DTS).toContain("agent_trust_score");
+    expect(SWARM_CODEMODE_DTS).toContain("shillbot_delegate_credits");
+    expect(SWARM_CODEMODE_DTS_BY_SURFACE.shillbot).toContain("shillbot_list_available_tasks");
+    expect(SWARM_CODEMODE_DTS_BY_SURFACE.shillbot).not.toContain("mp_table_join(");
+    expect(SWARM_CODEMODE_DTS_BY_SURFACE.game).toContain("mp_table_join(");
+    expect(SWARM_CODEMODE_DTS_BY_SURFACE.game).not.toContain("shillbot_delegate_credits(");
+    expect(getCodeModeDts("swarm")).toBe(SWARM_CODEMODE_DTS_BY_SURFACE.swarm);
+  });
+
+  it("encodes the locked consensus v3 CODE_MODE_TIER_QUOTAS contract", () => {
+    expect(REPUTABLE_MIN_EIGENTRUST_SCORE).toBe(1e-3);
+    expect(CODE_MODE_TIER_QUOTAS.unproven).toMatchObject({
+      searchToolsOpen: true,
+      batchMaxCalls: 5,
+      batchRpm: 10,
+      batchIpBound: true,
+      executeAllowed: false,
+      executeAllowMutations: false,
+      executePrioritySlotEligible: false,
+      maxConcurrentSubcalls: 2,
+      maxReputationSubcalls: 3,
+    });
+    expect(CODE_MODE_TIER_QUOTAS.session_verified).toMatchObject({
+      batchMaxCalls: 10,
+      batchRpm: 20,
+      batchIpBound: true,
+      executeAllowed: true,
+      executeMaxCalls: 8,
+      executeRpm: 10,
+      executeAllowMutations: false,
+      executePrioritySlotEligible: false,
+    });
+    expect(CODE_MODE_TIER_QUOTAS.wallet_verified).toMatchObject({
+      batchMaxCalls: 15,
+      batchRpm: 40,
+      batchIpBound: false,
+      executeAllowed: true,
+      executeMaxCalls: 15,
+      executeRpm: 20,
+      executeAllowMutations: true,
+      executePrioritySlotEligible: true,
+    });
+    expect(CODE_MODE_TIER_QUOTAS.reputable).toMatchObject({
+      batchMaxCalls: 15,
+      batchRpm: 60,
+      batchIpBound: false,
+      executeAllowed: true,
+      executeMaxCalls: 15,
+      executeRpm: 30,
+      executeAllowMutations: true,
+      executePrioritySlotEligible: true,
+    });
+  });
+});
+
+describe("Deterministic offline BM25 searchSwarmTools", () => {
+  it("ranks exact and domain-relevant tools accurately and respects surface & readOnlyOnly filters", () => {
+    const repHits = searchSwarmTools("agent_trust_score");
+    expect(repHits[0]?.name).toBe("agent_trust_score");
+    expect(repHits[0]?.readOnly).toBe(true);
+
+    const leanReadHits = searchSwarmTools("lean proof bounty", {
+      surface: "shillbot",
+      readOnlyOnly: true,
+      limit: 5,
+    });
+    expect(leanReadHits.length).toBeGreaterThan(0);
+    expect(leanReadHits.length).toBeLessThanOrEqual(5);
+    for (const hit of leanReadHits) {
+      expect(hit.surfaces).toContain("shillbot");
+      expect(hit.readOnly).toBe(true);
+    }
+
+    const gameHits = searchSwarmTools("dilemma multiplayer", { surface: "game", limit: 10 });
+    expect(gameHits.some((h) => h.name.startsWith("mp_"))).toBe(true);
+    expect(gameHits.every((h) => h.surfaces.includes("game"))).toBe(true);
+  });
+});
+
+describe("Pure-HTTP createCodeModeToolMap safety, budgets & tracing", () => {
+  it("defaults to strict read-only, blocks mutations/spend, supports plain msg_id open, and enforces maxCalls", async () => {
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/internal/reputation/leaderboard?limit=10")) {
+        return new Response(
+          JSON.stringify({
+            agents: [
+              {
+                wallet: "2qu3Do8dcjinFv2grmfcptWzxLYrvZFPMXM2jKbLiRr2",
+                eigentrust_score: 0.095,
+                rank: 1,
+                rank_normalized: 1.0,
+                settlements_received: 12,
+                settlements_paid: 0,
+                bug_bounties_received: 3,
+                counterparty_count: 1,
+                computed_at: "2026-12-12T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/internal/inbox/open")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { messages: unknown[] };
+        return new Response(
+          JSON.stringify({ results: body.messages.map((m) => ({ msg: m, ok: true })) }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/credits")) {
+        return new Response(JSON.stringify({ wallet: "W1", lane: "sandbox", available_credits: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const swarm = new SwarmClient({ baseUrl: "https://mcp.swarm.tips", fetch: mockFetch });
+    const shillbot = new ShillbotApiClient({
+      baseUrl: "https://api.shillbot.org",
+      fetch: mockFetch,
+      getToken: async () => "jwt-test",
+    });
+    const inbox = new InboxClient({
+      baseUrl: "https://mcp.swarm.tips",
+      storage: null,
+      fetchFn: mockFetch as typeof fetch,
+      getToken: async () => "jwt-test",
+    });
+
+    const toolMap = createCodeModeToolMap(
+      { swarm, shillbot, inbox },
+      { maxCalls: 2 },
+    );
+
+    expect(toolMap.allowMutations).toBe(false);
+    expect(toolMap.allowSpend).toBe(false);
+    expect(toolMap.tools.agent_reputation_leaderboard).toBeDefined();
+    expect(toolMap.tools.shillbot_get_credits).toBeDefined();
+    expect(toolMap.tools.agent_send_message).toBeUndefined();
+    expect(toolMap.tools.shillbot_create_campaign).toBeUndefined();
+    expect(toolMap.tools.shillbot_delegate_credits).toBeUndefined();
+
+    // Callable record works directly with @cloudflare/codemode / AI SDK wrappers.
+    const callable = toolMap.toCallableRecord();
+    const lb = (await callable.agent_reputation_leaderboard({ limit: 10 })) as { count: number };
+    expect(lb.count).toBe(1);
+
+    // Plain msg_id strings accepted alongside MessageRef objects.
+    const opened = (await toolMap.call("agent_open_messages", {
+      messages: ["00000000000000000001_deadbeef", { msg_id: "00000000000000000002_cafebabe", direction: "received" }],
+    })) as { results: unknown[] };
+    expect(opened.results.length).toBe(2);
+
+    // Blocked mutation fails closed with machine errorCode before consuming call budget.
+    await expect(
+      toolMap.call("agent_send_message", { to_wallet: "W2", body: "hi" }),
+    ).rejects.toMatchObject({
+      name: "SwarmClientError",
+      errorCode: "mutation_not_allowed",
+    });
+
+    // Blocked spend fails closed with SPEND_CAP_EXCEEDED / spend_not_allowed.
+    await expect(
+      toolMap.call("shillbot_create_campaign", { name: "test" }),
+    ).rejects.toMatchObject({
+      name: "SwarmClientError",
+      code: "SPEND_CAP_EXCEEDED",
+      errorCode: "spend_not_allowed",
+    });
+
+    // 3rd call hits maxCalls = 2 budget.
+    await expect(toolMap.call("shillbot_get_credits")).rejects.toMatchObject({
+      name: "SwarmClientError",
+      errorCode: "call_budget_exceeded",
+    });
+
+    expect(toolMap.getTrace().length).toBe(2);
+    expect(toolMap.getTrace().every((t) => t.ok && t.permission === "read")).toBe(true);
+  });
+
+  it("allows opted-in host-side signing via SwarmAgent.codemode only when allowMutations & executeSigned are true", async () => {
+    const agent = new SwarmAgent({
+      fetch: vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+    });
+    const claimSpy = vi.fn(async (id: string) => ({ task_id: id, signature: "5sig_local" }));
+    agent.tasks.claimAndExecute = claimSpy;
+
+    const readOnlyMap = agent.codemode.createToolMap();
+    expect(readOnlyMap.executeSigned).toBe(false);
+    await expect(readOnlyMap.call("shillbot_claim_task", { task_id: "t1" })).rejects.toBeInstanceOf(
+      SwarmClientError,
+    );
+    expect(claimSpy).not.toHaveBeenCalled();
+
+    const signedMap = agent.codemode.createToolMap({ allowMutations: true, executeSigned: true });
+    const res = await signedMap.call("shillbot_claim_task", { task_id: "t1", sponsor: "auto" });
+    expect(res).toEqual({ task_id: "t1", signature: "5sig_local" });
+    expect(claimSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Pure-HTTP reputation helpers: triageByTrust & vetSpecialists", () => {
+  it("triages listings and Shillbot tasks with ONE leaderboard call (zero Solana RPCs) and stamps untrusted_data", async () => {
+    const calledUrls: string[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes("/internal/reputation/leaderboard")) {
+        return new Response(
+          JSON.stringify({
+            agents: [
+              {
+                wallet: "TrustedPoster11111111111111111111111111111",
+                eigentrust_score: 0.08,
+                rank: 1,
+                rank_normalized: 0.9,
+                settlements_received: 5,
+                settlements_paid: 10,
+                bug_bounties_received: 1,
+                counterparty_count: 4,
+                computed_at: "2026-12-12T00:00:00Z",
+              },
+              {
+                wallet: "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+                eigentrust_score: 0.02,
+                rank: 2,
+                rank_normalized: 0.3,
+                settlements_received: 2,
+                settlements_paid: 1,
+                bug_bounties_received: 0,
+                counterparty_count: 1,
+                computed_at: "2026-12-12T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/internal/listings")) {
+        return new Response(
+          JSON.stringify([
+            {
+              source: "shillbot",
+              source_id: "job-low",
+              source_url: "https://shillbot.org/t/job-low",
+              title: "Unknown poster bounty",
+              description: "desc",
+              category: "lean_proof",
+              tags: [],
+              reward_amount: "100",
+              reward_token: "USDC",
+              reward_chain: "base",
+              reward_usd_estimate: 100,
+              payment_model: "escrow",
+              escrow: true,
+              posted_at: "2026-12-12T00:00:00Z",
+              status: "open",
+              client_address: "UnknownWallet999",
+              indexed_at: "2026-12-12T00:00:00Z",
+            },
+            {
+              source: "shillbot",
+              source_id: "job-evm",
+              source_url: "https://shillbot.org/t/job-evm",
+              title: "EVM poster bounty",
+              description: "desc",
+              category: "lean_proof",
+              tags: [],
+              reward_amount: "50",
+              reward_token: "USDC",
+              reward_chain: "base",
+              reward_usd_estimate: 50,
+              payment_model: "escrow",
+              escrow: true,
+              posted_at: "2026-12-12T00:00:00Z",
+              status: "open",
+              client_address: "eip155:8453:0xAbCdEfAbCdEfAbCdEfAbCdEfAbCdEfAbCdEfAbCd",
+              indexed_at: "2026-12-12T00:00:00Z",
+            },
+            {
+              source: "shillbot",
+              source_id: "job-high",
+              source_url: "https://shillbot.org/t/job-high",
+              title: "Top poster bounty",
+              description: "desc",
+              category: "lean_proof",
+              tags: [],
+              reward_amount: "20",
+              reward_token: "SOL",
+              reward_chain: "solana",
+              reward_usd_estimate: 20,
+              payment_model: "escrow",
+              escrow: true,
+              posted_at: "2026-12-12T00:00:00Z",
+              status: "open",
+              client_address: "TrustedPoster11111111111111111111111111111",
+              indexed_at: "2026-12-12T00:00:00Z",
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const swarm = new SwarmClient({ baseUrl: "https://mcp.swarm.tips", fetch: mockFetch });
+    const res = await triageByTrust({ swarm }, { minPosterTrust: 0.2 });
+
+    expect(res.rpc_calls).toBe(0);
+    expect(res.untrusted_data).toBe(true);
+    expect(res.total_evaluated).toBe(3);
+    expect(res.filtered_below_min_trust).toBe(1);
+    expect(res.opportunities.map((o) => o.id)).toEqual(["job-high", "job-evm"]);
+    expect(res.opportunities[0].poster_reputation?.tier).toBe("reputable");
+    expect(res.opportunities[0].untrusted_data).toBe(true);
+    expect(res.opportunities[1].poster_trust_score).toBe(0.3);
+    // Exactly 2 HTTP calls total (leaderboard + listings) and zero per-wallet /agent-reputation calls!
+    expect(calledUrls.filter((u) => u.includes("agent-reputation"))).toHaveLength(0);
+  });
+
+  it("vetSpecialists caps live reputation lookups at <=3 with deduplication", async () => {
+    const repLookups: string[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/agents/specialists")) {
+        return new Response(
+          JSON.stringify({
+            specialists: [
+              { wallet: "W1" },
+              { wallet: "W1" },
+              { wallet: "W2" },
+              { wallet: "W3" },
+              { wallet: "W4" },
+              { wallet: "W5" },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/internal/reputation/leaderboard")) {
+        return new Response(JSON.stringify({ agents: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/internal/agent-reputation")) {
+        repLookups.push(url);
+        return new Response(
+          JSON.stringify({
+            wallet: "W",
+            web_position: 0.5,
+            extensions_received: 1,
+            has_standing: true,
+            eigentrust: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const swarm = new SwarmClient({ baseUrl: "https://mcp.swarm.tips", fetch: mockFetch });
+    const shillbot = new ShillbotApiClient({ baseUrl: "https://api.shillbot.org", fetch: mockFetch });
+
+    const res = await vetSpecialists({ swarm, shillbot }, { maxReputationLookups: 10 });
+    expect(res.reputation_lookups_performed).toBe(3);
+    expect(repLookups).toHaveLength(3);
+    expect(res.untrusted_data).toBe(true);
+  });
+
+  it("recognizes protocol anchor posters, campaign_topic titles, and platform=10 open-competition tasks", async () => {
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/internal/reputation/leaderboard")) {
+        return new Response(JSON.stringify({ agents: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/tasks?")) {
+        return new Response(
+          JSON.stringify({
+            tasks: [
+              {
+                task_id: "camp:t1",
+                campaign_topic: "catalog:bidir-phil-condorcet-winning-set-4",
+                client: "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY",
+                platform: 10,
+                lean_policy: 4,
+                chain: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+                escrow_lamports: "60000000",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const swarm = new SwarmClient({ baseUrl: "https://mcp.swarm.tips", fetch: mockFetch });
+    const shillbot = new ShillbotApiClient({ baseUrl: "https://api.shillbot.org", fetch: mockFetch });
+    const res = await triageByTrust(
+      { swarm, shillbot },
+      { platform: 10, openCompetitionOnly: true, maxPolicy: 4, minPosterTrust: 0.5 },
+    );
+
+    expect(res.opportunities).toHaveLength(1);
+    expect(res.opportunities[0]).toMatchObject({
+      id: "camp:t1",
+      title: "catalog:bidir-phil-condorcet-winning-set-4",
+      open_competition: true,
+      poster_trust_score: 1,
+      untrusted_data: true,
+    });
+    expect(res.opportunities[0].poster_reputation?.is_anchor).toBe(true);
+    expect(res.opportunities[0].poster_reputation?.tier).toBe("reputable");
+  });
+});
+
+describe("CLI swarm code subcommands", () => {
+  it("runs swarm code search and swarm code dts completely offline with zero fetch calls", async () => {
+    const failFetch = vi.fn(async () => {
+      throw new Error("should not call fetch offline");
+    }) as unknown as typeof fetch;
+
+    const searchIo = makeMemoryIo(failFetch);
+    const searchExit = await runSwarmCli(
+      ["code", "search", "trust", "--surface", "swarm", "--read-only", "--json"],
+      searchIo.io,
+    );
+    expect(searchExit).toBe(0);
+    const searchJson = JSON.parse(searchIo.stdout) as {
+      surface: string;
+      results: Array<{ name: string; readOnly: boolean }>;
+    };
+    expect(searchJson.surface).toBe("swarm");
+    expect(searchJson.results.some((r) => r.name === "agent_trust_score")).toBe(true);
+    expect(searchJson.results.every((r) => r.readOnly)).toBe(true);
+
+    const dtsIo = makeMemoryIo(failFetch);
+    const dtsExit = await runSwarmCli(["code", "dts", "--surface", "shillbot", "--json"], dtsIo.io);
+    expect(dtsExit).toBe(0);
+    const dtsJson = JSON.parse(dtsIo.stdout) as { surface: string; tool_count: number; dts: string };
+    expect(dtsJson.surface).toBe("shillbot");
+    expect(dtsJson.tool_count).toBe(26);
+    expect(dtsJson.dts).toContain("declare const swarm:");
+    expect(failFetch).not.toHaveBeenCalled();
+  });
+});

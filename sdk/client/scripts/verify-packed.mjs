@@ -44,6 +44,7 @@ run(
   "@swarm-tips/client/comms",
   "@swarm-tips/client/inbox",
   "@swarm-tips/client/swarm",
+  "@swarm-tips/client/codemode",
   "@swarm-tips/client/coordination-game/api",
 ]) {
   await import(specifier);
@@ -92,6 +93,7 @@ const imports = [
   "@swarm-tips/client/shorts",
   "@swarm-tips/client/vow",
   "@swarm-tips/client/swarm",
+  "@swarm-tips/client/codemode",
 ];
 run("node", [
   "--input-type=module",
@@ -127,6 +129,7 @@ const browserImports = {
   vow: "@swarm-tips/client/vow",
   shillbotApi: "@swarm-tips/client/shillbot/api",
   swarm: "@swarm-tips/client/swarm",
+  codemode: "@swarm-tips/client/codemode",
 };
 mkdirSync(resolve(fixture, "browser"));
 for (const [name, specifier] of Object.entries(browserImports)) {

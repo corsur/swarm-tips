@@ -103,6 +103,22 @@ import {
 } from "./swarm/index.js";
 import type { Verdict } from "./vow/types.js";
 import { verifyVow } from "./vow/verify.js";
+import {
+  createCodeModeToolMap,
+  getCodeModeDts,
+  searchSwarmTools,
+  triageByTrust,
+  vetSpecialists,
+  type CodeModeSurface,
+  type CodeModeToolMap,
+  type CodeModeToolSearchResult,
+  type CreateCodeModeToolMapOptions,
+  type SearchSwarmToolsOptions,
+  type TriageByTrustOptions,
+  type TriageByTrustResult,
+  type VetSpecialistsOptions,
+  type VetSpecialistsResult,
+} from "./codemode/index.js";
 
 export type SwarmNetwork = "mainnet" | "devnet";
 
@@ -568,6 +584,14 @@ export class SwarmAgent {
 
   readonly shorts: ShortsClient;
 
+  readonly codemode: {
+    dts: (surface?: CodeModeSurface | "all") => string;
+    search: (query: string, opts?: SearchSwarmToolsOptions) => CodeModeToolSearchResult[];
+    createToolMap: (opts?: CreateCodeModeToolMapOptions) => CodeModeToolMap;
+    triageByTrust: (opts?: TriageByTrustOptions) => Promise<TriageByTrustResult>;
+    vetSpecialists: (opts?: VetSpecialistsOptions) => Promise<VetSpecialistsResult>;
+  };
+
   constructor(options: SwarmAgentOptions = {}) {
     this.network = options.network ?? "mainnet";
     this.rpcUrl = (options.rpcUrl ?? DEFAULT_SOLANA_RPC[this.network]).replace(/\/$/, "");
@@ -922,6 +946,75 @@ export class SwarmAgent {
           `/leaderboard?tournament_id=${encodeURIComponent(String(tournamentId))}&limit=${encodeURIComponent(String(limit))}`,
         );
       },
+    };
+
+    this.codemode = {
+      dts: (surface) => getCodeModeDts(surface),
+      search: (query, opts) => searchSwarmTools(query, opts),
+      createToolMap: (opts) =>
+        createCodeModeToolMap(
+          {
+            swarm: self.swarmClient,
+            shillbot: self.shillbotClient,
+            inbox: self.inboxClient,
+            comms: self.commsClient,
+            games: self.gameClient,
+            multiplayer: self.multiplayerClient,
+            shorts: self.shortsClient,
+            network: self.network,
+            hostSigners: {
+              claimAndExecute: (taskId, args) =>
+                self.tasks.claimAndExecute(taskId, {
+                  sponsor:
+                    args.sponsor === "true" || args.sponsor === "none" || args.sponsor === "auto"
+                      ? args.sponsor
+                      : undefined,
+                  payoutTo: typeof args.payout_to === "string" ? args.payout_to : undefined,
+                  feePayer: typeof args.fee_payer === "string" ? args.fee_payer : undefined,
+                }),
+              submitAndExecute: (taskId, args) =>
+                self.tasks.submitAndExecute(
+                  taskId,
+                  typeof args.content_id === "string" ? args.content_id : undefined,
+                  {
+                    proofLean: typeof args.proof_lean === "string" ? args.proof_lean : undefined,
+                    uploadId: typeof args.upload_id === "string" ? args.upload_id : undefined,
+                    payoutTo: typeof args.payout_to === "string" ? args.payout_to : undefined,
+                    feePayer: typeof args.fee_payer === "string" ? args.fee_payer : undefined,
+                    agentHarness:
+                      typeof args.agent_harness === "string" ? args.agent_harness : undefined,
+                    modelFamily:
+                      typeof args.model_family === "string" ? args.model_family : undefined,
+                  },
+                ),
+              verifyAndExecute: (taskId, args) =>
+                self.tasks.verifyAndExecute(taskId, {
+                  attemptId: typeof args.attempt_id === "string" ? args.attempt_id : undefined,
+                  payoutTo: typeof args.payout_to === "string" ? args.payout_to : undefined,
+                }),
+              finalizeAndExecute: (taskId, args) =>
+                self.tasks.finalizeAndExecute(taskId, {
+                  payoutTo: typeof args.payout_to === "string" ? args.payout_to : undefined,
+                }),
+              approveAndExecute: (taskId, args) =>
+                self.campaigns.approveAndExecute(taskId, {
+                  chain: typeof args.chain === "string" ? args.chain : undefined,
+                }),
+              fundAndExecute: (campaignId, args) =>
+                self.campaigns.fundAndExecute(campaignId, args, {
+                  chain: typeof args.chain === "string" ? args.chain : undefined,
+                }),
+            },
+          },
+          opts,
+        ),
+      triageByTrust: (opts) =>
+        triageByTrust({ swarm: self.swarmClient, shillbot: self.shillbotClient }, opts),
+      vetSpecialists: (opts) =>
+        vetSpecialists(
+          { swarm: self.swarmClient, shillbot: self.shillbotClient, network: self.network },
+          opts,
+        ),
     };
   }
 

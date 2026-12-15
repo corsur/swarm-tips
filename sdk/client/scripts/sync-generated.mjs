@@ -509,6 +509,393 @@ function generateSwarmCommsContractTs(swarmCommsContractPath) {
   return Buffer.from(prettier.format(rawTs, { parser: "typescript" }), "utf8");
 }
 
+const CODEMODE_DISCOVERY_TOOLS = new Set([
+  "list_related_servers",
+  "list_earning_opportunities",
+  "discover_opportunities",
+  "search_mcp_servers",
+]);
+
+const CODEMODE_IDENTITY_TOOLS = new Set([
+  "register_wallet",
+  "agent_profile",
+  "agent_trust_score",
+  "agent_reputation_leaderboard",
+  "query_agent_credit_web_score",
+  "list_extensions",
+]);
+
+const CODEMODE_SHILLBOT_CLIENT_TOOLS = new Set([
+  "shillbot_create_campaign",
+  "shillbot_post_sublemma",
+  "shillbot_dm_subcontract",
+  "shillbot_list_pending_approval",
+  "shillbot_approve_task",
+]);
+
+const CODEMODE_FREE_GAME_TOOLS = new Set([
+  "game_get_leaderboard",
+  "game_check_match",
+  "game_get_messages",
+  "game_get_result",
+  "game_evm_match_status",
+  "xchain_supported_chains",
+  "xchain_match_status",
+  "xchain_gameplay_status",
+]);
+
+function classifyCodeModeTool(name) {
+  let category;
+  let economics;
+  if (CODEMODE_DISCOVERY_TOOLS.has(name)) {
+    category = "discovery";
+    economics = "free";
+  } else if (CODEMODE_IDENTITY_TOOLS.has(name)) {
+    category = "identity";
+    economics = "free";
+  } else if (
+    name.startsWith("agent_") ||
+    name.startsWith("topic_") ||
+    name.endsWith("webhook")
+  ) {
+    category = "messaging";
+    economics = "free";
+  } else if (name === "generate_video" || name === "check_video_status") {
+    category = "video";
+    economics = name === "generate_video" ? "spend" : "free";
+  } else if (name.startsWith("mp_")) {
+    category = "game";
+    economics = "free";
+  } else if (name.startsWith("game_") || name.startsWith("xchain_")) {
+    category = "game";
+    economics = CODEMODE_FREE_GAME_TOOLS.has(name) ? "free" : "spend";
+  } else if (name.startsWith("shillbot_")) {
+    if (CODEMODE_SHILLBOT_CLIENT_TOOLS.has(name)) {
+      category = "shillbot_client";
+      economics =
+        name === "shillbot_create_campaign" ||
+        name === "shillbot_approve_task" ||
+        name === "shillbot_post_sublemma" ||
+        name === "shillbot_dm_subcontract"
+          ? "spend"
+          : "free";
+    } else {
+      category = "shillbot_earn";
+      economics = name === "shillbot_submit_tx" ? "mixed" : "earn";
+    }
+  } else {
+    category = "discovery";
+    economics = "free";
+  }
+
+  const surfaces = [];
+  if (
+    name === "list_related_servers" ||
+    (category !== "game" && category !== "video")
+  ) {
+    surfaces.push("swarm");
+  }
+  if (
+    name === "list_related_servers" ||
+    category === "shillbot_earn" ||
+    category === "shillbot_client" ||
+    category === "video" ||
+    name === "register_wallet" ||
+    name === "agent_verify_wallet"
+  ) {
+    surfaces.push("shillbot");
+  }
+  if (
+    name === "list_related_servers" ||
+    category === "game" ||
+    name === "register_wallet" ||
+    name === "agent_verify_wallet"
+  ) {
+    surfaces.push("game");
+  }
+
+  return { category, economics, surfaces };
+}
+
+function mcpSchemaToTs(schema, defs = {}, seen = new Set()) {
+  if (!schema || typeof schema !== "object") {
+    return "unknown";
+  }
+  if (typeof schema.$ref === "string") {
+    const prefix = "#/$defs/";
+    if (schema.$ref.startsWith(prefix)) {
+      const defName = schema.$ref.slice(prefix.length);
+      if (seen.has(defName) || !defs[defName]) {
+        return "unknown";
+      }
+      const nextSeen = new Set(seen);
+      nextSeen.add(defName);
+      return mcpSchemaToTs(defs[defName], defs, nextSeen);
+    }
+    return "unknown";
+  }
+  if (schema.const !== undefined) {
+    return JSON.stringify(schema.const);
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    return schema.enum.map((v) => JSON.stringify(v)).join(" | ");
+  }
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+    return schema.oneOf
+      .map((s) => mcpSchemaToTs(s, defs, seen))
+      .join(" | ");
+  }
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    return schema.anyOf
+      .map((s) => mcpSchemaToTs(s, defs, seen))
+      .join(" | ");
+  }
+  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+    return schema.allOf
+      .map((s) => `(${mcpSchemaToTs(s, defs, seen)})`)
+      .join(" & ");
+  }
+  if (Array.isArray(schema.type)) {
+    const parts = schema.type.map((t) =>
+      mcpSchemaToTs({ ...schema, type: t }, defs, seen)
+    );
+    return Array.from(new Set(parts)).join(" | ");
+  }
+
+  switch (schema.type) {
+    case "string":
+      return "string";
+    case "integer":
+    case "number":
+      return "number";
+    case "boolean":
+      return "boolean";
+    case "null":
+      return "null";
+    case "array":
+      return `Array<${mcpSchemaToTs(schema.items, defs, seen)}>`;
+    case "object": {
+      const props = schema.properties ?? {};
+      const propKeys = Object.keys(props).sort();
+      const requiredSet = new Set(
+        Array.isArray(schema.required) ? schema.required : []
+      );
+      if (propKeys.length === 0) {
+        if (
+          schema.additionalProperties &&
+          typeof schema.additionalProperties === "object"
+        ) {
+          return `Record<string, ${mcpSchemaToTs(
+            schema.additionalProperties,
+            defs,
+            seen
+          )}>`;
+        }
+        return "Record<string, unknown>";
+      }
+      const fields = propKeys.map((k) => {
+        const keyLit = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
+          ? k
+          : JSON.stringify(k);
+        const opt = requiredSet.has(k) ? "" : "?";
+        return `${keyLit}${opt}: ${mcpSchemaToTs(props[k], defs, seen)}`;
+      });
+      return `{ ${fields.join("; ")} }`;
+    }
+    default: {
+      if (schema.properties && typeof schema.properties === "object") {
+        return mcpSchemaToTs({ ...schema, type: "object" }, defs, seen);
+      }
+      return "unknown";
+    }
+  }
+}
+
+function compactDocComment(text) {
+  const cleaned = String(text ?? "")
+    .replace(/\*\//g, "* /")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > 220 ? `${cleaned.slice(0, 217)}...` : cleaned;
+}
+
+function buildSurfaceDts(surfaceLabel, tools, specVersion) {
+  const header = [
+    `// Swarm Tips MCP Code Mode ambient bindings (surface: ${surfaceLabel}, version: ${specVersion})`,
+    "// Auto-generated from services/mcp-server/tool-surface.snapshot.json & openapi.merged.json.",
+    "",
+    'export type SenderTier = "unproven" | "session_verified" | "wallet_verified" | "reputable";',
+    "",
+    "export interface CodeModeCallerLimits {",
+    "  caller_tier: SenderTier;",
+    "  batch_max_calls: number;",
+    "  batch_rpm: number;",
+    "  max_concurrent_subcalls: number;",
+    "  max_reputation_subcalls: number;",
+    "}",
+    "",
+    "export interface CreditDelegationRequest {",
+    "  recipient_wallet: string;",
+    "  amount: number;",
+    "}",
+    "",
+    "export interface WalletCreditsResponse {",
+    "  wallet: string;",
+    '  lane: "sandbox" | "proven_fast" | string;',
+    "  settled_mainnet_proofs: number;",
+    "  total_earned_lamports: number;",
+    "  available_credits: number;",
+    "  delegated_out: number;",
+    "  delegated_in: number;",
+    "}",
+    "",
+    "export interface PosterReputationSummary {",
+    "  wallet: string;",
+    "  eigentrust_score: number;",
+    "  rank_normalized: number;",
+    "  bug_bounties_received: number;",
+    "  settlements_received: number;",
+    "  counterparty_count: number;",
+    "  tier: SenderTier;",
+    "}",
+    "",
+    "declare const swarm: {",
+  ];
+
+  for (const tool of tools) {
+    header.push(`  /** ${compactDocComment(tool.description)} */`);
+    header.push(`  ${tool.signature}`);
+  }
+
+  if (
+    surfaceLabel === "all" ||
+    surfaceLabel === "swarm" ||
+    surfaceLabel === "shillbot"
+  ) {
+    header.push(
+      "  /** [READ] Fetch the authenticated wallet's proof-earned compute credits & lane (GET /credits). */"
+    );
+    header.push("  shillbot_get_credits(): Promise<WalletCreditsResponse>;");
+    header.push(
+      "  /** [STATE] Delegate 1:1 conservation-bounded compute credits to another wallet (POST /credits/delegate; requires allowMutations: true). */"
+    );
+    header.push(
+      "  shillbot_delegate_credits(args: CreditDelegationRequest): Promise<WalletCreditsResponse>;"
+    );
+  }
+
+  header.push("};", "");
+  return header.join("\n");
+}
+
+function generateCodeModeDtsTs(toolSnapshotPath, openapiMergedPath) {
+  const snapshot = JSON.parse(readFileSync(toolSnapshotPath, "utf8"));
+  if (!Array.isArray(snapshot) || snapshot.length === 0) {
+    throw new Error(
+      `Invalid or empty tool snapshot at ${toolSnapshotPath}`
+    );
+  }
+  const spec = existsSync(openapiMergedPath)
+    ? JSON.parse(readFileSync(openapiMergedPath, "utf8"))
+    : {};
+  const specVersion = spec.info?.version ?? pkg.version;
+
+  const descriptors = snapshot
+    .map((entry) => {
+      const name = String(entry.name);
+      const description = String(entry.description ?? "").trim();
+      const annotations = entry.annotations ?? {};
+      const readOnly = annotations.readOnlyHint === true;
+      const destructive = annotations.destructiveHint === true;
+      const idempotent = annotations.idempotentHint === true;
+      const schema = entry.inputSchema ?? { type: "object", properties: {} };
+      const defs =
+        schema && typeof schema.$defs === "object" && schema.$defs !== null
+          ? schema.$defs
+          : {};
+      const inputType = mcpSchemaToTs(schema, defs);
+      const hasRequired =
+        Array.isArray(schema.required) && schema.required.length > 0;
+      const hasProperties =
+        schema.properties && Object.keys(schema.properties).length > 0;
+      const signature = hasProperties
+        ? `${name}(args${hasRequired ? "" : "?"}: ${inputType}): Promise<unknown>;`
+        : `${name}(): Promise<unknown>;`;
+      const { category, economics, surfaces } = classifyCodeModeTool(name);
+
+      return {
+        name,
+        description,
+        category,
+        economics,
+        surfaces,
+        readOnly,
+        destructive,
+        idempotent,
+        hasRequiredArgs: hasRequired,
+        inputType,
+        signature,
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const bySurface = {
+    swarm: descriptors.filter((t) => t.surfaces.includes("swarm")),
+    shillbot: descriptors.filter((t) => t.surfaces.includes("shillbot")),
+    game: descriptors.filter((t) => t.surfaces.includes("game")),
+  };
+
+  const dtsBySurface = {
+    all: buildSurfaceDts("all", descriptors, specVersion),
+    swarm: buildSurfaceDts("swarm", bySurface.swarm, specVersion),
+    shillbot: buildSurfaceDts("shillbot", bySurface.shillbot, specVersion),
+    game: buildSurfaceDts("game", bySurface.game, specVersion),
+  };
+
+  const toolCounts = {
+    all: descriptors.length,
+    swarm: bySurface.swarm.length,
+    shillbot: bySurface.shillbot.length,
+    game: bySurface.game.length,
+  };
+
+  const rawTs = [
+    "// AUTO-GENERATED by scripts/sync-generated.mjs from services/mcp-server/tool-surface.snapshot.json & openapi.merged.json.",
+    "// Do not edit by hand — run `pnpm --filter @swarm-tips/client sync:generated`.",
+    "",
+    'export type CodeModeSurface = "swarm" | "shillbot" | "game";',
+    'export type CodeModeCategory = "discovery" | "identity" | "messaging" | "shillbot_earn" | "shillbot_client" | "video" | "game";',
+    'export type CodeModeEconomics = "free" | "earn" | "spend" | "mixed";',
+    'export type SenderTier = "unproven" | "session_verified" | "wallet_verified" | "reputable";',
+    "",
+    "export interface CodeModeToolDescriptor {",
+    "  readonly name: string;",
+    "  readonly description: string;",
+    "  readonly category: CodeModeCategory;",
+    "  readonly economics: CodeModeEconomics;",
+    "  readonly surfaces: readonly CodeModeSurface[];",
+    "  readonly readOnly: boolean;",
+    "  readonly destructive: boolean;",
+    "  readonly idempotent: boolean;",
+    "  readonly hasRequiredArgs: boolean;",
+    "  readonly inputType: string;",
+    "  readonly signature: string;",
+    "}",
+    "",
+    `export const CODEMODE_SPEC_VERSION = ${JSON.stringify(specVersion)} as const;`,
+    `export const CODEMODE_TOOL_COUNTS = ${JSON.stringify(toolCounts, null, 2)} as const;`,
+    "",
+    `export const CODEMODE_TOOLS: readonly CodeModeToolDescriptor[] = ${JSON.stringify(descriptors, null, 2)} as const;`,
+    "",
+    `export const SWARM_CODEMODE_DTS_BY_SURFACE: Readonly<Record<CodeModeSurface | "all", string>> = ${JSON.stringify(dtsBySurface, null, 2)} as const;`,
+    "",
+    "export const SWARM_CODEMODE_DTS: string = SWARM_CODEMODE_DTS_BY_SURFACE.all;",
+    "",
+  ].join("\n");
+
+  return Buffer.from(prettier.format(rawTs, { parser: "typescript" }), "utf8");
+}
+
 const versionRelPath = "src/version.ts";
 const versionAbsPath = resolve(packageRoot, versionRelPath);
 const expectedVersionContents = Buffer.from(
@@ -522,6 +909,13 @@ const openapiMergedSourcePath = resolve(
 );
 const openapiRelPath = "src/generated/openapi.ts";
 const openapiAbsPath = resolve(packageRoot, openapiRelPath);
+
+const toolSurfaceSnapshotSourcePath = resolve(
+  repositoryRoot,
+  "services/mcp-server/tool-surface.snapshot.json"
+);
+const codeModeDtsRelPath = "src/generated/codemode-dts.ts";
+const codeModeDtsAbsPath = resolve(packageRoot, codeModeDtsRelPath);
 
 const policiesSourceDir = resolve(repositoryRoot, "policies");
 const leanPoliciesRelPath = "src/generated/lean-policies.ts";
@@ -599,6 +993,12 @@ const expectedOpenApiContents = existsSync(openapiMergedSourcePath)
   ? readFileSync(openapiAbsPath)
   : Buffer.alloc(0);
 
+const expectedCodeModeDtsContents = existsSync(toolSurfaceSnapshotSourcePath)
+  ? generateCodeModeDtsTs(toolSurfaceSnapshotSourcePath, openapiMergedSourcePath)
+  : existsSync(codeModeDtsAbsPath)
+  ? readFileSync(codeModeDtsAbsPath)
+  : Buffer.alloc(0);
+
 const expectedLeanPoliciesContents = existsSync(policiesSourceDir)
   ? generateLeanPoliciesTs(policiesSourceDir)
   : existsSync(leanPoliciesAbsPath)
@@ -658,6 +1058,25 @@ if (check) {
   ) {
     console.error(
       `${openapiRelPath} is stale against services/mcp-server/openapi.merged.json; ` +
+        "run pnpm --filter @swarm-tips/client sync:generated"
+    );
+    stale = true;
+  }
+
+  let currentCodeModeDtsFile = Buffer.alloc(0);
+  try {
+    currentCodeModeDtsFile = readFileSync(codeModeDtsAbsPath);
+  } catch {
+    // Handled below.
+  }
+  const expectedCodeModeDtsDigest = expectedDigests[codeModeDtsRelPath];
+  if (
+    !currentCodeModeDtsFile.equals(expectedCodeModeDtsContents) ||
+    !expectedCodeModeDtsDigest ||
+    digest(currentCodeModeDtsFile) !== expectedCodeModeDtsDigest
+  ) {
+    console.error(
+      `${codeModeDtsRelPath} is stale against services/mcp-server/tool-surface.snapshot.json; ` +
         "run pnpm --filter @swarm-tips/client sync:generated"
     );
     stale = true;
@@ -749,6 +1168,11 @@ if (check) {
   writeFileSync(openapiAbsPath, expectedOpenApiContents);
   generatedDigests[openapiRelPath] = digest(expectedOpenApiContents);
   console.log(`updated ${openapiRelPath}`);
+
+  mkdirSync(dirname(codeModeDtsAbsPath), { recursive: true });
+  writeFileSync(codeModeDtsAbsPath, expectedCodeModeDtsContents);
+  generatedDigests[codeModeDtsRelPath] = digest(expectedCodeModeDtsContents);
+  console.log(`updated ${codeModeDtsRelPath}`);
 
   mkdirSync(dirname(leanPoliciesAbsPath), { recursive: true });
   writeFileSync(leanPoliciesAbsPath, expectedLeanPoliciesContents);
