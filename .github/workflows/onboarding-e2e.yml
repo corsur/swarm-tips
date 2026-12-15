@@ -96,7 +96,7 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$DEVNET_RPC"
-          DEVNET_RPC="$DEVNET_RPC" npx --yes tsx@4.23.15 scripts/e2e/zero-funds-onboarding-devnet.ts
+          DEVNET_RPC="$DEVNET_RPC" pnpm exec tsx scripts/e2e/zero-funds-onboarding-devnet.ts
         env:
           GCP_PROJECT_ID: coordination-game-prod
 

@@ -56,12 +56,17 @@ on:
           - devnet
           - mainnet
 
+concurrency:
+  group: coordination-game-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read # gh run list in deploy-base-sha.sh
@@ -94,6 +99,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -202,6 +208,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' && inputs.target == 'devnet'))
     needs: [test, changes]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Serialize deploys to a cluster; never cancel one mid-upload.
     concurrency:
       group: coordination-game-deploy-devnet
@@ -296,12 +303,8 @@ jobs:
           SOLANA_RPC_URL: ${{ secrets.SOLANA_RPC_URL_DEVNET }}
         run: |
           set -euo pipefail
-          # No toolchain setup here on purpose: this job already ran
-          # pnpm/action-setup, setup-node and `pnpm install --frozen-lockfile`
-          # before building. Re-adding them is what caused every failure on this
-          # step — npm against a pnpm tree, then a second pnpm/action-setup with
-          # no version. Just use what the job already has.
-          pnpm dlx tsx@4.23.15 scripts/reconcile-solana-stake.ts --cluster devnet --apply
+          # Uses frozen workspace devDependency `tsx` installed via `pnpm install --frozen-lockfile`.
+          pnpm exec tsx scripts/reconcile-solana-stake.ts --cluster devnet --apply
 
       - name: Initialize / upgrade on-chain IDL (best effort)
         # Off-chain consumers use the SDK's bundled IDL, not the on-chain
@@ -353,6 +356,7 @@ jobs:
     environment: mainnet
     needs: [test, changes, deploy-devnet]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write # Workload Identity Federation for the premium RPC secret read
@@ -487,32 +491,8 @@ jobs:
           SOLANA_RPC_URL: ${{ env.MAINNET_RPC }}
         run: |
           set -euo pipefail
-          # `pnpm dlx`, matching deploy-devnet: tsx is NOT a dependency of this
-          # repo, so dlx is what supplies the binary. The script's own imports
-          # then resolve from the node_modules that the install step above
-          # creates — dlx only isolates the TOOL, not the CWD's module lookup.
-          #
-          # This step failed on SIX consecutive commits (dcfa8c5..561ed86) with
-          # `Cannot find module '@solana/web3.js'`. The cause was the MISSING
-          # INSTALL, not dlx: the comment that used to sit here asserted the job
-          # had already run `pnpm install --frozen-lockfile`, and it never did.
-          # The comment above the pnpm setup block said the opposite and was the
-          # correct one — two adjacent comments contradicted each other and the
-          # false one won.
-          #
-          # Switching dlx -> exec looked like the tidier fix and was wrong: it
-          # removed the only thing providing tsx, turning the failure into
-          # `Command "tsx" not found`. Install + dlx is the combination that
-          # works, and it is verified end to end against mainnet read-only:
-          #   registry wants stake_lamports = 68482585
-          #   on-chain stake_lamports = 68482585
-          #   PASS: chain already matches the registry
-          # so the --apply below is a no-op today.
-          #
-          # Every one of those six runs still deployed to mainnet successfully at
-          # the previous step and then skipped "Verify upgrade authority", so the
-          # breakage was invisible unless you opened the job.
-          pnpm dlx tsx@4.23.15 scripts/reconcile-solana-stake.ts --cluster mainnet --apply
+          # Uses frozen workspace devDependency `tsx` installed via `pnpm install --frozen-lockfile` (S22-P1-02).
+          pnpm exec tsx scripts/reconcile-solana-stake.ts --cluster mainnet --apply
 
 
       - name: Verify upgrade authority (mainnet)

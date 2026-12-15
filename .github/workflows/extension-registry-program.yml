@@ -32,12 +32,17 @@ on:
           - devnet
           - mainnet
 
+concurrency:
+  group: extension-registry-program-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read # gh run list in deploy-base-sha.sh
@@ -64,6 +69,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -135,6 +141,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' && inputs.target == 'devnet'))
     needs: [test, changes]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     concurrency:
       group: extension-registry-deploy-devnet
       cancel-in-progress: false
@@ -218,6 +225,7 @@ jobs:
     environment: mainnet
     needs: [test, changes, deploy-devnet]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write # Workload Identity Federation for the GCP secret read below
@@ -305,7 +313,7 @@ jobs:
         run: solana program close --buffers --url "$MAINNET_RPC" --keypair ~/.config/solana/id.json || true
 
       - name: Initialize GlobalState (idempotent)
-        run: pnpm dlx tsx@4.23.15 scripts/init-extension-registry.ts
+        run: pnpm exec tsx scripts/init-extension-registry.ts
         env:
           RPC_URL: ${{ env.MAINNET_RPC }}
 

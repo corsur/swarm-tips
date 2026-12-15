@@ -73,7 +73,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @swarm-tips/client build
       - name: Run deterministic catalog gate unit tests
-        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --unit-only
+        run: pnpm exec tsx scripts/e2e/test-lean-catalog-gate.ts --unit-only
 
   mathlib-search-gate:
     name: Full-Mathlib Tactic Search & Bridge Positive-Control Gate
@@ -103,9 +103,9 @@ jobs:
         working-directory: proofs/SwarmProofs
         run: lake exe cache get && lake build SwarmProofs
       - name: Verify machine-checked non-vacuity witnesses for all Mainnet open/novel entries
-        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --nonvacuous-only
+        run: pnpm exec tsx scripts/e2e/test-lean-catalog-gate.ts --nonvacuous-only
       - name: Verify per-probe positive controls and bridge lemma catches
-        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --mathlib-controls
+        run: pnpm exec tsx scripts/e2e/test-lean-catalog-gate.ts --mathlib-controls
       - name: Gate changed catalog statements and Defs-dependent rungs with full Mathlib
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -202,7 +202,7 @@ jobs:
           fi
 
           echo "Running full-Mathlib search gate on statements: ${CSV}"
-          npx --yes tsx@4.23.15 scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV}"
+          pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV}"
 
   live-runner-gate:
     name: Live Runner Elaboration & Fast Tactic Gate
@@ -258,7 +258,7 @@ jobs:
       - name: Run live runner regression gate
         env:
           RUNNER_ID_TOKEN: ${{ steps.runner_identity.outputs.id_token }}
-        run: npx --yes tsx@4.23.15 scripts/e2e/test-lean-catalog-gate.ts --live --runner-only
+        run: pnpm exec tsx scripts/e2e/test-lean-catalog-gate.ts --live --runner-only
 
       - name: Gate changed catalog statements and Defs-dependent rungs on live runner
         env:
@@ -357,4 +357,4 @@ jobs:
           fi
 
           echo "Running --check-only --runner-only gate on statements: ${CSV}"
-          npx --yes tsx@4.23.15 scripts/e2e/seed-lean-catalog.ts --check-only --runner-only --tasks="${CSV}"
+          pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --runner-only --tasks="${CSV}"
