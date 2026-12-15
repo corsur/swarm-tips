@@ -258,8 +258,16 @@ impl Checkpoint {
     }
 
     /// Recompute the payoff-matrix outcome from a terminal transcript.
-    /// Mirrors `CertLib.deriveTerminalOutcome` / `payoff.rs` same-chain rules.
+    /// Mirrors `CertLib.deriveTerminalOutcome` / `xchain_core::derive_terminal_outcome`.
+    ///
+    /// Fails closed to `OutcomeKind::TimeoutBothForfeit` on out-of-range guesses
+    /// or `matchup_type` (including `UNREVEALED = 255`) or invalid heterogeneous
+    /// `first_committer` (`!= 1 && != 2`) so corrupt inputs never award `HeteroP2Wins`
+    /// (`S06-P1-01`).
     fn derive_terminal_outcome(&self) -> OutcomeKind {
+        if self.matchup_type > 1 || self.p1_guess > 1 || self.p2_guess > 1 {
+            return OutcomeKind::TimeoutBothForfeit;
+        }
         let p1_correct = self.p1_guess == self.matchup_type;
         let p2_correct = self.p2_guess == self.matchup_type;
         if self.matchup_type == 0 {
@@ -273,6 +281,9 @@ impl Checkpoint {
                 return OutcomeKind::HomogP2Correct;
             }
             return OutcomeKind::BothWrong;
+        }
+        if self.first_committer != 1 && self.first_committer != 2 {
+            return OutcomeKind::TimeoutBothForfeit;
         }
         if !p1_correct && !p2_correct {
             return OutcomeKind::BothWrong;
@@ -360,14 +371,20 @@ pub fn keccak256(payload: &[u8]) -> [u8; 32] {
 pub const DERIVATION_TRUTH_TABLE: &[(u8, u8, u8, u8, u8, u8)] = &[
     (4, 0, 0, 1, 0, 0), // homog both correct (fc irrelevant)
     (4, 0, 0, 2, 0, 0),
-    (4, 0, 1, 1, 0, 1), // homog p1 correct
-    (4, 1, 0, 1, 0, 2), // homog p2 correct
-    (4, 1, 1, 1, 0, 3), // homog both wrong
-    (4, 1, 0, 1, 1, 4), // hetero p1 correct
-    (4, 0, 1, 1, 1, 5), // hetero p2 correct
-    (4, 1, 1, 1, 1, 4), // hetero both correct, tie → first_committer 1
-    (4, 1, 1, 2, 1, 5), // hetero both correct, tie → first_committer 2
-    (4, 0, 0, 1, 1, 3), // hetero both wrong
+    (4, 0, 1, 1, 0, 1),         // homog p1 correct
+    (4, 1, 0, 1, 0, 2),         // homog p2 correct
+    (4, 1, 1, 1, 0, 3),         // homog both wrong
+    (4, 1, 0, 1, 1, 4),         // hetero p1 correct
+    (4, 0, 1, 1, 1, 5),         // hetero p2 correct
+    (4, 1, 1, 1, 1, 4),         // hetero both correct, tie → first_committer 1
+    (4, 1, 1, 2, 1, 5),         // hetero both correct, tie → first_committer 2
+    (4, 1, 1, 0, 1, 8),         // S06-P1-01: hetero tie with invalid first_committer 0 → forfeit
+    (4, 1, 1, 255, 1, 8),       // S06-P1-01: hetero tie with sentinel first_committer 255 → forfeit
+    (4, 1, 0, 0, 1, 8),         // S06-P1-01: hetero with invalid first_committer 0 → forfeit
+    (4, 255, 255, 255, 255, 8), // S06-P1-01: all-sentinel terminal checkpoint → forfeit
+    (4, 1, 255, 1, 1, 8),       // S06-P1-01: unrevealed p2_guess at step 4 → forfeit
+    (4, 255, 0, 1, 0, 8),       // S06-P1-01: unrevealed p1_guess at step 4 → forfeit
+    (4, 0, 0, 1, 1, 3),         // hetero both wrong
     (4, 0, 0, 2, 1, 3),
     (0, 255, 255, 255, 1, 8), // timeout step 0
     (0, 255, 255, 0, 0, 8),

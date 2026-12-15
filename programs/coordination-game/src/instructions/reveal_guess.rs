@@ -128,6 +128,7 @@ pub(crate) fn reveal_matchup_if_first(game: &mut Game, r_matchup: Option<[u8; 32
 
 fn finalize_game(ctx: Context<RevealGuess>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
+    let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
     let game_id = ctx.accounts.game.game_id;
     let tournament_id = ctx.accounts.game.tournament_id;
     let outcome = compute_finalization(
@@ -153,6 +154,7 @@ fn finalize_game(ctx: Context<RevealGuess>) -> Result<()> {
         &ctx.accounts.treasury.to_account_info(),
         &ctx.accounts.tournament.to_account_info(),
         &outcome,
+        zero_byte_rent_floor,
     )?;
     emit!(GameResolved {
         game_id,
@@ -211,11 +213,15 @@ pub struct RevealGuess<'info> {
     /// CHECK: DAO treasury — validated against global_config.treasury
     #[account(mut, address = global_config.treasury)]
     pub treasury: UncheckedAccount<'info>,
-    /// CHECK: Destination for player one's stake return — verified by game.player_one
-    #[account(mut, address = game.player_one)]
+    /// CHECK: Destination for player one's stake return — verified by game.player_one.
+    /// Not `#[account(mut)]` so an executable player demoted by Agave cannot freeze
+    /// `2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0.
+    #[account(address = game.player_one)]
     pub player_one_wallet: UncheckedAccount<'info>,
-    /// CHECK: Destination for player two's stake return — verified by game.player_two
-    #[account(mut, address = game.player_two)]
+    /// CHECK: Destination for player two's stake return — verified by game.player_two.
+    /// Not `#[account(mut)]` so an executable player demoted by Agave cannot freeze
+    /// `2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0.
+    #[account(address = game.player_two)]
     pub player_two_wallet: UncheckedAccount<'info>,
 }
 

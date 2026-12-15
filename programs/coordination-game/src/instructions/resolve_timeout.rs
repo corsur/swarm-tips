@@ -1,6 +1,8 @@
 use crate::errors::CoordinationError;
 use crate::events::TimeoutSlash;
-use crate::instructions::utils::{compute_treasury_split, transfer_lamports};
+use crate::instructions::utils::{
+    compute_treasury_split, transfer_lamports, transfer_lamports_or_fallback,
+};
 use crate::state::{
     Game, GameState, GlobalConfig, PlayerProfile, Tournament, REVEAL_TIMEOUT_SLOTS,
 };
@@ -15,6 +17,7 @@ pub fn resolve_timeout(ctx: Context<ResolveTimeout>) -> Result<()> {
         CoordinationError::InvalidGameState,
     );
     let clock = Clock::get()?;
+    let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
     let outcome = find_timeout(game, clock.slot)?;
     let resolved = compute_timeout_result(&outcome, game.stake_lamports)?;
     let stake_lamports = game.stake_lamports;
@@ -57,7 +60,13 @@ pub fn resolve_timeout(ctx: Context<ResolveTimeout>) -> Result<()> {
     )?;
     let game_id = ctx.accounts.game.game_id;
     if let Some(winner) = winner_wallet {
-        transfer_lamports(&game_info, &winner, resolved.both_stakes)?;
+        transfer_lamports_or_fallback(
+            &game_info,
+            &winner,
+            &treasury_info,
+            resolved.both_stakes,
+            zero_byte_rent_floor,
+        )?;
     }
     if treasury_share > 0 {
         transfer_lamports(&game_info, &treasury_info, treasury_share)?;
@@ -354,11 +363,15 @@ pub struct ResolveTimeout<'info> {
     /// CHECK: DAO treasury — validated against global_config.treasury
     #[account(mut, address = global_config.treasury)]
     pub treasury: UncheckedAccount<'info>,
-    /// CHECK: Verified by address constraint against game.player_one
-    #[account(mut, address = game.player_one)]
+    /// CHECK: Verified by address constraint against game.player_one.
+    /// Not `#[account(mut)]` so an executable player demoted by Agave cannot freeze
+    /// `resolve_timeout` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0.
+    #[account(address = game.player_one)]
     pub player_one_wallet: UncheckedAccount<'info>,
-    /// CHECK: Verified by address constraint against game.player_two
-    #[account(mut, address = game.player_two)]
+    /// CHECK: Verified by address constraint against game.player_two.
+    /// Not `#[account(mut)]` so an executable player demoted by Agave cannot freeze
+    /// `resolve_timeout` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0.
+    #[account(address = game.player_two)]
     pub player_two_wallet: UncheckedAccount<'info>,
     /// Caller receives no prize but pays the transaction fee; rent reclaim via close_game
     pub caller: Signer<'info>,

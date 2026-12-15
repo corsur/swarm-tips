@@ -405,6 +405,87 @@ pub fn plan_sweep_closed_advance(
     })
 }
 
+/// Effective rent floor for an `Advance` vault (`F-P0-05` / `S03-P0-03`).
+///
+/// Returns `max(pinned_rent_lamports, live_rent_lamports)` so:
+/// - A rent drop (e.g. SIMD-0194 lowering lamports/byte-year) can NEVER unlock
+///   the backer's deposited rent as "routed earnings" (forging recoupment or
+///   diverting the backer's rent to the recipient).
+/// - A rent increase (or a legacy pre-upgrade account with `pinned_rent_lamports == 0`)
+///   still respects `live_rent_lamports` so the account remains rent-exempt.
+pub fn effective_rent_floor(pinned_rent_lamports: u64, live_rent_lamports: u64) -> u64 {
+    if pinned_rent_lamports > live_rent_lamports {
+        pinned_rent_lamports
+    } else {
+        live_rent_lamports
+    }
+}
+
+/// How `route_and_recoup` should deliver a planned lamport payout (`F-P0-04` / `S03-P0-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CreditabilityDisposition {
+    /// Target account can be credited directly (`amount` lamports transferred to target).
+    Direct = 0,
+    /// Target is an empty System account whose post-credit balance would still be
+    /// below Solana's 0-byte rent-exempt minimum (`InsufficientFundsForRent`).
+    /// Retain the sub-rent dust in the vault instead of reverting the transaction.
+    RetainSubRentDust = 1,
+    /// Target is permanently uncreditable (executable or forbidden builtin/sysvar).
+    /// Redirect the payout to the protocol fallback destination.
+    RedirectToFallback = 2,
+}
+
+/// Pure Aeneas-clean classification of a planned lamport delivery (`F-P0-04` / `S03-P0-01`).
+pub fn classify_delivery(
+    amount: u64,
+    is_permanently_uncreditable: bool,
+    is_empty_system_account: bool,
+    current_lamports: u64,
+    zero_byte_rent_floor: u64,
+) -> CreditabilityDisposition {
+    if amount == 0 {
+        return CreditabilityDisposition::Direct;
+    }
+    if is_permanently_uncreditable {
+        return CreditabilityDisposition::RedirectToFallback;
+    }
+    if is_empty_system_account && current_lamports.saturating_add(amount) < zero_byte_rent_floor {
+        return CreditabilityDisposition::RetainSubRentDust;
+    }
+    CreditabilityDisposition::Direct
+}
+
+/// Returns `true` iff residual `surplus` above `rent_floor` on a fully-recouped
+/// `Advance` PDA cannot be delivered to `recipient` via `route_and_recoup`
+/// (either `recipient` is permanently uncreditable, OR `recipient` is an empty
+/// System account and `recipient_lamports + surplus < zero_byte_rent_floor`),
+/// allowing `close_advance` to break the 1-lamport dust / executable-recipient
+/// deadlock (`F-P0-04` / `S03-P0-01`) while still rejecting `VaultNotDrained`
+/// whenever `recipient` IS creditable.
+pub fn can_sweep_surplus_on_close(
+    surplus: u64,
+    recipient_permanently_uncreditable: bool,
+    recipient_is_empty_system: bool,
+    recipient_lamports: u64,
+    zero_byte_rent_floor: u64,
+) -> bool {
+    if surplus == 0 {
+        return false;
+    }
+    match classify_delivery(
+        surplus,
+        recipient_permanently_uncreditable,
+        recipient_is_empty_system,
+        recipient_lamports,
+        zero_byte_rent_floor,
+    ) {
+        CreditabilityDisposition::Direct => false,
+        CreditabilityDisposition::RetainSubRentDust
+        | CreditabilityDisposition::RedirectToFallback => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +876,111 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn f_p0_05_simd_0194_rent_drop_cannot_forge_recoupment_or_confiscate_backer_rent() {
+        let pinned_rent: u64 = RENT_FLOOR; // 1_678_080 at open_advance
+        let simd_0194_live_rent: u64 = 621_000;
+        let floor = effective_rent_floor(pinned_rent, simd_0194_live_rent);
+        assert_eq!(floor, pinned_rent);
+
+        // Legacy account with pinned_rent == 0 transparently falls back to live rent.
+        assert_eq!(
+            effective_rent_floor(0, simd_0194_live_rent),
+            simd_0194_live_rent
+        );
+        // Rent increase still respects live rent.
+        assert_eq!(effective_rent_floor(pinned_rent, 2_500_000), 2_500_000);
+
+        // Fresh 1_000_000 advance holding only pinned_rent after SIMD-0194 rent drop:
+        // zero forged recoupment, zero lamports drained to recipient, default still works,
+        // and close after real earnings returns full pinned_rent to backer.
+        let active = advance_state_from_live(1_000_000, 0, 1_765_000_000);
+        let r = plan_recoup(active, pinned_rent, floor).unwrap();
+        assert_eq!(r.to_backer, 0);
+        assert_eq!(r.to_recipient, 0);
+        assert_eq!(r.new_recouped, 0);
+        assert_eq!(r.remaining_balance, pinned_rent);
+
+        let def = plan_mark_default(active, pinned_rent, floor, true, true).unwrap();
+        assert_eq!(def.to_backer, 0);
+        assert_eq!(def.rent_to_backer, pinned_rent);
+
+        let earned = pinned_rent.checked_add(1_000_000).unwrap();
+        let r_paid = plan_recoup(active, earned, floor).unwrap();
+        assert_eq!(r_paid.to_backer, 1_000_000);
+        assert_eq!(r_paid.to_recipient, 0);
+        assert_eq!(r_paid.remaining_balance, pinned_rent);
+        assert_eq!(r_paid.next_state.status, AdvanceStatusCore::Recouped);
+
+        let closed = plan_close_advance(r_paid.next_state, pinned_rent, floor, true).unwrap();
+        assert_eq!(closed.rent_to_backer, pinned_rent);
+    }
+
+    #[test]
+    fn f_p0_04_classify_delivery_and_close_sweep_break_dust_and_executable_deadlocks() {
+        const ZERO_BYTE_RENT: u64 = 890_880;
+
+        // Zero amount is always Direct (no-op).
+        assert_eq!(
+            classify_delivery(0, true, true, 0, ZERO_BYTE_RENT),
+            CreditabilityDisposition::Direct
+        );
+        // Executable / forbidden recipient -> RedirectToFallback regardless of balance.
+        assert_eq!(
+            classify_delivery(10_000_000, true, false, 5_000_000, ZERO_BYTE_RENT),
+            CreditabilityDisposition::RedirectToFallback
+        );
+        assert!(can_sweep_surplus_on_close(
+            10_000_000,
+            true,
+            false,
+            5_000_000,
+            ZERO_BYTE_RENT
+        ));
+        // 0-lamport empty System recipient + 1-lamport dust -> RetainSubRentDust, sweepable on close.
+        assert_eq!(
+            classify_delivery(1, false, true, 0, ZERO_BYTE_RENT),
+            CreditabilityDisposition::RetainSubRentDust
+        );
+        assert!(can_sweep_surplus_on_close(
+            1,
+            false,
+            true,
+            0,
+            ZERO_BYTE_RENT
+        ));
+        assert!(can_sweep_surplus_on_close(
+            ZERO_BYTE_RENT.checked_sub(1).unwrap(),
+            false,
+            true,
+            0,
+            ZERO_BYTE_RENT
+        ));
+        // 0-lamport empty System recipient + >= ZERO_BYTE_RENT -> Direct, NOT sweepable on close!
+        assert_eq!(
+            classify_delivery(ZERO_BYTE_RENT, false, true, 0, ZERO_BYTE_RENT),
+            CreditabilityDisposition::Direct
+        );
+        assert!(!can_sweep_surplus_on_close(
+            ZERO_BYTE_RENT,
+            false,
+            true,
+            0,
+            ZERO_BYTE_RENT
+        ));
+        // Funded normal wallet + 1-lamport payout -> Direct, NOT sweepable on close!
+        assert_eq!(
+            classify_delivery(1, false, true, ZERO_BYTE_RENT, ZERO_BYTE_RENT),
+            CreditabilityDisposition::Direct
+        );
+        assert!(!can_sweep_surplus_on_close(
+            1,
+            false,
+            true,
+            ZERO_BYTE_RENT,
+            ZERO_BYTE_RENT
+        ));
     }
 }

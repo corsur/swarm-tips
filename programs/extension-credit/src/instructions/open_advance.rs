@@ -130,7 +130,7 @@ pub fn open_advance(ctx: Context<OpenAdvance>, advance_lamports: u64) -> Result<
         &crate::ID,
     )?;
 
-    // 4. Write the Advance discriminator + state fields.
+    // 4. Write the Advance discriminator + state fields (pinning rent_lamports for F-P0-05).
     let state = Advance {
         backer: backer_key,
         recipient: recipient_key,
@@ -138,7 +138,8 @@ pub fn open_advance(ctx: Context<OpenAdvance>, advance_lamports: u64) -> Result<
         recouped_lamports: plan.next_state.recouped_lamports,
         created_at: plan.next_state.opened_at,
         bump,
-        _reserved: [0u8; 16],
+        rent_lamports: flows.backer_to_advance_rent,
+        _reserved: [0u8; 8],
     };
     let mut data = advance_ai.try_borrow_mut_data()?;
     state.try_serialize(&mut &mut data[..])?;
@@ -284,7 +285,8 @@ mod tests {
             recouped_lamports: 0,
             created_at: 1_765_000_000,
             bump: 253,
-            _reserved: [0u8; 16],
+            rent_lamports: 1_678_080,
+            _reserved: [0u8; 8],
         };
         let mut buf = [0u8; Advance::SPACE];
         state.try_serialize(&mut &mut buf[..]).unwrap();
@@ -295,5 +297,6 @@ mod tests {
         assert_eq!(decoded.recouped_lamports, 0);
         assert_eq!(decoded.created_at, 1_765_000_000);
         assert_eq!(decoded.bump, 253);
+        assert_eq!(decoded.rent_lamports, 1_678_080);
     }
 }

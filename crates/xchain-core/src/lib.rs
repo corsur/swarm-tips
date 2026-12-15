@@ -50,6 +50,9 @@ pub const PLAYER_IS_P1_MASK: u8 = 0x01;
 pub const CLAIM_EXTENDED_FLAG: u8 = 0x02;
 /// Bit 2 of `XChainMatch::player_is_p1`: match entered `Claiming` via the late-mirror window.
 pub const LATE_MIRROR_CLAIM_FLAG: u8 = 0x04;
+/// Bit 3 of `XChainMatch::player_is_p1`: operator mirror-lock clamped `tranche_lamports`
+/// to `pool.free_lamports` to preserve solvency without reverting `PoolInsufficient` (`F-P0-02`).
+pub const MIRROR_LOCK_CLAMPED_FLAG: u8 = 0x08;
 
 /// Cross-chain match lifecycle status mirroring `state::xchain::XChainStatus` byte-for-byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +249,16 @@ pub fn set_late_mirror_claim_flag(flags: u8) -> u8 {
     flags | LATE_MIRROR_CLAIM_FLAG
 }
 
+/// Returns `true` iff bit 3 (`MIRROR_LOCK_CLAMPED_FLAG`) is set.
+pub fn flag_is_mirror_lock_clamped(flags: u8) -> bool {
+    (flags & MIRROR_LOCK_CLAMPED_FLAG) != 0
+}
+
+/// Sets bit 3 (`MIRROR_LOCK_CLAMPED_FLAG`) without disturbing any other flag bits.
+pub fn set_mirror_lock_clamped_flag(flags: u8) -> u8 {
+    flags | MIRROR_LOCK_CLAMPED_FLAG
+}
+
 // ---------------------------------------------------------------------------
 // Outcome wire conversion & classification
 // ---------------------------------------------------------------------------
@@ -335,13 +348,17 @@ pub fn outcome_local_won(outcome: XOutcomeCore, local_is_p1: bool) -> bool {
 }
 
 /// Recomputes the payoff-matrix outcome from a terminal transcript (`step_count == 4`).
-/// Mirrors `cert.rs::CheckpointArg::derive_terminal_outcome` and `CertLib.deriveTerminalOutcome`.
+/// Mirrors `chain_core::cert_schema::Checkpoint::derive_terminal_outcome` and
+/// `CertLib.deriveTerminalOutcome` (`S06-P1-01` fail-closed on invalid/sentinel fields).
 pub fn derive_terminal_outcome(
     p1_guess: u8,
     p2_guess: u8,
     first_committer: u8,
     matchup_type: u8,
 ) -> XOutcomeCore {
+    if matchup_type > 1 || p1_guess > 1 || p2_guess > 1 {
+        return XOutcomeCore::TimeoutBothForfeit;
+    }
     let p1_correct = p1_guess == matchup_type;
     let p2_correct = p2_guess == matchup_type;
     if matchup_type == 0 {
@@ -355,6 +372,9 @@ pub fn derive_terminal_outcome(
             return XOutcomeCore::HomogP2Correct;
         }
         return XOutcomeCore::BothWrong;
+    }
+    if first_committer != 1 && first_committer != 2 {
+        return XOutcomeCore::TimeoutBothForfeit;
     }
     if !p1_correct && !p2_correct {
         return XOutcomeCore::BothWrong;
@@ -1059,16 +1079,54 @@ pub fn plan_daily_tranche_rollover(
     })
 }
 
-/// Transitions `Funded -> Locked`, moving `tranche_lamports` from `pool.free_lamports`
+/// Rolling-window update for `is_operator` mirror-locks (`F-P0-02` / `S02-P0-01`).
+///
+/// Rolls over the window on `now >= window_end` and saturating-adds `tranche_lamports`
+/// into `locked_in_window` WITHOUT reverting `DailyTrancheCapExceeded`, so unsynchronized
+/// cross-chain 24h cap rollovers can never block the watchtower from mirror-locking an
+/// opposite leg while still keeping permissionless callers strictly capped.
+pub fn plan_daily_tranche_rollover_operator(
+    window: DailyTrancheWindow,
+    tranche_lamports: u64,
+    now: i64,
+) -> Result<DailyTrancheWindow, XChainCoreError> {
+    if window.window_secs <= 0 {
+        return Err(XChainCoreError::BadConfig);
+    }
+    let window_end = window
+        .window_start
+        .checked_add(window.window_secs)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let new_window = now >= window_end;
+    let base_locked = if new_window {
+        0u64
+    } else {
+        window.locked_in_window
+    };
+    let next_locked = base_locked.saturating_add(tranche_lamports);
+    let next_start = if new_window { now } else { window.window_start };
+    Ok(DailyTrancheWindow {
+        daily_tranche_cap: window.daily_tranche_cap,
+        window_start: next_start,
+        locked_in_window: next_locked,
+        window_secs: window.window_secs,
+    })
+}
+
+/// Transitions `Funded -> Locked`, moving `effective_tranche` from `pool.free_lamports`
 /// to `pool.locked_lamports`, enforcing `max_tranche_lamports`, pool solvency, optional
 /// rolling daily tranche cap/window rollover, `2 * skew_margin_secs < claim_window_secs <= max_claim_window_secs`,
 /// and W2-CRIT-1 split lock window / CRIT-2 lock-vs-refundNoCert deadline separation:
-/// - If `is_operator`: exclusive mirror-lock grace window `(fund_deadline - 2*skew, fund_deadline]`,
-///   enforcing `now <= m.fund_deadline` and `now < m.match_deadline` (bypassing `quote_valid_until`
-///   and the `2 * skew` player buffer).
+/// - If `is_operator` (`F-P0-02` / `S02-P0-01`): exclusive mirror-lock grace window
+///   `(fund_deadline - 2*skew, fund_deadline]`, enforcing `now <= m.fund_deadline` and
+///   `now < m.match_deadline`, exempt from `DailyTrancheCapExceeded` (saturating-added
+///   into window) and exempt from `PoolInsufficient` (clamping `effective_tranche` to
+///   `pool.free_lamports` and setting `MIRROR_LOCK_CLAMPED_FLAG` when clamped so pool
+///   solvency `free + locked` is strictly conserved while blocking risk-free `refundNoCert`).
 /// - Otherwise (`!is_operator`): enforces `check_quote_freshness`, `now <= m.fund_deadline`,
 ///   `now + 2 * pool.skew_margin_secs <= m.fund_deadline`,
-///   `quote_timestamp + quote_max_age_secs <= m.fund_deadline`, and `now < m.match_deadline`.
+///   `quote_timestamp + quote_max_age_secs <= m.fund_deadline`, `now < m.match_deadline`,
+///   `tranche_lamports <= pool.free_lamports`, and `daily_tranche_cap`.
 #[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
 pub fn plan_lock_tranche(
     m: CoreXMatch,
@@ -1113,9 +1171,13 @@ pub fn plan_lock_tranche(
     if tranche_lamports > pool.max_tranche_lamports {
         return Err(XChainCoreError::TrancheTooLarge);
     }
-    if tranche_lamports > pool.free_lamports {
+    let (effective_tranche, mirror_clamped) = if tranche_lamports <= pool.free_lamports {
+        (tranche_lamports, false)
+    } else if is_operator {
+        (pool.free_lamports, true)
+    } else {
         return Err(XChainCoreError::PoolInsufficient);
-    }
+    };
     let min_window = pool
         .skew_margin_secs
         .checked_mul(2)
@@ -1124,7 +1186,17 @@ pub fn plan_lock_tranche(
         return Err(XChainCoreError::BadConfig);
     }
     let next_daily_window = match daily_window {
-        Some(w) => Some(plan_daily_tranche_rollover(w, tranche_lamports, now)?),
+        Some(w) => {
+            if is_operator {
+                Some(plan_daily_tranche_rollover_operator(
+                    w,
+                    effective_tranche,
+                    now,
+                )?)
+            } else {
+                Some(plan_daily_tranche_rollover(w, effective_tranche, now)?)
+            }
+        }
         None => None,
     };
     let window_end = claim_window_end(
@@ -1134,15 +1206,18 @@ pub fn plan_lock_tranche(
     )?;
     let next_free = pool
         .free_lamports
-        .checked_sub(tranche_lamports)
+        .checked_sub(effective_tranche)
         .ok_or(XChainCoreError::ArithmeticOverflow)?;
     let next_locked = pool
         .locked_lamports
-        .checked_add(tranche_lamports)
+        .checked_add(effective_tranche)
         .ok_or(XChainCoreError::ArithmeticOverflow)?;
 
     let mut next_match = m;
-    next_match.tranche_lamports = tranche_lamports;
+    if mirror_clamped {
+        next_match.flags = set_mirror_lock_clamped_flag(next_match.flags);
+    }
+    next_match.tranche_lamports = effective_tranche;
     next_match.locked_at = now;
     next_match.claim_window_secs = claim_window_secs;
     next_match.claim_window_end = window_end;
@@ -3084,6 +3159,187 @@ mod tests {
         assert_eq!(
             plan_open_xclaim(m, pool, cp4_lose, 23_601),
             Err(XChainCoreError::DeadlinePassed)
+        );
+    }
+
+    #[test]
+    fn f_p0_02_operator_mirror_lock_exempts_daily_cap_and_clamps_pool_free_with_solvency_conservation(
+    ) {
+        let mut pool = sample_pool();
+        pool.free_lamports = 15_000_000; // strictly less than requested tranche 40_000_000
+        pool.locked_lamports = 5_000_000;
+        let total_pool_before = pool
+            .free_lamports
+            .checked_add(pool.locked_lamports)
+            .unwrap();
+
+        let m = plan_create_xmatch(true, 20_000_000, 10_000, 20_000, 5_000).unwrap();
+        // Exhausted daily cap window (`locked_in_window == daily_tranche_cap`).
+        let capped_window = DailyTrancheWindow {
+            daily_tranche_cap: 40_000_000,
+            window_start: 5_000,
+            locked_in_window: 40_000_000,
+            window_secs: 86_400,
+        };
+
+        // Non-operator reverts PoolInsufficient when free < tranche.
+        assert_eq!(
+            plan_lock_tranche(
+                m,
+                pool,
+                Some(capped_window),
+                40_000_000,
+                3_600,
+                5_000,
+                60,
+                5_000,
+                false,
+            ),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        // Non-operator reverts DailyTrancheCapExceeded even when pool has ample free lamports.
+        let mut ample_pool = pool;
+        ample_pool.free_lamports = 100_000_000;
+        assert_eq!(
+            plan_lock_tranche(
+                m,
+                ample_pool,
+                Some(capped_window),
+                40_000_000,
+                3_600,
+                5_000,
+                60,
+                5_000,
+                false,
+            ),
+            Err(XChainCoreError::DailyTrancheCapExceeded)
+        );
+
+        // Operator mirror-lock SUCCEEDS even with exhausted daily cap AND insufficient free pool:
+        // clamps tranche to pool.free_lamports, sets MIRROR_LOCK_CLAMPED_FLAG, and preserves
+        // pool.free + pool.locked exactly!
+        let locked = plan_lock_tranche(
+            m,
+            pool,
+            Some(capped_window),
+            40_000_000,
+            3_600,
+            1_000,
+            60,
+            9_500,
+            true,
+        )
+        .unwrap();
+        assert_eq!(locked.xmatch.status, XMatchStatusCore::Locked);
+        assert_eq!(locked.xmatch.tranche_lamports, 15_000_000);
+        assert!(flag_is_mirror_lock_clamped(locked.xmatch.flags));
+        assert_eq!(locked.pool.free_lamports, 0);
+        assert_eq!(locked.pool.locked_lamports, 20_000_000);
+        assert_eq!(
+            locked
+                .pool
+                .free_lamports
+                .checked_add(locked.pool.locked_lamports)
+                .unwrap(),
+            total_pool_before
+        );
+        assert_eq!(locked.daily_window.unwrap().locked_in_window, 55_000_000);
+
+        // Settling LoseAll (P2 wins when local is P1) reimburses stake to pool AND releases
+        // exact clamped tranche back to free_lamports -> zero insolvency!
+        let settled = plan_settle_xmatch(
+            locked.xmatch,
+            locked.pool,
+            outcome_to_u8(XOutcomeCore::HeteroP2Wins),
+            TERMINAL_STEP_COUNT,
+            10_000,
+            5_000,
+            false,
+            20_000_000u64.checked_add(RENT_FLOOR).unwrap(),
+            RENT_FLOOR,
+            locked
+                .xmatch
+                .stake_lamports
+                .checked_add(RENT_FLOOR)
+                .unwrap(),
+            RENT_FLOOR,
+        )
+        .unwrap();
+        assert_eq!(settled.pool.locked_lamports, 5_000_000);
+        assert_eq!(
+            settled.pool.free_lamports,
+            15_000_000u64
+                .checked_add(locked.xmatch.stake_lamports)
+                .unwrap()
+        );
+        assert_eq!(
+            settled.split.to_pool_reimburse,
+            locked.xmatch.stake_lamports
+        );
+        assert_eq!(settled.tranche_consumed, 0);
+
+        // Edge case: pool.free_lamports == 0 -> operator still locks with 0 tranche (blocks refundNoCert!).
+        let mut zero_pool = pool;
+        zero_pool.free_lamports = 0;
+        let locked_zero = plan_lock_tranche(
+            m,
+            zero_pool,
+            Some(capped_window),
+            40_000_000,
+            3_600,
+            1_000,
+            60,
+            9_500,
+            true,
+        )
+        .unwrap();
+        assert_eq!(locked_zero.xmatch.tranche_lamports, 0);
+        assert!(flag_is_mirror_lock_clamped(locked_zero.xmatch.flags));
+        assert_eq!(locked_zero.pool.free_lamports, 0);
+        assert_eq!(locked_zero.pool.locked_lamports, 5_000_000);
+    }
+
+    #[test]
+    fn s06_p1_01_derive_terminal_outcome_fails_closed_on_invalid_first_committer_and_sentinels() {
+        // Hetero tie with invalid first_committer (0, 3, 255) MUST fail closed to TimeoutBothForfeit,
+        // never silently awarding HeteroP2Wins.
+        assert_eq!(
+            derive_terminal_outcome(1, 1, 0, 1),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        assert_eq!(
+            derive_terminal_outcome(1, 1, 3, 1),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        assert_eq!(
+            derive_terminal_outcome(1, 1, 255, 1),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        // Unrevealed sentinel (255) or out-of-range guesses/matchup MUST fail closed to TimeoutBothForfeit.
+        assert_eq!(
+            derive_terminal_outcome(255, 1, 1, 1),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        assert_eq!(
+            derive_terminal_outcome(1, 255, 1, 1),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        assert_eq!(
+            derive_terminal_outcome(0, 0, 1, 2),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        assert_eq!(
+            derive_terminal_outcome(255, 255, 1, 255),
+            XOutcomeCore::TimeoutBothForfeit
+        );
+        // Valid hetero ties still route deterministically to first_committer.
+        assert_eq!(
+            derive_terminal_outcome(1, 1, 1, 1),
+            XOutcomeCore::HeteroP1Wins
+        );
+        assert_eq!(
+            derive_terminal_outcome(1, 1, 2, 1),
+            XOutcomeCore::HeteroP2Wins
         );
     }
 }

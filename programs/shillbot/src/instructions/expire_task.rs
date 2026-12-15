@@ -3,15 +3,21 @@ use anchor_lang::prelude::*;
 use crate::errors::ShillbotError;
 use crate::events::TaskExpired;
 use crate::state::{AgentState, GlobalState, Task};
+use crate::transfers::{close_pda, is_intrinsically_uncreditable};
+
+/// Upper bound on `remaining_accounts` inspected during `expire_task` (Anchor Rule 2).
+const MAX_EXPIRE_REMAINING_ACCOUNTS: usize = 4;
 
 /// Permissionless crank: anyone can call after deadline (Open/Claimed) or
-/// T+verification_timeout verification timeout (Submitted). Returns escrow to client.
+/// T+verification_timeout verification timeout (Submitted). Returns escrow +
+/// rent to client (or treasury fallback via `remaining_accounts` when client is
+/// executable / uncreditable, `F-P0-03`).
 ///
-/// When expiring a Claimed task, the agent's AgentState.claimed_count is
-/// decremented. The agent_state account is optional — it is only required
-/// when the task is in Claimed state.
+/// When expiring a Claimed task, the agent's AgentState account must be passed
+/// as `remaining_accounts[0]` (mut) so `claimed_count` can be decremented.
 pub fn expire_task(ctx: Context<ExpireTask>) -> Result<()> {
     let clock = Clock::get()?;
+    let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
     let task = &ctx.accounts.task;
     let global = &ctx.accounts.global_state;
     let state_at_expiry = task.state;
@@ -23,23 +29,35 @@ pub fn expire_task(ctx: Context<ExpireTask>) -> Result<()> {
         clock.unix_timestamp,
     )
     .map_err(|err| error!(ShillbotError::from(err)))?;
+    let task_info = ctx.accounts.task.to_account_info();
+    require!(
+        plan.escrow_to_client <= task_info.lamports(),
+        ShillbotError::PaymentExceedsEscrow
+    );
+    let client_info = ctx.accounts.client.to_account_info();
+    let close_dest = resolve_expire_close_destination(
+        &client_info,
+        &global.treasury,
+        ctx.remaining_accounts,
+        task_info.lamports(),
+        zero_byte_rent_floor,
+    )?;
 
     // Effects: if task was Claimed, decrement the agent's claim count.
     if plan.decrement_agent_claimed_count {
         decrement_agent_claim_count(ctx.remaining_accounts, ctx.program_id, &task.agent)?;
     }
 
-    let escrow = plan.escrow_to_client;
     let task_id = task.task_id;
     let platform = task.platform;
-    // No state change to commit — the account is about to be closed.
 
-    // Interactions: return escrow to client via lamport transfer.
-    return_escrow(
-        &ctx.accounts.task.to_account_info(),
-        &ctx.accounts.client.to_account_info(),
-        escrow,
-    )?;
+    // Interactions: close task PDA (returns escrow + rent atomically to `close_dest`).
+    match close_dest {
+        ExpireCloseDestination::Client => close_pda(&task_info, &client_info)?,
+        ExpireCloseDestination::RemainingTreasury(idx) => {
+            close_pda(&task_info, &ctx.remaining_accounts[idx])?;
+        }
+    }
 
     emit!(TaskExpired {
         task_id,
@@ -50,26 +68,45 @@ pub fn expire_task(ctx: Context<ExpireTask>) -> Result<()> {
     Ok(())
 }
 
-/// Return the escrow lamports from the task PDA to the client wallet.
-fn return_escrow(task_info: &AccountInfo, client_info: &AccountInfo, escrow: u64) -> Result<()> {
-    let new_task = task_info
-        .lamports()
-        .checked_sub(escrow)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    let new_client = client_info
-        .lamports()
-        .checked_add(escrow)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
-    **task_info.try_borrow_mut_lamports()? = new_task;
-    **client_info.try_borrow_mut_lamports()? = new_client;
-    Ok(())
+/// Destination selector for `expire_task` PDA closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpireCloseDestination {
+    Client,
+    RemainingTreasury(usize),
+}
+
+/// Resolves the close destination for `expire_task`:
+/// - When `client` is creditable, requires `client.is_writable` and closes directly to `client`
+///   (preserving the 3-account ABI with zero extra accounts needed).
+/// - When `client` is executable / forbidden / sub-rent uncreditable (`F-P0-03`), locates the
+///   writable, non-executable `global.treasury` account in `remaining_accounts`.
+pub(crate) fn resolve_expire_close_destination(
+    client: &AccountInfo,
+    treasury_key: &Pubkey,
+    remaining_accounts: &[AccountInfo],
+    total_lamports: u64,
+    zero_byte_rent_floor: u64,
+) -> Result<ExpireCloseDestination> {
+    if !is_intrinsically_uncreditable(client, total_lamports, zero_byte_rent_floor) {
+        require!(client.is_writable, ShillbotError::InvalidPayoutTarget);
+        return Ok(ExpireCloseDestination::Client);
+    }
+    require!(
+        remaining_accounts.len() <= MAX_EXPIRE_REMAINING_ACCOUNTS,
+        ShillbotError::InvalidAccountPairs
+    );
+    for (idx, acc) in remaining_accounts.iter().enumerate() {
+        if acc.key() == *treasury_key && acc.is_writable && !acc.executable {
+            return Ok(ExpireCloseDestination::RemainingTreasury(idx));
+        }
+    }
+    Err(error!(ShillbotError::NotAuthority))
 }
 
 #[derive(Accounts)]
 pub struct ExpireTask<'info> {
     #[account(
         mut,
-        close = client,
         seeds = [
             b"task",
             task.task_id.to_le_bytes().as_ref(),
@@ -83,14 +120,18 @@ pub struct ExpireTask<'info> {
         bump = global_state.bump,
     )]
     pub global_state: Account<'info, GlobalState>,
-    /// CHECK: Validated as task.client.
+    /// CHECK: Validated as `task.client`. Not `#[account(mut)]` so an executable
+    /// client demoted by Agave cannot brick task expiry (`F-P0-03` / `S01-P0-01`);
+    /// writability is enforced inside the handler whenever creditable, else
+    /// `global_state.treasury` is accepted via `remaining_accounts`.
     #[account(
-        mut,
         constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
     )]
-    pub client: AccountInfo<'info>,
+    pub client: UncheckedAccount<'info>,
     // For Claimed tasks, the agent's AgentState account must be passed
     // as the first remaining_account (mut) so claimed_count can be decremented.
+    // If `client` is executable/uncreditable, `global_state.treasury` (mut) may
+    // be passed in `remaining_accounts` as the fallback close destination.
 }
 
 /// Decrement the agent's concurrent claim count when a Claimed task expires.
@@ -284,5 +325,109 @@ mod tests {
         }
         let updated = AgentState::try_deserialize(&mut &ok_data[..]).unwrap();
         assert_eq!(updated.claimed_count, 1);
+    }
+
+    #[test]
+    fn f_p0_03_resolve_expire_close_destination_handles_executable_client_and_blocks_ro_grief() {
+        use anchor_lang::solana_program::bpf_loader_upgradeable;
+
+        const ZERO_BYTE_RENT: u64 = 890_880;
+        let client_key = Pubkey::new_unique();
+        let treasury_key = Pubkey::new_unique();
+        let sys_owner = anchor_lang::system_program::ID;
+        let loader_owner = bpf_loader_upgradeable::ID;
+
+        let mut treasury_lamports = 5_000_000u64;
+        let mut treasury_data = vec![];
+        let treasury_info = AccountInfo::new(
+            &treasury_key,
+            false,
+            true,
+            &mut treasury_lamports,
+            &mut treasury_data,
+            &sys_owner,
+            false,
+            0,
+        );
+
+        // 1. Executable client demoted to read-only -> resolves to remaining_accounts treasury.
+        let mut exec_lamports = 1_141_440u64;
+        let mut exec_data = vec![1u8; 36];
+        let exec_client = AccountInfo::new(
+            &client_key,
+            false,
+            false,
+            &mut exec_lamports,
+            &mut exec_data,
+            &loader_owner,
+            true,
+            0,
+        );
+        assert!(resolve_expire_close_destination(
+            &exec_client,
+            &treasury_key,
+            &[],
+            12_000_000,
+            ZERO_BYTE_RENT
+        )
+        .is_err());
+        assert_eq!(
+            resolve_expire_close_destination(
+                &exec_client,
+                &treasury_key,
+                std::slice::from_ref(&treasury_info),
+                12_000_000,
+                ZERO_BYTE_RENT
+            )
+            .unwrap(),
+            ExpireCloseDestination::RemainingTreasury(0)
+        );
+
+        // 2. Normal non-executable client passed read-only -> MUST REVERT (anti-grief).
+        let mut ro_lamports = 2_000_000u64;
+        let mut ro_data = vec![];
+        let ro_client = AccountInfo::new(
+            &client_key,
+            false,
+            false,
+            &mut ro_lamports,
+            &mut ro_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert!(resolve_expire_close_destination(
+            &ro_client,
+            &treasury_key,
+            std::slice::from_ref(&treasury_info),
+            12_000_000,
+            ZERO_BYTE_RENT
+        )
+        .is_err());
+
+        // 3. Normal writable client -> resolves directly to Client with empty remaining_accounts.
+        let mut ok_lamports = 2_000_000u64;
+        let mut ok_data = vec![];
+        let ok_client = AccountInfo::new(
+            &client_key,
+            false,
+            true,
+            &mut ok_lamports,
+            &mut ok_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert_eq!(
+            resolve_expire_close_destination(
+                &ok_client,
+                &treasury_key,
+                &[],
+                12_000_000,
+                ZERO_BYTE_RENT
+            )
+            .unwrap(),
+            ExpireCloseDestination::Client
+        );
     }
 }

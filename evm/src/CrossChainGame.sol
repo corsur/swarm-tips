@@ -346,9 +346,22 @@ contract CrossChainGame is
     /// @dev Gas is the caller's cost by default; the operator never pays to
     ///      run this. Optional protocol gas subsidy routes through the
     ///      reputation graph program, not an owner wallet.
-    function lockTranche(CertLib.MatchLiveCert calldata cert, bytes calldata operatorSig) external whenNotPaused {
+    function lockTranche(CertLib.MatchLiveCert calldata cert, bytes calldata operatorSig) external {
         Match storage m = matches[cert.matchId];
         if (m.status != Status.Funded) revert InvalidStatus();
+
+        // Split lock window (W2-CRIT-1 / E1-1 / F2-1 / F3-1 / F-P0-02):
+        // - Operator/watchtower (`operatorSigner()` or `owner()`) gets an exclusive
+        //   mirror-lock grace window `(fundDeadline - 2*skew, fundDeadline]` up to
+        //   `block.timestamp <= m.fundDeadline`, bypassing `whenNotPaused`,
+        //   `quoteValidUntil`, the `2*skew` player buffer, `dailyTrancheCapWei`,
+        //   and `PoolInsufficient` (clamping to available `poolFree` for strict
+        //   solvency) so an incident pause or cap/float saturation can never orphan
+        //   an already-locked opposite leg while `refundNoCert` remains unpaused.
+        // - Non-operator callers remain strictly gated by `whenNotPaused`,
+        //   `quoteValidUntil`, `2*skew`, `poolFree >= trancheWei`, and `dailyTrancheCapWei`.
+        bool isOperator = msg.sender == operatorSigner() || msg.sender == owner();
+        if (!isOperator) _requireNotPaused();
 
         CertLib.Leg calldata leg = cert.legB; // leg B is ALWAYS the EVM leg
         // Bind the cert to the funded match — identical to _verifyMatchLive
@@ -359,15 +372,6 @@ contract CrossChainGame is
                 || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei
                 || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
-        // Split lock window (W2-CRIT-1 / E1-1 / F2-1 / F3-1):
-        // - Operator/watchtower (`operatorSigner()` or `owner()`) gets an exclusive
-        //   mirror-lock grace window `(fundDeadline - 2*skew, fundDeadline]` up to
-        //   `block.timestamp <= m.fundDeadline`, bypassing `quoteValidUntil` and the
-        //   `2*skew` player buffer so relay lag or quote expiry can never prevent
-        //   mirror-locking the opposite leg before `refundNoCert` opens at `> F + 2*S`.
-        // - Non-operator callers must lock within `block.timestamp <= quoteValidUntil`,
-        //   `quoteValidUntil <= m.fundDeadline`, and `block.timestamp + 2*skew <= m.fundDeadline`.
-        bool isOperator = msg.sender == operatorSigner() || msg.sender == owner();
         if (isOperator) {
             if (block.timestamp > m.fundDeadline || block.timestamp >= m.matchDeadline) {
                 revert DeadlinePassed();
@@ -388,21 +392,30 @@ contract CrossChainGame is
 
         uint128 trancheWei = leg.tranche;
         if (trancheWei > maxTrancheWei) revert TrancheTooLarge();
-        if (poolFree < trancheWei) revert PoolInsufficient();
+        if (poolFree < trancheWei) {
+            if (!isOperator) revert PoolInsufficient();
+            // F-P0-02: Clamp operator mirror-lock to available `poolFree` so the
+            // match transitions Funded -> Locked (blocking risk-free refundNoCert)
+            // without ever violating `poolFree + poolLocked` solvency.
+            trancheWei = uint128(poolFree);
+            mirrorLockClamped[cert.matchId] = true;
+        }
 
-        // M6: enforce the rolling-24h aggregate tranche-lock cap. Compute the
-        // window-adjusted running total (reset if the window rolled over) and
-        // reject before any pool mutation — a compromised operator key can lock
-        // at most dailyTrancheCapWei per day, bounding pool drain to a rate that
-        // detection + pause can catch.
+        // M6: enforce the rolling-24h aggregate tranche-lock cap for non-operators,
+        // while exempting `isOperator` mirror-locks from reverting so unsynchronized
+        // cross-chain cap rollovers can never orphan an already-locked opposite leg.
+        // Operator mirror-locks still accrue into `trancheLockedInWindow` (saturating
+        // at uint128.max) so permissionless locks remain strictly bounded.
         bool newWindow = block.timestamp >= uint256(trancheWindowStart) + TRANCHE_WINDOW_SECS;
         uint256 windowLocked = newWindow ? 0 : trancheLockedInWindow;
-        if (windowLocked + trancheWei > dailyTrancheCapWei) revert DailyTrancheCapExceeded();
+        uint256 nextWindowLocked = windowLocked + trancheWei;
+        if (!isOperator && nextWindowLocked > dailyTrancheCapWei) revert DailyTrancheCapExceeded();
 
         poolFree -= trancheWei;
         poolLocked += trancheWei;
         if (newWindow) trancheWindowStart = uint64(block.timestamp);
-        trancheLockedInWindow = uint128(windowLocked + trancheWei);
+        trancheLockedInWindow =
+            nextWindowLocked > type(uint128).max ? type(uint128).max : uint128(nextWindowLocked);
         m.trancheWei = trancheWei;
         m.lockedAt = uint64(block.timestamp);
         // Snapshot the refund backstop from the config in force at lock time, so a
@@ -882,10 +895,13 @@ contract CrossChainGame is
         returns (bytes32 liveDigest)
     {
         CertLib.Leg calldata leg = cert.legB; // leg B is ALWAYS the EVM leg
+        bool trancheOk = mirrorLockClamped[cert.matchId]
+            ? leg.tranche >= m.trancheWei
+            : leg.tranche == m.trancheWei;
         if (
             leg.chainTag != chainTag || leg.contractId != _contractIdWord()
                 || leg.player != bytes32(uint256(uint160(m.player))) || leg.sessionKey != m.sessionKey
-                || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei || leg.tranche != m.trancheWei
+                || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei || !trancheOk
                 || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
         liveDigest = cert.matchLiveDigest();
@@ -1066,6 +1082,11 @@ contract CrossChainGame is
     ///         a late-mirrored leg can never consume operator float (`tranche`).
     mapping(bytes32 => bool) public lateMirrorClaim;
 
+    /// @notice Appended per-match flag (slot 16) set when an `isOperator` mirror-lock
+    ///         clamped `m.trancheWei` to `poolFree` (`< cert.legB.tranche`) so the leg
+    ///         still transitions `Funded -> Locked` without violating pool solvency (`F-P0-02`).
+    mapping(bytes32 => bool) public mirrorLockClamped;
+
     /// @dev Reserved storage gap for future UUPS upgrades.
-    uint256[47] private __gap;
+    uint256[46] private __gap;
 }
