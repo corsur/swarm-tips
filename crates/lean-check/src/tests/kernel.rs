@@ -1269,3 +1269,252 @@ fn f2_6_name_entry_overhead_export_map_caps_and_flat_dot_aliasing_protection() {
         "{err_overflow}"
     );
 }
+
+#[test]
+fn s05_p1_06_ndjson_rejects_duplicate_keys_bad_safety_types_unknown_keys_and_forged_not_false() {
+    let allow = allowlist();
+
+    // 1. Duplicate JSON object keys (top-level and nested) MUST be rejected fail-closed:
+    let dup_top_axiom = r#"{"in":1,"str":{"pre":0,"str":"propext"}}
+{"in":2,"str":{"pre":0,"str":"sorryAx"}}
+{"in":3,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":4,"str":{"pre":3,"str":"statementProp"}}
+{"in":5,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":4,"us":[]}}
+{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false},"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"def":{"name":4,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":5,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_dup_ax =
+        inspect_lean4export(dup_top_axiom, &allow).expect_err("duplicate top-level key must fail");
+    assert!(
+        err_dup_ax.contains("duplicate JSON object key"),
+        "{err_dup_ax}"
+    );
+
+    let dup_safety = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"unsafe","safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_dup_safety =
+        inspect_lean4export(dup_safety, &allow).expect_err("duplicate safety key must fail");
+    assert!(
+        err_dup_safety.contains("duplicate JSON object key"),
+        "{err_dup_safety}"
+    );
+
+    let dup_thm_type = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":0,"type":1,"value":0}}
+"#;
+    assert!(inspect_lean4export(dup_thm_type, &allow).is_err());
+
+    // 2. Non-bool `isUnsafe` and non-string `safety` MUST be rejected fail-closed:
+    for bad_is_unsafe in ["1", "\"true\"", "null", "{}"] {
+        let ndjson = format!(
+            "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"propext\"}}}}\n\
+             {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"SwarmVerifyTarget\"}}}}\n\
+             {{\"in\":3,\"str\":{{\"pre\":2,\"str\":\"statementProp\"}}}}\n\
+             {{\"in\":4,\"str\":{{\"pre\":0,\"str\":\"swarm_verify_guard\"}}}}\n\
+             {{\"ie\":0,\"sort\":0}}\n\
+             {{\"ie\":1,\"const\":{{\"name\":3,\"us\":[]}}}}\n\
+             {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":{bad_is_unsafe}}}}}\n\
+             {{\"def\":{{\"name\":3,\"levelParams\":[],\"type\":0,\"value\":0,\"safety\":\"safe\"}}}}\n\
+             {{\"thm\":{{\"name\":4,\"levelParams\":[],\"type\":1,\"value\":0}}}}\n"
+        );
+        let err = inspect_lean4export(&ndjson, &allow)
+            .expect_err(&format!("non-bool isUnsafe={bad_is_unsafe} must fail"));
+        assert!(err.contains("non-boolean `isUnsafe`"), "{err}");
+    }
+
+    for bad_safety in ["{\"unsafe\":null}", "0", "null", "true"] {
+        let ndjson = format!(
+            "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"SwarmVerifyTarget\"}}}}\n\
+             {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"statementProp\"}}}}\n\
+             {{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"swarm_verify_guard\"}}}}\n\
+             {{\"ie\":0,\"sort\":0}}\n\
+             {{\"ie\":1,\"const\":{{\"name\":2,\"us\":[]}}}}\n\
+             {{\"def\":{{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":0,\"safety\":{bad_safety}}}}}\n\
+             {{\"thm\":{{\"name\":3,\"levelParams\":[],\"type\":1,\"value\":0}}}}\n"
+        );
+        let err = inspect_lean4export(&ndjson, &allow)
+            .expect_err(&format!("non-string safety={bad_safety} must fail"));
+        assert!(err.contains("non-string `safety`"), "{err}");
+    }
+
+    // 3. Unknown top-level NDJSON keys MUST be rejected fail-closed:
+    let unknown_key = r#"{"evil":1}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_unknown =
+        inspect_lean4export(unknown_key, &allow).expect_err("unknown top-level key must fail");
+    assert!(
+        err_unknown.contains("unknown lean4export NDJSON top-level key"),
+        "{err_unknown}"
+    );
+
+    // 4. Forged custom `def Not` (e.g., `def Not (_ : Prop) : Prop := ∀ p : Prop, p → p`)
+    //    and forged `def False` / inhabited `inductive False` MUST be rejected (`FM-P0-01` / `S05-P1-06`):
+    let forged_not_def = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"Not"}}
+{"in":4,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":5,"str":{"pre":0,"str":"a"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"ie":2,"const":{"name":3,"us":[]}}
+{"ie":3,"app":{"fn":2,"arg":1}}
+{"ie":4,"forallE":{"name":5,"type":0,"body":0,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":5,"type":0,"body":0,"binderInfo":"default"}}
+{"def":{"name":3,"levelParams":[],"type":4,"value":5,"safety":"safe"}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":4,"levelParams":[],"type":3,"value":0}}
+"#;
+    let err_forged_not = inspect_lean4export_with_polarity(forged_not_def, &allow, true)
+        .expect_err("custom `def Not` forgery must be rejected");
+    assert!(
+        err_forged_not.contains("core symbol `Not` cannot be redefined"),
+        "{err_forged_not}"
+    );
+
+    let forged_false_def = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"False"}}
+{"in":4,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":3,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":4,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_forged_false = inspect_lean4export(forged_false_def, &allow)
+        .expect_err("custom `def False` forgery must be rejected");
+    assert!(
+        err_forged_false.contains("core symbol `False` cannot be declared as `def`"),
+        "{err_forged_false}"
+    );
+
+    let forged_inhabited_false = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"False"}}
+{"in":4,"str":{"pre":3,"str":"intro"}}
+{"in":5,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"inductive":{"types":[{"name":3,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[3],"ctors":[4],"isUnsafe":false}],"ctors":[{"name":4,"levelParams":[],"type":0,"induct":3}],"recs":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":5,"levelParams":[],"type":1,"value":0}}
+"#;
+    let err_inhab_false = inspect_lean4export(forged_inhabited_false, &allow)
+        .expect_err("inhabited `inductive False` with constructor must be rejected");
+    assert!(
+        err_inhab_false.contains("canonical empty `inductive False : Prop`"),
+        "{err_inhab_false}"
+    );
+
+    // 5. Canonical `def Not (a : Prop) : Prop := a → False` WITHOUT `inductive False` MUST fail:
+    let not_without_false = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"Not"}}
+{"in":4,"str":{"pre":0,"str":"False"}}
+{"in":5,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":6,"str":{"pre":0,"str":"a"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"const":{"name":4,"us":[]}}
+{"ie":3,"forallE":{"name":6,"type":0,"body":0,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":6,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":6,"type":0,"body":4,"binderInfo":"default"}}
+{"ie":6,"const":{"name":2,"us":[]}}
+{"ie":7,"const":{"name":3,"us":[]}}
+{"ie":8,"app":{"fn":7,"arg":6}}
+{"def":{"name":3,"levelParams":[],"type":3,"value":5,"safety":"safe"}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":5,"levelParams":[],"type":8,"value":0}}
+"#;
+    let err_no_false = inspect_lean4export_with_polarity(not_without_false, &allow, true)
+        .expect_err("`def Not` without canonical empty `inductive False` must fail");
+    assert!(
+        err_no_false.contains("without canonical empty `inductive False : Prop`"),
+        "{err_no_false}"
+    );
+
+    // 6. Positive: canonical empty `inductive False : Prop` + canonical `def Not (a : Prop) : Prop := a → False`
+    //    passes cleanly!
+    let canonical_disproof = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"Not"}}
+{"in":4,"str":{"pre":0,"str":"False"}}
+{"in":5,"str":{"pre":4,"str":"rec"}}
+{"in":6,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":7,"str":{"pre":0,"str":"a"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"const":{"name":4,"us":[]}}
+{"ie":3,"forallE":{"name":7,"type":0,"body":0,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":7,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":7,"type":0,"body":4,"binderInfo":"default"}}
+{"ie":6,"const":{"name":2,"us":[]}}
+{"ie":7,"const":{"name":3,"us":[]}}
+{"ie":8,"app":{"fn":7,"arg":6}}
+{"inductive":{"types":[{"name":4,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[4],"ctors":[],"isUnsafe":false}],"ctors":[],"recs":[{"name":5,"levelParams":[],"type":0,"isUnsafe":false}]}}
+{"def":{"name":3,"levelParams":[],"type":3,"value":5,"hints":{"regular":1},"safety":"safe"}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"hints":{"regular":1},"safety":"safe"}}
+{"thm":{"name":6,"levelParams":[],"type":8,"value":0}}
+"#;
+    let ok_ins = inspect_lean4export_with_polarity(canonical_disproof, &allow, true)
+        .expect("canonical False + Not disproof export must pass");
+    assert!(ok_ins.guard_is_disproof);
+    assert_eq!(ok_ins.declaration_count, 5);
+}
+
+#[test]
+fn s05_p1_07_empty_axiom_allowlist_returns_err_and_fail_without_panicking() {
+    let valid_export = r#"{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":0,"safety":"safe"}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":0}}
+"#;
+    let nanoda_ok = LeanRun {
+        timed_out: false,
+        exit_ok: true,
+        output: "Checked 2 declarations with no errors\n".to_string(),
+    };
+    let lean_ok = ok_run("'swarm_verify_guard' does not depend on any axioms\n");
+    let empty: Vec<String> = Vec::new();
+
+    assert!(inspect_lean4export(valid_export, &empty)
+        .expect_err("empty allowlist must return Err")
+        .contains("axiom allowlist"));
+
+    let eval_b = evaluate_stage_b(valid_export, &nanoda_ok, &empty);
+    assert!(!eval_b.passed);
+    assert!(eval_b.detail.contains("axiom allowlist"));
+
+    let eval_b_pol = evaluate_stage_b_with_polarity(valid_export, &nanoda_ok, &empty, false);
+    assert!(!eval_b_pol.passed);
+    assert!(eval_b_pol.detail.contains("axiom allowlist"));
+
+    let eval_1 = evaluate_lean_output(&lean_ok, &empty);
+    assert!(!eval_1.passed);
+    assert!(eval_1.detail.contains("axiom allowlist"));
+}

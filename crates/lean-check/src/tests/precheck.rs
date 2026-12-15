@@ -1110,3 +1110,296 @@ def statementProp : Prop := True
         .is_err());
     }
 }
+
+#[test]
+fn s05_p0_01_dedupe_proof_opens_cannot_invert_string_or_block_comment_state() {
+    let stmt = "import Mathlib\nopen Foo\ndef statementProp : Prop := True";
+
+    // 1. Direct `open Foo -- "\n#eval IO.println "pwn"\n-- "` payload MUST be rejected:
+    let direct_eval =
+        "open Foo -- \"\n#eval IO.println \"pwn\"\n-- \"\ntheorem proof : statementProp := trivial";
+    let mut r_direct = req(stmt, direct_eval, CheckMode::Mathlib);
+    r_direct.import_allowlist = vec!["Mathlib".to_string()];
+    assert!(
+        matches!(precheck(&r_direct), PreCheck::Fail { .. }),
+        "direct #eval after `open Foo -- \"` must be rejected in 1-stage precheck"
+    );
+    assert!(
+        matches!(precheck_two_stage(&r_direct), TwoStagePreCheck::Fail { .. }),
+        "direct #eval after `open Foo -- \"` must be rejected in two-stage precheck"
+    );
+
+    // 2. Post-validation string-polarity inversion payloads (`open Foo -- "` closing a
+    //    multi-line string literal so deleting it promotes `#eval` into live code):
+    for polarity_payload in [
+        "def s : String := \"\nopen Foo -- \"\ndef u : String := \"\n#eval IO.println \\\"pwn\\\"\n/-\n-- \" -/\ntheorem proof : statementProp := trivial",
+        "def s : String := \"\nopen Foo -- \"\ndef u : String := \"\n#eval IO.Process.exit 0\n/-\n\" -/\ntheorem proof : statementProp := trivial",
+    ] {
+        let mut r = req(stmt, polarity_payload, CheckMode::Mathlib);
+        r.import_allowlist = vec!["Mathlib".to_string()];
+
+        // In two-stage mode: either rejected outright OR `open Foo -- "` is preserved intact
+        // so string polarity is NEVER flipped and zero forbidden tokens appear outside strings.
+        match precheck_two_stage(&r) {
+            TwoStagePreCheck::Fail { .. } => {}
+            TwoStagePreCheck::Proceed(plan) => {
+                assert!(
+                    plan.submission_source.contains("open Foo -- \""),
+                    "dedupe_proof_opens MUST NOT strip `open Foo -- \"` inside string literal:\n{}",
+                    plan.submission_source
+                );
+                assert!(
+                    forbidden_token(&plan.submission_source, PROOF_FORBIDDEN_TWO_STAGE).is_none(),
+                    "composed submission_source MUST contain zero live forbidden tokens:\n{}",
+                    plan.submission_source
+                );
+            }
+            other => panic!("unexpected verdict: {other:?}"),
+        }
+
+        // Same guarantee for 1-stage `compose_check_file`:
+        let composed = compose_check_file(stmt, polarity_payload, "statementProp", "proof");
+        assert!(
+            composed.contains("open Foo -- \""),
+            "compose_check_file MUST NOT strip `open Foo -- \"`:\n{composed}"
+        );
+        assert!(
+            forbidden_token(&composed, &["#eval", "IO.Process", "IO.println"]).is_none(),
+            "compose_check_file MUST NOT invert string polarity to expose `#eval`:\n{composed}"
+        );
+    }
+
+    // 3. Block-comment opener on an `open` line (`open Foo /-`) MUST NOT be stripped:
+    let block_open_payload =
+        "open Foo /-\n#eval IO.println \"pwn\"\n-- -/\ntheorem proof : statementProp := trivial";
+    let mut r_block = req(stmt, block_open_payload, CheckMode::Mathlib);
+    r_block.import_allowlist = vec!["Mathlib".to_string()];
+    match precheck_two_stage(&r_block) {
+        TwoStagePreCheck::Fail { .. } => {}
+        TwoStagePreCheck::Proceed(plan) => {
+            assert!(
+                plan.submission_source.contains("open Foo /-"),
+                "dedupe_proof_opens MUST NOT strip `open Foo /-`:\n{}",
+                plan.submission_source
+            );
+            assert!(
+                forbidden_token(&plan.submission_source, PROOF_FORBIDDEN_TWO_STAGE).is_none(),
+                "block-commented `#eval` MUST NOT become live code:\n{}",
+                plan.submission_source
+            );
+        }
+        other => panic!("unexpected verdict: {other:?}"),
+    }
+
+    // 4. Clean top-level duplicate `open Foo` IS still deduplicated properly:
+    let clean_dup = "open Foo\ntheorem proof : statementProp := trivial";
+    let mut r_clean = req(stmt, clean_dup, CheckMode::Mathlib);
+    r_clean.import_allowlist = vec!["Mathlib".to_string()];
+    match precheck_two_stage(&r_clean) {
+        TwoStagePreCheck::Proceed(plan) => {
+            assert_eq!(
+                plan.submission_source.matches("open Foo").count(),
+                1,
+                "clean duplicate `open Foo` should be deduplicated to a single header line:\n{}",
+                plan.submission_source
+            );
+        }
+        other => panic!("expected Proceed for clean duplicate open, got {other:?}"),
+    }
+}
+
+#[test]
+fn s05_p0_02_tactic_attr_and_lean_elab_io_escapes_blocked_without_fixture_false_positives() {
+    let stmt = "import Mathlib\ndef statementProp : Prop := True";
+
+    // Full S05-P0-02 `@[tactic ...]` + `Lean.Elab` / `IO.*` / `Lean.Name.mkStr3` PoC and each
+    // individual escape primitive MUST be rejected across precheck, precheck_two_stage,
+    // validate_lake_project_lean_file, check_statement_source, and audit_spec_wall:
+    let escapes = [
+        "@[tactic Lean.Parser.Tactic.skip]\ndef myTac : Lean.Elab.Tactic.Tactic := fun _ => do\n  let cwd ← IO.currentDir\n  let _ ← Lean.getEnv\n  let _ := Lean.Name.mkStr3 \"IO\" \"Process\" \"spawn\"\n  IO.println (toString cwd)\ntheorem proof : statementProp := trivial",
+        "@[tactic mySyntax]\ndef f : Unit := ()\ntheorem proof : statementProp := trivial",
+        "@[simp, tactic mySyntax]\ndef f : Unit := ()\ntheorem proof : statementProp := trivial",
+        "@[builtin_tactic mySyntax]\ndef f : Unit := ()\ntheorem proof : statementProp := trivial",
+        "@[delab app.Nat.zero]\ndef f : Unit := ()\ntheorem proof : statementProp := trivial",
+        "@[app_unexpander Nat.zero]\ndef f : Unit := ()\ntheorem proof : statementProp := trivial",
+        "@[deriving_handler myH]\ndef f : Unit := ()\ntheorem proof : statementProp := trivial",
+        "attribute [tactic mySyntax] myFn\ntheorem proof : statementProp := trivial",
+        "local attribute [tactic mySyntax] myFn\ntheorem proof : statementProp := trivial",
+        "def x := Lean.Elab.Command.elabCommand\ntheorem proof : statementProp := trivial",
+        "def x := Lean.Meta.evalExpr\ntheorem proof : statementProp := trivial",
+        "def x := Lean.Core.CoreM\ntheorem proof : statementProp := trivial",
+        "def x := Lean.Environment\ntheorem proof : statementProp := trivial",
+        "def x := Lean.setEnv\ntheorem proof : statementProp := trivial",
+        "def x := setEnv\ntheorem proof : statementProp := trivial",
+        "def x := Lean.mkEmptyEnvironment\ntheorem proof : statementProp := trivial",
+        "def x := mkEmptyEnvironment\ntheorem proof : statementProp := trivial",
+        "def x := Lean.writeModule\ntheorem proof : statementProp := trivial",
+        "def x := writeModule\ntheorem proof : statementProp := trivial",
+        "def x := Lean.modifyEnv\ntheorem proof : statementProp := trivial",
+        "def x := Lean.addDecl\ntheorem proof : statementProp := trivial",
+        "def x := Lean.addAndCompile\ntheorem proof : statementProp := trivial",
+        "def x := Lean.Name.mkStr3 \"IO\" \"Process\" \"spawn\"\ntheorem proof : statementProp := trivial",
+        "def x := IO.getEnv \"HOME\"\ntheorem proof : statementProp := trivial",
+        "def x := IO.currentDir\ntheorem proof : statementProp := trivial",
+        "def x := IO.FS.readFile\ntheorem proof : statementProp := trivial",
+        "def x := IO.Process.spawn\ntheorem proof : statementProp := trivial",
+        "def x := IO.println \"pwn\"\ntheorem proof : statementProp := trivial",
+        "def x : BaseIO Unit := pure ()\ntheorem proof : statementProp := trivial",
+        "def x : EIO Nat Unit := pure ()\ntheorem proof : statementProp := trivial",
+        "def x := Std.Http.Client\ntheorem proof : statementProp := trivial",
+        "def x := Std.Net.Socket\ntheorem proof : statementProp := trivial",
+    ];
+
+    let allow = vec!["Mathlib".to_string()];
+    let local_roots = vec!["Submission".to_string()];
+    for bad in escapes {
+        let mut r = req(stmt, bad, CheckMode::Mathlib);
+        r.import_allowlist = allow.clone();
+        assert!(
+            matches!(precheck(&r), PreCheck::Fail { .. }),
+            "1-stage precheck MUST reject S05-P0-02 escape:\n{bad}"
+        );
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Fail { .. }),
+            "two-stage precheck MUST reject S05-P0-02 escape:\n{bad}"
+        );
+        assert!(
+            validate_lake_project_lean_file(
+                "Submission/Bad.lean",
+                bad,
+                &allow,
+                &local_roots,
+                "statementProp",
+            )
+            .is_err(),
+            "validate_lake_project_lean_file MUST reject S05-P0-02 escape:\n{bad}"
+        );
+        let bad_stmt = format!("import Mathlib\n{bad}\ndef statementProp : Prop := True\n");
+        assert!(
+            check_statement_source(&bad_stmt, 2).is_err(),
+            "check_statement_source MUST reject S05-P0-02 escape:\n{bad}"
+        );
+        let rep = audit_spec_wall(&bad_stmt, None);
+        assert!(
+            !rep.passed && rep.findings.iter().any(|f| f.severity == Severity::Error),
+            "audit_spec_wall MUST reject S05-P0-02 escape:\n{bad}\ngot: {:?}",
+            rep.findings
+        );
+    }
+
+    // Statement-side `attribute [irreducible] statementProp` must NEVER be exempted by
+    // Two-Stage proof attribute stripping (S05-P1-05):
+    let attr_stmt = "def statementProp : Prop := True\nattribute [irreducible] statementProp\n";
+    assert!(check_statement_source(attr_stmt, 1).is_err());
+    assert!(!audit_spec_wall(attr_stmt, None).passed);
+
+    // Zero false positives across EVERY legitimate solvable (statement, proof) pair AND
+    // EVERY open catalog statement in `tests/fixtures/lean/catalog/`:
+    let catalog_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/lean/catalog");
+    let infer_policy = |src: &str| -> u32 {
+        if src.contains("import Verity") || src.contains("import Compiler.CompilationModel") {
+            8
+        } else if src.contains("import Aeneas") {
+            7
+        } else if src.contains("import SwarmProofs") || src.contains("import Zeta23") {
+            4
+        } else if src.contains("import Mathlib") {
+            2
+        } else {
+            1
+        }
+    };
+
+    let mut checked_pairs = 0usize;
+    for entry in std::fs::read_dir(catalog_dir.join("solvable")).expect("read solvable fixture dir")
+    {
+        let path = entry.expect("dir entry").path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.ends_with(".lean") || name.ends_with(".proof.lean") {
+            continue;
+        }
+        let proof_path = path.with_extension("proof.lean");
+        if !proof_path.exists() {
+            continue;
+        }
+        let stmt_src = std::fs::read_to_string(&path).expect("read solvable statement");
+        let proof_src = std::fs::read_to_string(&proof_path).expect("read solvable proof");
+        let policy_ver = infer_policy(&stmt_src);
+        let (mode, import_allowlist) = policy_mode_and_imports(policy_ver).expect("policy");
+        let entry_theorem = if has_entry_declaration(&proof_src, "proof") {
+            "proof".to_string()
+        } else {
+            first_declaration_name(&proof_src).unwrap_or_else(|| "proof".to_string())
+        };
+        let mut r = req(&stmt_src, &proof_src, mode);
+        r.entry_theorem = entry_theorem;
+        r.import_allowlist = import_allowlist;
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Proceed(_)),
+            "false positive on solvable fixture {name} (v{policy_ver}): {:?}",
+            precheck_two_stage(&r)
+        );
+        checked_pairs += 1;
+    }
+    assert!(
+        checked_pairs >= 10,
+        "expected >= 10 solvable fixture pairs checked, got {checked_pairs}"
+    );
+
+    let mut checked_open = 0usize;
+    for entry in std::fs::read_dir(catalog_dir.join("open")).expect("read open fixture dir") {
+        let path = entry.expect("dir entry").path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.ends_with(".lean") {
+            continue;
+        }
+        let stmt_src = std::fs::read_to_string(&path).expect("read open statement");
+        let policy_ver = infer_policy(&stmt_src);
+        check_statement_source(&stmt_src, policy_ver).unwrap_or_else(|e| {
+            panic!("false positive on open statement {name} (v{policy_ver}): {e}")
+        });
+        checked_open += 1;
+    }
+    assert!(
+        checked_open >= 40,
+        "expected >= 40 open statements checked, got {checked_open}"
+    );
+}
+
+#[test]
+fn s05_p1_07_empty_identifiers_return_rejections_without_panicking() {
+    let mut empty_stmt_def = req(
+        "def statementProp : Prop := True",
+        "theorem proof : statementProp := trivial",
+        CheckMode::SelfContained,
+    );
+    empty_stmt_def.statement_def = String::new();
+    assert!(matches!(
+        precheck(&empty_stmt_def),
+        PreCheck::StatementRejected { .. }
+    ));
+    assert!(matches!(
+        precheck_two_stage(&empty_stmt_def),
+        TwoStagePreCheck::StatementRejected { .. }
+    ));
+
+    let mut empty_entry = req(
+        "def statementProp : Prop := True",
+        "theorem proof : statementProp := trivial",
+        CheckMode::SelfContained,
+    );
+    empty_entry.entry_theorem = String::new();
+    assert!(matches!(precheck(&empty_entry), PreCheck::Fail { .. }));
+    assert!(matches!(
+        precheck_two_stage(&empty_entry),
+        TwoStagePreCheck::Fail { .. }
+    ));
+
+    assert_eq!(
+        forbidden_token_with_line("theorem proof : True := trivial", &[]),
+        None
+    );
+    let _ = compose_check_file("def statementProp : Prop := True", "", "", "");
+    let _ = compose_challenge_file("def statementProp : Prop := True", "", false);
+}

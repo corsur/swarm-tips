@@ -2,7 +2,8 @@ use crate::lexer::{
     extract_imports, forbidden_token, forbidden_token_with_line, has_unclosed_delimiters,
     import_allowed, is_allowed_open_directive_line, is_ident_continue_char,
     is_valid_lean_decl_ident, module_matches_root, reserved_namespace_violation,
-    strip_lean_comments, PROOF_FORBIDDEN, PROOF_FORBIDDEN_TWO_STAGE, STATEMENT_FORBIDDEN,
+    scan_lean_comments_closed, strip_lean_comments, PROOF_FORBIDDEN, PROOF_FORBIDDEN_TWO_STAGE,
+    STATEMENT_FORBIDDEN,
 };
 use crate::types::{
     check_proof_limits, compute_proof_metrics, parse_proof_limits, statement_allows_disproof,
@@ -17,69 +18,77 @@ struct ValidatedSources {
     proof_imports: Vec<String>,
     proof_body: String,
 }
+
+enum ValidationReject {
+    Fail(String),
+    StatementRejected(String),
+}
+
+impl From<ValidationReject> for PreCheck {
+    fn from(reject: ValidationReject) -> Self {
+        match reject {
+            ValidationReject::Fail(detail) => PreCheck::Fail { detail },
+            ValidationReject::StatementRejected(detail) => PreCheck::StatementRejected { detail },
+        }
+    }
+}
+
+impl From<ValidationReject> for TwoStagePreCheck {
+    fn from(reject: ValidationReject) -> Self {
+        match reject {
+            ValidationReject::Fail(detail) => TwoStagePreCheck::Fail { detail },
+            ValidationReject::StatementRejected(detail) => {
+                TwoStagePreCheck::StatementRejected { detail }
+            }
+        }
+    }
+}
+
 fn validate_request_sources(
     req: &CheckRequest,
     two_stage: bool,
-) -> Result<ValidatedSources, PreCheck> {
+) -> Result<ValidatedSources, ValidationReject> {
     let proof_forbidden = if two_stage {
         PROOF_FORBIDDEN_TWO_STAGE
     } else {
         PROOF_FORBIDDEN
     };
-    assert!(
-        !req.statement_def.is_empty(),
-        "statement_def must not be empty"
-    );
-    assert!(
-        !req.entry_theorem.is_empty(),
-        "entry_theorem must not be empty"
-    );
 
     if !is_valid_lean_decl_ident(&req.statement_def) {
-        return Err(PreCheck::StatementRejected {
-            detail: format!(
-                "statement_def `{}` is not a valid Lean identifier — malformed LeanProof campaign",
-                truncate_for_detail(&req.statement_def)
-            ),
-        });
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement_def `{}` is not a valid Lean identifier — malformed LeanProof campaign",
+            truncate_for_detail(&req.statement_def)
+        )));
     }
     if !is_valid_lean_decl_ident(&req.entry_theorem) {
-        return Err(PreCheck::Fail {
-            detail: format!(
-                "entry_theorem `{}` is not a valid Lean identifier",
-                truncate_for_detail(&req.entry_theorem)
-            ),
-        });
+        return Err(ValidationReject::Fail(format!(
+            "entry_theorem `{}` is not a valid Lean identifier",
+            truncate_for_detail(&req.entry_theorem)
+        )));
     }
 
     if req.statement.is_empty() {
-        return Err(PreCheck::StatementRejected {
-            detail: "statement is empty — malformed LeanProof campaign".to_string(),
-        });
+        return Err(ValidationReject::StatementRejected(
+            "statement is empty — malformed LeanProof campaign".to_string(),
+        ));
     }
     if let Some(reason) = has_unclosed_delimiters(&req.statement) {
-        return Err(PreCheck::StatementRejected {
-            detail: format!("statement has {reason} — malformed LeanProof campaign"),
-        });
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement has {reason} — malformed LeanProof campaign"
+        )));
     }
     if let Some(reason) = has_unclosed_delimiters(&req.proof) {
-        return Err(PreCheck::Fail {
-            detail: format!("proof has {reason}"),
-        });
+        return Err(ValidationReject::Fail(format!("proof has {reason}")));
     }
     if let Some(token) = forbidden_token(&req.statement, STATEMENT_FORBIDDEN) {
-        return Err(PreCheck::StatementRejected {
-            detail: format!(
-                "statement contains forbidden token `{token}` — malformed LeanProof campaign"
-            ),
-        });
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement contains forbidden token `{token}` — malformed LeanProof campaign"
+        )));
     }
     if let Some((token, line_no)) = forbidden_token_with_line(&req.proof, proof_forbidden) {
-        return Err(PreCheck::Fail {
-            detail: format!(
-                "proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
-            ),
-        });
+        return Err(ValidationReject::Fail(format!(
+            "proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
+        )));
     }
     if !statement_allows_disproof(&req.statement)
         && matches!(
@@ -87,24 +96,22 @@ fn validate_request_sources(
             GuardTarget::Disproof { .. }
         )
     {
-        return Err(PreCheck::Fail {
-            detail: format!(
-                "disproof submissions require `-- {BIDIRECTIONAL_POLARITY_MARKER}` in the campaign statement"
-            ),
-        });
+        return Err(ValidationReject::Fail(format!(
+            "disproof submissions require `-- {BIDIRECTIONAL_POLARITY_MARKER}` in the campaign statement"
+        )));
     }
     let proof_limits = match parse_proof_limits(&req.statement) {
         Ok(limits) => limits,
         Err(reason) => {
-            return Err(PreCheck::StatementRejected {
-                detail: format!("{reason} — malformed LeanProof campaign"),
-            });
+            return Err(ValidationReject::StatementRejected(format!(
+                "{reason} — malformed LeanProof campaign"
+            )));
         }
     };
     if !proof_limits.is_empty() {
         let metrics = compute_proof_metrics(&req.proof);
         if let Err(reason) = check_proof_limits(&proof_limits, &metrics) {
-            return Err(PreCheck::Fail { detail: reason });
+            return Err(ValidationReject::Fail(reason));
         }
     }
 
@@ -112,59 +119,51 @@ fn validate_request_sources(
     let cleaned_full_proof = strip_lean_comments(&req.proof);
     if two_stage {
         if let Some((bad_ns, line_no)) = reserved_namespace_violation(&cleaned_full_stmt) {
-            return Err(PreCheck::StatementRejected {
-                detail: format!(
-                    "statement contains reserved or invalid `namespace {bad_ns}` on line {line_no} — malformed LeanProof campaign"
-                ),
-            });
+            return Err(ValidationReject::StatementRejected(format!(
+                "statement contains reserved or invalid `namespace {bad_ns}` on line {line_no} — malformed LeanProof campaign"
+            )));
         }
         if let Some((bad_ns, line_no)) = reserved_namespace_violation(&cleaned_full_proof) {
-            return Err(PreCheck::Fail {
-                detail: format!(
-                    "proof contains reserved or invalid `namespace {bad_ns}` on line {line_no}"
-                ),
-            });
+            return Err(ValidationReject::Fail(format!(
+                "proof contains reserved or invalid `namespace {bad_ns}` on line {line_no}"
+            )));
         }
     }
     if find_declaration_signature(&cleaned_full_proof, &req.statement_def).is_some()
         || find_declaration_signature(&cleaned_full_proof, GUARD_THEOREM).is_some()
     {
-        return Err(PreCheck::Fail {
-            detail: format!(
-                "proof must not redeclare `{}` or `{GUARD_THEOREM}`",
-                req.statement_def
-            ),
-        });
+        return Err(ValidationReject::Fail(format!(
+            "proof must not redeclare `{}` or `{GUARD_THEOREM}`",
+            req.statement_def
+        )));
     }
 
     match req.mode {
         CheckMode::SelfContained => {
             let cleaned_stmt = strip_lean_comments(&req.statement);
             if find_declaration_signature(&cleaned_stmt, &req.statement_def).is_none() {
-                return Err(PreCheck::StatementRejected {
-                    detail: format!(
-                        "statement does not define `{}` — malformed LeanProof campaign",
-                        req.statement_def
-                    ),
-                });
+                return Err(ValidationReject::StatementRejected(format!(
+                    "statement does not define `{}` — malformed LeanProof campaign",
+                    req.statement_def
+                )));
             }
             if forbidden_token(&req.statement, &["import"]).is_some() {
-                return Err(PreCheck::StatementRejected {
-                    detail: "statement contains `import` in self-contained mode — malformed LeanProof campaign".to_string(),
-                });
+                return Err(ValidationReject::StatementRejected(
+                    "statement contains `import` in self-contained mode — malformed LeanProof campaign".to_string(),
+                ));
             }
             let (proof_imports, proof_body) = extract_imports(&req.proof);
             for module in &proof_imports {
                 if module != TARGET_STATEMENT_MODULE {
-                    return Err(PreCheck::Fail {
-                        detail: "proof contains `import` in self-contained mode".to_string(),
-                    });
+                    return Err(ValidationReject::Fail(
+                        "proof contains `import` in self-contained mode".to_string(),
+                    ));
                 }
             }
             if forbidden_token(&proof_body, &["import"]).is_some() {
-                return Err(PreCheck::Fail {
-                    detail: "proof contains `import` in self-contained mode".to_string(),
-                });
+                return Err(ValidationReject::Fail(
+                    "proof contains `import` in self-contained mode".to_string(),
+                ));
             }
             Ok(ValidatedSources {
                 statement_imports: Vec::new(),
@@ -180,35 +179,29 @@ fn validate_request_sources(
             let (statement_imports, statement_body) = extract_imports(&req.statement);
             for module in &statement_imports {
                 if !import_allowed(module, &req.import_allowlist) {
-                    return Err(PreCheck::StatementRejected {
-                        detail: format!(
-                            "statement imports `{module}`, not in the policy import allow-list — \
-                             malformed LeanProof campaign"
-                        ),
-                    });
+                    return Err(ValidationReject::StatementRejected(format!(
+                        "statement imports `{module}`, not in the policy import allow-list — \
+                         malformed LeanProof campaign"
+                    )));
                 }
             }
             if forbidden_token(&statement_body, &["import"]).is_some() {
-                return Err(PreCheck::StatementRejected {
-                    detail: "statement contains non-header `import` — malformed LeanProof campaign"
+                return Err(ValidationReject::StatementRejected(
+                    "statement contains non-header `import` — malformed LeanProof campaign"
                         .to_string(),
-                });
+                ));
             }
             if let Some(token) = forbidden_token(&statement_body, STATEMENT_FORBIDDEN) {
-                return Err(PreCheck::StatementRejected {
-                    detail: format!(
-                        "statement contains forbidden token `{token}` — malformed LeanProof campaign"
-                    ),
-                });
+                return Err(ValidationReject::StatementRejected(format!(
+                    "statement contains forbidden token `{token}` — malformed LeanProof campaign"
+                )));
             }
             let cleaned_stmt_body = strip_lean_comments(&statement_body);
             if find_declaration_signature(&cleaned_stmt_body, &req.statement_def).is_none() {
-                return Err(PreCheck::StatementRejected {
-                    detail: format!(
-                        "statement does not define `{}` — malformed LeanProof campaign",
-                        req.statement_def
-                    ),
-                });
+                return Err(ValidationReject::StatementRejected(format!(
+                    "statement does not define `{}` — malformed LeanProof campaign",
+                    req.statement_def
+                )));
             }
 
             let (raw_proof_imports, proof_body) = extract_imports(&req.proof);
@@ -221,26 +214,22 @@ fn validate_request_sources(
                     continue;
                 }
                 if !import_allowed(&module, &req.import_allowlist) {
-                    return Err(PreCheck::Fail {
-                        detail: format!(
-                            "proof imports `{module}`, not in the policy import allow-list"
-                        ),
-                    });
+                    return Err(ValidationReject::Fail(format!(
+                        "proof imports `{module}`, not in the policy import allow-list"
+                    )));
                 }
                 proof_imports.push(module);
             }
             if forbidden_token(&proof_body, &["import"]).is_some() {
-                return Err(PreCheck::Fail {
-                    detail: "proof contains non-header `import`".to_string(),
-                });
+                return Err(ValidationReject::Fail(
+                    "proof contains non-header `import`".to_string(),
+                ));
             }
             if let Some((token, line_no)) = forbidden_token_with_line(&proof_body, proof_forbidden)
             {
-                return Err(PreCheck::Fail {
-                    detail: format!(
-                        "proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
-                    ),
-                });
+                return Err(ValidationReject::Fail(format!(
+                    "proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
+                )));
             }
 
             Ok(ValidatedSources {
@@ -264,7 +253,7 @@ fn validate_request_sources(
 pub fn precheck(req: &CheckRequest) -> PreCheck {
     let validated = match validate_request_sources(req, false) {
         Ok(v) => v,
-        Err(short_circuit) => return short_circuit,
+        Err(short_circuit) => return short_circuit.into(),
     };
 
     match req.mode {
@@ -310,13 +299,7 @@ pub fn precheck(req: &CheckRequest) -> PreCheck {
 pub fn precheck_two_stage(req: &CheckRequest) -> TwoStagePreCheck {
     let validated = match validate_request_sources(req, true) {
         Ok(v) => v,
-        Err(PreCheck::Fail { detail }) => return TwoStagePreCheck::Fail { detail },
-        Err(PreCheck::StatementRejected { detail }) => {
-            return TwoStagePreCheck::StatementRejected { detail }
-        }
-        Err(PreCheck::Proceed { .. }) => {
-            unreachable!("validate_request_sources never errs Proceed")
-        }
+        Err(short_circuit) => return short_circuit.into(),
     };
 
     let mut target_statement_source = String::new();
@@ -349,6 +332,20 @@ pub fn precheck_two_stage(req: &CheckRequest) -> TwoStagePreCheck {
         }
     }
     let deduped_proof = dedupe_proof_opens(&validated.proof_body, &statement_opens_set);
+    if let Some(reason) = has_unclosed_delimiters(&deduped_proof) {
+        return TwoStagePreCheck::Fail {
+            detail: format!("proof has {reason}"),
+        };
+    }
+    if let Some((token, line_no)) =
+        forbidden_token_with_line(&deduped_proof, PROOF_FORBIDDEN_TWO_STAGE)
+    {
+        return TwoStagePreCheck::Fail {
+            detail: format!(
+                "proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
+            ),
+        };
+    }
 
     let mut submission_source = format!("import {TARGET_STATEMENT_MODULE}\n");
     for module in &validated.proof_imports {
@@ -927,18 +924,50 @@ pub fn resolve_guard_target(proof: &str, statement_def: &str, entry_theorem: &st
     }
 }
 
+fn line_contains_lexer_delimiter(line: &str) -> bool {
+    line.contains('"')
+        || line.contains('\'')
+        || line.contains("/-")
+        || line.contains("-/")
+        || line.contains("--")
+        || line.contains('«')
+        || line.contains('»')
+        || line.contains("r#")
+}
+
 fn dedupe_proof_opens(proof: &str, statement_opens: &std::collections::HashSet<String>) -> String {
-    proof
-        .split('\n')
-        .map(|line| {
-            let uncommented = strip_lean_comments(line);
-            if is_allowed_open_directive_line(&uncommented) {
-                let canonical = uncommented.split_whitespace().collect::<Vec<_>>().join(" ");
+    if statement_opens.is_empty() {
+        return proof.to_string();
+    }
+    // S05-P0-01: Scan the entire proof with the full-file stateful comment/string
+    // scanner so a line inside a multi-line string literal or ending with `-- "`
+    // / `/-` can NEVER be misclassified as a standalone `open` directive and
+    // deleted to invert string or comment polarity.
+    let Some(cleaned_full) = scan_lean_comments_closed(proof) else {
+        return proof.to_string();
+    };
+    let raw_lines: Vec<&str> = proof.split('\n').collect();
+    let cleaned_lines: Vec<&str> = cleaned_full.split('\n').collect();
+    if raw_lines.len() != cleaned_lines.len() {
+        return proof.to_string();
+    }
+    raw_lines
+        .into_iter()
+        .zip(cleaned_lines)
+        .map(|(raw_line, cleaned_line)| {
+            if !line_contains_lexer_delimiter(raw_line)
+                && raw_line == cleaned_line
+                && is_allowed_open_directive_line(cleaned_line)
+            {
+                let canonical = cleaned_line
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 if statement_opens.contains(&canonical) {
                     return "";
                 }
             }
-            line
+            raw_line
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -955,8 +984,6 @@ pub fn compose_check_file(
     statement_def: &str,
     entry_theorem: &str,
 ) -> String {
-    assert!(!statement_def.is_empty(), "statement_def must not be empty");
-    assert!(!entry_theorem.is_empty(), "entry_theorem must not be empty");
     let (guard_type, resolved_entry) = if statement_allows_disproof(statement) {
         match resolve_guard_target(proof, statement_def, entry_theorem) {
             GuardTarget::Positive { entry } => (format!("_root_.{statement_def}"), entry),
@@ -988,8 +1015,7 @@ pub fn compose_challenge_file(
     statement_def: &str,
     expected_disproof: bool,
 ) -> String {
-    let _ = statement;
-    assert!(!statement_def.is_empty(), "statement_def must not be empty");
+    let _ = (statement, statement_def);
     let guard_type = if expected_disproof {
         format!("¬ {TARGET_STATEMENT_PROP}")
     } else {

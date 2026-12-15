@@ -243,7 +243,9 @@ pub fn inspect_lean4export_reader<R: std::io::BufRead>(
     mut reader: R,
     allowlist: &[String],
 ) -> Result<ExportInspection, String> {
-    assert!(!allowlist.is_empty(), "axiom allowlist must not be empty");
+    if allowlist.is_empty() {
+        return Err("axiom allowlist must not be empty".to_string());
+    }
 
     let mut raw_buf = Vec::new();
     let mut first_line_idx = 0usize;
@@ -394,24 +396,185 @@ pub fn inspect_lean4export_auto_polarity(
     )
 }
 
-fn check_ndjson_decl_safety(decl_obj: &serde_json::Value, name: &str) -> Result<(), String> {
-    if decl_obj
-        .get("isUnsafe")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
+const ALLOWED_NDJSON_TOP_LEVEL_KEYS: &[&str] = &[
+    "meta",
+    "in",
+    "str",
+    "num",
+    "il",
+    "succ",
+    "max",
+    "imax",
+    "param",
+    "ie",
+    "bvar",
+    "natVal",
+    "strVal",
+    "sort",
+    "const",
+    "app",
+    "lam",
+    "forallE",
+    "letE",
+    "proj",
+    "mdata",
+    "axiom",
+    "def",
+    "thm",
+    "opaque",
+    "quot",
+    "inductive",
+];
+
+/// Strict `serde_json::Value` wrapper that rejects duplicate object keys at
+/// EVERY nesting depth so solver-supplied `lean4export` NDJSON cannot exploit
+/// last-key-wins vs first-key-wins parser differentials (`S05-P1-06`).
+struct StrictJsonValue(serde_json::Value);
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
     {
+        struct StrictVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a valid JSON value with unique object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let num = serde_json::Number::from_f64(v)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))?;
+                Ok(StrictJsonValue(serde_json::Value::Number(num)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::String(v.to_string())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictJsonValue>()? {
+                    vec.push(elem.0);
+                }
+                Ok(StrictJsonValue(serde_json::Value::Array(vec)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key `{}`",
+                            truncate_for_detail(&key)
+                        )));
+                    }
+                    let val = map.next_value::<StrictJsonValue>()?;
+                    obj.insert(key, val.0);
+                }
+                Ok(StrictJsonValue(serde_json::Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+fn parse_strict_ndjson_object(line: &str, line_no: usize) -> Result<serde_json::Value, String> {
+    let val = serde_json::from_str::<StrictJsonValue>(line)
+        .map_err(|e| format!("malformed lean4export NDJSON on line {line_no}: {e}"))?
+        .0;
+    let Some(obj) = val.as_object() else {
         return Err(format!(
-            "export contains unsafe declaration `{}`",
-            truncate_for_detail(name)
+            "malformed lean4export NDJSON on line {line_no}: expected JSON object"
+        ));
+    };
+    if obj.is_empty() {
+        return Err(format!(
+            "malformed lean4export NDJSON on line {line_no}: empty JSON object"
         ));
     }
-    if let Some(safety) = decl_obj.get("safety").and_then(serde_json::Value::as_str) {
-        if safety != "safe" {
+    for key in obj.keys() {
+        if !ALLOWED_NDJSON_TOP_LEVEL_KEYS.contains(&key.as_str()) {
             return Err(format!(
-                "export contains non-safe declaration `{}` (safety={})",
-                truncate_for_detail(name),
-                truncate_for_detail(safety)
+                "unknown lean4export NDJSON top-level key `{}` on line {line_no}",
+                truncate_for_detail(key)
             ));
+        }
+    }
+    Ok(val)
+}
+
+fn check_ndjson_decl_safety(decl_obj: &serde_json::Value, name: &str) -> Result<(), String> {
+    if let Some(is_unsafe_val) = decl_obj.get("isUnsafe") {
+        match is_unsafe_val.as_bool() {
+            Some(false) => {}
+            Some(true) => {
+                return Err(format!(
+                    "export contains unsafe declaration `{}`",
+                    truncate_for_detail(name)
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "export contains non-boolean `isUnsafe` field on declaration `{}`",
+                    truncate_for_detail(name)
+                ));
+            }
+        }
+    }
+    if let Some(safety_val) = decl_obj.get("safety") {
+        match safety_val.as_str() {
+            Some("safe") => {}
+            Some(safety) => {
+                return Err(format!(
+                    "export contains non-safe declaration `{}` (safety={})",
+                    truncate_for_detail(name),
+                    truncate_for_detail(safety)
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "export contains non-string `safety` field on declaration `{}`",
+                    truncate_for_detail(name)
+                ));
+            }
         }
     }
     Ok(())
@@ -571,6 +734,18 @@ struct ExportAccumulator {
     not_const_expr_ids: std::collections::HashSet<u64>,
     /// `"ie"` expr indices matching `app(const(Not, []), const(SwarmVerifyTarget.statementProp, []))`.
     negated_target_expr_ids: std::collections::HashSet<u64>,
+    /// `"ie"` expr indices matching `sort(0)` (`Prop`), for canonical `Not`/`False` validation.
+    sort_zero_expr_ids: std::collections::HashSet<u64>,
+    /// `"ie"` expr indices matching `bvar(0)`, for canonical `Not` body validation.
+    bvar_zero_expr_ids: std::collections::HashSet<u64>,
+    /// `"ie"` expr indices matching `const(False, [])`, for canonical `Not` body validation.
+    false_const_expr_ids: std::collections::HashSet<u64>,
+    /// `"ie"` expr indices matching `forallE(_, Prop, Prop)` (`Prop → Prop`).
+    prop_to_prop_expr_ids: std::collections::HashSet<u64>,
+    /// `"ie"` expr indices matching `forallE(_, bvar(0), False)` (`a → False`).
+    bvar0_to_false_expr_ids: std::collections::HashSet<u64>,
+    /// `"ie"` expr indices matching `lam(_, Prop, forallE(_, bvar(0), False))`.
+    canonical_not_value_expr_ids: std::collections::HashSet<u64>,
     /// Map from `"ie"` `const` expr index to `"in"` name index (tiny compared to total exprs;
     /// used only to print human-readable head constant names on `swarm_verify_guard` type errors).
     const_expr_name_idx: std::collections::HashMap<u64, u64>,
@@ -581,6 +756,8 @@ struct ExportAccumulator {
     has_guard_theorem: bool,
     guard_is_disproof: bool,
     has_target_prop: bool,
+    seen_false_inductive: bool,
+    seen_not_def: bool,
 }
 
 impl ExportAccumulator {
@@ -605,6 +782,12 @@ impl ExportAccumulator {
             target_prop_expr_ids: std::collections::HashSet::new(),
             not_const_expr_ids: std::collections::HashSet::new(),
             negated_target_expr_ids: std::collections::HashSet::new(),
+            sort_zero_expr_ids: std::collections::HashSet::new(),
+            bvar_zero_expr_ids: std::collections::HashSet::new(),
+            false_const_expr_ids: std::collections::HashSet::new(),
+            prop_to_prop_expr_ids: std::collections::HashSet::new(),
+            bvar0_to_false_expr_ids: std::collections::HashSet::new(),
+            canonical_not_value_expr_ids: std::collections::HashSet::new(),
             const_expr_name_idx: std::collections::HashMap::new(),
             axioms: Vec::new(),
             used_swarm_proofs: Vec::new(),
@@ -613,7 +796,25 @@ impl ExportAccumulator {
             has_guard_theorem: false,
             guard_is_disproof: false,
             has_target_prop: false,
+            seen_false_inductive: false,
+            seen_not_def: false,
         }
+    }
+
+    fn insert_bounded_expr_id(
+        set: &mut std::collections::HashSet<u64>,
+        id: u64,
+        cap: usize,
+        label: &str,
+        line_no: usize,
+    ) -> Result<(), String> {
+        if set.len() >= cap && !set.contains(&id) {
+            return Err(format!(
+                "lean4export {label} table exceeded maximum entry cap ({cap}) on line {line_no}"
+            ));
+        }
+        set.insert(id);
+        Ok(())
     }
 
     fn insert_name(
@@ -700,13 +901,17 @@ impl ExportAccumulator {
         if line.is_empty() {
             return Ok(());
         }
-        let val: serde_json::Value = serde_json::from_str(line)
-            .map_err(|e| format!("malformed lean4export NDJSON on line {line_no}: {e}"))?;
+        let val = parse_strict_ndjson_object(line, line_no)?;
 
         if let Some(idx) = val.get("in").and_then(serde_json::Value::as_u64) {
             if self.names.contains_key(&idx) {
                 return Err(format!(
                     "duplicate lean4export name index {idx} on line {line_no}"
+                ));
+            }
+            if val.get("str").is_some() && val.get("num").is_some() {
+                return Err(format!(
+                    "name record `in={idx}` has both `str` and `num` on line {line_no}"
                 ));
             }
             if let Some(str_obj) = val.get("str") {
@@ -763,7 +968,40 @@ impl ExportAccumulator {
                     "duplicate lean4export expr index {ie} on line {line_no}"
                 ));
             }
-            if let Some(const_obj) = val.get("const") {
+            const EXPR_VARIANT_KEYS: &[&str] = &[
+                "bvar", "natVal", "strVal", "sort", "const", "app", "lam", "forallE", "letE",
+                "proj", "mdata",
+            ];
+            let expr_variants = EXPR_VARIANT_KEYS
+                .iter()
+                .filter(|k| val.get(*k).is_some())
+                .count();
+            if expr_variants != 1 {
+                return Err(format!(
+                    "expr record `ie={ie}` must specify exactly one expression variant (found {expr_variants}) on line {line_no}"
+                ));
+            }
+            if let Some(sort_lvl) = val.get("sort").and_then(serde_json::Value::as_u64) {
+                if sort_lvl == 0 {
+                    Self::insert_bounded_expr_id(
+                        &mut self.sort_zero_expr_ids,
+                        ie,
+                        self.max_const_exprs,
+                        "sort-zero",
+                        line_no,
+                    )?;
+                }
+            } else if let Some(bvar_idx) = val.get("bvar").and_then(serde_json::Value::as_u64) {
+                if bvar_idx == 0 {
+                    Self::insert_bounded_expr_id(
+                        &mut self.bvar_zero_expr_ids,
+                        ie,
+                        self.max_const_exprs,
+                        "bvar-zero",
+                        line_no,
+                    )?;
+                }
+            } else if let Some(const_obj) = val.get("const") {
                 if self.const_expr_name_idx.len() >= self.max_const_exprs {
                     return Err(format!(
                         "lean4export const-expr table exceeded maximum entry cap ({}) on line {line_no}",
@@ -785,6 +1023,8 @@ impl ExportAccumulator {
                         self.target_prop_expr_ids.insert(ie);
                     } else if name == "Not" {
                         self.not_const_expr_ids.insert(ie);
+                    } else if name == "False" {
+                        self.false_const_expr_ids.insert(ie);
                     }
                 }
             } else if let Some(app_obj) = val.get("app") {
@@ -799,13 +1039,55 @@ impl ExportAccumulator {
                 if self.not_const_expr_ids.contains(&fn_idx)
                     && self.target_prop_expr_ids.contains(&arg_idx)
                 {
-                    if self.negated_target_expr_ids.len() >= self.max_const_exprs {
-                        return Err(format!(
-                            "lean4export negated-target table exceeded maximum entry cap ({}) on line {line_no}",
-                            self.max_const_exprs
-                        ));
+                    Self::insert_bounded_expr_id(
+                        &mut self.negated_target_expr_ids,
+                        ie,
+                        self.max_const_exprs,
+                        "negated-target",
+                        line_no,
+                    )?;
+                }
+            } else if let Some(fe_obj) = val.get("forallE") {
+                let ty = fe_obj.get("type").and_then(serde_json::Value::as_u64);
+                let body = fe_obj.get("body").and_then(serde_json::Value::as_u64);
+                if let (Some(ty), Some(body)) = (ty, body) {
+                    if self.sort_zero_expr_ids.contains(&ty)
+                        && self.sort_zero_expr_ids.contains(&body)
+                    {
+                        Self::insert_bounded_expr_id(
+                            &mut self.prop_to_prop_expr_ids,
+                            ie,
+                            self.max_const_exprs,
+                            "prop-to-prop",
+                            line_no,
+                        )?;
+                    } else if self.bvar_zero_expr_ids.contains(&ty)
+                        && self.false_const_expr_ids.contains(&body)
+                    {
+                        Self::insert_bounded_expr_id(
+                            &mut self.bvar0_to_false_expr_ids,
+                            ie,
+                            self.max_const_exprs,
+                            "bvar0-to-false",
+                            line_no,
+                        )?;
                     }
-                    self.negated_target_expr_ids.insert(ie);
+                }
+            } else if let Some(lam_obj) = val.get("lam") {
+                let ty = lam_obj.get("type").and_then(serde_json::Value::as_u64);
+                let body = lam_obj.get("body").and_then(serde_json::Value::as_u64);
+                if let (Some(ty), Some(body)) = (ty, body) {
+                    if self.sort_zero_expr_ids.contains(&ty)
+                        && self.bvar0_to_false_expr_ids.contains(&body)
+                    {
+                        Self::insert_bounded_expr_id(
+                            &mut self.canonical_not_value_expr_ids,
+                            ie,
+                            self.max_const_exprs,
+                            "canonical-not",
+                            line_no,
+                        )?;
+                    }
                 }
             }
         }
@@ -822,6 +1104,40 @@ impl ExportAccumulator {
                     if let Some(hints_val) = decl_obj.get("hints") {
                         validate_def_hints(hints_val, &name, line_no)?;
                     }
+                }
+                if name == "False" {
+                    return Err(format!(
+                        "core symbol `False` cannot be declared as `{kind}` on line {line_no} \
+                         (must only be Lean's empty `inductive False : Prop`)"
+                    ));
+                }
+                if name == "Not" {
+                    if kind != "def" {
+                        return Err(format!(
+                            "core symbol `Not` cannot be declared as `{kind}` on line {line_no} \
+                             (must be canonical `def Not (a : Prop) : Prop := a → False`)"
+                        ));
+                    }
+                    check_empty_level_params(decl_obj, kind, &name, line_no)?;
+                    let type_idx = decl_obj
+                        .get("type")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| format!("missing `def.type` for `Not` on line {line_no}"))?;
+                    let value_idx = decl_obj
+                        .get("value")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            format!("missing `def.value` for `Not` on line {line_no}")
+                        })?;
+                    if !self.prop_to_prop_expr_ids.contains(&type_idx)
+                        || !self.canonical_not_value_expr_ids.contains(&value_idx)
+                    {
+                        return Err(format!(
+                            "core symbol `Not` cannot be redefined as a custom `def` on line {line_no} \
+                             (must be canonical `fun a : Prop => a → False`)"
+                        ));
+                    }
+                    self.seen_not_def = true;
                 }
                 if name == GUARD_THEOREM {
                     if kind != "thm" {
@@ -919,6 +1235,57 @@ impl ExportAccumulator {
                                 "reserved verification symbol `{name}` cannot be an inductive declaration"
                             ));
                         }
+                        if name == "Not" {
+                            return Err(format!(
+                                "core symbol `Not` cannot be an inductive declaration on line {line_no}"
+                            ));
+                        }
+                        if name == "False" {
+                            if sub_key != "types" {
+                                return Err(format!(
+                                    "core symbol `False` cannot appear in `inductive.{sub_key}` on line {line_no}"
+                                ));
+                            }
+                            check_empty_level_params(item, "inductive", &name, line_no)?;
+                            let type_idx = item
+                                .get("type")
+                                .and_then(serde_json::Value::as_u64)
+                                .ok_or_else(|| {
+                                    format!("missing `inductive.types.type` for `False` on line {line_no}")
+                                })?;
+                            let item_ctors_empty = item
+                                .get("ctors")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(Vec::is_empty);
+                            let block_ctors_empty = ind_obj
+                                .get("ctors")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(Vec::is_empty);
+                            let num_params_zero =
+                                item.get("numParams").and_then(serde_json::Value::as_u64)
+                                    == Some(0);
+                            let num_indices_zero =
+                                item.get("numIndices").and_then(serde_json::Value::as_u64)
+                                    == Some(0);
+                            let all_singleton = item
+                                .get("all")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|all| {
+                                    all.len() == 1 && all[0].as_u64() == Some(name_idx)
+                                });
+                            if !self.sort_zero_expr_ids.contains(&type_idx)
+                                || !item_ctors_empty
+                                || !block_ctors_empty
+                                || !num_params_zero
+                                || !num_indices_zero
+                                || !all_singleton
+                            {
+                                return Err(format!(
+                                    "core symbol `False` must be Lean's canonical empty `inductive False : Prop` on line {line_no}"
+                                ));
+                            }
+                            self.seen_false_inductive = true;
+                        }
                         check_ndjson_decl_safety(item, &name)?;
                         if self.declaration_count >= self.max_declarations {
                             return Err(format!(
@@ -1013,6 +1380,12 @@ fn parse_ndjson_export_reader_with_limits<R: std::io::BufRead>(
             break;
         };
         acc.process_ndjson_line(&line, line_no)?;
+    }
+
+    if acc.seen_not_def && !acc.seen_false_inductive {
+        return Err(
+            "export defines `Not` without canonical empty `inductive False : Prop`".to_string(),
+        );
     }
 
     Ok(acc.into_inspection())
@@ -1321,12 +1694,22 @@ pub fn evaluate_con_checker_output(
 
 /// Streaming Stage B verdict evaluator combining `lean4export` inspection with
 /// standalone `nanoda_bin` external kernel verification.
+///
+/// **Security note (`S05-P0-04`):** `nanoda_bin` verifies internal kernel
+/// well-typedness of `export_reader` only — it never compares
+/// `SwarmVerifyTarget.statementProp` against an external challenge export.
+/// Callers verifying untrusted `.ndjson` exports MUST either compile
+/// `TargetStatement.olean` locally and cross-check its exported definitions OR
+/// pair with `con-leche --compare` / `con-ron --compare` against a trusted
+/// `Challenge.ndjson`.
 pub fn evaluate_stage_b_reader<R: std::io::BufRead>(
     export_reader: R,
     nanoda_run: &LeanRun,
     allowlist: &[String],
 ) -> LeanEvaluation {
-    assert!(!allowlist.is_empty(), "axiom allowlist must not be empty");
+    if allowlist.is_empty() {
+        return LeanEvaluation::fail("axiom allowlist must not be empty");
+    }
     let inspection = match inspect_lean4export_reader(export_reader, allowlist) {
         Ok(ins) => ins,
         Err(detail) => return LeanEvaluation::fail(detail),
@@ -1353,13 +1736,18 @@ pub fn evaluate_stage_b_reader<R: std::io::BufRead>(
 
 /// Streaming Stage B verdict evaluator enforcing expected positive vs. disproof
 /// kernel polarity on `swarm_verify_guard`.
+///
+/// See [`evaluate_stage_b_reader`] for target-statement comparison requirements
+/// when verifying untrusted exports with `nanoda_bin`.
 pub fn evaluate_stage_b_reader_with_polarity<R: std::io::BufRead>(
     export_reader: R,
     nanoda_run: &LeanRun,
     allowlist: &[String],
     expected_disproof: bool,
 ) -> LeanEvaluation {
-    assert!(!allowlist.is_empty(), "axiom allowlist must not be empty");
+    if allowlist.is_empty() {
+        return LeanEvaluation::fail("axiom allowlist must not be empty");
+    }
     let inspection =
         match inspect_lean4export_reader_with_polarity(export_reader, allowlist, expected_disproof)
         {
@@ -1453,7 +1841,9 @@ impl LeanEvaluation {
 ///   axiom ∉ allow-list    → fail
 ///   else                  → pass (with the allow-listed axiom set)
 pub fn evaluate_lean_output(run: &LeanRun, allowlist: &[String]) -> LeanEvaluation {
-    assert!(!allowlist.is_empty(), "axiom allowlist must not be empty");
+    if allowlist.is_empty() {
+        return LeanEvaluation::fail("axiom allowlist must not be empty");
+    }
     if run.timed_out {
         return LeanEvaluation::fail("lean check exceeded the policy wall-clock cap");
     }

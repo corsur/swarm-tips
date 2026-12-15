@@ -718,3 +718,57 @@ fn f2_3_guillemet_opaque_identifiers_and_let_in_command_prefix_bypasses_fail_clo
         );
     }
 }
+
+#[test]
+fn s05_p1_01_guillemet_lambda_and_trailing_bang_ident_cannot_bypass_command_guard() {
+    use crate::lexer::is_in_two_stage_command_position;
+
+    let stmt = "def statementProp : Prop := True";
+
+    // 1. `«λ»` guillemet and trailing-`!` identifier/factorial command smuggling MUST fail closed:
+    for bad_proof in [
+        "section «λ» notation \"pwn_tok2\" => (99 : Nat)\ntheorem proof : statementProp := trivial",
+        "section «λ» export Nat (succ)\ntheorem proof : statementProp := trivial",
+        "def «λ» : Nat := 0\ndef x := «λ» notation \"pwn_tok\" => (42 : Nat)\ntheorem proof : statementProp := trivial",
+        "section «λ» prefix:1000 \"@\" => fun _ => (trivial : True)\ntheorem proof : statementProp := trivial",
+        "def foo! : Nat := 1\ndef x := foo! notation \"pwn_bang\" => (7 : Nat)\ntheorem proof : statementProp := trivial",
+        "def foo!! : Nat := 1\ndef x := foo!! export Nat (succ)\ntheorem proof : statementProp := trivial",
+        "def x := (1)! notation \"pwn_fact\" => (7 : Nat)\ntheorem proof : statementProp := trivial",
+        "def x := 0! notation \"pwn_zero_fact\" => (7 : Nat)\ntheorem proof : statementProp := trivial",
+    ] {
+        let r = req(stmt, bad_proof, CheckMode::SelfContained);
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Fail { .. }),
+            "S05-P1-01 bypass MUST fail precheck_two_stage: `{bad_proof}`"
+        );
+        assert!(
+            check_proof_source(stmt, 1, bad_proof).is_err(),
+            "S05-P1-01 bypass MUST fail check_proof_source: `{bad_proof}`"
+        );
+    }
+
+    // 2. Direct `is_in_two_stage_command_position` checks:
+    let bang_ident = "def x := foo! notation \"pwn_bang\" => (7 : Nat)";
+    assert!(is_in_two_stage_command_position(
+        bang_ident,
+        bang_ident.find("notation").unwrap()
+    ));
+    let prefix_neg = "def f (prefix : Bool) : Bool := !prefix";
+    assert!(!is_in_two_stage_command_position(
+        prefix_neg,
+        prefix_neg.rfind("prefix").unwrap()
+    ));
+
+    // 3. Legitimate prefix boolean negation `!prefix` and `&& !prefix` remain allowed:
+    for ok_proof in [
+        "def f (prefix : Bool) : Bool := !prefix\ntheorem proof : statementProp := trivial",
+        "def g (prefix : Bool) : Bool := true && !prefix\ntheorem proof : statementProp := trivial",
+        "def h (init : Bool) : Bool := ! init\ntheorem proof : statementProp := trivial",
+    ] {
+        let r = req(stmt, ok_proof, CheckMode::SelfContained);
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Proceed(_)),
+            "valid boolean negation proof MUST pass: `{ok_proof}`"
+        );
+    }
+}
