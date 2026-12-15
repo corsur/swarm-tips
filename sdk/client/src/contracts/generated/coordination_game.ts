@@ -303,6 +303,10 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
+          "docs": [
+            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player cannot brick rent recovery (`F-P0-03`)."
+          ],
           "writable": true
         }
       ],
@@ -2513,6 +2517,11 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
+          "docs": [
+            "`writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player cannot block",
+            "refund/fallback (`F-P0-03`)."
+          ],
           "writable": true
         },
         {
@@ -2596,6 +2605,11 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
+          "docs": [
+            "`writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player cannot freeze",
+            "`pool.locked_lamports` (`F-P0-03`)."
+          ],
           "writable": true
         }
       ],
@@ -2753,10 +2767,20 @@ export type CoordinationGame = {
         },
         {
           "name": "playerOneWallet",
+          "docs": [
+            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
+            "`resolve_timeout` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
+          ],
           "writable": true
         },
         {
           "name": "playerTwoWallet",
+          "docs": [
+            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
+            "`resolve_timeout` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
+          ],
           "writable": true
         },
         {
@@ -2925,10 +2949,20 @@ export type CoordinationGame = {
         },
         {
           "name": "playerOneWallet",
+          "docs": [
+            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
+            "`2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
+          ],
           "writable": true
         },
         {
           "name": "playerTwoWallet",
+          "docs": [
+            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
+            "`2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
+          ],
           "writable": true
         }
       ],
@@ -3149,10 +3183,20 @@ export type CoordinationGame = {
         },
         {
           "name": "playerOneWallet",
+          "docs": [
+            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
+            "`2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
+          ],
           "writable": true
         },
         {
           "name": "playerTwoWallet",
+          "docs": [
+            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
+            "`2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
+          ],
           "writable": true
         }
       ],
@@ -3446,6 +3490,11 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
+          "docs": [
+            "`writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable player demoted by Agave cannot",
+            "freeze `XPayoutPool` (`F-P0-03`)."
+          ],
           "writable": true
         },
         {
@@ -3606,6 +3655,12 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
+          "docs": [
+            "`writable: true` in the IDL while omitting `ConstraintMut` in the",
+            "compiled sBPF runtime so an executable loser demoted by Agave cannot",
+            "freeze `XPayoutPool` reimbursement or `pool.locked_lamports`",
+            "(`F-P0-03` / `PROTO-P0-01`)."
+          ],
           "writable": true
         },
         {

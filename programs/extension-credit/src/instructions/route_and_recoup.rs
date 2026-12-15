@@ -226,12 +226,17 @@ pub struct RouteAndRecoup<'info> {
     )]
     pub advance: Account<'info, Advance>,
     /// CHECK: recouped first when writable/creditable; bound to `advance.backer`
-    /// by the PDA seeds. Not marked `mut` so Agave write-lock demotion on
-    /// executable accounts cannot permanently freeze the vault (`F-P0-04`).
+    /// by the PDA seeds. Emits `writable: true` in the IDL so standard Anchor
+    /// clients request a write lock for normal EOAs, while omitting `ConstraintMut`
+    /// in the compiled sBPF runtime so Agave write-lock demotion on executable
+    /// accounts cannot permanently freeze the vault (`F-P0-04`).
+    #[cfg_attr(feature = "idl-build", account(mut))]
     pub backer: UncheckedAccount<'info>,
     /// CHECK: receives the remainder when writable/creditable; bound to
-    /// `advance.recipient` by the PDA seeds. Not marked `mut` so an executable
-    /// `recipient` cannot block `backer` recoupment (`F-P0-04` / `S03-P0-01`).
+    /// `advance.recipient` by the PDA seeds. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an
+    /// executable `recipient` cannot block `backer` recoupment (`F-P0-04` / `S03-P0-01`).
+    #[cfg_attr(feature = "idl-build", account(mut))]
     pub recipient: UncheckedAccount<'info>,
 }
 

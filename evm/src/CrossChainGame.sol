@@ -414,8 +414,7 @@ contract CrossChainGame is
         poolFree -= trancheWei;
         poolLocked += trancheWei;
         if (newWindow) trancheWindowStart = uint64(block.timestamp);
-        trancheLockedInWindow =
-            nextWindowLocked > type(uint128).max ? type(uint128).max : uint128(nextWindowLocked);
+        trancheLockedInWindow = nextWindowLocked > type(uint128).max ? type(uint128).max : uint128(nextWindowLocked);
         m.trancheWei = trancheWei;
         m.lockedAt = uint64(block.timestamp);
         // Snapshot the refund backstop from the config in force at lock time, so a
@@ -895,9 +894,7 @@ contract CrossChainGame is
         returns (bytes32 liveDigest)
     {
         CertLib.Leg calldata leg = cert.legB; // leg B is ALWAYS the EVM leg
-        bool trancheOk = mirrorLockClamped[cert.matchId]
-            ? leg.tranche >= m.trancheWei
-            : leg.tranche == m.trancheWei;
+        bool trancheOk = mirrorLockClamped[cert.matchId] ? leg.tranche >= m.trancheWei : leg.tranche == m.trancheWei;
         if (
             leg.chainTag != chainTag || leg.contractId != _contractIdWord()
                 || leg.player != bytes32(uint256(uint160(m.player))) || leg.sessionKey != m.sessionKey

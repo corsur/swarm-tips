@@ -233,22 +233,55 @@ pub struct ResolveChallenge<'info> {
     pub global_state: Account<'info, GlobalState>,
     pub authority: Signer<'info>,
     /// CHECK: Payment recipient on the agent-won branch (C2 — extension-credit
-    /// routing, mirroring `finalize_task`). Not `#[account(mut)]` so an executable
-    /// agent demoted by Agave cannot freeze dispute resolution (`F-P0-03`).
-    #[account(
-        constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+    /// routing, mirroring `finalize_task`). Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an
+    /// executable agent demoted by Agave cannot freeze dispute resolution (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
     )]
     pub agent: UncheckedAccount<'info>,
-    /// CHECK: Validated as `task.client`. Not `#[account(mut)]` so an executable
-    /// client demoted by Agave cannot freeze dispute resolution (`F-P0-03`).
-    #[account(
-        constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+    /// CHECK: Validated as `task.client`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an
+    /// executable client demoted by Agave cannot freeze dispute resolution (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
     )]
     pub client: UncheckedAccount<'info>,
-    /// CHECK: Validated as `challenge.challenger`. Not `#[account(mut)]` so an
-    /// executable challenger demoted by Agave cannot freeze escrow or bond (`F-P0-03`).
-    #[account(
-        constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+    /// CHECK: Validated as `challenge.challenger`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an executable
+    /// challenger demoted by Agave cannot freeze escrow or bond (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+        )
     )]
     pub challenger: UncheckedAccount<'info>,
     /// CHECK: Treasury account for slashed bond portion and executable fallback.

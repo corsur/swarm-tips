@@ -1358,10 +1358,19 @@ pub struct SettleXMatch<'info> {
     /// CHECK: validated to equal global_config.treasury above.
     #[account(mut)]
     pub treasury: UncheckedAccount<'info>,
-    /// CHECK: validated to equal the recorded match player below. Not `#[account(mut)]`
-    /// so an executable loser demoted by Agave cannot freeze `XPayoutPool` reimbursement
-    /// or `pool.locked_lamports` (`F-P0-03` / `PROTO-P0-01`).
-    #[account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
+    /// CHECK: validated to equal the recorded match player below. Emits
+    /// `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable loser demoted by Agave cannot
+    /// freeze `XPayoutPool` reimbursement or `pool.locked_lamports`
+    /// (`F-P0-03` / `PROTO-P0-01`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
     pub player: UncheckedAccount<'info>,
     /// Pays profile rent if the cross-chain player has none yet for this
     /// tournament. Settle stays permissionless — anyone can crank.
@@ -1475,9 +1484,18 @@ pub struct SettleXClaim<'info> {
     /// CHECK: validated to equal global_config.treasury above.
     #[account(mut)]
     pub treasury: UncheckedAccount<'info>,
-    /// CHECK: validated to equal the recorded match player below. Not `#[account(mut)]`
-    /// so an executable player demoted by Agave cannot freeze `XPayoutPool` (`F-P0-03`).
-    #[account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
+    /// CHECK: validated to equal the recorded match player below. Emits
+    /// `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player demoted by Agave cannot
+    /// freeze `XPayoutPool` (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
     pub player: UncheckedAccount<'info>,
     /// Pays profile rent if the cross-chain player has none yet for this
     /// tournament. Settle stays permissionless — anyone can crank.
@@ -1494,9 +1512,18 @@ pub struct RefundXMatch<'info> {
         bump = xmatch.bump,
     )]
     pub xmatch: Account<'info, XChainMatch>,
-    /// CHECK: validated to equal the recorded match player. Not `#[account(mut)]`
-    /// so an executable player cannot block refund/fallback (`F-P0-03`).
-    #[account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
+    /// CHECK: validated to equal the recorded match player. Emits
+    /// `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player cannot block
+    /// refund/fallback (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
     pub player: UncheckedAccount<'info>,
     /// Read-only pool PDA supplying `skew_margin_secs` so `refund_xmatch_nocert`
     /// enforces `now > fund_deadline + 2 * skew_margin_secs` (W2-CRIT-1 EVM parity).
@@ -1514,9 +1541,18 @@ pub struct RefundXMatchTimeout<'info> {
     pub xmatch: Account<'info, XChainMatch>,
     #[account(mut, seeds = [b"xpool"], bump = pool.bump)]
     pub pool: Account<'info, XPayoutPool>,
-    /// CHECK: validated to equal the recorded match player. Not `#[account(mut)]`
-    /// so an executable player cannot freeze `pool.locked_lamports` (`F-P0-03`).
-    #[account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
+    /// CHECK: validated to equal the recorded match player. Emits
+    /// `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player cannot freeze
+    /// `pool.locked_lamports` (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
     pub player: UncheckedAccount<'info>,
 }
 
@@ -1528,9 +1564,17 @@ pub struct CloseXMatch<'info> {
         bump = xmatch.bump,
     )]
     pub xmatch: Account<'info, XChainMatch>,
-    /// CHECK: rent recipient, validated to equal the recorded match player. Not
-    /// `#[account(mut)]` so an executable player cannot brick rent recovery (`F-P0-03`).
-    #[account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
+    /// CHECK: rent recipient, validated to equal the recorded match player.
+    /// Emits `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player cannot brick rent recovery (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
     pub player: UncheckedAccount<'info>,
 }
 

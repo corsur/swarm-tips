@@ -81,9 +81,12 @@ pub struct DefaultExtension<'info> {
     #[account(mut)]
     pub treasury: UncheckedAccount<'info>,
     /// CHECK: receives the returned rent when writable/creditable; validated
-    /// against `extension.extender` and used to derive the PDA seed. Not marked
-    /// `mut` so Agave's write-lock demotion on executable accounts cannot block
-    /// slashing (`F-P0-03` / `S03-P1-01`).
+    /// against `extension.extender` and used to derive the PDA seed. Emits
+    /// `writable: true` in the IDL so standard Anchor clients request a write
+    /// lock for normal EOAs, while omitting `ConstraintMut` in the compiled
+    /// sBPF runtime so Agave's write-lock demotion on executable accounts cannot
+    /// block slashing (`F-P0-03` / `S03-P1-01`).
+    #[cfg_attr(feature = "idl-build", account(mut))]
     pub extender: UncheckedAccount<'info>,
     /// CHECK: used only to derive the PDA seed; matched against
     /// `extension.recipient`.

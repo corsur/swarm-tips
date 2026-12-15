@@ -120,12 +120,23 @@ pub struct ExpireTask<'info> {
         bump = global_state.bump,
     )]
     pub global_state: Account<'info, GlobalState>,
-    /// CHECK: Validated as `task.client`. Not `#[account(mut)]` so an executable
-    /// client demoted by Agave cannot brick task expiry (`F-P0-03` / `S01-P0-01`);
-    /// writability is enforced inside the handler whenever creditable, else
-    /// `global_state.treasury` is accepted via `remaining_accounts`.
-    #[account(
-        constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+    /// CHECK: Validated as `task.client`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an
+    /// executable client demoted by Agave cannot brick task expiry (`F-P0-03` /
+    /// `S01-P0-01`); writability is enforced inside the handler whenever
+    /// creditable, else `global_state.treasury` is accepted via `remaining_accounts`.
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
     )]
     pub client: UncheckedAccount<'info>,
     // For Claimed tasks, the agent's AgentState account must be passed

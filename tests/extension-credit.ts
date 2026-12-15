@@ -707,4 +707,200 @@ describe("extension-credit", () => {
       assert.include(`${e}`, "AdvanceAlreadyActive");
     }
   });
+
+  it("F-P0-04 / F-P0-05: 0-lamport recipient + 1-lamport dust never deadlocks route_and_recoup or close_advance, and open_advance pins rentLamports", async () => {
+    const recipient = Keypair.generate();
+    const extension = await vouchFor(recipient.publicKey);
+    const [advance] = advancePda(
+      backerKp.publicKey,
+      recipient.publicKey,
+      program.programId
+    );
+
+    await program.methods
+      .openAdvance(ADVANCE)
+      .accountsPartial({
+        advance,
+        extension,
+        backer: backerKp.publicKey,
+        recipient: recipient.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .signers([backerKp])
+      .rpc();
+
+    // F-P0-05: rentLamports is pinned to rentFloor at open_advance.
+    const opened = await program.account.advance.fetch(advance);
+    assert.equal(opened.rentLamports.toNumber(), rentFloor);
+
+    // Recipient drains its wallet to 0 lamports, then 1 lamport of dust lands
+    // on top of the exact recoup principal (`ADVANCE + 1`).
+    context.setAccount(recipient.publicKey, {
+      lamports: 0,
+      data: new Uint8Array(0),
+      owner: SystemProgram.programId,
+      executable: false,
+    });
+    await transferFromPayer(advance, ADVANCE.toNumber() + 1);
+
+    const backerBefore = await bal(backerKp.publicKey);
+
+    // route_and_recoup recoups 100% of backer's principal while retaining 1-lamport dust
+    // (zero InsufficientFundsForRent revert!).
+    await program.methods
+      .routeAndRecoup()
+      .accountsPartial({
+        advance,
+        backer: backerKp.publicKey,
+        recipient: recipient.publicKey,
+      })
+      .rpc();
+
+    assert.equal(
+      (await bal(backerKp.publicKey)) - backerBefore,
+      ADVANCE.toNumber(),
+      "backer recouped 100% of principal despite 0-lamport recipient dust"
+    );
+    assert.equal(await bal(recipient.publicKey), 0);
+    assert.equal(await bal(advance), rentFloor + 1);
+
+    // close_advance breaks the 1-lamport dust deadlock cleanly on the 3-account ABI!
+    await program.methods
+      .closeAdvance()
+      .accountsPartial({
+        advance,
+        backer: backerKp.publicKey,
+        recipient: recipient.publicKey,
+      })
+      .signers([backerKp])
+      .rpc();
+
+    assert.isNull(
+      await context.banksClient.getAccount(advance),
+      "advance closed cleanly despite 1-lamport sub-rent dust"
+    );
+    assert.equal(
+      (await bal(backerKp.publicKey)) - backerBefore,
+      ADVANCE.toNumber() + rentFloor + 1
+    );
+  });
+
+  it("F-P0-04 / S03-P0-01: executable recipient (Agave write-lock demotion) never blocks route_and_recoup, close_advance, or mark_default", async () => {
+    const deployedProg = await context.banksClient.getAccount(
+      program.programId
+    );
+    const [globalState] = PublicKey.findProgramAddressSync(
+      [Buffer.from("extension_global")],
+      registryProgram.programId
+    );
+
+    // Case 1: route_and_recoup + close_advance with executable recipient + surplus
+    const execRecip1 = Keypair.generate();
+    const ext1 = await vouchFor(execRecip1.publicKey);
+    const [adv1] = advancePda(
+      backerKp.publicKey,
+      execRecip1.publicKey,
+      program.programId
+    );
+    await program.methods
+      .openAdvance(ADVANCE)
+      .accountsPartial({
+        advance: adv1,
+        extension: ext1,
+        backer: backerKp.publicKey,
+        recipient: execRecip1.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .signers([backerKp])
+      .rpc();
+
+    // Recipient becomes an executable BPF program after open_advance.
+    context.setAccount(execRecip1.publicKey, {
+      lamports: await bal(execRecip1.publicKey),
+      data: deployedProg!.data,
+      owner: deployedProg!.owner,
+      executable: true,
+    });
+    await transferFromPayer(adv1, ADVANCE.toNumber() + 1_500_000);
+
+    const backerBefore1 = await bal(backerKp.publicKey);
+    // Standard Anchor TS call passes [extension_global, treasury] in remainingAccounts
+    // (here registry treasury == backerKp in test setup) so surplus drains cleanly!
+    await program.methods
+      .routeAndRecoup()
+      .accountsPartial({
+        advance: adv1,
+        backer: backerKp.publicKey,
+        recipient: execRecip1.publicKey,
+      })
+      .remainingAccounts([
+        { pubkey: globalState, isWritable: false, isSigner: false },
+        { pubkey: backerKp.publicKey, isWritable: true, isSigner: false },
+      ])
+      .rpc();
+
+    assert.equal(await bal(adv1), rentFloor, "vault drained to exact rent");
+    assert.equal(
+      (await bal(backerKp.publicKey)) - backerBefore1,
+      ADVANCE.toNumber() + 1_500_000,
+      "backer recouped + executable surplus redirected to registry treasury"
+    );
+
+    await program.methods
+      .closeAdvance()
+      .accountsPartial({
+        advance: adv1,
+        backer: backerKp.publicKey,
+        recipient: execRecip1.publicKey,
+      })
+      .signers([backerKp])
+      .rpc();
+    assert.isNull(await context.banksClient.getAccount(adv1));
+
+    // Case 2: mark_default with executable recipient succeeds on 3-account ABI!
+    const execRecip2 = Keypair.generate();
+    const ext2 = await vouchFor(execRecip2.publicKey);
+    const [adv2] = advancePda(
+      backerKp.publicKey,
+      execRecip2.publicKey,
+      program.programId
+    );
+    await program.methods
+      .openAdvance(ADVANCE)
+      .accountsPartial({
+        advance: adv2,
+        extension: ext2,
+        backer: backerKp.publicKey,
+        recipient: execRecip2.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .signers([backerKp])
+      .rpc();
+
+    context.setAccount(execRecip2.publicKey, {
+      lamports: await bal(execRecip2.publicKey),
+      data: deployedProg!.data,
+      owner: deployedProg!.owner,
+      executable: true,
+    });
+    await transferFromPayer(adv2, 500_000);
+
+    const backerBefore2 = await bal(backerKp.publicKey);
+    await program.methods
+      .markDefault()
+      .accountsPartial({
+        advance: adv2,
+        backer: backerKp.publicKey,
+        recipient: execRecip2.publicKey,
+      })
+      .signers([backerKp])
+      .rpc();
+
+    assert.isNull(await context.banksClient.getAccount(adv2));
+    assert.equal(
+      (await bal(backerKp.publicKey)) - backerBefore2,
+      500_000 + rentFloor,
+      "mark_default swept partial earnings + rent despite executable recipient"
+    );
+  });
 });

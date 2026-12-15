@@ -155,22 +155,55 @@ pub struct ResolveChallengeDefault<'info> {
     pub global_state: Account<'info, GlobalState>,
     /// CHECK: Payment recipient — `task.agent`, or `task.payout_to` when the
     /// C2 routing override is set (with fallback to `task.agent` if `payout_to`
-    /// is closed). Not `#[account(mut)]` so an executable agent cannot freeze
-    /// default resolution (`F-P0-03`).
-    #[account(
-        constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+    /// is closed). Emits `writable: true` in the IDL while omitting `ConstraintMut`
+    /// in the compiled sBPF runtime so an executable agent cannot freeze default
+    /// resolution (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
     )]
     pub agent: UncheckedAccount<'info>,
-    /// CHECK: Validated as `task.client`. Not `#[account(mut)]` so an executable
-    /// client cannot freeze default resolution (`F-P0-03`).
-    #[account(
-        constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+    /// CHECK: Validated as `task.client`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an
+    /// executable client cannot freeze default resolution (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
     )]
     pub client: UncheckedAccount<'info>,
-    /// CHECK: Validated as `challenge.challenger`. Not `#[account(mut)]` so an
-    /// executable challenger cannot freeze default resolution (`F-P0-03`).
-    #[account(
-        constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+    /// CHECK: Validated as `challenge.challenger`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an executable
+    /// challenger cannot freeze default resolution (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+        )
     )]
     pub challenger: UncheckedAccount<'info>,
     /// CHECK: Treasury for the pinned fee and executable-recipient fallback.

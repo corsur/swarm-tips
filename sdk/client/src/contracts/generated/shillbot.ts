@@ -839,6 +839,12 @@ export type Shillbot = {
         },
         {
           "name": "client",
+          "docs": [
+            "while omitting `ConstraintMut` in the compiled sBPF runtime so an",
+            "executable client demoted by Agave cannot brick task expiry (`F-P0-03` /",
+            "`S01-P0-01`); writability is enforced inside the handler whenever",
+            "creditable, else `global_state.treasury` is accepted via `remaining_accounts`."
+          ],
           "writable": true
         }
       ],
@@ -914,19 +920,29 @@ export type Shillbot = {
         {
           "name": "agent",
           "docs": [
-            "`task.agent` when `task.payout_to` is unset (zero) or when the routed",
-            "`task.payout_to` vault is closed (proven via `remaining_accounts`);",
-            "otherwise it must be `task.payout_to`. Reputation still accrues to",
-            "`task.agent` (see `update_agent_stats`)."
+            "`writable: true` in the IDL so standard Anchor clients request a write",
+            "lock for normal EOAs, while omitting `ConstraintMut` in the compiled",
+            "sBPF runtime so Agave `demote_program_write_locks` on executable accounts",
+            "cannot abort `try_accounts()` (`F-P0-03` / `S01-P0-01`); writability is",
+            "enforced inside the handler whenever creditable and paid > 0."
           ],
           "writable": true
         },
         {
           "name": "client",
+          "docs": [
+            "while omitting `ConstraintMut` in the compiled sBPF runtime so an",
+            "executable client demoted by Agave cannot freeze agent payment or task",
+            "rent (`F-P0-03`); writability is enforced inside the handler whenever",
+            "creditable, else routed to `treasury`."
+          ],
           "writable": true
         },
         {
           "name": "treasury",
+          "docs": [
+            "Validated against `GlobalState.treasury`."
+          ],
           "writable": true
         }
       ],
@@ -1240,22 +1256,33 @@ export type Shillbot = {
         {
           "name": "agent",
           "docs": [
-            "routing, mirroring `finalize_task`). Equals `task.agent` when",
-            "`task.payout_to` is unset (or when `task.payout_to` is closed, proven",
-            "via `remaining_accounts`); otherwise it must be `task.payout_to`."
+            "routing, mirroring `finalize_task`). Emits `writable: true` in the IDL",
+            "while omitting `ConstraintMut` in the compiled sBPF runtime so an",
+            "executable agent demoted by Agave cannot freeze dispute resolution (`F-P0-03`)."
           ],
           "writable": true
         },
         {
           "name": "client",
+          "docs": [
+            "while omitting `ConstraintMut` in the compiled sBPF runtime so an",
+            "executable client demoted by Agave cannot freeze dispute resolution (`F-P0-03`)."
+          ],
           "writable": true
         },
         {
           "name": "challenger",
+          "docs": [
+            "while omitting `ConstraintMut` in the compiled sBPF runtime so an executable",
+            "challenger demoted by Agave cannot freeze escrow or bond (`F-P0-03`)."
+          ],
           "writable": true
         },
         {
           "name": "treasury",
+          "docs": [
+            "Validated against `GlobalState.treasury`."
+          ],
           "writable": true
         }
       ],
@@ -1374,20 +1401,33 @@ export type Shillbot = {
           "name": "agent",
           "docs": [
             "C2 routing override is set (with fallback to `task.agent` if `payout_to`",
-            "is closed, proven via `remaining_accounts`)."
+            "is closed). Emits `writable: true` in the IDL while omitting `ConstraintMut`",
+            "in the compiled sBPF runtime so an executable agent cannot freeze default",
+            "resolution (`F-P0-03`)."
           ],
           "writable": true
         },
         {
           "name": "client",
+          "docs": [
+            "while omitting `ConstraintMut` in the compiled sBPF runtime so an",
+            "executable client cannot freeze default resolution (`F-P0-03`)."
+          ],
           "writable": true
         },
         {
           "name": "challenger",
+          "docs": [
+            "while omitting `ConstraintMut` in the compiled sBPF runtime so an executable",
+            "challenger cannot freeze default resolution (`F-P0-03`)."
+          ],
           "writable": true
         },
         {
           "name": "treasury",
+          "docs": [
+            "Validated against `GlobalState.treasury`."
+          ],
           "writable": true
         }
       ],

@@ -214,14 +214,18 @@ pub struct RevealGuess<'info> {
     #[account(mut, address = global_config.treasury)]
     pub treasury: UncheckedAccount<'info>,
     /// CHECK: Destination for player one's stake return — verified by game.player_one.
-    /// Not `#[account(mut)]` so an executable player demoted by Agave cannot freeze
+    /// Emits `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player demoted by Agave cannot freeze
     /// `2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0.
-    #[account(address = game.player_one)]
+    #[cfg_attr(feature = "idl-build", account(mut, address = game.player_one))]
+    #[cfg_attr(not(feature = "idl-build"), account(address = game.player_one))]
     pub player_one_wallet: UncheckedAccount<'info>,
     /// CHECK: Destination for player two's stake return — verified by game.player_two.
-    /// Not `#[account(mut)]` so an executable player demoted by Agave cannot freeze
+    /// Emits `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player demoted by Agave cannot freeze
     /// `2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0.
-    #[account(address = game.player_two)]
+    #[cfg_attr(feature = "idl-build", account(mut, address = game.player_two))]
+    #[cfg_attr(not(feature = "idl-build"), account(address = game.player_two))]
     pub player_two_wallet: UncheckedAccount<'info>,
 }
 

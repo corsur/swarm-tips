@@ -335,20 +335,43 @@ pub struct FinalizeTask<'info> {
         bump = global_state.bump,
     )]
     pub global_state: Account<'info, GlobalState>,
-    /// CHECK: Payment recipient (C2 — extension-credit routing). Not `#[account(mut)]`
-    /// so an executable agent demoted by Agave `demote_program_write_locks` cannot
-    /// abort Anchor `try_accounts()` with `ConstraintMut` (`F-P0-03` / `S01-P0-01`);
-    /// writability is enforced inside the handler whenever creditable and paid > 0.
-    #[account(
-        constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+    /// CHECK: Payment recipient (C2 — extension-credit routing). Emits
+    /// `writable: true` in the IDL so standard Anchor clients request a write
+    /// lock for normal EOAs, while omitting `ConstraintMut` in the compiled
+    /// sBPF runtime so Agave `demote_program_write_locks` on executable accounts
+    /// cannot abort `try_accounts()` (`F-P0-03` / `S01-P0-01`); writability is
+    /// enforced inside the handler whenever creditable and paid > 0.
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
     )]
     pub agent: UncheckedAccount<'info>,
-    /// CHECK: Validated as `task.client`. Not `#[account(mut)]` so an executable
-    /// client demoted by Agave cannot freeze agent payment or task rent (`F-P0-03`);
-    /// writability is enforced inside the handler whenever creditable, else routed
-    /// to `treasury`.
-    #[account(
-        constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+    /// CHECK: Validated as `task.client`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an
+    /// executable client demoted by Agave cannot freeze agent payment or task
+    /// rent (`F-P0-03`); writability is enforced inside the handler whenever
+    /// creditable, else routed to `treasury`.
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
     )]
     pub client: UncheckedAccount<'info>,
     /// CHECK: Treasury account for protocol fees and executable-recipient fallback.
