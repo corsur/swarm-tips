@@ -5,15 +5,15 @@
 
 This directory is the monorepo archival mirror of the Lean 4 disproof of **Kuznetsov's Problem (1974/1975; Holliday 2024, Question 6.3.9)** and its universe-polymorphic point-free extension to **all complete Heyting algebras / locales (Holliday 2024, Question 6.3.10)**.
 
-## Priority Note
+## Priority Note (Updated Dec 15, 2026)
 
-Three weeks prior (**November 20, 2026**), **Guillaume Massas** (Chapman University) presented joint work with **Rodrigo Nicolau Almeida** (Ghent University) at the Chapman University OCIE Seminar (*"Standing on the Shoulders of Agents: the Kuznetsov Hierarchy in the Age of AI"*, [seminar abstract](https://www.chapman.edu/scst/graduate/ocie-seminar-series.aspx)), announcing an independent GPT-6 Astra solution to Kuznetsov's Problem. We make no claim of priority over their seminar announcement. Because no preprint or formal proof from that seminar is publicly available as of December 12, 2026, this archive makes a complete, independently machine-checked Apache-2.0 formalization open for inspection.
+Three weeks prior (**November 20, 2026**), **Guillaume Massas** (Chapman University) presented joint work with **Rodrigo Nicolau Almeida** (Ghent University) at the Chapman University OCIE Seminar (*"Standing on the Shoulders of Agents: the Kuznetsov Hierarchy in the Age of AI"*, [video recording](https://www.youtube.com/watch?v=RQiLN9sk0Nk) uploaded Dec 13, 2026; [seminar abstract](https://www.chapman.edu/scst/graduate/ocie-seminar-series.aspx)), presenting negative answers—with explicit proofs—to **both** Kuznetsov's Problem (topological completeness, Q6.3.9; `Top = Loc` at `35:18`) and weak Kuznetsov's Problem (localic completeness, Q6.3.10; `Loc ≠ Alg` at `52:36`; main results at `32:28`). We make no claim of mathematical priority over their proofs; moreover, because the anonymous December 12 Lean 4 submission (`Codex` / `GPT-6`) arrived without session transcripts, we cannot rule out that their November 20 seminar inspired the external contributor to target the December 2 benchmark or that model-level overlap occurred. This archive makes a self-contained, Apache-2.0 machine-checked Lean 4 formalization open for inspection.
 
 ## Contents
 
 | File | Description | SHA-256 |
 | --- | --- | --- |
-| [`paper.pdf`](./paper.pdf) / [`paper.tex`](./paper.tex) | 8-page technical preprint (arXiv-ready) | — |
+| [`paper.pdf`](./paper.pdf) / [`paper.tex`](./paper.tex) | 9-page technical preprint (arXiv-ready) | — |
 | [`arxiv-submission.tar.gz`](./arxiv-submission.tar.gz) | Drop-in arXiv upload archive (`paper.tex` + directly buildable `anc/` Lake project) | — |
 | [`Statement.lean`](./Statement.lean) | Exact immutable formal statement (`statementProp`, anchored on-chain 2026-12-02) | `7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189` |
 | [`Proof.lean`](./Proof.lean) | Comment-stripped 1,186-line Apache-2.0 spatial disproof (`disproof : ¬ statementProp`, `nanoda`-checked over 6,373 decls; anchored on-chain 2026-12-12; raw upload `a4ff832a…`) | `3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2` |
