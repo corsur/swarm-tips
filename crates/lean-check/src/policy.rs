@@ -49,6 +49,44 @@ pub const ALL_CANONICAL_POLICIES: &[(u32, &str, &[u8])] = &[
     (8, "lean-attester-policy-v8.json", LEAN_POLICY_V8_JSON),
 ];
 
+/// Canonical Lean 4 export mechanism for a given attester policy version.
+///
+/// Policy v6 (`Lean v4.35.0`) and v7 (`Lean v4.36.0`) use the toolchain's built-in
+/// `leanexport` binary; policies v1–v5 and v8 (`Lean v4.31.0` / Verity) use the
+/// external `lake exe lean4export` package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LeanExporter {
+    /// Toolchain built-in `leanexport` (Policy v6, v7).
+    BuiltinLeanExport,
+    /// External Lake package `lake exe lean4export` (Policy v1..=v5, v8).
+    LakeLean4Export,
+}
+
+impl LeanExporter {
+    /// Canonical command prefix for invoking this exporter.
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::BuiltinLeanExport => "leanexport",
+            Self::LakeLean4Export => "lake exe lean4export",
+        }
+    }
+
+    /// True when the toolchain ships built-in `leanexport`.
+    pub const fn is_builtin(self) -> bool {
+        matches!(self, Self::BuiltinLeanExport)
+    }
+}
+
+/// Return the canonical [`LeanExporter`] for Lean attester policy `version` (`1..=8`),
+/// or `None` for unknown policy versions.
+pub const fn policy_exporter(version: u8) -> Option<LeanExporter> {
+    match version {
+        1..=5 | 8 => Some(LeanExporter::LakeLean4Export),
+        6 | 7 => Some(LeanExporter::BuiltinLeanExport),
+        _ => None,
+    }
+}
+
 /// Return the exact canonical policy JSON bytes for policy version `1..=8`.
 pub fn canonical_policy_json(version: u32) -> Option<&'static [u8]> {
     match version {
@@ -128,5 +166,24 @@ mod tests {
         assert!(canonical_policy_json(0).is_none());
         assert!(canonical_policy_json(9).is_none());
         assert!(canonical_policy_json(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn policy_exporter_maps_v1_through_v8_canonically() {
+        for v in [1u8, 2, 3, 4, 5, 8] {
+            let exp = policy_exporter(v).expect("known policy version");
+            assert_eq!(exp, LeanExporter::LakeLean4Export, "policy v{v}");
+            assert_eq!(exp.command(), "lake exe lean4export");
+            assert!(!exp.is_builtin());
+        }
+        for v in [6u8, 7] {
+            let exp = policy_exporter(v).expect("known policy version");
+            assert_eq!(exp, LeanExporter::BuiltinLeanExport, "policy v{v}");
+            assert_eq!(exp.command(), "leanexport");
+            assert!(exp.is_builtin());
+        }
+        assert_eq!(policy_exporter(0), None);
+        assert_eq!(policy_exporter(9), None);
+        assert_eq!(policy_exporter(u8::MAX), None);
     }
 }

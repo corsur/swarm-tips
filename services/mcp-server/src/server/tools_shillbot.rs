@@ -210,6 +210,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: Some(args.amount_lamports),
                 content_id: None,
                 switchboard_feed: None,
+                required_payout_to: None,
+                require_payout_routing: false,
             },
         )
     }
@@ -310,6 +312,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: Some(args.amount_lamports),
                 content_id: None,
                 switchboard_feed: None,
+                required_payout_to: None,
+                require_payout_routing: false,
             },
         )
     }
@@ -446,6 +450,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: Some(args.amount_lamports),
                 content_id: None,
                 switchboard_feed: None,
+                required_payout_to: None,
+                require_payout_routing: false,
             },
         )
     }
@@ -606,6 +612,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: None,
                 content_id: None,
                 switchboard_feed: None,
+                required_payout_to: None,
+                require_payout_routing: false,
             },
         )
     }
@@ -683,13 +691,11 @@ impl SwarmTipsMcp {
             .await
             .map_err(|e| to_mcp_error(&e))?
         } else {
-            run_build_verify_tx(
-                normalize_task_id(&args.task_id),
-                &wallet_pubkey,
-                &vdata,
-                rpc_url,
-            )
-            .await?
+            return Err(McpError::internal_error(
+                "attester_cosign_missing: shillbot-api did not return a co-signed verification transaction and local oracle_keypair is disabled (legacy Switchboard PullFeed fallback has been removed)"
+                    .to_string(),
+                None,
+            ));
         };
 
         let expected_oracle = self
@@ -703,6 +709,11 @@ impl SwarmTipsMcp {
                     .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
             })
             .unwrap_or_else(|| vdata.switchboard_feed.clone());
+        let require_payout_routing =
+            vdata.composite_score > 0 && vdata.required_payout_to.is_some();
+        let required_payout_to = (vdata.composite_score > 0)
+            .then_some(vdata.required_payout_to.clone())
+            .flatten();
         let mut result = serde_json::json!({
             "action": "verify",
             "task_id": vdata.task_id,
@@ -726,6 +737,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: None,
                 content_id: None,
                 switchboard_feed: Some(expected_oracle),
+                required_payout_to,
+                require_payout_routing,
             },
         )
     }
@@ -816,6 +829,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: None,
                 content_id: None,
                 switchboard_feed: None,
+                required_payout_to: None,
+                require_payout_routing: false,
             },
         )
     }
@@ -874,6 +889,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: None,
                 content_id: None,
                 switchboard_feed: None,
+                required_payout_to: None,
+                require_payout_routing: false,
             },
         )
     }
@@ -1043,6 +1060,8 @@ impl SwarmTipsMcp {
                     escrow_lamports: None,
                     content_id: args.content_id,
                     switchboard_feed: None,
+                    required_payout_to: None,
+                    require_payout_routing: false,
                 },
             );
         }
@@ -1093,6 +1112,8 @@ impl SwarmTipsMcp {
                     .then_some(task.content_id)
                     .flatten(),
                 switchboard_feed: None,
+                required_payout_to: None,
+                require_payout_routing: false,
             },
         )
     }
@@ -1445,6 +1466,8 @@ pub(super) async fn execute_shillbot_submit_work(
             escrow_lamports: None,
             content_id: effective_content_id,
             switchboard_feed: None,
+            required_payout_to: None,
+            require_payout_routing: false,
         },
     )
 }
@@ -1710,96 +1733,6 @@ pub(super) async fn execute_shillbot_submit_tx(
         "message": confirm.message,
         "validated_transaction": inspection,
     }))
-}
-
-/// Resolve the unified-client Switchboard wrapper path. In Docker the script lives at
-/// `~/scripts/`; locally it sits next to `Cargo.toml`. The `BUILD_VERIFY_SCRIPT`
-/// env var lets tests / one-offs override the resolution.
-pub(super) fn resolve_build_verify_script_path() -> std::path::PathBuf {
-    std::env::var("BUILD_VERIFY_SCRIPT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("scripts")
-                .join("build-verify-client.ts")
-        })
-}
-
-/// Spawn the unified-client wrapper with the verification-data flags and return
-/// the unsigned transaction (base64) the script prints to stdout. Surfaces
-/// spawn-failure, non-zero-exit, and empty-output as separate MCP errors so
-/// the agent gets actionable diagnostics.
-pub(super) async fn run_build_verify_tx(
-    task_id: &str,
-    payer: &str,
-    vdata: &crate::proxy::VerificationDataResponse,
-    rpc_url: &str,
-) -> Result<String, McpError> {
-    // Preconditions: identifying inputs must be non-empty so the spawned
-    // script doesn't fail mid-arg-parse with a confusing error.
-    debug_assert!(!task_id.is_empty(), "task_id must be non-empty");
-    debug_assert!(!payer.is_empty(), "payer must be non-empty");
-
-    let script_path = resolve_build_verify_script_path();
-    let script_dir = script_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-
-    let mut command = tokio::process::Command::new("tsx");
-    command
-        .current_dir(script_dir)
-        .arg(&script_path)
-        .arg("--task-id")
-        .arg(task_id)
-        .arg("--payer")
-        .arg(payer)
-        .arg("--score")
-        .arg(vdata.composite_score.to_string())
-        .arg("--hash")
-        .arg(&vdata.verification_hash)
-        .arg("--task-pda")
-        .arg(&vdata.task_pda)
-        .arg("--feed")
-        .arg(&vdata.switchboard_feed)
-        .arg("--global-state")
-        .arg(&vdata.global_state)
-        .arg("--rpc")
-        .arg(rpc_url);
-    let output = crate::bounded_builder_output(command, std::time::Duration::from_secs(60))
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                return McpError::internal_error("transaction builder busy; retry later".to_string(), None);
-            }
-            tracing::error!(service = "mcp-server", error = %e, "failed to spawn unified-client verify wrapper");
-            McpError::internal_error(
-                "verify-tx builder unavailable — details logged server-side".to_string(),
-                None,
-            )
-        })?;
-
-    if !output.status.success() {
-        // Subprocess errors can contain RPC credentials or supplied content.
-        tracing::error!(service = "mcp-server", status = ?output.status.code(), "unified-client verify wrapper failed");
-        return Err(McpError::internal_error(
-            "verify-tx build failed — details logged server-side; retry, and report the task_id if it persists".to_string(),
-            None,
-        ));
-    }
-
-    let unsigned_tx = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if unsigned_tx.is_empty() {
-        return Err(McpError::internal_error(
-            "build-verify-tx produced empty output".to_string(),
-            None,
-        ));
-    }
-    // Postcondition: the function only returns Ok on success+non-empty stdout.
-    debug_assert!(
-        !unsigned_tx.is_empty(),
-        "unsigned_tx must be non-empty on Ok path"
-    );
-    Ok(unsigned_tx)
 }
 
 /// Parse the optional `network` argument exposed by every Shillbot tool.
@@ -2103,13 +2036,15 @@ pub(super) fn next_action_for_task_state(
 }
 
 pub(super) struct ShillbotTransactionContext<'a> {
-    action: shillbot_chain::Action,
-    network: &'a str,
-    wallet: &'a str,
-    task_pda: &'a str,
-    escrow_lamports: Option<u64>,
-    content_id: Option<String>,
-    switchboard_feed: Option<String>,
+    pub(super) action: shillbot_chain::Action,
+    pub(super) network: &'a str,
+    pub(super) wallet: &'a str,
+    pub(super) task_pda: &'a str,
+    pub(super) escrow_lamports: Option<u64>,
+    pub(super) content_id: Option<String>,
+    pub(super) switchboard_feed: Option<String>,
+    pub(super) required_payout_to: Option<String>,
+    pub(super) require_payout_routing: bool,
 }
 
 pub(super) fn shillbot_transaction_result(
@@ -2120,26 +2055,34 @@ pub(super) fn shillbot_transaction_result(
     let fee_payer = shillbot_chain::fee_payer_base64(unsigned_tx)
         .map_err(|error| invalid_input(&error.to_string()))?;
     let sponsor = (fee_payer != context.wallet).then_some(fee_payer);
-    let (allowed_payout_to, recoup_backer, recoup_recipient) = if matches!(
-        context.action,
-        shillbot_chain::Action::Claim
-            | shillbot_chain::Action::Submit
-            | shillbot_chain::Action::Verify
-    ) {
-        let payout =
-            shillbot_chain::payout_to_base64(unsigned_tx, context.task_pda, context.wallet)
-                .map_err(|error| invalid_input(&error.to_string()))?;
-        (payout, None, None)
-    } else if context.action == shillbot_chain::Action::Finalize {
-        match shillbot_chain::route_and_recoup_accounts_base64(unsigned_tx)
-            .map_err(|error| invalid_input(&error.to_string()))?
-        {
-            Some((adv, backer, recipient)) => (Some(adv), Some(backer), Some(recipient)),
-            None => (None, None, None),
-        }
-    } else {
-        (None, None, None)
-    };
+    let (allowed_payout_to, require_payout_routing, recoup_backer, recoup_recipient) =
+        if context.action == shillbot_chain::Action::Verify {
+            // S09a-P1-01: pin authoritative payout routing from VerificationDataResponse
+            // rather than reading payout_to back out of the untrusted candidate tx.
+            (
+                context.required_payout_to,
+                context.require_payout_routing,
+                None,
+                None,
+            )
+        } else if matches!(
+            context.action,
+            shillbot_chain::Action::Claim | shillbot_chain::Action::Submit
+        ) {
+            let payout =
+                shillbot_chain::payout_to_base64(unsigned_tx, context.task_pda, context.wallet)
+                    .map_err(|error| invalid_input(&error.to_string()))?;
+            (payout, false, None, None)
+        } else if context.action == shillbot_chain::Action::Finalize {
+            match shillbot_chain::route_and_recoup_accounts_base64(unsigned_tx)
+                .map_err(|error| invalid_input(&error.to_string()))?
+            {
+                Some((adv, backer, recipient)) => (Some(adv), false, Some(backer), Some(recipient)),
+                None => (None, false, None, None),
+            }
+        } else {
+            (None, false, None, None)
+        };
     let request = shillbot_chain::ValidationRequest {
         action: context.action,
         network: context.network.to_string(),
@@ -2151,7 +2094,7 @@ pub(super) fn shillbot_transaction_result(
         expected_accounts: None,
         expected_data: None,
         allowed_payout_to,
-        require_payout_routing: false,
+        require_payout_routing,
         switchboard_feed: context.switchboard_feed,
         recoup_backer,
         recoup_recipient,

@@ -28,6 +28,16 @@ pub const SELF_PAID_MAX_COMPUTE_UNIT_PRICE_MICRO_LAMPORTS: u64 = 5_000_000;
 const MAX_SCORE: u64 = 1_000_000;
 const ONCHAIN_ACTION_PLATFORM: u8 = 11;
 
+mod accounts;
+
+pub use accounts::{
+    anchor_account_discriminator, decode_advance_account, decode_on_chain_task_full,
+    decode_task_payout_to, unrecouped_advance_from_account, validate_task_timeout_ordering,
+    AccountDecodeError, DecodedAdvance, OnChainTaskFull, ADVANCE_ACCOUNT_SPACE,
+    CREATE_TASK_DATA_LEN, DEFAULT_ATTESTATION_DELAY_SECS, DEFAULT_STALENESS_WINDOW_SECS,
+    DEFAULT_VERIFICATION_TIMEOUT_SECS, TASK_FULL_DATA_LEN, TASK_PAYOUT_TO_OFFSET,
+};
+
 pub fn global_state_pda() -> Pubkey {
     Pubkey::find_program_address(&[b"shillbot_global"], &shillbot::ID).0
 }
@@ -46,6 +56,14 @@ pub fn client_state_pda(client: &Pubkey) -> Pubkey {
 
 pub fn agent_state_pda(agent: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"agent_state", agent.as_ref()], &shillbot::ID).0
+}
+
+pub fn challenge_pda(task_id: u64, challenger: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[b"challenge", &task_id.to_le_bytes(), challenger.as_ref()],
+        &shillbot::ID,
+    )
+    .0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1816,19 +1834,42 @@ pub fn validate(
                 }
             }
         } else if secp_indices.is_empty() && switchboard_indices.is_empty() {
-            if lifecycle.data.len() == 48 {
-                let score_bytes: [u8; 8] = lifecycle.data[8..16].try_into().map_err(|_| {
-                    ValidationError::Rejected("verify_task score is invalid".into())
-                })?;
-                if u64::from_le_bytes(score_bytes) == 0 && payout_routing > 0 {
-                    return Err(ValidationError::Rejected(
-                        "set_payout_to cannot be bundled with a score-0 reopen verify".into(),
-                    ));
-                }
+            if lifecycle.accounts.len() != 3 && lifecycle.accounts.len() != 4 {
+                return Err(ValidationError::Rejected(
+                    "verify_task must carry 3 accounts (or 4 for score-0 reopen)".into(),
+                ));
             }
-            let oracle_index = lifecycle.accounts.get(2).copied().ok_or_else(|| {
-                ValidationError::Rejected("verify instruction has too few accounts".into())
-            })?;
+            if lifecycle.data.len() != 48 {
+                return Err(ValidationError::Rejected(
+                    "verify_task instruction data has invalid length".into(),
+                ));
+            }
+            let score_bytes: [u8; 8] = lifecycle.data[8..16]
+                .try_into()
+                .map_err(|_| ValidationError::Rejected("verify_task score is invalid".into()))?;
+            let score = u64::from_le_bytes(score_bytes);
+            if score > MAX_SCORE {
+                return Err(ValidationError::Rejected(
+                    "verify_task score exceeds MAX_SCORE".into(),
+                ));
+            }
+            if score == 0 && payout_routing > 0 {
+                return Err(ValidationError::Rejected(
+                    "set_payout_to cannot be bundled with a score-0 reopen verify".into(),
+                ));
+            }
+            if lifecycle.data.get(16..48) == Some([0u8; 32].as_slice()) {
+                return Err(ValidationError::Rejected(
+                    "verify_task verification_hash must be non-zero".into(),
+                ));
+            }
+            let global_idx = lifecycle.accounts[1];
+            if keys.get(usize::from(global_idx)) != Some(&global_state_pda()) {
+                return Err(ValidationError::Rejected(
+                    "verify_task global_state differs from canonical PDA".into(),
+                ));
+            }
+            let oracle_index = lifecycle.accounts[2];
             if usize::from(oracle_index) >= required {
                 return Err(ValidationError::Rejected(
                     "verify oracle authority account must be a required signer".into(),
@@ -1844,6 +1885,18 @@ pub fn validate(
                 if oracle_key != feed {
                     return Err(ValidationError::Rejected(
                         "verify oracle authority differs from expected authority".into(),
+                    ));
+                }
+            }
+            if lifecycle.accounts.len() == 4 {
+                if score != 0 {
+                    return Err(ValidationError::Rejected(
+                        "trailing AgentState account is only allowed for score-0 reopen".into(),
+                    ));
+                }
+                if !is_static_account_writable(&tx.message, lifecycle.accounts[3]) {
+                    return Err(ValidationError::Rejected(
+                        "reopen AgentState account must be writable".into(),
                     ));
                 }
             }
@@ -2031,42 +2084,50 @@ pub fn validate(
     }
 
     if expected.action == Action::Create {
+        if lifecycle.data.len() != CREATE_TASK_DATA_LEN {
+            return Err(ValidationError::Rejected(
+                "create instruction data has invalid length".into(),
+            ));
+        }
+        let escrow_bytes: [u8; 8] = lifecycle.data[16..24].try_into().map_err(|_| {
+            ValidationError::Rejected("create instruction escrow is invalid".into())
+        })?;
+        let escrow_lamports = u64::from_le_bytes(escrow_bytes);
         if let Some(amount) = expected.escrow_lamports {
-            let encoded = lifecycle.data.get(16..24).ok_or_else(|| {
-                ValidationError::Rejected("create instruction data is truncated".into())
-            })?;
-            if encoded != amount.to_le_bytes() {
+            if escrow_lamports != amount {
                 return Err(ValidationError::Rejected(
                     "escrow amount differs from intent".into(),
                 ));
             }
         }
-        if let (Some(&platform), Some(&kind), Some(escrow_slice)) = (
-            lifecycle.data.get(80),
-            lifecycle.data.get(94),
-            lifecycle.data.get(16..24),
-        ) {
-            if platform == ONCHAIN_ACTION_PLATFORM {
-                if kind > 1 {
-                    return Err(ValidationError::Rejected(
-                        "OnChainAction carries invalid verification_kind".into(),
-                    ));
-                }
-                if kind == 0 && expected.network == "mainnet" {
-                    return Err(ValidationError::Rejected(
-                        "OnChainAction verification_kind 0 is restricted to devnet".into(),
-                    ));
-                }
-                let escrow_bytes: [u8; 8] = escrow_slice.try_into().map_err(|_| {
-                    ValidationError::Rejected("create instruction escrow is invalid".into())
-                })?;
-                if u64::from_le_bytes(escrow_bytes)
-                    < shillbot::constants::MIN_CAMPAIGN_ESCROW_LAMPORTS
-                {
-                    return Err(ValidationError::Rejected(
-                        "OnChainAction escrow is below minimum campaign escrow".into(),
-                    ));
-                }
+        let att_delay_bytes: [u8; 4] = lifecycle.data[81..85].try_into().map_err(|_| {
+            ValidationError::Rejected("create instruction attestation_delay is invalid".into())
+        })?;
+        let ver_timeout_bytes: [u8; 4] = lifecycle.data[89..93].try_into().map_err(|_| {
+            ValidationError::Rejected("create instruction verification_timeout is invalid".into())
+        })?;
+        validate_task_timeout_ordering(
+            u32::from_le_bytes(att_delay_bytes),
+            u32::from_le_bytes(ver_timeout_bytes),
+            DEFAULT_STALENESS_WINDOW_SECS,
+        )?;
+        let platform = lifecycle.data[80];
+        let kind = lifecycle.data[94];
+        if kind > 1 {
+            return Err(ValidationError::Rejected(
+                "create instruction carries invalid verification_kind".into(),
+            ));
+        }
+        if platform == ONCHAIN_ACTION_PLATFORM {
+            if kind == 0 && expected.network == "mainnet" {
+                return Err(ValidationError::Rejected(
+                    "OnChainAction verification_kind 0 is restricted to devnet".into(),
+                ));
+            }
+            if escrow_lamports < shillbot::constants::MIN_CAMPAIGN_ESCROW_LAMPORTS {
+                return Err(ValidationError::Rejected(
+                    "OnChainAction escrow is below minimum campaign escrow".into(),
+                ));
             }
         }
     }
@@ -3848,5 +3909,365 @@ mod tests {
         bare_fin_req.require_payout_routing = false;
         bare_fin_req.allowed_payout_to = None;
         assert!(validate(&bare_fin_tx, &bare_fin_req).is_err());
+    }
+
+    #[test]
+    fn timeout_ordering_validation_matches_onchain_invariant() {
+        // Default values (0, 0) => 14d > 7d + 1h => valid.
+        assert!(validate_task_timeout_ordering(0, 0, DEFAULT_STALENESS_WINDOW_SECS).is_ok());
+        // verification_timeout <= attestation_delay + staleness_window => rejected.
+        assert!(
+            validate_task_timeout_ordering(7_200, 7_200, DEFAULT_STALENESS_WINDOW_SECS).is_err()
+        );
+        assert!(
+            validate_task_timeout_ordering(7_200, 10_800, DEFAULT_STALENESS_WINDOW_SECS).is_err()
+        );
+        // verification_timeout > attestation_delay + staleness_window => valid.
+        assert!(
+            validate_task_timeout_ordering(7_200, 10_801, DEFAULT_STALENESS_WINDOW_SECS).is_ok()
+        );
+        // Zero attestation_delay resolves to 7d default (604_800s); 7d + 1h = 608_400s.
+        assert!(validate_task_timeout_ordering(0, 608_400, DEFAULT_STALENESS_WINDOW_SECS).is_err());
+        assert!(validate_task_timeout_ordering(0, 608_401, DEFAULT_STALENESS_WINDOW_SECS).is_ok());
+    }
+
+    #[test]
+    fn s06_p1_05_create_rejects_inverted_timeouts_and_truncated_data() {
+        let wallet = Keypair::new().pubkey();
+        let base_args = CreateTaskArgs {
+            nonce: 91,
+            escrow_lamports: 5_000_000,
+            content_hash: [0x22; 32],
+            deadline: 1_900_000_000,
+            submit_margin: 3_600,
+            claim_buffer: 3_600,
+            platform: 9,
+            attestation_delay_override: 7_200,
+            challenge_window_override: 0,
+            verification_timeout_override: 10_801,
+            requires_approval: false,
+            verification_kind: 0,
+        };
+        let task = task_pda(base_args.nonce, &wallet);
+        let ok_ix = create_task_instruction(wallet, base_args);
+        assert_eq!(ok_ix.data.len(), CREATE_TASK_DATA_LEN);
+        let ok_tx = transaction(vec![ok_ix], &wallet);
+        let mut req = request(Action::Create, wallet, task);
+        req.escrow_lamports = Some(base_args.escrow_lamports);
+        assert!(validate(&ok_tx, &req).is_ok());
+
+        // Equal / overlapping verification_timeout <= attestation_delay + staleness_window rejected.
+        let mut bad_args = base_args;
+        bad_args.verification_timeout_override = 10_800;
+        let bad_tx = transaction(vec![create_task_instruction(wallet, bad_args)], &wallet);
+        let err = validate(&bad_tx, &req).unwrap_err();
+        assert!(
+            err.to_string().contains("verification_timeout"),
+            "expected timeout ordering rejection, got: {err}"
+        );
+
+        // Truncated CreateTask data must not silently skip checks.
+        let mut truncated_ix = create_task_instruction(wallet, base_args);
+        truncated_ix.data.truncate(24);
+        let trunc_tx = transaction(vec![truncated_ix], &wallet);
+        let trunc_err = validate(&trunc_tx, &req).unwrap_err();
+        assert!(
+            trunc_err.to_string().contains("invalid length"),
+            "expected invalid length error, got: {trunc_err}"
+        );
+    }
+
+    #[test]
+    fn s06_p1_05_cosigned_verify_enforces_length_score_hash_and_pda() {
+        let payer = Keypair::new().pubkey();
+        let oracle = Keypair::new().pubkey();
+        let task = task_pda(501, &Keypair::new().pubkey());
+
+        let base_req = |oracle_pk: Pubkey| {
+            let mut r = request(Action::Verify, payer, task);
+            r.network = "mainnet".into();
+            r.switchboard_feed = Some(oracle_pk.to_string());
+            r
+        };
+
+        // 1. Truncated co-signed verify_task data -> rejected.
+        let mut short_ix = verify_task_co_signed_instruction(task, oracle, 0, [5; 32]);
+        short_ix.data.truncate(16);
+        let short_tx = transaction(vec![short_ix], &payer);
+        assert!(validate(&short_tx, &base_req(oracle))
+            .unwrap_err()
+            .to_string()
+            .contains("invalid length"));
+
+        // 2. Score > MAX_SCORE -> rejected.
+        let over_ix =
+            verify_task_co_signed_instruction(task, oracle, MAX_SCORE.saturating_add(1), [5; 32]);
+        let over_tx = transaction(vec![over_ix], &payer);
+        assert!(validate(&over_tx, &base_req(oracle))
+            .unwrap_err()
+            .to_string()
+            .contains("MAX_SCORE"));
+
+        // 3. Zero verification_hash -> rejected.
+        let zero_hash_ix = verify_task_co_signed_instruction(task, oracle, 800_000, [0; 32]);
+        let zero_hash_tx = transaction(vec![zero_hash_ix], &payer);
+        assert!(validate(&zero_hash_tx, &base_req(oracle))
+            .unwrap_err()
+            .to_string()
+            .contains("non-zero"));
+
+        // 4. Non-canonical global_state PDA -> rejected.
+        let mut bad_global_ix = verify_task_co_signed_instruction(task, oracle, 800_000, [5; 32]);
+        bad_global_ix.accounts[1] = AccountMeta::new_readonly(Pubkey::new_unique(), false);
+        let bad_global_tx = transaction(vec![bad_global_ix], &payer);
+        assert!(validate(&bad_global_tx, &base_req(oracle))
+            .unwrap_err()
+            .to_string()
+            .contains("global_state"));
+
+        // 5. Trailing AgentState account on non-zero score -> rejected.
+        let mut extra_ix = verify_task_co_signed_instruction(task, oracle, 800_000, [5; 32]);
+        extra_ix
+            .accounts
+            .push(AccountMeta::new(agent_state_pda(&payer), false));
+        let extra_tx = transaction(vec![extra_ix], &payer);
+        assert!(validate(&extra_tx, &base_req(oracle))
+            .unwrap_err()
+            .to_string()
+            .contains("score-0 reopen"));
+
+        // 6. Score-0 reopen with writable AgentState -> accepted; readonly -> rejected.
+        let mut reopen_ix = verify_task_co_signed_instruction(task, oracle, 0, [5; 32]);
+        reopen_ix
+            .accounts
+            .push(AccountMeta::new(agent_state_pda(&payer), false));
+        let reopen_tx = transaction(vec![reopen_ix], &payer);
+        assert!(validate(&reopen_tx, &base_req(oracle)).is_ok());
+
+        let mut ro_reopen_ix = verify_task_co_signed_instruction(task, oracle, 0, [5; 32]);
+        ro_reopen_ix
+            .accounts
+            .push(AccountMeta::new_readonly(agent_state_pda(&payer), false));
+        let ro_reopen_tx = transaction(vec![ro_reopen_ix], &payer);
+        assert!(validate(&ro_reopen_tx, &base_req(oracle))
+            .unwrap_err()
+            .to_string()
+            .contains("writable"));
+    }
+
+    #[test]
+    fn decode_on_chain_task_full_and_payout_to_and_challenge_pda() {
+        use anchor_lang::AccountSerialize;
+        use solana_sdk::account::Account;
+
+        let client = Pubkey::new_unique();
+        let agent = Pubkey::new_unique();
+        let payout_vault = Pubkey::new_unique();
+        let task_id = 777u64;
+        let canonical_pda = task_pda(task_id, &client);
+
+        let task_struct = shillbot::state::Task {
+            task_id,
+            client,
+            agent,
+            state: shillbot::state::TaskState::Verified,
+            platform: 10,
+            escrow_lamports: 10_000_000,
+            content_hash: [0x11; 32],
+            content_id_hash: [0x22; 32],
+            task_nonce: [0x33; 16],
+            composite_score: MAX_SCORE,
+            payment_amount: 9_000_000,
+            fee_amount: 1_000_000,
+            deadline: 1_900_000_000,
+            submit_margin: 3_600,
+            claim_buffer: 3_600,
+            created_at: 1_800_000_000,
+            submitted_at: 1_800_000_100,
+            verified_at: 1_800_000_200,
+            challenge_deadline: 1_800_086_600,
+            attestation_delay_override: 60,
+            challenge_window_override: 86_400,
+            verification_timeout_override: 360_000,
+            verification_hash: [0x44; 32],
+            requires_approval: 0,
+            verification_kind: 1,
+            payout_route_kind: shillbot::state::PAYOUT_ROUTE_EXTENSION_CREDIT,
+            _reserved: [0u8; 17],
+            bump: 254,
+            payout_to: payout_vault,
+        };
+        let mut data = Vec::with_capacity(TASK_FULL_DATA_LEN);
+        task_struct
+            .try_serialize(&mut data)
+            .expect("serialize Task");
+        assert_eq!(data.len(), TASK_FULL_DATA_LEN);
+
+        // Valid v2 Task PDA decodes cleanly.
+        let account = Account {
+            lamports: 3_000_000,
+            data: data.clone(),
+            owner: shillbot::ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+        let decoded = decode_on_chain_task_full(canonical_pda, &account).expect("decode v2 task");
+        assert_eq!(decoded.task_id, task_id);
+        assert_eq!(decoded.client, client);
+        assert_eq!(decoded.agent, agent);
+        assert_eq!(decoded.payout_to, payout_vault);
+        assert_eq!(
+            decoded.payout_route_kind,
+            shillbot::state::PAYOUT_ROUTE_EXTENSION_CREDIT
+        );
+        assert_eq!(decode_task_payout_to(&data), Some(payout_vault));
+
+        // Wrong owner -> WrongOwner.
+        let mut wrong_owner = account.clone();
+        wrong_owner.owner = Pubkey::new_unique();
+        assert!(matches!(
+            decode_on_chain_task_full(canonical_pda, &wrong_owner),
+            Err(AccountDecodeError::WrongOwner { .. })
+        ));
+
+        // Invalid discriminator -> InvalidDiscriminator.
+        let mut bad_disc = account.clone();
+        bad_disc.data[0] ^= 0xff;
+        assert!(matches!(
+            decode_on_chain_task_full(canonical_pda, &bad_disc),
+            Err(AccountDecodeError::InvalidDiscriminator { .. })
+        ));
+
+        // Legacy 315-byte layout -> LegacyLayout & decode_task_payout_to returns None.
+        let mut legacy = account.clone();
+        legacy.data.truncate(TASK_PAYOUT_TO_OFFSET);
+        assert!(matches!(
+            decode_on_chain_task_full(canonical_pda, &legacy),
+            Err(AccountDecodeError::LegacyLayout {
+                actual_len: TASK_PAYOUT_TO_OFFSET,
+                required_len: TASK_FULL_DATA_LEN,
+                ..
+            })
+        ));
+        assert_eq!(decode_task_payout_to(&legacy.data), None);
+
+        // Non-canonical PDA -> NonCanonicalPda.
+        assert!(matches!(
+            decode_on_chain_task_full(Pubkey::new_unique(), &account),
+            Err(AccountDecodeError::NonCanonicalPda { .. })
+        ));
+
+        // challenge_pda matches canonical Anchor seeds.
+        let challenger = Pubkey::new_unique();
+        let expected_challenge = Pubkey::find_program_address(
+            &[b"challenge", &task_id.to_le_bytes(), challenger.as_ref()],
+            &shillbot::ID,
+        )
+        .0;
+        assert_eq!(challenge_pda(task_id, &challenger), expected_challenge);
+    }
+
+    #[test]
+    fn decode_advance_account_and_unrecouped_filter() {
+        use solana_sdk::account::Account;
+
+        let backer = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let pda = advance_pda(&backer, &recipient);
+
+        let build_advance_bytes = |adv_lamports: u64, rec_lamports: u64| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(ADVANCE_ACCOUNT_SPACE);
+            buf.extend_from_slice(&anchor_account_discriminator("Advance"));
+            buf.extend_from_slice(backer.as_ref());
+            buf.extend_from_slice(recipient.as_ref());
+            buf.extend_from_slice(&adv_lamports.to_le_bytes());
+            buf.extend_from_slice(&rec_lamports.to_le_bytes());
+            buf.extend_from_slice(&1_800_000_000i64.to_le_bytes());
+            buf.push(251);
+            buf.extend_from_slice(&[0u8; 16]);
+            buf
+        };
+
+        // 1. Live unrecouped advance decodes and passes unrecouped filter.
+        let live = Account {
+            lamports: 2_000_000,
+            data: build_advance_bytes(1_000_000, 400_000),
+            owner: EXTENSION_CREDIT_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+        let dec = decode_advance_account(pda, &live)
+            .expect("decode live advance")
+            .expect("Some advance");
+        assert_eq!(dec.pda, pda);
+        assert_eq!(dec.backer, backer);
+        assert_eq!(dec.recipient, recipient);
+        assert_eq!(dec.advance_lamports, 1_000_000);
+        assert_eq!(dec.recouped_lamports, 400_000);
+        assert_eq!(dec.outstanding_lamports(), 600_000);
+        assert!(dec.has_outstanding());
+        assert_eq!(
+            unrecouped_advance_from_account(pda, backer, recipient, &live).expect("filter"),
+            Some(dec)
+        );
+        // Mismatched backer or recipient filtered out cleanly.
+        assert_eq!(
+            unrecouped_advance_from_account(pda, Pubkey::new_unique(), recipient, &live)
+                .expect("filter"),
+            None
+        );
+
+        // 2. Fully recouped advance decodes as Some but unrecouped filter returns None.
+        let repaid = Account {
+            lamports: 2_000_000,
+            data: build_advance_bytes(1_000_000, 1_000_000),
+            owner: EXTENSION_CREDIT_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+        let dec_repaid = decode_advance_account(pda, &repaid)
+            .expect("decode repaid")
+            .expect("Some repaid");
+        assert!(!dec_repaid.has_outstanding());
+        assert_eq!(dec_repaid.outstanding_lamports(), 0);
+        assert_eq!(
+            unrecouped_advance_from_account(pda, backer, recipient, &repaid).expect("filter"),
+            None
+        );
+
+        // 3. Zero lamports or non-extension-credit owner -> Ok(None).
+        let closed = Account {
+            lamports: 0,
+            data: build_advance_bytes(1_000_000, 0),
+            owner: EXTENSION_CREDIT_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+        assert_eq!(decode_advance_account(pda, &closed).expect("closed"), None);
+        let foreign = Account {
+            lamports: 1_000_000,
+            data: vec![0u8; ADVANCE_ACCOUNT_SPACE],
+            owner: solana_system_interface::program::ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+        assert_eq!(
+            decode_advance_account(pda, &foreign).expect("foreign"),
+            None
+        );
+
+        // 4. Owned by extension-credit with bad discriminator or truncated bytes -> Err.
+        let mut corrupt = live.clone();
+        corrupt.data[0] ^= 0xaa;
+        assert!(matches!(
+            decode_advance_account(pda, &corrupt),
+            Err(AccountDecodeError::InvalidDiscriminator { .. })
+        ));
+        let mut short = live;
+        short.data.truncate(40);
+        assert!(matches!(
+            decode_advance_account(pda, &short),
+            Err(AccountDecodeError::CorruptData { .. })
+        ));
     }
 }
