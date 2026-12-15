@@ -25,9 +25,12 @@ pub const DEFAULT_FORBIDDEN_HOSTS: &[&str] = &[
     "metadata.google.internal",
     "metadata",
     "instance-data",
+    "run.app",
+    "googleapis.com",
 ];
 pub const DEFAULT_FORBIDDEN_HOST_SUFFIXES: &[&str] = &[
-    "-wjucctfqta-uc.a.run.app",
+    ".run.app",
+    ".googleapis.com",
     ".internal",
     ".localhost",
     ".local",
@@ -93,6 +96,18 @@ impl FetchPolicy {
     /// Override the maximum number of validated, DNS-pinned HTTPS redirect hops (`0` disables redirects).
     pub const fn with_max_redirects(mut self, max_redirects: usize) -> Self {
         self.max_redirects = max_redirects;
+        self
+    }
+
+    /// Override the exact forbidden host list for callers with an explicit allowlist policy.
+    pub const fn with_forbidden_hosts(mut self, hosts: &'static [&'static str]) -> Self {
+        self.forbidden_hosts = hosts;
+        self
+    }
+
+    /// Override the forbidden host suffix list for callers with an explicit allowlist policy.
+    pub const fn with_forbidden_host_suffixes(mut self, suffixes: &'static [&'static str]) -> Self {
+        self.forbidden_host_suffixes = suffixes;
         self
     }
 }
@@ -195,11 +210,13 @@ pub fn ipv6_is_non_global(ip: Ipv6Addr) -> bool {
             return true;
         }
     }
-    (s[0] == 0x2001 && s[1] == 0x0000) // 2001::/32 Teredo
-        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // 2001:2::/48 benchmarking
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
-        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010) // 2001:10::/28 ORCHID
-        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2
+    (s[0] == 0x2001
+        && (
+            (s[1] & 0xfe00) == 0x0000 // 2001::/23 IETF protocol assignments (Teredo, benchmarking, ORCHID/ORCHIDv2)
+            || s[1] == 0x0db8
+            // 2001:db8::/32 documentation (RFC 3849)
+        ))
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000) // 3fff::/20 documentation (RFC 9637)
 }
 
 /// Returns `true` when `ip` is loopback, private, link-local/metadata, CGNAT, ULA,
@@ -648,37 +665,29 @@ mod tests {
     }
 
     #[test]
-    fn external_cloud_run_allowed_while_own_project_run_app_suffix_is_blocked() {
+    fn cloud_run_and_googleapis_blocked_by_default_with_explicit_override_hook() {
         let webhook_policy = FetchPolicy::webhook(16 * 1024, 10);
         let strict_policy = FetchPolicy::strict_domain_only(1024 * 1024);
-
-        for allowed in [
-            "https://my-agent-abc-uc.a.run.app/webhook",
-            "https://agent-hook-99999-ew.a.run.app/v1/inbox",
-            "https://external-service.run.app/proof.lean",
-        ] {
-            assert!(
-                validate_public_url(allowed, &webhook_policy).is_ok(),
-                "{allowed} must be allowed under webhook policy"
-            );
-            assert!(
-                validate_public_url(allowed, &strict_policy).is_ok(),
-                "{allowed} must be allowed under strict policy"
-            );
-        }
 
         for blocked in [
             "https://shillbot-api-wjucctfqta-uc.a.run.app/internal/tasks",
             "https://mcp-server-wjucctfqta-uc.a.run.app/mcp",
             "https://game-api-wjucctfqta-uc.a.run.app./health",
             "https://SHILLBOT-API-WJUCCtfQTA-UC.A.RUN.APP/hook",
+            "https://mcp-server-405408074827.us-central1.run.app/mcp",
+            "https://my-agent-abc-uc.a.run.app/webhook",
+            "https://external-service.run.app/proof.lean",
+            "https://run.app/hook",
+            "https://storage.googleapis.com/bucket/proof.lean",
+            "https://secretmanager.googleapis.com/v1/projects/p",
+            "https://googleapis.com/v1",
         ] {
             assert!(
                 matches!(
                     validate_public_url(blocked, &webhook_policy),
                     Err(SafeFetchError::ForbiddenHost(_))
                 ),
-                "{blocked} must fail with ForbiddenHost"
+                "{blocked} must fail with ForbiddenHost under webhook policy"
             );
             assert!(
                 matches!(
@@ -686,6 +695,65 @@ mod tests {
                     Err(SafeFetchError::ForbiddenHost(_))
                 ),
                 "{blocked} must fail with ForbiddenHost under strict policy"
+            );
+        }
+
+        // Callers with an explicit custom allowlist/blocklist hook can still narrow suffixes.
+        let custom_policy = FetchPolicy::strict_domain_only(1024 * 1024)
+            .with_forbidden_hosts(&["localhost", "metadata.google.internal"])
+            .with_forbidden_host_suffixes(&[".internal", ".local"]);
+        assert!(validate_public_url(
+            "https://storage.googleapis.com/public/proof.lean",
+            &custom_policy
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn ipv6_3fff_20_and_2001_23_reserved_ranges_are_rejected_with_exact_boundaries() {
+        let webhook_policy = FetchPolicy::webhook(16 * 1024, 10);
+
+        // RFC 9637 documentation prefix: 3fff::/20 (3fff:0000:: ..= 3fff:0fff:ffff:...)
+        for blocked_v6 in [
+            "3fff::",
+            "3fff::1",
+            "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // RFC 2928 IETF protocol assignments: 2001::/23 (2001:0000:: ..= 2001:01ff:ffff:...)
+            "2001::1",
+            "2001:1::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // RFC 3849 documentation prefix still blocked
+            "2001:db8::1",
+        ] {
+            let ip: Ipv6Addr = blocked_v6.parse().expect("valid ipv6");
+            assert!(
+                ipv6_is_non_global(ip),
+                "{blocked_v6} must be classified non-global"
+            );
+            let url = format!("https://[{blocked_v6}]/hook");
+            assert!(
+                matches!(
+                    validate_public_url(&url, &webhook_policy),
+                    Err(SafeFetchError::ForbiddenAddress(_))
+                ),
+                "{url} must fail with ForbiddenAddress"
+            );
+        }
+
+        // Just past each boundary (still inside 2000::/3 global unicast) must remain routable.
+        for allowed_v6 in ["3fff:1000::1", "2001:200::1", "2606:4700:4700::1111"] {
+            let ip: Ipv6Addr = allowed_v6.parse().expect("valid ipv6");
+            assert!(
+                !ipv6_is_non_global(ip),
+                "{allowed_v6} must remain globally routable"
+            );
+            let url = format!("https://[{allowed_v6}]/hook");
+            assert!(
+                validate_public_url(&url, &webhook_policy).is_ok(),
+                "{url} must be accepted under webhook policy"
             );
         }
     }
@@ -727,7 +795,7 @@ mod tests {
             }
         };
 
-        // 1. Valid 3-hop chain (gist -> relative -> external Cloud Run -> final 200) succeeds.
+        // 1. Valid 3-hop chain (gist -> relative -> external domain -> final 200) succeeds.
         let mut seen_urls = Vec::new();
         let ok_resp = reqwest_client::execute_hop_loop(
             "https://gist.github.com/user/abc/raw",
@@ -750,7 +818,7 @@ mod tests {
                             headers.insert(
                                 LOCATION,
                                 HeaderValue::from_static(
-                                    "https://my-agent-abc-uc.a.run.app/proof.lean",
+                                    "https://cdn.agent.example.org/proof.lean",
                                 ),
                             );
                             Ok(reqwest_client::SafeResponse {
@@ -759,7 +827,7 @@ mod tests {
                                 body: Vec::new(),
                             })
                         }
-                        "https://my-agent-abc-uc.a.run.app/proof.lean" => {
+                        "https://cdn.agent.example.org/proof.lean" => {
                             headers.insert(
                                 LOCATION,
                                 HeaderValue::from_static(
@@ -1119,8 +1187,12 @@ mod kani_proofs {
             if (s[0] & 0xff00) == 0xff00 {
                 assert!(non_global);
             }
-            // 2001:db8::/32 documentation & 2001::/32 Teredo
-            if s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0x0000) {
+            // 2001:db8::/32 documentation & 2001::/23 IETF protocol assignments
+            if s[0] == 0x2001 && (s[1] == 0x0db8 || (s[1] & 0xfe00) == 0x0000) {
+                assert!(non_global);
+            }
+            // 3fff::/20 documentation (RFC 9637)
+            if s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000 {
                 assert!(non_global);
             }
         }

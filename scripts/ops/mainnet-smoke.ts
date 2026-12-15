@@ -11,7 +11,7 @@
  * --execute would run the real minimal-escrow lifecycle on mainnet; it is
  * intentionally GATED: it refuses to spend and tells you to get sign-off,
  * because real SOL leaves the authority wallet. Wire the real steps in only
- * after that sign-off (reuse scripts/ops/{crank-verify,crank-finalize}.ts and
+ * after that sign-off (using @swarm-tips/client/shillbot and
  * scripts/e2e/recoupment-loop-devnet.ts).
  *
  * Run (deps in scripts/ops via `npm i` there, or from a dir with anchor+web3):
@@ -109,12 +109,12 @@ async function mcpReachable(): Promise<boolean> {
     }
   );
   anchor.setProvider(provider);
-  // Prefer the committed copy next to this script (present in CI); fall back to
-  // the anchor build output for local dev. target/idl is gitignored, so it is
-  // NOT in a fresh checkout — the committed copy is what makes CI work.
+  // Prefer the canonical committed IDL in sdk/client (present in CI); fall back
+  // to the anchor build output for local dev. target/idl is gitignored, so it is
+  // NOT in a fresh checkout — the committed SDK IDL is what makes CI work.
   const idl = ((): any => {
     for (const p of [
-      join(__dirname, "shillbot.idl.json"),
+      join(__dirname, "..", "..", "sdk", "client", "src", "contracts", "idl", "shillbot.json"),
       join(__dirname, "..", "..", "target", "idl", "shillbot.json"),
     ]) {
       try {
@@ -124,7 +124,7 @@ async function mcpReachable(): Promise<boolean> {
       }
     }
     throw new Error(
-      "shillbot IDL not found (scripts/ops/shillbot.idl.json or target/idl/shillbot.json)"
+      "shillbot IDL not found (sdk/client/src/contracts/idl/shillbot.json or target/idl/shillbot.json)"
     );
   })();
   const program = new anchor.Program(idl as anchor.Idl, provider);
@@ -238,7 +238,7 @@ async function mcpReachable(): Promise<boolean> {
       "\n--execute requested — REFUSED. The real lifecycle spends mainnet SOL from the\n" +
         "authority wallet. Get explicit spend sign-off, then wire the real steps here\n" +
         "(create_task → claim_task → submit_work → verify_task → finalize_task, with an\n" +
-        "emergency_return sweep) reusing scripts/ops/crank-verify.ts + crank-finalize.ts."
+        "emergency_return sweep) via @swarm-tips/client/shillbot."
     );
     process.exit(1);
   }

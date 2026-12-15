@@ -33,7 +33,7 @@ function loadKeypair(name: string): Keypair {
   anchor.setProvider(provider);
   const idl = ((): any => {
     for (const p of [
-      join(__dirname, "shillbot.idl.json"),
+      join(__dirname, "..", "..", "sdk", "client", "src", "contracts", "idl", "shillbot.json"),
       join(__dirname, "..", "..", "target", "idl", "shillbot.json"),
     ]) {
       try {
@@ -43,7 +43,7 @@ function loadKeypair(name: string): Keypair {
       }
     }
     throw new Error(
-      "shillbot IDL not found (scripts/ops/shillbot.idl.json or target/idl/shillbot.json)"
+      "shillbot IDL not found (sdk/client/src/contracts/idl/shillbot.json or target/idl/shillbot.json)"
     );
   })();
   const program = new anchor.Program(idl as anchor.Idl, provider);

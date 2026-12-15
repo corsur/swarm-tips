@@ -2483,58 +2483,6 @@ async fn build_verify_tx_handler(
     (StatusCode::OK, BUILD_VERIFY_CORS, axum::Json(payload)).into_response()
 }
 
-static BUILDER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-
-/// Bound subprocess memory and lifetime. Dropping a cancelled request kills
-/// the child; failures are never retried after uncertain completion.
-pub(crate) async fn bounded_builder_output(
-    mut command: tokio::process::Command,
-    deadline: std::time::Duration,
-) -> std::io::Result<std::process::Output> {
-    let _permit = BUILDER_SLOTS.try_acquire().map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::WouldBlock, "transaction builder busy")
-    })?;
-    use tokio::io::AsyncReadExt;
-    async fn read(mut stream: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        (&mut stream).take(65_537).read_to_end(&mut bytes).await?;
-        if bytes.len() > 65_536 {
-            return Err(std::io::Error::other(
-                "transaction builder output exceeds limit",
-            ));
-        }
-        Ok(bytes)
-    }
-    let mut child = command
-        .kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("stdout unavailable"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("stderr unavailable"))?;
-    let (status, stdout, stderr) = tokio::time::timeout(deadline, async {
-        tokio::try_join!(child.wait(), read(stdout), read(stderr))
-    })
-    .await
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "transaction builder deadline exceeded",
-        )
-    })??;
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
 #[cfg(test)]
 mod readiness_tests {
     use solana_sdk::signer::Signer;
@@ -2556,40 +2504,6 @@ mod readiness_tests {
             axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
         h
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn transaction_builder_output_and_lifetime_are_bounded() {
-        use std::time::Duration;
-        let mut good = tokio::process::Command::new("sh");
-        good.args(["-c", "printf synthetic-transaction"]);
-        let output = super::bounded_builder_output(good, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"synthetic-transaction");
-        let mut large = tokio::process::Command::new("sh");
-        large.args(["-c", "printf '%070000d' 0"]);
-        assert!(super::bounded_builder_output(large, Duration::from_secs(2))
-            .await
-            .is_err());
-        let mut slow = tokio::process::Command::new("sh");
-        slow.args(["-c", "exec sleep 30"]);
-        let error = super::bounded_builder_output(slow, Duration::from_millis(20))
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        // Every caller (HTTP and MCP) acquires inside the shared function.
-        // Busy rejection happens before spawning even a nonexistent executable.
-        let _held = super::BUILDER_SLOTS.acquire().await.unwrap();
-        let error = super::bounded_builder_output(
-            tokio::process::Command::new("must-not-be-spawned"),
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[tokio::test]

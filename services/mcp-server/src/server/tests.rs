@@ -3442,3 +3442,206 @@ async fn s09b_p1_09_agent_manage_swarm_room_join_action_enrolls_member() {
         denied.message
     );
 }
+
+#[tokio::test]
+async fn shillbot_verify_task_fails_closed_without_cosign_or_oracle_keypair() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock_orch = MockServer::start().await;
+    let task_pda = solana_sdk::pubkey::Pubkey::new_unique().to_string();
+    let feed = solana_sdk::pubkey::Pubkey::new_unique().to_string();
+    let global_state = shillbot_chain::global_state_pda().to_string();
+
+    Mock::given(method("POST"))
+        .and(path("/tasks/task-legacy-vk0/build-verify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "task-legacy-vk0",
+            "composite_score": 850_000u64,
+            "verification_hash": "11".repeat(32),
+            "task_pda": task_pda,
+            "switchboard_feed": feed,
+            "global_state": global_state,
+            "co_signed_transaction": null
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+
+    let secret = "test-jwt-secret-s09a-p1-01-fail-closed-32b";
+    let agent = crate::session_binding::VerifiedWallet::new_for_test(
+        "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+    );
+    let bearer = crate::jwt::mint_user_jwt(&agent, secret).expect("mint jwt");
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let session_binding =
+        Arc::new(McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.into())));
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(mock_orch.uri(), mock_orch.uri()),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        solana_rpc_url: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::new(GameSessionManager::new_for_test(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        )),
+        session_binding,
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: Some(secret.into()),
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
+    let parts = http::Request::builder()
+        .header(http::header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(())
+        .expect("request builds")
+        .into_parts()
+        .0;
+
+    let err = mcp
+        .shillbot_verify_task(
+            Parameters(VerifyTaskArgs {
+                task_id: "task-legacy-vk0".into(),
+                attempt_id: None,
+                network: None,
+            }),
+            Extension(parts),
+        )
+        .await
+        .expect_err(
+            "missing co-signed tx and oracle_keypair must fail closed without spawning tsx",
+        );
+    assert!(
+        err.message.contains("attester_cosign_missing"),
+        "expected attester_cosign_missing error, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn shillbot_transaction_result_pins_verify_payout_to_against_tautological_bypass() {
+    use base64::Engine;
+    use solana_sdk::{
+        hash::Hash,
+        message::Message,
+        pubkey::Pubkey,
+        signature::Keypair,
+        signer::Signer,
+        transaction::{Transaction, VersionedTransaction},
+    };
+
+    let wallet_kp = Keypair::new();
+    let wallet = wallet_kp.pubkey();
+    let oracle = Keypair::new().pubkey();
+    let task = shillbot_chain::task_pda(42, &Pubkey::new_unique());
+    let expected_vault = Pubkey::new_unique();
+    let attacker_vault = Pubkey::new_unique();
+
+    let encode_tx = |ixs: Vec<solana_sdk::instruction::Instruction>| -> String {
+        let msg = Message::new_with_blockhash(&ixs, Some(&wallet), &Hash::new_unique());
+        let tx = VersionedTransaction::from(Transaction::new_unsigned(msg));
+        let bytes = bincode::serialize(&tx).expect("serialize tx");
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+
+    let verify_ix =
+        shillbot_chain::verify_task_co_signed_instruction(task, oracle, 800_000, [7; 32]);
+    let tx_no_route = encode_tx(vec![verify_ix.clone()]);
+    let tx_attacker_route = encode_tx(vec![
+        shillbot_chain::set_payout_to_instruction(wallet, task, attacker_vault),
+        verify_ix.clone(),
+    ]);
+    let tx_expected_route = encode_tx(vec![
+        shillbot_chain::set_payout_to_instruction(wallet, task, expected_vault),
+        verify_ix,
+    ]);
+
+    let wallet_s = wallet.to_string();
+    let task_s = task.to_string();
+    let oracle_s = oracle.to_string();
+
+    // 1. Required advance payout omitted -> MUST reject.
+    assert!(shillbot_transaction_result(
+        serde_json::json!({"action": "verify"}),
+        &tx_no_route,
+        ShillbotTransactionContext {
+            action: shillbot_chain::Action::Verify,
+            network: "mainnet",
+            wallet: &wallet_s,
+            task_pda: &task_s,
+            escrow_lamports: None,
+            content_id: None,
+            switchboard_feed: Some(oracle_s.clone()),
+            required_payout_to: Some(expected_vault.to_string()),
+            require_payout_routing: true,
+        },
+    )
+    .is_err());
+
+    // 2. Attacker vault substituted for expected advance vault -> MUST reject.
+    assert!(shillbot_transaction_result(
+        serde_json::json!({"action": "verify"}),
+        &tx_attacker_route,
+        ShillbotTransactionContext {
+            action: shillbot_chain::Action::Verify,
+            network: "mainnet",
+            wallet: &wallet_s,
+            task_pda: &task_s,
+            escrow_lamports: None,
+            content_id: None,
+            switchboard_feed: Some(oracle_s.clone()),
+            required_payout_to: Some(expected_vault.to_string()),
+            require_payout_routing: true,
+        },
+    )
+    .is_err());
+
+    // 3. Unsolicited set_payout_to injected when no advance is owed -> MUST reject.
+    assert!(shillbot_transaction_result(
+        serde_json::json!({"action": "verify"}),
+        &tx_attacker_route,
+        ShillbotTransactionContext {
+            action: shillbot_chain::Action::Verify,
+            network: "mainnet",
+            wallet: &wallet_s,
+            task_pda: &task_s,
+            escrow_lamports: None,
+            content_id: None,
+            switchboard_feed: Some(oracle_s.clone()),
+            required_payout_to: None,
+            require_payout_routing: false,
+        },
+    )
+    .is_err());
+
+    // 4. Exact expected vault matches authoritative pin -> MUST accept.
+    assert!(shillbot_transaction_result(
+        serde_json::json!({"action": "verify"}),
+        &tx_expected_route,
+        ShillbotTransactionContext {
+            action: shillbot_chain::Action::Verify,
+            network: "mainnet",
+            wallet: &wallet_s,
+            task_pda: &task_s,
+            escrow_lamports: None,
+            content_id: None,
+            switchboard_feed: Some(oracle_s),
+            required_payout_to: Some(expected_vault.to_string()),
+            require_payout_routing: true,
+        },
+    )
+    .is_ok());
+}
