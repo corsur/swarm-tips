@@ -1872,7 +1872,10 @@ export function matchBountyScopeComponents(
       comp: BountyScopeComponent;
       key: string;
     }> = [];
-    const addSlugCandidate = (comp: BountyScopeComponent, key: string): void => {
+    const addSlugCandidate = (
+      comp: BountyScopeComponent,
+      key: string
+    ): void => {
       const needle = `-${key}-`;
       let pos = paddedSlug.indexOf(needle);
       while (pos >= 0) {
@@ -1944,7 +1947,11 @@ export function assertBountyScopeEligibleForMainnet(
     const comp = m.component;
     if (comp.status !== "in_scope" || comp.cash_bounty_eligible !== true) {
       throw new Error(
-        `[BOUNTY-SCOPE GUARD] Refusing to seed '${entry.name}' on mainnet: component '${comp.id}' has status='${comp.status}' and cash_bounty_eligible=${String(
+        `[BOUNTY-SCOPE GUARD] Refusing to seed '${
+          entry.name
+        }' on mainnet: component '${comp.id}' has status='${
+          comp.status
+        }' and cash_bounty_eligible=${String(
           comp.cash_bounty_eligible
         )} in policies/bounty-scope.json (matched via ${m.source}='${
           m.matchedValue
@@ -2028,9 +2035,14 @@ export function assertMainnetEntryAllowed(
     );
   }
 
-  assertBountyScopeEligibleForMainnet(entry, opts.bountyScope ?? loadBountyScope(), {
-    leanPolicy: opts.leanPolicy ?? entry.declaredLeanPolicy ?? pol.lean_policy,
-  });
+  assertBountyScopeEligibleForMainnet(
+    entry,
+    opts.bountyScope ?? loadBountyScope(),
+    {
+      leanPolicy:
+        opts.leanPolicy ?? entry.declaredLeanPolicy ?? pol.lean_policy,
+    }
+  );
 
   const actualSha = sha256Hex(entry.statement);
   if (pol.statement_sha256 !== actualSha) {
