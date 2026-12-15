@@ -16,12 +16,19 @@ use crate::events::{
     XMatchRefunded, XMatchSettled, XPoolDailyCapUpdated, XPoolDeposited, XPoolWithdrawn,
     XTrancheLocked,
 };
-use crate::instructions::utils::transfer_lamports;
+use crate::instructions::utils::{
+    close_pda, is_intrinsically_uncreditable, resolve_credit_destination, transfer_lamports,
+    CreditDestination,
+};
 use crate::state::{
     GlobalConfig, PlayerProfile, Tournament, XChainMatch, XChainStatus, XPayoutPool,
     XPoolDailyWindow,
 };
 use anchor_lang::prelude::*;
+
+/// Upper bound on `remaining_accounts` inspected during executable-player
+/// treasury fallback in `refund_xmatch_*` / `close_xmatch` (Anchor Rule 2).
+const MAX_XMATCH_FALLBACK_ACCOUNTS: usize = 4;
 
 #[cfg(test)]
 const XKIND_TIMEOUT_P1_WINS: u8 = 6;
@@ -315,7 +322,7 @@ pub fn lock_xtranche(
     m.match_live_digest = live_digest;
     emit!(XTrancheLocked {
         match_id: m.match_id,
-        tranche_lamports,
+        tranche_lamports: m.tranche_lamports,
     });
     Ok(())
 }
@@ -434,26 +441,14 @@ pub fn settle_xmatch(
         .map_err(map_xchain_core_err)?;
         require!(now <= dispute_end, CoordinationError::XDeadlinePassed);
     }
-    // Reconstruct leg A from authoritative on-chain state (saves 148 bytes
-    // and removes the leg-A tamper surface entirely).
-    let cert = cert_no_a.with_leg_a(rebuild_leg_a(&ctx.accounts.xmatch, solana_chain_tag()));
-    let live_digest = verify_match_live(
+    let live_digest = verify_settle_match_live_and_outcome(
         &ctx.accounts.xmatch,
-        &cert,
+        cert_no_a,
+        &outcome,
         &live_sigs,
+        &oc_sigs,
         &ctx.accounts.pool,
-        solana_chain_tag(),
     )?;
-    require!(
-        live_digest == ctx.accounts.xmatch.match_live_digest
-            && outcome.match_live_digest == live_digest
-            && outcome.match_id == cert.match_id,
-        CoordinationError::XCertMismatch
-    );
-    let oc_digest = outcome.digest();
-    require_signer(&oc_digest, &oc_sigs[0], &cert.leg_a.session_key)?;
-    require_signer(&oc_digest, &oc_sigs[1], &cert.leg_b.session_key)?;
-    require_signer(&oc_digest, &oc_sigs[2], &ctx.accounts.pool.operator_signer)?;
 
     let rent = Rent::get()?;
     let pool_ai = ctx.accounts.pool.to_account_info();
@@ -491,9 +486,58 @@ pub fn settle_xmatch(
         &xmatch_ai,
         &mut ctx.accounts.tournament,
         &mut ctx.accounts.player_profile,
-        &ctx.accounts.treasury,
-        &ctx.accounts.player,
+        &ctx.accounts.treasury.to_account_info(),
+        &ctx.accounts.player.to_account_info(),
+        rent.minimum_balance(0),
     )
+}
+
+/// Verifies match-live and outcome signatures for `settle_xmatch`.
+///
+/// When `m.is_mirror_lock_clamped()` is set (`F-P0-02`), `m.tranche_lamports`
+/// was clamped to `pool.free_lamports` at mirror-lock time while the full
+/// operator-signed cert digest was pinned verbatim in `m.match_live_digest`.
+/// Verifying `live_sigs` and `oc_sigs` directly against `m.match_live_digest`
+/// and the on-chain pinned session keys preserves full 3-of-3 authentication
+/// without failing leg-A tranche reconstruction.
+fn verify_settle_match_live_and_outcome(
+    m: &XChainMatch,
+    cert_no_a: MatchLiveCertNoA,
+    outcome: &OutcomeCertArg,
+    live_sigs: &[[u8; 65]; 3],
+    oc_sigs: &[[u8; 65]; 3],
+    pool: &XPayoutPool,
+) -> Result<[u8; 32]> {
+    let live_digest = if m.is_mirror_lock_clamped() {
+        let digest = m.match_live_digest;
+        require!(
+            digest != [0u8; 32]
+                && outcome.match_live_digest == digest
+                && outcome.match_id == m.match_id,
+            CoordinationError::XCertMismatch
+        );
+        require_signer(&digest, &live_sigs[0], &m.session_key)?;
+        require_signer(&digest, &live_sigs[1], &m.counter_session_key)?;
+        require_signer(&digest, &live_sigs[2], &pool.operator_signer)?;
+        digest
+    } else {
+        // Reconstruct leg A from authoritative on-chain state (saves 148 bytes
+        // and removes the leg-A tamper surface entirely).
+        let cert = cert_no_a.with_leg_a(rebuild_leg_a(m, solana_chain_tag()));
+        let digest = verify_match_live(m, &cert, live_sigs, pool, solana_chain_tag())?;
+        require!(
+            digest == m.match_live_digest
+                && outcome.match_live_digest == digest
+                && outcome.match_id == cert.match_id,
+            CoordinationError::XCertMismatch
+        );
+        digest
+    };
+    let oc_digest = outcome.digest();
+    require_signer(&oc_digest, &oc_sigs[0], &m.session_key)?;
+    require_signer(&oc_digest, &oc_sigs[1], &m.counter_session_key)?;
+    require_signer(&oc_digest, &oc_sigs[2], &pool.operator_signer)?;
+    Ok(live_digest)
 }
 
 // ---------------------------------------------------------------------------
@@ -791,8 +835,9 @@ pub fn settle_xclaim(ctx: Context<SettleXClaim>) -> Result<()> {
         &xmatch_ai,
         &mut ctx.accounts.tournament,
         &mut ctx.accounts.player_profile,
-        &ctx.accounts.treasury,
-        &ctx.accounts.player,
+        &ctx.accounts.treasury.to_account_info(),
+        &ctx.accounts.player.to_account_info(),
+        rent.minimum_balance(0),
     )
 }
 
@@ -811,10 +856,54 @@ fn equivocation_outcome(local_is_p1: bool, local_eq: bool, counter_eq: bool) -> 
 // Refund paths — every non-happy path conserves value
 // ---------------------------------------------------------------------------
 
+/// Destination selector for `refund_xmatch_*` / `close_xmatch` where `treasury`
+/// is only passed in `remaining_accounts` when `player` is executable/uncreditable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XMatchPlayerDest {
+    Player,
+    RemainingTreasury(usize),
+}
+
+/// Resolves whether `amount` lamports go to `player` directly or to a verified
+/// `[global_config, treasury]` pair in `remaining_accounts` when `player` is
+/// executable or otherwise intrinsically uncreditable (`F-P0-03` / `PROTO-P0-01`).
+pub(crate) fn resolve_xmatch_player_or_remaining_treasury(
+    player: &AccountInfo,
+    remaining_accounts: &[AccountInfo],
+    amount: u64,
+    zero_byte_rent_floor: u64,
+) -> Result<XMatchPlayerDest> {
+    if !is_intrinsically_uncreditable(player, amount, zero_byte_rent_floor) {
+        require!(player.is_writable, CoordinationError::InvalidGameState);
+        return Ok(XMatchPlayerDest::Player);
+    }
+    require!(
+        remaining_accounts.len() >= 2 && remaining_accounts.len() <= MAX_XMATCH_FALLBACK_ACCOUNTS,
+        CoordinationError::InvalidTreasury
+    );
+    let global_info = &remaining_accounts[0];
+    let (expected_global, _) = Pubkey::find_program_address(&[b"global_config"], &crate::ID);
+    require!(
+        global_info.owner == &crate::ID && global_info.key() == expected_global,
+        CoordinationError::InvalidTreasury
+    );
+    let global = GlobalConfig::try_deserialize(&mut &global_info.try_borrow_data()?[..])
+        .map_err(|_| error!(CoordinationError::InvalidTreasury))?;
+    let treasury_info = &remaining_accounts[1];
+    require!(
+        treasury_info.key() == global.treasury
+            && treasury_info.is_writable
+            && !treasury_info.executable,
+        CoordinationError::InvalidTreasury
+    );
+    Ok(XMatchPlayerDest::RemainingTreasury(1))
+}
+
 pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
+    let rent = Rent::get()?;
     let xmatch_ai = ctx.accounts.xmatch.to_account_info();
-    let xmatch_rent_floor = Rent::get()?.minimum_balance(xmatch_ai.data_len());
+    let xmatch_rent_floor = rent.minimum_balance(xmatch_ai.data_len());
     let plan = xchain_core::plan_refund_xmatch(
         ctx.accounts.xmatch.to_core(),
         ctx.accounts.pool.to_core(),
@@ -826,8 +915,20 @@ pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
         xmatch_rent_floor,
     )
     .map_err(map_xchain_core_err)?;
+    let player_ai = ctx.accounts.player.to_account_info();
+    let dest = resolve_xmatch_player_or_remaining_treasury(
+        &player_ai,
+        ctx.remaining_accounts,
+        plan.to_player,
+        rent.minimum_balance(0),
+    )?;
     ctx.accounts.xmatch.apply_core(plan.xmatch);
-    transfer_lamports(&xmatch_ai, &ctx.accounts.player, plan.to_player)?;
+    match dest {
+        XMatchPlayerDest::Player => transfer_lamports(&xmatch_ai, &player_ai, plan.to_player)?,
+        XMatchPlayerDest::RemainingTreasury(idx) => {
+            transfer_lamports(&xmatch_ai, &ctx.remaining_accounts[idx], plan.to_player)?;
+        }
+    }
     emit!(XMatchRefunded {
         match_id: ctx.accounts.xmatch.match_id,
         to_player: plan.to_player,
@@ -879,9 +980,21 @@ pub fn refund_xmatch_timeout(ctx: Context<RefundXMatchTimeout>) -> Result<()> {
         rent.minimum_balance(xmatch_ai.data_len()),
     )
     .map_err(map_xchain_core_err)?;
+    let player_ai = ctx.accounts.player.to_account_info();
+    let dest = resolve_xmatch_player_or_remaining_treasury(
+        &player_ai,
+        ctx.remaining_accounts,
+        plan.to_player,
+        rent.minimum_balance(0),
+    )?;
     ctx.accounts.xmatch.apply_core(plan.xmatch);
     ctx.accounts.pool.apply_core(plan.pool);
-    transfer_lamports(&xmatch_ai, &ctx.accounts.player, plan.to_player)?;
+    match dest {
+        XMatchPlayerDest::Player => transfer_lamports(&xmatch_ai, &player_ai, plan.to_player)?,
+        XMatchPlayerDest::RemainingTreasury(idx) => {
+            transfer_lamports(&xmatch_ai, &ctx.remaining_accounts[idx], plan.to_player)?;
+        }
+    }
     emit!(XMatchRefunded {
         match_id: ctx.accounts.xmatch.match_id,
         to_player: plan.to_player,
@@ -948,6 +1061,11 @@ fn verify_match_live(
 ) -> Result<[u8; 32]> {
     let leg = &cert.leg_a; // leg A is ALWAYS the Solana leg
     let program_id = crate::ID.to_bytes();
+    let tranche_ok = if m.is_mirror_lock_clamped() {
+        leg.tranche >= u128::from(m.tranche_lamports)
+    } else {
+        leg.tranche == u128::from(m.tranche_lamports)
+    };
     require!(
         cert.match_id == m.match_id
             && cert.tournament_id == m.tournament_id
@@ -957,8 +1075,8 @@ fn verify_match_live(
             && leg.player == m.player.to_bytes()
             && leg.session_key == m.session_key
             && cert.leg_b.session_key == m.counter_session_key
-            && u64::try_from(leg.stake).unwrap_or(u64::MAX) == m.stake_lamports
-            && u64::try_from(leg.tranche).unwrap_or(u64::MAX) == m.tranche_lamports
+            && leg.stake == u128::from(m.stake_lamports)
+            && tranche_ok
             && cert.match_deadline == u64::try_from(m.match_deadline).unwrap_or(0)
             && (cert.a_is_p1 == 1) == m.is_p1(),
         CoordinationError::XCertMismatch
@@ -985,6 +1103,10 @@ fn verify_match_live(
 /// Execute the lamport transfers, tournament prize update, player profile update,
 /// and settlement event planned by `xchain_core::plan_settle_xmatch` /
 /// `plan_settle_xclaim` (CEI: state already updated by caller).
+///
+/// Executable/uncreditable `player` payouts redirect to `treasury`, and 0-lamport
+/// `LoseAll` payouts skip `player` completely so an executable loser can never
+/// freeze `XPayoutPool` reimbursement (`F-P0-03` / `PROTO-P0-01`).
 #[allow(clippy::too_many_arguments)]
 fn apply_settlement_transfers<'info>(
     plan: xchain_core::SettleXMatchPlan,
@@ -995,12 +1117,28 @@ fn apply_settlement_transfers<'info>(
     player_profile: &mut Account<'info, PlayerProfile>,
     treasury: &AccountInfo<'info>,
     player: &AccountInfo<'info>,
+    zero_byte_rent_floor: u64,
 ) -> Result<()> {
-    if plan.tranche_consumed > 0 {
-        transfer_lamports(pool_ai, player, plan.tranche_consumed)?;
-    }
-    if plan.from_match_to_player > 0 {
-        transfer_lamports(xmatch_ai, player, plan.from_match_to_player)?;
+    let total_to_player = plan
+        .tranche_consumed
+        .checked_add(plan.from_match_to_player)
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
+    if total_to_player > 0 {
+        let player_dest = match resolve_credit_destination(
+            player,
+            treasury,
+            total_to_player,
+            zero_byte_rent_floor,
+        )? {
+            CreditDestination::Primary => player,
+            CreditDestination::TreasuryFallback => treasury,
+        };
+        if plan.tranche_consumed > 0 {
+            transfer_lamports(pool_ai, player_dest, plan.tranche_consumed)?;
+        }
+        if plan.from_match_to_player > 0 {
+            transfer_lamports(xmatch_ai, player_dest, plan.from_match_to_player)?;
+        }
     }
     if plan.effective_to_treasury > 0 {
         transfer_lamports(xmatch_ai, treasury, plan.effective_to_treasury)?;
@@ -1219,10 +1357,21 @@ pub struct SettleXMatch<'info> {
     pub global_config: Account<'info, GlobalConfig>,
     /// CHECK: validated to equal global_config.treasury above.
     #[account(mut)]
-    pub treasury: AccountInfo<'info>,
-    /// CHECK: validated to equal the recorded match player below.
-    #[account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
-    pub player: AccountInfo<'info>,
+    pub treasury: UncheckedAccount<'info>,
+    /// CHECK: validated to equal the recorded match player below. Emits
+    /// `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable loser demoted by Agave cannot
+    /// freeze `XPayoutPool` reimbursement or `pool.locked_lamports`
+    /// (`F-P0-03` / `PROTO-P0-01`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    pub player: UncheckedAccount<'info>,
     /// Pays profile rent if the cross-chain player has none yet for this
     /// tournament. Settle stays permissionless — anyone can crank.
     #[account(mut)]
@@ -1231,7 +1380,9 @@ pub struct SettleXMatch<'info> {
 }
 
 /// Terminal match whose stake/tranche have been distributed: reclaim rent.
-/// Permissionless; rent returns to the recorded player.
+/// Permissionless; rent returns to the recorded player (or treasury fallback
+/// via `[global_config, treasury]` in `remaining_accounts` if player is
+/// executable/uncreditable, `F-P0-03`).
 ///
 /// `P1-06` (`SOL-01`): Gated on `now >= match_deadline` so a settled/refunded
 /// `match_id` PDA cannot be closed and re-created before its signed quote/cert
@@ -1246,6 +1397,21 @@ pub fn close_xmatch(ctx: Context<CloseXMatch>) -> Result<()> {
         now >= ctx.accounts.xmatch.match_deadline,
         CoordinationError::XDeadlineNotReached
     );
+    let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
+    let xmatch_ai = ctx.accounts.xmatch.to_account_info();
+    let player_ai = ctx.accounts.player.to_account_info();
+    let dest = resolve_xmatch_player_or_remaining_treasury(
+        &player_ai,
+        ctx.remaining_accounts,
+        xmatch_ai.lamports(),
+        zero_byte_rent_floor,
+    )?;
+    match dest {
+        XMatchPlayerDest::Player => close_pda(&xmatch_ai, &player_ai)?,
+        XMatchPlayerDest::RemainingTreasury(idx) => {
+            close_pda(&xmatch_ai, &ctx.remaining_accounts[idx])?;
+        }
+    }
     Ok(())
 }
 
@@ -1317,10 +1483,20 @@ pub struct SettleXClaim<'info> {
     pub global_config: Account<'info, GlobalConfig>,
     /// CHECK: validated to equal global_config.treasury above.
     #[account(mut)]
-    pub treasury: AccountInfo<'info>,
-    /// CHECK: validated to equal the recorded match player below.
-    #[account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
-    pub player: AccountInfo<'info>,
+    pub treasury: UncheckedAccount<'info>,
+    /// CHECK: validated to equal the recorded match player below. Emits
+    /// `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player demoted by Agave cannot
+    /// freeze `XPayoutPool` (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    pub player: UncheckedAccount<'info>,
     /// Pays profile rent if the cross-chain player has none yet for this
     /// tournament. Settle stays permissionless — anyone can crank.
     #[account(mut)]
@@ -1336,9 +1512,19 @@ pub struct RefundXMatch<'info> {
         bump = xmatch.bump,
     )]
     pub xmatch: Account<'info, XChainMatch>,
-    /// CHECK: validated to equal the recorded match player.
-    #[account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
-    pub player: AccountInfo<'info>,
+    /// CHECK: validated to equal the recorded match player. Emits
+    /// `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player cannot block
+    /// refund/fallback (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    pub player: UncheckedAccount<'info>,
     /// Read-only pool PDA supplying `skew_margin_secs` so `refund_xmatch_nocert`
     /// enforces `now > fund_deadline + 2 * skew_margin_secs` (W2-CRIT-1 EVM parity).
     #[account(seeds = [b"xpool"], bump = pool.bump)]
@@ -1355,9 +1541,19 @@ pub struct RefundXMatchTimeout<'info> {
     pub xmatch: Account<'info, XChainMatch>,
     #[account(mut, seeds = [b"xpool"], bump = pool.bump)]
     pub pool: Account<'info, XPayoutPool>,
-    /// CHECK: validated to equal the recorded match player.
-    #[account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
-    pub player: AccountInfo<'info>,
+    /// CHECK: validated to equal the recorded match player. Emits
+    /// `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player cannot freeze
+    /// `pool.locked_lamports` (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    pub player: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -1366,12 +1562,20 @@ pub struct CloseXMatch<'info> {
         mut,
         seeds = [b"xmatch", xmatch.match_id.as_ref()],
         bump = xmatch.bump,
-        close = player,
     )]
     pub xmatch: Account<'info, XChainMatch>,
     /// CHECK: rent recipient, validated to equal the recorded match player.
-    #[account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)]
-    pub player: AccountInfo<'info>,
+    /// Emits `writable: true` in the IDL while omitting `ConstraintMut` in the
+    /// compiled sBPF runtime so an executable player cannot brick rent recovery (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == xmatch.player @ CoordinationError::XCertMismatch)
+    )]
+    pub player: UncheckedAccount<'info>,
 }
 
 #[cfg(test)]
@@ -1739,5 +1943,676 @@ mod chain_tag_tests {
                 .unwrap_err(),
             CoordinationError::XDeadlinePassed.into()
         );
+    }
+
+    fn dummy_pool() -> XPayoutPool {
+        XPayoutPool {
+            operator: Pubkey::default(),
+            operator_signer: [0x55; 20],
+            free_lamports: 500_000_000,
+            locked_lamports: 0,
+            max_tranche_lamports: 100_000_000,
+            max_claim_window_secs: 3_600,
+            skew_margin_secs: 900,
+            bump: 255,
+        }
+    }
+
+    #[test]
+    fn f_p0_02_verify_match_live_allows_clamped_mirror_lock_and_rejects_unclamped_mismatch() {
+        let chain_tag = solana_chain_tag();
+        let pool = dummy_pool();
+        let mut m = dummy_xmatch();
+        m.status = XChainStatus::Locked;
+        m.stake_lamports = 20_000_000;
+        m.tranche_lamports = 15_000_000; // clamped below cert's 40_000_000
+        m.match_deadline = 20_000;
+        m.locked_at = 5_000;
+
+        let cert = MatchLiveCertArg {
+            match_id: m.match_id,
+            tournament_id: m.tournament_id,
+            matchup_commitment: [0u8; 32],
+            leg_a: CertLegArg {
+                chain_tag,
+                contract: crate::ID.to_bytes(),
+                player: m.player.to_bytes(),
+                session_key: m.session_key,
+                stake: u128::from(m.stake_lamports),
+                tranche: 40_000_000,
+            },
+            leg_b: CertLegArg {
+                chain_tag: [0xbb; 32],
+                contract: [0xcc; 32],
+                player: [0xdd; 32],
+                session_key: m.counter_session_key,
+                stake: u128::from(m.stake_lamports),
+                tranche: 40_000_000,
+            },
+            quote_timestamp: 5_000,
+            quote_max_age_secs: 600,
+            match_deadline: 20_000,
+            claim_window_secs: 3_600,
+            a_is_p1: 1,
+        };
+        let zero_sigs = [[0u8; 65]; 3];
+
+        // Without MIRROR_LOCK_CLAMPED_FLAG, leg.tranche != m.tranche_lamports rejects XCertMismatch.
+        assert_eq!(
+            verify_match_live(&m, &cert, &zero_sigs, &pool, chain_tag).unwrap_err(),
+            CoordinationError::XCertMismatch.into()
+        );
+
+        // With MIRROR_LOCK_CLAMPED_FLAG set, leg.tranche >= m.tranche_lamports passes field checks
+        // and reaches signature verification (`InvalidGameState` on zero_sig v=0).
+        m.player_is_p1 |= xchain_core::MIRROR_LOCK_CLAMPED_FLAG;
+        assert_eq!(
+            verify_match_live(&m, &cert, &zero_sigs, &pool, chain_tag).unwrap_err(),
+            CoordinationError::InvalidGameState.into()
+        );
+
+        // Even when clamped, leg.tranche < m.tranche_lamports MUST still reject XCertMismatch.
+        let mut smaller_cert = cert;
+        smaller_cert.leg_a.tranche = 14_999_999;
+        assert_eq!(
+            verify_match_live(&m, &smaller_cert, &zero_sigs, &pool, chain_tag).unwrap_err(),
+            CoordinationError::XCertMismatch.into()
+        );
+    }
+
+    #[test]
+    fn f_p0_03_all_xchain_contexts_accept_executable_readonly_player_and_treasury_fallback() {
+        use super::{
+            resolve_xmatch_player_or_remaining_treasury, CloseXMatch, CloseXMatchBumps,
+            RefundXMatch, RefundXMatchBumps, RefundXMatchTimeout, RefundXMatchTimeoutBumps,
+            XMatchPlayerDest,
+        };
+        use crate::state::{GlobalConfig, PlayerProfile, Tournament};
+        use anchor_lang::prelude::{Account, AccountInfo, AccountSerialize, Accounts};
+        use anchor_lang::solana_program::bpf_loader_upgradeable;
+        use anchor_lang::ToAccountMetas;
+        use std::collections::BTreeSet;
+
+        let match_id = [0x44u8; 32];
+        let tournament_id = 5u64;
+        let authority_key = Pubkey::new_unique();
+        let treasury_key = Pubkey::new_unique();
+        let player_key = Pubkey::new_unique();
+        let cranker_key = Pubkey::new_unique();
+
+        let (xmatch_pda, xmatch_bump) =
+            Pubkey::find_program_address(&[b"xmatch", match_id.as_ref()], &crate::ID);
+        let (pool_pda, pool_bump) = Pubkey::find_program_address(&[b"xpool"], &crate::ID);
+        let (tournament_pda, tournament_bump) = Pubkey::find_program_address(
+            &[b"tournament", tournament_id.to_le_bytes().as_ref()],
+            &crate::ID,
+        );
+        let (profile_pda, profile_bump) = Pubkey::find_program_address(
+            &[
+                b"player",
+                tournament_id.to_le_bytes().as_ref(),
+                player_key.as_ref(),
+            ],
+            &crate::ID,
+        );
+        let (global_pda, global_bump) =
+            Pubkey::find_program_address(&[b"global_config"], &crate::ID);
+
+        let mut xm = dummy_xmatch();
+        xm.match_id = match_id;
+        xm.tournament_id = tournament_id;
+        xm.player = player_key;
+        xm.bump = xmatch_bump;
+        let mut xm_data = vec![0u8; XChainMatch::SPACE];
+        xm.try_serialize(&mut &mut xm_data[..]).unwrap();
+
+        let mut pool = dummy_pool();
+        pool.bump = pool_bump;
+        let mut pool_data = vec![0u8; XPayoutPool::SPACE];
+        pool.try_serialize(&mut &mut pool_data[..]).unwrap();
+
+        let tournament = Tournament {
+            tournament_id,
+            authority: authority_key,
+            start_time: 0,
+            end_time: 100_000,
+            prize_lamports: 0,
+            game_count: 0,
+            finalized: false,
+            prize_snapshot: 0,
+            merkle_root: [0u8; 32],
+            bump: tournament_bump,
+        };
+        let mut tournament_data = vec![0u8; Tournament::SPACE];
+        tournament
+            .try_serialize(&mut &mut tournament_data[..])
+            .unwrap();
+
+        let profile = PlayerProfile {
+            wallet: player_key,
+            tournament_id,
+            wins: 0,
+            total_games: 0,
+            score: 0,
+            claimed: false,
+            bump: profile_bump,
+        };
+        let mut profile_data = vec![0u8; PlayerProfile::SPACE];
+        profile.try_serialize(&mut &mut profile_data[..]).unwrap();
+
+        let global = GlobalConfig {
+            authority: authority_key,
+            matchmaker: authority_key,
+            treasury: treasury_key,
+            treasury_split_bps: 5_000,
+            bump: global_bump,
+            stake_lamports: 20_000_000,
+        };
+        let mut global_data = vec![0u8; GlobalConfig::SPACE];
+        global.try_serialize(&mut &mut global_data[..]).unwrap();
+
+        let prog_owner = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+        let loader_owner = bpf_loader_upgradeable::ID;
+
+        // 1 & 2. SettleXMatch and SettleXClaim: verify Anchor-generated ToAccountMetas
+        //        marks `player` read-only (`is_writable == false`, zero `#[account(mut)]`
+        //        constraint) AND verify `apply_settlement_transfers` handles executable
+        //        `player` cleanly on both LoseAll (reimbursing XPayoutPool) and WinAll
+        //        (redirecting to treasury) while rejecting read-only honest wallets.
+        {
+            let settle_metas = crate::accounts::SettleXMatch {
+                xmatch: xmatch_pda,
+                pool: pool_pda,
+                tournament: tournament_pda,
+                player_profile: profile_pda,
+                global_config: global_pda,
+                treasury: treasury_key,
+                player: player_key,
+                cranker: cranker_key,
+                system_program: sys_owner,
+            }
+            .to_account_metas(None);
+            assert!(
+                !settle_metas[6].is_writable,
+                "SettleXMatch::player must NOT have #[account(mut)]"
+            );
+
+            let claim_metas = crate::accounts::SettleXClaim {
+                xmatch: xmatch_pda,
+                pool: pool_pda,
+                tournament: tournament_pda,
+                player_profile: profile_pda,
+                global_config: global_pda,
+                treasury: treasury_key,
+                player: player_key,
+                cranker: cranker_key,
+                system_program: sys_owner,
+            }
+            .to_account_metas(None);
+            assert!(
+                !claim_metas[6].is_writable,
+                "SettleXClaim::player must NOT have #[account(mut)]"
+            );
+
+            let mut xm_l = 22_000_000u64;
+            let mut xm_d = xm_data.clone();
+            let mut pl_l = 50_000_000u64;
+            let mut pl_d = pool_data.clone();
+            let mut tn_l = 2_000_000u64;
+            let mut tn_d = tournament_data;
+            let mut pr_l = 2_000_000u64;
+            let mut pr_d = profile_data;
+            let mut tr_l = 5_000_000u64;
+            let mut tr_d = vec![];
+            let mut py_l = 1_141_440u64;
+            let mut py_d = vec![1u8; 36];
+
+            let xm_ai = AccountInfo::new(
+                &xmatch_pda,
+                false,
+                true,
+                &mut xm_l,
+                &mut xm_d,
+                &prog_owner,
+                false,
+                0,
+            );
+            let pl_ai = AccountInfo::new(
+                &pool_pda,
+                false,
+                true,
+                &mut pl_l,
+                &mut pl_d,
+                &prog_owner,
+                false,
+                0,
+            );
+            let tn_ai = AccountInfo::new(
+                &tournament_pda,
+                false,
+                true,
+                &mut tn_l,
+                &mut tn_d,
+                &prog_owner,
+                false,
+                0,
+            );
+            let pr_ai = AccountInfo::new(
+                &profile_pda,
+                false,
+                true,
+                &mut pr_l,
+                &mut pr_d,
+                &prog_owner,
+                false,
+                0,
+            );
+            let tr_ai = AccountInfo::new(
+                &treasury_key,
+                false,
+                true,
+                &mut tr_l,
+                &mut tr_d,
+                &sys_owner,
+                false,
+                0,
+            );
+            let exec_py_ai = AccountInfo::new(
+                &player_key,
+                false,
+                false,
+                &mut py_l,
+                &mut py_d,
+                &loader_owner,
+                true,
+                0,
+            );
+
+            let xm_acc: Account<XChainMatch> = Account::try_from(&xm_ai).unwrap();
+            let mut tn_acc: Account<Tournament> = Account::try_from(&tn_ai).unwrap();
+            let mut pr_acc: Account<PlayerProfile> = Account::try_from(&pr_ai).unwrap();
+
+            let mut locked_core = xm.to_core();
+            locked_core.status = xchain_core::XMatchStatusCore::Locked;
+            locked_core.stake_lamports = 20_000_000;
+            locked_core.tranche_lamports = 20_000_000;
+            locked_core.match_deadline = 20_000;
+            locked_core.claim_window_secs = 3_600;
+            let mut pool_core = pool.to_core();
+            pool_core.free_lamports = 28_000_000;
+            pool_core.locked_lamports = 20_000_000;
+
+            let lose_plan = xchain_core::plan_settle_xmatch(
+                locked_core,
+                pool_core,
+                xchain_core::outcome_to_u8(xchain_core::XOutcomeCore::HeteroP2Wins),
+                TERMINAL_STEP_COUNT,
+                10_000,
+                5_000,
+                false,
+                pl_ai.lamports(),
+                2_000_000,
+                xm_ai.lamports(),
+                2_000_000,
+            )
+            .unwrap();
+            super::apply_settlement_transfers(
+                lose_plan,
+                &xm_acc,
+                &pl_ai,
+                &xm_ai,
+                &mut tn_acc,
+                &mut pr_acc,
+                &tr_ai,
+                &exec_py_ai,
+                890_880,
+            )
+            .unwrap();
+            assert_eq!(pl_ai.lamports(), 70_000_000, "pool reimbursed 20M stake");
+            assert_eq!(xm_ai.lamports(), 2_000_000, "xmatch retains exact rent");
+            assert_eq!(
+                exec_py_ai.lamports(),
+                1_141_440,
+                "executable loser untouched"
+            );
+
+            // WinAll with executable read-only player: redirects stake + tranche to treasury!
+            let mut xm2_l = 22_000_000u64;
+            let mut xm2_d = xm_data.clone();
+            let mut pl2_l = 50_000_000u64;
+            let mut pl2_d = pool_data.clone();
+            let xm2_ai = AccountInfo::new(
+                &xmatch_pda,
+                false,
+                true,
+                &mut xm2_l,
+                &mut xm2_d,
+                &prog_owner,
+                false,
+                0,
+            );
+            let pl2_ai = AccountInfo::new(
+                &pool_pda,
+                false,
+                true,
+                &mut pl2_l,
+                &mut pl2_d,
+                &prog_owner,
+                false,
+                0,
+            );
+            let xm2_acc: Account<XChainMatch> = Account::try_from(&xm2_ai).unwrap();
+            let win_plan = xchain_core::plan_settle_xmatch(
+                locked_core,
+                pool_core,
+                xchain_core::outcome_to_u8(xchain_core::XOutcomeCore::HeteroP1Wins),
+                TERMINAL_STEP_COUNT,
+                10_000,
+                5_000,
+                false,
+                pl2_ai.lamports(),
+                2_000_000,
+                xm2_ai.lamports(),
+                2_000_000,
+            )
+            .unwrap();
+            super::apply_settlement_transfers(
+                win_plan,
+                &xm2_acc,
+                &pl2_ai,
+                &xm2_ai,
+                &mut tn_acc,
+                &mut pr_acc,
+                &tr_ai,
+                &exec_py_ai,
+                890_880,
+            )
+            .unwrap();
+            assert_eq!(
+                tr_ai.lamports(),
+                45_000_000,
+                "treasury received 20M stake + 20M tranche"
+            );
+            assert_eq!(pl2_ai.lamports(), 30_000_000, "pool paid 20M tranche");
+            assert_eq!(xm2_ai.lamports(), 2_000_000, "xmatch retains exact rent");
+
+            // Anti-grief: normal non-executable winner passed read-only MUST REVERT!
+            let mut xm3_l = 22_000_000u64;
+            let mut xm3_d = xm_data.clone();
+            let mut pl3_l = 50_000_000u64;
+            let mut pl3_d = pool_data.clone();
+            let mut ro_l = 2_000_000u64;
+            let mut ro_d = vec![];
+            let xm3_ai = AccountInfo::new(
+                &xmatch_pda,
+                false,
+                true,
+                &mut xm3_l,
+                &mut xm3_d,
+                &prog_owner,
+                false,
+                0,
+            );
+            let pl3_ai = AccountInfo::new(
+                &pool_pda,
+                false,
+                true,
+                &mut pl3_l,
+                &mut pl3_d,
+                &prog_owner,
+                false,
+                0,
+            );
+            let ro_py_ai = AccountInfo::new(
+                &player_key,
+                false,
+                false,
+                &mut ro_l,
+                &mut ro_d,
+                &sys_owner,
+                false,
+                0,
+            );
+            let xm3_acc: Account<XChainMatch> = Account::try_from(&xm3_ai).unwrap();
+            assert!(super::apply_settlement_transfers(
+                win_plan,
+                &xm3_acc,
+                &pl3_ai,
+                &xm3_ai,
+                &mut tn_acc,
+                &mut pr_acc,
+                &tr_ai,
+                &ro_py_ai,
+                890_880,
+            )
+            .is_err());
+        }
+
+        // 3. RefundXMatch accepts executable read-only player
+        {
+            let mut xm_l = 22_000_000u64;
+            let mut xm_d = xm_data.clone();
+            let mut py_l = 1_141_440u64;
+            let mut py_d = vec![1u8; 36];
+            let mut pl_l = 50_000_000u64;
+            let mut pl_d = pool_data.clone();
+            let infos = vec![
+                AccountInfo::new(
+                    &xmatch_pda,
+                    false,
+                    true,
+                    &mut xm_l,
+                    &mut xm_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &player_key,
+                    false,
+                    false,
+                    &mut py_l,
+                    &mut py_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+                AccountInfo::new(
+                    &pool_pda,
+                    false,
+                    false,
+                    &mut pl_l,
+                    &mut pl_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = RefundXMatchBumps::default();
+            let mut reallocs = BTreeSet::new();
+            assert!(RefundXMatch::try_accounts(
+                &crate::ID,
+                &mut slice,
+                &[],
+                &mut bumps,
+                &mut reallocs
+            )
+            .is_ok());
+        }
+
+        // 4. RefundXMatchTimeout accepts executable read-only player
+        {
+            let mut xm_l = 22_000_000u64;
+            let mut xm_d = xm_data.clone();
+            let mut pl_l = 50_000_000u64;
+            let mut pl_d = pool_data;
+            let mut py_l = 1_141_440u64;
+            let mut py_d = vec![1u8; 36];
+            let infos = vec![
+                AccountInfo::new(
+                    &xmatch_pda,
+                    false,
+                    true,
+                    &mut xm_l,
+                    &mut xm_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &pool_pda,
+                    false,
+                    true,
+                    &mut pl_l,
+                    &mut pl_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &player_key,
+                    false,
+                    false,
+                    &mut py_l,
+                    &mut py_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = RefundXMatchTimeoutBumps::default();
+            let mut reallocs = BTreeSet::new();
+            assert!(RefundXMatchTimeout::try_accounts(
+                &crate::ID,
+                &mut slice,
+                &[],
+                &mut bumps,
+                &mut reallocs
+            )
+            .is_ok());
+        }
+
+        // 5. CloseXMatch accepts executable read-only player
+        {
+            let mut xm_l = 2_000_000u64;
+            let mut xm_d = xm_data;
+            let mut py_l = 1_141_440u64;
+            let mut py_d = vec![1u8; 36];
+            let infos = vec![
+                AccountInfo::new(
+                    &xmatch_pda,
+                    false,
+                    true,
+                    &mut xm_l,
+                    &mut xm_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &player_key,
+                    false,
+                    false,
+                    &mut py_l,
+                    &mut py_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = CloseXMatchBumps::default();
+            let mut reallocs = BTreeSet::new();
+            assert!(CloseXMatch::try_accounts(
+                &crate::ID,
+                &mut slice,
+                &[],
+                &mut bumps,
+                &mut reallocs
+            )
+            .is_ok());
+        }
+
+        // 6. Remaining-accounts `[global_config, treasury]` resolver routes executable player
+        //    to canonical treasury and rejects read-only non-executable player (anti-grief).
+        const ZERO_BYTE_RENT: u64 = 890_880;
+        let mut gl_l = 2_000_000u64;
+        let mut gl_d = global_data;
+        let mut tr_l = 5_000_000u64;
+        let mut tr_d = vec![];
+        let remaining = vec![
+            AccountInfo::new(
+                &global_pda,
+                false,
+                false,
+                &mut gl_l,
+                &mut gl_d,
+                &prog_owner,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &treasury_key,
+                false,
+                true,
+                &mut tr_l,
+                &mut tr_d,
+                &sys_owner,
+                false,
+                0,
+            ),
+        ];
+        let mut ep_l = 1_141_440u64;
+        let mut ep_d = vec![1u8; 36];
+        let exec_player = AccountInfo::new(
+            &player_key,
+            false,
+            false,
+            &mut ep_l,
+            &mut ep_d,
+            &loader_owner,
+            true,
+            0,
+        );
+        assert!(resolve_xmatch_player_or_remaining_treasury(
+            &exec_player,
+            &[],
+            20_000_000,
+            ZERO_BYTE_RENT
+        )
+        .is_err());
+        assert_eq!(
+            resolve_xmatch_player_or_remaining_treasury(
+                &exec_player,
+                &remaining,
+                20_000_000,
+                ZERO_BYTE_RENT
+            )
+            .unwrap(),
+            XMatchPlayerDest::RemainingTreasury(1)
+        );
+
+        let mut ro_l = 2_000_000u64;
+        let mut ro_d = vec![];
+        let ro_player = AccountInfo::new(
+            &player_key,
+            false,
+            false,
+            &mut ro_l,
+            &mut ro_d,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert!(resolve_xmatch_player_or_remaining_treasury(
+            &ro_player,
+            &remaining,
+            20_000_000,
+            ZERO_BYTE_RENT
+        )
+        .is_err());
     }
 }

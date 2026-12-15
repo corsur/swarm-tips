@@ -210,8 +210,14 @@ library CertLib {
     }
 
     /// @notice Recompute the payoff-matrix outcome from a terminal
-    ///         transcript. Mirrors programs/coordination-game payoff.rs.
+    ///         transcript. Mirrors programs/coordination-game payoff.rs and
+    ///         xchain_core::derive_terminal_outcome (S06-P1-01 fail-closed).
     function deriveTerminalOutcome(Checkpoint memory cp) internal pure returns (uint8) {
+        // S06-P1-01: Reject out-of-range matchupType or guesses (including 255 UNREVEALED)
+        // fail-closed as TIMEOUT_BOTH_FORFEIT.
+        if (cp.matchupType > 1 || cp.p1Guess > 1 || cp.p2Guess > 1) {
+            return TIMEOUT_BOTH_FORFEIT;
+        }
         // In the coordination game a guess is "correct" when it matches
         // the matchup type (guess 0 = same-team, 1 = diff-team).
         bool p1Correct = cp.p1Guess == cp.matchupType;
@@ -223,8 +229,12 @@ library CertLib {
             if (p2Correct) return HOMOG_P2_CORRECT;
             return BOTH_WRONG;
         }
-        // Heterogeneous (diff-team): winner takes both stakes; ties break
-        // to the first committer.
+        // Heterogeneous (diff-team): require valid firstCommitter in {1, 2}
+        // so invalid 0/255 sentinels can never award HETERO_P2_WINS (S06-P1-01).
+        if (cp.firstCommitter != 1 && cp.firstCommitter != 2) {
+            return TIMEOUT_BOTH_FORFEIT;
+        }
+        // Heterogeneous: winner takes both stakes; ties break to first committer.
         if (!p1Correct && !p2Correct) return BOTH_WRONG;
         if (p1Correct == p2Correct) {
             return cp.firstCommitter == 1 ? HETERO_P1_WINS : HETERO_P2_WINS;

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![deny(warnings)]
 #![deny(clippy::all)]
 #![deny(clippy::arithmetic_side_effects)]

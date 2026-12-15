@@ -76,28 +76,14 @@ pub fn set_payout_to(ctx: Context<SetPayoutTo>, payout_to: Pubkey) -> Result<()>
 /// Returns `true` iff `pk` is a valid compressed Edwards25519 curve point
 /// (i.e. can be an Ed25519 EOA keypair, never a valid PDA).
 ///
-/// `Pubkey::is_on_curve()` is `unimplemented!()` on `target_os = "solana"`, so
-/// on SBF we invoke Solana's native `sol_curve_validate_point` syscall
-/// (`CURVE25519_EDWARDS = 0`, matching `solana_curve25519::edwards::validate_edwards`).
+/// Uses Solana's safe `solana_curve25519::edwards::validate_edwards` wrapper
+/// (which dispatches to the native `sol_curve_validate_point` syscall on SBF
+/// and `curve25519-dalek` on host) so `programs/shillbot` enforces
+/// `#![forbid(unsafe_code)]` (S01-P1-08).
 pub(crate) fn is_ed25519_on_curve(pk: &Pubkey) -> bool {
-    #[cfg(target_os = "solana")]
-    {
-        const CURVE25519_EDWARDS: u64 = 0;
-        let bytes = pk.to_bytes();
-        let mut validate_result = 0u8;
-        let rc = unsafe {
-            solana_define_syscall::definitions::sol_curve_validate_point(
-                CURVE25519_EDWARDS,
-                bytes.as_ptr(),
-                &mut validate_result,
-            )
-        };
-        rc == 0
-    }
-    #[cfg(not(target_os = "solana"))]
-    {
-        pk.is_on_curve()
-    }
+    solana_curve25519::edwards::validate_edwards(&solana_curve25519::edwards::PodEdwardsPoint(
+        pk.to_bytes(),
+    ))
 }
 
 /// Classify a validated destination account into `Task.payout_route_kind`:
@@ -127,7 +113,8 @@ pub(crate) fn classify_payout_route_kind_without_account(payout_to: &Pubkey) -> 
     }
 }
 
-/// Rejects zero, task PDA, client, program IDs, native loaders, and sysvar pubkeys.
+/// Rejects zero, program IDs, native loaders, builtin programs, and sysvar pubkeys
+/// (including every non-executable account whose write lock Agave demotes).
 pub(crate) fn is_forbidden_payout_pubkey(pk: &Pubkey) -> bool {
     use anchor_lang::solana_program::{bpf_loader_upgradeable, sysvar};
     const ED25519_ID: Pubkey =
@@ -140,6 +127,17 @@ pub(crate) fn is_forbidden_payout_pubkey(pk: &Pubkey) -> bool {
         Pubkey::from_str_const("BPFLoader1111111111111111111111111111111111");
     const LOADER_V4_ID: Pubkey =
         Pubkey::from_str_const("LoaderV411111111111111111111111111111111111");
+    const COMPUTE_BUDGET_ID: Pubkey =
+        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+    const CONFIG_ID: Pubkey = Pubkey::from_str_const("Config1111111111111111111111111111111111111");
+    const STAKE_ID: Pubkey = Pubkey::from_str_const("Stake11111111111111111111111111111111111111");
+    const VOTE_ID: Pubkey = Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
+    const ADDRESS_LOOKUP_TABLE_ID: Pubkey =
+        Pubkey::from_str_const("AddressLookupTab1e1111111111111111111111111");
+    const LAST_RESTART_SLOT_SYSVAR_ID: Pubkey =
+        Pubkey::from_str_const("SysvarLastRestartS1ot1111111111111111111111");
+    const EPOCH_REWARDS_SYSVAR_ID: Pubkey =
+        Pubkey::from_str_const("SysvarEpochRewards1111111111111111111111111");
 
     *pk == Pubkey::default()
         || *pk == crate::ID
@@ -155,11 +153,18 @@ pub(crate) fn is_forbidden_payout_pubkey(pk: &Pubkey) -> bool {
         || *pk == sysvar::fees::ID
         || *pk == sysvar::rewards::ID
         || *pk == sysvar::slot_history::ID
+        || *pk == LAST_RESTART_SLOT_SYSVAR_ID
+        || *pk == EPOCH_REWARDS_SYSVAR_ID
         || *pk == ED25519_ID
         || *pk == SECP256K1_ID
         || *pk == BPF_LOADER_ID
         || *pk == BPF_LOADER_DEPRECATED_ID
         || *pk == LOADER_V4_ID
+        || *pk == COMPUTE_BUDGET_ID
+        || *pk == CONFIG_ID
+        || *pk == STAKE_ID
+        || *pk == VOTE_ID
+        || *pk == ADDRESS_LOOKUP_TABLE_ID
         || *pk == bpf_loader_upgradeable::ID
 }
 

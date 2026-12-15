@@ -5,15 +5,16 @@ use crate::events::AdvanceDefaulted;
 use crate::state::Advance;
 use crate::transfers::transfer_lamports;
 
-/// Backer marks a default: sweep routed earnings to itself up to the
-/// outstanding principal, pay any excess to the recipient, then close (the
-/// backer eats the unrecouped remainder; the rent returns to the backer).
-/// Rejected once fully recouped — use close_advance. Capping the sweep stops a
-/// backer from front-running route_and_recoup to seize the recipient's surplus. CEI: read → record (effect) → sweep (interaction) →
-/// close at exit.
+/// Backer marks a default: sweep routed earnings to itself (strictly less than
+/// outstanding principal), then close (the backer eats the unrecouped remainder;
+/// the rent returns to the backer). Rejected once fully recouped or when
+/// available balance already covers remaining principal (`SOL-02`) — use
+/// `route_and_recoup` + `close_advance`. CEI: checks → record (effect) → sweep
+/// (interaction) → close at exit.
 pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     let advance_ai = ctx.accounts.advance.to_account_info();
-    let rent_floor = Rent::get()?.minimum_balance(advance_ai.data_len());
+    let live_rent = Rent::get()?.minimum_balance(advance_ai.data_len());
+    let rent_floor = ctx.accounts.advance.effective_rent_floor(live_rent);
     let balance = advance_ai.lamports();
 
     let backer = ctx.accounts.advance.backer;
@@ -21,18 +22,8 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     let advance_lamports = ctx.accounts.advance.advance_lamports;
     let recouped_lamports = ctx.accounts.advance.recouped_lamports;
 
-    // SOL-02: When routed earnings already in the vault cover 100% of the
-    // remaining principal, there is no default — require `route_and_recoup` +
-    // `close_advance` instead of emitting a spurious `AdvanceDefaulted` event.
-    let outstanding = advance_lamports.saturating_sub(recouped_lamports);
-    let available = balance.saturating_sub(rent_floor);
-    require!(
-        available < outstanding,
-        ExtensionCreditError::AlreadyFullyRecouped
-    );
-
     // Checks + split plan via Aeneas-extracted `extension-credit-core`,
-    // cross-checked against `protocol-math`.
+    // cross-checked against `protocol-math` (enforces `available < outstanding`).
     let plan = extension_credit_core::plan_mark_default(
         ctx.accounts.advance.to_core_state(),
         balance,
@@ -50,14 +41,14 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     .ok_or(ExtensionCreditError::ArithmeticOverflow)?;
     require!(
         plan.to_backer == split.to_backer
-            && plan.to_recipient == split.to_recipient
+            && plan.to_recipient == 0
+            && split.to_recipient == 0
             && plan.new_recouped == split.new_recouped
             && plan.remaining_balance == split.remaining_balance,
         ExtensionCreditError::ArithmeticOverflow
     );
 
     let to_backer = plan.to_backer;
-    let to_recipient = plan.to_recipient;
 
     let total_recouped = {
         let advance = &mut ctx.accounts.advance;
@@ -65,20 +56,14 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
         advance.recouped_lamports
     };
 
-    // Interactions: sweep backer's recoupment to backer, remainder to recipient;
-    // rent returns to backer via `close`.
+    // Interactions: sweep partial recoupment to backer; rent returns to backer
+    // via `close`. `recipient` receives 0 lamports on default and is read-only
+    // so an executable `recipient` cannot block default resolution (`F-P0-04`).
     if to_backer > 0 {
         transfer_lamports(
             &advance_ai,
             &ctx.accounts.backer.to_account_info(),
             to_backer,
-        )?;
-    }
-    if to_recipient > 0 {
-        transfer_lamports(
-            &advance_ai,
-            &ctx.accounts.recipient.to_account_info(),
-            to_recipient,
         )?;
     }
 
@@ -103,8 +88,90 @@ pub struct MarkDefault<'info> {
     pub advance: Account<'info, Advance>,
     #[account(mut)]
     pub backer: Signer<'info>,
-    /// CHECK: used to derive the PDA seed; bound to advance.recipient.
-    /// Writable: receives any routed earnings beyond the outstanding principal.
-    #[account(mut)]
+    /// CHECK: used only to derive the PDA seed and verify `advance.recipient`.
+    /// Read-only so an executable `recipient` (Agave write-lock demotion)
+    /// cannot freeze `mark_default` (`F-P0-04` / `S03-P0-01`).
     pub recipient: UncheckedAccount<'info>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anchor_lang::solana_program::bpf_loader_upgradeable;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn f_p0_04_mark_default_try_accounts_accepts_executable_readonly_recipient() {
+        let backer_key = Pubkey::new_unique();
+        let recipient_key = Pubkey::new_unique();
+        let (advance_pda, bump) = Pubkey::find_program_address(
+            &[b"advance", backer_key.as_ref(), recipient_key.as_ref()],
+            &crate::ID,
+        );
+
+        let advance = Advance {
+            backer: backer_key,
+            recipient: recipient_key,
+            advance_lamports: 2_000_000,
+            recouped_lamports: 0,
+            created_at: 1_765_000_000,
+            bump,
+            rent_lamports: 1_678_080,
+            _reserved: [0u8; 8],
+        };
+        let mut advance_data = vec![0u8; Advance::SPACE];
+        advance.try_serialize(&mut &mut advance_data[..]).unwrap();
+
+        let prog_owner = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+        let mut advance_lamports = 2_178_080u64;
+        let mut backer_lamports = 5_000_000u64;
+        let mut backer_data = vec![];
+        let mut recipient_lamports = 1_000_000u64;
+        let mut recipient_data = vec![1u8; 36];
+
+        let accounts = vec![
+            AccountInfo::new(
+                &advance_pda,
+                false,
+                true,
+                &mut advance_lamports,
+                &mut advance_data,
+                &prog_owner,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &backer_key,
+                true,
+                true,
+                &mut backer_lamports,
+                &mut backer_data,
+                &sys_owner,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &recipient_key,
+                false,
+                false, // Agave demotes executable accounts to read-only
+                &mut recipient_lamports,
+                &mut recipient_data,
+                &bpf_loader_upgradeable::ID,
+                true, // executable!
+                0,
+            ),
+        ];
+
+        let mut slice: &[AccountInfo] = &accounts;
+        let mut bumps = MarkDefaultBumps::default();
+        let mut reallocs = BTreeSet::new();
+        let parsed =
+            MarkDefault::try_accounts(&crate::ID, &mut slice, &[], &mut bumps, &mut reallocs);
+        assert!(
+            parsed.is_ok(),
+            "MarkDefault::try_accounts must accept executable read-only recipient: {:?}",
+            parsed.err()
+        );
+    }
 }

@@ -430,4 +430,76 @@ describe("extension-registry", () => {
     }
     assert.include(`${authErr}`, "NotAuthority");
   });
+
+  it("F-P0-03 / S03-P1-01: default_extension slashes executable extender (Agave write-lock demotion) and routes rent to treasury", async () => {
+    const extender = Keypair.generate();
+    const recipient = Keypair.generate();
+    await fund(extender.publicKey, 1);
+    const [extension] = extensionPda(
+      extender.publicKey,
+      recipient.publicKey,
+      program.programId
+    );
+
+    await program.methods
+      .submitExtension(TYPE_CAPABILITY_VALIDATION, BOND)
+      .accountsPartial({
+        extension,
+        extender: extender.publicKey,
+        recipient: recipient.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .signers([extender])
+      .rpc();
+
+    // Attacker deploys an executable BPF program at their extender EOA address.
+    // Copying the real deployed program's ELF bytes + BPF loader owner causes
+    // Agave / Bankrun to genuinely treat `extender` as an executable program and
+    // silently demote its write lock to read-only even though the IDL requests `writable: true`.
+    const deployedProg = await context.banksClient.getAccount(
+      program.programId
+    );
+    const existingExtender = await context.banksClient.getAccount(
+      extender.publicKey
+    );
+    context.setAccount(extender.publicKey, {
+      lamports: existingExtender!.lamports,
+      data: deployedProg!.data,
+      owner: deployedProg!.owner,
+      executable: true,
+    });
+
+    const pdaBefore = await bal(extension);
+    const treasuryBefore = await bal(treasuryKp.publicKey);
+    const extenderBefore = await bal(extender.publicKey);
+
+    // Standard Anchor TS call succeeds without ConstraintMut and routes bond + rent to treasury!
+    await program.methods
+      .defaultExtension()
+      .accountsPartial({
+        extension,
+        globalState,
+        authority: authorityKp.publicKey,
+        treasury: treasuryKp.publicKey,
+        extender: extender.publicKey,
+        recipient: recipient.publicKey,
+      })
+      .signers([authorityKp])
+      .rpc();
+
+    assert.isNull(
+      await context.banksClient.getAccount(extension),
+      "extension PDA closed cleanly despite executable extender"
+    );
+    assert.equal(
+      await bal(extender.publicKey),
+      extenderBefore,
+      "executable extender lamports untouched"
+    );
+    assert.equal(
+      (await bal(treasuryKp.publicKey)) - treasuryBefore,
+      pdaBefore,
+      "treasury received 100% of slashed bond + fallback rent"
+    );
+  });
 });

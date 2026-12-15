@@ -1376,6 +1376,9 @@ contract CrossChainGameTest is Test {
 
         vm.store(address(game), keccak256(abi.encode(probeId, uint256(15))), bytes32(uint256(1)));
         assertTrue(game.lateMirrorClaim(probeId), "slot 15: lateMirrorClaim");
+
+        vm.store(address(game), keccak256(abi.encode(probeId, uint256(16))), bytes32(uint256(1)));
+        assertTrue(game.mirrorLockClamped(probeId), "slot 16: mirrorLockClamped");
     }
 
     /// Cross-chain clock-skew / late-supersede float-drain regression test:
@@ -1886,6 +1889,103 @@ contract CrossChainGameTest is Test {
 
         vm.expectRevert(CrossChainGame.InvalidStatus.selector);
         game.proveLocalEquivocation(id, cpA, cpB, sigA, sigB);
+    }
+
+    /// F-P0-02 (S02-P0-01): Operator mirror-locks MUST bypass pause, dailyTrancheCapWei,
+    /// and PoolInsufficient (clamping trancheWei to poolFree and flagging mirrorLockClamped)
+    /// while non-operators remain strictly gated and pool solvency + settlement hold cleanly.
+    function test_F_P0_02_operatorMirrorLock_exemptsPauseDailyCapAndClampsPoolFreeWithFullSolvency() public {
+        // 1. Paused contract: non-operator reverts EnforcedPause; operatorSigner & owner SUCCEED.
+        bytes32 idPausedOp = keccak256("f-p0-02-paused-op");
+        bytes32 idPausedOwner = keccak256("f-p0-02-paused-owner");
+        _fund(idPausedOp, true);
+        _fund(idPausedOwner, true);
+        CertLib.MatchLiveCert memory certPausedOp = _cert(idPausedOp, true, STAKE);
+        CertLib.MatchLiveCert memory certPausedOwner = _cert(idPausedOwner, true, STAKE);
+
+        vm.prank(owner);
+        game.pause();
+
+        vm.expectRevert(abi.encodeWithSignature("EnforcedPause()"));
+        game.lockTranche(certPausedOp, _sign(operatorPk, CertLib.matchLiveDigest(certPausedOp)));
+
+        vm.prank(operatorSigner);
+        game.lockTranche(certPausedOp, _sign(operatorPk, CertLib.matchLiveDigest(certPausedOp)));
+        assertEq(uint8(_status(idPausedOp)), uint8(CrossChainGame.Status.Locked));
+
+        vm.prank(owner);
+        game.lockTranche(certPausedOwner, _sign(operatorPk, CertLib.matchLiveDigest(certPausedOwner)));
+        assertEq(uint8(_status(idPausedOwner)), uint8(CrossChainGame.Status.Locked));
+
+        vm.prank(owner);
+        game.unpause();
+
+        // 2. Daily tranche cap exhausted (step 1 already locked 2*STAKE > STAKE cap):
+        //    non-operator reverts DailyTrancheCapExceeded; operatorSigner SUCCEEDS and updates window.
+        vm.prank(owner);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, STAKE, STAKE, CLAIM_WINDOW, SKEW);
+
+        bytes32 idOverCap = keccak256("f-p0-02-over-cap");
+        _fund(idOverCap, true);
+
+        CertLib.MatchLiveCert memory certOverCap = _cert(idOverCap, true, STAKE);
+        vm.expectRevert(CrossChainGame.DailyTrancheCapExceeded.selector);
+        game.lockTranche(certOverCap, _sign(operatorPk, CertLib.matchLiveDigest(certOverCap)));
+
+        vm.prank(operatorSigner);
+        game.lockTranche(certOverCap, _sign(operatorPk, CertLib.matchLiveDigest(certOverCap)));
+        assertEq(uint8(_status(idOverCap)), uint8(CrossChainGame.Status.Locked));
+        assertFalse(game.mirrorLockClamped(idOverCap), "ample poolFree -> not clamped");
+        assertEq(game.trancheLockedInWindow(), 3 * STAKE, "operator mirror-lock still accounts into window");
+
+        // 3. PoolInsufficient: drain poolFree below STAKE (to STAKE / 2).
+        //    Non-operator reverts PoolInsufficient; operatorSigner clamps trancheWei to STAKE / 2,
+        //    sets mirrorLockClamped, conserves poolFree + poolLocked, and settles LoseAll cleanly!
+        uint128 partialFree = STAKE / 2;
+        uint256 withdrawAmt = game.poolFree() - partialFree;
+        vm.prank(owner);
+        game.poolWithdraw(withdrawAmt);
+        assertEq(game.poolFree(), partialFree);
+
+        // Restore generous daily cap so non-operator specifically hits PoolInsufficient.
+        vm.prank(owner);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, CLAIM_WINDOW, SKEW);
+
+        bytes32 idClamped = keccak256("f-p0-02-clamped-partial");
+        bytes32 idClampedZero = keccak256("f-p0-02-clamped-zero");
+        _fund(idClamped, true);
+        _fund(idClampedZero, true);
+        CertLib.MatchLiveCert memory certClamped = _cert(idClamped, true, STAKE);
+        CertLib.MatchLiveCert memory certClampedZero = _cert(idClampedZero, true, STAKE);
+
+        vm.expectRevert(CrossChainGame.PoolInsufficient.selector);
+        game.lockTranche(certClamped, _sign(operatorPk, CertLib.matchLiveDigest(certClamped)));
+
+        uint256 totalPoolBefore = game.poolFree() + game.poolLocked();
+        vm.prank(operatorSigner);
+        game.lockTranche(certClamped, _sign(operatorPk, CertLib.matchLiveDigest(certClamped)));
+        assertEq(uint8(_status(idClamped)), uint8(CrossChainGame.Status.Locked));
+        assertTrue(game.mirrorLockClamped(idClamped), "clamped flag set");
+        (,,,,,,,, uint128 recordedTranche,,,,,,,,) = game.matches(idClamped);
+        assertEq(recordedTranche, partialFree, "trancheWei clamped to available poolFree");
+        assertEq(game.poolFree(), 0);
+        assertEq(game.poolFree() + game.poolLocked(), totalPoolBefore, "pool total strictly conserved");
+
+        // Even with poolFree == 0, operator mirror-lock succeeds with trancheWei == 0 (blocking refundNoCert).
+        vm.prank(operatorSigner);
+        game.lockTranche(certClampedZero, _sign(operatorPk, CertLib.matchLiveDigest(certClampedZero)));
+        assertEq(uint8(_status(idClampedZero)), uint8(CrossChainGame.Status.Locked));
+        assertTrue(game.mirrorLockClamped(idClampedZero));
+        (,,,,,,,, uint128 zeroTranche,,,,,,,,) = game.matches(idClampedZero);
+        assertEq(zeroTranche, 0);
+
+        // Settling LoseAll (P2 wins when local is P1) on the clamped match succeeds with original cert
+        // (leg.tranche == STAKE >= m.trancheWei == partialFree) and reimburses pool cleanly!
+        CertLib.OutcomeCert memory ocLose =
+            _outcome(idClamped, CertLib.matchLiveDigest(certClamped), CertLib.HETERO_P2_WINS);
+        game.settle(certClamped, ocLose, _liveSigs(certClamped), _ocSigs(ocLose));
+        assertEq(uint8(_status(idClamped)), uint8(CrossChainGame.Status.Settled));
+        assertEq(game.poolFree(), partialFree + STAKE, "pool recovered clamped tranche + loser stake");
     }
 }
 

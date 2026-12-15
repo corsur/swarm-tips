@@ -2,8 +2,11 @@ use anchor_lang::prelude::*;
 
 use crate::errors::ShillbotError;
 use crate::events::ChallengeDefaultResolved;
+use crate::instructions::finalize_task::{
+    update_agent_stats, validate_payout_recipient_with_rent_floor, ResolvedPayoutTarget,
+};
 use crate::state::{Challenge, GlobalState, Task, TaskState};
-use crate::transfers::transfer_lamports;
+use crate::transfers::{close_pda_with_fallback, transfer_lamports};
 
 /// Permissionless default resolution of a Disputed task once the
 /// dispute-resolution window elapses without authority adjudication.
@@ -13,10 +16,10 @@ use crate::transfers::transfer_lamports;
 /// Direction is agent-favoring by design (founder-approved 2026-07-07):
 /// the task WAS verified, so the pinned payment/fee execute; the bond
 /// returns to the challenger un-slashed because no adjudication happened.
-/// A challenge is therefore a bounded delay — never a freeze, never a
-/// grief profit.
+/// Uncreditable/executable recipients redirect to treasury (`F-P0-03`).
 pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
+    let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
     let task = &ctx.accounts.task;
     let challenge = &ctx.accounts.challenge;
     let global = &ctx.accounts.global_state;
@@ -30,11 +33,13 @@ pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Resul
         now,
     )
     .map_err(|err| error!(ShillbotError::from(err)))?;
-    let payout_target = crate::instructions::finalize_task::validate_payout_recipient(
-        &ctx.accounts.agent,
+    let agent_ai = ctx.accounts.agent.to_account_info();
+    let payout_target = validate_payout_recipient_with_rent_floor(
+        &agent_ai,
         task,
         ctx.remaining_accounts,
         plan.escrow_to_agent,
+        zero_byte_rent_floor,
     )?;
     let task_id = task.task_id;
     let task_agent = task.agent;
@@ -46,7 +51,7 @@ pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Resul
     let task = &mut ctx.accounts.task;
     task.state = TaskState::from_core(plan.next_task.status)?;
     if plan.should_update_agent_stats {
-        crate::instructions::finalize_task::update_agent_stats(
+        update_agent_stats(
             ctx.remaining_accounts,
             ctx.program_id,
             &task_agent,
@@ -54,41 +59,22 @@ pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Resul
             composite_score,
         )?;
     }
-    // Interactions: pinned payment + fee + remainder, bond back un-slashed.
-    let task_info = ctx.accounts.task.to_account_info();
+    // Interactions: pinned payment + fee + close PDAs (remainder/bond + rent).
+    let treasury_ai = ctx.accounts.treasury.to_account_info();
     let agent_dest = match payout_target {
-        crate::instructions::finalize_task::ResolvedPayoutTarget::Agent => {
-            ctx.accounts.agent.to_account_info()
-        }
-        crate::instructions::finalize_task::ResolvedPayoutTarget::TreasuryFallback => {
-            ctx.accounts.treasury.to_account_info()
-        }
+        ResolvedPayoutTarget::Agent => agent_ai,
+        ResolvedPayoutTarget::TreasuryFallback => treasury_ai.clone(),
     };
-    if plan.escrow_to_agent > 0 {
-        transfer_lamports(&task_info, &agent_dest, plan.escrow_to_agent)?;
-    }
-    if plan.escrow_to_treasury > 0 {
-        transfer_lamports(
-            &task_info,
-            &ctx.accounts.treasury.to_account_info(),
-            plan.escrow_to_treasury,
-        )?;
-    }
-    if plan.escrow_to_client > 0 {
-        transfer_lamports(
-            &task_info,
-            &ctx.accounts.client.to_account_info(),
-            plan.escrow_to_client,
-        )?;
-    }
-    if plan.bond_to_challenger > 0 {
-        let challenge_info = ctx.accounts.challenge.to_account_info();
-        transfer_lamports(
-            &challenge_info,
-            &ctx.accounts.challenger.to_account_info(),
-            plan.bond_to_challenger,
-        )?;
-    }
+    distribute_and_close_default_dispute(
+        &ctx.accounts.task.to_account_info(),
+        &ctx.accounts.challenge.to_account_info(),
+        &agent_dest,
+        &ctx.accounts.client.to_account_info(),
+        &ctx.accounts.challenger.to_account_info(),
+        &treasury_ai,
+        &plan,
+        zero_byte_rent_floor,
+    )?;
     emit!(ChallengeDefaultResolved {
         task_id,
         payment_amount: plan.escrow_to_agent,
@@ -98,11 +84,52 @@ pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Resul
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn distribute_and_close_default_dispute(
+    task_info: &AccountInfo,
+    challenge_info: &AccountInfo,
+    agent_dest: &AccountInfo,
+    client_info: &AccountInfo,
+    challenger_info: &AccountInfo,
+    treasury_info: &AccountInfo,
+    plan: &shillbot_core::ResolveChallengePlan,
+    zero_byte_rent_floor: u64,
+) -> Result<()> {
+    let escrow_out = plan
+        .escrow_to_agent
+        .checked_add(plan.escrow_to_treasury)
+        .ok_or(ShillbotError::ArithmeticOverflow)?
+        .checked_add(plan.escrow_to_client)
+        .ok_or(ShillbotError::ArithmeticOverflow)?;
+    require!(
+        escrow_out <= task_info.lamports(),
+        ShillbotError::PaymentExceedsEscrow
+    );
+    require!(
+        plan.bond_to_challenger <= challenge_info.lamports(),
+        ShillbotError::InsufficientBond
+    );
+
+    if plan.escrow_to_agent > 0 {
+        transfer_lamports(task_info, agent_dest, plan.escrow_to_agent)?;
+    }
+    if plan.escrow_to_treasury > 0 {
+        transfer_lamports(task_info, treasury_info, plan.escrow_to_treasury)?;
+    }
+    close_pda_with_fallback(task_info, client_info, treasury_info, zero_byte_rent_floor)?;
+    // Un-slashed bond + challenge PDA rent close atomically to challenger (or treasury fallback).
+    close_pda_with_fallback(
+        challenge_info,
+        challenger_info,
+        treasury_info,
+        zero_byte_rent_floor,
+    )
+}
+
 #[derive(Accounts)]
 pub struct ResolveChallengeDefault<'info> {
     #[account(
         mut,
-        close = client,
         seeds = [
             b"task",
             task.task_id.to_le_bytes().as_ref(),
@@ -113,7 +140,6 @@ pub struct ResolveChallengeDefault<'info> {
     pub task: Account<'info, Task>,
     #[account(
         mut,
-        close = challenger,
         seeds = [
             b"challenge",
             challenge.task_id.to_le_bytes().as_ref(),
@@ -129,28 +155,62 @@ pub struct ResolveChallengeDefault<'info> {
     pub global_state: Account<'info, GlobalState>,
     /// CHECK: Payment recipient — `task.agent`, or `task.payout_to` when the
     /// C2 routing override is set (with fallback to `task.agent` if `payout_to`
-    /// is closed, proven via `remaining_accounts`).
-    #[account(
-        mut,
-        constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+    /// is closed). Emits `writable: true` in the IDL while omitting `ConstraintMut`
+    /// in the compiled sBPF runtime so an executable agent cannot freeze default
+    /// resolution (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
     )]
-    pub agent: AccountInfo<'info>,
-    /// CHECK: Validated as task.client.
-    #[account(
-        mut,
-        constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
     )]
-    pub client: AccountInfo<'info>,
-    /// CHECK: Validated as challenge.challenger.
-    #[account(
-        mut,
-        constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+    pub agent: UncheckedAccount<'info>,
+    /// CHECK: Validated as `task.client`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an
+    /// executable client cannot freeze default resolution (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
     )]
-    pub challenger: AccountInfo<'info>,
-    /// CHECK: Treasury for the pinned fee. Validated against GlobalState.treasury.
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
+    )]
+    pub client: UncheckedAccount<'info>,
+    /// CHECK: Validated as `challenge.challenger`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an executable
+    /// challenger cannot freeze default resolution (`F-P0-03`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = challenger.key() == challenge.challenger @ ShillbotError::InvalidTaskState,
+        )
+    )]
+    pub challenger: UncheckedAccount<'info>,
+    /// CHECK: Treasury for the pinned fee and executable-recipient fallback.
+    /// Validated against `GlobalState.treasury`.
     #[account(
         mut,
         constraint = treasury.key() == global_state.treasury @ ShillbotError::NotAuthority,
     )]
-    pub treasury: AccountInfo<'info>,
+    pub treasury: UncheckedAccount<'info>,
 }

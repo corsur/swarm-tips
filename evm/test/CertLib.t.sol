@@ -150,6 +150,19 @@ contract CertLibTest is Test {
         assertEq(CertLib.deriveTerminalOutcome(cp), CertLib.BOTH_WRONG);
     }
 
+    function test_S06_P1_01_deriveTerminalOutcome_failsClosedOnInvalidFirstCommitterAndSentinels() public pure {
+        // Hetero tie with invalid firstCommitter (0, 3, 255) MUST fail closed to TIMEOUT_BOTH_FORFEIT.
+        assertEq(CertLib.deriveTerminalOutcome(_terminal(1, 1, 1, 0)), CertLib.TIMEOUT_BOTH_FORFEIT);
+        assertEq(CertLib.deriveTerminalOutcome(_terminal(1, 1, 1, 3)), CertLib.TIMEOUT_BOTH_FORFEIT);
+        assertEq(CertLib.deriveTerminalOutcome(_terminal(1, 1, 1, 255)), CertLib.TIMEOUT_BOTH_FORFEIT);
+
+        // Unrevealed sentinel (255) or out-of-range guesses/matchupType MUST fail closed.
+        assertEq(CertLib.deriveTerminalOutcome(_terminal(1, 255, 1, 1)), CertLib.TIMEOUT_BOTH_FORFEIT);
+        assertEq(CertLib.deriveTerminalOutcome(_terminal(1, 1, 255, 1)), CertLib.TIMEOUT_BOTH_FORFEIT);
+        assertEq(CertLib.deriveTerminalOutcome(_terminal(2, 0, 0, 1)), CertLib.TIMEOUT_BOTH_FORFEIT);
+        assertEq(CertLib.deriveTerminalOutcome(_terminal(255, 255, 255, 1)), CertLib.TIMEOUT_BOTH_FORFEIT);
+    }
+
     function test_deriveClaimOutcome_timeout_semantics() public pure {
         // step 1: only first committer committed → committer wins.
         CertLib.Checkpoint memory cp = _terminal(1, 255, 255, 1);

@@ -28,13 +28,24 @@ pub struct Advance {
     pub created_at: i64,
     /// PDA bump.
     pub bump: u8,
+    /// Rent-exempt floor pinned at `open_advance` (`F-P0-05` / `S03-P0-03`).
+    /// Protects the backer's deposited rent against SIMD-0194 rent drops:
+    /// `effective_rent_floor` uses `max(rent_lamports, live_rent)`. Legacy
+    /// pre-upgrade accounts hold `0` here (from `_reserved`) and fall back to
+    /// `live_rent`.
+    pub rent_lamports: u64,
     /// Reserved for future fields without reallocation.
-    pub _reserved: [u8; 16],
+    pub _reserved: [u8; 8],
 }
 
 impl Advance {
-    // 8 + 32 + 32 + 8 + 8 + 8 + 1 + 16 = 113
-    pub const SPACE: usize = 8 + 32 + 32 + 8 + 8 + 8 + 1 + 16;
+    // 8 + 32 + 32 + 8 + 8 + 8 + 1 + 8 + 8 = 113
+    pub const SPACE: usize = 8 + 32 + 32 + 8 + 8 + 8 + 1 + 8 + 8;
+
+    /// Effective rent floor: `max(pinned_rent, live_rent)` (`F-P0-05` / `S03-P0-03`).
+    pub fn effective_rent_floor(&self, live_rent_lamports: u64) -> u64 {
+        extension_credit_core::effective_rent_floor(self.rent_lamports, live_rent_lamports)
+    }
 
     /// Project on-chain account state into the pure `extension-credit-core` state.
     pub fn to_core_state(&self) -> CoreAdvanceState {
@@ -59,5 +70,39 @@ mod tests {
     #[test]
     fn advance_space_is_113() {
         assert_eq!(Advance::SPACE, 113);
+    }
+
+    #[test]
+    fn f_p0_05_legacy_113_byte_advance_deserializes_with_zero_pinned_rent_and_falls_back_to_live_rent(
+    ) {
+        let backer = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let legacy = Advance {
+            backer,
+            recipient,
+            advance_lamports: 2_000_000,
+            recouped_lamports: 500_000,
+            created_at: 1_765_000_000,
+            bump: 254,
+            rent_lamports: 0,
+            _reserved: [0u8; 8],
+        };
+        let mut raw = [0u8; Advance::SPACE];
+        legacy.try_serialize(&mut &mut raw[..]).unwrap();
+        // Legacy layout had 16 zero bytes at offsets 97..113.
+        assert_eq!(&raw[97..113], &[0u8; 16]);
+
+        let decoded = Advance::try_deserialize(&mut &raw[..]).unwrap();
+        assert_eq!(decoded.rent_lamports, 0);
+        assert_eq!(decoded.effective_rent_floor(1_678_080), 1_678_080);
+        assert_eq!(decoded.effective_rent_floor(621_000), 621_000);
+
+        // Pinned rent survives SIMD-0194 rent drops while still respecting rent increases.
+        let pinned = Advance {
+            rent_lamports: 1_678_080,
+            ..legacy
+        };
+        assert_eq!(pinned.effective_rent_floor(621_000), 1_678_080);
+        assert_eq!(pinned.effective_rent_floor(2_500_000), 2_500_000);
     }
 }

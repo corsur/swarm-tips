@@ -3,10 +3,14 @@ use anchor_lang::prelude::*;
 use crate::errors::ShillbotError;
 use crate::events::TaskFinalized;
 use crate::state::{AgentState, GlobalState, Task, TaskState};
-use crate::transfers::transfer_lamports;
+use crate::transfers::{close_pda_with_fallback, is_intrinsically_uncreditable, transfer_lamports};
+
+/// Upper bound on `remaining_accounts` inspected during settlement (Anchor Rule 2).
+pub(crate) const MAX_SETTLE_REMAINING_ACCOUNTS: usize = 8;
 
 /// Permissionless crank: anyone can call after the challenge deadline passes.
-/// Releases payment to agent, fee to treasury, remainder to client.
+/// Releases payment to agent, fee to treasury, remainder + rent to client (or
+/// treasury fallback when an untrusted recipient is executable / uncreditable).
 ///
 /// Uses the payment and fee amounts stored on the task at verification time,
 /// rather than recomputing from current GlobalState parameters. This prevents
@@ -14,6 +18,7 @@ use crate::transfers::transfer_lamports;
 /// change between verify and finalize, the stored values are still valid.
 pub fn finalize_task(ctx: Context<FinalizeTask>) -> Result<()> {
     let clock = Clock::get()?;
+    let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
     let task = &ctx.accounts.task;
     // Checks + settlement split plan via `shillbot-core`.
     let plan = shillbot_core::plan_finalize(
@@ -26,13 +31,18 @@ pub fn finalize_task(ctx: Context<FinalizeTask>) -> Result<()> {
     let payment_amount = plan.to_agent;
     let fee_amount = plan.to_treasury;
     let remainder = plan.to_client;
-    let payout_target = validate_payout_recipient(
-        &ctx.accounts.agent,
+    let agent_ai = ctx.accounts.agent.to_account_info();
+    let payout_target = validate_payout_recipient_with_rent_floor(
+        &agent_ai,
         task,
         ctx.remaining_accounts,
         payment_amount,
+        zero_byte_rent_floor,
     )?;
     // Effects
+    let task_id = task.task_id;
+    let task_agent = task.agent;
+    let composite_score = task.composite_score;
     let task = &mut ctx.accounts.task;
     task.state = TaskState::from_core(plan.next_task.status)?;
     // Update reputation counters only when payment_amount > 0 — preserves
@@ -41,28 +51,30 @@ pub fn finalize_task(ctx: Context<FinalizeTask>) -> Result<()> {
         update_agent_stats(
             ctx.remaining_accounts,
             ctx.program_id,
-            &task.agent,
+            &task_agent,
             payment_amount,
-            task.composite_score,
+            composite_score,
         )?;
     }
-    // Interactions: distribute payment, fee, and remainder.
+    // Interactions: distribute payment and fee, then close task PDA (remainder + rent).
+    let treasury_ai = ctx.accounts.treasury.to_account_info();
     let agent_dest = match payout_target {
-        ResolvedPayoutTarget::Agent => ctx.accounts.agent.to_account_info(),
-        ResolvedPayoutTarget::TreasuryFallback => ctx.accounts.treasury.to_account_info(),
+        ResolvedPayoutTarget::Agent => agent_ai,
+        ResolvedPayoutTarget::TreasuryFallback => treasury_ai.clone(),
     };
-    distribute_finalized_payment(
-        &task.to_account_info(),
+    distribute_and_close_finalized_task(
+        &ctx.accounts.task.to_account_info(),
         &agent_dest,
-        &ctx.accounts.treasury.to_account_info(),
+        &treasury_ai,
         &ctx.accounts.client.to_account_info(),
         payment_amount,
         fee_amount,
         remainder,
+        zero_byte_rent_floor,
     )?;
     emit!(TaskFinalized {
-        task_id: task.task_id,
-        agent: task.agent,
+        task_id,
+        agent: task_agent,
         payment_amount,
         fee_amount,
     });
@@ -70,7 +82,7 @@ pub fn finalize_task(ctx: Context<FinalizeTask>) -> Result<()> {
 }
 
 /// Resolved destination for the agent's payout leg across `finalize_task`,
-/// `resolve_challenge`, and `resolve_challenge_default` (`F1-1`).
+/// `resolve_challenge`, and `resolve_challenge_default` (`F1-1` / `F-P0-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolvedPayoutTarget {
     /// Credit `ctx.accounts.agent` directly (valid `payout_to`, or `task.agent`
@@ -78,10 +90,11 @@ pub(crate) enum ResolvedPayoutTarget {
     /// Solana direct lamport credit succeeds for any writable non-executable account).
     Agent,
     /// Redirect the agent's lamports to `ctx.accounts.treasury` when `task.agent`
-    /// itself cannot be credited by the Solana runtime (executable account,
-    /// forbidden system/program/sysvar pubkey, or 0-lamport System account receiving
-    /// below rent exemption), ensuring a malicious agent can never freeze client
-    /// escrow refunds, task rent, treasury fees, or challenger bonds.
+    /// itself cannot be credited by the Solana runtime (executable account demoted
+    /// by Agave `demote_program_write_locks`, forbidden system/program/sysvar
+    /// pubkey, or 0-lamport System account receiving below rent exemption),
+    /// ensuring a malicious agent can never freeze client escrow refunds, task
+    /// rent, treasury fees, or challenger bonds.
     TreasuryFallback,
 }
 
@@ -146,40 +159,22 @@ pub(crate) fn can_fallback_on_closed_payout_vault(
 
 /// Determines whether direct lamport credit (`transfer_lamports`) to `task.agent`
 /// will succeed in the Solana runtime, or must fall back to `treasury` so a
-/// malicious agent can never freeze client escrow, rent, or challenger bonds (`F1-1`).
+/// malicious agent can never freeze client escrow, rent, or challenger bonds
+/// (`F1-1` / `F-P0-03`).
+///
+/// If `agent` IS creditable (non-executable, non-forbidden, rent-safe), requires
+/// `agent.is_writable` so a malicious permissionless cranker cannot pass an
+/// honest EOA read-only to divert its earned payment to `treasury`.
 fn classify_task_agent_creditability(
     agent: &AccountInfo,
     payout_amount: u64,
     zero_byte_rent_floor: u64,
-) -> ResolvedPayoutTarget {
-    if agent.executable
-        || crate::instructions::set_payout_to::is_forbidden_payout_pubkey(&agent.key())
-    {
-        return ResolvedPayoutTarget::TreasuryFallback;
-    }
-    if agent.owner == &anchor_lang::system_program::ID
-        && agent.data_is_empty()
-        && agent.lamports().saturating_add(payout_amount) < zero_byte_rent_floor
-    {
-        return ResolvedPayoutTarget::TreasuryFallback;
-    }
-    ResolvedPayoutTarget::Agent
-}
-
-pub(crate) fn validate_payout_recipient(
-    agent: &AccountInfo,
-    task: &Task,
-    remaining_accounts: &[AccountInfo],
-    payout_amount: u64,
 ) -> Result<ResolvedPayoutTarget> {
-    let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
-    validate_payout_recipient_with_rent_floor(
-        agent,
-        task,
-        remaining_accounts,
-        payout_amount,
-        zero_byte_rent_floor,
-    )
+    if is_intrinsically_uncreditable(agent, payout_amount, zero_byte_rent_floor) {
+        return Ok(ResolvedPayoutTarget::TreasuryFallback);
+    }
+    require!(agent.is_writable, ShillbotError::InvalidPayoutTarget);
+    Ok(ResolvedPayoutTarget::Agent)
 }
 
 pub(crate) fn validate_payout_recipient_with_rent_floor(
@@ -189,6 +184,10 @@ pub(crate) fn validate_payout_recipient_with_rent_floor(
     payout_amount: u64,
     zero_byte_rent_floor: u64,
 ) -> Result<ResolvedPayoutTarget> {
+    require!(
+        remaining_accounts.len() <= MAX_SETTLE_REMAINING_ACCOUNTS,
+        ShillbotError::InvalidAccountPairs
+    );
     // F1-1: When the agent receives 0 lamports, skip recipient validation
     // completely so a malicious agent can never freeze client refunds, task
     // rent, treasury fees, or challenger bonds.
@@ -197,14 +196,15 @@ pub(crate) fn validate_payout_recipient_with_rent_floor(
     }
     if task.payout_to == Pubkey::default() {
         require!(agent.key() == task.agent, ShillbotError::NotTaskAgent);
-        return Ok(classify_task_agent_creditability(
-            agent,
-            payout_amount,
-            zero_byte_rent_floor,
-        ));
+        return classify_task_agent_creditability(agent, payout_amount, zero_byte_rent_floor);
     }
     if agent.key() == task.payout_to {
         validate_payout_destination_account(agent, &task.agent)?;
+        require!(
+            agent.is_writable
+                && !is_intrinsically_uncreditable(agent, payout_amount, zero_byte_rent_floor),
+            ShillbotError::InvalidPayoutTarget
+        );
         return Ok(ResolvedPayoutTarget::Agent);
     }
     if agent.key() == task.agent {
@@ -222,11 +222,7 @@ pub(crate) fn validate_payout_recipient_with_rent_floor(
                     || !is_valid_payout_destination_info(acc, &task.agent))
         });
         require!(payout_vault_closed_or_invalid, ShillbotError::NotTaskAgent);
-        return Ok(classify_task_agent_creditability(
-            agent,
-            payout_amount,
-            zero_byte_rent_floor,
-        ));
+        return classify_task_agent_creditability(agent, payout_amount, zero_byte_rent_floor);
     }
     Err(error!(ShillbotError::NotTaskAgent))
 }
@@ -245,12 +241,16 @@ pub(crate) fn update_agent_stats(
     payment_amount: u64,
     composite_score: u64,
 ) -> Result<()> {
+    require!(
+        remaining_accounts.len() <= MAX_SETTLE_REMAINING_ACCOUNTS,
+        ShillbotError::InvalidAccountPairs
+    );
     if remaining_accounts.is_empty() {
         msg!("update_agent_stats: skipped — no remaining_accounts passed (caller did not include AgentState)");
         return Ok(());
     }
     for agent_state_info in remaining_accounts {
-        if agent_state_info.owner != program_id {
+        if agent_state_info.owner != program_id || !agent_state_info.is_writable {
             continue;
         }
         let mut data = agent_state_info.try_borrow_mut_data()?;
@@ -282,16 +282,19 @@ pub(crate) fn update_agent_stats(
     Ok(())
 }
 
-/// Transfer payment to agent, fee to treasury, remainder to client.
-/// Asserts that total distributed does not exceed the task account's lamport balance.
-fn distribute_finalized_payment(
+/// Transfer payment to agent (or treasury fallback) and fee to treasury, then
+/// close the task PDA (transferring remainder + rent to client, or treasury
+/// fallback when client is executable/uncreditable).
+#[allow(clippy::too_many_arguments)]
+fn distribute_and_close_finalized_task(
     task_info: &AccountInfo,
-    agent_info: &AccountInfo,
+    agent_dest: &AccountInfo,
     treasury_info: &AccountInfo,
     client_info: &AccountInfo,
     payment: u64,
     fee: u64,
     remainder: u64,
+    zero_byte_rent_floor: u64,
 ) -> Result<()> {
     // Precondition: total distributed <= task account lamports
     let total_distributed = payment
@@ -305,22 +308,20 @@ fn distribute_finalized_payment(
     );
 
     if payment > 0 {
-        transfer_lamports(task_info, agent_info, payment)?;
+        transfer_lamports(task_info, agent_dest, payment)?;
     }
     if fee > 0 {
         transfer_lamports(task_info, treasury_info, fee)?;
     }
-    if remainder > 0 {
-        transfer_lamports(task_info, client_info, remainder)?;
-    }
-    Ok(())
+    // Remainder + task rent are swept atomically on PDA close (fallback to treasury
+    // if `client` is executable or otherwise uncreditable — F-P0-03 / S01-P0-01).
+    close_pda_with_fallback(task_info, client_info, treasury_info, zero_byte_rent_floor)
 }
 
 #[derive(Accounts)]
 pub struct FinalizeTask<'info> {
     #[account(
         mut,
-        close = client,
         seeds = [
             b"task",
             task.task_id.to_le_bytes().as_ref(),
@@ -334,28 +335,52 @@ pub struct FinalizeTask<'info> {
         bump = global_state.bump,
     )]
     pub global_state: Account<'info, GlobalState>,
-    /// CHECK: Payment recipient (C2 — extension-credit routing). Equals
-    /// `task.agent` when `task.payout_to` is unset (zero) or when the routed
-    /// `task.payout_to` vault is closed (proven via `remaining_accounts`);
-    /// otherwise it must be `task.payout_to`. Reputation still accrues to
-    /// `task.agent` (see `update_agent_stats`).
-    #[account(
-        mut,
-        constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+    /// CHECK: Payment recipient (C2 — extension-credit routing). Emits
+    /// `writable: true` in the IDL so standard Anchor clients request a write
+    /// lock for normal EOAs, while omitting `ConstraintMut` in the compiled
+    /// sBPF runtime so Agave `demote_program_write_locks` on executable accounts
+    /// cannot abort `try_accounts()` (`F-P0-03` / `S01-P0-01`); writability is
+    /// enforced inside the handler whenever creditable and paid > 0.
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
     )]
-    pub agent: AccountInfo<'info>,
-    /// CHECK: Validated as task.client.
-    #[account(
-        mut,
-        constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = agent.key() == task.agent || (task.payout_to != Pubkey::default() && agent.key() == task.payout_to) @ ShillbotError::NotTaskAgent,
+        )
     )]
-    pub client: AccountInfo<'info>,
-    /// CHECK: Treasury account for protocol fees. Validated against GlobalState.treasury.
+    pub agent: UncheckedAccount<'info>,
+    /// CHECK: Validated as `task.client`. Emits `writable: true` in the IDL
+    /// while omitting `ConstraintMut` in the compiled sBPF runtime so an
+    /// executable client demoted by Agave cannot freeze agent payment or task
+    /// rent (`F-P0-03`); writability is enforced inside the handler whenever
+    /// creditable, else routed to `treasury`.
+    #[cfg_attr(
+        feature = "idl-build",
+        account(
+            mut,
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(
+            constraint = client.key() == task.client @ ShillbotError::NotTaskClient,
+        )
+    )]
+    pub client: UncheckedAccount<'info>,
+    /// CHECK: Treasury account for protocol fees and executable-recipient fallback.
+    /// Validated against `GlobalState.treasury`.
     #[account(
         mut,
         constraint = treasury.key() == global_state.treasury @ ShillbotError::NotAuthority,
     )]
-    pub treasury: AccountInfo<'info>,
+    pub treasury: UncheckedAccount<'info>,
 }
 
 #[cfg(test)]
@@ -453,10 +478,22 @@ mod tests {
         )
         .is_err());
 
-        // Paying the explicit 0-lamport System EOA directly succeeds.
+        // Paying the explicit 0-lamport System EOA directly succeeds when passed writable.
+        let mut zero_dest_writable_lamports = 0u64;
+        let mut zero_dest_writable_data = vec![];
+        let zero_dest_writable_info = AccountInfo::new(
+            &payout_to_key,
+            false,
+            true,
+            &mut zero_dest_writable_lamports,
+            &mut zero_dest_writable_data,
+            &sys_owner,
+            false,
+            0,
+        );
         assert_eq!(
             validate_payout_recipient_with_rent_floor(
-                &zero_dest_info,
+                &zero_dest_writable_info,
                 &explicit_task,
                 &[],
                 explicit_task.payment_amount,
@@ -465,6 +502,15 @@ mod tests {
             .unwrap(),
             ResolvedPayoutTarget::Agent
         );
+        // Passing a valid non-executable payout_to read-only MUST fail (no silent redirect).
+        assert!(validate_payout_recipient_with_rent_floor(
+            &zero_dest_info,
+            &explicit_task,
+            &[],
+            explicit_task.payment_amount,
+            zero_byte_rent,
+        )
+        .is_err());
 
         // Explicit System EOA route with sub-rent payment (0 < payment < rent_floor): fallback allowed to avoid bricking.
         let dust_task = sample_task_with_route(

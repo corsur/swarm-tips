@@ -6,14 +6,24 @@ use crate::state::{
 };
 use anchor_lang::prelude::*;
 
-/// Transfer lamports directly between two program-owned or system accounts.
+/// Transfer lamports directly out of a program-owned PDA.
 ///
-/// Used by reveal_guess, resolve_timeout, and claim_reward to move lamports
-/// out of PDAs. Validates that `from` has sufficient balance before mutating.
+/// Used by reveal_guess, resolve_timeout, claim_reward, and xchain to move
+/// lamports out of PDAs. Enforces program ownership, writable non-executable
+/// destination, distinct accounts, and sufficient source balance.
 pub fn transfer_lamports(from: &AccountInfo, to: &AccountInfo, lamports: u64) -> Result<()> {
     if lamports == 0 {
         return Ok(());
     }
+    require!(
+        *from.owner == crate::ID,
+        CoordinationError::InvalidGameState
+    );
+    require_keys_neq!(from.key(), to.key(), CoordinationError::InvalidGameState);
+    require!(
+        to.is_writable && !to.executable,
+        CoordinationError::InvalidGameState
+    );
     // Precondition: source account must have enough lamports
     require!(
         from.lamports() >= lamports,
@@ -27,6 +37,156 @@ pub fn transfer_lamports(from: &AccountInfo, to: &AccountInfo, lamports: u64) ->
         .lamports()
         .checked_add(lamports)
         .ok_or(CoordinationError::ArithmeticOverflow)?;
+    Ok(())
+}
+
+/// Rejects zero, program IDs, native loaders, builtin programs, and sysvars
+/// (covering every non-executable account whose write lock Agave demotes).
+pub fn is_forbidden_payout_pubkey(pk: &Pubkey) -> bool {
+    use anchor_lang::solana_program::{bpf_loader_upgradeable, sysvar};
+    const ED25519_ID: Pubkey =
+        Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111");
+    const SECP256K1_ID: Pubkey =
+        Pubkey::from_str_const("KeccakSecp256k11111111111111111111111111111");
+    const BPF_LOADER_ID: Pubkey =
+        Pubkey::from_str_const("BPFLoader2111111111111111111111111111111111");
+    const BPF_LOADER_DEPRECATED_ID: Pubkey =
+        Pubkey::from_str_const("BPFLoader1111111111111111111111111111111111");
+    const LOADER_V4_ID: Pubkey =
+        Pubkey::from_str_const("LoaderV411111111111111111111111111111111111");
+    const COMPUTE_BUDGET_ID: Pubkey =
+        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+    const CONFIG_ID: Pubkey = Pubkey::from_str_const("Config1111111111111111111111111111111111111");
+    const STAKE_ID: Pubkey = Pubkey::from_str_const("Stake11111111111111111111111111111111111111");
+    const VOTE_ID: Pubkey = Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
+    const ADDRESS_LOOKUP_TABLE_ID: Pubkey =
+        Pubkey::from_str_const("AddressLookupTab1e1111111111111111111111111");
+    const LAST_RESTART_SLOT_SYSVAR_ID: Pubkey =
+        Pubkey::from_str_const("SysvarLastRestartS1ot1111111111111111111111");
+    const EPOCH_REWARDS_SYSVAR_ID: Pubkey =
+        Pubkey::from_str_const("SysvarEpochRewards1111111111111111111111111");
+
+    *pk == Pubkey::default()
+        || *pk == crate::ID
+        || *pk == anchor_lang::system_program::ID
+        || *pk == sysvar::clock::ID
+        || *pk == sysvar::rent::ID
+        || *pk == sysvar::slot_hashes::ID
+        || *pk == sysvar::instructions::ID
+        || *pk == sysvar::epoch_schedule::ID
+        || *pk == sysvar::stake_history::ID
+        || *pk == sysvar::recent_blockhashes::ID
+        || *pk == sysvar::fees::ID
+        || *pk == sysvar::rewards::ID
+        || *pk == sysvar::slot_history::ID
+        || *pk == LAST_RESTART_SLOT_SYSVAR_ID
+        || *pk == EPOCH_REWARDS_SYSVAR_ID
+        || *pk == ED25519_ID
+        || *pk == SECP256K1_ID
+        || *pk == BPF_LOADER_ID
+        || *pk == BPF_LOADER_DEPRECATED_ID
+        || *pk == LOADER_V4_ID
+        || *pk == COMPUTE_BUDGET_ID
+        || *pk == CONFIG_ID
+        || *pk == STAKE_ID
+        || *pk == VOTE_ID
+        || *pk == ADDRESS_LOOKUP_TABLE_ID
+        || *pk == bpf_loader_upgradeable::ID
+}
+
+/// Returns `true` iff `dest` cannot be credited `amount` lamports by the Solana
+/// runtime under any write-lock configuration (`F-P0-03` / `PROTO-P0-01`).
+pub fn is_intrinsically_uncreditable(
+    dest: &AccountInfo,
+    amount: u64,
+    zero_byte_rent_floor: u64,
+) -> bool {
+    if dest.executable || is_forbidden_payout_pubkey(&dest.key()) {
+        return true;
+    }
+    dest.owner == &anchor_lang::system_program::ID
+        && dest.data_is_empty()
+        && dest.lamports().saturating_add(amount) < zero_byte_rent_floor
+}
+
+/// Destination selector for executable-safe payouts (`F-P0-03` / `PROTO-P0-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreditDestination {
+    Primary,
+    TreasuryFallback,
+}
+
+/// Resolves whether `amount` lamports credit `primary` directly or redirect to
+/// `treasury` when `primary` is executable/forbidden/sub-rent uncreditable.
+/// Requires `primary.is_writable` whenever `primary` IS creditable so a
+/// malicious permissionless caller cannot divert an honest player's payout.
+pub fn resolve_credit_destination(
+    primary: &AccountInfo,
+    treasury: &AccountInfo,
+    amount: u64,
+    zero_byte_rent_floor: u64,
+) -> Result<CreditDestination> {
+    if is_intrinsically_uncreditable(primary, amount, zero_byte_rent_floor) {
+        require!(
+            treasury.is_writable && !treasury.executable,
+            CoordinationError::InvalidTreasury
+        );
+        return Ok(CreditDestination::TreasuryFallback);
+    }
+    require!(primary.is_writable, CoordinationError::InvalidGameState);
+    Ok(CreditDestination::Primary)
+}
+
+/// Transfer `lamports` to `primary_to` if creditable, or redirect to `treasury`
+/// when `primary_to` is executable or otherwise intrinsically uncreditable.
+/// Skips `primary_to` completely when `lamports == 0`.
+pub fn transfer_lamports_or_fallback(
+    from: &AccountInfo,
+    primary_to: &AccountInfo,
+    treasury: &AccountInfo,
+    lamports: u64,
+    zero_byte_rent_floor: u64,
+) -> Result<()> {
+    if lamports == 0 {
+        return Ok(());
+    }
+    match resolve_credit_destination(primary_to, treasury, lamports, zero_byte_rent_floor)? {
+        CreditDestination::Primary => transfer_lamports(from, primary_to, lamports),
+        CreditDestination::TreasuryFallback => transfer_lamports(from, treasury, lamports),
+    }
+}
+
+/// Safely closes a program-owned PDA, transferring 100% of its lamports to `dest`,
+/// zeroing data in a scoped borrow (Q1 rule), reassigning to System, and resizing to 0.
+pub fn close_pda(from: &AccountInfo, dest: &AccountInfo) -> Result<()> {
+    require!(
+        *from.owner == crate::ID,
+        CoordinationError::InvalidGameState
+    );
+    require_keys_neq!(from.key(), dest.key(), CoordinationError::InvalidGameState);
+    require!(
+        dest.is_writable && !dest.executable,
+        CoordinationError::InvalidGameState
+    );
+
+    let lamports = from.lamports();
+    let new_dest = dest
+        .lamports()
+        .checked_add(lamports)
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
+    {
+        from.try_borrow_mut_data()?.fill(0);
+    }
+    **from.try_borrow_mut_lamports()? = 0;
+    **dest.try_borrow_mut_lamports()? = new_dest;
+
+    from.assign(&anchor_lang::system_program::ID);
+    from.resize(0)?;
+
+    require!(
+        from.lamports() == 0 && from.owner == &anchor_lang::system_program::ID,
+        CoordinationError::InvalidGameState
+    );
     Ok(())
 }
 
@@ -195,7 +355,9 @@ pub fn apply_finalize_effects(
 
 /// Lamport interactions for a finalized reveal. Caller passes the
 /// `AccountInfo`s rather than typed accounts because the two reveal
-/// variants have different `Accounts` structs.
+/// variants have different `Accounts` structs. Executable/uncreditable
+/// player accounts fall back to `treasury` so a losing or winning executable
+/// EOA can never freeze `2× stake + rent` (`F-P0-03` / `PROTO-P0-01`).
 pub fn distribute_finalize_lamports(
     game_info: &AccountInfo,
     p1_wallet: &AccountInfo,
@@ -203,9 +365,22 @@ pub fn distribute_finalize_lamports(
     treasury_info: &AccountInfo,
     tournament_info: &AccountInfo,
     outcome: &FinalizeOutcome,
+    zero_byte_rent_floor: u64,
 ) -> Result<()> {
-    transfer_lamports(game_info, p1_wallet, outcome.p1_return)?;
-    transfer_lamports(game_info, p2_wallet, outcome.p2_return)?;
+    transfer_lamports_or_fallback(
+        game_info,
+        p1_wallet,
+        treasury_info,
+        outcome.p1_return,
+        zero_byte_rent_floor,
+    )?;
+    transfer_lamports_or_fallback(
+        game_info,
+        p2_wallet,
+        treasury_info,
+        outcome.p2_return,
+        zero_byte_rent_floor,
+    )?;
     if outcome.tournament_gain > 0 {
         transfer_lamports(game_info, treasury_info, outcome.treasury_share)?;
         transfer_lamports(game_info, tournament_info, outcome.tournament_share)?;
@@ -404,5 +579,688 @@ mod tests {
         assert_eq!(het_outcome.p1_return, 100_000_000);
         assert_eq!(het_outcome.p2_return, 0);
         assert!(het_outcome.p1_won && !het_outcome.p2_won);
+    }
+
+    #[test]
+    fn f_p0_03_distribute_finalize_lamports_handles_executable_players_and_blocks_ro_grief() {
+        use anchor_lang::solana_program::bpf_loader_upgradeable;
+
+        const ZERO_BYTE_RENT: u64 = 890_880;
+        let game_key = Pubkey::new_unique();
+        let p1_key = Pubkey::new_unique();
+        let p2_key = Pubkey::new_unique();
+        let treasury_key = Pubkey::new_unique();
+        let tournament_key = Pubkey::new_unique();
+        let prog_owner = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+        let loader_owner = bpf_loader_upgradeable::ID;
+
+        // 1. Executable P1 wins 2S while executable P2 receives 0 -> P1's 2S redirects to treasury,
+        //    P2 (0 payout) is skipped cleanly, total lamports strictly conserved.
+        let mut game_l = 102_000_000u64;
+        let mut game_d = vec![0u8; 64];
+        let mut p1_l = 1_141_440u64;
+        let mut p1_d = vec![1u8; 36];
+        let mut p2_l = 1_141_440u64;
+        let mut p2_d = vec![1u8; 36];
+        let mut tr_l = 5_000_000u64;
+        let mut tr_d = vec![];
+        let mut tn_l = 10_000_000u64;
+        let mut tn_d = vec![0u8; 64];
+
+        let game_ai = AccountInfo::new(
+            &game_key,
+            false,
+            true,
+            &mut game_l,
+            &mut game_d,
+            &prog_owner,
+            false,
+            0,
+        );
+        let p1_exec_ai = AccountInfo::new(
+            &p1_key,
+            false,
+            false,
+            &mut p1_l,
+            &mut p1_d,
+            &loader_owner,
+            true,
+            0,
+        );
+        let p2_exec_ai = AccountInfo::new(
+            &p2_key,
+            false,
+            false,
+            &mut p2_l,
+            &mut p2_d,
+            &loader_owner,
+            true,
+            0,
+        );
+        let tr_ai = AccountInfo::new(
+            &treasury_key,
+            false,
+            true,
+            &mut tr_l,
+            &mut tr_d,
+            &sys_owner,
+            false,
+            0,
+        );
+        let tn_ai = AccountInfo::new(
+            &tournament_key,
+            false,
+            true,
+            &mut tn_l,
+            &mut tn_d,
+            &prog_owner,
+            false,
+            0,
+        );
+
+        let outcome = FinalizeOutcome {
+            p1_return: 100_000_000,
+            p2_return: 0,
+            tournament_gain: 0,
+            treasury_share: 0,
+            tournament_share: 0,
+            p1_won: true,
+            p2_won: false,
+            tournament_finalized: false,
+        };
+        distribute_finalize_lamports(
+            &game_ai,
+            &p1_exec_ai,
+            &p2_exec_ai,
+            &tr_ai,
+            &tn_ai,
+            &outcome,
+            ZERO_BYTE_RENT,
+        )
+        .unwrap();
+        assert_eq!(game_ai.lamports(), 2_000_000);
+        assert_eq!(p1_exec_ai.lamports(), 1_141_440);
+        assert_eq!(p2_exec_ai.lamports(), 1_141_440);
+        assert_eq!(tr_ai.lamports(), 105_000_000);
+
+        // 2. Anti-grief: normal non-executable winner passed read-only (`is_writable = false`)
+        //    MUST REVERT so a malicious caller cannot divert an honest winner's 2S to treasury.
+        let mut g2_l = 102_000_000u64;
+        let mut g2_d = vec![0u8; 64];
+        let mut ro_p1_l = 2_000_000u64;
+        let mut ro_p1_d = vec![];
+        let g2_ai = AccountInfo::new(
+            &game_key,
+            false,
+            true,
+            &mut g2_l,
+            &mut g2_d,
+            &prog_owner,
+            false,
+            0,
+        );
+        let ro_p1_ai = AccountInfo::new(
+            &p1_key,
+            false,
+            false,
+            &mut ro_p1_l,
+            &mut ro_p1_d,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert!(distribute_finalize_lamports(
+            &g2_ai,
+            &ro_p1_ai,
+            &p2_exec_ai,
+            &tr_ai,
+            &tn_ai,
+            &outcome,
+            ZERO_BYTE_RENT,
+        )
+        .is_err());
+
+        // 3. close_pda zeroes data, transfers all lamports, reassigns System, and resizes to 0.
+        close_pda(&game_ai, &tr_ai).unwrap();
+        assert_eq!(game_ai.lamports(), 0);
+        assert_eq!(*game_ai.owner, sys_owner);
+        assert!(game_ai.data_is_empty());
+        assert_eq!(tr_ai.lamports(), 107_000_000);
+    }
+
+    #[test]
+    fn f_p0_03_same_chain_settlement_contexts_accept_executable_readonly_players() {
+        use crate::instructions::{
+            ResolveTimeout, ResolveTimeoutBumps, RevealGuess, RevealGuessBumps, RevealGuessSession,
+            RevealGuessSessionBumps,
+        };
+        use crate::state::{GlobalConfig, SessionAuthority};
+        use anchor_lang::solana_program::bpf_loader_upgradeable;
+        use std::collections::BTreeSet;
+
+        let game_id = 7u64;
+        let tournament_id = 3u64;
+        let authority_key = Pubkey::new_unique();
+        let treasury_key = Pubkey::new_unique();
+        let p1_key = Pubkey::new_unique();
+        let p2_key = Pubkey::new_unique();
+        let session_signer_key = Pubkey::new_unique();
+        let caller_key = Pubkey::new_unique();
+
+        let (game_pda, game_bump) =
+            Pubkey::find_program_address(&[b"game", game_id.to_le_bytes().as_ref()], &crate::ID);
+        let (tournament_pda, tournament_bump) = Pubkey::find_program_address(
+            &[b"tournament", tournament_id.to_le_bytes().as_ref()],
+            &crate::ID,
+        );
+        let (p1_prof_pda, p1_prof_bump) = Pubkey::find_program_address(
+            &[
+                b"player",
+                tournament_id.to_le_bytes().as_ref(),
+                p1_key.as_ref(),
+            ],
+            &crate::ID,
+        );
+        let (p2_prof_pda, p2_prof_bump) = Pubkey::find_program_address(
+            &[
+                b"player",
+                tournament_id.to_le_bytes().as_ref(),
+                p2_key.as_ref(),
+            ],
+            &crate::ID,
+        );
+        let (global_pda, global_bump) =
+            Pubkey::find_program_address(&[b"global_config"], &crate::ID);
+        let (session_pda, session_bump) = Pubkey::find_program_address(
+            &[
+                b"game_session",
+                p1_key.as_ref(),
+                session_signer_key.as_ref(),
+            ],
+            &crate::ID,
+        );
+
+        let game = Game {
+            game_id,
+            tournament_id,
+            player_one: p1_key,
+            player_two: p2_key,
+            state: GameState::Revealing,
+            stake_lamports: 50_000_000,
+            p1_commit: [1u8; 32],
+            p2_commit: [2u8; 32],
+            p1_guess: GUESS_UNREVEALED,
+            p2_guess: GUESS_UNREVEALED,
+            first_committer: 1,
+            p1_commit_slot: 10,
+            p2_commit_slot: 11,
+            commit_timeout_slots: COMMIT_TIMEOUT_SLOTS,
+            created_at: 1_000,
+            resolved_at: 0,
+            activated_at_slot: 9,
+            matchup_commitment: [0u8; 32],
+            matchup_type: MATCHUP_TYPE_UNSET,
+            bump: game_bump,
+        };
+        let mut game_data = vec![0u8; Game::SPACE];
+        game.try_serialize(&mut &mut game_data[..]).unwrap();
+
+        let p1_prof = PlayerProfile {
+            wallet: p1_key,
+            tournament_id,
+            wins: 0,
+            total_games: 0,
+            score: 0,
+            claimed: false,
+            bump: p1_prof_bump,
+        };
+        let mut p1_prof_data = vec![0u8; PlayerProfile::SPACE];
+        p1_prof.try_serialize(&mut &mut p1_prof_data[..]).unwrap();
+
+        let p2_prof = PlayerProfile {
+            wallet: p2_key,
+            tournament_id,
+            wins: 0,
+            total_games: 0,
+            score: 0,
+            claimed: false,
+            bump: p2_prof_bump,
+        };
+        let mut p2_prof_data = vec![0u8; PlayerProfile::SPACE];
+        p2_prof.try_serialize(&mut &mut p2_prof_data[..]).unwrap();
+
+        let tournament = Tournament {
+            tournament_id,
+            authority: authority_key,
+            start_time: 0,
+            end_time: 10_000,
+            prize_lamports: 0,
+            game_count: 0,
+            finalized: false,
+            prize_snapshot: 0,
+            merkle_root: [0u8; 32],
+            bump: tournament_bump,
+        };
+        let mut tournament_data = vec![0u8; Tournament::SPACE];
+        tournament
+            .try_serialize(&mut &mut tournament_data[..])
+            .unwrap();
+
+        let global = GlobalConfig {
+            authority: authority_key,
+            matchmaker: authority_key,
+            treasury: treasury_key,
+            treasury_split_bps: 5_000,
+            bump: global_bump,
+            stake_lamports: 50_000_000,
+        };
+        let mut global_data = vec![0u8; GlobalConfig::SPACE];
+        global.try_serialize(&mut &mut global_data[..]).unwrap();
+
+        let session = SessionAuthority {
+            player: p1_key,
+            session_key: session_signer_key,
+            expires_at: 999_999,
+            bump: session_bump,
+        };
+        let mut session_data = vec![0u8; SessionAuthority::SPACE];
+        session.try_serialize(&mut &mut session_data[..]).unwrap();
+
+        let prog_owner = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+        let loader_owner = bpf_loader_upgradeable::ID;
+
+        // 1. RevealGuess: p1 & p2 wallets executable + read-only
+        {
+            let mut g_l = 102_000_000u64;
+            let mut g_d = game_data.clone();
+            let mut pl_l = 1_000_000u64;
+            let mut pl_d = vec![];
+            let mut p1p_l = 2_000_000u64;
+            let mut p1p_d = p1_prof_data.clone();
+            let mut p2p_l = 2_000_000u64;
+            let mut p2p_d = p2_prof_data.clone();
+            let mut tn_l = 2_000_000u64;
+            let mut tn_d = tournament_data.clone();
+            let mut gl_l = 2_000_000u64;
+            let mut gl_d = global_data.clone();
+            let mut tr_l = 5_000_000u64;
+            let mut tr_d = vec![];
+            let mut p1w_l = 1_141_440u64;
+            let mut p1w_d = vec![1u8; 36];
+            let mut p2w_l = 1_141_440u64;
+            let mut p2w_d = vec![1u8; 36];
+            let infos = vec![
+                AccountInfo::new(
+                    &game_pda,
+                    false,
+                    true,
+                    &mut g_l,
+                    &mut g_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p1_key, true, false, &mut pl_l, &mut pl_d, &sys_owner, false, 0,
+                ),
+                AccountInfo::new(
+                    &p1_prof_pda,
+                    false,
+                    true,
+                    &mut p1p_l,
+                    &mut p1p_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p2_prof_pda,
+                    false,
+                    true,
+                    &mut p2p_l,
+                    &mut p2p_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &tournament_pda,
+                    false,
+                    true,
+                    &mut tn_l,
+                    &mut tn_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &global_pda,
+                    false,
+                    false,
+                    &mut gl_l,
+                    &mut gl_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &treasury_key,
+                    false,
+                    true,
+                    &mut tr_l,
+                    &mut tr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p1_key,
+                    false,
+                    false,
+                    &mut p1w_l,
+                    &mut p1w_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p2_key,
+                    false,
+                    false,
+                    &mut p2w_l,
+                    &mut p2w_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = RevealGuessBumps::default();
+            let mut reallocs = BTreeSet::new();
+            assert!(RevealGuess::try_accounts(
+                &crate::ID,
+                &mut slice,
+                &[],
+                &mut bumps,
+                &mut reallocs
+            )
+            .is_ok());
+        }
+
+        // 2. RevealGuessSession: p1 & p2 wallets executable + read-only
+        {
+            let mut g_l = 102_000_000u64;
+            let mut g_d = game_data.clone();
+            let mut pl_l = 1_141_440u64;
+            let mut pl_d = vec![1u8; 36];
+            let mut sa_l = 2_000_000u64;
+            let mut sa_d = session_data;
+            let mut ss_l = 1_000_000u64;
+            let mut ss_d = vec![];
+            let mut p1p_l = 2_000_000u64;
+            let mut p1p_d = p1_prof_data.clone();
+            let mut p2p_l = 2_000_000u64;
+            let mut p2p_d = p2_prof_data.clone();
+            let mut tn_l = 2_000_000u64;
+            let mut tn_d = tournament_data.clone();
+            let mut gl_l = 2_000_000u64;
+            let mut gl_d = global_data.clone();
+            let mut tr_l = 5_000_000u64;
+            let mut tr_d = vec![];
+            let mut p1w_l = 1_141_440u64;
+            let mut p1w_d = vec![1u8; 36];
+            let mut p2w_l = 1_141_440u64;
+            let mut p2w_d = vec![1u8; 36];
+            let infos = vec![
+                AccountInfo::new(
+                    &game_pda,
+                    false,
+                    true,
+                    &mut g_l,
+                    &mut g_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p1_key,
+                    false,
+                    false,
+                    &mut pl_l,
+                    &mut pl_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+                AccountInfo::new(
+                    &session_pda,
+                    false,
+                    false,
+                    &mut sa_l,
+                    &mut sa_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &session_signer_key,
+                    true,
+                    false,
+                    &mut ss_l,
+                    &mut ss_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p1_prof_pda,
+                    false,
+                    true,
+                    &mut p1p_l,
+                    &mut p1p_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p2_prof_pda,
+                    false,
+                    true,
+                    &mut p2p_l,
+                    &mut p2p_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &tournament_pda,
+                    false,
+                    true,
+                    &mut tn_l,
+                    &mut tn_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &global_pda,
+                    false,
+                    false,
+                    &mut gl_l,
+                    &mut gl_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &treasury_key,
+                    false,
+                    true,
+                    &mut tr_l,
+                    &mut tr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p1_key,
+                    false,
+                    false,
+                    &mut p1w_l,
+                    &mut p1w_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p2_key,
+                    false,
+                    false,
+                    &mut p2w_l,
+                    &mut p2w_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = RevealGuessSessionBumps::default();
+            let mut reallocs = BTreeSet::new();
+            assert!(RevealGuessSession::try_accounts(
+                &crate::ID,
+                &mut slice,
+                &[],
+                &mut bumps,
+                &mut reallocs
+            )
+            .is_ok());
+        }
+
+        // 3. ResolveTimeout: p1 & p2 wallets executable + read-only
+        {
+            let mut g_l = 102_000_000u64;
+            let mut g_d = game_data;
+            let mut p1p_l = 2_000_000u64;
+            let mut p1p_d = p1_prof_data;
+            let mut p2p_l = 2_000_000u64;
+            let mut p2p_d = p2_prof_data;
+            let mut tn_l = 2_000_000u64;
+            let mut tn_d = tournament_data;
+            let mut gl_l = 2_000_000u64;
+            let mut gl_d = global_data;
+            let mut tr_l = 5_000_000u64;
+            let mut tr_d = vec![];
+            let mut p1w_l = 1_141_440u64;
+            let mut p1w_d = vec![1u8; 36];
+            let mut p2w_l = 1_141_440u64;
+            let mut p2w_d = vec![1u8; 36];
+            let mut c_l = 1_000_000u64;
+            let mut c_d = vec![];
+            let infos = vec![
+                AccountInfo::new(
+                    &game_pda,
+                    false,
+                    true,
+                    &mut g_l,
+                    &mut g_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p1_prof_pda,
+                    false,
+                    true,
+                    &mut p1p_l,
+                    &mut p1p_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p2_prof_pda,
+                    false,
+                    true,
+                    &mut p2p_l,
+                    &mut p2p_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &tournament_pda,
+                    false,
+                    true,
+                    &mut tn_l,
+                    &mut tn_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &global_pda,
+                    false,
+                    false,
+                    &mut gl_l,
+                    &mut gl_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &treasury_key,
+                    false,
+                    true,
+                    &mut tr_l,
+                    &mut tr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p1_key,
+                    false,
+                    false,
+                    &mut p1w_l,
+                    &mut p1w_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+                AccountInfo::new(
+                    &p2_key,
+                    false,
+                    false,
+                    &mut p2w_l,
+                    &mut p2w_d,
+                    &loader_owner,
+                    true,
+                    0,
+                ),
+                AccountInfo::new(
+                    &caller_key,
+                    true,
+                    false,
+                    &mut c_l,
+                    &mut c_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = ResolveTimeoutBumps::default();
+            let mut reallocs = BTreeSet::new();
+            assert!(ResolveTimeout::try_accounts(
+                &crate::ID,
+                &mut slice,
+                &[],
+                &mut bumps,
+                &mut reallocs
+            )
+            .is_ok());
+        }
     }
 }
