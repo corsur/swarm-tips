@@ -33,7 +33,17 @@ function loadKeypair(name: string): Keypair {
   anchor.setProvider(provider);
   const idl = ((): any => {
     for (const p of [
-      join(__dirname, "..", "..", "sdk", "client", "src", "contracts", "idl", "shillbot.json"),
+      join(
+        __dirname,
+        "..",
+        "..",
+        "sdk",
+        "client",
+        "src",
+        "contracts",
+        "idl",
+        "shillbot.json"
+      ),
       join(__dirname, "..", "..", "target", "idl", "shillbot.json"),
     ]) {
       try {

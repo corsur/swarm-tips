@@ -114,7 +114,17 @@ async function mcpReachable(): Promise<boolean> {
   // NOT in a fresh checkout — the committed SDK IDL is what makes CI work.
   const idl = ((): any => {
     for (const p of [
-      join(__dirname, "..", "..", "sdk", "client", "src", "contracts", "idl", "shillbot.json"),
+      join(
+        __dirname,
+        "..",
+        "..",
+        "sdk",
+        "client",
+        "src",
+        "contracts",
+        "idl",
+        "shillbot.json"
+      ),
       join(__dirname, "..", "..", "target", "idl", "shillbot.json"),
     ]) {
       try {
