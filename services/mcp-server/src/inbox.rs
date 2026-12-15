@@ -2331,6 +2331,8 @@ pub struct Inbox {
     #[cfg(test)]
     test_match_ping_quotas: std::sync::Mutex<std::collections::HashMap<String, u32>>,
     #[cfg(test)]
+    test_send_quotas: std::sync::Mutex<std::collections::HashMap<(String, String), i64>>,
+    #[cfg(test)]
     test_messages: std::sync::Mutex<Vec<InboxMessageDoc>>,
     #[cfg(test)]
     test_rfqs: std::sync::Mutex<std::collections::HashMap<String, RfqHandshakeDoc>>,
@@ -2382,6 +2384,8 @@ impl Inbox {
             #[cfg(test)]
             test_match_ping_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
+            test_send_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
             test_messages: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_rfqs: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2419,6 +2423,7 @@ impl Inbox {
             test_prover_profiles: std::sync::Mutex::new(Vec::new()),
             test_muted_threads: std::sync::Mutex::new(std::collections::HashSet::new()),
             test_match_ping_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
+            test_send_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_messages: std::sync::Mutex::new(Vec::new()),
             test_rfqs: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_allow_loopback_webhooks: false,
@@ -2740,6 +2745,48 @@ impl Inbox {
         }
         self.apply_increment(INBOX_QUOTAS_COLLECTION, None, &id, field)
             .await
+    }
+
+    /// Enforce and debit the sender's daily send quota for `dm:` and `swarm:`
+    /// text messages in `CommsService`, sharing the canonical `inbox_quotas`
+    /// tier ladder (`25 / 100 / 500` sends/day) so `/v1/comms/rooms/*/messages`
+    /// cannot bypass daily quotas (`S09b-P1-01`).
+    pub(crate) async fn check_and_consume_send_quota(
+        &self,
+        from_caip10: &str,
+        to_caip10: Option<&str>,
+        seed: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), InboxError> {
+        let tier = self.resolve_sender_tier(from_caip10, true).await;
+        let to_is_support = to_caip10.is_some_and(is_support_mailbox);
+        let limit = effective_send_limit(tier, to_is_support, seed);
+        if limit == 0 {
+            return Err(InboxRejection::UnprovenSender.into());
+        }
+        let day = quota_day(now);
+        #[cfg(test)]
+        if self.db.get().is_none() {
+            let key = (canonical_identity_key(from_caip10), day);
+            let mut quotas = self
+                .test_send_quotas
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let used = quotas.entry(key).or_insert(0);
+            if *used >= i64::from(limit) {
+                return Err(InboxRejection::SendQuotaExceeded { limit }.into());
+            }
+            *used = used.saturating_add(1);
+            return Ok(());
+        }
+        let quota = self.read_quota(from_caip10, &day).await?;
+        let sends_used = quota.as_ref().map(|q| q.sends).unwrap_or(0);
+        if sends_used >= i64::from(limit) {
+            return Err(InboxRejection::SendQuotaExceeded { limit }.into());
+        }
+        self.increment_quota(from_caip10, &day, "sends", quota.is_none(), now)
+            .await?;
+        Ok(())
     }
 
     /// One server-side `increment(1)` transform via a single-op batch (the

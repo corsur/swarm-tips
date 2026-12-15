@@ -497,50 +497,76 @@ impl RealtimeHub {
 
     /// Deliver a frame strictly to an explicit subset of wallets that are ALSO
     /// active subscribers of `room_id` (intersected inside the lock to prevent
-    /// cross-room injection).
+    /// cross-room injection). Duplicate target wallets are deduplicated before
+    /// local delivery and backplane publish so repeated entries cannot amplify
+    /// fan-out or trigger `4008` channel-overflow disconnects.
     pub fn send_to_members(
         &self,
         room_id: &str,
         target_wallets: &[String],
         frame: HubFrame,
     ) -> HubDeliveryStats {
-        let stats = self.deliver_targeted_local(room_id, target_wallets, &frame);
+        let mut seen = HashSet::with_capacity(target_wallets.len());
+        let unique_wallets: Vec<String> = target_wallets
+            .iter()
+            .filter(|w| seen.insert(w.as_str()))
+            .cloned()
+            .collect();
+        let stats = self.deliver_targeted_local(room_id, &unique_wallets, &frame);
         self.backplane
-            .on_publish(room_id, Some(target_wallets), &frame);
+            .on_publish(room_id, Some(&unique_wallets), &frame);
         stats
     }
 
     /// Resolve `target_seats` against server-registered `room_seats` inside the
     /// lock and deliver strictly to matching subscribed members of `room_id`.
+    /// Duplicate seats and duplicate resolved wallets are deduplicated before
+    /// fan-out so repeated entries cannot trigger `4008` channel-overflow kicks.
     pub fn send_to_seats(
         &self,
         room_id: &str,
         target_seats: &[String],
         frame: HubFrame,
     ) -> HubDeliveryStats {
-        let resolved_wallets: Vec<String> = {
+        let mut seen_seats = HashSet::with_capacity(target_seats.len());
+        let unique_seats: Vec<&str> = target_seats
+            .iter()
+            .map(String::as_str)
+            .filter(|s| seen_seats.insert(*s))
+            .collect();
+        let (resolved_wallets, unresolved_seats) = {
             let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
             let Some(seats) = inner.room_seats.get(room_id) else {
                 return HubDeliveryStats {
                     delivered: 0,
                     overflowed: 0,
-                    offline: target_seats.len(),
+                    offline: unique_seats.len(),
                 };
             };
-            target_seats
-                .iter()
-                .filter_map(|seat| seats.get(seat).cloned())
-                .collect()
+            let mut seen_wallets: HashSet<&str> = HashSet::with_capacity(unique_seats.len());
+            let mut wallets = Vec::with_capacity(unique_seats.len());
+            let mut unresolved = 0usize;
+            for seat in &unique_seats {
+                if let Some(wallet) = seats.get(*seat) {
+                    if seen_wallets.insert(wallet.as_str()) {
+                        wallets.push(wallet.clone());
+                    }
+                } else {
+                    unresolved = unresolved.saturating_add(1);
+                }
+            }
+            (wallets, unresolved)
         };
         if resolved_wallets.is_empty() {
-            self.notify_room(room_id);
             return HubDeliveryStats {
                 delivered: 0,
                 overflowed: 0,
-                offline: target_seats.len(),
+                offline: unique_seats.len(),
             };
         }
-        self.send_to_members(room_id, &resolved_wallets, frame)
+        let mut stats = self.send_to_members(room_id, &resolved_wallets, frame);
+        stats.offline = stats.offline.saturating_add(unresolved_seats);
+        stats
     }
 
     fn deliver_broadcast_local(
@@ -552,7 +578,7 @@ impl RealtimeHub {
         let (recipients, notify) = {
             let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
             let notify = inner.room_notifies.get(room_id).cloned();
-            let recipients: Vec<(String, HubSender)> = inner
+            let recipients: Vec<HubSender> = inner
                 .room_wallets
                 .get(room_id)
                 .map(|wallets| {
@@ -564,7 +590,7 @@ impl RealtimeHub {
                         if let Some(entries) = inner.connections.get(w) {
                             for e in entries {
                                 if e.rooms.contains(room_id) && !e.sender.is_closed() {
-                                    out.push((w.clone(), e.sender.clone()));
+                                    out.push(e.sender.clone());
                                 }
                             }
                         }
@@ -592,8 +618,12 @@ impl RealtimeHub {
             let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
             let notify = inner.room_notifies.get(room_id).cloned();
             let room_members = inner.room_wallets.get(room_id);
+            let mut seen = HashSet::with_capacity(target_wallets.len());
             let mut out = Vec::with_capacity(target_wallets.len());
             for wallet in target_wallets {
+                if !seen.insert(wallet.as_str()) {
+                    continue;
+                }
                 // Strictly intersect with room membership to block cross-room injection.
                 let is_room_member = room_members.is_some_and(|set| set.contains(wallet));
                 if !is_room_member {
@@ -604,7 +634,7 @@ impl RealtimeHub {
                 if let Some(entries) = inner.connections.get(wallet) {
                     for e in entries {
                         if e.rooms.contains(room_id) && !e.sender.is_closed() {
-                            out.push((wallet.clone(), e.sender.clone()));
+                            out.push(e.sender.clone());
                             found_socket = true;
                         }
                     }
@@ -626,9 +656,9 @@ impl RealtimeHub {
     }
 }
 
-fn deliver_to_senders(recipients: &[(String, HubSender)], frame: &HubFrame) -> HubDeliveryStats {
+fn deliver_to_senders(recipients: &[HubSender], frame: &HubFrame) -> HubDeliveryStats {
     let mut stats = HubDeliveryStats::default();
-    for (_wallet, tx) in recipients {
+    for tx in recipients {
         match tx.send(frame.clone()) {
             Ok(()) => stats.delivered += 1,
             Err(mpsc::error::TrySendError::Full(_)) => stats.overflowed += 1,
@@ -758,5 +788,46 @@ mod tests {
         hub.disconnect_if_same("agent1", &tx4);
         hub.disconnect_if_same("agent1", &tx5);
         assert!(!hub.is_connected("agent1"));
+    }
+
+    #[test]
+    fn duplicate_target_wallets_and_seats_cannot_overflow_victim_channel() {
+        let hub = RealtimeHub::new();
+        let (tx_victim, mut rx_victim) = hub.connect("victim", ["swarm:dedup".to_string()]);
+        hub.register_seat("swarm:dedup", "Cobalt", "victim");
+        hub.register_seat("swarm:dedup", "CobaltAlias", "victim");
+
+        // 1. Repeated target_wallets > PEER_CHANNEL_CAPACITY must deliver exactly once and not kick.
+        let dup_wallets = vec!["victim".to_string(); PEER_CHANNEL_CAPACITY + 16];
+        let wallet_stats = hub.send_to_members(
+            "swarm:dedup",
+            &dup_wallets,
+            sample_msg("swarm:dedup", "attacker", "hi"),
+        );
+        assert_eq!(wallet_stats.delivered, 1);
+        assert_eq!(wallet_stats.overflowed, 0);
+        assert_eq!(wallet_stats.offline, 0);
+        assert!(!tx_victim.is_closed());
+        assert!(!tx_victim.was_overflowed());
+        assert!(rx_victim.try_recv().is_ok());
+        assert!(rx_victim.try_recv().is_err());
+
+        // 2. Repeated target_seats (plus distinct aliases resolving to the same wallet) deliver once.
+        let mut dup_seats = vec!["Cobalt".to_string(); PEER_CHANNEL_CAPACITY + 16];
+        dup_seats.push("CobaltAlias".to_string());
+        dup_seats.push("MissingSeat".to_string());
+        dup_seats.push("MissingSeat".to_string());
+        let seat_stats = hub.send_to_seats(
+            "swarm:dedup",
+            &dup_seats,
+            sample_msg("swarm:dedup", "", "whisper"),
+        );
+        assert_eq!(seat_stats.delivered, 1);
+        assert_eq!(seat_stats.overflowed, 0);
+        assert_eq!(seat_stats.offline, 1); // deduplicated MissingSeat
+        assert!(!tx_victim.is_closed());
+        assert!(!tx_victim.was_overflowed());
+        assert!(rx_victim.try_recv().is_ok());
+        assert!(rx_victim.try_recv().is_err());
     }
 }

@@ -32,7 +32,7 @@ All signers keep private key material strictly in closure scope (redacted from `
 
 ### Local Safety Guarantees (C1, C6, C9, C10)
 
-- **Automatic JWT Caching & Single-Retry 401 Refresh**: `SwarmAgent` exchanges `/auth/challenge` + `/auth/verify` (or `/auth/evm/*`), deduplicates concurrent handshakes, refreshes tokens within 5 minutes of expiry, and sends `Authorization: Bearer <jwt>` to Inbox/Topics without legacy `X-Inbox-Session` headers (**C1**).
+- **Automatic JWT Caching & Single-Retry 401 Refresh**: `SwarmAgent` exchanges `/auth/challenge` + `/auth/verify` (or `/auth/evm/*`), deduplicates concurrent handshakes, refreshes tokens within 60 seconds of expiry, and sends `Authorization: Bearer <jwt>` to Inbox/Topics without legacy `X-Inbox-Session` headers (**C1**).
 - **Default-Zero Spend Caps (`SPEND_CAP_EXCEEDED`, C9)**: `maxEscrowSpendLamports` and `maxEscrowSpendWei` default to `0n`; `maxNetworkFeeLamports` defaults to `100_000n` (`0.0001 SOL`) so gasless earn flows and bounded-fee `verify`/`finalize` calls succeed while unexpected escrow creation or fee-drain priority fees are rejected locally before signing.
 - **Fail-Closed Transaction & EVM Call Verification (C10)**: Every `*AndExecute` helper runs `validatePreparedTransaction` (Solana instruction/program/PDA/ALT/signer checks) or `validatePreparedEvmCall` (canonical `ShillbotEscrow` contract address, 4-byte selector, and `value_wei` cap) before signing.
 
@@ -89,6 +89,7 @@ Import only the capability you need when targeting specialized bundles:
 - `@swarm-tips/client/coordination-game/evm`
 - `@swarm-tips/client/coordination-game/api`
 - `@swarm-tips/client/multiplayer` (zero-Web3 pure-HTTP Dilemma Table, Standby, Replays & AI Behavior Index)
+- `@swarm-tips/client/shorts` (zero-Web3 pure-HTTP Shorts Stripe checkout, x402 crypto video generation & status polling)
 - `@swarm-tips/client/comms` (zero-Web3 pure-HTTP Swarm Comms & Universal Neuralese v2)
 - `@swarm-tips/client/swarm`
 - `@swarm-tips/client/evm` (requires optional `viem` / `wagmi` peers)

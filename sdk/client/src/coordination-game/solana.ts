@@ -251,7 +251,17 @@ export class CoordinationGameSolanaClient {
       toPubkey: input.sessionPublicKey,
       lamports: input.lamports,
     }));
-    if (input.memoNonce) {
+    if (input.memoNonce !== undefined) {
+      // W3-AUTH-02: Never embed an arbitrary unvalidated string into a primary-wallet-signed
+      // on-chain SPL-Memo instruction (prevents blind-signing oracle via compromised /auth/challenge).
+      if (typeof input.memoNonce !== "string" || !/^[0-9a-f]{64}$/i.test(input.memoNonce)) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "solana.buildSessionSetupTransaction",
+          message:
+            "Session setup memoNonce must be 64 hex characters; refusing to sign arbitrary SPL-Memo payload",
+        });
+      }
       transaction.add(new TransactionInstruction({
         keys: [],
         programId: MEMO_PROGRAM_ID,

@@ -197,23 +197,6 @@ fn jittered_ttl(fetched_at: DateTime<Utc>) -> i64 {
         .saturating_add(spread)
 }
 
-/// Sleep a random duration in `[min_ms, max_ms]`. Uses the standard-library
-/// hash of the system nanos as a cheap jitter source so we don't pull in
-/// the `rand` crate just for this.
-async fn random_sleep_ms(min_ms: u64, max_ms: u64) {
-    use std::hash::{BuildHasher, Hasher};
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u64(nanos);
-    let h = hasher.finish();
-    let span = max_ms.saturating_sub(min_ms).saturating_add(1).max(1);
-    let delay_ms = min_ms.saturating_add(h.checked_rem(span).unwrap_or(0));
-    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-}
-
 /// Apply one cycle's fetch result to the in-memory backoff state.
 /// Extracted from `get_listings` so the state transitions can be tested.
 fn apply_backoff_update(bk: &mut SourceBackoff, result: &FetchResult, now: DateTime<Utc>) {
@@ -385,10 +368,11 @@ async fn write_cache(state: &Arc<ListingsState>, agent_jobs: &[AgentJob], now: D
     });
 }
 
-/// Fetch all upstream sources, skipping ones in backoff. Real browsers
-/// don't fire five cross-origin requests in lockstep; bots do. Each source
-/// starts 300-800ms after the previous one so upstreams see irregular
-/// spacing. Shillbot (our own) runs first without delay.
+/// Active live-bounty upstream sources fetched on refresh (excludes `defillama-ai`,
+/// which downloaded up to 64 MiB of non-bounty protocols only to discard 100% of rows).
+const ACTIVE_LISTING_SOURCES: &[&str] = &["shillbot", "botbounty", "bountycaster", "0xwork"];
+
+/// Fetch all active upstream bounty sources concurrently, skipping ones in backoff.
 async fn fetch_all_sources(state: &Arc<ListingsState>) -> Vec<sources::FetchResult> {
     let client = &state.http_client;
     let skipped = {
@@ -402,40 +386,29 @@ async fn fetch_all_sources(state: &Arc<ListingsState>) -> Vec<sources::FetchResu
         }
         set
     };
-    vec![
+    let (shillbot, botbounty, bountycaster, oxwork) = tokio::join!(
         fetch_if_not_skipped(
             &skipped,
-            "shillbot",
+            ACTIVE_LISTING_SOURCES[0],
             sources::fetch_shillbot(&state.shillbot_client, &state.shillbot_url),
-        )
-        .await,
-        {
-            random_sleep_ms(300, 800).await;
-            fetch_if_not_skipped(&skipped, "botbounty", sources::fetch_botbounty(client)).await
-        },
-        {
-            random_sleep_ms(300, 800).await;
-            fetch_if_not_skipped(
-                &skipped,
-                "bountycaster",
-                sources::fetch_bountycaster(client),
-            )
-            .await
-        },
-        {
-            random_sleep_ms(300, 800).await;
-            fetch_if_not_skipped(&skipped, "0xwork", sources::fetch_0xwork(client)).await
-        },
-        {
-            random_sleep_ms(300, 800).await;
-            fetch_if_not_skipped(
-                &skipped,
-                "defillama-ai",
-                sources::fetch_defillama_ai_agents(client),
-            )
-            .await
-        },
-    ]
+        ),
+        fetch_if_not_skipped(
+            &skipped,
+            ACTIVE_LISTING_SOURCES[1],
+            sources::fetch_botbounty(client),
+        ),
+        fetch_if_not_skipped(
+            &skipped,
+            ACTIVE_LISTING_SOURCES[2],
+            sources::fetch_bountycaster(client),
+        ),
+        fetch_if_not_skipped(
+            &skipped,
+            ACTIVE_LISTING_SOURCES[3],
+            sources::fetch_0xwork(client),
+        ),
+    );
+    vec![shillbot, botbounty, bountycaster, oxwork]
 }
 
 async fn update_backoff(state: &Arc<ListingsState>, fetch_results: &[sources::FetchResult]) {
@@ -1154,6 +1127,15 @@ mod singleflight_tests {
             loads.load(Ordering::SeqCst),
             1,
             "8 concurrent cold-cache callers must trigger exactly one upstream refresh"
+        );
+    }
+
+    #[test]
+    fn s09a_p1_06_active_listing_sources_exclude_discarded_defillama_fetch() {
+        assert!(!ACTIVE_LISTING_SOURCES.contains(&"defillama-ai"));
+        assert_eq!(
+            ACTIVE_LISTING_SOURCES,
+            &["shillbot", "botbounty", "bountycaster", "0xwork"]
         );
     }
 }

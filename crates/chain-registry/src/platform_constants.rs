@@ -53,7 +53,7 @@ pub fn grok_model() -> String {
         .unwrap_or_else(|| DEFAULT_GROK_MODEL.to_string())
 }
 
-/// True when `wallet` is one of the 15 reconciled org-owned Solana wallets.
+/// True when `wallet` is one of the reconciled org-owned Solana wallets.
 pub fn is_our_wallet(wallet: &str) -> bool {
     OUR_WALLETS_SOL.contains(&wallet)
 }
@@ -82,8 +82,8 @@ mod tests {
     fn org_wallets_are_unique_and_reconciled() {
         assert_eq!(
             OUR_WALLETS_SOL.len(),
-            15,
-            "OUR_WALLETS_SOL must contain all 15 reconciled org wallets"
+            17,
+            "OUR_WALLETS_SOL must contain all 17 reconciled org wallets"
         );
         let unique: HashSet<&str> = OUR_WALLETS_SOL.iter().copied().collect();
         assert_eq!(
@@ -96,6 +96,7 @@ mod tests {
         assert!(is_our_wallet(MATCHMAKER_WALLET_SOL));
         assert!(is_our_wallet(SHILLBOT_ORACLE_PUBKEY));
         assert!(is_our_wallet(WORKER_FUNDER_WALLET_SOL));
+        assert!(is_our_wallet(LEAN_BOUNTY_POLICY_SIGNER_PUBKEY));
         for delegate in WEB_POSITION_DELEGATES_SOL {
             assert!(
                 is_our_wallet(delegate),
@@ -106,6 +107,12 @@ mod tests {
             assert!(
                 is_our_wallet(internal),
                 "internal metrics wallet {internal} must be in OUR_WALLETS_SOL"
+            );
+        }
+        for worker in PLAYGROUND_WORKERS_SOL {
+            assert!(
+                is_our_wallet(worker),
+                "playground worker {worker} must be in OUR_WALLETS_SOL"
             );
         }
     }

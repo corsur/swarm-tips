@@ -3,11 +3,11 @@
   "src/contracts/idl/shillbot.json": "64901627b2b952dc5d5f4e46e9016dfe686aae032e0370ea247a07f220457fd1",
   "src/contracts/generated/coordination_game.ts": "3f6e1f1a870da9b6377d051b62a9b69717cdd9daef1d822898a24bc32bd05baa",
   "src/contracts/generated/shillbot.ts": "32014437bc08bf3652ad0cfb62be66e9cb4e86d41273441bb2b0b1df2256ec3e",
-  "src/version.ts": "6b1dbb3057dd92234263873fc654fe00aa774e28874d143d2801cae4ebea0f46",
-  "src/generated/openapi.ts": "a0a805dc3854c90b2fbfaca735804f86b8319303f032528fc0ae30cdb82ca0eb",
-  "src/generated/codemode-dts.ts": "b22b94109bbfd0bce697132da1da99078a3ee17632abe6f81e693f774d00268c",
+  "src/version.ts": "eae2a6dffafdc8d7859191cced4c024dec26aa9a82886be6a0a8f1a816da0938",
+  "src/generated/openapi.ts": "ea6337146c1f284986ba344c9d9bd27cb875d71a3ff7a241a788a7c0a0ae50ae",
+  "src/generated/codemode-dts.ts": "06f740db18202defae0c02f2c85fd4066e20dd56adac046826d5876a48e680f6",
   "src/generated/lean-policies.ts": "73f662a1b86fc19e91054475bd95c3fd09b9711ab9745238edefcd27b4943a54",
-  "src/generated/platform-constants.ts": "ad60dc1141e88aeeccbc50339d9bc0b7580cfd44017eb3c0477b32d7f7da5b8c",
+  "src/generated/platform-constants.ts": "a7ccd97d44530919233d0d135613d139653ddb9b4afe86e4c9e60938922a428c",
   "src/generated/swarm-comms-contract.ts": "10b889cab92c009191e7e6038add137bf0e8a1176c8eb8991190b223e4fbd1d8",
   "src/coordination-game/evm/abi.ts": "4755b38ed35f31bd3ecb0ada4456e90f70bec30a1816fab9496b3b307ff4dc0f"
 }

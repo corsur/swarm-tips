@@ -20,14 +20,36 @@ describe("CoordinationGameSolanaClient", () => {
         signTransaction: async (transaction) => transaction,
       },
     });
+    const validNonce = "a".repeat(64);
     const transaction = await client.buildSessionSetupTransaction({
       sessionPublicKey: session.publicKey,
       lamports: 20,
-      memoNonce: "nonce-1",
+      memoNonce: validNonce,
     });
     expect(transaction.instructions).toHaveLength(2);
     expect(transaction.instructions[0].programId.equals(SystemProgram.programId)).toBe(true);
-    expect(new TextDecoder().decode(transaction.instructions[1].data)).toBe("nonce-1");
+    expect(new TextDecoder().decode(transaction.instructions[1].data)).toBe(validNonce);
+
+    // W3-AUTH-02: reject non-64-hex / arbitrary prose / empty / control-char memoNonces
+    for (const badNonce of [
+      "",
+      "nonce-1",
+      "swarm-attr-v1:referrer=attacker",
+      `${"a".repeat(63)}g`,
+      `${"a".repeat(64)}\n`,
+      "a".repeat(65),
+    ]) {
+      await expect(
+        client.buildSessionSetupTransaction({
+          sessionPublicKey: session.publicKey,
+          lamports: 20,
+          memoNonce: badNonce,
+        }),
+      ).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        operation: "solana.buildSessionSetupTransaction",
+      });
+    }
   });
 
   it("derives funding and balance floors from the live stake", () => {

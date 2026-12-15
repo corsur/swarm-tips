@@ -251,7 +251,15 @@ export function fromEvmPrivateKey(
           message: `EVM signer chain ${signerChain} differs from call chain ${requestedChain}`,
         });
       }
-      const resolvedCaip2 = requestedChain ?? signerChain ?? "eip155:84532";
+      const resolvedCaip2 = requestedChain ?? signerChain;
+      if (!resolvedCaip2) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "signer.sendTransaction",
+          message:
+            "An explicit EVM chainId (in fromEvmPrivateKey options or call.chain/call.chainId) is required to broadcast EVM transactions",
+        });
+      }
       const chainId = parseCaip2NumericChainId(resolvedCaip2);
       const [{ createWalletClient, http }, { privateKeyToAccount }] = await Promise.all([
         import("viem"),
@@ -331,12 +339,32 @@ export function fromEvmWalletClient(walletClient: EvmWalletClientLike): EvmSwarm
             const resolvedNumeric =
               call.chainId ??
               (requestedChain ? parseCaip2NumericChainId(requestedChain) : chainId);
+            if (resolvedNumeric === undefined) {
+              throw new SwarmClientError({
+                code: "INVALID_ARGUMENT",
+                operation: "signer.sendTransaction",
+                message:
+                  "An explicit EVM chain (on walletClient.chain or call.chain/call.chainId) is required to send transactions",
+              });
+            }
+            // S16-P1-04: viem's sendTransaction ignores `chainId` and only runs
+            // `assertCurrentChain` against a full `chain` object. Pass `chain`
+            // explicitly so mismatched browser wallets fail closed before broadcast.
+            const resolvedChain =
+              walletClient.chain && walletClient.chain.id === resolvedNumeric
+                ? walletClient.chain
+                : {
+                    id: resolvedNumeric,
+                    name: `eip155:${resolvedNumeric}`,
+                    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+                    rpcUrls: { default: { http: [] as string[] } },
+                  };
             return walletClient.sendTransaction!({
               account: rawAccount ?? address,
+              chain: resolvedChain,
               to: call.to,
               data: call.data,
               value: call.value ?? 0n,
-              ...(resolvedNumeric !== undefined ? { chainId: resolvedNumeric } : {}),
               ...(call.maxFeePerGas !== undefined ? { maxFeePerGas: call.maxFeePerGas } : {}),
             });
           },

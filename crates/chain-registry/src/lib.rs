@@ -334,9 +334,13 @@ const REGISTRY: &[ChainEntry] = &[
     ChainEntry {
         chain_id: SOLANA_MAINNET_CAIP2,
         display_name: "Solana Mainnet",
-        rpc_urls: &["https://api.mainnet-beta.solana.com"],
+        rpc_urls: &[
+            "https://api.mainnet-beta.solana.com",
+            "https://solana-rpc.publicnode.com",
+            "https://solana.drpc.org",
+        ],
         premium_rpc_secret: None,
-        quorum_m: 1,
+        quorum_m: 2,
         finality: Finality::SolanaFinalized,
         is_mainnet: true,
         native_symbol: "SOL",
@@ -549,6 +553,47 @@ pub fn read_rpc_urls(entry: &ChainEntry) -> Vec<String> {
     read_rpc_urls_with_override(entry, env_override.as_deref())
 }
 
+/// Canonical provider deduplication key `(scheme, host, effective_port)` so case
+/// differences, default `:443`/`:80` ports, trailing slashes, or query strings
+/// targeting the same RPC host never double-count toward `quorum_m`.
+fn rpc_provider_dedup_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let default_port = match scheme.as_str() {
+        "https" => Some("443"),
+        "http" => Some("80"),
+        _ => None,
+    };
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        if let Some((ipv6, tail)) = after_open.split_once(']') {
+            let explicit_port = tail.strip_prefix(':').filter(|p| !p.is_empty());
+            (format!("[{}]", ipv6.to_ascii_lowercase()), explicit_port)
+        } else {
+            (host_port.to_ascii_lowercase(), None)
+        }
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            (h.to_ascii_lowercase(), Some(p))
+        } else {
+            (host_port.to_ascii_lowercase(), None)
+        }
+    } else {
+        (host_port.to_ascii_lowercase(), None)
+    };
+    let host = host.trim_end_matches('.');
+    let effective_port = port.or(default_port).unwrap_or("");
+    format!("{scheme}://{host}:{effective_port}")
+}
+
 fn read_rpc_urls_with_override(entry: &ChainEntry, env_override: Option<&str>) -> Vec<String> {
     let mut urls = Vec::with_capacity(entry.rpc_urls.len().saturating_add(1));
     if let Some(raw) = env_override {
@@ -559,11 +604,13 @@ fn read_rpc_urls_with_override(entry: &ChainEntry, env_override: Option<&str>) -
     }
     for &u in entry.rpc_urls {
         let trimmed = u.trim();
-        let norm = trimmed.trim_end_matches('/');
-        if !norm.is_empty()
-            && !urls
-                .iter()
-                .any(|existing| existing.trim_end_matches('/') == norm)
+        if trimmed.trim_end_matches('/').is_empty() {
+            continue;
+        }
+        let key = rpc_provider_dedup_key(trimmed);
+        if !urls
+            .iter()
+            .any(|existing| rpc_provider_dedup_key(existing) == key)
         {
             urls.push(trimmed.to_string());
         }
@@ -831,8 +878,8 @@ pub fn verification_targets() -> impl Iterator<Item = &'static VerificationChain
 /// Candidate RPC endpoints for an `OnChainAction` verification target: optional
 /// env override first (`EVM_RPC_URL_<CAIP2>` for `eip155:*` or
 /// `VERIFICATION_RPC_URL_<CAIP2>`), followed by the static public endpoints,
-/// deduplicated by normalized URL string so one endpoint never counts twice
-/// toward `quorum_m`.
+/// deduplicated by normalized `(scheme, host, effective_port)` so one provider
+/// never counts twice toward `quorum_m`.
 pub fn verification_rpc_urls(target: &VerificationChainEntry) -> Vec<String> {
     let suffix = target
         .chain_id
@@ -844,17 +891,21 @@ pub fn verification_rpc_urls(target: &VerificationChainEntry) -> Vec<String> {
     let mut urls: Vec<String> = Vec::with_capacity(target.rpc_urls.len().saturating_add(2));
     for key in [primary_env.as_str(), evm_env.as_str()] {
         if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim().trim_end_matches('/').to_string();
-            if !trimmed.is_empty() && !urls.iter().any(|u| u.trim_end_matches('/') == trimmed) {
-                urls.push(val.trim().to_string());
+            let trimmed = val.trim();
+            if trimmed.trim_end_matches('/').is_empty() {
+                continue;
+            }
+            let dedup_key = rpc_provider_dedup_key(trimmed);
+            if !urls.iter().any(|u| rpc_provider_dedup_key(u) == dedup_key) {
+                urls.push(trimmed.to_string());
             }
         }
     }
     for &u in target.rpc_urls {
-        let norm = u.trim_end_matches('/');
+        let dedup_key = rpc_provider_dedup_key(u);
         if !urls
             .iter()
-            .any(|existing| existing.trim_end_matches('/') == norm)
+            .any(|existing| rpc_provider_dedup_key(existing) == dedup_key)
         {
             urls.push(u.to_string());
         }
@@ -1561,5 +1612,30 @@ mod tests {
         let via_env_dup = read_rpc_urls(e);
         assert_eq!(via_env_dup.len(), e.rpc_urls.len());
         std::env::remove_var("EVM_RPC_URL_EIP155_1");
+    }
+
+    #[test]
+    fn s06_p1_07_solana_mainnet_quorum_and_host_port_query_dedup() {
+        let sol = entry(&ChainId::parse(SOLANA_MAINNET_CAIP2).unwrap()).unwrap();
+        assert_eq!(sol.quorum_m, 2);
+        assert!(sol.rpc_urls.len() >= 3);
+
+        // Case differences, default :443 port, and query params must collapse to one provider.
+        let base_chain = ChainId::parse(BASE_MAINNET_CAIP2).unwrap();
+        let base_target = verification_entry(&base_chain).unwrap();
+        std::env::set_var(
+            "VERIFICATION_RPC_URL_EIP155_8453",
+            "HTTPS://MAINNET.BASE.ORG:443/?api_key=abc",
+        );
+        let urls = verification_rpc_urls(base_target);
+        std::env::remove_var("VERIFICATION_RPC_URL_EIP155_8453");
+        assert_eq!(urls.len(), base_target.rpc_urls.len());
+        assert_eq!(urls[0], "HTTPS://MAINNET.BASE.ORG:443/?api_key=abc");
+
+        let base = entry(&base_chain).unwrap();
+        let deduped =
+            read_rpc_urls_with_override(base, Some("https://MAINNET.BASE.ORG:443/v1?key=test"));
+        assert_eq!(deduped.len(), base.rpc_urls.len());
+        assert_eq!(deduped[0], "https://MAINNET.BASE.ORG:443/v1?key=test");
     }
 }

@@ -607,7 +607,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "agent_manage_swarm_room",
-        description = "[STATE] Create, inspect, add a member to, or close an N-agent swarm: room (2..=64 members) supporting Text and Universal Neuralese LatentPacket envelopes with <10ms /v1/comms/ws push and durable cursor history. Requires agent_verify_wallet."
+        description = "[STATE] Create, inspect, join, add a member to, or close an N-agent swarm: room (2..=64 members) supporting Text and Universal Neuralese LatentPacket envelopes with <10ms /v1/comms/ws push and durable cursor history. Requires agent_verify_wallet."
     )]
     pub(super) async fn agent_manage_swarm_room(
         &self,
@@ -650,6 +650,24 @@ impl SwarmTipsMcp {
                     .map_err(|e| invalid_input(&e.to_string()))?;
                 Ok(text_result(&room))
             }
+            "join" => {
+                let rid = args
+                    .room_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid_input("room_id is required for action=join"))?;
+                let room = self
+                    .state
+                    .comms
+                    .join_room(&me, rid)
+                    .await
+                    .map_err(|e| invalid_input(&e.to_string()))?;
+                Ok(text_result(&serde_json::json!({
+                    "room_id": room.room_id,
+                    "joined": true,
+                    "room": room,
+                })))
+            }
             "add_member" => {
                 let rid = args
                     .room_id
@@ -682,7 +700,7 @@ impl SwarmTipsMcp {
                 Ok(text_result(&room))
             }
             other => Err(invalid_input(&format!(
-                "action must be create, get, add_member, or close; got {other:?}"
+                "action must be create, get, join, add_member, or close; got {other:?}"
             ))),
         }
     }

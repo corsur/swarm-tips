@@ -880,6 +880,7 @@ import { validateComputeBudgetInstructions } from "./verify-tx.js";
 export {
   MAX_COMPUTE_UNIT_LIMIT,
   MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
+  PINNED_ONBOARDING_BACKER,
   SHILLBOT_INSTRUCTION_SPECS,
   deriveAdvancePda,
   signBroadcastPreparedTransaction,

@@ -36,6 +36,7 @@ const GIT_COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 const TASK_ID_RE = /^[A-Za-z0-9:._-]{1,128}$/;
 const MODE_RE = /^[a-z0-9_-]{1,32}$/;
 const IMPORT_IDENT_RE = /^[A-Za-z0-9_.]+$/;
+const KERNEL_CHECKER_RE = /^[a-z0-9_-]{1,32}$/;
 
 export interface LeanWorkspaceSpec {
   task_id: string;
@@ -212,11 +213,24 @@ export function extractLeanWorkspaceSpec(
     "40-character lowercase hex git commit SHA",
   );
 
-  const kernelCheckers = Array.isArray(env?.kernel_checkers)
-    ? env.kernel_checkers.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
-    : canonicalPolicy?.kernel_checkers
-    ? [...canonicalPolicy.kernel_checkers]
-    : undefined;
+  let kernelCheckers: string[] | undefined;
+  if (env?.kernel_checkers !== undefined && env?.kernel_checkers !== null) {
+    if (!Array.isArray(env.kernel_checkers)) {
+      throw new CliUsageError(
+        "Invalid kernel_checkers in task metadata: expected array of checker names.",
+      );
+    }
+    kernelCheckers = env.kernel_checkers.map((item) => {
+      if (typeof item !== "string" || !KERNEL_CHECKER_RE.test(item)) {
+        throw new CliUsageError(
+          `Invalid kernel_checkers entry "${String(item)}": expected 1-32 characters matching [a-z0-9_-].`,
+        );
+      }
+      return item;
+    });
+  } else if (canonicalPolicy?.kernel_checkers) {
+    kernelCheckers = [...canonicalPolicy.kernel_checkers];
+  }
 
   const allowsDisproof =
     typeof env?.allows_disproof === "boolean"

@@ -63,6 +63,12 @@ const PLAYGROUND_ORG_WORKERS_ENV: &str = "PLAYGROUND_ORG_WORKERS";
 const DEFAULT_PLAYGROUND_ORG_WORKERS: &[&str] =
     chain_registry::platform_constants::PLAYGROUND_WORKERS_SOL;
 const JOB_UPDATES_CHANNEL_CAPACITY: usize = 64;
+/// In-memory TTL for unauthenticated `GET /v1/comms/latent/playground/status` (`S09b-P1-08`).
+pub const PLAYGROUND_STATUS_CACHE_TTL_SECS: u64 = 15;
+/// Tightened Firestore scan ceilings on playground status / worker / queue reads (`S09b-P1-08`).
+const PLAYGROUND_WORKERS_SCAN_LIMIT: u32 = 32;
+const PLAYGROUND_QUEUED_JOBS_SCAN_LIMIT: u32 = 36;
+const PLAYGROUND_RUNNING_JOBS_REAP_LIMIT: u32 = 32;
 
 #[derive(Debug, Error)]
 pub enum PlaygroundError {
@@ -389,6 +395,8 @@ impl PlaygroundJobDoc {
 struct InMemoryPlaygroundStore {
     workers: HashMap<String, PlaygroundWorkerDoc>,
     jobs: HashMap<String, PlaygroundJobDoc>,
+    #[cfg(test)]
+    status_refreshes: usize,
 }
 
 /// Sanitize a canonical CAIP-10 wallet into a safe Firestore document ID.
@@ -739,6 +747,8 @@ pub struct PlaygroundService {
     allowlist_configured: bool,
     worker_allowlist: HashSet<String>,
     mem_store: Mutex<InMemoryPlaygroundStore>,
+    status_cache: Mutex<Option<(Instant, PlaygroundStatusResponse)>>,
+    status_refresh_lock: tokio::sync::Mutex<()>,
     job_queued_notify: Notify,
     job_updates_tx: broadcast::Sender<String>,
 }
@@ -752,6 +762,8 @@ impl PlaygroundService {
             allowlist_configured,
             worker_allowlist,
             mem_store: Mutex::new(InMemoryPlaygroundStore::default()),
+            status_cache: Mutex::new(None),
+            status_refresh_lock: tokio::sync::Mutex::new(()),
             job_queued_notify: Notify::new(),
             job_updates_tx,
         }
@@ -783,9 +795,15 @@ impl PlaygroundService {
             allowlist_configured,
             worker_allowlist,
             mem_store: Mutex::new(InMemoryPlaygroundStore::default()),
+            status_cache: Mutex::new(None),
+            status_refresh_lock: tokio::sync::Mutex::new(()),
             job_queued_notify: Notify::new(),
             job_updates_tx,
         }
+    }
+
+    fn invalidate_status_cache(&self) {
+        *self.status_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Returns `true` iff `wallet_caip10` is explicitly listed in the
@@ -845,6 +863,36 @@ impl PlaygroundService {
     }
 
     pub async fn status(&self) -> Result<PlaygroundStatusResponse, PlaygroundError> {
+        let ttl = StdDuration::from_secs(PLAYGROUND_STATUS_CACHE_TTL_SECS);
+        if let Some((cached_at, cached)) = self
+            .status_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            if cached_at.elapsed() < ttl {
+                return Ok(cached.clone());
+            }
+        }
+
+        let _refresh_guard = self.status_refresh_lock.lock().await;
+        if let Some((cached_at, cached)) = self
+            .status_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            if cached_at.elapsed() < ttl {
+                return Ok(cached.clone());
+            }
+        }
+
+        #[cfg(test)]
+        {
+            let mut store = self.mem_store.lock().unwrap_or_else(|p| p.into_inner());
+            store.status_refreshes = store.status_refreshes.saturating_add(1);
+        }
+
         let now = Utc::now();
         self.reap_stale_running_jobs(now).await?;
         let workers = self.list_live_workers(now).await?;
@@ -862,7 +910,7 @@ impl PlaygroundService {
                 queue_depth: queued_jobs,
             })
             .collect();
-        Ok(PlaygroundStatusResponse {
+        let resp = PlaygroundStatusResponse {
             live_workers: views.len(),
             queued_jobs,
             workers: views,
@@ -871,7 +919,10 @@ impl PlaygroundService {
                 .iter()
                 .map(|m| (*m).to_string())
                 .collect(),
-        })
+        };
+        *self.status_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((Instant::now(), resp.clone()));
+        Ok(resp)
     }
 
     pub async fn heartbeat(
@@ -902,6 +953,7 @@ impl PlaygroundService {
             expires_at: FirestoreTimestamp(expires_at),
         };
         self.save_worker(&doc).await?;
+        self.invalidate_status_cache();
         Ok(PlaygroundHeartbeatResponse {
             ok: true,
             wallet: doc.wallet,
@@ -953,6 +1005,7 @@ impl PlaygroundService {
             expires_at: FirestoreTimestamp(expires_at),
         };
         self.save_job(&doc).await?;
+        self.invalidate_status_cache();
         self.job_queued_notify.notify_waiters();
 
         Ok(PlaygroundSubmitResponse {
@@ -1013,6 +1066,7 @@ impl PlaygroundService {
     ) -> Result<PlaygroundClaimResponse, PlaygroundError> {
         let clamped_wait_ms = wait_ms.min(PLAYGROUND_MAX_WAIT_MS);
         self.refresh_worker_heartbeat(worker_caip10).await?;
+        self.invalidate_status_cache();
 
         let deadline = Instant::now()
             .checked_add(StdDuration::from_millis(clamped_wait_ms))
@@ -1030,6 +1084,7 @@ impl PlaygroundService {
             };
 
             if let Some(claimed) = self.try_claim_oldest_queued_job(worker_caip10).await? {
+                self.invalidate_status_cache();
                 return Ok(PlaygroundClaimResponse {
                     job: Some(claimed.to_worker_job()),
                 });
@@ -1067,6 +1122,7 @@ impl PlaygroundService {
             .persist_job_completion(worker_caip10, job_id, final_status, result_json, error, now)
             .await?;
 
+        self.invalidate_status_cache();
         let _ = self.job_updates_tx.send(completed.job_id.clone());
 
         Ok(PlaygroundCompleteResponse {
@@ -1211,7 +1267,7 @@ impl PlaygroundService {
             .select()
             .from(PLAYGROUND_JOBS_COLLECTION)
             .filter(|q| q.field("status").eq("running"))
-            .limit(64)
+            .limit(PLAYGROUND_RUNNING_JOBS_REAP_LIMIT)
             .obj()
             .query()
             .await
@@ -1357,7 +1413,7 @@ impl PlaygroundService {
                     .select()
                     .from(PLAYGROUND_WORKERS_COLLECTION)
                     .filter(|q| q.field("expires_at").greater_than(FirestoreTimestamp(now)))
-                    .limit(100)
+                    .limit(PLAYGROUND_WORKERS_SCAN_LIMIT)
                     .obj()
                     .query()
                     .await
@@ -1476,7 +1532,7 @@ impl PlaygroundService {
                             q.field("expires_at").greater_than(FirestoreTimestamp(now)),
                         ])
                     })
-                    .limit(64)
+                    .limit(PLAYGROUND_QUEUED_JOBS_SCAN_LIMIT)
                     .obj::<PlaygroundJobDoc>()
                     .query()
                     .await;
@@ -1498,7 +1554,7 @@ impl PlaygroundService {
                             .select()
                             .from(PLAYGROUND_JOBS_COLLECTION)
                             .filter(|q| q.field("status").eq("queued"))
-                            .limit(64)
+                            .limit(PLAYGROUND_QUEUED_JOBS_SCAN_LIMIT)
                             .obj()
                             .query()
                             .await
@@ -1738,6 +1794,8 @@ impl PlaygroundService {
         if let Some(worker) = store.workers.get_mut(&doc_id) {
             worker.last_seen_at = FirestoreTimestamp(stale_ts);
         }
+        drop(store);
+        self.invalidate_status_cache();
     }
 
     #[cfg(test)]
@@ -1749,6 +1807,8 @@ impl PlaygroundService {
         if let Some(job) = store.jobs.get_mut(job_id) {
             job.expires_at = FirestoreTimestamp(stale_ts);
         }
+        drop(store);
+        self.invalidate_status_cache();
     }
 
     #[cfg(test)]
@@ -1760,6 +1820,8 @@ impl PlaygroundService {
         if let Some(job) = store.jobs.get_mut(job_id) {
             job.claimed_at = Some(FirestoreTimestamp(stale_ts));
         }
+        drop(store);
+        self.invalidate_status_cache();
     }
 }
 
@@ -2327,5 +2389,54 @@ mod tests {
             PLAYGROUND_MAX_WAIT_MS,
             chain_registry::platform_constants::LONG_POLL_MAX_WAIT_MS
         );
+    }
+
+    #[tokio::test]
+    async fn s09b_p1_08_playground_status_uses_ttl_cache_and_invalidates_on_mutations() {
+        let pk = sol_pk(88);
+        let caip = inbox::mailbox_address(&pk).unwrap();
+        let inbox = Arc::new(Inbox::new_for_test());
+        let svc = PlaygroundService::new_with_workers(None, inbox, [&pk]);
+
+        // 15 consecutive status() polls inside TTL must trigger only 1 backing refresh.
+        for _ in 0..15 {
+            let st = svc.status().await.unwrap();
+            assert_eq!(st.live_workers, 0);
+            assert_eq!(st.queued_jobs, 0);
+        }
+        assert_eq!(svc.mem_store.lock().unwrap().status_refreshes, 1);
+
+        // Heartbeat invalidates the status cache immediately.
+        svc.heartbeat(
+            &caip,
+            PlaygroundHeartbeatRequest {
+                gpu_name: "NVIDIA RTX 4090".into(),
+                codecs: vec!["platos-key/universal-qwen2.5-3b-kv64-v2".into()],
+                sender_models: vec!["SmolLM2-1.7B-Instruct".into()],
+                receiver_model: "Qwen2.5-3B-Instruct".into(),
+            },
+        )
+        .await
+        .unwrap();
+        for _ in 0..5 {
+            let st = svc.status().await.unwrap();
+            assert_eq!(st.live_workers, 1);
+        }
+        assert_eq!(svc.mem_store.lock().unwrap().status_refreshes, 2);
+
+        // Job submit invalidates the status cache immediately.
+        let _ = svc
+            .submit_job(PlaygroundSubmitRequest {
+                mode: PlaygroundMode::Verbalize,
+                sender_model: None,
+                codec_id: None,
+                thought_text: Some("cache invalidation test".into()),
+                candidates: None,
+                query: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(svc.status().await.unwrap().queued_jobs, 1);
+        assert_eq!(svc.mem_store.lock().unwrap().status_refreshes, 3);
     }
 }

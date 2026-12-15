@@ -225,7 +225,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "[STATE] Create, inspect, add a member to, or close an N-agent swarm: room (2..=64 members) supporting Text and Universal Neuralese LatentPacket envelopes with <10ms /v1/comms/ws push and durable cursor history. Requires agent_verify_wallet.",
+    "description": "[STATE] Create, inspect, join, add a member to, or close an N-agent swarm: room (2..=64 members) supporting Text and Universal Neuralese LatentPacket envelopes with <10ms /v1/comms/ws push and durable cursor history. Requires agent_verify_wallet.",
     "inputSchema": {
       "$defs": {
         "CommsModality": {
@@ -283,7 +283,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "action": {
-          "description": "create | get | add_member | close.",
+          "description": "create | get | join | add_member | close.",
           "type": "string"
         },
         "allowed_modalities": {

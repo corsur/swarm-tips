@@ -9,6 +9,7 @@ import type { PreparedTransactionExpectation, TransactionInspection } from "./ty
 import {
   MAX_COMPUTE_UNIT_LIMIT,
   MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
+  PINNED_ONBOARDING_BACKER,
   SHILLBOT_INSTRUCTION_SPECS,
   deriveAdvancePda,
   validateComputeBudgetInstruction,
@@ -25,6 +26,7 @@ export {
   EXTENSION_CREDIT_PROGRAM_ID,
   MAX_COMPUTE_UNIT_LIMIT,
   MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
+  PINNED_ONBOARDING_BACKER,
   SHILLBOT_INSTRUCTION_SPECS,
   deriveAdvancePda,
   validateComputeBudgetInstruction,

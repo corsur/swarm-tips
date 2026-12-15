@@ -37,6 +37,10 @@ export const MAX_COMPUTE_UNIT_LIMIT = 1_400_000;
 /** Full passing composite score (`1_000_000`) required on M2 Open-Competition 1-tx verify bundles. */
 const MAX_VERIFY_SCORE = BigInt(PLATFORM_CONSTANTS.protocol.max_score);
 
+/** Canonical protocol onboarder / sponsor wallet (mirrors `coordination-app` `E3-1` & `shillbot-api/src/solana.rs`). */
+export const PINNED_ONBOARDING_BACKER: string =
+  PLATFORM_CONSTANTS.org_wallets.web_position_delegates_sol[0];
+
 const MIN_HEAP_FRAME_BYTES = 32 * 1024;
 const MAX_HEAP_FRAME_BYTES = 256 * 1024;
 
@@ -309,6 +313,8 @@ export interface VerifyBuiltTransactionExpectation {
   feePayer?: string;
   /** Optional alias for `feePayer` when pinning a known gas sponsor pubkey. */
   sponsor?: string;
+  /** Optional explicit onboarding/recoup backer pubkey (defaults to `PINNED_ONBOARDING_BACKER` when omitted on implicit atomic onboarding/recoupment). */
+  backer?: string;
   /**
    * Explicit authorized payout destination pubkey (base58).
    * Required whenever a `set_payout_to` instruction is present on `claim`/`submit`
@@ -698,6 +704,9 @@ export function verifyBuiltTransaction(
   if (expected.sponsor !== undefined) {
     parseValidatedPubkey(expected.sponsor, "sponsor", operation);
   }
+  if (expected.backer !== undefined) {
+    parseValidatedPubkey(expected.backer, "backer", operation);
+  }
   if (
     expected.feePayer !== undefined &&
     expected.sponsor !== undefined &&
@@ -709,6 +718,16 @@ export function verifyBuiltTransaction(
     );
   }
   const explicitFeePayer = expected.feePayer ?? expected.sponsor;
+  if (
+    explicitFeePayer !== undefined &&
+    expected.backer !== undefined &&
+    explicitFeePayer !== expected.backer
+  ) {
+    throw invalidArg(
+      operation,
+      "expected.backer must match expected.feePayer/expected.sponsor when both are provided",
+    );
+  }
   if (expected.oracleAuthority !== undefined) {
     parseValidatedPubkey(expected.oracleAuthority, "oracleAuthority", operation);
   }
@@ -1020,11 +1039,28 @@ export function verifyBuiltTransaction(
         `route_and_recoup advance account (${advanceAcct}) does not match canonical Advance PDA (${derivedAdvance})`,
       );
     }
+    if (expected.backer !== undefined && backerAcct !== expected.backer) {
+      throw txMismatch(
+        operation,
+        `route_and_recoup backer (${backerAcct}) differs from expected.backer (${expected.backer})`,
+      );
+    }
     if (inspected.fee_payer !== expected.wallet) {
       if (inspected.fee_payer !== backerAcct) {
         throw txMismatch(
           operation,
           `Sponsored finalize_task fee_payer (${inspected.fee_payer}) must equal route_and_recoup backer (${backerAcct})`,
+        );
+      }
+      if (
+        explicitFeePayer === undefined &&
+        expected.backer === undefined &&
+        expectedPayoutPubkey === undefined &&
+        backerAcct !== PINNED_ONBOARDING_BACKER
+      ) {
+        throw txMismatch(
+          operation,
+          `Sponsored finalize_task backer (${backerAcct}) does not match pinned onboarding backer ${PINNED_ONBOARDING_BACKER}`,
         );
       }
       isSponsoredFinalizeRecoup = true;
@@ -1232,6 +1268,16 @@ export function verifyBuiltTransaction(
 
   const isSponsoredClaimOrSubmit =
     (isClaimLifecycle || isSubmitLifecycle) && inspected.fee_payer !== expected.wallet;
+  if (
+    isSponsoredClaimOrSubmit &&
+    expected.backer !== undefined &&
+    inspected.fee_payer !== expected.backer
+  ) {
+    throw txMismatch(
+      operation,
+      `Sponsored fee_payer ${inspected.fee_payer} differs from expected.backer ${expected.backer}`,
+    );
+  }
   const derivedAdvancePda = isSponsoredClaimOrSubmit
     ? advancePda(inspected.fee_payer, expected.wallet)
     : undefined;
@@ -1468,6 +1514,29 @@ export function verifyBuiltTransaction(
         atomicOnboardAdvancePda ?? expectedPayoutPubkey,
         operation,
       );
+    }
+
+    // S16-P1-05 / W3-AUTH-01 (E3-1): Pin implicit atomic onboarding sponsor strictly to
+    // PINNED_ONBOARDING_BACKER unless caller explicitly authorized feePayer, sponsor,
+    // backer, or payoutTo (which was already verified against advancePda(sponsor, wallet)).
+    if (atomicOnboardAdvancePda !== undefined) {
+      if (expected.backer !== undefined && inspected.fee_payer !== expected.backer) {
+        throw txMismatch(
+          operation,
+          `Atomic onboarding sponsor fee_payer ${inspected.fee_payer} differs from expected.backer ${expected.backer}`,
+        );
+      }
+      if (
+        explicitFeePayer === undefined &&
+        expected.backer === undefined &&
+        expectedPayoutPubkey === undefined &&
+        inspected.fee_payer !== PINNED_ONBOARDING_BACKER
+      ) {
+        throw txMismatch(
+          operation,
+          `Atomic onboarding sponsor fee_payer ${inspected.fee_payer} does not match pinned onboarding backer ${PINNED_ONBOARDING_BACKER}`,
+        );
+      }
     }
 
     // Validate companion submit_work

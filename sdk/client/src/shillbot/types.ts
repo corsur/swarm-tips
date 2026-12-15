@@ -70,6 +70,8 @@ export interface PreparedTransactionExpectation {
   taskPda?: string;
   feePayer?: string;
   sponsor?: string;
+  /** Optional alias for pinning an authorized onboarding/recoup backer pubkey. */
+  backer?: string;
   payoutTo?: string;
   expireTaskState?: ExpireTaskState;
   oracleAuthority?: string;

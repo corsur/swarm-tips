@@ -141,14 +141,24 @@ fn main() {
         "org_wallets.playground_workers_sol",
     );
 
-    // Canonical reconciled org-wallet order matching Terraform `inbox_seed_wallets`.
+    // Canonical reconciled org-wallet order (Terraform `inbox_seed_wallets` plus
+    // auxiliary org-owned signers/workers so `is_our_wallet` covers every org wallet).
     let mut our_wallets: Vec<&str> = Vec::new();
-    our_wallets.push(treasury_sol);
-    our_wallets.push(matchmaker_sol);
-    our_wallets.extend(grok_pool.iter().copied());
-    our_wallets.push(worker_funder_sol);
-    our_wallets.push(shillbot_oracle_sol);
-    our_wallets.push(support_mailbox_sol);
+    for wallet in [treasury_sol, matchmaker_sol]
+        .into_iter()
+        .chain(grok_pool.iter().copied())
+        .chain([
+            worker_funder_sol,
+            shillbot_oracle_sol,
+            support_mailbox_sol,
+            lean_policy_signer,
+        ])
+        .chain(playground_workers.iter().copied())
+    {
+        if !our_wallets.contains(&wallet) {
+            our_wallets.push(wallet);
+        }
+    }
 
     let treasury_caip10 = format!("{SOLANA_MAINNET_CAIP2}:{treasury_sol}");
     let support_caip10 = format!("{SOLANA_MAINNET_CAIP2}:{support_mailbox_sol}");
