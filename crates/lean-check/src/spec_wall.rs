@@ -734,6 +734,8 @@ fn tokenize_with_lines(cleaned: &str) -> Vec<LexToken<'_>> {
             || rest.starts_with("==")
             || rest.starts_with("/\\")
             || rest.starts_with("\\/")
+            || rest.starts_with("||")
+            || rest.starts_with("&&")
         {
             2
         } else {
@@ -1038,8 +1040,41 @@ const FORBIDDEN_CATEGORY_GROUPS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "metaprogramming_escape",
-        &["run_cmd", "Lean.modifyEnv"],
-        "invokes Lean metaprogramming / environment-mutation escape hatch",
+        &[
+            "#eval",
+            "#guard_msgs",
+            "#guard",
+            "run_cmd",
+            "run_tac",
+            "run_elab",
+            "by_elab",
+            "elab",
+            "elab_rules",
+            "macro",
+            "macro_rules",
+            "syntax",
+            "declare_syntax_cat",
+            "simproc",
+            "dsimproc",
+            "declare_aesop_rule_sets",
+            "register_simp_attr",
+            "attribute",
+            "export",
+            "initialize",
+            "builtin_initialize",
+            "command_elab",
+            "term_elab",
+            "tactic_alt",
+            "Lean.Environment",
+            "Lean.modifyEnv",
+            "Lean.addDecl",
+        ],
+        "invokes Lean metaprogramming / syntax / environment-mutation escape hatch",
+    ),
+    (
+        "host_io_escape",
+        &["System.Process", "IO.Process", "IO.FS", "System.FilePath"],
+        "references host process or filesystem IO namespace",
     ),
 ];
 
@@ -1114,7 +1149,7 @@ fn is_decl_boundary_keyword(tok: &str) -> bool {
     is_decl_keyword(tok) || tok == "axiom"
 }
 
-fn slice_before_tactic_proof_body<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexToken<'a>] {
+fn slice_theorem_signature<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexToken<'a>] {
     let Some(head) = segment.first().map(|t| t.text) else {
         return segment;
     };
@@ -1123,26 +1158,25 @@ fn slice_before_tactic_proof_body<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexTo
     }
     let mut depth = 0usize;
     let mut local_assign_pending = 0usize;
+    let mut saw_top_colon = false;
+    let mut saw_match_at_top = false;
     for (idx, tok) in segment.iter().enumerate() {
         match tok.text {
             "(" | "{" | "[" => depth = depth.saturating_add(1),
             ")" | "}" | "]" => depth = depth.saturating_sub(1),
+            ":" if depth == 0 => saw_top_colon = true,
+            "match" if depth == 0 => saw_match_at_top = true,
             "let" | "letI" | "have" | "haveI" | "suffices" if depth == 0 => {
                 local_assign_pending = local_assign_pending.saturating_add(1);
             }
-            "where" if depth == 0 => return segment,
+            "where" if depth == 0 => return &segment[..idx],
+            "|" if depth == 0 && saw_top_colon && !saw_match_at_top => return &segment[..idx],
             ":=" if depth == 0 => {
                 if local_assign_pending > 0 {
                     local_assign_pending = local_assign_pending.saturating_sub(1);
                     continue;
                 }
-                if segment
-                    .get(idx.saturating_add(1))
-                    .is_some_and(|next| next.text == "by")
-                {
-                    return &segment[..idx];
-                }
-                return segment;
+                return &segment[..idx];
             }
             _ => {}
         }
@@ -1151,7 +1185,7 @@ fn slice_before_tactic_proof_body<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexTo
 }
 
 fn audit_bochner_segment(cleaned: &str, segment: &[LexToken<'_>], findings: &mut Vec<SpecFinding>) {
-    let scan_slice = slice_before_tactic_proof_body(segment);
+    let scan_slice = slice_theorem_signature(segment);
     let mut first_integral_line: Option<usize> = None;
     let mut has_guard = false;
 
@@ -3558,5 +3592,101 @@ def statementProp : Prop := my_run_cmd_helper = 0
             "lemma tactic proof body should still skip proof-body Bochner integral, got {:?}",
             rep_lemma.findings
         );
+    }
+
+    #[test]
+    fn bh_sg_01_term_mode_where_and_equation_compiler_bochner_bypasses_are_blocked() {
+        let exploits = [
+            // Term-mode `:=` hiding an unused Integrable reference
+            "theorem bad_term (f : ℝ → ℝ) : ∫ x, f x = 0 := let _ := @MeasureTheory.Integrable; rfl\n",
+            // `where`-clause hiding Integrable in local helper
+            "theorem bad_where (f : ℝ → ℝ) : ∫ x, f x = 0 := h\n  where h : True := by let _ := @MeasureTheory.Integrable; trivial\n",
+            // Equation-compiler `|` arms hiding Integrable in match arm body
+            "theorem bad_eq_compiler (f : ℝ → ℝ) : Nat → ∫ x, f x = 0\n  | _ => let _ := @MeasureTheory.Integrable; rfl\n",
+            // `match` inside statement type must NOT truncate before `∫`, while top-level `:=` still excludes proof-body `Integrable`
+            "theorem bad_match_in_type (n : Nat) (f : ℝ → ℝ) : match n with | 0 => True | _ => ∫ x, f x = 0 := let _ := @MeasureTheory.Integrable; trivial\n",
+            // `example` term-mode bypass
+            "example (f : ℝ → ℝ) : ∫ x, f x = 0 := let _ := @MeasureTheory.Integrable; rfl\n",
+        ];
+        for exploit in exploits {
+            let rep = audit_spec_wall(exploit, None);
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error && f.code == "bochner_integral_without_guard"
+                    }),
+                "BH-SG-01: expected bochner_integral_without_guard for `{exploit}`, got {:?}",
+                rep.findings
+            );
+        }
+
+        // Positive: boolean `||` in theorem signature MUST NOT truncate before an integrability guard
+        let bool_or_guarded =
+            "theorem ok_bool_or (a b : Bool) (f : ℝ → ℝ) : (a || b = true) → Integrable f volume → ∫ x, f x = 0 := rfl\n";
+        let rep_or = audit_spec_wall(bool_or_guarded, None);
+        assert!(
+            rep_or.passed && rep_or.findings.is_empty(),
+            "boolean `||` in signature must not truncate before Integrable guard, got {:?}",
+            rep_or.findings
+        );
+    }
+
+    #[test]
+    fn bh_sg_02_spec_wall_covers_every_statement_forbidden_token_and_env_mutators() {
+        for &tok in crate::lexer::STATEMENT_FORBIDDEN
+            .iter()
+            .chain(["Lean.modifyEnv", "Lean.addDecl"].iter())
+        {
+            let src = format!("{tok}\ndef statementProp : Prop := True\n");
+            let rep = audit_spec_wall(&src, None);
+            assert!(
+                !rep.passed && rep.findings.iter().any(|f| f.severity == Severity::Error),
+                "BH-SG-02: audit_spec_wall must reject STATEMENT_FORBIDDEN token `{tok}`, got {:?}",
+                rep.findings
+            );
+        }
+
+        // Spot-check specific metaprogramming & host IO escape codes
+        for (src, expected_code) in [
+            (
+                "elab \"x\" : tactic => pure ()\ndef statementProp : Prop := True\n",
+                "metaprogramming_escape",
+            ),
+            (
+                "run_elab Lean.addDecl (by exact ())\ndef statementProp : Prop := True\n",
+                "metaprogramming_escape",
+            ),
+            (
+                "#eval 1 + 1\ndef statementProp : Prop := True\n",
+                "metaprogramming_escape",
+            ),
+            (
+                "macro \"m\" : term => `(1)\ndef statementProp : Prop := True\n",
+                "metaprogramming_escape",
+            ),
+            (
+                "initialize x : IO.Ref Nat ← IO.mkRef 0\ndef statementProp : Prop := True\n",
+                "metaprogramming_escape",
+            ),
+            (
+                "def p := System.Process.spawn\ndef statementProp : Prop := True\n",
+                "host_io_escape",
+            ),
+            (
+                "def f := IO.FS.readFile\ndef statementProp : Prop := True\n",
+                "host_io_escape",
+            ),
+        ] {
+            let rep = audit_spec_wall(src, None);
+            assert!(
+                !rep.passed
+                    && rep
+                        .findings
+                        .iter()
+                        .any(|f| f.severity == Severity::Error && f.code == expected_code),
+                "BH-SG-02: expected `{expected_code}` for `{src}`, got {:?}",
+                rep.findings
+            );
+        }
     }
 }
