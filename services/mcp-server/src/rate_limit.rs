@@ -30,6 +30,10 @@ pub const PUBLIC_GET_PER_MINUTE: usize = PUBLIC_READ_PER_MINUTE;
 /// Public HTTP write limit (`POST`, `DELETE`, etc. on REST write routes): 60 requests per minute.
 pub const PUBLIC_WRITE_PER_MINUTE: usize = 60;
 
+/// Per-IP ceiling on authenticated `POST /v1/comms/rooms/*/messages` writes so
+/// rotating free `$0` wallets from one IP cannot bypass HTTP write rate limiting (`S09b-P1-01`).
+pub const COMMS_WRITE_IP_PER_MINUTE: usize = 240;
+
 const WINDOW_SECS: u64 = 60;
 const X_FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
 
@@ -206,6 +210,9 @@ pub fn caller_rate_key(headers: &HeaderMap) -> String {
 pub struct HttpRateLimiters {
     pub read: Arc<RateLimiter>,
     pub write: Arc<RateLimiter>,
+    /// Per-IP ceiling enforced alongside per-wallet limits on
+    /// `POST /v1/comms/rooms/*/messages` (`S09b-P1-01`).
+    pub comms_write_ip: Arc<RateLimiter>,
     /// Optional HS256 JWT secret used strictly to key authenticated
     /// `POST /v1/comms/rooms/*/messages` write limits by verified wallet
     /// (preventing multi-agent NAT fleets from sharing one IP write bucket
@@ -225,6 +232,7 @@ impl HttpRateLimiters {
         Self {
             read: Arc::new(RateLimiter::new(PUBLIC_GET_PER_MINUTE, window)),
             write: Arc::new(RateLimiter::new(PUBLIC_WRITE_PER_MINUTE, window)),
+            comms_write_ip: Arc::new(RateLimiter::new(COMMS_WRITE_IP_PER_MINUTE, window)),
             jwt_secret,
         }
     }
@@ -290,11 +298,11 @@ pub async fn enforce_http_rate_limit(
         return next.run(req).await;
     }
 
-    let key = if is_comms_room_message_write(method, path) {
+    let ip_key = caller_rate_key(req.headers());
+    let wallet_key = if is_comms_room_message_write(method, path) {
         verified_wallet_rate_key(req.headers(), limiters.jwt_secret.as_deref())
-            .unwrap_or_else(|| caller_rate_key(req.headers()))
     } else {
-        caller_rate_key(req.headers())
+        None
     };
     let limiter = if uses_read_or_rpc_bucket(method, path) {
         &limiters.read
@@ -302,7 +310,28 @@ pub async fn enforce_http_rate_limit(
         &limiters.write
     };
 
-    if let Err(retry_after_secs) = limiter.check(&key) {
+    if let Some(ref wkey) = wallet_key {
+        if let Err(retry_after_secs) = limiters.comms_write_ip.check(&ip_key) {
+            tracing::warn!(
+                event = "http_rate_limited",
+                method = %method,
+                path = %path,
+                retry_after_secs,
+                "HTTP comms write rejected by per-IP ceiling"
+            );
+            return too_many_requests_response(retry_after_secs);
+        }
+        if let Err(retry_after_secs) = limiter.check(wkey) {
+            tracing::warn!(
+                event = "http_rate_limited",
+                method = %method,
+                path = %path,
+                retry_after_secs,
+                "HTTP request rejected by bounded wallet rate limiter"
+            );
+            return too_many_requests_response(retry_after_secs);
+        }
+    } else if let Err(retry_after_secs) = limiter.check(&ip_key) {
         tracing::warn!(
             event = "http_rate_limited",
             method = %method,
@@ -433,6 +462,11 @@ mod tests {
                 Duration::from_secs(60),
                 16,
             )),
+            comms_write_ip: Arc::new(RateLimiter::with_max_buckets(
+                4,
+                Duration::from_secs(60),
+                16,
+            )),
             jwt_secret: None,
         };
 
@@ -524,6 +558,11 @@ mod tests {
                 Duration::from_secs(60),
                 16,
             )),
+            comms_write_ip: Arc::new(RateLimiter::with_max_buckets(
+                4,
+                Duration::from_secs(60),
+                16,
+            )),
             jwt_secret: None,
         };
 
@@ -581,5 +620,92 @@ mod tests {
             .await
             .expect("post /mcp 4");
         assert_eq!(r4.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn s09b_p1_01_comms_write_ip_ceiling_blocks_wallet_rotation_from_single_ip() {
+        use base64::Engine as _;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let secret = "rate-limit-comms-ip-test-secret-0123456789";
+        let mint_jwt = |wallet: &str| {
+            let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+            let exp = chrono::Utc::now().timestamp().saturating_add(3600);
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "wallet": wallet,
+                    "exp": exp,
+                    "typ": "user",
+                    "aud": ["mcp"],
+                }))
+                .unwrap(),
+            );
+            let input = format!("{header}.{payload}");
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(input.as_bytes());
+            let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(mac.finalize().into_bytes());
+            format!("{input}.{sig}")
+        };
+
+        let limiters = HttpRateLimiters {
+            read: Arc::new(RateLimiter::with_max_buckets(
+                10,
+                Duration::from_secs(60),
+                16,
+            )),
+            write: Arc::new(RateLimiter::with_max_buckets(
+                10,
+                Duration::from_secs(60),
+                16,
+            )),
+            comms_write_ip: Arc::new(RateLimiter::with_max_buckets(
+                2,
+                Duration::from_secs(60),
+                16,
+            )),
+            jwt_secret: Some(secret.to_string()),
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/comms/rooms/{room_id}/messages",
+                axum::routing::post(|| async { "sent" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                limiters,
+                enforce_http_rate_limit,
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        // Rotate 3 distinct fresh wallets from the same IP; 3rd must hit comms_write_ip ceiling (cap=2).
+        for idx in 0..3u8 {
+            let wallet = solana_sdk::pubkey::Pubkey::new_from_array([idx + 10; 32]).to_string();
+            let jwt = mint_jwt(&wallet);
+            let resp = client
+                .post(format!("http://{addr}/v1/comms/rooms/swarm:test/messages"))
+                .header("x-forwarded-for", "198.51.100.77")
+                .bearer_auth(jwt)
+                .send()
+                .await
+                .unwrap();
+            if idx < 2 {
+                assert_eq!(resp.status(), StatusCode::OK);
+            } else {
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rotating wallets from a single IP must hit comms_write_ip ceiling"
+                );
+            }
+        }
     }
 }

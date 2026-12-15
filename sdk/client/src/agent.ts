@@ -72,6 +72,7 @@ import {
   type ListProofsOptions,
   type PreflightTaskRequest,
   type PreflightTaskResponse,
+  type PreparedEvmCallExpectation,
   type PreparedTransactionResponse,
   type ProofsResponse,
   type SubmitTaskRequest,
@@ -81,6 +82,7 @@ import {
   type UploadLeanArtifactResult,
 } from "./shillbot/api.js";
 import {
+  PINNED_ONBOARDING_BACKER,
   signBroadcastPreparedTransaction,
   validatePreparedTransaction,
 } from "./shillbot/prepared.js";
@@ -88,10 +90,12 @@ import {
   EXTENSION_CREDIT_PROGRAM_ID,
   SHILLBOT_PROGRAM_ID,
   advancePda,
+  agentStatePda,
   decodeExtensionCreditAdvance,
   inspectTransaction,
   openAdvanceDiscriminator,
   shillbotInstructionDiscriminator,
+  taskPda,
 } from "./shillbot/index.js";
 import type { EvmSwarmSigner, SolanaSwarmSigner, SwarmSigner } from "./signer/types.js";
 import {
@@ -152,8 +156,18 @@ export interface SwarmAgentOptions {
   maxNetworkFeeLamports?: bigint;
   /** Maximum EVM gas price ceiling (`maxFeePerGas`) in wei; default `50_000_000_000n` = 50 gwei (C9). */
   maxNetworkFeeWei?: bigint;
+  /** When `true`, require caller-pinned `taskPda` (or derivable `client` + `nonce`) on Solana actions instead of trusting `prepared.task_pda` (`S16-P1-01`). */
+  strictTaskPda?: boolean;
   fetch?: typeof fetch;
 }
+
+export type ExpectedEvmCallOptions = Omit<
+  PreparedEvmCallExpectation,
+  "action" | "chain" | "maxValueWei"
+> & {
+  /** Exact expected `value_wei` on `create` (pins against compromised API escrow overcharge). */
+  valueWei?: bigint;
+};
 
 export type TaskLifecycleStep =
   | "claim"
@@ -197,10 +211,24 @@ export interface ExecuteTaskOptions {
   /** Automatically call `onboard()` if `?sponsor=auto` returns self-paid on an underfunded wallet; default `true`. */
   autoOnboard?: boolean;
   connection?: Connection;
+  /** Optional EVM chain selector override (e.g. `"eip155:84532"`, `"base-sepolia"`). */
+  chain?: string;
+  /** Caller-pinned Solana task PDA (base58) verified independently of `prepared.task_pda` (`S16-P1-01`). */
+  taskPda?: string;
+  /** Optional Solana task creator wallet (base58) used with `nonce` to independently derive `taskPda(nonce, client)`. */
+  client?: string;
+  /** Optional Solana task nonce used with `client` (or signer address on `create`) to derive `taskPda`. */
+  nonce?: bigint | number | string;
+  /** When `true`, refuse to fall back to server-supplied `prepared.task_pda` if neither `taskPda` nor derivable `(client, nonce)` is provided. */
+  strictTaskPda?: boolean;
   /** Optional explicit sponsor fee payer pubkey (base58). */
   feePayer?: string;
+  /** Optional explicit onboarding/recoup backer pubkey (base58). */
+  backer?: string;
   /** Explicit authorized payout destination pubkey (base58) when `set_payout_to` is expected. */
   payoutTo?: string;
+  /** Caller-pinned EVM calldata expectations forwarded to `validatePreparedEvmCall` (`S16-P1-01`). */
+  expectedEvmCall?: ExpectedEvmCallOptions;
   /** Optional inline Lean 4 proof source forwarded as `proof_lean` on `POST /tasks/:id/submit`. */
   proofLean?: string;
   /** Optional uploaded Lean artifact session ID returned by `POST /tasks/:id/uploads`. */
@@ -269,6 +297,128 @@ function extractBodyBigInt(
     if (typeof val === "string" && /^\d+$/.test(val.trim())) return BigInt(val.trim());
   }
   return undefined;
+}
+
+function extractBodyBytes32(
+  body: unknown,
+  keys: readonly string[],
+): `0x${string}` | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const rec = body as Record<string, unknown>;
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && /^0x[0-9a-fA-F]{64}$/.test(val.trim())) {
+      return val.trim().toLowerCase() as `0x${string}`;
+    }
+  }
+  return undefined;
+}
+
+function extractBodyBoolean(
+  body: unknown,
+  keys: readonly string[],
+): boolean | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const rec = body as Record<string, unknown>;
+  for (const key of keys) {
+    if (typeof rec[key] === "boolean") return rec[key] as boolean;
+  }
+  return undefined;
+}
+
+function extractBodySafeUint(
+  body: unknown,
+  keys: readonly string[],
+): number | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const rec = body as Record<string, unknown>;
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) return val;
+    if (typeof val === "string" && /^\d+$/.test(val.trim())) {
+      const parsed = Number(val.trim());
+      if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function extractEvmCreateExpectations(
+  body: unknown,
+  override?: ExpectedEvmCallOptions,
+): ExpectedEvmCallOptions | undefined {
+  const fromBody: ExpectedEvmCallOptions = {};
+  const statementCommitment = extractBodyBytes32(body, [
+    "statement_commitment",
+    "statementCommitment",
+  ]);
+  if (statementCommitment !== undefined) fromBody.statementCommitment = statementCommitment;
+  const policyId = extractBodyBytes32(body, ["policy_id", "policyId"]);
+  if (policyId !== undefined) fromBody.policyId = policyId;
+  const verificationKind = extractBodySafeUint(body, ["verification_kind", "verificationKind"]);
+  if (verificationKind !== undefined && verificationKind <= 255) {
+    fromBody.verificationKind = verificationKind;
+  }
+  const deadline = extractBodyBigInt(body, ["deadline", "deadline_unix"]);
+  if (deadline !== undefined && deadline >= 0n && deadline <= 0xffff_ffff_ffff_ffffn) {
+    fromBody.deadline = deadline;
+  }
+  const requiresApproval = extractBodyBoolean(body, ["requires_approval", "requiresApproval"]);
+  if (requiresApproval !== undefined) fromBody.requiresApproval = requiresApproval;
+
+  const merged: ExpectedEvmCallOptions = {
+    ...fromBody,
+    ...(override ?? {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function parseOptionalNonceBigInt(
+  nonce: bigint | number | string | undefined,
+  operation: string,
+): bigint | undefined {
+  if (nonce === undefined) return undefined;
+  let parsed: bigint;
+  if (typeof nonce === "bigint") {
+    parsed = nonce;
+  } else if (typeof nonce === "number") {
+    if (!Number.isSafeInteger(nonce) || nonce < 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation,
+        message: "Expected Solana task nonce must be a non-negative safe integer",
+      });
+    }
+    parsed = BigInt(nonce);
+  } else if (typeof nonce === "string" && /^\d+$/.test(nonce.trim())) {
+    parsed = BigInt(nonce.trim());
+  } else {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "Expected Solana task nonce must be a non-negative integer",
+    });
+  }
+  if (parsed < 0n || parsed > 0xffff_ffff_ffff_ffffn) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "Expected Solana task nonce is out of u64 range",
+    });
+  }
+  return parsed;
+}
+
+function hasOpenAdvanceInstruction(
+  inspected: ReturnType<typeof inspectTransaction>,
+): boolean {
+  const creditId = EXTENSION_CREDIT_PROGRAM_ID.toBase58();
+  const openAdvDisc = openAdvanceDiscriminator();
+  return inspected.instructions.some((ix) => {
+    if (ix.program_id !== creditId) return false;
+    const data = Buffer.from(ix.data_base64, "base64");
+    return data.length >= 8 && data.subarray(0, 8).equals(openAdvDisc);
+  });
 }
 
 /**
@@ -347,6 +497,7 @@ export class SwarmAgent {
   readonly maxEscrowSpendWei: bigint;
   readonly maxNetworkFeeLamports: bigint;
   readonly maxNetworkFeeWei: bigint;
+  readonly strictTaskPda: boolean;
 
   private readonly signer?: SwarmSigner;
   private readonly fetchImpl: FetchLike;
@@ -433,12 +584,31 @@ export class SwarmAgent {
     buildFinalize: (id: string) => Promise<PreparedTransactionResponse>;
     finalizeAndExecute: (
       id: string,
-      opts?: { connection?: Connection; payoutTo?: string },
+      opts?: {
+        connection?: Connection;
+        chain?: string;
+        taskPda?: string;
+        client?: string;
+        nonce?: bigint | number | string;
+        strictTaskPda?: boolean;
+        feePayer?: string;
+        backer?: string;
+        payoutTo?: string;
+        expectedEvmCall?: ExpectedEvmCallOptions;
+      },
     ) => Promise<ExecutedTaskResult>;
     buildExpire: (id: string) => Promise<PreparedTransactionResponse>;
     expireAndExecute: (
       id: string,
-      opts?: { connection?: Connection; chain?: string },
+      opts?: {
+        connection?: Connection;
+        chain?: string;
+        taskPda?: string;
+        client?: string;
+        nonce?: bigint | number | string;
+        strictTaskPda?: boolean;
+        expectedEvmCall?: ExpectedEvmCallOptions;
+      },
     ) => Promise<ExecutedTaskResult>;
     nextAction: (task: Record<string, unknown>) => NextTaskAction;
     verifyVow: (
@@ -482,17 +652,40 @@ export class SwarmAgent {
     fundAndExecute: (
       id: string,
       body: unknown,
-      opts?: { connection?: Connection; chain?: string },
+      opts?: {
+        connection?: Connection;
+        chain?: string;
+        taskPda?: string;
+        nonce?: bigint | number | string;
+        strictTaskPda?: boolean;
+        expectedEvmCall?: ExpectedEvmCallOptions;
+      },
     ) => Promise<ExecutedTaskResult>;
     approve: (id: string) => Promise<PreparedTransactionResponse>;
     approveAndExecute: (
       id: string,
-      opts?: { connection?: Connection; chain?: string },
+      opts?: {
+        connection?: Connection;
+        chain?: string;
+        taskPda?: string;
+        client?: string;
+        nonce?: bigint | number | string;
+        strictTaskPda?: boolean;
+        expectedEvmCall?: ExpectedEvmCallOptions;
+      },
     ) => Promise<ExecutedTaskResult>;
     expire: (id: string) => Promise<PreparedTransactionResponse>;
     expireAndExecute: (
       id: string,
-      opts?: { connection?: Connection; chain?: string },
+      opts?: {
+        connection?: Connection;
+        chain?: string;
+        taskPda?: string;
+        client?: string;
+        nonce?: bigint | number | string;
+        strictTaskPda?: boolean;
+        expectedEvmCall?: ExpectedEvmCallOptions;
+      },
     ) => Promise<ExecutedTaskResult>;
   };
 
@@ -603,6 +796,7 @@ export class SwarmAgent {
     this.maxEscrowSpendWei = options.maxEscrowSpendWei ?? 0n;
     this.maxNetworkFeeLamports = options.maxNetworkFeeLamports ?? 100_000n;
     this.maxNetworkFeeWei = options.maxNetworkFeeWei ?? DEFAULT_MAX_NETWORK_FEE_WEI;
+    this.strictTaskPda = options.strictTaskPda ?? false;
     this.signer = options.signer;
 
     const rawFetch = options.fetch ?? globalThis.fetch;
@@ -769,7 +963,15 @@ export class SwarmAgent {
         const prepared = await self.tasks.buildFinalize(id);
         return self.executePreparedAction(id, "finalize", prepared, {
           connection: opts?.connection,
+          chain: opts?.chain,
+          taskPda: opts?.taskPda,
+          client: opts?.client,
+          nonce: opts?.nonce,
+          strictTaskPda: opts?.strictTaskPda,
+          feePayer: opts?.feePayer,
+          backer: opts?.backer,
           payoutTo: opts?.payoutTo,
+          expectedEvmCall: opts?.expectedEvmCall,
         });
       },
       buildExpire: (id) => self.shillbotClient.buildExpire(id),
@@ -778,6 +980,11 @@ export class SwarmAgent {
         return self.executePreparedAction(id, "expire", prepared, {
           connection: opts?.connection,
           chain: opts?.chain,
+          taskPda: opts?.taskPda,
+          client: opts?.client,
+          nonce: opts?.nonce,
+          strictTaskPda: opts?.strictTaskPda,
+          expectedEvmCall: opts?.expectedEvmCall,
         });
       },
       nextAction: (task) => SwarmAgent.adviseNextAction(task),
@@ -842,12 +1049,19 @@ export class SwarmAgent {
             message: `Requested escrow ${requestedWei} wei exceeds maxEscrowSpendWei (${self.maxEscrowSpendWei})`,
           });
         }
+        const bodyNonce = extractBodyBigInt(body, ["nonce", "task_nonce"]);
+        const expectedEvmCall = extractEvmCreateExpectations(body, opts?.expectedEvmCall);
 
         const prepared = await self.shillbotClient.fundCampaignTask(id, body);
         return self.executePreparedAction(prepared.task_id ?? id, "create", prepared, {
           connection: opts?.connection,
           chain: opts?.chain,
+          taskPda: opts?.taskPda,
+          nonce: opts?.nonce ?? bodyNonce,
+          strictTaskPda: opts?.strictTaskPda,
           expectedEscrowLamports: requestedLamports,
+          expectedEscrowWei: requestedWei,
+          expectedEvmCall,
         });
       },
       approve: (id) => self.shillbotClient.approveTask(id),
@@ -856,6 +1070,11 @@ export class SwarmAgent {
         return self.executePreparedAction(id, "approve", prepared, {
           connection: opts?.connection,
           chain: opts?.chain,
+          taskPda: opts?.taskPda,
+          client: opts?.client,
+          nonce: opts?.nonce,
+          strictTaskPda: opts?.strictTaskPda,
+          expectedEvmCall: opts?.expectedEvmCall,
         });
       },
       expire: (id) => self.shillbotClient.buildExpire(id),
@@ -864,6 +1083,11 @@ export class SwarmAgent {
         return self.executePreparedAction(id, "expire", prepared, {
           connection: opts?.connection,
           chain: opts?.chain,
+          taskPda: opts?.taskPda,
+          client: opts?.client,
+          nonce: opts?.nonce,
+          strictTaskPda: opts?.strictTaskPda,
+          expectedEvmCall: opts?.expectedEvmCall,
         });
       },
     };
@@ -1048,9 +1272,65 @@ export class SwarmAgent {
     );
     return this.executePreparedAction(id, "verify", prepared, {
       connection: opts?.connection,
+      chain: opts?.chain,
+      taskPda: opts?.taskPda,
+      client: opts?.client,
+      nonce: opts?.nonce,
+      strictTaskPda: opts?.strictTaskPda,
       feePayer: opts?.feePayer,
+      backer: opts?.backer,
       payoutTo: opts?.payoutTo,
+      expectedEvmCall: opts?.expectedEvmCall,
     });
+  }
+
+  private resolveExpectedSolanaTaskPda(
+    action: Action,
+    preparedTaskPda: string | undefined,
+    signerAddress: string,
+    opts: {
+      taskPda?: string;
+      client?: string;
+      nonce?: bigint | number | string;
+      strictTaskPda?: boolean;
+    },
+  ): string | undefined {
+    const operation = action === "create" ? "campaigns.fundAndExecute" : `tasks.${action}AndExecute`;
+    let pinnedTaskPda = opts.taskPda;
+    if (pinnedTaskPda === undefined && opts.nonce !== undefined) {
+      const nonceBigInt = parseOptionalNonceBigInt(opts.nonce, operation);
+      const clientB58 = opts.client ?? (action === "create" ? signerAddress : undefined);
+      if (nonceBigInt !== undefined && clientB58 !== undefined) {
+        try {
+          pinnedTaskPda = taskPda(nonceBigInt, new PublicKey(clientB58)).toBase58();
+        } catch {
+          throw new SwarmClientError({
+            code: "INVALID_ARGUMENT",
+            operation,
+            message: `Invalid Solana client public key for taskPda derivation: ${clientB58}`,
+          });
+        }
+      }
+    }
+    if (pinnedTaskPda !== undefined) {
+      if (preparedTaskPda !== undefined && preparedTaskPda !== pinnedTaskPda) {
+        throw new SwarmClientError({
+          code: "TRANSACTION_MISMATCH",
+          operation,
+          message: `Prepared task_pda ${preparedTaskPda} differs from expected ${pinnedTaskPda}`,
+        });
+      }
+      return pinnedTaskPda;
+    }
+    const strict = opts.strictTaskPda ?? this.strictTaskPda;
+    if (strict) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation,
+        message: `strictTaskPda is enabled: caller must pin taskPda (or client + nonce) for ${action} instead of trusting server-supplied prepared.task_pda`,
+      });
+    }
+    return preparedTaskPda;
   }
 
   private requireSigner(): SwarmSigner {
@@ -1239,6 +1519,7 @@ export class SwarmAgent {
             this.signer.address,
             connection,
             opts?.payoutTo,
+            opts?.feePayer ?? opts?.backer,
           )
         : opts?.payoutTo;
     let payoutToResolved = Boolean(connection && this.signer?.chain === "solana");
@@ -1251,12 +1532,24 @@ export class SwarmAgent {
       sponsorMode !== "none" &&
       this.signer?.chain === "solana"
     ) {
+      const expectedPreSponsorTaskPda = this.resolveExpectedSolanaTaskPda(
+        action,
+        prepared.task_pda,
+        this.signer.address,
+        {
+          taskPda: opts?.taskPda,
+          client: opts?.client,
+          nonce: opts?.nonce,
+          strictTaskPda: opts?.strictTaskPda,
+        },
+      );
       const inspected = validatePreparedTransaction(preSponsorTx, {
         action,
         network: this.network,
         wallet: this.signer.address,
-        taskPda: prepared.task_pda,
+        taskPda: expectedPreSponsorTaskPda,
         ...(opts?.feePayer !== undefined ? { feePayer: opts.feePayer } : {}),
+        ...(opts?.backer !== undefined ? { backer: opts.backer } : {}),
         ...(resolvedPayoutTo !== undefined ? { payoutTo: resolvedPayoutTo } : {}),
       });
       if (
@@ -1299,21 +1592,27 @@ export class SwarmAgent {
 
     return this.executePreparedAction(id, action, prepared, {
       connection,
+      chain: opts?.chain,
+      taskPda: opts?.taskPda,
+      client: opts?.client,
+      nonce: opts?.nonce,
+      strictTaskPda: opts?.strictTaskPda,
       feePayer: effectiveFeePayer,
+      backer: opts?.backer,
       payoutTo: resolvedPayoutTo,
       payoutToResolved,
       contentId: expectedContentId,
+      expectedEvmCall: opts?.expectedEvmCall,
     });
   }
 
   /**
-   * Resolve an authorized `payoutTo` pubkey (`P1-2` / `HIGH-02` / `P0-02`):
+   * Resolve an authorized `payoutTo` pubkey (`P1-2` / `HIGH-02` / `P0-02` / `S16-P1-05`):
    * - If caller explicitly passed `explicitPayoutTo`, return it verbatim.
    * - If the transaction itself is a zero-extraction atomic onboarding M2 bundle containing
    *   `extension_credit::open_advance(advance=candidatePayoutTo, backer=fee_payer, recipient=walletAddress)`,
-   *   accept `advancePda(fee_payer, walletAddress)` directly because the Advance PDA is initialized
-   *   atomically inside the same transaction (`verifyBuiltTransaction` independently validates the
-   *   full `submit_extension -> open_advance(<=1.6M) -> claim_task -> set_payout_to -> submit_work -> verify_task_attested` tuple).
+   *   accept `advancePda(fee_payer, walletAddress)` ONLY when `fee_payer` matches
+   *   `explicitBackerOrFeePayer ?? PINNED_ONBOARDING_BACKER` (`S16-P1-05` / `W3-AUTH-01`).
    * - Otherwise, NEVER trust `advance_backer` or `required_payout_to` from the API response alone:
    *   1. When `advance_backer` is provided, verify `advancePda(advance_backer, walletAddress) === candidatePayoutTo`.
    *   2. Fetch the PDA on-chain via `connection.getAccountInfo(candidatePk, "confirmed")` and require:
@@ -1330,6 +1629,7 @@ export class SwarmAgent {
     walletAddress: string | undefined,
     connection: Connection,
     explicitPayoutTo?: string,
+    explicitBackerOrFeePayer?: string,
   ): Promise<string | undefined> {
     if (explicitPayoutTo !== undefined) {
       return explicitPayoutTo;
@@ -1355,12 +1655,13 @@ export class SwarmAgent {
         candidatePk = new PublicKey(candidatePayoutTo);
       }
 
-      // Check whether this tx itself atomically opens the Advance PDA (`P0-02`).
+      // Check whether this tx itself atomically opens the Advance PDA (`P0-02` / `S16-P1-05`).
       if (encodedTx) {
         try {
           const inspected = inspectTransaction(encodedTx);
           const openAdvDisc = openAdvanceDiscriminator();
           const creditId = EXTENSION_CREDIT_PROGRAM_ID.toBase58();
+          const allowedAtomicBacker = explicitBackerOrFeePayer ?? PINNED_ONBOARDING_BACKER;
           const hasMatchingOpenAdvance = inspected.instructions.some((ix) => {
             if (ix.program_id !== creditId || ix.accounts.length !== 5) return false;
             const data = Buffer.from(ix.data_base64, "base64");
@@ -1368,6 +1669,7 @@ export class SwarmAgent {
             const [advAcct, , backerAcct, recipientAcct] = ix.accounts;
             if (
               backerAcct !== inspected.fee_payer ||
+              backerAcct !== allowedAtomicBacker ||
               recipientAcct !== walletAddress ||
               advAcct !== candidatePk.toBase58()
             ) {
@@ -1421,8 +1723,15 @@ export class SwarmAgent {
     opts: {
       connection?: Connection;
       chain?: string;
+      taskPda?: string;
+      client?: string;
+      nonce?: bigint | number | string;
+      strictTaskPda?: boolean;
       expectedEscrowLamports?: bigint;
+      expectedEscrowWei?: bigint;
+      expectedEvmCall?: ExpectedEvmCallOptions;
       feePayer?: string;
+      backer?: string;
       payoutTo?: string;
       payoutToResolved?: boolean;
       contentId?: string;
@@ -1431,7 +1740,11 @@ export class SwarmAgent {
     const signer = this.requireSigner();
 
     if (prepared.evm_call && signer.chain === "evm") {
-      return this.executeEvmAction(id, action, prepared, signer, opts.chain);
+      return this.executeEvmAction(id, action, prepared, signer, {
+        chain: opts.chain,
+        expectedEscrowWei: opts.expectedEscrowWei,
+        expectedEvmCall: opts.expectedEvmCall,
+      });
     }
     if (signer.chain !== "solana") {
       throw new SwarmClientError({
@@ -1448,7 +1761,11 @@ export class SwarmAgent {
     action: Action,
     prepared: PreparedTransactionResponse,
     signer: EvmSwarmSigner,
-    chain?: string,
+    opts: {
+      chain?: string;
+      expectedEscrowWei?: bigint;
+      expectedEvmCall?: ExpectedEvmCallOptions;
+    } = {},
   ): Promise<ExecutedTaskResult> {
     if (!signer.sendTransaction) {
       throw new SwarmClientError({
@@ -1497,11 +1814,39 @@ export class SwarmAgent {
         message: `EVM escrow value ${callValueWei} wei exceeds maxEscrowSpendWei (${this.maxEscrowSpendWei})`,
       });
     }
+    const evmExp = opts.expectedEvmCall;
+    const inferredTaskId =
+      action !== "create" && evmExp?.taskId === undefined && /^\d+$/.test(id.trim())
+        ? BigInt(id.trim())
+        : evmExp?.taskId;
     const validated = validatePreparedEvmCall(prepared.evm_call, {
       action,
-      chain,
+      chain: opts.chain,
       maxValueWei: action === "create" ? this.maxEscrowSpendWei : 0n,
+      ...(inferredTaskId !== undefined ? { taskId: inferredTaskId } : {}),
+      ...(evmExp?.contentIdHash !== undefined ? { contentIdHash: evmExp.contentIdHash } : {}),
+      ...(evmExp?.artifactHash !== undefined ? { artifactHash: evmExp.artifactHash } : {}),
+      ...(evmExp?.statementCommitment !== undefined
+        ? { statementCommitment: evmExp.statementCommitment }
+        : {}),
+      ...(evmExp?.policyId !== undefined ? { policyId: evmExp.policyId } : {}),
+      ...(evmExp?.verificationKind !== undefined
+        ? { verificationKind: evmExp.verificationKind }
+        : {}),
+      ...(evmExp?.deadline !== undefined ? { deadline: evmExp.deadline } : {}),
+      ...(evmExp?.requiresApproval !== undefined
+        ? { requiresApproval: evmExp.requiresApproval }
+        : {}),
+      ...(evmExp?.score !== undefined ? { score: evmExp.score } : {}),
     });
+    const expectedValueWei = evmExp?.valueWei ?? opts.expectedEscrowWei;
+    if (expectedValueWei !== undefined && validated.value !== expectedValueWei) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation: action === "create" ? "campaigns.fundAndExecute" : `tasks.${action}AndExecute`,
+        message: `Prepared EVM call value ${validated.value} wei differs from requested ${expectedValueWei} wei`,
+      });
+    }
     if (signer.chainId !== undefined) {
       const normalizedSignerChain = normalizeEvmChainId(signer.chainId);
       if (normalizedSignerChain !== validated.chain) {
@@ -1544,8 +1889,13 @@ export class SwarmAgent {
     signer: SolanaSwarmSigner,
     opts: {
       connection?: Connection;
+      taskPda?: string;
+      client?: string;
+      nonce?: bigint | number | string;
+      strictTaskPda?: boolean;
       expectedEscrowLamports?: bigint;
       feePayer?: string;
+      backer?: string;
       payoutTo?: string;
       payoutToResolved?: boolean;
       contentId?: string;
@@ -1592,6 +1942,41 @@ export class SwarmAgent {
     }
 
     const connection = opts.connection ?? new Connection(this.rpcUrl, "confirmed");
+    // S16-P1-05: Reject unsolicited atomic onboarding bundles on wallets that already have an
+    // initialized on-chain AgentState (prevents unsolicited open_advance / AdvanceDefaulted griefing).
+    if (
+      action === "verify" &&
+      opts.feePayer === undefined &&
+      opts.backer === undefined &&
+      opts.payoutTo === undefined &&
+      hasOpenAdvanceInstruction(preInspected) &&
+      typeof connection.getAccountInfo === "function"
+    ) {
+      const existingAgentState = await connection.getAccountInfo(
+        agentStatePda(new PublicKey(signer.address)),
+        "confirmed",
+      );
+      if (existingAgentState !== null && existingAgentState.lamports > 0) {
+        throw new SwarmClientError({
+          code: "TRANSACTION_MISMATCH",
+          operation: "tasks.verifyAndExecute",
+          message:
+            "Refusing unsolicited atomic onboarding bundle: wallet AgentState already exists on-chain",
+        });
+      }
+    }
+
+    const expectedTaskPda = this.resolveExpectedSolanaTaskPda(
+      action,
+      prepared.task_pda,
+      signer.address,
+      {
+        taskPda: opts.taskPda,
+        client: opts.client,
+        nonce: opts.nonce,
+        strictTaskPda: opts.strictTaskPda,
+      },
+    );
     const resolvedPayoutTo = opts.payoutToResolved
       ? opts.payoutTo
       : await SwarmAgent.resolveVerifiedAdvancePayoutTo(
@@ -1599,13 +1984,15 @@ export class SwarmAgent {
           signer.address,
           connection,
           opts.payoutTo,
+          opts.feePayer ?? opts.backer,
         );
     const expected = {
       action,
       network: this.network,
       wallet: signer.address,
-      taskPda: prepared.task_pda,
+      taskPda: expectedTaskPda,
       ...(opts.feePayer !== undefined ? { feePayer: opts.feePayer } : {}),
+      ...(opts.backer !== undefined ? { backer: opts.backer } : {}),
       ...(resolvedPayoutTo !== undefined ? { payoutTo: resolvedPayoutTo } : {}),
       ...(opts.contentId !== undefined ? { contentId: opts.contentId } : {}),
       ...(action === "create" && opts.expectedEscrowLamports !== undefined
@@ -1624,7 +2011,7 @@ export class SwarmAgent {
     const confirmation = await this.shillbotClient.confirmTask(id, {
       tx_signature: signature,
       action,
-      task_pda: prepared.task_pda,
+      task_pda: expectedTaskPda ?? prepared.task_pda,
     });
 
     return {

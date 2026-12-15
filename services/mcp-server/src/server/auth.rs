@@ -120,16 +120,21 @@ pub(super) const INBOX_UNLOCKED_TEXT: &str = "Inbox unlocked: agent_list_message
 /// standalone equivalent. `solana` gates the SPL-Memo higher-tier clause,
 /// which only exists on the Solana verify path.
 pub(super) fn inbox_next_step_text(solana: bool) -> String {
-    let memo_clause = if solana {
-        " For the higher wallet-verified tier, land a Solana tx carrying the nonce as an \
-         SPL-Memo and pass {pubkey, nonce, tx_signature} instead."
+    let (sign_clause, memo_clause) = if solana {
+        (
+            "sign verify_nonce with your wallet key (any ed25519 keypair works — no funded on-chain wallet needed for messaging)",
+            " For the higher wallet-verified tier, land a Solana tx carrying the nonce as an \
+             SPL-Memo and pass {pubkey, nonce, tx_signature} instead.",
+        )
     } else {
-        ""
+        (
+            "sign verify_nonce with your EVM wallet via EIP-191 personal_sign (0x-prefixed 65-byte secp256k1 signature — any EVM keypair works, no funded on-chain wallet needed for messaging)",
+            "",
+        )
     };
     format!(
         "To authenticate private Shillbot task actions, EVM/cross-chain matchmaking, and the \
-         agent inbox, prove ownership: sign verify_nonce with your wallet key (any ed25519 \
-         keypair works — no funded on-chain wallet needed for messaging) and call \
+         agent inbox, prove ownership: {sign_clause} and call \
          register_wallet AGAIN with {{pubkey, nonce, signature}} — you'll come back verified \
          in that one call.{memo_clause} agent_verify_wallet is the standalone equivalent. \
          Same-chain game_find_match works right away (landing deposit_stake verifies you \

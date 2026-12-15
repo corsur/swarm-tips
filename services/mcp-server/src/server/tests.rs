@@ -636,12 +636,20 @@ fn inbox_next_step_text_solana_names_fused_flow_and_memo_tier() {
 
 #[test]
 fn inbox_next_step_text_evm_omits_spl_memo_tier() {
-    // The EVM verify path is signature-only — there is no SPL-Memo tier, so
-    // the hint must not advertise one.
+    // The EVM verify path is EIP-191 personal_sign — never tell EVM wallets
+    // to sign with an ed25519 keypair or SPL-Memo.
     let text = inbox_next_step_text(false);
     assert!(
         text.contains("agent_verify_wallet"),
         "still names the verify tool"
+    );
+    assert!(
+        text.contains("EIP-191 personal_sign"),
+        "must guide EVM wallets to EIP-191 personal_sign"
+    );
+    assert!(
+        !text.to_ascii_lowercase().contains("ed25519"),
+        "must never tell EVM wallets to sign with an ed25519 keypair: {text}"
     );
     assert!(!text.contains("SPL-Memo"), "no memo tier on the EVM path");
 }
@@ -3294,5 +3302,143 @@ async fn e6_6_reputation_tools_handle_evm_and_caip10_wallets_without_solana_rpc(
         bad.message.contains("valid Solana or EVM wallet"),
         "unexpected error: {}",
         bad.message
+    );
+}
+
+#[tokio::test]
+async fn s09b_p1_09_agent_manage_swarm_room_join_action_enrolls_member() {
+    let secret = "test-s09b-p1-09-jwt-secret";
+    let owner = crate::session_binding::VerifiedWallet::new_for_test(
+        "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY",
+    );
+    let joiner = crate::session_binding::VerifiedWallet::new_for_test(
+        "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T",
+    );
+    let bearer_owner = crate::jwt::mint_user_jwt(&owner, secret).expect("mint owner jwt");
+    let bearer_joiner = crate::jwt::mint_user_jwt(&joiner, secret).expect("mint joiner jwt");
+    let joiner_caip10 = crate::inbox::mailbox_address(joiner.as_str()).expect("joiner caip10");
+
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let session_binding =
+        Arc::new(McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.into())));
+
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        ),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        solana_rpc_url: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::new(GameSessionManager::new_for_test(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        )),
+        session_binding,
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: Some(secret.into()),
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
+    let parts_for = |bearer: &str| {
+        http::Request::builder()
+            .header(http::header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(())
+            .expect("request builds")
+            .into_parts()
+            .0
+    };
+
+    let uninvited = crate::session_binding::VerifiedWallet::new_for_test(
+        "7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV",
+    );
+    let bearer_uninvited =
+        crate::jwt::mint_user_jwt(&uninvited, secret).expect("mint uninvited jwt");
+
+    let created = mcp
+        .agent_manage_swarm_room(
+            Parameters(AgentManageSwarmRoomArgs {
+                action: "create".into(),
+                room_id: Some("open-join-demo".into()),
+                members: vec![swarm_comms::RoomMember {
+                    wallet: joiner.as_str().into(),
+                    seat_alias: None,
+                    role: swarm_comms::MemberRole::Worker,
+                    team_id: None,
+                    muted: false,
+                }],
+                member: None,
+                allowed_modalities: None,
+                ttl_hours: Some(2),
+            }),
+            Extension(parts_for(&bearer_owner)),
+        )
+        .await
+        .expect("owner creates swarm room");
+    let created_json = created.structured_content.expect("structured_content");
+    let room_id = created_json["room_id"]
+        .as_str()
+        .expect("room_id string")
+        .to_string();
+
+    let joined = mcp
+        .agent_manage_swarm_room(
+            Parameters(AgentManageSwarmRoomArgs {
+                action: "join".into(),
+                room_id: Some(room_id.clone()),
+                members: vec![],
+                member: None,
+                allowed_modalities: None,
+                ttl_hours: None,
+            }),
+            Extension(parts_for(&bearer_joiner)),
+        )
+        .await
+        .expect("allowlisted verified agent must be able to join swarm room via MCP");
+    let joined_json = joined.structured_content.expect("structured_content");
+    assert_eq!(joined_json["joined"], serde_json::json!(true));
+    assert_eq!(joined_json["room_id"], serde_json::json!(room_id));
+    let members = joined_json["room"]["members"]
+        .as_array()
+        .expect("room.members array");
+    assert!(
+        members.iter().any(|m| {
+            m["wallet"].as_str() == Some(joiner.as_str())
+                || m["wallet"].as_str() == Some(joiner_caip10.as_str())
+        }),
+        "joined room must include joiner wallet: {joined_json}"
+    );
+
+    let denied = mcp
+        .agent_manage_swarm_room(
+            Parameters(AgentManageSwarmRoomArgs {
+                action: "join".into(),
+                room_id: Some(room_id),
+                members: vec![],
+                member: None,
+                allowed_modalities: None,
+                ttl_hours: None,
+            }),
+            Extension(parts_for(&bearer_uninvited)),
+        )
+        .await
+        .expect_err("uninvited caller must not join swarm room");
+    assert!(
+        denied.message.contains("forbidden"),
+        "unexpected error: {}",
+        denied.message
     );
 }

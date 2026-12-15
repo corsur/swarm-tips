@@ -914,7 +914,7 @@ pub struct AgentDiscoverLatentPeersArgs {
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 pub struct AgentManageSwarmRoomArgs {
-    /// create | get | add_member | close.
+    /// create | get | join | add_member | close.
     pub action: String,
     /// Existing room_id or slug for create.
     pub room_id: Option<String>,

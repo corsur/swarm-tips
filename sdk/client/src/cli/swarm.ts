@@ -295,8 +295,8 @@ Commands:
   tasks check <id> (<proof-file> [--compile] | --export <path.ndjson.zst>)
   tasks claim <id> [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]  (claim-first platforms 4/5/9 only; skip for platform 10/11 Open Competition)
   tasks submit <id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>] [--skip-local-check] | --upload-id <id> [--artifact-kind <kind>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
-  tasks verify <id> [--attempt-id <id>] [--payout-to <pubkey>] [--no-exec]
-  tasks finalize <id> [--no-exec]
+  tasks verify <id> [--attempt-id <id>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
+  tasks finalize <id> [--payout-to <pubkey>] [--no-exec]
   tasks expire <id> [--no-exec]              (client escrow refund past claim/submit deadline or past submitted_at + verification_timeout)
   campaigns list | get <id> | pending | create <json-or-file> | fund <id> <json-or-file> [--no-exec] | approve <id> [--no-exec]
   proofs list [--limit N] [--policy N]       (public verified Lean 4 proofs & prover leaderboard)
@@ -323,9 +323,11 @@ Commands:
   comms enable [--codec <id>] [--model <hf>] [--policy <p>] [--transport <t>] [--allowed-peers <w1,w2>]
   comms disable                              (opt out of latent capabilities)
   comms room create [--slug <s>] [--members <w1,w2>] [--latent-only] [--ttl-hours <h>]
-  comms room get <room_id> | close <room_id>
+  comms room get <room_id> | join <room_id> | close <room_id>
   comms room messages <room_id> [--after <id>] [--limit N] [--wait-ms <ms>]
   comms room send <room_id> <text>
+  shorts status <session_id> | campaign <campaign_id>
+  games availability | leaderboard [--tournament N] [--limit N]
   code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--limit N]  (offline BM25 MCP tool search)
   code dts [--surface swarm|shillbot|game|all]                                       (emit ambient TypeScript Code Mode bindings)
   code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--limit N]  (zero-RPC trust-ranked opportunity triage)
@@ -1439,14 +1441,19 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const id = rest[0]?.trim();
         if (!id) {
           throw new CliUsageError(
-            "Usage: swarm tasks verify <task_id> [--attempt-id <id>] [--payout-to <pubkey>] [--no-exec]",
+            "Usage: swarm tasks verify <task_id> [--attempt-id <id>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]",
           );
         }
         const attemptId = getStringFlag(flags, "--attempt-id")?.trim() || undefined;
         const payoutTo = getStringFlag(flags, "--payout-to");
+        const feePayer = getStringFlag(flags, "--fee-payer");
         const verifyOpts =
-          attemptId || payoutTo
-            ? { ...(attemptId ? { attemptId } : {}), ...(payoutTo ? { payoutTo } : {}) }
+          attemptId || payoutTo || feePayer
+            ? {
+                ...(attemptId ? { attemptId } : {}),
+                ...(payoutTo ? { payoutTo } : {}),
+                ...(feePayer ? { feePayer } : {}),
+              }
             : undefined;
         const res = noExec
           ? await agent.tasks.buildVerify(id, attemptId ? { attemptId } : undefined)
@@ -1456,10 +1463,15 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       }
       if (sub === "finalize") {
         const id = rest[0];
-        if (!id) throw new CliUsageError("Usage: swarm tasks finalize <task_id> [--no-exec]");
+        if (!id) {
+          throw new CliUsageError(
+            "Usage: swarm tasks finalize <task_id> [--payout-to <pubkey>] [--no-exec]",
+          );
+        }
+        const payoutTo = getStringFlag(flags, "--payout-to");
         const res = noExec
           ? await agent.tasks.buildFinalize(id)
-          : await agent.tasks.finalizeAndExecute(id);
+          : await agent.tasks.finalizeAndExecute(id, payoutTo ? { payoutTo } : undefined);
         writeOutput(stdout, jsonMode, res);
         return 0;
       }

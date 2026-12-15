@@ -256,4 +256,6 @@ export const OUR_WALLETS_SOL = [
   "GCEdpAHSE5s4NNgBY77TRfvdKmpLjPc16QNHj9uZbThU",
   "5nFDehrqPaLNL26xk9fGEEcNG7D9k5xRohqvPDRk8DJX",
   "5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu",
+  "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
+  "D726hM8QL1BxnmszwW78cSbm51bptNBnapfotKsHjrtS",
 ] as const;
