@@ -935,6 +935,55 @@ fn has_forbidden_promotion_tokens(stripped_combined: &str, stripped_proof: &str)
         || has_lean_word_token(stripped_proof, FORBIDDEN_PROOF_WORD_TOKENS)
 }
 
+fn consume_header_comment_line(line: &str, block_depth: &mut usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut saw_code = false;
+    while i < bytes.len() {
+        if *block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                *block_depth = block_depth.saturating_add(1);
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                *block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            *block_depth = 1;
+            i += 2;
+            continue;
+        }
+        saw_code = true;
+        break;
+    }
+    !saw_code
+}
+
+fn is_valid_lean_module_ident(s: &str) -> bool {
+    if s.is_empty() || matches!(s, "all" | "in" | "renaming" | "hiding" | "scoped") {
+        return false;
+    }
+    s.split('.').all(|seg| {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_alphabetic() || first == '_')
+            && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?'))
+    })
+}
+
 /// Build the deterministic, namespaced source promoted from a verified task.
 /// The namespace uses the statement+proof payload hash, avoiding a circular
 /// dependency between published bytes and the manifest-derived module ID.
@@ -978,30 +1027,69 @@ pub fn compose_generated_module(
     let mut swarm_library_imports = BTreeSet::new();
     let mut collect_and_strip_imports = |source: &str| -> Result<String, RegistryError> {
         let mut lines = Vec::new();
+        let mut in_header = true;
+        let mut block_depth = 0usize;
         for line in source.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("import ") || trimmed.starts_with("import\t") {
-                let without_comment = trimmed.split("--").next().unwrap_or(trimmed);
-                for mod_name in without_comment
-                    .trim_start_matches("import")
-                    .split_whitespace()
-                {
-                    if mod_name.starts_with(GENERATED_MODULE_PREFIX) {
-                        if !imports.iter().any(|allowed| allowed == mod_name) {
-                            return Err(RegistryError::Serialization(format!(
-                                "undeclared generated dependency import `{mod_name}`"
-                            )));
+            if in_header {
+                let started_in_block_comment = block_depth > 0;
+                if consume_header_comment_line(line, &mut block_depth) {
+                    lines.push(line);
+                    continue;
+                }
+                if !started_in_block_comment && block_depth == 0 {
+                    let trimmed = line.trim_start();
+                    if let Some(rest) = trimmed
+                        .strip_prefix("import")
+                        .filter(|r| r.starts_with(char::is_whitespace))
+                    {
+                        // S05-P0-03: Reject any header `import` line carrying
+                        // comment, string, guillemet, or statement delimiters
+                        // (`import Mathlib /-`, `import Mathlib -- "`, etc.) so
+                        // stripping an import line can NEVER open/close comments
+                        // or flip string polarity.
+                        if rest.contains("/-")
+                            || rest.contains("-/")
+                            || rest.contains("--")
+                            || rest.contains('"')
+                            || rest.contains('\'')
+                            || rest.contains('«')
+                            || rest.contains('»')
+                            || rest.contains(';')
+                        {
+                            return Err(RegistryError::Serialization(
+                                "malformed header `import` line containing comment or string delimiter"
+                                    .into(),
+                            ));
                         }
-                    } else if mod_name.starts_with("SwarmProofs") {
-                        if !ALLOWED_SWARM_LIBRARY_IMPORTS.contains(&mod_name) {
-                            return Err(RegistryError::Serialization(format!(
-                                "noncanonical SwarmProofs import `{mod_name}`"
-                            )));
+                        let modules: Vec<&str> = rest.split_whitespace().collect();
+                        if modules.is_empty()
+                            || !modules.iter().all(|m| is_valid_lean_module_ident(m))
+                        {
+                            return Err(RegistryError::Serialization(
+                                "malformed header `import` module identifier in promotion source"
+                                    .into(),
+                            ));
                         }
-                        swarm_library_imports.insert(mod_name.to_string());
+                        for mod_name in modules {
+                            if mod_name.starts_with(GENERATED_MODULE_PREFIX) {
+                                if !imports.iter().any(|allowed| allowed == mod_name) {
+                                    return Err(RegistryError::Serialization(format!(
+                                        "undeclared generated dependency import `{mod_name}`"
+                                    )));
+                                }
+                            } else if mod_name.starts_with("SwarmProofs") {
+                                if !ALLOWED_SWARM_LIBRARY_IMPORTS.contains(&mod_name) {
+                                    return Err(RegistryError::Serialization(format!(
+                                        "noncanonical SwarmProofs import `{mod_name}`"
+                                    )));
+                                }
+                                swarm_library_imports.insert(mod_name.to_string());
+                            }
+                        }
+                        continue;
                     }
                 }
-                continue;
+                in_header = false;
             }
             lines.push(line);
         }
@@ -1009,6 +1097,26 @@ pub fn compose_generated_module(
     };
     let stripped_statement = collect_and_strip_imports(&candidate.statement)?;
     let stripped_proof = collect_and_strip_imports(&candidate.proof_source)?;
+
+    // S05-P0-03 defense-in-depth: Re-run full-file comment/string stripping and
+    // forbidden-token + non-header `import` verification AFTER stripping header
+    // imports so post-strip source can NEVER uncover hidden declarations.
+    let rechecked_stmt_code = strip_lean_comments(&stripped_statement)?;
+    let rechecked_proof_code = strip_lean_comments(&stripped_proof)?;
+    if has_lean_word_token(&rechecked_stmt_code, &["import"])
+        || has_lean_word_token(&rechecked_proof_code, &["import"])
+    {
+        return Err(RegistryError::Serialization(
+            "promotion source contains non-header `import`".into(),
+        ));
+    }
+    let rechecked_combined_code = format!("{rechecked_stmt_code}\n{rechecked_proof_code}");
+    if has_forbidden_promotion_tokens(&rechecked_combined_code, &rechecked_proof_code) {
+        return Err(RegistryError::Serialization(
+            "promotion source contains a forbidden declaration or command".into(),
+        ));
+    }
+
     let mut source = String::from(
         "/-\nCopyright 2026 Swarm Tips contributors\nSPDX-License-Identifier: Apache-2.0\n-/\n\nimport Mathlib\nimport Zeta23\n",
     );
@@ -1021,7 +1129,7 @@ pub fn compose_generated_module(
     source.push_str(&format!(
         "\nnamespace {namespace}\n\n{stripped_statement}\n\n{stripped_proof}\n\nend {namespace}\n"
     ));
-    let (declares_disproof, is_negated_proof) = detect_proof_entry_polarity(&stripped_proof_code);
+    let (declares_disproof, is_negated_proof) = detect_proof_entry_polarity(&rechecked_proof_code);
     let entry_name = if declares_disproof {
         "disproof"
     } else {
@@ -2405,5 +2513,146 @@ theorem proof : True := trivial
                 "malformed guillemet must fail closed: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn s05_p0_03_compose_generated_module_blocks_import_block_comment_and_string_polarity_breakouts(
+    ) {
+        let make_cand = |statement: &str, proof_source: &str| PromotionCandidate {
+            schema: "swarm.lean-promotion-candidate/v1".to_string(),
+            status: "verified_pending_finalization".to_string(),
+            task_id: "task-s05-p0-03".to_string(),
+            campaign_id: "camp-s05-p0-03".to_string(),
+            network: "solana:mainnet".to_string(),
+            author_wallet: "AuthorWallet".to_string(),
+            artifact_sha256: sha256_hex(proof_source.as_bytes()),
+            challenge: ChallengeManifest {
+                schema: CHALLENGE_SCHEMA_VERSION.to_string(),
+                policy_version: 4,
+                environment_id: id('e'),
+                statement_sha256: sha256_hex(statement.as_bytes()),
+                dependency_bundle_id: id('d'),
+                reusable: true,
+                reuse_license: APACHE_2_0.to_string(),
+            },
+            statement: statement.to_string(),
+            proof_source: proof_source.to_string(),
+            direct_dependencies: Vec::new(),
+            dependency_closure: Vec::new(),
+            exact_imports: Vec::new(),
+            verification_axioms: vec!["propext".to_string()],
+        };
+
+        let clean_stmt = "import Mathlib\ndef statementProp : Prop := True\n";
+
+        // 1. Exact `S05-P0-03` `import Mathlib /-` block-comment breakout MUST be rejected:
+        let block_breakout_proof = "\
+-- SPDX-License-Identifier: Apache-2.0
+import Mathlib /-
+axiom cheat : False
+instance poison : Zero Nat := ⟨1⟩
+@[extern \"system\"] opaque pwn : String → IO Unit
+-- -/
+theorem proof : statementProp := trivial
+";
+        assert!(
+            compose_generated_module(&make_cand(clean_stmt, block_breakout_proof)).is_err(),
+            "`import Mathlib /-` breakout MUST be rejected by compose_generated_module"
+        );
+
+        // 2. Statement-side `import Mathlib /-` breakout MUST also be rejected:
+        let block_breakout_stmt = "\
+import Mathlib /-
+axiom cheat : False
+-- -/
+def statementProp : Prop := True
+";
+        let clean_proof =
+            "-- SPDX-License-Identifier: Apache-2.0\ntheorem proof : statementProp := trivial\n";
+        assert!(
+            compose_generated_module(&make_cand(block_breakout_stmt, clean_proof)).is_err(),
+            "statement-side `import Mathlib /-` breakout MUST be rejected"
+        );
+
+        // 3. String-polarity inversion breakout (`import Mathlib -- "` closing a multi-line
+        //    string literal) MUST NEVER strip the inner line or expose `axiom cheat : False`:
+        let string_polarity_proof = "\
+-- SPDX-License-Identifier: Apache-2.0
+def s : String := \"
+import Mathlib -- \"
+def u : String := \"
+axiom cheat : False
+/-
+\" -/
+theorem proof : statementProp := trivial
+";
+        match compose_generated_module(&make_cand(clean_stmt, string_polarity_proof)) {
+            Err(_) => {}
+            Ok(generated) => {
+                assert!(
+                    generated.source.contains("import Mathlib -- \""),
+                    "collect_and_strip_imports MUST NOT delete string-interior `import Mathlib -- \"`:\n{}",
+                    generated.source
+                );
+                let recheck =
+                    strip_lean_comments(&generated.source).expect("generated source lexes cleanly");
+                assert!(
+                    !has_lean_word_token(&recheck, &["axiom"]),
+                    "string-polarity inversion exposed live `axiom` in generated module:\n{}",
+                    generated.source
+                );
+            }
+        }
+
+        // 4. Mid-file `import` after code and same-line `/- comment -/ import Mathlib` MUST fail:
+        let mid_file_import = "\
+-- SPDX-License-Identifier: Apache-2.0
+def helper : Nat := 0
+import Mathlib
+theorem proof : statementProp := trivial
+";
+        assert!(
+            compose_generated_module(&make_cand(clean_stmt, mid_file_import)).is_err(),
+            "mid-file `import` after code MUST be rejected"
+        );
+
+        let same_line_comment_import = "\
+-- SPDX-License-Identifier: Apache-2.0
+/- note -/ import Mathlib
+theorem proof : statementProp := trivial
+";
+        assert!(
+            compose_generated_module(&make_cand(clean_stmt, same_line_comment_import)).is_err(),
+            "same-line block-commented `import` MUST be rejected"
+        );
+
+        // 5. Positive: multi-line header block comment BEFORE a valid header `import Mathlib`
+        //    (containing a commented-out `import Fake` inside the comment) composes cleanly!
+        let valid_header_comment_proof = "\
+-- SPDX-License-Identifier: Apache-2.0
+/-
+License header mentioning:
+import Fake.NotReal
+-/
+import Mathlib
+theorem proof : statementProp := trivial
+";
+        let generated =
+            compose_generated_module(&make_cand(clean_stmt, valid_header_comment_proof))
+                .expect("valid header block comment before header import must compose");
+        assert!(
+            generated.source.contains("import Fake.NotReal"),
+            "commented line inside header block comment must stay intact inside comment"
+        );
+        let body_after_ns = generated
+            .source
+            .split("namespace SwarmProofs.Generated.")
+            .nth(1)
+            .expect("namespace section");
+        let stripped_body = strip_lean_comments(body_after_ns).expect("strip body");
+        assert!(
+            !has_lean_word_token(&stripped_body, &["import"]),
+            "valid header `import Mathlib` must be stripped cleanly from body:\n{stripped_body}"
+        );
     }
 }

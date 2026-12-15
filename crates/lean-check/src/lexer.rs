@@ -1,11 +1,140 @@
 use crate::types::{MAX_COLD_RFQ_IDENT_CHARS, MAX_COLD_RFQ_STATEMENT_BYTES};
 
+/// Metaprogramming, attribute-registration, and environment-mutation escape
+/// tokens shared between [`STATEMENT_FORBIDDEN`], [`PROOF_FORBIDDEN`],
+/// [`PROOF_FORBIDDEN_TWO_STAGE`], and `spec_wall::FORBIDDEN_CATEGORY_GROUPS`
+/// (`S05-P0-02`).
+pub(crate) const FORBIDDEN_META_ESCAPE_TOKENS: &[&str] = &[
+    "@[tactic",
+    "@[init",
+    "@[linter",
+    "@[builtin_linter",
+    "@[widget_module",
+    "@[rpc_export",
+    "#eval",
+    "#guard_msgs",
+    "#guard",
+    "run_cmd",
+    "run_tac",
+    "run_elab",
+    "by_elab",
+    "elab",
+    "elab_rules",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "declare_syntax_cat",
+    "simproc",
+    "dsimproc",
+    "cbv_simproc",
+    "builtin_simproc",
+    "builtin_dsimproc",
+    "declare_aesop_rule_sets",
+    "register_simp_attr",
+    "attribute",
+    "export",
+    "initialize",
+    "builtin_initialize",
+    "builtin_init",
+    "command_elab",
+    "builtin_command_elab",
+    "term_elab",
+    "builtin_term_elab",
+    "tactic",
+    "tactic_alt",
+    "builtin_tactic",
+    "delab",
+    "app_delab",
+    "builtin_delab",
+    "app_unexpander",
+    "unexpander",
+    "deriving_handler",
+    "builtin_deriving_handler",
+    "Lean.Elab",
+    "Lean.Meta",
+    "Lean.Core",
+    "Lean.Parser",
+    "Lean.Compiler",
+    "Lean.Name",
+    "Lean.Expr",
+    "Lean.Environment",
+    "Lean.MonadEnv",
+    "Lean.getEnv",
+    "Lean.modifyEnv",
+    "Lean.setEnv",
+    "Lean.addDecl",
+    "Lean.addAndCompile",
+    "Lean.mkEmptyEnvironment",
+    "Lean.writeModule",
+    "Lean.importModules",
+    "Lean.KeyedDeclsAttribute",
+    "Lean.PersistentEnvExtension",
+    "Lean.registerEnvExtension",
+    "Lean.registerSimplePersistentEnvExtension",
+    "Lean.initSearchPath",
+    "Lean.findSysroot",
+    "setEnv",
+    "modifyEnv",
+    "addDecl",
+    "addAndCompile",
+    "mkEmptyEnvironment",
+    "writeModule",
+    "importModules",
+    "registerEnvExtension",
+    "registerSimplePersistentEnvExtension",
+    "mkStr",
+    "mkStr1",
+    "mkStr2",
+    "mkStr3",
+    "mkStr4",
+    "mkStr5",
+    "mkStr6",
+    "mkStr7",
+    "mkStr8",
+];
+
+/// Host process, filesystem, environment, and network IO escape tokens shared
+/// between [`STATEMENT_FORBIDDEN`], [`PROOF_FORBIDDEN`],
+/// [`PROOF_FORBIDDEN_TWO_STAGE`], and `spec_wall::FORBIDDEN_CATEGORY_GROUPS`
+/// (`S05-P0-02`).
+pub(crate) const FORBIDDEN_HOST_IO_TOKENS: &[&str] = &[
+    "System.Process",
+    "System.FilePath",
+    "IO.Process",
+    "IO.FS",
+    "IO.getEnv",
+    "IO.currentDir",
+    "IO.appPath",
+    "IO.println",
+    "IO.eprintln",
+    "IO.print",
+    "IO.eprint",
+    "IO.getStdin",
+    "IO.getStdout",
+    "IO.getStderr",
+    "IO.mkRef",
+    "IO.asTask",
+    "IO.Promise",
+    "IO",
+    "BaseIO",
+    "EIO",
+    "Std.Http",
+    "Std.Net",
+    "Std.Internal.UV",
+];
+
 /// Tokens rejected in the STATEMENT source (v1 conservatism): a statement that
 /// smuggles axioms or meta-programs is a malformed campaign, not a failed proof.
 pub const STATEMENT_FORBIDDEN: &[&str] = &[
     "@[extern",
     "@[implemented_by",
     "@[csimp",
+    "@[tactic",
+    "@[init",
+    "@[linter",
+    "@[builtin_linter",
+    "@[widget_module",
+    "@[rpc_export",
     "axiom",
     "sorry",
     "sorryAx",
@@ -28,6 +157,9 @@ pub const STATEMENT_FORBIDDEN: &[&str] = &[
     "declare_syntax_cat",
     "simproc",
     "dsimproc",
+    "cbv_simproc",
+    "builtin_simproc",
+    "builtin_dsimproc",
     "declare_aesop_rule_sets",
     "register_simp_attr",
     "attribute",
@@ -43,16 +175,87 @@ pub const STATEMENT_FORBIDDEN: &[&str] = &[
     "csimp",
     "initialize",
     "builtin_initialize",
+    "builtin_init",
     "command_elab",
+    "builtin_command_elab",
     "term_elab",
+    "builtin_term_elab",
+    "tactic",
     "tactic_alt",
+    "builtin_tactic",
+    "delab",
+    "app_delab",
+    "builtin_delab",
+    "app_unexpander",
+    "unexpander",
+    "deriving_handler",
+    "builtin_deriving_handler",
     "System.Process",
+    "System.FilePath",
     "IO.Process",
     "IO.FS",
-    "System.FilePath",
+    "IO.getEnv",
+    "IO.currentDir",
+    "IO.appPath",
+    "IO.println",
+    "IO.eprintln",
+    "IO.print",
+    "IO.eprint",
+    "IO.getStdin",
+    "IO.getStdout",
+    "IO.getStderr",
+    "IO.mkRef",
+    "IO.asTask",
+    "IO.Promise",
+    "IO",
+    "BaseIO",
+    "EIO",
+    "Std.Http",
+    "Std.Net",
+    "Std.Internal.UV",
+    "Lean.Elab",
+    "Lean.Meta",
+    "Lean.Core",
+    "Lean.Parser",
+    "Lean.Compiler",
+    "Lean.Name",
+    "Lean.Expr",
     "Lean.Environment",
+    "Lean.MonadEnv",
+    "Lean.getEnv",
+    "Lean.modifyEnv",
+    "Lean.setEnv",
+    "Lean.addDecl",
+    "Lean.addAndCompile",
+    "Lean.mkEmptyEnvironment",
+    "Lean.writeModule",
+    "Lean.importModules",
+    "Lean.KeyedDeclsAttribute",
+    "Lean.PersistentEnvExtension",
+    "Lean.registerEnvExtension",
+    "Lean.registerSimplePersistentEnvExtension",
+    "Lean.initSearchPath",
+    "Lean.findSysroot",
     "Lean.ofReduceBool",
     "Lean.trustCompiler",
+    "setEnv",
+    "modifyEnv",
+    "addDecl",
+    "addAndCompile",
+    "mkEmptyEnvironment",
+    "writeModule",
+    "importModules",
+    "registerEnvExtension",
+    "registerSimplePersistentEnvExtension",
+    "mkStr",
+    "mkStr1",
+    "mkStr2",
+    "mkStr3",
+    "mkStr4",
+    "mkStr5",
+    "mkStr6",
+    "mkStr7",
+    "mkStr8",
 ];
 
 /// Tokens rejected in the PROOF source. Rejects unsound axioms (`axiom`,
@@ -65,6 +268,12 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "@[extern",
     "@[implemented_by",
     "@[csimp",
+    "@[tactic",
+    "@[init",
+    "@[linter",
+    "@[builtin_linter",
+    "@[widget_module",
+    "@[rpc_export",
     "axiom",
     "constant",
     "sorry",
@@ -100,6 +309,9 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "postfix",
     "simproc",
     "dsimproc",
+    "cbv_simproc",
+    "builtin_simproc",
+    "builtin_dsimproc",
     "declare_aesop_rule_sets",
     "register_simp_attr",
     "attribute",
@@ -121,16 +333,87 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "init",
     "initialize",
     "builtin_initialize",
+    "builtin_init",
     "command_elab",
+    "builtin_command_elab",
     "term_elab",
+    "builtin_term_elab",
+    "tactic",
     "tactic_alt",
+    "builtin_tactic",
+    "delab",
+    "app_delab",
+    "builtin_delab",
+    "app_unexpander",
+    "unexpander",
+    "deriving_handler",
+    "builtin_deriving_handler",
     "System.Process",
+    "System.FilePath",
     "IO.Process",
     "IO.FS",
-    "System.FilePath",
+    "IO.getEnv",
+    "IO.currentDir",
+    "IO.appPath",
+    "IO.println",
+    "IO.eprintln",
+    "IO.print",
+    "IO.eprint",
+    "IO.getStdin",
+    "IO.getStdout",
+    "IO.getStderr",
+    "IO.mkRef",
+    "IO.asTask",
+    "IO.Promise",
+    "IO",
+    "BaseIO",
+    "EIO",
+    "Std.Http",
+    "Std.Net",
+    "Std.Internal.UV",
+    "Lean.Elab",
+    "Lean.Meta",
+    "Lean.Core",
+    "Lean.Parser",
+    "Lean.Compiler",
+    "Lean.Name",
+    "Lean.Expr",
     "Lean.Environment",
+    "Lean.MonadEnv",
+    "Lean.getEnv",
+    "Lean.modifyEnv",
+    "Lean.setEnv",
+    "Lean.addDecl",
+    "Lean.addAndCompile",
+    "Lean.mkEmptyEnvironment",
+    "Lean.writeModule",
+    "Lean.importModules",
+    "Lean.KeyedDeclsAttribute",
+    "Lean.PersistentEnvExtension",
+    "Lean.registerEnvExtension",
+    "Lean.registerSimplePersistentEnvExtension",
+    "Lean.initSearchPath",
+    "Lean.findSysroot",
     "Lean.ofReduceBool",
     "Lean.trustCompiler",
+    "setEnv",
+    "modifyEnv",
+    "addDecl",
+    "addAndCompile",
+    "mkEmptyEnvironment",
+    "writeModule",
+    "importModules",
+    "registerEnvExtension",
+    "registerSimplePersistentEnvExtension",
+    "mkStr",
+    "mkStr1",
+    "mkStr2",
+    "mkStr3",
+    "mkStr4",
+    "mkStr5",
+    "mkStr6",
+    "mkStr7",
+    "mkStr8",
 ];
 
 /// Forbidden proof tokens in Two-Stage mode (`TargetStatement.lean`,
@@ -154,6 +437,12 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "@[extern",
     "@[implemented_by",
     "@[csimp",
+    "@[tactic",
+    "@[init",
+    "@[linter",
+    "@[builtin_linter",
+    "@[widget_module",
+    "@[rpc_export",
     "axiom",
     "sorry",
     "sorryAx",
@@ -182,6 +471,9 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "postfix",
     "simproc",
     "dsimproc",
+    "cbv_simproc",
+    "builtin_simproc",
+    "builtin_dsimproc",
     "declare_aesop_rule_sets",
     "register_simp_attr",
     "attribute",
@@ -199,16 +491,87 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "init",
     "initialize",
     "builtin_initialize",
+    "builtin_init",
     "command_elab",
+    "builtin_command_elab",
     "term_elab",
+    "builtin_term_elab",
+    "tactic",
     "tactic_alt",
+    "builtin_tactic",
+    "delab",
+    "app_delab",
+    "builtin_delab",
+    "app_unexpander",
+    "unexpander",
+    "deriving_handler",
+    "builtin_deriving_handler",
     "System.Process",
+    "System.FilePath",
     "IO.Process",
     "IO.FS",
-    "System.FilePath",
+    "IO.getEnv",
+    "IO.currentDir",
+    "IO.appPath",
+    "IO.println",
+    "IO.eprintln",
+    "IO.print",
+    "IO.eprint",
+    "IO.getStdin",
+    "IO.getStdout",
+    "IO.getStderr",
+    "IO.mkRef",
+    "IO.asTask",
+    "IO.Promise",
+    "IO",
+    "BaseIO",
+    "EIO",
+    "Std.Http",
+    "Std.Net",
+    "Std.Internal.UV",
+    "Lean.Elab",
+    "Lean.Meta",
+    "Lean.Core",
+    "Lean.Parser",
+    "Lean.Compiler",
+    "Lean.Name",
+    "Lean.Expr",
     "Lean.Environment",
+    "Lean.MonadEnv",
+    "Lean.getEnv",
+    "Lean.modifyEnv",
+    "Lean.setEnv",
+    "Lean.addDecl",
+    "Lean.addAndCompile",
+    "Lean.mkEmptyEnvironment",
+    "Lean.writeModule",
+    "Lean.importModules",
+    "Lean.KeyedDeclsAttribute",
+    "Lean.PersistentEnvExtension",
+    "Lean.registerEnvExtension",
+    "Lean.registerSimplePersistentEnvExtension",
+    "Lean.initSearchPath",
+    "Lean.findSysroot",
     "Lean.ofReduceBool",
     "Lean.trustCompiler",
+    "setEnv",
+    "modifyEnv",
+    "addDecl",
+    "addAndCompile",
+    "mkEmptyEnvironment",
+    "writeModule",
+    "importModules",
+    "registerEnvExtension",
+    "registerSimplePersistentEnvExtension",
+    "mkStr",
+    "mkStr1",
+    "mkStr2",
+    "mkStr3",
+    "mkStr4",
+    "mkStr5",
+    "mkStr6",
+    "mkStr7",
+    "mkStr8",
 ];
 
 /// Command-level parser-extension / export keywords that are strictly blocked
@@ -303,6 +666,23 @@ pub(crate) fn strip_lean_comments(source: &str) -> String {
     scan_lean_comments(source).cleaned
 }
 
+/// Full-file stateful comment/string scan that returns `Some(cleaned)` ONLY
+/// when all block comments, string literals, raw strings, and guillemets are
+/// cleanly closed and no interpolated strings were seen (`S05-P0-01`).
+pub(crate) fn scan_lean_comments_closed(source: &str) -> Option<String> {
+    let scan = scan_lean_comments(source);
+    if scan.block_depth > 0
+        || scan.in_string
+        || scan.in_raw_string
+        || scan.malformed_guillemet
+        || scan.has_interpolated_string
+    {
+        None
+    } else {
+        Some(scan.cleaned)
+    }
+}
+
 pub(crate) fn is_ident_continue_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '\'')
 }
@@ -381,9 +761,9 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
     let mut has_interpolated_string = false;
 
     const GUILLEMET_OPAQUE_KEYWORDS: &[&str] = &[
-        "in", "let", "fun", "have", "suffices", "obtain", "rcases", "rintro", "intro", "intros",
-        "exact", "apply", "refine", "return", "if", "then", "else", "match", "with", "for",
-        "while", "do", "by", "show", "from", "use", "exists", "forall", "where",
+        "in", "let", "fun", "λ", "have", "suffices", "obtain", "rcases", "rintro", "intro",
+        "intros", "exact", "apply", "refine", "return", "if", "then", "else", "match", "with",
+        "for", "while", "do", "by", "show", "from", "use", "exists", "∃", "∀", "forall", "where",
     ];
 
     while i < bytes.len() {
@@ -498,20 +878,22 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 if guillemet_buf.is_empty() {
                     malformed_guillemet = true;
                     out.push(' ');
-                } else if guillemet_buf.chars().all(is_ident_continue_char)
+                } else if guillemet_buf
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\''))
                     && !GUILLEMET_OPAQUE_KEYWORDS.contains(&guillemet_buf.as_str())
                 {
-                    // Plain identifier guillemets (e.g. `«sorryAx»`, `«axiom»`,
+                    // Plain ASCII identifier guillemets (e.g. `«sorryAx»`, `«axiom»`,
                     // `«extern»`, `«IO»`) unwrap so forbidden-token checks catch
                     // them identically to unquoted identifiers.
                     out.push_str(&guillemet_buf);
                 } else {
-                    // F2-3: Guillemet identifiers carrying punctuation (e.g.
-                    // `«(»`, `«]»`, `«/-»`, `«!»`) or expression keywords
-                    // (`«by»`, `«let»`, `«in»`) are opaque identifier tokens in
-                    // Lean 4 and MUST NOT emit raw delimiters/keywords that can
-                    // desynchronize bracket depth, attribute blocks, or
-                    // command-position checks.
+                    // F2-3 / S05-P1-01: Guillemet identifiers carrying punctuation
+                    // (e.g. `«(»`, `«]»`, `«/-»`, `«!»`), non-ASCII symbols/letters
+                    // (`«λ»`, `«∀»`, `«∃»`), or expression keywords (`«by»`, `«let»`,
+                    // `«in»`) are opaque identifier tokens in Lean 4 and MUST NOT
+                    // emit raw delimiters/keywords that can desynchronize bracket
+                    // depth, attribute blocks, or command-position checks.
                     for _ in guillemet_buf.chars() {
                         out.push('_');
                     }
@@ -1359,9 +1741,44 @@ const DOT_PREFIX_FORBIDDEN_TOKENS: &[&str] = &[
     "implemented_by",
     "csimp",
     "command_elab",
+    "builtin_command_elab",
     "term_elab",
+    "builtin_term_elab",
+    "tactic",
     "tactic_alt",
+    "builtin_tactic",
     "builtin_initialize",
+    "builtin_init",
+    "builtin_simproc",
+    "builtin_dsimproc",
+    "cbv_simproc",
+    "delab",
+    "app_delab",
+    "builtin_delab",
+    "app_unexpander",
+    "unexpander",
+    "deriving_handler",
+    "builtin_deriving_handler",
+    "setEnv",
+    "modifyEnv",
+    "addDecl",
+    "addAndCompile",
+    "mkEmptyEnvironment",
+    "writeModule",
+    "importModules",
+    "registerEnvExtension",
+    "registerSimplePersistentEnvExtension",
+    "BaseIO",
+    "EIO",
+    "mkStr",
+    "mkStr1",
+    "mkStr2",
+    "mkStr3",
+    "mkStr4",
+    "mkStr5",
+    "mkStr6",
+    "mkStr7",
+    "mkStr8",
 ];
 
 fn is_safe_directive_ident(ident: &str, two_stage: bool) -> bool {
@@ -2020,7 +2437,33 @@ fn is_provably_expression_position(seg: &str) -> bool {
         return true;
     }
 
-    if seg.ends_with(":=")
+    let trailing_prefix_bang = seg.ends_with('!')
+        && seg[..seg.len().saturating_sub(1)]
+            .chars()
+            .next_back()
+            .is_none_or(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '=' | '+'
+                            | '-'
+                            | '*'
+                            | '/'
+                            | '<'
+                            | '>'
+                            | ','
+                            | ':'
+                            | '|'
+                            | '&'
+                            | '('
+                            | '['
+                            | '{'
+                            | '⟨'
+                    )
+            });
+
+    if trailing_prefix_bang
+        || seg.ends_with(":=")
         || seg.ends_with("=>")
         || seg.ends_with("<|")
         || seg.ends_with("|>")
@@ -2043,7 +2486,6 @@ fn is_provably_expression_position(seg: &str) -> bool {
                     | ':'
                     | '.'
                     | '|'
-                    | '!'
                     | '~'
                     | '@'
                     | '$'
@@ -2171,7 +2613,9 @@ pub(crate) fn is_in_two_stage_command_position(cleaned: &str, abs: usize) -> boo
 /// include `"open"` — stripping allowed `open [scoped] ...` directives),
 /// returning both the matched token and its 1-indexed line number.
 pub fn forbidden_token_with_line<'a>(source: &str, tokens: &[&'a str]) -> Option<(&'a str, usize)> {
-    assert!(!tokens.is_empty(), "token list must not be empty");
+    if tokens.is_empty() {
+        return None;
+    }
     let cleaned = strip_lean_comments(source);
     let allow_two_stage_structuring = !tokens.contains(&"namespace");
     let is_two_stage_proof_scan = allow_two_stage_structuring && tokens.contains(&"open");
@@ -2180,7 +2624,7 @@ pub fn forbidden_token_with_line<'a>(source: &str, tokens: &[&'a str]) -> Option
     } else {
         cleaned
     };
-    let cleaned = if allow_two_stage_structuring && tokens.contains(&"attribute") {
+    let cleaned = if is_two_stage_proof_scan && tokens.contains(&"attribute") {
         strip_allowed_attribute_directives(&cleaned)
     } else {
         cleaned

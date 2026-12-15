@@ -40,10 +40,14 @@ Subcommands:
       SwarmProofs citations) and print JSON metrics.
 
   verify-export --export <export.ndjson[.zst]> [--policy <1..8>] [--disproof]
-                [--challenge <challenge.ndjson[.zst]>]
-                [--nanoda <path>] [--con-leche <path>] [--con-ron <path>]
-      Run lean4export inspection AND invoke any provided independent kernel
-      verifier binaries (nanoda_bin, con-leche, con-ron), printing a JSON verdict.
+                --challenge <challenge.ndjson[.zst]>
+                [--con-leche <path>] [--con-ron <path>] [--nanoda <path>]
+                [--inspect-only] [--allow-uncompared-nanoda]
+      Run lean4export inspection AND invoke independent kernel verifier binaries
+      (con-leche / con-ron with --compare <challenge>, plus optional nanoda_bin).
+      Fails closed (exit 1) when zero kernel verifiers are supplied (unless
+      --inspect-only is set) or when target statement equality was not verified
+      against --challenge (unless --allow-uncompared-nanoda is explicitly set).
 
   spec-wall --statement <Statement.lean> [--witness <SpecTest.lean>]
             [--comparator <comparator.json>] [--json]
@@ -86,6 +90,8 @@ enum CliCommand {
         nanoda_bin: Option<PathBuf>,
         con_leche_bin: Option<PathBuf>,
         con_ron_bin: Option<PathBuf>,
+        inspect_only: bool,
+        allow_uncompared_nanoda: bool,
     },
     SpecWall {
         statement_path: PathBuf,
@@ -310,6 +316,8 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             let mut nanoda_bin: Option<PathBuf> = None;
             let mut con_leche_bin: Option<PathBuf> = None;
             let mut con_ron_bin: Option<PathBuf> = None;
+            let mut inspect_only = false;
+            let mut allow_uncompared_nanoda = false;
             let mut i = 0usize;
             while i < rest.len() {
                 let arg = rest[i].as_str();
@@ -331,6 +339,12 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                         Some(PathBuf::from(take_flag_value(rest, &mut i, "--con-leche")?));
                 } else if arg == "--con-ron" || arg.starts_with("--con-ron=") {
                     con_ron_bin = Some(PathBuf::from(take_flag_value(rest, &mut i, "--con-ron")?));
+                } else if arg == "--inspect-only" {
+                    inspect_only = true;
+                    i += 1;
+                } else if arg == "--allow-uncompared-nanoda" {
+                    allow_uncompared_nanoda = true;
+                    i += 1;
                 } else {
                     return Err(format!(
                         "unexpected argument `{arg}` for `verify-export`\n\n{USAGE}"
@@ -339,6 +353,14 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             }
             let export_path = export_path
                 .ok_or_else(|| "missing required `--export <export.ndjson>`".to_string())?;
+            if inspect_only
+                && (nanoda_bin.is_some() || con_leche_bin.is_some() || con_ron_bin.is_some())
+            {
+                return Err(
+                    "`--inspect-only` cannot be combined with `--nanoda`, `--con-leche`, or `--con-ron`"
+                        .to_string(),
+                );
+            }
             Ok(CliCommand::VerifyExport {
                 export_path,
                 policy_version,
@@ -347,6 +369,8 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                 nanoda_bin,
                 con_leche_bin,
                 con_ron_bin,
+                inspect_only,
+                allow_uncompared_nanoda,
             })
         }
         "spec-wall" => parse_spec_wall_args(rest),
@@ -685,15 +709,11 @@ fn invoke_con_checker(
     checker_name: &str,
     checker_bin: &Path,
     export_path: &Path,
-    challenge_path: Option<&Path>,
+    challenge_path: &Path,
 ) -> KernelVerdictRecord {
     let start = Instant::now();
     let mut cmd = Command::new(checker_bin);
-    if let Some(challenge) = challenge_path {
-        cmd.arg("--compare").arg(challenge).arg(export_path);
-    } else {
-        cmd.arg(export_path);
-    }
+    cmd.arg("--compare").arg(challenge_path).arg(export_path);
     let verdict = match cmd.output() {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -731,32 +751,71 @@ fn run_verify_export(
     nanoda_bin: Option<&Path>,
     con_leche_bin: Option<&Path>,
     con_ron_bin: Option<&Path>,
+    inspect_only: bool,
+    allow_uncompared_nanoda: bool,
 ) -> Result<CommandOutcome, String> {
     let policy = load_policy_fields(policy_version)?;
-    let inspection = match inspect_export_file(export_path, &policy.axiom_allowlist, disproof) {
-        Ok(ins) => ins,
-        Err(detail) => {
-            let body = json!({
-                "passed": false,
-                "policy_version": policy.version,
-                "expected_disproof": disproof,
-                "detail": detail,
-                "kernel_verdicts": [],
-            });
-            return Ok(CommandOutcome {
-                passed: false,
-                stdout_bytes: json_bytes(&body)?,
-            });
-        }
+    let has_any_checker = nanoda_bin.is_some() || con_leche_bin.is_some() || con_ron_bin.is_some();
+    let has_con_checker = con_leche_bin.is_some() || con_ron_bin.is_some();
+
+    let reject_early = |detail: String| -> Result<CommandOutcome, String> {
+        let body = json!({
+            "passed": false,
+            "policy_version": policy.version,
+            "expected_disproof": disproof,
+            "detail": detail,
+            "kernel_verdicts": [],
+        });
+        Ok(CommandOutcome {
+            passed: false,
+            stdout_bytes: json_bytes(&body)?,
+        })
     };
 
-    let need_plain = nanoda_bin.is_some() || con_leche_bin.is_some() || con_ron_bin.is_some();
-    let (plain_export_path, _export_temp_guard) = if need_plain {
+    // S05-P0-04: Never silently exit 0 with zero external kernel verifiers
+    // unless the caller explicitly passes `--inspect-only`.
+    if !has_any_checker && !inspect_only {
+        return reject_early(
+            "no external kernel verifier binary provided — failing closed (supply --challenge \
+             with --con-leche / --con-ron, or pass --inspect-only for structural inspection only)"
+                .to_string(),
+        );
+    }
+
+    // S05-P0-04: `con-leche` / `con-ron` must ALWAYS run `--compare <challenge>`
+    // so an untrusted export cannot forge `def SwarmVerifyTarget.statementProp := True`.
+    if has_con_checker && challenge_path.is_none() {
+        return reject_early(
+            "--con-leche and --con-ron require --challenge <challenge.ndjson[.zst]> to verify \
+             target statement equality — refusing uncompared export"
+                .to_string(),
+        );
+    }
+
+    // S05-P0-04: `nanoda_bin` checks internal kernel well-typedness only and never
+    // compares against `--challenge`; refuse a nanoda-only invocation unless the
+    // caller explicitly passes `--allow-uncompared-nanoda`.
+    if nanoda_bin.is_some() && !has_con_checker && !allow_uncompared_nanoda {
+        return reject_early(
+            "nanoda_bin alone does not verify target statement equality against --challenge \
+             (forged `SwarmVerifyTarget.statementProp := True` would pass) — supply --challenge \
+             with --con-leche / --con-ron, or pass --allow-uncompared-nanoda only for locally \
+             compiled trusted exports"
+                .to_string(),
+        );
+    }
+
+    let inspection = match inspect_export_file(export_path, &policy.axiom_allowlist, disproof) {
+        Ok(ins) => ins,
+        Err(detail) => return reject_early(detail),
+    };
+
+    let (plain_export_path, _export_temp_guard) = if has_any_checker {
         materialize_plain_ndjson(export_path, "export")?
     } else {
         (export_path.to_path_buf(), None)
     };
-    let (plain_challenge_path, _challenge_temp_guard) = match (need_plain, challenge_path) {
+    let (plain_challenge_path, _challenge_temp_guard) = match (has_con_checker, challenge_path) {
         (true, Some(ch)) => {
             let (p, g) = materialize_plain_ndjson(ch, "challenge")?;
             (Some(p), g)
@@ -767,6 +826,8 @@ fn run_verify_export(
 
     let mut checkers_invoked = 0usize;
     let mut checkers_accepted = 0usize;
+    let mut compared_checkers_accepted = 0usize;
+    let mut nanoda_accepted = false;
     let mut failures: Vec<String> = Vec::new();
     let mut nanoda_json = Value::Null;
     let mut kernel_verdicts: Vec<KernelVerdictRecord> = Vec::new();
@@ -777,6 +838,7 @@ fn run_verify_export(
         match res {
             Ok(checked_declarations) => {
                 checkers_accepted += 1;
+                nanoda_accepted = true;
                 nanoda_json = json!({
                     "passed": true,
                     "checked_declarations": checked_declarations,
@@ -794,50 +856,59 @@ fn run_verify_export(
         }
     }
 
-    for (name, bin_opt) in [("con-leche", con_leche_bin), ("con-ron", con_ron_bin)] {
-        if let Some(bin) = bin_opt {
-            checkers_invoked += 1;
-            let rec = invoke_con_checker(
-                name,
-                bin,
-                &plain_export_path,
-                plain_challenge_path.as_deref(),
-            );
-            match &rec.verdict {
-                ConCheckerVerdict::Accepted { .. } => {
-                    checkers_accepted += 1;
+    if let Some(challenge) = plain_challenge_path.as_deref() {
+        for (name, bin_opt) in [("con-leche", con_leche_bin), ("con-ron", con_ron_bin)] {
+            if let Some(bin) = bin_opt {
+                checkers_invoked += 1;
+                let rec = invoke_con_checker(name, bin, &plain_export_path, challenge);
+                match &rec.verdict {
+                    ConCheckerVerdict::Accepted { .. } => {
+                        checkers_accepted += 1;
+                        compared_checkers_accepted += 1;
+                    }
+                    ConCheckerVerdict::Rejected(msg) | ConCheckerVerdict::Error(msg) => {
+                        failures.push(msg.clone());
+                    }
+                    ConCheckerVerdict::Declined(_) => {}
                 }
-                ConCheckerVerdict::Rejected(msg) | ConCheckerVerdict::Error(msg) => {
-                    failures.push(msg.clone());
-                }
-                ConCheckerVerdict::Declined(_) => {}
+                kernel_verdicts.push(rec);
             }
-            kernel_verdicts.push(rec);
         }
     }
 
     let passed = if checkers_invoked == 0 {
-        true
+        inspect_only
     } else if !failures.is_empty() {
         false
+    } else if compared_checkers_accepted > 0 {
+        true
     } else {
-        checkers_accepted > 0
+        allow_uncompared_nanoda && nanoda_accepted
     };
 
     let detail = if passed {
         if checkers_invoked == 0 {
             format!(
-                "lean4export inspection passed ({} declarations; no external kernel binary provided)",
+                "lean4export inspection passed ({} declarations; --inspect-only, no external kernel verifier invoked)",
+                inspection.declaration_count
+            )
+        } else if compared_checkers_accepted == 0 {
+            format!(
+                "verified by nanoda_bin only ({} declarations; --allow-uncompared-nanoda set — target statement equality against a challenge export was NOT verified)",
                 inspection.declaration_count
             )
         } else {
             format!(
-                "verified by {checkers_accepted}/{checkers_invoked} external kernel checker(s) ({} declarations)",
+                "verified by {checkers_accepted}/{checkers_invoked} external kernel checker(s) ({compared_checkers_accepted} challenge-compared, {} declarations)",
                 inspection.declaration_count
             )
         }
     } else if !failures.is_empty() {
         failures.join("; ")
+    } else if nanoda_accepted && compared_checkers_accepted == 0 {
+        "no --compare challenge checker accepted (all con-* checkers declined); refusing uncompared \
+         nanoda-only pass without --allow-uncompared-nanoda"
+            .to_string()
     } else {
         "all external kernel checkers declined — failing closed".to_string()
     };
@@ -850,6 +921,8 @@ fn run_verify_export(
         "declaration_count": inspection.declaration_count,
         "axioms": inspection.axioms,
         "used_swarm_proofs": inspection.used_swarm_proofs,
+        "inspect_only": inspect_only,
+        "target_statement_compared": compared_checkers_accepted > 0,
         "nanoda": nanoda_json,
         "kernel_verdicts": kernel_verdicts,
         "detail": detail,
@@ -1035,6 +1108,8 @@ fn execute(cmd: CliCommand) -> Result<CommandOutcome, String> {
             nanoda_bin,
             con_leche_bin,
             con_ron_bin,
+            inspect_only,
+            allow_uncompared_nanoda,
         } => run_verify_export(
             &export_path,
             policy_version,
@@ -1043,6 +1118,8 @@ fn execute(cmd: CliCommand) -> Result<CommandOutcome, String> {
             nanoda_bin.as_deref(),
             con_leche_bin.as_deref(),
             con_ron_bin.as_deref(),
+            inspect_only,
+            allow_uncompared_nanoda,
         ),
         CliCommand::SpecWall {
             statement_path,
@@ -1222,8 +1299,64 @@ mod tests {
                 nanoda_bin: Some(PathBuf::from("/bin/nanoda")),
                 con_leche_bin: Some(PathBuf::from("/bin/con-leche")),
                 con_ron_bin: Some(PathBuf::from("/bin/con-ron")),
+                inspect_only: false,
+                allow_uncompared_nanoda: false,
             }
         );
+
+        assert_eq!(
+            parse_args(&args(&[
+                "verify-export",
+                "--export",
+                "out.ndjson",
+                "--inspect-only",
+            ]))
+            .unwrap(),
+            CliCommand::VerifyExport {
+                export_path: PathBuf::from("out.ndjson"),
+                policy_version: DEFAULT_POLICY_VERSION,
+                disproof: false,
+                challenge_path: None,
+                nanoda_bin: None,
+                con_leche_bin: None,
+                con_ron_bin: None,
+                inspect_only: true,
+                allow_uncompared_nanoda: false,
+            }
+        );
+
+        assert_eq!(
+            parse_args(&args(&[
+                "verify-export",
+                "--export",
+                "out.ndjson",
+                "--nanoda",
+                "/bin/nanoda",
+                "--allow-uncompared-nanoda",
+            ]))
+            .unwrap(),
+            CliCommand::VerifyExport {
+                export_path: PathBuf::from("out.ndjson"),
+                policy_version: DEFAULT_POLICY_VERSION,
+                disproof: false,
+                challenge_path: None,
+                nanoda_bin: Some(PathBuf::from("/bin/nanoda")),
+                con_leche_bin: None,
+                con_ron_bin: None,
+                inspect_only: false,
+                allow_uncompared_nanoda: true,
+            }
+        );
+
+        assert!(parse_args(&args(&[
+            "verify-export",
+            "--export",
+            "out.ndjson",
+            "--inspect-only",
+            "--nanoda",
+            "/bin/nanoda",
+        ]))
+        .is_err());
 
         assert!(parse_args(&args(&[])).is_err());
         assert!(parse_args(&args(&["bogus"])).is_err());
@@ -1432,7 +1565,9 @@ mod tests {
 
         let dir = temp_dir("verify");
         let export_path = dir.join("export.ndjson");
+        let challenge_path = dir.join("challenge.ndjson");
         std::fs::write(&export_path, VALID_POSITIVE_EXPORT).unwrap();
+        std::fs::write(&challenge_path, VALID_POSITIVE_EXPORT).unwrap();
 
         let write_script = |name: &str, body: &str| -> PathBuf {
             let p = dir.join(name);
@@ -1447,67 +1582,187 @@ mod tests {
         let nanoda_fail = write_script("nanoda-fail", "echo 'type error' >&2; exit 1");
         let con_leche_ok = write_script(
             "con-leche-ok",
-            "echo 'con-leche: accepted 2 declarations, 1 axioms justified by the solution'\n\
+            "[ \"$1\" = \"--compare\" ] || { echo 'missing --compare' >&2; exit 1; }\n\
+             echo 'con-leche: accepted 2 declarations, 1 axioms justified by the solution'\n\
              echo 'con-leche: theorem swarm_verify_guard justified by the solution'",
         );
         let con_ron_declined = write_script(
             "con-ron-declined",
-            "echo 'con-ron: declined: handle table limit' >&2; exit 2",
+            "[ \"$1\" = \"--compare\" ] || { echo 'missing --compare' >&2; exit 1; }\n\
+             echo 'con-ron: declined: handle table limit' >&2; exit 2",
         );
 
-        // 1. Both nanoda + con-leche pass -> pass.
-        let both_ok = execute(CliCommand::VerifyExport {
-            export_path: export_path.clone(),
-            policy_version: 5,
-            disproof: false,
-            challenge_path: None,
-            nanoda_bin: Some(nanoda_ok.clone()),
-            con_leche_bin: Some(con_leche_ok.clone()),
-            con_ron_bin: None,
-        })
-        .unwrap();
-        assert!(both_ok.passed);
-        let both_json: Value = serde_json::from_slice(&both_ok.stdout_bytes).unwrap();
-        assert_eq!(both_json["nanoda"]["checked_declarations"], 2);
-        assert_eq!(both_json["kernel_verdicts"][0]["checker"], "con-leche");
-
-        // 2. Failing nanoda rejects even if con-leche accepts.
-        let nanoda_rejected = execute(CliCommand::VerifyExport {
-            export_path: export_path.clone(),
-            policy_version: 5,
-            disproof: false,
-            challenge_path: None,
-            nanoda_bin: Some(nanoda_fail),
-            con_leche_bin: Some(con_leche_ok),
-            con_ron_bin: None,
-        })
-        .unwrap();
-        assert!(!nanoda_rejected.passed);
-
-        // 3. Lone declined con-ron fails closed; declined con-ron + passing nanoda passes.
-        let lone_declined = execute(CliCommand::VerifyExport {
+        // 0a. Zero kernel checkers without `--inspect-only` MUST fail closed (S05-P0-04).
+        let zero_checkers_fail = execute(CliCommand::VerifyExport {
             export_path: export_path.clone(),
             policy_version: 5,
             disproof: false,
             challenge_path: None,
             nanoda_bin: None,
             con_leche_bin: None,
+            con_ron_bin: None,
+            inspect_only: false,
+            allow_uncompared_nanoda: false,
+        })
+        .unwrap();
+        assert!(!zero_checkers_fail.passed);
+        let zero_json: Value = serde_json::from_slice(&zero_checkers_fail.stdout_bytes).unwrap();
+        assert!(zero_json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--inspect-only"));
+
+        // 0b. Explicit `--inspect-only` succeeds on valid export with explicit flag in JSON.
+        let inspect_only_ok = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: None,
+            nanoda_bin: None,
+            con_leche_bin: None,
+            con_ron_bin: None,
+            inspect_only: true,
+            allow_uncompared_nanoda: false,
+        })
+        .unwrap();
+        assert!(inspect_only_ok.passed);
+        let inspect_json: Value = serde_json::from_slice(&inspect_only_ok.stdout_bytes).unwrap();
+        assert_eq!(inspect_json["inspect_only"], true);
+        assert_eq!(inspect_json["target_statement_compared"], false);
+
+        // 0c. `--con-leche` without `--challenge` MUST fail closed (S05-P0-04).
+        let con_no_challenge = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: None,
+            nanoda_bin: None,
+            con_leche_bin: Some(con_leche_ok.clone()),
+            con_ron_bin: None,
+            inspect_only: false,
+            allow_uncompared_nanoda: false,
+        })
+        .unwrap();
+        assert!(!con_no_challenge.passed);
+        let con_no_chal_json: Value =
+            serde_json::from_slice(&con_no_challenge.stdout_bytes).unwrap();
+        assert!(con_no_chal_json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--challenge"));
+
+        // 0d. `--nanoda` alone (with or without `--challenge`, without `--allow-uncompared-nanoda`)
+        //     MUST fail closed because nanoda never compares against Challenge.ndjson (S05-P0-04).
+        for chal in [None, Some(challenge_path.clone())] {
+            let nanoda_uncompared = execute(CliCommand::VerifyExport {
+                export_path: export_path.clone(),
+                policy_version: 5,
+                disproof: false,
+                challenge_path: chal,
+                nanoda_bin: Some(nanoda_ok.clone()),
+                con_leche_bin: None,
+                con_ron_bin: None,
+                inspect_only: false,
+                allow_uncompared_nanoda: false,
+            })
+            .unwrap();
+            assert!(!nanoda_uncompared.passed);
+            let j: Value = serde_json::from_slice(&nanoda_uncompared.stdout_bytes).unwrap();
+            assert!(j["detail"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-uncompared-nanoda"));
+        }
+
+        // 1. Both nanoda + con-leche with `--challenge` pass -> pass.
+        let both_ok = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: Some(challenge_path.clone()),
+            nanoda_bin: Some(nanoda_ok.clone()),
+            con_leche_bin: Some(con_leche_ok.clone()),
+            con_ron_bin: None,
+            inspect_only: false,
+            allow_uncompared_nanoda: false,
+        })
+        .unwrap();
+        assert!(both_ok.passed);
+        let both_json: Value = serde_json::from_slice(&both_ok.stdout_bytes).unwrap();
+        assert_eq!(both_json["nanoda"]["checked_declarations"], 2);
+        assert_eq!(both_json["kernel_verdicts"][0]["checker"], "con-leche");
+        assert_eq!(both_json["target_statement_compared"], true);
+
+        // 2. Failing nanoda rejects even if con-leche --compare accepts.
+        let nanoda_rejected = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: Some(challenge_path.clone()),
+            nanoda_bin: Some(nanoda_fail),
+            con_leche_bin: Some(con_leche_ok),
+            con_ron_bin: None,
+            inspect_only: false,
+            allow_uncompared_nanoda: false,
+        })
+        .unwrap();
+        assert!(!nanoda_rejected.passed);
+
+        // 3. Lone declined con-ron fails closed; declined con-ron + passing nanoda ALSO fails
+        //    closed unless `--allow-uncompared-nanoda` is explicitly opted in (S05-P0-04).
+        let lone_declined = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: Some(challenge_path.clone()),
+            nanoda_bin: None,
+            con_leche_bin: None,
             con_ron_bin: Some(con_ron_declined.clone()),
+            inspect_only: false,
+            allow_uncompared_nanoda: false,
         })
         .unwrap();
         assert!(!lone_declined.passed);
 
-        let fallback_ok = execute(CliCommand::VerifyExport {
+        let declined_plus_nanoda_fail = execute(CliCommand::VerifyExport {
+            export_path: export_path.clone(),
+            policy_version: 5,
+            disproof: false,
+            challenge_path: Some(challenge_path.clone()),
+            nanoda_bin: Some(nanoda_ok.clone()),
+            con_leche_bin: None,
+            con_ron_bin: Some(con_ron_declined.clone()),
+            inspect_only: false,
+            allow_uncompared_nanoda: false,
+        })
+        .unwrap();
+        assert!(!declined_plus_nanoda_fail.passed);
+        let dec_json: Value =
+            serde_json::from_slice(&declined_plus_nanoda_fail.stdout_bytes).unwrap();
+        assert!(dec_json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-uncompared-nanoda"));
+
+        let fallback_opt_in_ok = execute(CliCommand::VerifyExport {
             export_path,
             policy_version: 5,
             disproof: false,
-            challenge_path: None,
+            challenge_path: Some(challenge_path),
             nanoda_bin: Some(nanoda_ok),
             con_leche_bin: None,
             con_ron_bin: Some(con_ron_declined),
+            inspect_only: false,
+            allow_uncompared_nanoda: true,
         })
         .unwrap();
-        assert!(fallback_ok.passed);
+        assert!(fallback_opt_in_ok.passed);
+        let opt_in_json: Value = serde_json::from_slice(&fallback_opt_in_ok.stdout_bytes).unwrap();
+        assert_eq!(opt_in_json["target_statement_compared"], false);
+        assert!(opt_in_json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("NOT verified"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

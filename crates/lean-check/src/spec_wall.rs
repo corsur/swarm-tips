@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::lexer::{
     extract_imports, forbidden_token_with_line, has_unclosed_delimiters, is_lean_ident_continue,
-    mask_comments_and_strings_preserving_offsets, strip_lean_comments,
+    mask_comments_and_strings_preserving_offsets, strip_lean_comments, FORBIDDEN_HOST_IO_TOKENS,
+    FORBIDDEN_META_ESCAPE_TOKENS,
 };
 use crate::types::ALWAYS_FORBIDDEN_AXIOMS;
 
@@ -1040,40 +1041,12 @@ const FORBIDDEN_CATEGORY_GROUPS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "metaprogramming_escape",
-        &[
-            "#eval",
-            "#guard_msgs",
-            "#guard",
-            "run_cmd",
-            "run_tac",
-            "run_elab",
-            "by_elab",
-            "elab",
-            "elab_rules",
-            "macro",
-            "macro_rules",
-            "syntax",
-            "declare_syntax_cat",
-            "simproc",
-            "dsimproc",
-            "declare_aesop_rule_sets",
-            "register_simp_attr",
-            "attribute",
-            "export",
-            "initialize",
-            "builtin_initialize",
-            "command_elab",
-            "term_elab",
-            "tactic_alt",
-            "Lean.Environment",
-            "Lean.modifyEnv",
-            "Lean.addDecl",
-        ],
+        FORBIDDEN_META_ESCAPE_TOKENS,
         "invokes Lean metaprogramming / syntax / environment-mutation escape hatch",
     ),
     (
         "host_io_escape",
-        &["System.Process", "IO.Process", "IO.FS", "System.FilePath"],
+        FORBIDDEN_HOST_IO_TOKENS,
         "references host process or filesystem IO namespace",
     ),
 ];
@@ -1125,7 +1098,8 @@ fn is_bochner_integral_token(cleaned: &str, tok: &LexToken<'_>) -> bool {
         let after = tok.byte_start.saturating_add("∫".len());
         return !cleaned.get(after..).is_some_and(|s| s.starts_with('⁻'));
     }
-    tok.text == "MeasureTheory.integral"
+    tok.text == "integral"
+        || tok.text == "MeasureTheory.integral"
         || tok.text.ends_with(".MeasureTheory.integral")
         || token_tail_matches(tok.text, "bochnerIntegral")
 }
@@ -1149,6 +1123,48 @@ fn is_decl_boundary_keyword(tok: &str) -> bool {
     is_decl_keyword(tok) || tok == "axiom"
 }
 
+/// Returns `true` ONLY when `segment[pipe_idx]` (`|`) begins a Lean equation-compiler
+/// pattern arm (`| pat => ...`), rather than Mathlib's ASCII absolute-value notation
+/// `|x|` (`S05-P1-02`).
+fn is_eq_compiler_arm_pipe(segment: &[LexToken<'_>], pipe_idx: usize) -> bool {
+    let mut depth = 0usize;
+    for tok in &segment[pipe_idx.saturating_add(1)..] {
+        match tok.text {
+            "(" | "{" | "[" | "⟨" => depth = depth.saturating_add(1),
+            ")" | "}" | "]" | "⟩" => depth = depth.saturating_sub(1),
+            "=>" if depth == 0 => return true,
+            "|" | ":=" | "where" | "→" | "->" | "↔" | "<->" | "=" | "fun" | "λ" | "match"
+                if depth == 0 =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` when a local binding (`let`/`letI`/`have`/`haveI`/`suffices`)
+/// introduces an explicit `:=` at the same nesting level, and `false` for
+/// pattern-matching local bindings such as `let g : Nat → Nat | _ => 0` (`S05-P1-02`).
+fn local_binding_uses_assign(segment: &[LexToken<'_>], kw_idx: usize) -> bool {
+    let mut depth = 0usize;
+    for (rel, tok) in segment[kw_idx.saturating_add(1)..].iter().enumerate() {
+        let abs = kw_idx.saturating_add(1).saturating_add(rel);
+        match tok.text {
+            "(" | "{" | "[" | "⟨" => depth = depth.saturating_add(1),
+            ")" | "}" | "]" | "⟩" => depth = depth.saturating_sub(1),
+            ":=" if depth == 0 => return true,
+            "|" if depth == 0 && is_eq_compiler_arm_pipe(segment, abs) => return false,
+            "where" | "let" | "letI" | "have" | "haveI" | "suffices" if depth == 0 => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn slice_theorem_signature<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexToken<'a>] {
     let Some(head) = segment.first().map(|t| t.text) else {
         return segment;
@@ -1162,15 +1178,25 @@ fn slice_theorem_signature<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexToken<'a>
     let mut saw_match_at_top = false;
     for (idx, tok) in segment.iter().enumerate() {
         match tok.text {
-            "(" | "{" | "[" => depth = depth.saturating_add(1),
-            ")" | "}" | "]" => depth = depth.saturating_sub(1),
+            "(" | "{" | "[" | "⟨" => depth = depth.saturating_add(1),
+            ")" | "}" | "]" | "⟩" => depth = depth.saturating_sub(1),
             ":" if depth == 0 => saw_top_colon = true,
             "match" if depth == 0 => saw_match_at_top = true,
             "let" | "letI" | "have" | "haveI" | "suffices" if depth == 0 => {
-                local_assign_pending = local_assign_pending.saturating_add(1);
+                if local_binding_uses_assign(segment, idx) {
+                    local_assign_pending = local_assign_pending.saturating_add(1);
+                } else {
+                    saw_match_at_top = true;
+                }
             }
             "where" if depth == 0 => return &segment[..idx],
-            "|" if depth == 0 && saw_top_colon && !saw_match_at_top => return &segment[..idx],
+            "|" if depth == 0
+                && saw_top_colon
+                && !saw_match_at_top
+                && is_eq_compiler_arm_pipe(segment, idx) =>
+            {
+                return &segment[..idx];
+            }
             ":=" if depth == 0 => {
                 if local_assign_pending > 0 {
                     local_assign_pending = local_assign_pending.saturating_sub(1);
@@ -3669,11 +3695,23 @@ def statementProp : Prop := my_run_cmd_helper = 0
                 "metaprogramming_escape",
             ),
             (
+                "@[tactic Lean.Parser.Tactic.skip]\ndef myTac : Lean.Elab.Tactic.Tactic := fun _ => pure ()\ndef statementProp : Prop := True\n",
+                "metaprogramming_escape",
+            ),
+            (
                 "def p := System.Process.spawn\ndef statementProp : Prop := True\n",
                 "host_io_escape",
             ),
             (
                 "def f := IO.FS.readFile\ndef statementProp : Prop := True\n",
+                "host_io_escape",
+            ),
+            (
+                "def g := IO.currentDir\ndef statementProp : Prop := True\n",
+                "host_io_escape",
+            ),
+            (
+                "def e := IO.getEnv \"HOME\"\ndef statementProp : Prop := True\n",
                 "host_io_escape",
             ),
         ] {
@@ -3685,6 +3723,50 @@ def statementProp : Prop := my_run_cmd_helper = 0
                         .iter()
                         .any(|f| f.severity == Severity::Error && f.code == expected_code),
                 "BH-SG-02: expected `{expected_code}` for `{src}`, got {:?}",
+                rep.findings
+            );
+        }
+    }
+
+    #[test]
+    fn s05_p1_02_abs_value_pattern_let_and_bare_integral_bochner_guard() {
+        let exploits = [
+            // ASCII `|0|` absolute value MUST NOT truncate theorem signature before `∫`:
+            "theorem bad_abs (f : ℝ → ℝ) : |0| = 0 → ∫ x, f x = 0 := rfl\n",
+            "theorem bad_abs_multiline (f : ℝ → ℝ) :\n  |0| = 0 → ∫ x, f x = 0 := rfl\n",
+            "theorem bad_abs_eq_compiler (f : ℝ → ℝ) : |0| = 0 → Nat → ∫ x, f x = 0\n  | _ => let _ := @MeasureTheory.Integrable; rfl\n",
+            // Pattern-matching `let` without `:=` MUST NOT consume the theorem's own `:=`
+            // and leak proof-body `Integrable` into the signature:
+            "theorem bad_let_pat (f : ℝ → ℝ) :\n    match 0 with | _ =>\n    let g : Nat → Nat | _ => 0\n    ∫ x, f x = g 0 :=\n  let _ := @MeasureTheory.Integrable; rfl\n",
+            "theorem bad_let_pat_no_match (f : ℝ → ℝ) :\n    let g : Nat → Nat | _ => 0\n    ∫ x, f x = g 0 :=\n  let _ := @MeasureTheory.Integrable; rfl\n",
+            // Bare `integral` and `MeasureTheory.integral` MUST trigger Bochner guard:
+            "open MeasureTheory\ndef statementProp (u : ℝ → ℝ) : Prop := integral volume u ≤ 1\n",
+            "def statementProp (u : ℝ → ℝ) : Prop := MeasureTheory.integral volume u ≤ 1\n",
+        ];
+
+        for exploit in exploits {
+            let rep = audit_spec_wall(exploit, None);
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error && f.code == "bochner_integral_without_guard"
+                    }),
+                "S05-P1-02: expected bochner_integral_without_guard for:\n{exploit}\ngot: {:?}",
+                rep.findings
+            );
+        }
+
+        // Positive regressions: ASCII `|...|` before an `Integrable` hypothesis and guarded
+        // bare `integral` MUST pass cleanly without false positives:
+        for valid in [
+            "theorem ok_abs_guarded (f : ℝ → ℝ) : ∫ x, |f x| ≤ 1 → Integrable f volume → True := fun _ _ => trivial\n",
+            "open MeasureTheory\ndef statementProp (u : ℝ → ℝ) (hu : Integrable u volume) : Prop := integral volume u ≤ 1\n",
+            "def statementProp (u : ℝ → ℝ) (hu : MeasureTheory.Integrable u volume) : Prop := MeasureTheory.integral volume u ≤ 1\n",
+        ] {
+            let rep = audit_spec_wall(valid, None);
+            assert!(
+                rep.passed && rep.findings.is_empty(),
+                "S05-P1-02: valid guarded spec must pass cleanly:\n{valid}\ngot: {:?}",
                 rep.findings
             );
         }
