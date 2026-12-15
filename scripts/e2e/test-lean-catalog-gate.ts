@@ -2431,7 +2431,10 @@ async function runUnitTests(): Promise<void> {
     ];
     for (const okEntry of inScopeSyntheticEntries) {
       const comps = assertBountyScopeEligibleForMainnet(okEntry, liveScope);
-      assert.ok(comps.length >= 1, `expected in_scope match for ${okEntry.name}`);
+      assert.ok(
+        comps.length >= 1,
+        `expected in_scope match for ${okEntry.name}`
+      );
       assert.ok(
         comps.every((c) => c.status === "in_scope" && c.cash_bounty_eligible)
       );
@@ -2514,7 +2517,8 @@ async function runUnitTests(): Promise<void> {
         expectedStatus: "pre_audit",
       },
       {
-        label: "headerless Policy v8 Verity CompilationModel name ShillbotEscrow",
+        label:
+          "headerless Policy v8 Verity CompilationModel name ShillbotEscrow",
         entry: {
           name: "synthetic-v8-model-shillbot-escrow",
           kind: "open",
@@ -2651,7 +2655,11 @@ async function runUnitTests(): Promise<void> {
       ],
       {
         cwd: REPO_ROOT,
-        env: { ...process.env, SWARM_AENEAS_LAKE_ROOT: "", SWARM_STRICT_FV_ENV: "" },
+        env: {
+          ...process.env,
+          SWARM_AENEAS_LAKE_ROOT: "",
+          SWARM_STRICT_FV_ENV: "",
+        },
         encoding: "utf8",
       }
     );
