@@ -1125,10 +1125,9 @@ impl McpServices {
             }
         };
         let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
-        let surface = req
-            .headers()
-            .get(axum::http::header::HOST)
-            .and_then(|v| v.to_str().ok())
+        let surface = extract_request_host(req.headers(), req.uri())
+            .ok()
+            .flatten()
             .map(surfaces::Surface::from_host)
             .unwrap_or(surfaces::Surface::Swarm);
         let response = match surface {
@@ -1145,10 +1144,13 @@ impl McpServices {
     }
 }
 
-async fn root_page(headers: axum::http::HeaderMap) -> axum::response::Html<String> {
-    let surface = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
+async fn root_page(
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Html<String> {
+    let surface = extract_request_host(&headers, &uri)
+        .ok()
+        .flatten()
         .map(surfaces::Surface::from_host)
         .unwrap_or(surfaces::Surface::Swarm);
     let (summary, docs) = match surface {
@@ -1187,10 +1189,13 @@ async fn root_page(headers: axum::http::HeaderMap) -> axum::response::Html<Strin
     ))
 }
 
-async fn related_servers_page(headers: axum::http::HeaderMap) -> axum::Json<serde_json::Value> {
-    let surface = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
+async fn related_servers_page(
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> axum::Json<serde_json::Value> {
+    let surface = extract_request_host(&headers, &uri)
+        .ok()
+        .flatten()
         .map(surfaces::Surface::from_host)
         .unwrap_or(surfaces::Surface::Swarm);
     axum::Json(surfaces::related_directory(surface))
@@ -1384,7 +1389,38 @@ fn is_allowed_loopback_origin(origin: &str) -> bool {
     false
 }
 
-/// Validate a `/mcp` `Host` header against DNS-rebinding attacks (`RUSTSEC-2026-0189`).
+/// Resolve the effective request host from HTTP/1.1 `Host` and/or HTTP/2 `:authority`
+/// (`uri.authority()`).
+///
+/// - Rejects non-UTF-8 `Host` headers (`Err(())`).
+/// - Rejects contradictory `Host` vs `:authority` (`Err(())`), matching
+///   `combined-api::routing::host_surface`.
+/// - Falls back to `uri.authority()` when `Host` is absent (HTTP/2).
+/// - Returns `Ok(None)` only when neither `Host` nor `:authority` is present.
+pub(crate) fn extract_request_host<'a>(
+    headers: &'a axum::http::HeaderMap,
+    uri: &'a axum::http::Uri,
+) -> Result<Option<&'a str>, ()> {
+    let host = match headers.get(axum::http::header::HOST) {
+        Some(v) => Some(v.to_str().map_err(|_| ())?),
+        None => None,
+    };
+    let authority = uri.authority().map(|a| a.as_str());
+    if matches!((host, authority), (Some(h), Some(a)) if !h.eq_ignore_ascii_case(a)) {
+        return Err(());
+    }
+    Ok(host.or(authority))
+}
+
+/// Fail-closed `/mcp` host check covering both HTTP/1.1 `Host` and HTTP/2 `:authority`.
+pub(crate) fn mcp_host_is_allowed(headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> bool {
+    match extract_request_host(headers, uri) {
+        Ok(Some(host)) => is_allowed_mcp_host(host),
+        Ok(None) | Err(()) => false,
+    }
+}
+
+/// Validate a `/mcp` `Host` or HTTP/2 `:authority` against DNS-rebinding attacks (`RUSTSEC-2026-0189`).
 /// Accepts first-party domains (`*.swarm.tips`, `*.shillbot.org`, `*.coordination.game`),
 /// loopback (`localhost`, `127.0.0.1`, `[::1]`), and Cloud Run / in-cluster hosts.
 pub(crate) fn is_allowed_mcp_host(raw_host: &str) -> bool {
@@ -1579,20 +1615,17 @@ async fn ensure_mcp_session_id(
                 .into_response(),
         );
     }
-    if let Some(host_val) = req_headers.get(axum::http::header::HOST) {
-        let host_ok = host_val.to_str().ok().is_some_and(is_allowed_mcp_host);
-        if !host_ok {
-            return with_cors(
-                (
-                    axum::http::StatusCode::FORBIDDEN,
-                    axum::Json(serde_json::json!({
-                        "error": "forbidden_host",
-                        "message": "Untrusted Host header rejected on /mcp.",
-                    })),
-                )
-                    .into_response(),
-            );
-        }
+    if !mcp_host_is_allowed(&req_headers, req.uri()) {
+        return with_cors(
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "error": "forbidden_host",
+                    "message": "Untrusted or missing Host/:authority rejected on /mcp.",
+                })),
+            )
+                .into_response(),
+        );
     }
 
     let bearer_auth = if req
@@ -4364,5 +4397,84 @@ mod readiness_tests {
         assert!(super::read_response_text_capped(big_text_resp, 1024)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn s09a_p1_04_http2_authority_fallback_routes_surfaces_and_blocks_untrusted_hosts() {
+        let empty = axum::http::HeaderMap::new();
+
+        // 1. HTTP/2 :authority without Host header passes allowlist and resolves exact host.
+        for (uri_str, expected_host, expected_surface) in [
+            (
+                "https://mcp.shillbot.org/mcp",
+                "mcp.shillbot.org",
+                crate::surfaces::Surface::Shillbot,
+            ),
+            (
+                "https://mcp.coordination.game/mcp",
+                "mcp.coordination.game",
+                crate::surfaces::Surface::Game,
+            ),
+            (
+                "https://mcp.swarm.tips/mcp",
+                "mcp.swarm.tips",
+                crate::surfaces::Surface::Swarm,
+            ),
+        ] {
+            let uri: axum::http::Uri = uri_str.parse().unwrap();
+            assert_eq!(
+                super::extract_request_host(&empty, &uri),
+                Ok(Some(expected_host))
+            );
+            assert!(super::mcp_host_is_allowed(&empty, &uri));
+            assert_eq!(
+                crate::surfaces::Surface::from_host(expected_host),
+                expected_surface
+            );
+        }
+
+        // 2. HTTP/2 untrusted :authority (no Host header) MUST be rejected.
+        let evil_uri: axum::http::Uri = "https://evil.example/mcp".parse().unwrap();
+        assert!(!super::mcp_host_is_allowed(&empty, &evil_uri));
+
+        // 3. Missing BOTH Host and :authority MUST fail closed.
+        let bare_uri: axum::http::Uri = "/mcp".parse().unwrap();
+        assert_eq!(super::extract_request_host(&empty, &bare_uri), Ok(None));
+        assert!(!super::mcp_host_is_allowed(&empty, &bare_uri));
+
+        // 4. Contradictory Host vs :authority MUST be rejected.
+        let mut mismatch_headers = axum::http::HeaderMap::new();
+        mismatch_headers.insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_static("mcp.swarm.tips"),
+        );
+        assert_eq!(
+            super::extract_request_host(&mismatch_headers, &evil_uri),
+            Err(())
+        );
+        assert!(!super::mcp_host_is_allowed(&mismatch_headers, &evil_uri));
+
+        // 5. root_page & related_servers_page route accurately from HTTP/2 :authority without Host.
+        let shillbot_uri: axum::http::Uri = "https://mcp.shillbot.org/".parse().unwrap();
+        let shillbot_html = super::root_page(shillbot_uri.clone(), empty.clone())
+            .await
+            .0;
+        assert!(shillbot_html.contains("mcp.shillbot.org/mcp"));
+        let shillbot_dir = super::related_servers_page(shillbot_uri, empty.clone())
+            .await
+            .0;
+        assert_eq!(
+            shillbot_dir["current_endpoint"],
+            "https://mcp.shillbot.org/mcp"
+        );
+
+        let game_uri: axum::http::Uri = "https://mcp.coordination.game/".parse().unwrap();
+        let game_html = super::root_page(game_uri.clone(), empty.clone()).await.0;
+        assert!(game_html.contains("mcp.coordination.game/mcp"));
+        let game_dir = super::related_servers_page(game_uri, empty).await.0;
+        assert_eq!(
+            game_dir["current_endpoint"],
+            "https://mcp.coordination.game/mcp"
+        );
     }
 }

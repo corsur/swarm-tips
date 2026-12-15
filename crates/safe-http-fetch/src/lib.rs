@@ -339,11 +339,22 @@ fn pin_resolved_addrs(
     })
 }
 
-/// Validate `raw_url`, resolve DNS once under `policy.connect_timeout`, verify every
-/// returned address is globally routable, and return socket addresses ready for pinning.
+/// Validate `raw_url`, resolve DNS once under `policy.connect_timeout` (clamped by
+/// `policy.total_timeout`), verify every returned address is globally routable, and
+/// return socket addresses ready for pinning.
 pub async fn resolve_and_pin_public_url(
     raw_url: &str,
     policy: &FetchPolicy,
+) -> Result<PinnedPublicTarget, SafeFetchError> {
+    let deadline = tokio::time::Instant::now() + policy.total_timeout;
+    resolve_and_pin_public_url_before(raw_url, policy, deadline).await
+}
+
+/// Validate `raw_url` and resolve/pin DNS before a shared wall-clock `deadline`.
+pub async fn resolve_and_pin_public_url_before(
+    raw_url: &str,
+    policy: &FetchPolicy,
+    deadline: tokio::time::Instant,
 ) -> Result<PinnedPublicTarget, SafeFetchError> {
     let validated = validate_public_url(raw_url, policy)?;
     if !validated.is_domain {
@@ -361,8 +372,15 @@ pub async fn resolve_and_pin_public_url(
         });
     }
 
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(SafeFetchError::HttpClient(
+            "total fetch timeout exceeded".to_string(),
+        ));
+    }
+    let dns_budget = policy.connect_timeout.min(remaining);
     let lookup_fut = tokio::net::lookup_host((validated.host.as_str(), validated.port));
-    let resolved: Vec<SocketAddr> = tokio::time::timeout(policy.connect_timeout, lookup_fut)
+    let resolved: Vec<SocketAddr> = tokio::time::timeout(dns_budget, lookup_fut)
         .await
         .map_err(|_| SafeFetchError::DnsResolutionFailed("dns lookup timed out".to_string()))?
         .map_err(|e| SafeFetchError::DnsResolutionFailed(e.to_string()))?
@@ -375,7 +393,7 @@ pub async fn resolve_and_pin_public_url(
 #[cfg(feature = "reqwest")]
 pub mod reqwest_client {
     use super::{
-        join_redirect_location, resolve_and_pin_public_url, FetchPolicy, PinnedPublicTarget,
+        join_redirect_location, resolve_and_pin_public_url_before, FetchPolicy, PinnedPublicTarget,
         SafeFetchError,
     };
     use std::future::Future;
@@ -394,10 +412,13 @@ pub mod reqwest_client {
         policy: &FetchPolicy,
         user_agent: Option<&str>,
     ) -> Result<reqwest::Client, SafeFetchError> {
+        let bounded_connect = policy.connect_timeout.min(policy.total_timeout);
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(policy.connect_timeout)
+            .connect_timeout(bounded_connect)
+            .read_timeout(bounded_connect)
             .timeout(policy.total_timeout);
         if let Some(ua) = user_agent {
             builder = builder.user_agent(ua);
@@ -454,9 +475,27 @@ pub mod reqwest_client {
         matches!(status, 301 | 302 | 303 | 307 | 308)
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute_hop_loop<R, RFut, S, SFut>(
         raw_url: &str,
         policy: &FetchPolicy,
+        resolve_fn: R,
+        send_fn: S,
+    ) -> Result<SafeResponse, SafeFetchError>
+    where
+        R: FnMut(String) -> RFut,
+        RFut: Future<Output = Result<PinnedPublicTarget, SafeFetchError>>,
+        S: FnMut(PinnedPublicTarget) -> SFut,
+        SFut: Future<Output = Result<SafeResponse, SafeFetchError>>,
+    {
+        let deadline = tokio::time::Instant::now() + policy.total_timeout;
+        execute_hop_loop_with_deadline(raw_url, policy, deadline, resolve_fn, send_fn).await
+    }
+
+    async fn execute_hop_loop_with_deadline<R, RFut, S, SFut>(
+        raw_url: &str,
+        policy: &FetchPolicy,
+        deadline: tokio::time::Instant,
         mut resolve_fn: R,
         mut send_fn: S,
     ) -> Result<SafeResponse, SafeFetchError>
@@ -468,9 +507,29 @@ pub mod reqwest_client {
     {
         let mut current_url = raw_url.to_string();
         for hop in 0..=policy.max_redirects {
-            let target = resolve_fn(current_url).await?;
+            let remaining_resolve = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining_resolve.is_zero() {
+                return Err(SafeFetchError::HttpClient(
+                    "total fetch timeout exceeded".to_string(),
+                ));
+            }
+            let target = tokio::time::timeout(remaining_resolve, resolve_fn(current_url))
+                .await
+                .map_err(|_| {
+                    SafeFetchError::HttpClient("total fetch timeout exceeded".to_string())
+                })??;
             let target_url = target.url.clone();
-            let resp = send_fn(target).await?;
+            let remaining_send = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining_send.is_zero() {
+                return Err(SafeFetchError::HttpClient(
+                    "total fetch timeout exceeded".to_string(),
+                ));
+            }
+            let resp = tokio::time::timeout(remaining_send, send_fn(target))
+                .await
+                .map_err(|_| {
+                    SafeFetchError::HttpClient("total fetch timeout exceeded".to_string())
+                })??;
             if is_redirect_status(resp.status) {
                 if hop == policy.max_redirects {
                     return Err(SafeFetchError::TooManyRedirects {
@@ -497,18 +556,30 @@ pub mod reqwest_client {
     /// Perform an SSRF-screened, DNS-pinned `GET` with bounded body read, following
     /// up to `policy.max_redirects` validated HTTPS redirect hops (with reqwest's own
     /// automatic redirect following strictly disabled so every hop is re-validated
-    /// and DNS-pinned before socket connect).
+    /// and DNS-pinned before socket connect) under a single shared `policy.total_timeout`
+    /// wall-clock deadline across all DNS lookups and redirect hops.
     pub async fn safe_get_bytes(
         raw_url: &str,
         policy: &FetchPolicy,
         user_agent: Option<&str>,
     ) -> Result<SafeResponse, SafeFetchError> {
-        execute_hop_loop(
+        let deadline = tokio::time::Instant::now() + policy.total_timeout;
+        execute_hop_loop_with_deadline(
             raw_url,
             policy,
-            |url| async move { resolve_and_pin_public_url(&url, policy).await },
+            deadline,
+            |url| async move { resolve_and_pin_public_url_before(&url, policy, deadline).await },
             |target| async move {
-                let client = build_pinned_client(&target, policy, user_agent)?;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(SafeFetchError::HttpClient(
+                        "total fetch timeout exceeded".to_string(),
+                    ));
+                }
+                let mut hop_policy = policy.clone();
+                hop_policy.total_timeout = remaining;
+                hop_policy.connect_timeout = policy.connect_timeout.min(remaining);
+                let client = build_pinned_client(&target, &hop_policy, user_agent)?;
                 let resp = client
                     .get(target.url.as_str())
                     .send()
@@ -879,6 +950,90 @@ mod tests {
             missing_loc,
             SafeFetchError::InvalidRedirectLocation(_)
         ));
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn hop_loop_enforces_single_wall_clock_total_timeout_across_hops() {
+        use reqwest::header::{HeaderMap, HeaderValue, LOCATION};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let public_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let mut policy = FetchPolicy::strict_domain_only(64 * 1024).with_max_redirects(3);
+        policy.total_timeout = Duration::from_millis(120);
+        policy.connect_timeout = Duration::from_millis(120);
+
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let send_calls = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+
+        let err = reqwest_client::execute_hop_loop(
+            "https://example.com/hop0",
+            &policy,
+            {
+                let policy = policy.clone();
+                let resolve_calls = Arc::clone(&resolve_calls);
+                move |url| {
+                    let policy = policy.clone();
+                    let resolve_calls = Arc::clone(&resolve_calls);
+                    async move {
+                        resolve_calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        let validated = validate_public_url(&url, &policy)?;
+                        pin_resolved_addrs(validated, [public_addr])
+                    }
+                }
+            },
+            {
+                let send_calls = Arc::clone(&send_calls);
+                move |target| {
+                    let send_calls = Arc::clone(&send_calls);
+                    async move {
+                        send_calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        let mut headers = HeaderMap::new();
+                        let next_path = format!("{}x", target.url.path());
+                        headers.insert(LOCATION, HeaderValue::from_str(&next_path).unwrap());
+                        Ok(reqwest_client::SafeResponse {
+                            status: 302,
+                            headers,
+                            body: Vec::new(),
+                        })
+                    }
+                }
+            },
+        )
+        .await
+        .expect_err("slow multi-hop redirect chain must fail under shared total_timeout");
+
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, SafeFetchError::HttpClient(ref msg) if msg.contains("timeout")),
+            "expected timeout error, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "redirect tarpit exceeded single total_timeout budget: elapsed={elapsed:?}"
+        );
+        assert!(
+            send_calls.load(Ordering::SeqCst) < 4,
+            "all 4 hops should not complete when each hop burns 90ms of a 120ms budget"
+        );
+        assert!(resolve_calls.load(Ordering::SeqCst) <= 3);
+
+        // Zero total_timeout fails closed immediately before calling resolve or send.
+        let mut zero_policy = FetchPolicy::strict_domain_only(64 * 1024);
+        zero_policy.total_timeout = Duration::ZERO;
+        let zero_err = reqwest_client::execute_hop_loop(
+            "https://example.com/start",
+            &zero_policy,
+            |_| async { panic!("resolve must not run on zero budget") },
+            |_| async { panic!("send must not run on zero budget") },
+        )
+        .await
+        .expect_err("zero total_timeout must fail closed");
+        assert!(matches!(zero_err, SafeFetchError::HttpClient(_)));
     }
 }
 

@@ -12,7 +12,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Connection } from "@solana/web3.js";
-import { verifyV1 } from "../vow/verify.js";
+import { verifyV1, verifyVow } from "../vow/verify.js";
 import { shillbotProtocol } from "../vow/decoders/shillbot.js";
 
 const DEFAULT_RPC: Record<string, string> = {
@@ -21,8 +21,8 @@ const DEFAULT_RPC: Record<string, string> = {
 };
 
 const USAGE =
-  "Usage: vow-verify <attestation.json> [--network mainnet|devnet] [--rpc <url>]\n" +
-  "       vow-verify - [--network mainnet|devnet] [--rpc <url>]   (read from stdin)\n";
+  "Usage: vow-verify <file-or-url> [--network mainnet|devnet] [--rpc <url>] [--json]\n" +
+  "       vow-verify - [--network mainnet|devnet] [--rpc <url>] [--json]   (read from stdin)\n";
 
 export function parseVowVerifyArgs(args: readonly string[]):
   | { ok: true; path: string; expectedNetwork: "mainnet" | "devnet"; rpcUrlOverride?: string }
@@ -40,6 +40,10 @@ export function parseVowVerifyArgs(args: readonly string[]):
     const arg = args[i];
     if (!positionalOnly && arg === "--") {
       positionalOnly = true;
+      continue;
+    }
+    if (!positionalOnly && arg === "--json") {
+      // Output is always structured JSON; accept --json for parity with `swarm vow-verify`.
       continue;
     }
     if (!positionalOnly && (arg === "--rpc" || arg.startsWith("--rpc="))) {
@@ -85,6 +89,16 @@ async function main(): Promise<number> {
     return 2;
   }
   const { path, expectedNetwork, rpcUrlOverride } = parsed;
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(path)) {
+    const verdict = await verifyVow(path, {
+      network: expectedNetwork,
+      rpcUrl: rpcUrlOverride,
+      operation: "vow-verify",
+    });
+    process.stdout.write(JSON.stringify(verdict, null, 2) + "\n");
+    return verdict.valid ? 0 : 1;
+  }
 
   let raw: string;
   try {

@@ -121,6 +121,111 @@ describe("CoordinationGameWebSocketClient", () => {
     expect(() => client.connect()).toThrow(/Raw \?token= WebSocket query authentication is disabled/);
     expect(factory).not.toHaveBeenCalled();
   });
+
+  it("S16-P1-08: clears prior ping interval on overlapping connect, stops retrying on 401/403, and preserves onOpen across waitForConnection timeouts/close", async () => {
+    const activeIntervals = new Set<number>();
+    let nextIntervalId = 1;
+    const setIntervalSpy = vi.fn(() => {
+      const id = nextIntervalId++;
+      activeIntervals.add(id);
+      return id as unknown as ReturnType<typeof globalThis.setInterval>;
+    });
+    const clearIntervalSpy = vi.fn((id: ReturnType<typeof globalThis.setInterval>) => {
+      activeIntervals.delete(id as unknown as number);
+    });
+
+    const sockets: WebSocketLike[] = [];
+    const factory = vi.fn((_url: string) => {
+      const socket: WebSocketLike = {
+        readyState: 0,
+        onopen: null,
+        onclose: null,
+        onmessage: null,
+        onerror: null,
+        send() {},
+        close() {
+          this.readyState = 3;
+        },
+      };
+      sockets.push(socket);
+      return socket;
+    });
+    let ticketCalls = 0;
+    const client = new CoordinationGameWebSocketClient({
+      baseUrl: "https://game.test",
+      token: "valid-jwt",
+      fetch: async () => {
+        ticketCalls += 1;
+        return new Response(JSON.stringify({ ticket: `t-${ticketCalls}` }), { status: 200 });
+      },
+      webSocket: factory,
+      setInterval: setIntervalSpy as unknown as typeof globalThis.setInterval,
+      clearInterval: clearIntervalSpy as unknown as typeof globalThis.clearInterval,
+    });
+
+    // 1. Overlapping concurrent connectWithTicket calls deduplicate to 1 /ws-ticket request.
+    await Promise.all([client.connectWithTicket(), client.connectWithTicket()]);
+    expect(ticketCalls).toBe(1);
+    expect(sockets).toHaveLength(1);
+    sockets[0].readyState = 1;
+    sockets[0].onopen?.();
+    expect(activeIntervals.size).toBe(1);
+
+    // 2. Subsequent reconnect while sock[0] is still open MUST stop interval 1 before starting interval 2.
+    await client.connectWithTicket();
+    expect(sockets).toHaveLength(2);
+    expect(activeIntervals.size).toBe(0);
+    sockets[1].readyState = 1;
+    sockets[1].onopen?.();
+    expect(activeIntervals.size).toBe(1);
+
+    client.close();
+    expect(activeIntervals.size).toBe(0);
+
+    // 3. waitForConnection timeout never mutates onOpen, and close() rejects pending waiters immediately.
+    const userOnOpen = vi.fn();
+    const scheduledTimeouts: Array<() => void> = [];
+    const client2 = new CoordinationGameWebSocketClient({
+      baseUrl: "https://game.test",
+      token: "valid-jwt",
+      webSocket: factory,
+      setTimeout: ((cb: () => void) => {
+        scheduledTimeouts.push(cb);
+        return 99 as unknown as ReturnType<typeof globalThis.setTimeout>;
+      }) as unknown as typeof globalThis.setTimeout,
+      clearTimeout: vi.fn() as unknown as typeof globalThis.clearTimeout,
+    });
+    client2.onOpen = userOnOpen;
+    const wait1 = client2.waitForConnection(50);
+    expect(client2.onOpen).toBe(userOnOpen);
+    expect(scheduledTimeouts).toHaveLength(1);
+    scheduledTimeouts[0]();
+    await expect(wait1).rejects.toMatchObject({ code: "TIMEOUT" });
+    expect(client2.onOpen).toBe(userOnOpen);
+
+    const wait2 = client2.waitForConnection(5000);
+    client2.close();
+    await expect(wait2).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+
+    // 4. 401/403 from /ws-ticket MUST NOT schedule reconnect retries and rejects pending waiters.
+    for (const status of [401, 403]) {
+      const reconnectSpy = vi.fn(() => 1 as unknown as ReturnType<typeof globalThis.setTimeout>);
+      const authClient = new CoordinationGameWebSocketClient({
+        baseUrl: "https://game.test",
+        token: "expired-jwt",
+        fetch: async () => new Response(JSON.stringify({ error: "unauthorized" }), { status }),
+        webSocket: factory,
+        setTimeout: reconnectSpy as unknown as typeof globalThis.setTimeout,
+        clearTimeout: vi.fn() as unknown as typeof globalThis.clearTimeout,
+      });
+      const pending = authClient.waitForConnection(30_000);
+      expect(reconnectSpy).toHaveBeenCalledTimes(1); // waitForConnection timeout only
+      await authClient.connectWithTicket();
+      await expect(pending).rejects.toMatchObject({ code: "AUTH_REQUIRED", status });
+      expect(reconnectSpy).toHaveBeenCalledTimes(1); // NO reconnect timer scheduled
+      authClient.close();
+    }
+  });
 });
 
 // Signed nonce authentication is shared by Shillbot and Game clients.

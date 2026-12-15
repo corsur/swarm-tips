@@ -353,9 +353,15 @@ export class CoordinationGameWebSocketClient {
   private socket: WebSocketLike | null = null;
   private pingTimer: ReturnType<typeof globalThis.setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private connecting: Promise<void> | null = null;
   private retryCount = 0;
   private closed = false;
   private readonly outbox: ClientMessage[] = [];
+  private readonly pendingWaiters = new Set<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+    cleanup: () => void;
+  }>();
   onMessage: ((message: ServerMessage) => void) | null = null;
   onOpen: (() => void) | null = null;
   onClose: (() => void) | null = null;
@@ -371,19 +377,27 @@ export class CoordinationGameWebSocketClient {
     return `${this.options.baseUrl.replace(/^http/, "ws").replace(/\/$/, "")}/ws?${query.toString().replace(/%3A/g, ":")}`;
   }
 
-  private async mintTicket(): Promise<string | null> {
+  private async mintTicket(): Promise<
+    | { status: "ok"; ticket: string }
+    | { status: "auth_rejected"; httpStatus: number }
+    | { status: "transient_error" }
+  > {
     const fetchImpl = this.options.fetch ?? (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined);
-    if (!fetchImpl) return null;
+    if (!fetchImpl) return { status: "transient_error" };
     try {
       const resp = await fetchImpl(`${this.options.baseUrl.replace(/\/$/, "")}/ws-ticket`, {
         method: "POST",
         headers: { Authorization: `Bearer ${this.options.token}` },
       });
-      if (!resp.ok) return null;
+      if (resp.status === 401 || resp.status === 403) {
+        return { status: "auth_rejected", httpStatus: resp.status };
+      }
+      if (!resp.ok) return { status: "transient_error" };
       const body = (await resp.json()) as Partial<GameWsTicketResponse>;
-      return typeof body.ticket === "string" && body.ticket.trim() ? body.ticket.trim() : null;
+      const trimmed = typeof body.ticket === "string" ? body.ticket.trim() : "";
+      return trimmed ? { status: "ok", ticket: trimmed } : { status: "transient_error" };
     } catch {
-      return null;
+      return { status: "transient_error" };
     }
   }
 
@@ -397,12 +411,32 @@ export class CoordinationGameWebSocketClient {
   private scheduleReconnect(): void {
     if (this.closed || this.retryCount >= (this.options.maxRetries ?? 10)) return;
     this.clearReconnect();
-    const delay = Math.min(2 ** this.retryCount * 1_000, 10_000);
+    const baseDelay = Math.min(2 ** this.retryCount * 1_000, 10_000);
+    // S16-P1-08: Add up to 25% random jitter to prevent synchronized thundering-herd reconnect storms.
+    const delay = baseDelay + Math.floor(baseDelay * 0.25 * Math.random());
     this.retryCount += 1;
     this.reconnectTimer = (this.options.setTimeout ?? globalThis.setTimeout)(() => {
       this.reconnectTimer = null;
       this.connect();
     }, delay);
+  }
+
+  private resolvePendingWaiters(): void {
+    const waiters = [...this.pendingWaiters];
+    this.pendingWaiters.clear();
+    for (const waiter of waiters) {
+      waiter.cleanup();
+      waiter.resolve();
+    }
+  }
+
+  private rejectPendingWaiters(err: Error): void {
+    const waiters = [...this.pendingWaiters];
+    this.pendingWaiters.clear();
+    for (const waiter of waiters) {
+      waiter.cleanup();
+      waiter.reject(err);
+    }
   }
 
   private openSocket(url: string): void {
@@ -415,20 +449,28 @@ export class CoordinationGameWebSocketClient {
         message: "A WebSocket factory is required",
       });
     }
-    this.socket?.close();
+    // S16-P1-08: Always stop any existing ping timer before replacing socket so
+    // stale sock.onclose checks (`this.socket !== sock`) cannot leak an orphaned interval.
+    this.stopPing();
+    const prevSocket = this.socket;
     const sock = factory(url);
     this.socket = sock;
+    prevSocket?.close();
     sock.onopen = () => {
       if (this.closed || this.socket !== sock) return;
       this.retryCount = 0;
       this.startPing();
       this.flush();
+      this.resolvePendingWaiters();
       this.onOpen?.();
     };
     sock.onmessage = (event) => {
       if (this.closed || this.socket !== sock) return;
       try { this.onMessage?.(JSON.parse(String(event.data)) as ServerMessage); }
       catch { /* malformed peer data is ignored */ }
+    };
+    sock.onerror = () => {
+      /* transport errors transition through onclose */
     };
     sock.onclose = () => {
       if (this.socket !== sock) return;
@@ -451,13 +493,41 @@ export class CoordinationGameWebSocketClient {
         message: "Raw ?token= WebSocket query authentication is disabled; single-use POST /ws-ticket is required",
       });
     }
-    const ticket = await this.mintTicket();
-    if (this.closed) return;
-    if (!ticket) {
-      this.scheduleReconnect();
-      return;
+    if (this.connecting) {
+      return this.connecting;
     }
-    this.openSocket(this.buildWsUrl(ticket));
+    const run = (async () => {
+      const result = await this.mintTicket();
+      if (this.closed) return;
+      if (result.status === "auth_rejected") {
+        // S16-P1-08: Do not burn retries hammering /ws-ticket with a dead 401/403 static token.
+        this.clearReconnect();
+        this.rejectPendingWaiters(
+          new SwarmClientError({
+            code: "AUTH_REQUIRED",
+            operation: "websocket.connect",
+            status: result.httpStatus,
+            message: `WebSocket /ws-ticket authentication rejected (HTTP ${result.httpStatus})`,
+            retryable: false,
+          }),
+        );
+        this.onClose?.();
+        return;
+      }
+      if (result.status !== "ok") {
+        this.scheduleReconnect();
+        return;
+      }
+      this.openSocket(this.buildWsUrl(result.ticket));
+    })();
+    this.connecting = run;
+    try {
+      await run;
+    } finally {
+      if (this.connecting === run) {
+        this.connecting = null;
+      }
+    }
   }
 
   connect(): void {
@@ -485,21 +555,51 @@ export class CoordinationGameWebSocketClient {
     const sock = this.socket;
     this.socket = null;
     sock?.close();
+    this.rejectPendingWaiters(
+      new SwarmClientError({
+        code: "NETWORK_ERROR",
+        operation: "websocket.connect",
+        message: "WebSocket closed before connection opened",
+        retryable: false,
+      }),
+    );
   }
 
   get connected(): boolean { return this.socket?.readyState === 1; }
 
   waitForConnection(timeoutMs = 30_000): Promise<void> {
     if (this.connected) return Promise.resolve();
+    if (this.closed) {
+      return Promise.reject(
+        new SwarmClientError({
+          code: "NETWORK_ERROR",
+          operation: "websocket.connect",
+          message: "WebSocket is closed",
+          retryable: false,
+        }),
+      );
+    }
     return new Promise((resolve, reject) => {
-      const timeout = (this.options.setTimeout ?? globalThis.setTimeout)(() => reject(new SwarmClientError({ code: "TIMEOUT", operation: "websocket.connect", message: "WebSocket connection timeout", retryable: true })), timeoutMs);
-      const previous = this.onOpen;
-      this.onOpen = () => {
-        (this.options.clearTimeout ?? globalThis.clearTimeout)(timeout);
-        this.onOpen = previous;
-        previous?.();
-        resolve();
+      const clearTimer = this.options.clearTimeout ?? globalThis.clearTimeout;
+      const waiter = {
+        resolve,
+        reject,
+        cleanup: () => {
+          clearTimer(timeout);
+        },
       };
+      const timeout = (this.options.setTimeout ?? globalThis.setTimeout)(() => {
+        this.pendingWaiters.delete(waiter);
+        reject(
+          new SwarmClientError({
+            code: "TIMEOUT",
+            operation: "websocket.connect",
+            message: "WebSocket connection timeout",
+            retryable: true,
+          }),
+        );
+      }, timeoutMs);
+      this.pendingWaiters.add(waiter);
     });
   }
 
@@ -507,6 +607,7 @@ export class CoordinationGameWebSocketClient {
     while (this.outbox.length && this.socket?.readyState === 1) this.socket.send(JSON.stringify(this.outbox.shift()!));
   }
   private startPing(): void {
+    this.stopPing();
     this.pingTimer = (this.options.setInterval ?? globalThis.setInterval)(() => this.send({ type: "ping" }), this.options.pingIntervalMs ?? 10_000);
   }
   private stopPing(): void {

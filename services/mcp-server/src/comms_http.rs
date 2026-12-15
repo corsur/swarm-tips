@@ -58,6 +58,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// the lifetime of each socket so `/v1/comms/ws` can never starve HTTP APIs on
 /// a single Cloud Run pod (P0 #7). Excess callers get `429 Too Many Requests`.
 pub const MAX_COMMS_WS_CONNECTIONS: usize = 60;
+/// Periodic server-initiated WebSocket `Ping` interval (`S09b-P1-02`): keeps GCP
+/// GFE / NAT connections alive and probes client liveness.
+pub const WS_SERVER_PING_INTERVAL_SECS: u64 = 25;
+/// Hard idle/Pong disconnect timeout on `/v1/comms/ws` (`S09b-P1-02`): reclaims
+/// `ws_sem` slots from silent zombie sockets so 60 idle sockets cannot DoS the pool.
+pub const WS_IDLE_TIMEOUT_SECS: u64 = 60;
 
 /// Single-use WebSocket ticket validity window (`POST /v1/comms/ws-ticket`).
 pub const WS_TICKET_TTL_SECS: u64 = chain_registry::platform_constants::WS_TICKET_TTL_SECS;
@@ -179,6 +185,8 @@ pub struct CommsHttpState {
     playground_poll_sem: Arc<Semaphore>,
     playground_ip_polls: Mutex<HashMap<String, VecDeque<Instant>>>,
     max_playground_polls_per_ip_cluster: usize,
+    ws_ping_interval: Duration,
+    ws_idle_timeout: Duration,
 }
 
 impl CommsHttpState {
@@ -220,7 +228,16 @@ impl CommsHttpState {
             playground_poll_sem: Arc::new(Semaphore::new(MAX_PLAYGROUND_CONCURRENT_POLLS)),
             playground_ip_polls: Mutex::new(HashMap::new()),
             max_playground_polls_per_ip_cluster: MAX_PLAYGROUND_POLLS_PER_IP_CLUSTER,
+            ws_ping_interval: Duration::from_secs(WS_SERVER_PING_INTERVAL_SECS),
+            ws_idle_timeout: Duration::from_secs(WS_IDLE_TIMEOUT_SECS),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_ws_timeouts(mut self, ping_interval: Duration, idle_timeout: Duration) -> Self {
+        self.ws_ping_interval = ping_interval;
+        self.ws_idle_timeout = idle_timeout;
+        self
     }
 
     #[cfg(test)]
@@ -421,10 +438,13 @@ impl CommsHttpState {
         Ok(format!("{signing_input}.{sig_hex}"))
     }
 
-    /// Verify a stateless HMAC-SHA256 WebSocket ticket and atomically burn its
-    /// `jti` (Firestore transaction across all replicas in production; bounded
-    /// local map in tests/local dev) so every ticket is strictly single-use (MED-14).
-    async fn consume_ws_ticket(&self, ticket: &str) -> Result<String, CommsError> {
+    /// Verify a stateless HMAC-SHA256 WebSocket ticket and check (read-only) that
+    /// its `jti` has not already been spent, WITHOUT burning it yet so a transient
+    /// `429 ws_pool_saturated` or room-auth failure never destroys a valid ticket.
+    async fn verify_ws_ticket_unconsumed(
+        &self,
+        ticket: &str,
+    ) -> Result<WsTicketPayload, CommsError> {
         let mut parts = ticket.split('.');
         let prefix = parts.next().unwrap_or("");
         let payload_b64 = parts.next().unwrap_or("");
@@ -484,6 +504,42 @@ impl CommsHttpState {
         }
 
         if let Some(db) = self.comms.db() {
+            let existing: Option<WsTicketReplayDoc> = db
+                .fluent()
+                .select()
+                .by_id_in(WS_TICKET_REPLAYS_COLLECTION)
+                .obj()
+                .one(&payload.jti)
+                .await
+                .map_err(|e| {
+                    CommsError::Internal(anyhow::anyhow!("ws ticket replay check failed: {e}"))
+                })?;
+            if existing.is_some() {
+                return Err(CommsError::Unauthorized(
+                    "ws ticket already used (mint a fresh one via POST /v1/comms/ws-ticket)".into(),
+                ));
+            }
+            return Ok(payload);
+        }
+
+        let replays = self
+            .ws_ticket_replays
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if replays.get(&payload.jti).is_some_and(|exp| *exp > now_secs) {
+            return Err(CommsError::Unauthorized(
+                "ws ticket already used (mint a fresh one via POST /v1/comms/ws-ticket)".into(),
+            ));
+        }
+        Ok(payload)
+    }
+
+    /// Atomically burn a previously verified WebSocket ticket's `jti` (Firestore
+    /// transaction across all replicas in production; bounded local map in tests/dev)
+    /// so every ticket is strictly single-use (`MED-14`, `S09b-P1-02`).
+    async fn burn_ws_ticket_jti(&self, payload: &WsTicketPayload) -> Result<(), CommsError> {
+        let now_secs = chrono::Utc::now().timestamp();
+        if let Some(db) = self.comms.db() {
             let jti = payload.jti.clone();
             let wallet_owned = payload.w.clone();
             let used_at = chrono::Utc::now();
@@ -535,7 +591,7 @@ impl CommsHttpState {
                     "ws ticket already used (mint a fresh one via POST /v1/comms/ws-ticket)".into(),
                 ));
             }
-            return Ok(payload.w);
+            return Ok(());
         }
 
         let mut replays = self
@@ -557,7 +613,14 @@ impl CommsHttpState {
                 replays.remove(&oldest_key);
             }
         }
-        replays.insert(payload.jti, payload.exp);
+        replays.insert(payload.jti.clone(), payload.exp);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn consume_ws_ticket(&self, ticket: &str) -> Result<String, CommsError> {
+        let payload = self.verify_ws_ticket_unconsumed(ticket).await?;
+        self.burn_ws_ticket_jti(&payload).await?;
         Ok(payload.w)
     }
 }
@@ -1592,19 +1655,22 @@ async fn ws_upgrade_handler(
         ));
     }
 
-    let me = if let Some(ticket) = q.ticket.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        match state.consume_ws_ticket(ticket).await {
-            Ok(w) => w,
-            Err(e) => return comms_err_response(e),
-        }
-    } else {
-        match require_verified_caller(&state, &headers).await {
-            Ok(w) => w,
-            Err(e) => return comms_err_response(e),
-        }
-    };
+    let (me, verified_ticket) =
+        if let Some(ticket) = q.ticket.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match state.verify_ws_ticket_unconsumed(ticket).await {
+                Ok(payload) => (payload.w.clone(), Some(payload)),
+                Err(e) => return comms_err_response(e),
+            }
+        } else {
+            match require_verified_caller(&state, &headers).await {
+                Ok(w) => (w, None),
+                Err(e) => return comms_err_response(e),
+            }
+        };
 
-    // Acquire a lifetime-held WS semaphore permit BEFORE upgrading; saturate with 429 (NEVER 503).
+    // Acquire a lifetime-held WS semaphore permit BEFORE burning the single-use
+    // WS ticket so transient `429 ws_pool_saturated` responses leave the ticket
+    // reusable for retry (`S09b-P1-02`, `S09b-P2-04`).
     let permit = match Arc::clone(&state.ws_sem).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1644,6 +1710,12 @@ async fn ws_upgrade_handler(
         }
     }
 
+    if let Some(ref ticket_payload) = verified_ticket {
+        if let Err(e) = state.burn_ws_ticket_jti(ticket_payload).await {
+            return comms_err_response(e);
+        }
+    }
+
     ws.max_message_size(MAX_TEXT_BYTES)
         .on_upgrade(move |socket| handle_comms_ws(socket, me, initial_rooms, state, permit))
 }
@@ -1676,14 +1748,31 @@ async fn handle_comms_ws(
     }
 
     let (mut ws_sink, mut ws_stream) = socket.split();
+    let ping_interval = state.ws_ping_interval;
+    let idle_timeout = state.ws_idle_timeout;
 
     let writer = async {
-        while let Some(frame) = rx.recv().await {
-            let Ok(text) = serde_json::to_string(&frame) else {
-                continue;
-            };
-            if ws_sink.send(WsMsg::Text(text.into())).await.is_err() {
-                break;
+        let mut ping_ticker = tokio::time::interval(ping_interval);
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_ticker.tick().await; // consume immediate initial tick
+        loop {
+            tokio::select! {
+                maybe_frame = rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        break;
+                    };
+                    let Ok(text) = serde_json::to_string(&frame) else {
+                        continue;
+                    };
+                    if ws_sink.send(WsMsg::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping_ticker.tick() => {
+                    if ws_sink.send(WsMsg::Ping(Bytes::new())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
         if rx.was_overflowed() {
@@ -1697,8 +1786,12 @@ async fn handle_comms_ws(
     };
 
     let reader = async {
-        while let Some(Ok(msg)) = ws_stream.next().await {
-            match msg {
+        loop {
+            let next_msg = match tokio::time::timeout(idle_timeout, ws_stream.next()).await {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            };
+            match next_msg {
                 WsMsg::Text(txt) => {
                     if txt.len() > MAX_TEXT_BYTES {
                         let _ = tx.send(HubFrame::Error {
@@ -1742,6 +1835,7 @@ async fn handle_comms_ws(
                         }
                     }
                 }
+                WsMsg::Pong(_) | WsMsg::Ping(_) => {}
                 WsMsg::Close(_) => break,
                 _ => {}
             }
@@ -3450,5 +3544,127 @@ mod tests {
         assert_eq!(body["joined"].as_bool(), Some(true));
         assert_eq!(body["room"]["room_id"].as_str(), Some(room_id.as_str()));
         assert!(body["room"]["policy"].is_object());
+    }
+
+    #[tokio::test]
+    async fn s09b_p1_02_ws_saturation_preserves_ticket_and_idle_zombie_releases_permit() {
+        assert_eq!(WS_SERVER_PING_INTERVAL_SECS, 25);
+        assert_eq!(WS_IDLE_TIMEOUT_SECS, 60);
+
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(
+            inbox,
+            hub,
+            Arc::new(swarm_comms::DisabledLatentBlobStorage),
+        ));
+        let binding = Arc::new(McpSessionBinding::new_in_memory_for_test());
+        let state = Arc::new(
+            CommsHttpState::with_ws_limit(
+                comms,
+                Arc::clone(&binding),
+                binding,
+                Some(TEST_JWT_SECRET.to_string()),
+                1,
+            )
+            .with_ws_timeouts(Duration::from_millis(40), Duration::from_millis(140)),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(router_state)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        let pk_a = solana_sdk::pubkey::Pubkey::new_from_array([91; 32]).to_string();
+        let pk_b = solana_sdk::pubkey::Pubkey::new_from_array([92; 32]).to_string();
+        let jwt_a = mint_user_jwt(&pk_a);
+        let jwt_b = mint_user_jwt(&pk_b);
+
+        let ticket_a: serde_json::Value = http
+            .post(format!("{base}/v1/comms/ws-ticket"))
+            .bearer_auth(&jwt_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket_b: serde_json::Value = http
+            .post(format!("{base}/v1/comms/ws-ticket"))
+            .bearer_auth(&jwt_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let t_a = ticket_a["ticket"].as_str().unwrap().to_string();
+        let t_b = ticket_b["ticket"].as_str().unwrap().to_string();
+
+        // 1. Connect zombie client A, occupying the sole permit (cap=1).
+        let (_sink_a, mut stream_a) = game_api_client::ws::WsConnection::connect_raw_url(&format!(
+            "ws://{addr}/v1/comms/ws?ticket={t_a}"
+        ))
+        .await
+        .unwrap()
+        .into_split();
+        assert_eq!(state.ws_sem.available_permits(), 0);
+
+        // 2. Client B attempts to connect while saturated -> gets 429 WITHOUT burning ticket_b!
+        let sat_resp = http
+            .get(format!("{base}/v1/comms/ws?ticket={t_b}"))
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sat_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 3. Server sends Ping keepalive frame; once client goes silent (stops reading/Ponging),
+        //    server disconnects the zombie on idle_timeout and releases ws_sem permit even while
+        //    the client holds the socket open.
+        let mut saw_ping = false;
+        let ping_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < ping_deadline {
+            match tokio::time::timeout(Duration::from_millis(250), stream_a.next()).await {
+                Ok(Some(Ok(msg))) if msg.is_ping() => {
+                    saw_ping = true;
+                    break;
+                }
+                Ok(Some(Ok(_))) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_ping, "server must emit periodic Ping keepalive frame");
+
+        // Hold (_sink_a, stream_a) open without sending or Ponging -> server reclaims permit after idle_timeout.
+        let mut released = false;
+        for _ in 0..40 {
+            if state.ws_sem.available_permits() == 1 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            released,
+            "idle zombie disconnect must release ws_sem permit while client holds socket open"
+        );
+        drop((_sink_a, stream_a));
+
+        // 4. Client B retries with the EXACT SAME unburned ticket_b and succeeds!
+        let conn_b = game_api_client::ws::WsConnection::connect_raw_url(&format!(
+            "ws://{addr}/v1/comms/ws?ticket={t_b}"
+        ))
+        .await;
+        if let Err(err) = conn_b {
+            panic!("ticket_b must NOT have been burned by 429 ws_pool_saturated: {err:?}");
+        }
     }
 }

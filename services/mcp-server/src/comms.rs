@@ -61,6 +61,16 @@ pub const MAX_LATENT_UPLOADS_PER_IP_CLUSTER_REPUTABLE: usize = 200;
 const GLOBAL_EGRESS_WALLET_KEY: &str = "__global__";
 const MAX_WHISPER_SCAN_PAGES: usize = 5;
 const MAX_ROOM_RATE_BUCKETS: usize = 4_096;
+/// Default per-member rate limit on `dm:` text sends (`S09b-P1-01`).
+pub const DEFAULT_DM_ROOM_RPM: u32 = 30;
+/// Default per-member rate limit on user-created `swarm:` rooms (`S09b-P1-01`).
+pub const DEFAULT_SWARM_ROOM_RPM: u32 = 30;
+/// Default total message cap on user-created `swarm:` rooms (`S09b-P1-01`).
+pub const DEFAULT_SWARM_MAX_TOTAL_MESSAGES: u64 = 2_000;
+/// In-memory TTL for unauthenticated `GET /v1/comms/latent/peers` discovery snapshots (`S09b-P1-08`).
+pub const LATENT_PEERS_CACHE_TTL_SECS: u64 = 15;
+/// Maximum `latent_capabilities` docs scanned per cache fill (5x `MAX_DISCOVER_PEERS` headroom).
+pub const LATENT_PEERS_DISCOVERY_SCAN_LIMIT: u32 = 100;
 
 /// Canonical `/24` IPv4 or `/48` IPv6 cluster key (normalizing IPv4-mapped IPv6
 /// addresses into their IPv4 `/24` bucket so dual-stack spoofing cannot double limits).
@@ -212,6 +222,12 @@ impl From<BlobError> for CommsError {
 impl From<InboxError> for CommsError {
     fn from(e: InboxError) -> Self {
         match e {
+            InboxError::Rejected(
+                r @ (inbox::InboxRejection::SendQuotaExceeded { .. }
+                | inbox::InboxRejection::ReadQuotaExceeded { .. }
+                | inbox::InboxRejection::PostQuotaExceeded { .. }
+                | inbox::InboxRejection::BugReportQuotaExceeded { .. }),
+            ) => Self::QuotaExceeded(format!("{}: {r:?}", r.reason())),
             InboxError::Rejected(r) => Self::Forbidden(format!("{}: {r:?}", r.reason())),
             InboxError::Internal(err) => Self::Internal(err),
         }
@@ -544,6 +560,7 @@ struct TestCommsStore {
     packets: HashMap<String, LatentPacketRecord>,
     quotas: HashMap<String, LatentQuotaDoc>,
     capability_reads: usize,
+    enabled_capabilities_scans: usize,
 }
 
 pub struct CommsService {
@@ -559,6 +576,7 @@ pub struct CommsService {
     latent_ip_limit_non_reputable: usize,
     latent_ip_limit_reputable: usize,
     fail_closed_missing_ip: bool,
+    latent_peers_cache: tokio::sync::RwLock<Option<(Instant, Vec<LatentCapabilitiesDoc>)>>,
     playground: Arc<crate::comms_playground::PlaygroundService>,
     #[cfg(test)]
     test_store: Mutex<TestCommsStore>,
@@ -588,6 +606,7 @@ impl CommsService {
             latent_ip_limit_non_reputable: MAX_LATENT_UPLOADS_PER_IP_CLUSTER,
             latent_ip_limit_reputable: MAX_LATENT_UPLOADS_PER_IP_CLUSTER_REPUTABLE,
             fail_closed_missing_ip: true,
+            latent_peers_cache: tokio::sync::RwLock::new(None),
             playground,
             #[cfg(test)]
             test_store: Mutex::new(TestCommsStore::default()),
@@ -627,6 +646,7 @@ impl CommsService {
             latent_ip_limit_non_reputable: MAX_LATENT_UPLOADS_PER_IP_CLUSTER,
             latent_ip_limit_reputable: MAX_LATENT_UPLOADS_PER_IP_CLUSTER_REPUTABLE,
             fail_closed_missing_ip: false,
+            latent_peers_cache: tokio::sync::RwLock::new(None),
             playground,
             test_store: Mutex::new(TestCommsStore::default()),
         }
@@ -977,8 +997,8 @@ impl CommsService {
             anonymize_wallets: false,
             allow_peer_direct_transport: !req.require_archived_transport.unwrap_or(false),
             max_text_bytes: None,
-            max_messages_per_min: None,
-            max_total_messages: None,
+            max_messages_per_min: Some(DEFAULT_SWARM_ROOM_RPM),
+            max_total_messages: Some(DEFAULT_SWARM_MAX_TOTAL_MESSAGES),
         };
         policy.validate()?;
 
@@ -2206,21 +2226,33 @@ impl CommsService {
             validate_client_msg_id(cid)?;
         }
         let payload = CommsPayload::Text { text: req.text };
+        let now = Utc::now();
 
         let (recipients, max_text_bytes, room_rpm, is_whisper, experiment_id) = match kind {
             RoomKind::Dm => {
                 payload.validate()?;
                 let (a, b) = parse_dm_room_members(&req.room_id)?;
-                let rec = if from_caip10 == a {
-                    vec![b]
+                let peer = if from_caip10 == a {
+                    b
                 } else if from_caip10 == b {
-                    vec![a]
+                    a
                 } else {
                     return Err(CommsError::Forbidden(
                         "sender is not a member of this dm room".into(),
                     ));
                 };
-                (rec, swarm_comms::MAX_TEXT_BYTES, None, false, None)
+                if self.inbox.is_thread_muted(&peer, &req.room_id).await? {
+                    return Err(CommsError::Forbidden(
+                        "recipient has muted this thread".into(),
+                    ));
+                }
+                (
+                    vec![peer],
+                    swarm_comms::MAX_TEXT_BYTES,
+                    Some(DEFAULT_DM_ROOM_RPM),
+                    false,
+                    None,
+                )
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
                 let room = self
@@ -2229,6 +2261,13 @@ impl CommsService {
                 if room.closed {
                     return Err(CommsError::BadRequest("room is closed".into()));
                 }
+                if room
+                    .members
+                    .iter()
+                    .any(|m| m.wallet == from_caip10 && m.muted)
+                {
+                    return Err(CommsError::Forbidden("sender is muted in this room".into()));
+                }
                 if !room.policy.allows_modality(CommsModality::Text) {
                     return Err(CommsError::Forbidden(
                         "room policy does not allow text modality".into(),
@@ -2236,7 +2275,15 @@ impl CommsService {
                 }
                 let text_cap = room.policy.effective_max_text_bytes();
                 payload.validate_with_text_limit(text_cap)?;
-                if let Some(max_total) = room.policy.max_total_messages {
+                let max_total = room
+                    .policy
+                    .max_total_messages
+                    .or(if kind == RoomKind::Swarm {
+                        Some(DEFAULT_SWARM_MAX_TOTAL_MESSAGES)
+                    } else {
+                        None
+                    });
+                if let Some(max_total) = max_total {
                     if room.message_count >= max_total {
                         return Err(CommsError::QuotaExceeded(format!(
                             "room reached max_total_messages ({max_total})"
@@ -2244,16 +2291,51 @@ impl CommsService {
                     }
                 }
                 let is_whisper = req.target_wallets.is_some() || req.target_seats.is_some();
-                let rec = resolve_room_targets(
+                let mut rec = resolve_room_targets(
                     &room,
                     from_caip10,
                     req.target_wallets.as_deref(),
                     req.target_seats.as_deref(),
                 )?;
+                if kind == RoomKind::Swarm {
+                    if is_whisper {
+                        for r in &rec {
+                            let dm_thread = inbox::pairwise_thread_id(from_caip10, r);
+                            if self.inbox.is_thread_muted(r, &req.room_id).await?
+                                || self.inbox.is_thread_muted(r, &dm_thread).await?
+                            {
+                                return Err(CommsError::Forbidden(
+                                    "recipient has muted this thread".into(),
+                                ));
+                            }
+                        }
+                    } else if !rec.is_empty() {
+                        let mut unmuted = Vec::with_capacity(rec.len());
+                        for r in rec {
+                            if !self.inbox.is_thread_muted(&r, &req.room_id).await? {
+                                unmuted.push(r);
+                            }
+                        }
+                        if unmuted.is_empty() {
+                            return Err(CommsError::Forbidden(
+                                "all recipients have muted this room".into(),
+                            ));
+                        }
+                        rec = unmuted;
+                    }
+                }
+                let effective_rpm =
+                    room.policy
+                        .max_messages_per_min
+                        .or(if kind == RoomKind::Swarm {
+                            Some(DEFAULT_SWARM_ROOM_RPM)
+                        } else {
+                            None
+                        });
                 (
                     rec,
                     text_cap,
-                    room.policy.max_messages_per_min,
+                    effective_rpm,
                     is_whisper,
                     room.experiment_id.clone(),
                 )
@@ -2265,7 +2347,18 @@ impl CommsService {
             self.check_room_member_rate(&req.room_id, from_caip10, rpm)?;
         }
 
-        let now = Utc::now();
+        if matches!(kind, RoomKind::Dm | RoomKind::Swarm) {
+            let dm_peer = if kind == RoomKind::Dm {
+                recipients.first().map(String::as_str)
+            } else {
+                None
+            };
+            let is_seed = self.seed_wallets.contains(from_caip10);
+            self.inbox
+                .check_and_consume_send_quota(from_caip10, dm_peer, is_seed, now)
+                .await?;
+        }
+
         let (seq, msg_expires_at, anonymize, from_seat, target_seats) = self
             .prepare_room_write_meta(
                 &req.room_id,
@@ -3411,6 +3504,7 @@ impl CommsService {
                 .unwrap_or_else(|p| p.into_inner())
                 .capabilities
                 .insert(doc.wallet.clone(), doc.clone());
+            *self.latent_peers_cache.write().await = None;
             return Ok(());
         }
         let db = self.db.as_ref().expect("db configured");
@@ -3423,27 +3517,54 @@ impl CommsService {
             .execute::<StoredLatentCapabilitiesDoc>()
             .await
             .context("write latent_capabilities")?;
+        *self.latent_peers_cache.write().await = None;
         Ok(())
     }
 
     async fn list_enabled_capabilities(&self) -> Result<Vec<LatentCapabilitiesDoc>, CommsError> {
         let now = Utc::now();
+        let ttl = StdDuration::from_secs(LATENT_PEERS_CACHE_TTL_SECS);
+        {
+            let guard = self.latent_peers_cache.read().await;
+            if let Some((cached_at, docs)) = guard.as_ref() {
+                if cached_at.elapsed() < ttl {
+                    return Ok(docs
+                        .iter()
+                        .filter(|d| is_capability_active(d, now))
+                        .cloned()
+                        .collect());
+                }
+            }
+        }
+        let mut cache_guard = self.latent_peers_cache.write().await;
+        if let Some((cached_at, docs)) = cache_guard.as_ref() {
+            if cached_at.elapsed() < ttl {
+                return Ok(docs
+                    .iter()
+                    .filter(|d| is_capability_active(d, now))
+                    .cloned()
+                    .collect());
+            }
+        }
+
         #[cfg(test)]
         if self.db.is_none() {
-            let mut docs: Vec<LatentCapabilitiesDoc> = self
-                .test_store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            store.enabled_capabilities_scans = store.enabled_capabilities_scans.saturating_add(1);
+            let mut docs: Vec<LatentCapabilitiesDoc> = store
                 .capabilities
                 .values()
                 .filter(|d| is_capability_active(d, now))
                 .cloned()
                 .collect();
+            drop(store);
             docs.sort_by(|a, b| {
                 b.updated_at
                     .cmp(&a.updated_at)
                     .then_with(|| a.wallet.cmp(&b.wallet))
             });
+            docs.truncate(LATENT_PEERS_DISCOVERY_SCAN_LIMIT as usize);
+            *cache_guard = Some((Instant::now(), docs.clone()));
             return Ok(docs);
         }
         let db = self.db.as_ref().expect("db configured");
@@ -3453,7 +3574,7 @@ impl CommsService {
             .from(LATENT_CAPABILITIES_COLLECTION)
             .filter(|q| q.field("enabled").eq(true))
             .order_by([("updated_at", FirestoreQueryDirection::Descending)])
-            .limit(500)
+            .limit(LATENT_PEERS_DISCOVERY_SCAN_LIMIT)
             .obj::<StoredLatentCapabilitiesDoc>()
             .query()
             .await;
@@ -3478,7 +3599,7 @@ impl CommsService {
                     .select()
                     .from(LATENT_CAPABILITIES_COLLECTION)
                     .filter(|q| q.field("enabled").eq(true))
-                    .limit(500)
+                    .limit(LATENT_PEERS_DISCOVERY_SCAN_LIMIT)
                     .obj()
                     .query()
                     .await
@@ -3495,6 +3616,7 @@ impl CommsService {
                 .cmp(&a.updated_at)
                 .then_with(|| a.wallet.cmp(&b.wallet))
         });
+        *cache_guard = Some((Instant::now(), docs.clone()));
         Ok(docs)
     }
 
@@ -4161,7 +4283,27 @@ fn parse_dm_room_members(room_id: &str) -> Result<(String, String), CommsError> 
     if a.is_empty() || b.is_empty() || b.contains('|') {
         return Err(CommsError::BadRequest("malformed dm:{a}|{b}".into()));
     }
-    Ok((a.to_string(), b.to_string()))
+    let a_canon = inbox::mailbox_address(a)
+        .map_err(|e| CommsError::BadRequest(format!("invalid dm participant `{a}`: {e}")))?;
+    let b_canon = inbox::mailbox_address(b)
+        .map_err(|e| CommsError::BadRequest(format!("invalid dm participant `{b}`: {e}")))?;
+    if a != a_canon || b != b_canon {
+        return Err(CommsError::BadRequest(
+            "dm room participants must use canonical CAIP-10 mailbox addresses".into(),
+        ));
+    }
+    if a_canon == b_canon {
+        return Err(CommsError::BadRequest(
+            "dm room must have two distinct participants".into(),
+        ));
+    }
+    if a_canon > b_canon {
+        return Err(CommsError::BadRequest(format!(
+            "dm room id must be canonically sorted (`{}`)",
+            inbox::pairwise_thread_id(&a_canon, &b_canon)
+        )));
+    }
+    Ok((a_canon, b_canon))
 }
 
 fn resolve_room_targets(
@@ -7157,5 +7299,202 @@ mod tests {
         let v = serde_json::to_value(&receipt).unwrap();
         assert_eq!(v["max_bytes"], 2048);
         assert_eq!(v["required_content_length"], 2048);
+    }
+
+    #[tokio::test]
+    async fn s09b_p1_01_dm_and_swarm_text_enforce_mutes_daily_quotas_and_canonical_dm_ids() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(
+            Arc::clone(&inbox),
+            hub,
+            Arc::new(DisabledLatentBlobStorage),
+        );
+        let alice = sol_caip(161);
+        let bob = sol_caip(162);
+        let dm_room = inbox::pairwise_thread_id(&alice, &bob);
+
+        // 1. Bogus / unsorted / self DM room IDs are rejected.
+        let bogus_err = svc
+            .send_room_text(
+                &alice,
+                SendRoomTextRequest {
+                    room_id: format!("dm:{alice}|not-a-wallet"),
+                    text: "spam".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bogus_err, CommsError::BadRequest(_)));
+
+        let self_dm_err = svc
+            .send_room_text(
+                &alice,
+                SendRoomTextRequest {
+                    room_id: format!("dm:{alice}|{alice}"),
+                    text: "self".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(self_dm_err, CommsError::BadRequest(_)));
+
+        // 2. Recipient muting the DM thread blocks dm: text sends cleanly.
+        inbox.test_mute_thread(&bob, &dm_room);
+        let muted_err = svc
+            .send_room_text(
+                &alice,
+                SendRoomTextRequest {
+                    room_id: dm_room.clone(),
+                    text: "should be blocked".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(muted_err, CommsError::Forbidden(_)));
+
+        // 3. Swarm rooms get default RPM + max_total_messages, enforce mutes, and share daily send quotas (25/day for SessionVerified).
+        let charlie = sol_caip(163);
+        let room = svc
+            .create_swarm_room(
+                &alice,
+                CreateRoomRequest {
+                    room_slug: Some("quota-test".into()),
+                    members: vec![RoomMember {
+                        wallet: charlie.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![CommsModality::Text]),
+                    ttl_hours: Some(1),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            room.policy.max_messages_per_min,
+            Some(DEFAULT_SWARM_ROOM_RPM)
+        );
+        assert_eq!(
+            room.policy.max_total_messages,
+            Some(DEFAULT_SWARM_MAX_TOTAL_MESSAGES)
+        );
+
+        // Recipient muting the swarm room blocks broadcast when all recipients muted.
+        inbox.test_mute_thread(&charlie, &room.room_id);
+        let room_muted_err = svc
+            .send_room_text(
+                &alice,
+                SendRoomTextRequest {
+                    room_id: room.room_id.clone(),
+                    text: "muted room broadcast".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(room_muted_err, CommsError::Forbidden(_)));
+
+        // Exhaust SessionVerified 25/day send quota via DM to an unmuted peer.
+        let dave = sol_caip(164);
+        let alice_dave_dm = inbox::pairwise_thread_id(&alice, &dave);
+        for i in 0..inbox::limits::SENDS_PER_DAY_SESSION_VERIFIED {
+            svc.send_room_text(
+                &alice,
+                SendRoomTextRequest {
+                    room_id: alice_dave_dm.clone(),
+                    text: format!("dm #{i}"),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .expect("within daily send quota");
+        }
+        let quota_err = svc
+            .send_room_text(
+                &alice,
+                SendRoomTextRequest {
+                    room_id: alice_dave_dm,
+                    text: "dm over quota".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(quota_err, CommsError::QuotaExceeded(_)),
+            "26th dm send for SessionVerified wallet must fail with QuotaExceeded, got: {quota_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s09b_p1_08_discover_latent_peers_uses_ttl_cache_and_invalidates_on_update() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+        let peer_a = sol_caip(171);
+        let peer_b = sol_caip(172);
+
+        svc.set_latent_capabilities(
+            &peer_a,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::GcsEphemeral],
+                allowed_peers: vec![],
+                peer_direct_endpoint: None,
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 10 consecutive discovery calls inside TTL must trigger only 1 backing scan.
+        for _ in 0..10 {
+            let peers = svc.discover_latent_peers(None, None, None).await.unwrap();
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].wallet, peer_a);
+        }
+        assert_eq!(svc.test_store.lock().unwrap().enabled_capabilities_scans, 1);
+
+        // Updating capabilities invalidates the local cache immediately.
+        svc.set_latent_capabilities(
+            &peer_b,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::GcsEphemeral],
+                allowed_peers: vec![],
+                peer_direct_endpoint: None,
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        let peers_after = svc.discover_latent_peers(None, None, None).await.unwrap();
+        assert_eq!(peers_after.len(), 2);
+        assert_eq!(svc.test_store.lock().unwrap().enabled_capabilities_scans, 2);
     }
 }
