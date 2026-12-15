@@ -52,6 +52,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # A registry edit is a statement about EVERY cluster it declares, so a push
     # must converge all of them. It used to reconcile only devnet: `push` leaves
     # `inputs.cluster` empty and the run step defaulted to devnet. That is how
@@ -137,7 +138,7 @@ jobs:
           else
             export SOLANA_RPC_URL="${DEVNET_RPC:-https://api.devnet.solana.com}"
           fi
-          pnpm dlx tsx@4.23.15 scripts/reconcile-solana-stake.ts --cluster "$CLUSTER" --apply
+          pnpm exec tsx scripts/reconcile-solana-stake.ts --cluster "$CLUSTER" --apply
 
       - name: Clean up authority keypair
         if: always()

@@ -19,7 +19,6 @@ on:
         required: true
         type: choice
         options:
-          - coordination
           - coordinationv4
           - coordinationv4-upgrade
           - crosschain
@@ -50,6 +49,7 @@ jobs:
   guard:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: mainnet
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -73,19 +73,20 @@ jobs:
           # Fresh mainnet deployments require the component to be explicitly promoted
           # from `pre_audit` -> `in_scope` in policies/bounty-scope.json after internal
           # audit. In-place UUPS security upgrades (`*-upgrade`) remain permitted on
-          # already-live proxies.
+          # already-live proxies. Legacy v3 `coordination` (`coordination-game-evm-legacy-v3`,
+          # `out_of_scope`) is permanently barred from Mainnet dispatch (S04-P1-03).
           case "$INPUT_CONTRACT" in
             shillbot)
               SCOPE_ID="shillbot-escrow-evm"
               ;;
-            crosschain|coordination|coordinationv4)
+            crosschain|coordinationv4)
               SCOPE_ID="coordination-game-evm"
               ;;
             *-upgrade)
               SCOPE_ID=""
               ;;
             *)
-              echo "::error::unrecognized contract '$INPUT_CONTRACT'"
+              echo "::error::unrecognized or forbidden mainnet contract '$INPUT_CONTRACT'"
               exit 1
               ;;
           esac

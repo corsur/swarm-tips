@@ -84,6 +84,7 @@ jobs:
             secret: eth-mainnet-rpc-url
             environment: mainnet
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: ${{ matrix.environment }}
     permissions:
       contents: read
@@ -134,13 +135,15 @@ jobs:
       - name: Read the DESIRED stake from the registry
         id: want
         if: steps.gate.outputs.run == 'true'
+        env:
+          MATRIX_CAIP2: ${{ matrix.caip2 }}
         run: |
           set -euo pipefail
           SRC=crates/chain-registry/src/lib.rs
-          CONST=$(grep -oE "pub const [A-Z0-9_]+_CAIP2: &str = \"${{ matrix.caip2 }}\"" "$SRC" \
+          CONST=$(grep -oE "pub const [A-Z0-9_]+_CAIP2: &str = \"${MATRIX_CAIP2}\"" "$SRC" \
                   | grep -oE "[A-Z0-9_]+_CAIP2" | head -1)
           if [ -z "$CONST" ]; then
-            echo "::notice::${{ matrix.caip2 }} is not in the registry — nothing to reconcile"
+            echo "::notice::${MATRIX_CAIP2} is not in the registry — nothing to reconcile"
             echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           BLOCK=$(awk "/chain_id: $CONST,/,/^    },/" "$SRC")
@@ -158,10 +161,10 @@ jobs:
           echo "xgame=${XGAME:-}"     >> "$GITHUB_OUTPUT"
           echo "tranche=${TRANCHE:-}" >> "$GITHUB_OUTPUT"
           if [ -z "$GAME" ]; then
-            echo "::notice::${{ matrix.caip2 }} has no deployed CoordinationGame — skipping"
+            echo "::notice::${MATRIX_CAIP2} has no deployed CoordinationGame — skipping"
             echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          [ -n "$STAKE" ] || { echo "::error::could not read stake for ${{ matrix.caip2 }}"; exit 1; }
+          [ -n "$STAKE" ] || { echo "::error::could not read stake for ${MATRIX_CAIP2}"; exit 1; }
           # DISTINGUISH "not deployed" FROM "the regex broke".
           #
           # `xgame` gates the whole cross-chain reconcile step with `!= ''`, so an
@@ -178,10 +181,10 @@ jobs:
           # `coordination_game_contract:`, so a chain with only a same-chain
           # deployment would demand a cross-chain address it does not have.
           if echo "$BLOCK" | grep -qE '^ *game_contract: Some\('; then
-            [ -n "$XGAME" ] || { echo "::error::${{ matrix.caip2 }} declares a CrossChainGame but the address capture is empty — fix the pattern, do NOT let the cross-chain step skip"; exit 1; }
+            [ -n "$XGAME" ] || { echo "::error::${MATRIX_CAIP2} declares a CrossChainGame but the address capture is empty — fix the pattern, do NOT let the cross-chain step skip"; exit 1; }
           fi
           if echo "$BLOCK" | grep -qE '^ *max_tranche_base_units:'; then
-            [ -n "$TRANCHE" ] || { echo "::error::${{ matrix.caip2 }} declares max_tranche_base_units but the capture is empty"; exit 1; }
+            [ -n "$TRANCHE" ] || { echo "::error::${MATRIX_CAIP2} declares max_tranche_base_units but the capture is empty"; exit 1; }
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "stake=$STAKE" >> "$GITHUB_OUTPUT"
@@ -190,131 +193,208 @@ jobs:
       - name: Compare with the deployed contract
         id: diff
         if: steps.gate.outputs.run == 'true' && steps.want.outputs.skip == 'false'
+        env:
+          MATRIX_CAIP2: ${{ matrix.caip2 }}
+          FALLBACK_RPC: ${{ matrix.rpc }}
+          RPC_SECRET: ${{ matrix.secret }}
+          GAME_ADDR: ${{ steps.want.outputs.game }}
+          WANT_STAKE: ${{ steps.want.outputs.stake }}
         run: |
           set -euo pipefail
-          # Per-chain endpoint. A single secret cannot serve three chains: using
-          # EVM_MAINNET_RPC_URL for base_sepolia would read the wrong chain's
-          # state and "reconcile" against it.
-          # Premium endpoint first, public fallback second — the same precedence
-          # chain_registry::read_rpc_urls applies at runtime. MASK it before it
-          # can reach a log: the premium URL carries the provider key in its
-          # path, and this value flows into a step output and later notices.
-          RPC="${{ matrix.rpc }}"
+          # S22-P1-08: Never persist secret keyed RPC URLs to GITHUB_OUTPUT or
+          # GITHUB_ENV; resolve strictly into a step-local variable and mask.
+          RPC="$FALLBACK_RPC"
           if PREMIUM=$(gcloud secrets versions access latest \
-                --secret="${{ matrix.secret }}" 2>/dev/null) && [ -n "$PREMIUM" ]; then
+                --secret="$RPC_SECRET" 2>/dev/null) && [ -n "$PREMIUM" ]; then
             echo "::add-mask::$PREMIUM"
             RPC="$PREMIUM"
-            echo "::notice::${{ matrix.caip2 }} using the premium endpoint"
+            echo "::notice::${MATRIX_CAIP2} using the premium endpoint"
           else
-            echo "::warning::${{ matrix.secret }} unavailable — falling back to the \
+            echo "::warning::${RPC_SECRET} unavailable — falling back to the \
           rate-limited public endpoint, which can fail this job with an HTTP 408 that \
           looks like stake drift"
           fi
-          echo "rpc=$RPC" >> "$GITHUB_OUTPUT"
           # `cast call` prints `3200000000000000 [3.2e15]`; the scientific-notation
           # suffix is part of stdout. Comparing the raw string ALWAYS reported
           # drift, so this workflow would have re-applied on every run.
-          ONCHAIN=$(cast call "${{ steps.want.outputs.game }}" "stakeWei()(uint256)" --rpc-url "$RPC" | awk '{print $1}')
+          ONCHAIN=$(cast call "$GAME_ADDR" "stakeWei()(uint256)" --rpc-url "$RPC" | awk '{print $1}')
           echo "onchain=$ONCHAIN" >> "$GITHUB_OUTPUT"
-          if [ "$ONCHAIN" = "${{ steps.want.outputs.stake }}" ]; then
-            echo "::notice::${{ matrix.caip2 }} already at ${ONCHAIN} — no change"
+          if [ "$ONCHAIN" = "$WANT_STAKE" ]; then
+            echo "::notice::${MATRIX_CAIP2} already at ${ONCHAIN} — no change"
             echo "apply=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::${{ matrix.caip2 }} drift: on-chain=${ONCHAIN} desired=${{ steps.want.outputs.stake }}"
+            echo "::notice::${MATRIX_CAIP2} drift: on-chain=${ONCHAIN} desired=${WANT_STAKE}"
             echo "apply=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Apply
-        if: steps.gate.outputs.run == 'true' && steps.diff.outputs.apply == 'true'
+      - name: Apply (mainnet)
+        if: steps.gate.outputs.run == 'true' && steps.diff.outputs.apply == 'true' && matrix.environment == 'mainnet'
         working-directory: evm
         env:
           COORDINATION_GAME: ${{ steps.want.outputs.game }}
           NEW_STAKE_WEI: ${{ steps.want.outputs.stake }}
-          MATRIX_ENV: ${{ matrix.environment }}
-          MAINNET_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
-          TESTNET_PK: ${{ secrets.EVM_TESTNET_DEPLOYER }}
+          FALLBACK_RPC: ${{ matrix.rpc }}
+          RPC_SECRET: ${{ matrix.secret }}
+          # S22-P1-01: Mainnet strictly uses EVM_MAINNET_DEPLOYER; never fall back to EVM_TESTNET_DEPLOYER.
+          OWNER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: |
           set -euo pipefail
-          if [ "$MATRIX_ENV" = "mainnet" ]; then
-            OWNER_PK="$MAINNET_PK"
-            [ -n "$OWNER_PK" ] || { echo "::error::EVM_MAINNET_DEPLOYER (or EVM_TESTNET_DEPLOYER) secret is required for mainnet reconciliation"; exit 1; }
-          else
-            OWNER_PK="$TESTNET_PK"
-            [ -n "$OWNER_PK" ] || { echo "::error::EVM_TESTNET_DEPLOYER secret is required for testnet reconciliation"; exit 1; }
+          [ -n "$OWNER_PK" ] || { echo "::error::EVM_MAINNET_DEPLOYER secret is required for mainnet reconciliation (refusing to fall back to EVM_TESTNET_DEPLOYER)"; exit 1; }
+          RPC="$FALLBACK_RPC"
+          if PREMIUM=$(gcloud secrets versions access latest --secret="$RPC_SECRET" 2>/dev/null) && [ -n "$PREMIUM" ]; then
+            echo "::add-mask::$PREMIUM"
+            RPC="$PREMIUM"
           fi
           forge script script/SetStake.s.sol \
-            --rpc-url "${{ steps.diff.outputs.rpc }}" --private-key "$OWNER_PK" --broadcast -vvv
+            --rpc-url "$RPC" --private-key "$OWNER_PK" --broadcast
+
+      - name: Apply (testnet)
+        if: steps.gate.outputs.run == 'true' && steps.diff.outputs.apply == 'true' && matrix.environment != 'mainnet'
+        working-directory: evm
+        env:
+          COORDINATION_GAME: ${{ steps.want.outputs.game }}
+          NEW_STAKE_WEI: ${{ steps.want.outputs.stake }}
+          FALLBACK_RPC: ${{ matrix.rpc }}
+          RPC_SECRET: ${{ matrix.secret }}
+          # S22-P1-01: Testnet strictly uses EVM_TESTNET_DEPLOYER (fail closed if unset).
+          OWNER_PK: ${{ secrets.EVM_TESTNET_DEPLOYER }}
+        run: |
+          set -euo pipefail
+          [ -n "$OWNER_PK" ] || { echo "::error::EVM_TESTNET_DEPLOYER secret is required for testnet reconciliation"; exit 1; }
+          RPC="$FALLBACK_RPC"
+          if PREMIUM=$(gcloud secrets versions access latest --secret="$RPC_SECRET" 2>/dev/null) && [ -n "$PREMIUM" ]; then
+            echo "::add-mask::$PREMIUM"
+            RPC="$PREMIUM"
+          fi
+          forge script script/SetStake.s.sol \
+            --rpc-url "$RPC" --private-key "$OWNER_PK" --broadcast
 
       - name: Verify the chain now matches
         if: steps.gate.outputs.run == 'true' && steps.diff.outputs.apply == 'true'
+        env:
+          MATRIX_CAIP2: ${{ matrix.caip2 }}
+          FALLBACK_RPC: ${{ matrix.rpc }}
+          RPC_SECRET: ${{ matrix.secret }}
+          GAME_ADDR: ${{ steps.want.outputs.game }}
+          WANT_STAKE: ${{ steps.want.outputs.stake }}
         run: |
           set -euo pipefail
+          RPC="$FALLBACK_RPC"
+          if PREMIUM=$(gcloud secrets versions access latest --secret="$RPC_SECRET" 2>/dev/null) && [ -n "$PREMIUM" ]; then
+            echo "::add-mask::$PREMIUM"
+            RPC="$PREMIUM"
+          fi
           # Retry: the read can race the broadcast. The Base run applied
           # correctly and then reported FAILURE on a verify that ran before the
           # node served the new value — a status disagreeing with the chain, the
           # exact failure mode this workflow exists to prevent.
           for i in 1 2 3 4 5 6; do
-            ONCHAIN=$(cast call "${{ steps.want.outputs.game }}" "stakeWei()(uint256)" --rpc-url "${{ steps.diff.outputs.rpc }}" | awk '{print $1}')
-            [ "$ONCHAIN" = "${{ steps.want.outputs.stake }}" ] && break
+            ONCHAIN=$(cast call "$GAME_ADDR" "stakeWei()(uint256)" --rpc-url "$RPC" | awk '{print $1}')
+            [ "$ONCHAIN" = "$WANT_STAKE" ] && break
             echo "attempt $i: on-chain=$ONCHAIN, waiting"; sleep 10
           done
-          echo "${{ matrix.caip2 }}: on-chain=$ONCHAIN desired=${{ steps.want.outputs.stake }}"
-          [ "$ONCHAIN" = "${{ steps.want.outputs.stake }}" ] || {
-            echo "::error::${{ matrix.caip2 }} stakeWei did not take effect"; exit 1; }
-          echo "### Reconciled ${{ matrix.caip2 }} → $ONCHAIN wei" >> "$GITHUB_STEP_SUMMARY"
+          echo "${MATRIX_CAIP2}: on-chain=$ONCHAIN desired=${WANT_STAKE}"
+          [ "$ONCHAIN" = "$WANT_STAKE" ] || {
+            echo "::error::${MATRIX_CAIP2} stakeWei did not take effect"; exit 1; }
+          echo "### Reconciled ${MATRIX_CAIP2} → $ONCHAIN wei" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compare the CROSS-CHAIN contract
         id: xdiff
         if: steps.gate.outputs.run == 'true' && steps.want.outputs.skip == 'false' && steps.want.outputs.xgame != ''
+        env:
+          MATRIX_CAIP2: ${{ matrix.caip2 }}
+          FALLBACK_RPC: ${{ matrix.rpc }}
+          RPC_SECRET: ${{ matrix.secret }}
+          XGAME_ADDR: ${{ steps.want.outputs.xgame }}
+          WANT_STAKE: ${{ steps.want.outputs.stake }}
         run: |
           set -euo pipefail
-          RPC="${{ steps.diff.outputs.rpc }}"
-          ONCHAIN=$(cast call "${{ steps.want.outputs.xgame }}" "stakeWei()(uint256)" --rpc-url "$RPC" | awk '{print $1}')
-          if [ "$ONCHAIN" = "${{ steps.want.outputs.stake }}" ]; then
-            echo "::notice::${{ matrix.caip2 }} CrossChainGame already at ${ONCHAIN}"
+          RPC="$FALLBACK_RPC"
+          if PREMIUM=$(gcloud secrets versions access latest --secret="$RPC_SECRET" 2>/dev/null) && [ -n "$PREMIUM" ]; then
+            echo "::add-mask::$PREMIUM"
+            RPC="$PREMIUM"
+          fi
+          ONCHAIN=$(cast call "$XGAME_ADDR" "stakeWei()(uint256)" --rpc-url "$RPC" | awk '{print $1}')
+          if [ "$ONCHAIN" = "$WANT_STAKE" ]; then
+            echo "::notice::${MATRIX_CAIP2} CrossChainGame already at ${ONCHAIN}"
             echo "apply=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::${{ matrix.caip2 }} CrossChainGame drift: on-chain=${ONCHAIN} desired=${{ steps.want.outputs.stake }}"
+            echo "::notice::${MATRIX_CAIP2} CrossChainGame drift: on-chain=${ONCHAIN} desired=${WANT_STAKE}"
             echo "apply=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Apply to the cross-chain contract
-        if: steps.gate.outputs.run == 'true' && steps.xdiff.outputs.apply == 'true'
+      - name: Apply to the cross-chain contract (mainnet)
+        if: steps.gate.outputs.run == 'true' && steps.xdiff.outputs.apply == 'true' && matrix.environment == 'mainnet'
         working-directory: evm
         env:
           XCHAIN_GAME: ${{ steps.want.outputs.xgame }}
           NEW_STAKE_WEI: ${{ steps.want.outputs.stake }}
           NEW_MAX_TRANCHE_WEI: ${{ steps.want.outputs.tranche }}
-          MATRIX_ENV: ${{ matrix.environment }}
-          MAINNET_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
-          TESTNET_PK: ${{ secrets.EVM_TESTNET_DEPLOYER }}
+          FALLBACK_RPC: ${{ matrix.rpc }}
+          RPC_SECRET: ${{ matrix.secret }}
+          # S22-P1-01: Mainnet strictly uses EVM_MAINNET_DEPLOYER; never fall back to EVM_TESTNET_DEPLOYER.
+          OWNER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: |
           set -euo pipefail
-          if [ "$MATRIX_ENV" = "mainnet" ]; then
-            OWNER_PK="$MAINNET_PK"
-            [ -n "$OWNER_PK" ] || { echo "::error::EVM_MAINNET_DEPLOYER (or EVM_TESTNET_DEPLOYER) secret is required for mainnet reconciliation"; exit 1; }
-          else
-            OWNER_PK="$TESTNET_PK"
-            [ -n "$OWNER_PK" ] || { echo "::error::EVM_TESTNET_DEPLOYER secret is required for testnet reconciliation"; exit 1; }
+          [ -n "$OWNER_PK" ] || { echo "::error::EVM_MAINNET_DEPLOYER secret is required for mainnet reconciliation (refusing to fall back to EVM_TESTNET_DEPLOYER)"; exit 1; }
+          RPC="$FALLBACK_RPC"
+          if PREMIUM=$(gcloud secrets versions access latest --secret="$RPC_SECRET" 2>/dev/null) && [ -n "$PREMIUM" ]; then
+            echo "::add-mask::$PREMIUM"
+            RPC="$PREMIUM"
           fi
           # Daily cap follows the existing 10x-tranche convention in _deploy-evm.yml.
           export NEW_DAILY_TRANCHE_CAP_WEI=$(( NEW_MAX_TRANCHE_WEI * 10 ))
           forge script script/SetXChainStake.s.sol \
-            --rpc-url "${{ steps.diff.outputs.rpc }}" --private-key "$OWNER_PK" --broadcast -vvv
+            --rpc-url "$RPC" --private-key "$OWNER_PK" --broadcast
+
+      - name: Apply to the cross-chain contract (testnet)
+        if: steps.gate.outputs.run == 'true' && steps.xdiff.outputs.apply == 'true' && matrix.environment != 'mainnet'
+        working-directory: evm
+        env:
+          XCHAIN_GAME: ${{ steps.want.outputs.xgame }}
+          NEW_STAKE_WEI: ${{ steps.want.outputs.stake }}
+          NEW_MAX_TRANCHE_WEI: ${{ steps.want.outputs.tranche }}
+          FALLBACK_RPC: ${{ matrix.rpc }}
+          RPC_SECRET: ${{ matrix.secret }}
+          # S22-P1-01: Testnet strictly uses EVM_TESTNET_DEPLOYER (fail closed if unset).
+          OWNER_PK: ${{ secrets.EVM_TESTNET_DEPLOYER }}
+        run: |
+          set -euo pipefail
+          [ -n "$OWNER_PK" ] || { echo "::error::EVM_TESTNET_DEPLOYER secret is required for testnet reconciliation"; exit 1; }
+          RPC="$FALLBACK_RPC"
+          if PREMIUM=$(gcloud secrets versions access latest --secret="$RPC_SECRET" 2>/dev/null) && [ -n "$PREMIUM" ]; then
+            echo "::add-mask::$PREMIUM"
+            RPC="$PREMIUM"
+          fi
+          # Daily cap follows the existing 10x-tranche convention in _deploy-evm.yml.
+          export NEW_DAILY_TRANCHE_CAP_WEI=$(( NEW_MAX_TRANCHE_WEI * 10 ))
+          forge script script/SetXChainStake.s.sol \
+            --rpc-url "$RPC" --private-key "$OWNER_PK" --broadcast
 
       - name: Verify the cross-chain contract matches
         if: steps.gate.outputs.run == 'true' && steps.xdiff.outputs.apply == 'true'
+        env:
+          MATRIX_CAIP2: ${{ matrix.caip2 }}
+          FALLBACK_RPC: ${{ matrix.rpc }}
+          RPC_SECRET: ${{ matrix.secret }}
+          XGAME_ADDR: ${{ steps.want.outputs.xgame }}
+          WANT_STAKE: ${{ steps.want.outputs.stake }}
         run: |
           set -euo pipefail
+          RPC="$FALLBACK_RPC"
+          if PREMIUM=$(gcloud secrets versions access latest --secret="$RPC_SECRET" 2>/dev/null) && [ -n "$PREMIUM" ]; then
+            echo "::add-mask::$PREMIUM"
+            RPC="$PREMIUM"
+          fi
           # Retry: the read can race the broadcast. The Base run applied
           # correctly and then reported FAILURE on a verify that ran before the
           # node served the new value — a status disagreeing with the chain, the
           # exact failure mode this workflow exists to prevent.
           for i in 1 2 3 4 5 6; do
-            ONCHAIN=$(cast call "${{ steps.want.outputs.xgame }}" "stakeWei()(uint256)" --rpc-url "${{ steps.diff.outputs.rpc }}" | awk '{print $1}')
-            [ "$ONCHAIN" = "${{ steps.want.outputs.stake }}" ] && break
+            ONCHAIN=$(cast call "$XGAME_ADDR" "stakeWei()(uint256)" --rpc-url "$RPC" | awk '{print $1}')
+            [ "$ONCHAIN" = "$WANT_STAKE" ] && break
             echo "attempt $i: on-chain=$ONCHAIN, waiting"; sleep 10
           done
-          [ "$ONCHAIN" = "${{ steps.want.outputs.stake }}" ] || {
-            echo "::error::${{ matrix.caip2 }} CrossChainGame stakeWei did not take effect"; exit 1; }
-          echo "### Reconciled ${{ matrix.caip2 }} CrossChainGame → $ONCHAIN wei" >> "$GITHUB_STEP_SUMMARY"
+          [ "$ONCHAIN" = "$WANT_STAKE" ] || {
+            echo "::error::${MATRIX_CAIP2} CrossChainGame stakeWei did not take effect"; exit 1; }
+          echo "### Reconciled ${MATRIX_CAIP2} CrossChainGame → $ONCHAIN wei" >> "$GITHUB_STEP_SUMMARY"

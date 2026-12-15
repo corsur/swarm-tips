@@ -379,9 +379,12 @@ fn github_workflows_pin_third_party_actions_and_installers() {
                     violations.push(format!("{name}:{line_no}: unpinned uses: `{spec}`"));
                 }
             }
-            if trimmed.contains("pnpm dlx tsx ") || trimmed.contains("npx tsx ") {
+            if trimmed.contains("pnpm dlx ")
+                || trimmed.contains("npx ")
+                || trimmed.contains("--frozen-lockfile=false")
+            {
                 violations.push(format!(
-                    "{name}:{line_no}: unpinned tsx invocation (pin `tsx@<version>`)"
+                    "{name}:{line_no}: unlocked npm/dlx/npx execution in CI workflow (`{trimmed}`; pin in package.json + pnpm-lock.yaml and run `pnpm exec ...`)"
                 ));
             }
             if (trimmed.contains("curl ")
@@ -397,7 +400,190 @@ fn github_workflows_pin_third_party_actions_and_installers() {
 
     assert!(
         violations.is_empty(),
-        "CI supply-chain guardrail violations (P1-38):\n{}",
+        "CI supply-chain guardrail violations (P1-38 / S22-P1-02):\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn ci_security_and_hygiene_audit_invariants() {
+    let root = repo_root();
+    let wf_dir = root.join(".github/workflows");
+
+    // 1. F-P0-10: sign-mainnet-lean-policy.yml must isolate Lean/red-team execution
+    // from LEAN_BOUNTY_POLICY_SIGNER_KEY in a separate zero-secret job.
+    let sign_wf =
+        std::fs::read_to_string(wf_dir.join("sign-mainnet-lean-policy.yml")).expect("read sign wf");
+    let verify_pos = sign_wf
+        .find("\n  verify-lean-guardrails:")
+        .expect("sign-mainnet-lean-policy.yml must declare isolated verify-lean-guardrails job");
+    let sign_pos = sign_wf
+        .find("\n  sign-policy-attestation:")
+        .expect("sign-mainnet-lean-policy.yml must declare sign-policy-attestation job");
+    assert!(
+        verify_pos < sign_pos,
+        "verify-lean-guardrails must precede sign-policy-attestation"
+    );
+    let strip_yaml_comments = |s: &str| -> String {
+        s.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let verify_job = strip_yaml_comments(&sign_wf[verify_pos..sign_pos]);
+    let sign_job = strip_yaml_comments(&sign_wf[sign_pos..]);
+    for forbidden in [
+        "LEAN_BOUNTY_POLICY_SIGNER_KEY",
+        "SOLANA_DEPLOY_KEYPAIR",
+        "XAI_API_KEY",
+        "google-github-actions/auth",
+        "environment: mainnet",
+        "contents: write",
+        "--provider=",
+    ] {
+        assert!(
+            !verify_job.contains(forbidden),
+            "verify-lean-guardrails must be zero-secret/read-only (found `{forbidden}`)"
+        );
+    }
+    for forbidden in ["redteam-lean-statement.ts", "lean-action", "lake "] {
+        assert!(
+            !sign_job.contains(forbidden),
+            "sign-policy-attestation holding LEAN_BOUNTY_POLICY_SIGNER_KEY must never run Lean/redteam (found `{forbidden}`)"
+        );
+    }
+    assert!(
+        sign_job.contains("needs: verify-lean-guardrails"),
+        "sign-policy-attestation must depend on verify-lean-guardrails"
+    );
+    assert!(
+        verify_job.contains("timeout-minutes:") && sign_job.contains("timeout-minutes:"),
+        "both jobs in sign-mainnet-lean-policy.yml must declare timeout-minutes"
+    );
+
+    // 2. F-P1-76 / S04-P1-03: legacy out_of_scope v3 `coordination` must never be
+    // dispatchable to Mainnet in deploy-evm-mainnet.yml or _deploy-evm.yml.
+    let deploy_evm_mainnet = strip_yaml_comments(
+        &std::fs::read_to_string(wf_dir.join("deploy-evm-mainnet.yml")).expect("read deploy evm"),
+    );
+    assert!(
+        !deploy_evm_mainnet.contains("\n          - coordination\n"),
+        "deploy-evm-mainnet.yml must not expose legacy v3 `coordination` in options"
+    );
+    assert!(
+        !deploy_evm_mainnet.contains("crosschain|coordination|coordinationv4"),
+        "deploy-evm-mainnet.yml must not map legacy v3 `coordination` to coordination-game-evm"
+    );
+    let reusable_evm =
+        std::fs::read_to_string(wf_dir.join("_deploy-evm.yml")).expect("read _deploy-evm.yml");
+    let mainnet_pos = reusable_evm
+        .find("\n  deploy-mainnet:")
+        .expect("_deploy-evm.yml missing deploy-mainnet");
+    let reusable_mainnet_code = strip_yaml_comments(&reusable_evm[mainnet_pos..]);
+    assert!(
+        !reusable_mainnet_code.contains("DeployCoordinationGame.s.sol"),
+        "_deploy-evm.yml deploy-mainnet must not deploy legacy v3 CoordinationGame.sol"
+    );
+
+    // 3. S22-P1-01 & S22-P1-08: zero EVM_MAINNET_DEPLOYER || EVM_TESTNET_DEPLOYER
+    // fallbacks; reconcile-evm-stake.yml never persists secret RPC URLs to GITHUB_OUTPUT
+    // or runs forge script with -vvv.
+    for wf_name in [
+        "auto-upgrade-evm-testnet.yml",
+        "reconcile-evm-stake.yml",
+        "deploy-evm-mainnet.yml",
+        "_deploy-evm.yml",
+    ] {
+        let src = strip_yaml_comments(
+            &std::fs::read_to_string(wf_dir.join(wf_name)).expect("read evm wf"),
+        );
+        assert!(
+            !src.contains("EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER"),
+            "{wf_name} must never fall back from EVM_MAINNET_DEPLOYER to EVM_TESTNET_DEPLOYER"
+        );
+    }
+    let reconcile_evm =
+        std::fs::read_to_string(wf_dir.join("reconcile-evm-stake.yml")).expect("read reconcile");
+    assert!(
+        !reconcile_evm.contains("echo \"rpc="),
+        "reconcile-evm-stake.yml must never write secret keyed RPC URLs to GITHUB_OUTPUT"
+    );
+    assert!(
+        !reconcile_evm.contains("steps.diff.outputs.rpc"),
+        "reconcile-evm-stake.yml must never interpolate secret RPC URLs from step outputs"
+    );
+    assert!(
+        !reconcile_evm.contains("-vvv"),
+        "reconcile-evm-stake.yml must not pass -vvv to forge script"
+    );
+    assert!(
+        reconcile_evm.contains("::add-mask::"),
+        "reconcile-evm-stake.yml must mask premium RPC URLs with ::add-mask::"
+    );
+
+    // 4. S22-P1-14: concurrency and per-job timeout-minutes on all 5 required workflows.
+    for (wf_name, expected_jobs) in [
+        ("shillbot-program.yml", 4usize),
+        ("coordination-game.yml", 4usize),
+        ("extension-registry-program.yml", 4usize),
+        ("extension-credit-program.yml", 4usize),
+        ("sign-mainnet-lean-policy.yml", 2usize),
+    ] {
+        let src = std::fs::read_to_string(wf_dir.join(wf_name)).expect("read wf");
+        assert!(
+            src.contains("\nconcurrency:\n"),
+            "{wf_name} must declare workflow-level concurrency:"
+        );
+        let timeout_count = src.matches("\n    timeout-minutes:").count();
+        assert_eq!(
+            timeout_count, expected_jobs,
+            "{wf_name} must declare timeout-minutes: on all {expected_jobs} jobs (found {timeout_count})"
+        );
+    }
+
+    // 5. S23-P1-06: no AI-drafted Lean Zulip templates in docs/seo/directory-submissions/README.md.
+    let seo_readme = std::fs::read_to_string(root.join("docs/seo/directory-submissions/README.md"))
+        .expect("read docs/seo/directory-submissions/README.md");
+    for forbidden in [
+        "Announcement Templates",
+        "Template A — `#new members`",
+        "Template B — `#mathlib4`",
+        "Hi everyone! Excited to join the Lean community.",
+    ] {
+        assert!(
+            !seo_readme.contains(forbidden),
+            "docs/seo/directory-submissions/README.md must not retain AI-drafted Lean Zulip template (`{forbidden}`)"
+        );
+    }
+    assert!(
+        seo_readme.contains("STRICTLY PROHIBITED FOR AI AGENTS")
+            && seo_readme.contains("AGENTS.md"),
+        "docs/seo/directory-submissions/README.md must clearly state AGENTS.md human-founder-only Lean Zulip prohibition"
+    );
+
+    // 6. S25-P1-01: scraped LeetCode Premium frequencies.csv must remain deleted.
+    assert!(
+        !root
+            .join("research/wide-but-shallow/data/frequencies.csv")
+            .exists(),
+        "research/wide-but-shallow/data/frequencies.csv must stay deleted per platform terms (S25-P1-01)"
+    );
+
+    // 7. F-P1-76: extension-programs-solana must stay pre_audit / cash_bounty_eligible=false.
+    let scope_raw =
+        std::fs::read_to_string(root.join("policies/bounty-scope.json")).expect("read scope");
+    let scope: serde_json::Value = serde_json::from_str(&scope_raw).expect("parse scope");
+    let ext = scope["components"]
+        .as_array()
+        .expect("components array")
+        .iter()
+        .find(|c| c["id"].as_str() == Some("extension-programs-solana"))
+        .expect("extension-programs-solana component");
+    assert_eq!(ext["status"].as_str(), Some("pre_audit"));
+    assert_eq!(ext["cash_bounty_eligible"].as_bool(), Some(false));
+    let notes = ext["notes"].as_str().expect("notes string");
+    assert!(
+        notes.contains("Anchor.toml") && notes.contains("pre_audit"),
+        "extension-programs-solana notes must document Anchor.toml Mainnet deployment vs pre_audit freeze"
     );
 }

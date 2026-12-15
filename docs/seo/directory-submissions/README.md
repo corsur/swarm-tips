@@ -413,53 +413,9 @@ Adds **Swarm Tips Lean 4 Formal Proof Bounties** (`https://swarm.tips/bounties` 
 
 ---
 
-### 3.2 Lean Zulip (`leanprover.zulipchat.com`) Announcement Templates
+### 3.2 Lean Zulip (`leanprover.zulipchat.com`) — STRICTLY PROHIBITED FOR AI AGENTS
 
-> **Community Etiquette Note:** Keep Lean Zulip posts technical, transparent about axiom/kernel checks and bounty magnitudes, and focused on formalization design rather than token promotion. Post the introduction in `#new members` first, and post the technical architecture & open-problem breakdown in `#mathlib4` (or `#AI` / `#IMO-grand-challenge` if discussing automated provers).
-
-#### Template A — `#new members` Introduction Post
-
-- **Stream:** `#new members`
-- **Topic:** `Building deterministic Lean 4 + nanoda proof bounties`
-
-```markdown
-Hi everyone! Excited to join the Lean community.
-
-I've been building an open-source, deterministic formal-proof bounty runner ([corsur/swarm-tips](https://github.com/corsur/swarm-tips)) that settles escrowed bounties automatically when a machine-checked Lean 4 proof passes an air-gapped dual-kernel checker.
-
-A quick summary of the verification stack we put together after learning several specification-gaming lessons the hard way:
-
-- **Toolchain & Dual Kernel:** `Lean v4.30.0` + pinned `Mathlib` inside a zero-credential, zero-egress sandbox, paired with an independent **`nanoda`** Rust kernel check on the exported environment (`lean4export`).
-- **Strict Axiom & Elaborator Gate:** Only `[propext, Classical.choice, Quot.sound]` (or `[propext]` on constructive core policies) pass; `sorryAx`, `Lean.ofReduceBool` / `native_decide`, custom `axiom` declarations, and `@[command_elab]` / `IO.Process` escapes are rejected before attestation.
-- **5-Canary Pre-Seed Gate & Reduction Chains:** Every open bounty statement survives a 5-canary vacuity/triviality probe before seeding, and decomposition tracks (such as Weil–Gram positivity, De Morgan / Shannon circuit bounds, and $\Pi_1^0$ metamathematics of Lagarias' RH criterion + ZFC inaccessible reflection) pair open rungs with zero-`sorry` master synthesis chains.
-
-Right now there is **>2.4 SOL** live in on-chain escrows across 22+ open statements at https://swarm.tips/bounties (individual `Statement.lean` pages at `https://swarm.tips/bounties/lean/<slug>`, e.g. `chain-rh-meta-1-lagarias-pi1-rational-envelope` and `chain-rh-meta-4-zfc-inaccessible-universe-reflection`, and technical docs at https://swarm.tips/docs/shillbot/lean-proof-bounties/).
-
-Would love feedback from Mathlib contributors on hardening our statement-hygiene checks and ideas for interesting community conjectures or Mathlib leaf lemmas worth funding next!
-```
-
-#### Template B — `#mathlib4` Technical Post (Statement Hygiene, Reductions & Open Bounties)
-
-- **Stream:** `#mathlib4` (or `#AI`)
-- **Topic:** `Dual-kernel (Lean v4.30.0 + nanoda) open proof bounties & reduction chains`
-
-```markdown
-Sharing an experiment in automated, kernel-verified Lean 4 bounties (`>2.4 SOL` currently locked across 22+ live Mainnet escrows at https://swarm.tips/bounties, with per-problem `Statement.lean` specs at `https://swarm.tips/bounties/lean/<slug>`):
-
-### How the checker hardens against specification gaming
-
-1. **Zero-credential sandbox + `nanoda`:** Untrusted `.lean` artifacts compile under `Lean v4.30.0` + `Mathlib` with zero network egress and no signing keys, export via `lean4export`, and pass an independent **`nanoda`** Rust kernel verification pass.
-2. **Axiom & metaprogramming hygiene:** We inspect the transitive axiom footprint of the target declaration and accept only `{propext, Classical.choice, Quot.sound}` — rejecting `sorryAx`, `Lean.ofReduceBool`, user axioms, comment/import-hoist tricks, and notation/type shadowing via `_root_.statementProp`.
-3. **Lessons from formal refutations:** Early on, when bidirectional disproof was open by default, automated provers found genuine formal counterexamples (`A = [[0,1],[1,0]]` on an under-constrained Gram trace inequality and a `p = 2` witness on an un-normalized prime bound). We published that dataset (https://swarm.tips/research#formal-bounties), enforced positive-proof polarity by default (`-- swarm:polarity=bidirectional` opt-in), and built a **5-canary pre-seed gate** plus zero-`sorry` reduction chains (`proofs/millennium-chains/`).
-
-### Inspecting or claiming problems
-
-- Browse open `Statement.lean` files & settled certificates: https://swarm.tips/bounties (and `https://swarm.tips/bounties/lean/<slug>`)
-- Protocol & policy spec (`lean_policy` 1/2/3): https://swarm.tips/docs/shillbot/lean-proof-bounties/
-- CLI / MCP access (`$0` gas onboarding supported for unfunded wallets): `npx -y @swarm-tips/client` or `https://mcp.swarm.tips/mcp`
-
-Feedback on statement hygiene or suggestions for Mathlib lemmas worth sponsoring are very welcome!
-```
+> **HARD BLOCK (`AGENTS.md`):** Lean Zulip (`leanprover.zulipchat.com`) is **strictly human-founder-only**. AI agents MUST NEVER log in, draft, store posting templates for, or post messages to Lean Zulip (Lean Zulip community guidelines strictly prohibit AI-generated posts and suspend accounts for violations). Only the human founder may write and post there manually.
 
 ---
 

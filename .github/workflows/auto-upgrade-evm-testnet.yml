@@ -38,12 +38,17 @@ on:
           - crosschain
           - both
 
+concurrency:
+  group: auto-upgrade-evm-testnet-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
   guard:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read # gh run list in deploy-base-sha.sh
@@ -149,6 +154,7 @@ jobs:
       needs.guard.outputs.changed == 'true' &&
       needs.upgrade.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     environment: mainnet
     permissions:
       contents: read
@@ -207,11 +213,11 @@ jobs:
 
       - name: Pre-flight (proxy, owner, snapshot)
         env:
-          # Prefer dedicated EVM_MAINNET_DEPLOYER when configured; fall back to the shared proxy owner key in EVM_TESTNET_DEPLOYER.
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          # S22-P1-01: Mainnet strictly uses dedicated EVM_MAINNET_DEPLOYER; never fall back to EVM_TESTNET_DEPLOYER.
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: |
           set -euo pipefail
-          test -n "$DEPLOYER_PK" || { echo "::error::EVM_MAINNET_DEPLOYER (or EVM_TESTNET_DEPLOYER) secret is required for mainnet upgrade"; exit 1; }
+          test -n "$DEPLOYER_PK" || { echo "::error::EVM_MAINNET_DEPLOYER secret is required for mainnet upgrade (refusing to fall back to EVM_TESTNET_DEPLOYER)"; exit 1; }
           test -n "$V4_PROXY" || { echo "::error::${{ matrix.proxy_var }} repo variable is unset"; exit 1; }
           test "$(cast codesize "$V4_PROXY" --rpc-url "$RPC")" -gt 0 || { echo "::error::no code at $V4_PROXY"; exit 1; }
           DEPLOYER="$(cast wallet address --private-key "$DEPLOYER_PK")"
@@ -224,12 +230,12 @@ jobs:
 
       - name: Simulate upgrade against live state (no broadcast)
         env:
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: forge script script/UpgradeCoordinationGameV4.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK"
 
       - name: Broadcast upgrade
         env:
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: forge script script/UpgradeCoordinationGameV4.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK" --broadcast --slow
 
       - name: Verify implementation moved and state is intact
@@ -266,6 +272,7 @@ jobs:
       needs.guard.outputs.xchain_changed == 'true' &&
       needs.upgrade-xchain.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     environment: mainnet
     permissions:
       contents: read
@@ -324,11 +331,11 @@ jobs:
 
       - name: Pre-flight (proxy, owner, snapshot)
         env:
-          # Prefer dedicated EVM_MAINNET_DEPLOYER when configured; fall back to the shared proxy owner key in EVM_TESTNET_DEPLOYER.
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          # S22-P1-01: Mainnet strictly uses dedicated EVM_MAINNET_DEPLOYER; never fall back to EVM_TESTNET_DEPLOYER.
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: |
           set -euo pipefail
-          test -n "$DEPLOYER_PK" || { echo "::error::EVM_MAINNET_DEPLOYER (or EVM_TESTNET_DEPLOYER) secret is required for mainnet upgrade"; exit 1; }
+          test -n "$DEPLOYER_PK" || { echo "::error::EVM_MAINNET_DEPLOYER secret is required for mainnet upgrade (refusing to fall back to EVM_TESTNET_DEPLOYER)"; exit 1; }
           test -n "$XCHAIN_PROXY" || { echo "::error::${{ matrix.proxy_var }} repo variable is unset"; exit 1; }
           test "$(cast codesize "$XCHAIN_PROXY" --rpc-url "$RPC")" -gt 0 || { echo "::error::no code at $XCHAIN_PROXY"; exit 1; }
           DEPLOYER="$(cast wallet address --private-key "$DEPLOYER_PK")"
@@ -341,12 +348,12 @@ jobs:
 
       - name: Simulate upgrade against live state (no broadcast)
         env:
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: forge script script/UpgradeCrossChainGame.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK"
 
       - name: Broadcast upgrade
         env:
-          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER || secrets.EVM_TESTNET_DEPLOYER }}
+          DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
         run: forge script script/UpgradeCrossChainGame.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK" --broadcast --slow
 
       - name: Verify implementation moved and state is intact

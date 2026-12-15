@@ -166,6 +166,7 @@
       "cash_bounty_eligible": false,
       "eigentrust_scope": "example",
       "networks": [
+        "solana:mainnet",
         "solana:devnet"
       ],
       "paths": [
@@ -180,7 +181,7 @@
         "extension-registry-program.yml",
         "extension-credit-program.yml"
       ],
-      "notes": "Cash bounties OFF until internal blind audit completes and founder explicitly promotes to in_scope."
+      "notes": "Deployed on Solana Mainnet and Devnet per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh), but frozen in pre_audit with cash SOL bounties OFF pending remediation of open P0 audit fixes, CI Rust/Bankrun coverage, and explicit founder promotion to in_scope."
     },
     {
       "id": "swarm-comms-neuralese",
