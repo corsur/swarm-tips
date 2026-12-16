@@ -1761,6 +1761,27 @@ pub fn well_known_client_manifest_handler() -> axum::routing::MethodRouter {
     .options(|| async { preflight() })
 }
 
+pub fn glama_manifest_json() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://glama.ai/mcp/schemas/server.json",
+        "name": "io.github.corsur/swarm-tips",
+        "version": client_sdk_version(),
+        "maintainers": ["corsur"],
+    })
+}
+
+pub fn well_known_glama_handler() -> axum::routing::MethodRouter {
+    axum::routing::get(|| async {
+        (
+            StatusCode::OK,
+            DISCOVERY_CORS,
+            axum::Json(glama_manifest_json()),
+        )
+            .into_response()
+    })
+    .options(|| async { preflight() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1887,7 +1908,8 @@ mod tests {
             .route(
                 "/.well-known/client.json",
                 well_known_client_manifest_handler(),
-            );
+            )
+            .route("/.well-known/glama.json", well_known_glama_handler());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1905,6 +1927,7 @@ mod tests {
             "/.well-known/agent.json",
             "/.well-known/agent-card.json",
             "/.well-known/client.json",
+            "/.well-known/glama.json",
         ] {
             let resp = client.get(format!("{base}{route}")).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{route}");

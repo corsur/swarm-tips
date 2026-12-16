@@ -719,9 +719,9 @@ async fn load_oracle_keypair(gcp_project_id: &str) -> Option<Arc<solana_sdk::sig
             }),
     };
     let Some(raw) = raw else {
-        tracing::warn!(
+        tracing::info!(
             service = "mcp-server",
-            "shillbot-attester-keypair not found — falling back to legacy verify_task builder"
+            "shillbot-attester-keypair not configured on this service — delegating attestation to shillbot-attester"
         );
         return None;
     };
@@ -2030,6 +2030,10 @@ fn attach_public_discovery_routes_with_tasks_base(
         .route(
             "/.well-known/client.json",
             openapi::well_known_client_manifest_handler(),
+        )
+        .route(
+            "/.well-known/glama.json",
+            openapi::well_known_glama_handler(),
         )
 }
 

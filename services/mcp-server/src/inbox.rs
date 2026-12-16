@@ -651,6 +651,12 @@ pub fn synthetic_session_sender(session_id: &str) -> String {
     format!("session:{session_id}")
 }
 
+/// Returns `true` when `mailbox_id` is an ephemeral guest-session inbox rather
+/// than a verified CAIP-10 wallet mailbox.
+pub fn is_synthetic_session_sender(mailbox_id: &str) -> bool {
+    mailbox_id.starts_with("session:")
+}
+
 /// Effective daily SEND cap for a `(tier, recipient, seed)` triple. An UNPROVEN
 /// session addressing a support mailbox gets the small support-only trickle
 /// (`SENDS_PER_DAY_UNPROVEN_SUPPORT`) and 0 for any non-support recipient,
@@ -1627,6 +1633,62 @@ pub fn send_receipt_json(receipt: &SendReceipt) -> serde_json::Value {
         "expires_at": receipt.expires_at.map(|t| t.to_rfc3339()),
         "sends_remaining_today": receipt.sends_remaining_today,
     })
+}
+
+/// Same as [`send_receipt_json`], plus an explicit `guest_reply_notice` when an
+/// ephemeral unproven guest session messages support so callers know replies
+/// remain scoped to that `Mcp-Session-Id` rather than migrating to a later
+/// verified wallet mailbox.
+pub fn send_receipt_json_for_tier(receipt: &SendReceipt, tier: SenderTier) -> serde_json::Value {
+    let mut payload = send_receipt_json(receipt);
+    if tier == SenderTier::Unproven {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "guest_reply_notice".to_string(),
+                serde_json::json!(
+                    "Sent from an ephemeral guest session. Replies from support are delivered only to this Mcp-Session-Id and are NOT migrated if you later verify a wallet; verify your wallet first with agent_verify_wallet / register_wallet for durable wallet-addressed replies."
+                ),
+            );
+        }
+    }
+    payload
+}
+
+/// Annotate `agent_get_messages` / `agent_list_messages` responses with
+/// explicit mailbox provenance so an expired or unbound `Mcp-Session-Id`
+/// returning `{ count: 0, messages: [] }` is never indistinguishable from an
+/// idle verified wallet inbox.
+pub fn annotate_mailbox_session_metadata(mailbox_id: &str, payload: &mut serde_json::Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    if is_synthetic_session_sender(mailbox_id) {
+        obj.insert(
+            "mailbox_kind".to_string(),
+            serde_json::json!("guest_session"),
+        );
+        obj.insert(
+            "session_tier".to_string(),
+            serde_json::json!("unproven_guest"),
+        );
+        obj.insert("mailbox".to_string(), serde_json::Value::Null);
+        obj.insert(
+            "session_warning".to_string(),
+            serde_json::json!(
+                "Reading an ephemeral guest-session inbox, NOT a verified wallet mailbox. If you expect sealed invites, payouts, or wallet DMs, verify wallet ownership via register_wallet / agent_verify_wallet (or pass Authorization: Bearer <jwt>)."
+            ),
+        );
+    } else {
+        obj.insert(
+            "mailbox_kind".to_string(),
+            serde_json::json!("verified_wallet"),
+        );
+        obj.insert(
+            "session_tier".to_string(),
+            serde_json::json!("wallet_verified"),
+        );
+        obj.insert("mailbox".to_string(), serde_json::json!(mailbox_id));
+    }
 }
 
 /// The `agent_get_messages` / `GET /internal/inbox/messages` response body.

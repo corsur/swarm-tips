@@ -35,7 +35,29 @@ impl SwarmTipsMcp {
             network = network.unwrap_or("mainnet"),
             "listed available tasks"
         );
-        Ok(text_result(&result))
+        let mut payload = serde_json::to_value(&result)
+            .map_err(|error| invalid_input(&format!("could not serialize task list: {error}")))?;
+        if let Some(tasks) = payload.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+            for task in tasks {
+                let platform = task.get("platform").and_then(|v| v.as_u64());
+                let is_open_comp = matches!(platform, Some(10 | 11));
+                if let Some(obj) = task.as_object_mut() {
+                    obj.insert(
+                        "claim_required".to_string(),
+                        serde_json::json!(!is_open_comp),
+                    );
+                    obj.insert(
+                        "next_tool".to_string(),
+                        serde_json::json!(if is_open_comp {
+                            "shillbot_submit_work"
+                        } else {
+                            "shillbot_claim_task"
+                        }),
+                    );
+                }
+            }
+        }
+        Ok(text_result(&payload))
     }
 
     #[tool(

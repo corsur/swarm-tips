@@ -2639,3 +2639,47 @@ fn e6_7_legacy_evm_aliases_empty_check_and_deduped_multi_source_pagination() {
         ]
     );
 }
+
+#[test]
+fn annotate_mailbox_session_metadata_distinguishes_guest_and_verified_mailboxes() {
+    let guest_me = synthetic_session_sender("00000000-dead-beef-0000-000000000000");
+    let mut guest_payload = serde_json::json!({ "count": 0, "messages": [] });
+    annotate_mailbox_session_metadata(&guest_me, &mut guest_payload);
+    assert_eq!(guest_payload["mailbox_kind"], "guest_session");
+    assert_eq!(guest_payload["session_tier"], "unproven_guest");
+    assert!(guest_payload["mailbox"].is_null());
+    assert!(guest_payload["session_warning"]
+        .as_str()
+        .is_some_and(|w| w.contains("ephemeral guest-session inbox")));
+
+    let verified_me =
+        "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:HWsnNpe6aG2VMPg9A8CJfcWNy1rdTcS4Z2HLbfrZuhuH";
+    let mut verified_payload = serde_json::json!({ "count": 0, "messages": [] });
+    annotate_mailbox_session_metadata(verified_me, &mut verified_payload);
+    assert_eq!(verified_payload["mailbox_kind"], "verified_wallet");
+    assert_eq!(verified_payload["session_tier"], "wallet_verified");
+    assert_eq!(verified_payload["mailbox"], verified_me);
+    assert!(verified_payload.get("session_warning").is_none());
+}
+
+#[test]
+fn send_receipt_json_for_tier_warns_only_unproven_guest_sessions() {
+    let receipt = SendReceipt {
+        msg_id: "00001797342831725303_d9cbfdac".to_string(),
+        to: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu"
+            .to_string(),
+        thread_id: "dm:test".to_string(),
+        bytes: 42,
+        intent: None,
+        expires_at: None,
+        sends_remaining_today: 9,
+    };
+
+    let guest = send_receipt_json_for_tier(&receipt, SenderTier::Unproven);
+    assert!(guest["guest_reply_notice"]
+        .as_str()
+        .is_some_and(|n| n.contains("ephemeral guest session")));
+
+    let verified = send_receipt_json_for_tier(&receipt, SenderTier::SessionVerified);
+    assert!(verified.get("guest_reply_notice").is_none());
+}

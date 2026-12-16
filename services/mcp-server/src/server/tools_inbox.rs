@@ -139,7 +139,9 @@ impl SwarmTipsMcp {
             .map_err(|e| self.map_inbox_error(e, Some(&to_wallet), None, &prov))?;
 
         crate::inbox::log_message_sent(&from, &receipt, tier, seed, &prov);
-        Ok(text_result(&crate::inbox::send_receipt_json(&receipt)))
+        Ok(text_result(&crate::inbox::send_receipt_json_for_tier(
+            &receipt, tier,
+        )))
     }
 
     #[tool(
@@ -156,12 +158,13 @@ impl SwarmTipsMcp {
         args.validate()
             .map_err(|e| self.map_inbox_error(e, None, None, &prov))?;
         let me = self.selective_mailbox(&parts).await?;
-        let result = self
+        let mut result = self
             .state
             .inbox
             .list_messages(&me, &args)
             .await
             .map_err(|e| self.map_inbox_error(e, None, None, &prov))?;
+        crate::inbox::annotate_mailbox_session_metadata(&me, &mut result);
         Ok(text_result(&result))
     }
 
@@ -240,7 +243,9 @@ impl SwarmTipsMcp {
             .map_err(|e| self.map_inbox_error(e, None, None, &prov))?;
 
         crate::inbox::log_messages_read(&me, &page);
-        Ok(text_result(&crate::inbox::read_page_json(&page)))
+        let mut payload = crate::inbox::read_page_json(&page);
+        crate::inbox::annotate_mailbox_session_metadata(&me, &mut payload);
+        Ok(text_result(&payload))
     }
 
     #[tool(
