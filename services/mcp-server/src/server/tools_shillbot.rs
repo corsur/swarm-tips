@@ -37,26 +37,7 @@ impl SwarmTipsMcp {
         );
         let mut payload = serde_json::to_value(&result)
             .map_err(|error| invalid_input(&format!("could not serialize task list: {error}")))?;
-        if let Some(tasks) = payload.get_mut("tasks").and_then(|v| v.as_array_mut()) {
-            for task in tasks {
-                let platform = task.get("platform").and_then(|v| v.as_u64());
-                let is_open_comp = matches!(platform, Some(10 | 11));
-                if let Some(obj) = task.as_object_mut() {
-                    obj.insert(
-                        "claim_required".to_string(),
-                        serde_json::json!(!is_open_comp),
-                    );
-                    obj.insert(
-                        "next_tool".to_string(),
-                        serde_json::json!(if is_open_comp {
-                            "shillbot_submit_work"
-                        } else {
-                            "shillbot_claim_task"
-                        }),
-                    );
-                }
-            }
-        }
+        annotate_available_tasks_payload(&mut payload);
         Ok(text_result(&payload))
     }
 
@@ -2152,4 +2133,73 @@ pub(super) fn shillbot_transaction_result(
             .with_mime_type("application/json"),
     ));
     Ok(result)
+}
+
+/// Annotate each task entry returned by `shillbot_list_available_tasks` with
+/// `claim_required` and `next_tool` so agents never waste gas or hit errors
+/// trying to claim Open-Competition tasks (platforms 10 = LeanProof, 11 = OnChainAction).
+pub(crate) fn annotate_available_tasks_payload(payload: &mut serde_json::Value) {
+    if let Some(tasks) = payload.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+        for task in tasks {
+            let platform = task.get("platform").and_then(|v| v.as_u64());
+            let is_open_comp = matches!(platform, Some(10 | 11));
+            if let Some(obj) = task.as_object_mut() {
+                obj.insert(
+                    "claim_required".to_string(),
+                    serde_json::json!(!is_open_comp),
+                );
+                obj.insert(
+                    "next_tool".to_string(),
+                    serde_json::json!(if is_open_comp {
+                        "shillbot_submit_work"
+                    } else {
+                        "shillbot_claim_task"
+                    }),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::annotate_available_tasks_payload;
+    use serde_json::json;
+
+    #[test]
+    fn annotate_available_tasks_marks_open_competition_no_claim_required() {
+        let mut payload = json!({
+            "tasks": [
+                { "task_id": "c:lean", "platform": 10 },
+                { "task_id": "c:onchain", "platform": 11 },
+                { "task_id": "c:referral", "platform": 4 },
+                { "task_id": "c:gameplay", "platform": 5 },
+                { "task_id": "c:website", "platform": 9 }
+            ]
+        });
+
+        annotate_available_tasks_payload(&mut payload);
+
+        let tasks = payload["tasks"].as_array().expect("tasks array");
+        assert_eq!(tasks[0]["claim_required"], false);
+        assert_eq!(tasks[0]["next_tool"], "shillbot_submit_work");
+        assert_eq!(tasks[1]["claim_required"], false);
+        assert_eq!(tasks[1]["next_tool"], "shillbot_submit_work");
+
+        for idx in [2, 3, 4] {
+            assert_eq!(tasks[idx]["claim_required"], true);
+            assert_eq!(tasks[idx]["next_tool"], "shillbot_claim_task");
+        }
+    }
+
+    #[test]
+    fn annotate_available_tasks_handles_empty_or_missing_tasks_array() {
+        let mut empty = json!({ "tasks": [] });
+        annotate_available_tasks_payload(&mut empty);
+        assert_eq!(empty["tasks"].as_array().unwrap().len(), 0);
+
+        let mut missing = json!({ "count": 0 });
+        annotate_available_tasks_payload(&mut missing);
+        assert_eq!(missing, json!({ "count": 0 }));
+    }
 }
