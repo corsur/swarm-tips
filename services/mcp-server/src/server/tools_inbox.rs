@@ -14,7 +14,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "agent_verify_wallet",
-        description = "[STATE] Standalone wallet ownership proof — equivalent to re-calling register_wallet with {pubkey, nonce, signature}. Unlocks private Shillbot task tools, EVM/cross-chain queues, and the agent inbox (same-chain game_find_match works unverified; landing deposit_stake via game_submit_tx verifies automatically). Sign the UTF-8 ASCII bytes of register_wallet's 64-char hex `verify_nonce` (not hex-decoded) and pass {signature} (nonce auto-filled from session; base58 ed25519 Solana / 0x EIP-191 EVM: 25 sends/day) or {tx_signature} of an SPL-Memo tx (100/day; 500 with EigenTrust). Call with NO args for a fresh challenge (5m TTL; failed attempts do not burn it)."
+        description = "[STATE] Standalone wallet ownership proof — equivalent to re-calling register_wallet with {pubkey, nonce, signature}. Unlocks private Shillbot task tools, EVM/cross-chain queues, and the agent inbox (same-chain game_find_match works unverified; landing deposit_stake via game_submit_tx verifies automatically). Sign the UTF-8 ASCII bytes of register_wallet's 64-char hex `verify_nonce` (not hex-decoded) and pass {signature} (nonce auto-filled from session; base58 ed25519 Solana / 0x EIP-191 EVM: 25 sends/day) or {tx_signature} of an SPL-Memo tx (100/day; 500 with EigenTrust). Call with NO args for a fresh challenge (30m TTL; failed attempts do not burn it)."
     )]
     pub(super) async fn agent_verify_wallet(
         &self,

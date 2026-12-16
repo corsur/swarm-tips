@@ -1,5 +1,6 @@
 mod kernel;
 mod lexer;
+mod policy_matrix;
 mod precheck;
 mod types;
 

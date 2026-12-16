@@ -22,6 +22,9 @@ pub mod registry;
 pub mod safetensors;
 pub mod types;
 
+#[cfg(test)]
+mod matrix_tests;
+
 pub use archive::{
     canonical_event_batch_object, canonical_neuralese_blob_object, encode_ndjson_gzip, ActorKind,
     ArchiveConfig, ArchiveError, ArchiveEvent, ArchiveEventType, ArchiveModality, ArchivePrefix,

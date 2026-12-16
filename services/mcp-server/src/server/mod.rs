@@ -8,6 +8,8 @@ mod tools_reputation;
 mod tools_shillbot;
 
 #[cfg(test)]
+mod auth_matrix_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

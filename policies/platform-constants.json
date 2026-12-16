@@ -179,6 +179,18 @@
     ]
   },
   "product_facts": {
+    "auth_nonce_expiry_secs": 1800,
+    "lean_policy_min": 1,
+    "lean_policy_max": 8,
+    "public_contacts": {
+      "audit_email": "audit@swarm.tips",
+      "research_email": "research@swarm.tips",
+      "x_handle": "@swarmtips",
+      "bluesky_handle": "@swarmtips.bsky.social",
+      "telegram_bot": "@swarm_tips_bot",
+      "telegram_channel": "https://t.me/swarmtips",
+      "telegram_chat": "https://t.me/swarmtips_chat"
+    },
     "referral_min_escrow_lamports": 5000000,
     "reward_ranges_sol": {
       "gameplay": "0.012–0.10 SOL",

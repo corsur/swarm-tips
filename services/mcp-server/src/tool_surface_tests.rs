@@ -1698,3 +1698,23 @@ fn proof_gated_onboarding_and_open_competition_surface_has_no_stale_traps() {
         "services/mcp-server/server.json description must not hardcode a drifting tool count: {server_desc}"
     );
 }
+
+#[test]
+fn agent_verify_wallet_description_matches_canonical_nonce_ttl() {
+    let expected_mins = chain_registry::platform_constants::AUTH_NONCE_EXPIRY_SECS / 60;
+    let expected_tag = format!("{expected_mins}m TTL");
+    let tools = all_tools();
+    let verify_tool = tools
+        .iter()
+        .find(|t| t.name == "agent_verify_wallet")
+        .expect("agent_verify_wallet must be declared");
+    let desc = verify_tool.description.as_deref().unwrap_or("");
+    assert!(
+        desc.contains(&expected_tag),
+        "agent_verify_wallet description must document canonical `{expected_tag}`: {desc}"
+    );
+    assert!(
+        !desc.contains("5m TTL"),
+        "agent_verify_wallet description leaked stale `5m TTL`: {desc}"
+    );
+}

@@ -188,5 +188,15 @@ mod tests {
         assert_eq!(WEBSITE_GATED_V2_ESTABLISHED_SCORE, 600);
         assert_eq!(WEBSITE_GATED_V2_CURATED_SCORE, 1_000);
         assert_eq!(WEBSITE_GATED_V2_UNESTABLISHED_SCORE, 250);
+        assert_eq!(AUTH_NONCE_EXPIRY_SECS, 1_800);
+        assert_eq!(LEAN_POLICY_MIN, 1);
+        assert_eq!(LEAN_POLICY_MAX, 8);
+        assert_eq!(PUBLIC_AUDIT_EMAIL, "audit@swarm.tips");
+        assert_eq!(PUBLIC_RESEARCH_EMAIL, "research@swarm.tips");
+        assert_eq!(PUBLIC_X_HANDLE, "@swarmtips");
+        assert_eq!(PUBLIC_BLUESKY_HANDLE, "@swarmtips.bsky.social");
+        assert_eq!(TELEGRAM_BOT_HANDLE, "@swarm_tips_bot");
+        assert_eq!(TELEGRAM_CHANNEL_URL, "https://t.me/swarmtips");
+        assert_eq!(TELEGRAM_CHAT_URL, "https://t.me/swarmtips_chat");
     }
 }

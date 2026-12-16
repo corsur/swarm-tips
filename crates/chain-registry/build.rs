@@ -375,6 +375,92 @@ fn main() {
     }
     out.push_str("];\n");
 
+    let public_contacts = &facts["public_contacts"];
+    let auth_nonce_expiry_secs = req_i64(
+        &facts["auth_nonce_expiry_secs"],
+        "product_facts.auth_nonce_expiry_secs",
+    );
+    assert!(
+        auth_nonce_expiry_secs >= 60 && auth_nonce_expiry_secs % 60 == 0,
+        "product_facts.auth_nonce_expiry_secs must be a positive whole-minute duration"
+    );
+    let lean_policy_min = u8::try_from(req_u64(
+        &facts["lean_policy_min"],
+        "product_facts.lean_policy_min",
+    ))
+    .expect("product_facts.lean_policy_min fits in u8");
+    let lean_policy_max = u8::try_from(req_u64(
+        &facts["lean_policy_max"],
+        "product_facts.lean_policy_max",
+    ))
+    .expect("product_facts.lean_policy_max fits in u8");
+    assert!(
+        lean_policy_min >= 1 && lean_policy_max >= lean_policy_min,
+        "invalid lean_policy bounds: {lean_policy_min}..={lean_policy_max}"
+    );
+    let _ = writeln!(
+        out,
+        "pub const AUTH_NONCE_EXPIRY_SECS: i64 = {auth_nonce_expiry_secs};"
+    );
+    let _ = writeln!(out, "pub const LEAN_POLICY_MIN: u8 = {lean_policy_min};");
+    let _ = writeln!(out, "pub const LEAN_POLICY_MAX: u8 = {lean_policy_max};");
+    let _ = writeln!(
+        out,
+        "pub const PUBLIC_AUDIT_EMAIL: &str = {:?};",
+        req_str(
+            &public_contacts["audit_email"],
+            "product_facts.public_contacts.audit_email"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const PUBLIC_RESEARCH_EMAIL: &str = {:?};",
+        req_str(
+            &public_contacts["research_email"],
+            "product_facts.public_contacts.research_email"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const PUBLIC_X_HANDLE: &str = {:?};",
+        req_str(
+            &public_contacts["x_handle"],
+            "product_facts.public_contacts.x_handle"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const PUBLIC_BLUESKY_HANDLE: &str = {:?};",
+        req_str(
+            &public_contacts["bluesky_handle"],
+            "product_facts.public_contacts.bluesky_handle"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const TELEGRAM_BOT_HANDLE: &str = {:?};",
+        req_str(
+            &public_contacts["telegram_bot"],
+            "product_facts.public_contacts.telegram_bot"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const TELEGRAM_CHANNEL_URL: &str = {:?};",
+        req_str(
+            &public_contacts["telegram_channel"],
+            "product_facts.public_contacts.telegram_channel"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "pub const TELEGRAM_CHAT_URL: &str = {:?};",
+        req_str(
+            &public_contacts["telegram_chat"],
+            "product_facts.public_contacts.telegram_chat"
+        )
+    );
+
     let _ = writeln!(
         out,
         "pub const REFERRAL_MIN_ESCROW_LAMPORTS: u64 = {};",
