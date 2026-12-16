@@ -1476,13 +1476,14 @@ def run_peer_daemon(
     once: bool = False,
     max_jobs: int | None = None,
     duration_secs: float | None = None,
+    idle_exit_secs: float | None = None,
     heartbeat_interval_secs: float = DEFAULT_HEARTBEAT_SECS,
     capability_refresh_secs: float = DEFAULT_CAPABILITY_REFRESH_SECS,
     room_poll_interval_secs: float = DEFAULT_ROOM_POLL_SECS,
     claim_wait_ms: int = DEFAULT_CLAIM_WAIT_MS,
     max_anomaly_score: float = DEFAULT_MAX_ANOMALY_SCORE,
 ) -> dict[str, Any]:
-    """Run the Outbound Live GPU Peer event loop until `--once`, `--max-jobs`, `--duration-secs`, or SIGINT."""
+    """Run the Outbound Live GPU Peer event loop until `--once`, `--max-jobs`, `--duration-secs`, `--idle-exit-secs`, or SIGINT."""
     stop_flag = False
 
     def _handle_signal(_signum: int, _frame: Any) -> None:
@@ -1496,6 +1497,7 @@ def run_peer_daemon(
         prev_sigterm = None
 
     started = time.monotonic()
+    last_activity = started
     normalized_allowed_peers: list[str] = []
     for raw_peer in allowed_peers or []:
         caip = _normalize_wallet_id(raw_peer)
@@ -1551,6 +1553,13 @@ def run_peer_daemon(
             now = time.monotonic()
             if duration_secs is not None and (now - started) >= duration_secs:
                 break
+            if idle_exit_secs is not None and (now - last_activity) >= idle_exit_secs:
+                print(
+                    f"[PEER] Idle timeout reached ({idle_exit_secs:.0f}s without activity); exiting cleanly.",
+                    flush=True,
+                )
+                stats["exit_reason"] = "idle_timeout"
+                break
             if max_jobs is not None and (stats["jobs_completed"] + stats["jobs_failed"]) >= max_jobs:
                 break
 
@@ -1575,6 +1584,9 @@ def run_peer_daemon(
                 if duration_secs is not None:
                     rem_ms = int(max(0.0, (duration_secs - (time.monotonic() - started)) * 1000.0))
                     eff_wait_ms = min(eff_wait_ms, rem_ms)
+                if idle_exit_secs is not None:
+                    idle_rem_ms = int(max(0.0, (idle_exit_secs - (time.monotonic() - last_activity)) * 1000.0))
+                    eff_wait_ms = min(eff_wait_ms, idle_rem_ms)
                 job: dict[str, Any] | None = None
                 try:
                     job = client.playground_claim(wait_ms=eff_wait_ms)
@@ -1585,6 +1597,7 @@ def run_peer_daemon(
 
                 if job is not None:
                     job_id = str(job.get("job_id") or job.get("id") or "")
+                    last_activity = time.monotonic()
                     hb_stop = threading.Event()
                     lease_hb_interval = max(0.05, min(float(heartbeat_interval_secs), 15.0))
 
@@ -1609,6 +1622,11 @@ def run_peer_daemon(
                         result = execute_playground_job(engine, job)
                         client.playground_complete(job_id, status="completed", result=result)
                         stats["jobs_completed"] += 1
+                        last_activity = time.monotonic()
+                        print(
+                            f"[PEER] Activity: playground_job {job_id} status=completed (total={stats['jobs_completed']})",
+                            flush=True,
+                        )
                     except Exception as exc:
                         err_msg = f"{type(exc).__name__}: {exc}"[:390]
                         try:
@@ -1620,6 +1638,11 @@ def run_peer_daemon(
                                 flush=True,
                             )
                         stats["jobs_failed"] += 1
+                        last_activity = time.monotonic()
+                        print(
+                            f"[PEER] Activity: playground_job {job_id} status=failed (total_failed={stats['jobs_failed']})",
+                            flush=True,
+                        )
                     finally:
                         hb_stop.set()
                         hb_thread.join(timeout=2.0)
@@ -1640,6 +1663,11 @@ def run_peer_daemon(
                     for ev in room_events:
                         if ev.get("status") == "replied":
                             stats["room_replies"] += 1
+                            last_activity = time.monotonic()
+                            print(
+                                f"[PEER] Activity: room_reply (total={stats['room_replies']})",
+                                flush=True,
+                            )
                         elif ev.get("status") == "rejected":
                             stats["room_rejections"] += 1
                     last_room_poll = time.monotonic()
@@ -1652,6 +1680,8 @@ def run_peer_daemon(
                 sleep_for = room_poll_interval_secs
                 if duration_secs is not None:
                     sleep_for = min(sleep_for, max(0.0, duration_secs - (time.monotonic() - started)))
+                if idle_exit_secs is not None:
+                    sleep_for = min(sleep_for, max(0.0, idle_exit_secs - (time.monotonic() - last_activity)))
                 if sleep_for > 0:
                     time.sleep(sleep_for)
             elif not enable_playground and not enable_agent_rooms:
@@ -1790,6 +1820,12 @@ def build_serve_peer_parser(
         help="Exit cleanly after running for the specified duration in seconds",
     )
     p.add_argument(
+        "--idle-exit-secs",
+        type=float,
+        default=None,
+        help="Exit cleanly after this many seconds with zero playground jobs or room replies (for on-demand auto-sleep)",
+    )
+    p.add_argument(
         "--claim-wait-ms",
         type=int,
         default=DEFAULT_CLAIM_WAIT_MS,
@@ -1864,6 +1900,7 @@ def run_from_args(
             once=bool(getattr(args, "once", False)),
             max_jobs=getattr(args, "max_jobs", None),
             duration_secs=getattr(args, "duration_secs", None),
+            idle_exit_secs=getattr(args, "idle_exit_secs", None),
             heartbeat_interval_secs=float(getattr(args, "heartbeat_secs", DEFAULT_HEARTBEAT_SECS)),
             room_poll_interval_secs=float(getattr(args, "room_poll_secs", DEFAULT_ROOM_POLL_SECS)),
             claim_wait_ms=int(getattr(args, "claim_wait_ms", DEFAULT_CLAIM_WAIT_MS)),
