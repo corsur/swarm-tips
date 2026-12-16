@@ -3422,6 +3422,56 @@ mod readiness_tests {
     }
 
     #[tokio::test]
+    async fn well_known_glama_json_served_across_all_mcp_hosts() {
+        let app = super::attach_public_discovery_routes(axum::Router::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        for host in [
+            "mcp.swarm.tips",
+            "mcp.shillbot.org",
+            "mcp.coordination.game",
+        ] {
+            let resp = client
+                .get(format!("{base}/.well-known/glama.json"))
+                .header(reqwest::header::HOST, host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "GET /.well-known/glama.json must return 200 on {host}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("*"),
+                "GET /.well-known/glama.json must include CORS header on {host}"
+            );
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(
+                body["$schema"].as_str(),
+                Some("https://glama.ai/mcp/schemas/server.json"),
+                "unexpected glama schema on {host}"
+            );
+            assert!(
+                body["maintainers"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty()),
+                "glama.json must include maintainers on {host}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn tasks_redirect_robots_txt_and_mcp_405_hints_prevent_bot_discovery_leaks() {
         let app = super::attach_public_discovery_routes_with_tasks_base(
             axum::Router::new(),
