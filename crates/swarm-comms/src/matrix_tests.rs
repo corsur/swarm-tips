@@ -10,12 +10,8 @@
 //!      malformed-JSON/truncation defects.
 
 use crate::hub::{HubFrame, RealtimeHub, MAX_CONNECTIONS_PER_PRINCIPAL, PEER_CHANNEL_CAPACITY};
-use crate::safetensors::{
-    build_safetensors_bytes, validate_safetensors_prefix, SafetensorsError,
-};
-use crate::types::{
-    CommsPayload, RoomMessage, MAX_LATENT_PACKET_BYTES, MIN_LATENT_PACKET_BYTES,
-};
+use crate::safetensors::{build_safetensors_bytes, validate_safetensors_prefix, SafetensorsError};
+use crate::types::{CommsPayload, RoomMessage, MAX_LATENT_PACKET_BYTES, MIN_LATENT_PACKET_BYTES};
 use chrono::Utc;
 
 fn sample_text_msg(room_id: &str, sender: &str, text: &str) -> HubFrame {
