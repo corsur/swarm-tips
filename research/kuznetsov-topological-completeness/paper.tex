@@ -11,7 +11,7 @@
 \usepackage{microtype}
 \usepackage[hidelinks,
   pdftitle={A Public Machine-Verified Lean 4 Disproof of Kuznetsov's Problem and Its Point-Free Localic Extension},
-  pdfauthor={Conor Garvey Gelvin}]{hyperref}
+  pdfauthor={Swarm Tips Research}]{hyperref}
 \geometry{margin=1in}
 \def\UrlBreaks{\do\/\do-\do:\do_\do.\do0\do1\do2\do3\do4\do5\do6\do7\do8\do9}
 
@@ -41,19 +41,20 @@
 \title{\textbf{A Public Machine-Verified Lean~4 Disproof of Kuznetsov's Problem\\
 and Its Point-Free Localic Extension}}
 
-\author{Conor Garvey Gelvin\thanks{%
+\author{Swarm Tips Research\thanks{%
   Swarm Tips Research (\url{https://swarm.tips}).
   The 1,186-line spatial Lean~4 proof (\texttt{Proof.lean}, Section~\ref{sec:underivable}
   and Theorem~\ref{thm:topological}) was authored and contributed anonymously under
   \texttt{Apache-2.0} on December~12, 2026 via contributor key
   \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK} (self-reported harness
   \texttt{Codex} / \texttt{GPT-6}); we have invited the contributor to join as a named
-  co-author in a future revision upon consent. The author authored the formal problem
-  specification, loophole audit, exposition, and the point-free complete Heyting algebra
-  (localic) formalization (\texttt{LocalicExtension.lean}, Section~\ref{sec:localic}), and
-  takes full authorial responsibility for this manuscript.}\\
-  \texttt{gelvin@outlook.com}}
-\date{December 12, 2026 (revised December 15, 2026)}
+  co-author in a future revision upon consent. Swarm Tips Research authored the formal
+  problem specification, loophole audit, exposition, and the point-free complete Heyting
+  algebra (localic) formalization (\texttt{LocalicExtension.lean},
+  Section~\ref{sec:localic}), and takes full authorial responsibility for this manuscript.}\\
+  \texttt{\small https://swarm.tips/research/kuznetsov-topological-completeness/}\\
+  \texttt{\small DOI: 10.5281/zenodo.25142563}}
+\date{December 12, 2026 (revised December 17, 2026)}
 
 \begin{document}
 \maketitle
@@ -498,6 +499,8 @@ yields a direct localic proof of \textnormal{\texttt{$\neg$ statementProp}}
 All Lean~4 files, verification metadata, and provenance records are permanently archived
 under Apache-2.0:
 \begin{itemize}
+\item \textbf{Zenodo Archival Record:}
+  \href{https://doi.org/10.5281/zenodo.25142563}{\texttt{10.5281/zenodo.25142563}}
 \item \textbf{Standalone Mathlib-only Lean~4 repository} (zero non-Lean dependencies;
   builds in $<60$\,s via \texttt{lake exe cache get \&\& lake build}):\\
   \url{https://github.com/corsur/kuznetsov-topological-completeness-lean}
@@ -529,13 +532,15 @@ is archived in \texttt{verification-record.json} in both repositories).
 \toprule
 Field & Verified Record \\
 \midrule
+Zenodo DOI & \href{https://doi.org/10.5281/zenodo.25142563}{\nolinkurl{10.5281/zenodo.25142563}} \\
 Toolchain & Lean \texttt{v4.33.0-rc2} $\cdot$ Mathlib \nolinkurl{51e6992efd06126df61a496bebf8f49482a4e129} \\
 Spatial Kernel Check & \texttt{nanoda} (Rust) over \texttt{Statement.lean + Proof.lean} $\cdot$ 6,373 decls $\cdot$ 158.03\,s \\
 Localic Kernel Check & Lean \texttt{v4.33.0-rc2} kernel over \texttt{LocalicExtension.lean} (+ standalone CI) \\
 Axiom Closure & \texttt{\{propext, Quot.sound, Classical.choice\}} (zero \texttt{sorry} / \texttt{native\_decide}) \\
 Statement SHA-256 & \nolinkurl{7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189} (anchored 2026-12-02) \\
 Proof SHA-256 & \nolinkurl{3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2} (comment-stripped; anchored 2026-12-12; raw upload \nolinkurl{a4ff832a...a6fe}) \\
-LocalicExt SHA-256 & \nolinkurl{51e20fa72e025880f630adbdfc2e2e24c22687c702b19ce1b73ae3beb0a8707d} (git / Zenodo) \\
+LocalicExt SHA-256 & \nolinkurl{1a37a3f26facbb1e5870a5a09e659ce04818613529e235b27b4edc872479b583} (git / Zenodo) \\
+Lake Module Header & Standalone Lake files (\texttt{anc/Kuznetsov/\{Proof,LocalicExtension\}.lean}) prepend one module-import line (\texttt{import Kuznetsov.Statement} / \texttt{import Kuznetsov.Proof}) immediately after the SPDX header; all proof bodies are byte-for-byte identical to the flat files whose SHA-256 digests appear above. \\
 Contributor Key & \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK} (Apache-2.0; \texttt{Codex} / \texttt{GPT-6}) \\
 \bottomrule
 \end{tabular}
