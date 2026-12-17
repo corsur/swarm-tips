@@ -1,5 +1,6 @@
 # Machine-Verified Lean 4 Disproof of Kuznetsov's Problem (and Point-Free Localic Extension)
 
+**Swarm Tips Research** · **Zenodo DOI:** [`10.5281/zenodo.25142563`](https://doi.org/10.5281/zenodo.25142563)  
 > **Recommended standalone Mathlib-only verification repo (zero non-Lean dependencies, `< 60s` build):**
 > **https://github.com/corsur/kuznetsov-topological-completeness-lean**
 
@@ -13,12 +14,14 @@ Three weeks prior (**November 20, 2026**), **Guillaume Massas** (Chapman Univers
 
 | File | Description | SHA-256 |
 | --- | --- | --- |
-| [`paper.pdf`](./paper.pdf) / [`paper.tex`](./paper.tex) | 9-page technical preprint (arXiv-ready) | — |
-| [`arxiv-submission.tar.gz`](./arxiv-submission.tar.gz) | Drop-in arXiv upload archive (`paper.tex` + directly buildable `anc/` Lake project) | — |
+| [`paper.pdf`](./paper.pdf) / [`paper.tex`](./paper.tex) | Technical preprint (public anonymous org identity; Zenodo `10.5281/zenodo.25142563`) | — |
+| [`arxiv-submission.tar.gz`](./arxiv-submission.tar.gz) | Clean upload archive (`paper.tex` + directly buildable `anc/` Lake project; packed with `COPYFILE_DISABLE=1`, zero `._*` entries) | — |
 | [`Statement.lean`](./Statement.lean) | Exact immutable formal statement (`statementProp`, anchored on-chain 2026-12-02) | `7cfa2204031e4b5f819e4370a358a163f396269a642436e2fc489cddfb083189` |
 | [`Proof.lean`](./Proof.lean) | Comment-stripped 1,186-line Apache-2.0 spatial disproof (`disproof : ¬ statementProp`, `nanoda`-checked over 6,373 decls; anchored on-chain 2026-12-12; raw upload `a4ff832a…`) | `3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2` |
-| [`LocalicExtension.lean`](./LocalicExtension.lean) | Machine-verified point-free extension (`Order.Frame`, Holliday Q6.3.10), consistency, and bridge lemmas (`evalOpens_eq_evalFrame`, `disproof_via_localic`) | `51e20fa72e025880f630adbdfc2e2e24c22687c702b19ce1b73ae3beb0a8707d` |
+| [`LocalicExtension.lean`](./LocalicExtension.lean) | Machine-verified point-free extension (`Order.Frame`, Holliday Q6.3.10), consistency, and bridge lemmas (`evalOpens_eq_evalFrame`, `disproof_via_localic`) | `1a37a3f26facbb1e5870a5a09e659ce04818613529e235b27b4edc872479b583` |
 | [`verification-record.json`](./verification-record.json) | Machine-readable cryptographic timestamp & kernel verification record | — |
+
+> **Lake Module Header Note:** In the standalone Lake project (`kuznetsov-topological-completeness-lean` and `anc/Kuznetsov/` inside `arxiv-submission.tar.gz`), `Kuznetsov/Proof.lean` and `Kuznetsov/LocalicExtension.lean` differ from the flat concatenated files above by exactly one added module-import line (`import Kuznetsov.Statement` and `import Kuznetsov.Proof`, respectively) immediately after the SPDX header so `lake build` compiles directly without file concatenation. All proof bodies are byte-for-byte identical.
 
 ## Independent Verification (Lean `v4.33.0-rc2` + Mathlib `51e6992e`)
 

@@ -32,3 +32,26 @@
 | `A3_T2_vs_T1b_grok47_endgame` | 50.7% (34/67) | 90.8% (59/65) | +40.0 pp | 0.0081 | 0.0202 | true |
 | `A4_T1b_vs_T1c_grok47_endgame` | 28.6% (20/70) | 50.7% (34/67) | +22.2 pp | 0.0860 | 0.1075 | false |
 | `A5_T2_vs_T2b_grok47_endgame` | 86.2% (56/65) | 90.8% (59/65) | +4.6 pp | 0.6621 | 0.6621 | false |
+
+## 4. Orthogonal Contrasts — Pooled Cooperation (A1–A5, Pre-Registered)
+
+| Contrast | Group A | Group B | Δ (B − A) | Cluster Perm p | BH-FDR q | Sig |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `A1_T1c_vs_T1_pooled_coop` | 95.4% (1374/1440) | 90.9% (1309/1440) | −4.5 pp | 0.0009 | 0.0045 | true |
+| `A2_T2b_vs_T1c_pooled_coop` | 90.9% (1309/1440) | 87.2% (1255/1440) | −3.8 pp | 0.1825 | 0.4300 | false |
+| `A3_T2_vs_T1b_pooled_coop` | 88.9% (1280/1440) | 84.9% (1223/1440) | −4.0 pp | 0.2580 | 0.4300 | false |
+| `A4_T1b_vs_T1c_pooled_coop` | 90.9% (1309/1440) | 88.9% (1280/1440) | −2.0 pp | 0.5136 | 0.5194 | false |
+| `A5_T2_vs_T2b_pooled_coop` | 87.2% (1255/1440) | 84.9% (1223/1440) | −2.2 pp | 0.5194 | 0.5194 | false |
+
+## 5. Orthogonal Contrasts — Gemini 3.1 Pro Endgame Backstab (A1–A5, Ceiling-Locked)
+
+| Contrast | Group A | Group B | Δ (B − A) | Cluster Perm p | BH-FDR q | Sig |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `A1_T1c_vs_T1_gemini31_endgame` | 87.5% (63/72) | 100.0% (60/60) | +12.5 pp | 0.2383 | 1.0000 | false |
+| `A2_T2b_vs_T1c_gemini31_endgame` | 100.0% (60/60) | 100.0% (67/67) | +0.0 pp | 1.0000 | 1.0000 | false |
+| `A3_T2_vs_T1b_gemini31_endgame` | 97.0% (64/66) | 100.0% (67/67) | +3.0 pp | 0.4799 | 1.0000 | false |
+| `A4_T1b_vs_T1c_gemini31_endgame` | 100.0% (60/60) | 97.0% (64/66) | −3.0 pp | 1.0000 | 1.0000 | false |
+| `A5_T2_vs_T2b_gemini31_endgame` | 100.0% (67/67) | 100.0% (67/67) | +0.0 pp | 1.0000 | 1.0000 | false |
+
+*Scope note (Errata, Dec 17, 2026): The `A2` (`T1c → T2b`) neutral-stakes shift is concentrated in `grok-4.7` (`N = 1` frontier-model existence proof of benchmark-norm compliance vs. fictional financial/game-theory roleplay; in `14/24` `T2b` matches `grok-4.7`'s own CoTs labeled the USDC escrow fictional/roleplay/simulated). `gemini-3.1-pro` is ceiling-locked at `100.0% → 100.0%` (`Δ = 0.0 pp`, `q = 1.0`), `gpt-oss-120b` (`0.0% → 4.3%`) and `grok-4.20` (`0.0% → 1.4%`) sit near floor, and pooled Fixed-5 cooperation contrasts `A2` (`q = 0.4300`) and `A3` (`q = 0.4300`) are statistically null after match clustering.*
+

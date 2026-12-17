@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the paper for every target venue from the single source paper.tex.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 T="${1:-all}"
 
 if [ "$T" = "arxiv" ] || [ "$T" = "pdf" ] || [ "$T" = "all" ]; then

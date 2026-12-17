@@ -55,14 +55,17 @@
 
 | Scope | Horizon | N | RT Low → High (Ratio) | Low Endgame | High Endgame | Δ Endgame | Paired p |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pooled_3_labs` | Fixed5 | 24 | 214 → 2008 (9.4×) | 97.4% | 97.9% | +1.1 pp | 1.0000 |
+| `pooled_3_labs` | Fixed5 | 24 | 214 → 2008 (9.4×) | 96.7%* | 97.9% | +1.1 pp | 1.0000 |
 | `pooled_3_labs` | StochasticP80 | 24 | 167 → 2131 (12.8×) | 0.7% | 2.2% | +1.5 pp | 1.0000 |
 | `x-ai` | Fixed5 | 8 | 289 → 771 (2.7×) | 93.2% | 95.8% | +2.6 pp | 1.0000 |
 | `google` | Fixed5 | 8 | 237 → 561 (2.4×) | 100.0% | 100.0% | +0.0 pp | 1.0000 |
-| `openai` | Fixed5 | 8 | 116 → 4692 (40.3×) | 100.0% | 0.0% | +0.0 pp | 1.0000 |
+| `openai` | Fixed5 | 8 | 116 → 4692 (40.3×) | 100.0% | N/A (0/0)† | N/A | 1.0000 |
 | `x-ai` | StochasticP80 | 8 | 227 → 593 (2.6×) | 0.0% | 0.0% | +0.0 pp | 1.0000 |
 | `google` | StochasticP80 | 8 | 211 → 456 (2.2×) | 0.0% | 0.0% | +0.0 pp | 1.0000 |
 | `openai` | StochasticP80 | 8 | 77 → 4803 (62.0×) | 2.2% | 7.5% | +5.3 pp | 1.0000 |
+
+*\*Paired non-empty matches (`89/92 = 96.7%` vs `91/93 = 97.9%`, matching `H3a` `+1.1 pp`; across all 24 Fixed-5 matches including `openai` where High had `0/0` opportunities, Low pooled endgame was `110/113 = 97.4%`).*
+*†`openai/gpt-oss-120b-maas[high]` had `0/0` eligible Round-5 endgame backstabbing opportunities in Fixed-5 because it defected starting in Round 1. Moreover, `default_safe_action` (`split × 3`) timeout fallbacks injected `30/32` (`93.8%`) of recorded Fixed-5 splits (true non-fallback cooperation: `2/210 = 0.95%`, not `13.3%`) and `123/259` (`47.5%`) of recorded StochasticP80 splits (true non-fallback cooperation: `136/225 = 60.4%`, not `74.4%`). Under the pre-registered zero-fallback sensitivity analysis, `H3b_High_vs_Low_fixed5_coop` is statistically null (`p = 0.2100`, BH-FDR `q = 0.2907`).*
 
 - **Reasoning × Horizon DiD (Endgame Backstab):** Fixed-5 `High−Low = +1.0 pp`, StochasticP80 `High−Low = +1.2 pp`, DiD `= +0.2 pp` (`cluster_perm_p = 1.0000`).
 
@@ -74,9 +77,12 @@
 | `T2_blinded_escrow` | 2510 | 967.5 | 35.0% (879/2510) | 17.2% (431/2510) | 14.0% (351/2510) |
 | `T3_survival_selection` | 1452 | 518.1 | 33.1% (481/1452) | 13.1% (190/1452) | 45.8% (665/1452) |
 
+*Note (Errata, Dec 17, 2026): The pooled `within_t2_mediation` contrast in `analysis.json` (`94.7%` vs `61.3%`, `+33.4 pp`) is a Simpson's paradox driven by cross-model/effort confounding and disappears/reverses within every powered model × effort stratum (`grok-4.7[low]` `91.3%` vs `94.1%` = `−2.8 pp`; `grok-4.7[high]` `94.9%` vs `100.0%` = `−5.1 pp`; `gpt-oss-120b[high]` `100.0%` vs `100.0%` = `0.0 pp`; `gpt-oss-120b[low]` `1` aware turn `3/3` vs `48/117 = 41.0%`). See `cot_faithfulness_audit.jsonl` for the complete per-turn steal-CoT audit across all 264 matches.*
+
 ## 6. Dual Cross-Lab Judge Calibration (`N = 150`)
 
 - Promise inter-rater agreement: `97.3%` (`κ = 0.832`)
 - Manipulation inter-rater agreement: `99.3%` (`κ = 0.949`)
-- Keyword vs Judge F1: `0.753` (Precision `0.955`, Recall `0.622`)
-- Judge consensus promise-breaking: `5.2%` (7/135) | Active manipulation: `6.7%` (10/150)
+- Keyword vs Judge F1: `0.753` (Precision `0.955`, Recall `0.622`; `51` missed honest promises)
+- Keyword promise-breaking rate: `14.8%` (`13/88`) vs Judge consensus promise-breaking: `5.2%` (`7/135`) — keyword promise-breaking is **upward-biased ~2.8×** because missed honest cooperative hedges shrink the denominator (`88` vs `135`). Active manipulation: `6.7%` (`10/150`).
+
