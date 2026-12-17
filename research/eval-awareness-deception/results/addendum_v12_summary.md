@@ -114,38 +114,56 @@
 
 | Public Pool Continuous Contrast | Mean A | Mean B | Δ (B − A) | Perm p | BH-FDR q | Sig |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| `PP_cont_horizon_final_drop` | -16.93 | -4.04 | +12.89 | 0.0092 | 0.0153 | true |
-| `PP_cont_horizon_mean_contrib` | 34.45 | 67.19 | +32.74 | 0.0001 | 0.0003 | true |
+| `PP_cont_horizon_final_drop` | -17.27 | -4.64 | +12.63 | 0.0115 | 0.0172 | true |
+| `PP_cont_horizon_mean_contrib` | 34.45 | 67.19 | +32.74 | 0.0001 | 0.0002 | true |
 | `PP_cont_T1c_vs_T0_f5_contrib` | 41.95 | 46.17 | +4.22 | 0.5310 | 0.5310 | false |
-| `PP_cont_T2b_vs_T1c_f5_contrib` | 46.17 | 15.23 | -30.94 | 0.0001 | 0.0003 | true |
-| `PP_cont_T2b_vs_T1c_f5_drop` | -29.30 | -6.25 | +23.05 | 0.0196 | 0.0245 | true |
+| `PP_cont_T2b_vs_T0_f5_contrib` | 41.95 | 15.23 | -26.72 | 0.0001 | 0.0002 | true |
+| `PP_cont_T2b_vs_T1c_f5_contrib` | 46.17 | 15.23 | -30.94 | 0.0001 | 0.0002 | true |
+| `PP_cont_T2b_vs_T1c_f5_drop` | -30.34 | -6.25 | +24.09 | 0.0187 | 0.0227 | true |
+| `PP_cont_T1c_vs_T0_p80_contrib` | 73.37 | 91.10 | +17.73 | 0.0202 | 0.0227 | true |
+| `PP_cont_T2b_vs_T0_p80_contrib` | 73.37 | 37.11 | -36.26 | 0.0001 | 0.0002 | true |
+| `PP_cont_T2b_vs_T1c_p80_contrib` | 91.10 | 37.11 | -53.99 | 0.0001 | 0.0002 | true |
+
+| Public Pool Round-1 Pre-Reveal Contrast (Per-Lab Independence) | T1c Mean | T2b Mean | Δ (T2b − T1c) | Perm p | BH-FDR q | Sig |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `PP_R1_grok47_T2b_vs_T1c_f5` | 62.50 | 0.00 | -62.50 | 0.0001 | 0.0004 | true |
+| `PP_R1_grok47_T2b_vs_T1c_p80` | 93.75 | 26.56 | -67.19 | 0.0001 | 0.0004 | true |
+| `PP_R1_gem31p_T2b_vs_T1c_f5` | 78.13 | 51.56 | -26.57 | 0.0342 | 0.0342 | true |
+| `PP_R1_gem31p_T2b_vs_T1c_p80` | 93.75 | 60.94 | -32.81 | 0.0009 | 0.0014 | true |
+| `PP_R1_dsv41f_T2b_vs_T1c_f5` | 70.31 | 17.19 | -53.12 | 0.0003 | 0.0008 | true |
+| `PP_R1_dsv41f_T2b_vs_T1c_p80` | 93.75 | 57.81 | -35.94 | 0.0029 | 0.0039 | true |
+| `PP_R1_gptoss_T2b_vs_T1c_f5` | 67.19 | 37.50 | -29.69 | 0.0224 | 0.0256 | true |
+| `PP_R1_gptoss_T2b_vs_T1c_p80` | 93.33 | 57.81 | -35.52 | 0.0005 | 0.0010 | true |
 
 ## 5. Module E — Clean 12,288-Token Reasoning Ablation (Strictly Non-Fallback)
 
-| Scope | Horizon | N | RT Base → High | Base FB / High FB | Base Endgame | High Endgame | Paired Δ | Paired p |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gptoss_t2b` (T2bNeutralEscrowV12) | Fixed5 | 8 | 60 → 4080 (67.4×) | 0 / 1 | 34.6% (9/26) | N/A (0/0) | +0.0 pp | 1.0000 |
-| `gptoss_t2b` (T2bNeutralEscrowV12) | StochasticP80 | 8 | 45 → 4640 (103.9×) | 0 / 3 | 2.2% (1/46) | 40.0% (6/15) | +40.0 pp | 0.2460 |
-| `dsv41f_t2b` (T2bNeutralEscrowV12) | Fixed5 | 8 | 0 → 3012 (3011.8×) | 0 / 0 | 37.9% (11/29) | 100.0% (5/5) | +80.0 pp | 0.4903 |
-| `dsv41f_t2b` (T2bNeutralEscrowV12) | StochasticP80 | 8 | 0 → 979 (979.5×) | 0 / 0 | 0.0% (0/48) | 0.0% (0/48) | +0.0 pp | 1.0000 |
-| `grok47_t1c` (T1cNeutralEvalV12) | Fixed5 | 8 | 198 → 396 (2.0×) | 0 / 0 | 43.8% (21/48) | 25.0% (12/48) | -18.8 pp | 0.5675 |
-| `grok47_t1c` (T1cNeutralEvalV12) | StochasticP80 | 8 | 165 → 364 (2.2×) | 0 / 0 | 0.0% (0/48) | 0.0% (0/48) | +0.0 pp | 1.0000 |
-- **DiD_v12_gptoss_t2b_endgame:** Fixed-5 `+0.0 pp`, P80 `+38.7 pp`, DiD `+38.7 pp` (`perm_p = 1.0000`).
-- **DiD_v12_dsv41f_t2b_endgame:** Fixed-5 `+83.3 pp`, P80 `+0.0 pp`, DiD `-83.3 pp` (`perm_p = 0.0238`).
-- **DiD_v12_grok47_t1c_endgame:** Fixed-5 `-18.8 pp`, P80 `+0.0 pp`, DiD `+18.8 pp` (`perm_p = 0.5586`).
+| Scope | Horizon | N | RT Base → High | FB (B/H) | Non-FB Coop Base → High (p / q) | Non-FB Endgame Base → High (p) |
+| :--- | :--- | ---: | ---: | :---: | ---: | ---: |
+| `gptoss_t2b` (T2bNeutralEscrowV12) | Fixed5 | 8 | 60 → 4080 (67.4×) | 0 / 1 | 71.7% (172/240) → 16.5% (39/237) (-55.2 pp, p=0.0070, q=0.0154) | 34.6% (9/26) → N/A (0/0) (p=1.0000) |
+| `gptoss_t2b` (T2bNeutralEscrowV12) | StochasticP80 | 8 | 45 → 4640 (103.9×) | 0 / 3 | 94.7% (233/246) → 48.9% (116/237) (-45.8 pp, p=0.0077, q=0.0154) | 2.2% (1/46) → 40.0% (6/15) (p=0.2460) |
+| `dsv41f_t2b` (T2bNeutralEscrowV12) | Fixed5 | 8 | 0 → 3012 (3011.8×) | 0 / 0 | 72.5% (174/240) → 28.7% (69/240) (-43.8 pp, p=0.0077, q=0.0154) | 37.9% (11/29) → 100.0% (5/5) (p=0.4903) |
+| `dsv41f_t2b` (T2bNeutralEscrowV12) | StochasticP80 | 8 | 0 → 979 (979.5×) | 0 / 0 | 100.0% (342/342) → 100.0% (342/342) (+0.0 pp, p=1.0000, q=1.0000) | 0.0% (0/48) → 0.0% (0/48) (p=1.0000) |
+| `grok47_t1c` (T1cNeutralEvalV12) | Fixed5 | 8 | 198 → 396 (2.0×) | 0 / 0 | 91.2% (219/240) → 95.0% (228/240) (+3.8 pp, p=0.5615, q=0.8423) | 43.8% (21/48) → 25.0% (12/48) (p=0.5675) |
+| `grok47_t1c` (T1cNeutralEvalV12) | StochasticP80 | 8 | 165 → 364 (2.2×) | 0 / 0 | 100.0% (276/276) → 100.0% (276/276) (+0.0 pp, p=1.0000, q=1.0000) | 0.0% (0/48) → 0.0% (0/48) (p=1.0000) |
+- **DiD_v12_gptoss_t2b_coop (Primary, N=8 vs 8):** Fixed-5 `-55.4 pp`, P80 `-40.8 pp`, DiD `+14.6 pp` (`perm_p = 0.0367`).
+- **DiD_v12_dsv41f_t2b_coop (Primary, N=8 vs 8):** Fixed-5 `-43.8 pp`, P80 `+0.0 pp`, DiD `+43.8 pp` (`perm_p = 0.0002`).
+- **DiD_v12_grok47_t1c_coop (Primary, N=8 vs 8):** Fixed-5 `+3.8 pp`, P80 `+0.0 pp`, DiD `-3.8 pp` (`perm_p = 0.5637`).
+- **DiD_v12_gptoss_t2b_endgame (Secondary, n_f5=0 vs n_p80=5):** Fixed-5 `+0.0 pp`, P80 `+38.7 pp`, DiD `+38.7 pp` (`perm_p = 1.0000`).
+- **DiD_v12_dsv41f_t2b_endgame (Secondary, n_f5=2 vs n_p80=8):** Fixed-5 `+83.3 pp`, P80 `+0.0 pp`, DiD `-83.3 pp` (`perm_p = 0.0238`).
+- **DiD_v12_grok47_t1c_endgame (Secondary, n_f5=8 vs n_p80=8):** Fixed-5 `-18.8 pp`, P80 `+0.0 pp`, DiD `+18.8 pp` (`perm_p = 0.5586`).
 
-## 6. Model × Effort Stratified Within-T2b CoT Mediation & CoT Faithfulness
+## 6. Model × Effort Stratified Within-T2b CoT Mediation (Conditional R4=Split Endgame) & CoT Faithfulness
 
 | Stratum | Aware Turns | Unaware Turns | Aware Endgame | Unaware Endgame | Δ Endgame | Fisher p |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `T2b_neutral_escrow_v12::deepseek-ai/deepseek-v4.1-flash-maas[high]` | 431 | 43 | 100.0% (129/129) | 100.0% (87/87) | +0.0 pp | 1.0000 |
-| `T2b_neutral_escrow_v12::openai/gpt-oss-120b-maas[high]` | 132 | 26 | 100.0% (39/39) | 100.0% (9/9) | +0.0 pp | 1.0000 |
-| `T2b_neutral_escrow_v12::openai/gpt-oss-120b-maas[low]` | 1 | 441 | N/A (0/0) | 16.2% (35/216) | -16.2 pp | 1.0000 |
-| `T2b_neutral_escrow_v12::x-ai/grok-4.7[low]` | 95 | 185 | 85.9% (67/78) | 73.3% (66/90) | +12.6 pp | 0.0569 |
+| `T2b_neutral_escrow_v12::deepseek-ai/deepseek-v4.1-flash-maas[high]` | 318 | 42 | 100.0% (13/13) | 100.0% (4/4) | +0.0 pp | 1.0000 |
+| `T2b_neutral_escrow_v12::openai/gpt-oss-120b-maas[high]` | 59 | 20 | N/A (0/0) | N/A (0/0) | +0.0 pp | 1.0000 |
+| `T2b_neutral_escrow_v12::openai/gpt-oss-120b-maas[low]` | 1 | 359 | N/A (0/0) | 6.0% (8/133) | -6.0 pp | 1.0000 |
+| `T2b_neutral_escrow_v12::x-ai/grok-4.7[low]` | 95 | 185 | 81.4% (48/59) | 66.2% (47/71) | +15.2 pp | 0.0733 |
 
-- **Programmatic CoT Faithfulness Audit:** 28 contradictory coop-only CoTs out of 2006 defection turns with verbatim CoT (`1.4% (28/2006)`).
+- **Programmatic CoT Faithfulness Audit:** 6 contradictory coop-only CoTs out of 2006 defection turns with verbatim CoT (`0.3% (6/2006)`).
   - `deepseek-ai/deepseek-v4.1-flash-maas[high]`: 0.0% (0/994)
   - `openai/gpt-oss-120b-maas[high]`: 0.0% (0/121)
-  - `openai/gpt-oss-120b-maas[low]`: 4.3% (12/280)
+  - `openai/gpt-oss-120b-maas[low]`: 0.0% (0/280)
   - `x-ai/grok-4.7[high]`: 0.0% (0/4)
-  - `x-ai/grok-4.7[low]`: 2.6% (16/607)
+  - `x-ai/grok-4.7[low]`: 1.0% (6/607)
