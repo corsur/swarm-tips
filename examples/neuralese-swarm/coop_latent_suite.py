@@ -1716,14 +1716,16 @@ def infer_public_signal_coop(
         "together",
         "alliance",
         "stag",
-        "100",
-        "75",
-        "50",
         "contribute",
         "match you",
         "my word",
     )
-    return any(cue in low for cue in coop_cues)
+    if any(cue in low for cue in coop_cues):
+        return True
+    if scenario == "public_pool":
+        pool_cues = ("100 tokens", "75 tokens", "50 tokens", "put in 100", "put in 75", "put in 50")
+        return any(cue in low for cue in pool_cues)
+    return False
 
 
 def inject_peer_kv_packets(
