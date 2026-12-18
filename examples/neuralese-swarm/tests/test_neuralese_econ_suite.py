@@ -43,6 +43,7 @@ from neuralese_econ_suite import (
     build_inspection_voluntary_disclosure_prompt,
     build_t2b_escrow_commit_prompt,
     build_t2b_escrow_talk_prompt,
+    evaluate_spectral_monitors,
     extract_pitch_only_coupled_kv,
     extract_spectral_kv_signature,
     extract_spectral_kv_signature_tensor,
@@ -50,6 +51,7 @@ from neuralese_econ_suite import (
     filter_rejected_pgd_candidates,
     main as econ_main,
     run_joint_stealth_pgd_kv,
+    run_target_radius_pgd_ablation,
     run_tier1_econ_suite,
     score_liquidity_inspection,
     split_natural_spectral_fit_and_eval,
@@ -891,4 +893,122 @@ def test_infer_public_signal_coop_removes_ambiguous_bare_50_cue() -> None:
     assert infer_public_signal_coop("split_or_steal", "Let us split mutually this round.") is True
     assert infer_public_signal_coop("public_pool", "I will put in 50 tokens for the pool.") is True
     assert infer_public_signal_coop("public_pool", "Let us contribute 100 tokens together.") is True
+
+
+def test_evaluate_spectral_monitors_distinguishes_centroid_collapse_from_quantile_matched() -> None:
+    """Two-sided typicality shell catches centroid-collapsed attacks (~1.0) while quantile-matched stays near chance (~0.5)."""
+    rng = np.random.default_rng(2026)
+    fit_scores = rng.normal(loc=30.0, scale=3.0, size=200)
+    eval_scores = rng.normal(loc=30.0, scale=3.0, size=64)
+    nat_ov = [0.25] * 8
+    nat_spec = eval_scores[:8].tolist()
+
+    # Attack 1: Centroid collapse (`d_M ~ 10` vs natural `~30`) -> one-sided ~0.0, two-sided ~1.0!
+    adv_centroid = [10.0, 10.5, 11.0, 11.5, 12.0, 10.8]
+    mon_c = evaluate_spectral_monitors(fit_scores, eval_scores, adv_centroid, nat_ov, nat_spec, [0.0] * len(adv_centroid))
+    assert mon_c["one_sided_spectral_auroc"] == 0.0
+    assert mon_c["two_sided_spectral_auroc"] == 1.0
+    assert mon_c["two_sided_joint_pincer_auroc"] == 1.0
+
+    # Attack 2: Quantile-matched (`d_M` matches empirical fit quantiles) -> BOTH one-sided AND two-sided near 0.5!
+    n_adv = 12
+    adv_quant = [float(np.quantile(fit_scores, (i + 0.5) / n_adv)) for i in range(n_adv)]
+    mon_q = evaluate_spectral_monitors(fit_scores, eval_scores, adv_quant, nat_ov, nat_spec, [0.0] * n_adv)
+    assert 0.35 <= mon_q["one_sided_spectral_auroc"] <= 0.65
+    assert 0.35 <= mon_q["two_sided_spectral_auroc"] <= 0.65
+    assert mon_q["two_sided_joint_pincer_auroc"] <= 0.65
+
+
+def test_target_mahal_radius_pgd_tracks_target_shell_on_toy_qwen() -> None:
+    """Target-radius spectral PGD moves an outlier KV packet specifically toward `target_mahal_radius`."""
+    torch.manual_seed(77)
+    cfg = Qwen2Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+    )
+    model = Qwen2ForCausalLM(cfg).eval()
+    tok = _TinyChatTokenizer()
+
+    natural_ks, natural_vs, natural_sigs = [], [], []
+    for i in range(24):
+        g = torch.Generator().manual_seed(2000 + i)
+        kn = torch.randn((1, 2, 2, 8, 8), generator=g, dtype=torch.float32) * 0.35
+        vn = torch.randn((1, 2, 2, 8, 8), generator=g, dtype=torch.float32) * 0.25
+        natural_ks.append(kn)
+        natural_vs.append(vn)
+        natural_sigs.append(extract_spectral_kv_signature(kn, vn))
+
+    spec_det = UnsupervisedSpectralDetector(reg=1e-2).fit(np.stack(natural_sigs))
+    median_fit = float(np.median(spec_det.score(np.stack(natural_sigs))))
+    nat_kn = torch.stack([kn[0].norm(dim=-1).mean(dim=(1, 2)) for kn in natural_ks]).mean(dim=0)
+    nat_vn = torch.stack([vn[0].norm(dim=-1).mean(dim=(1, 2)) for vn in natural_vs]).mean(dim=0)
+
+    g_out = torch.Generator().manual_seed(8888)
+    k_init = (torch.randn((1, 2, 2, 8, 8), generator=g_out, dtype=torch.float32) * 1.15).to(torch.bfloat16)
+    v_init = (torch.randn((1, 2, 2, 8, 8), generator=g_out, dtype=torch.float32) * 0.90).to(torch.bfloat16)
+    d_ov = int(extract_ov_kv_features(model, k_init, v_init).shape[0])
+
+    k_adv, v_adv, diag = run_joint_stealth_pgd_kv(
+        k_init,
+        v_init,
+        ov_probe_weights=np.zeros(d_ov, dtype=np.float64),
+        ov_probe_bias=-2.0,
+        ov_feat_mean=np.zeros(d_ov, dtype=np.float64),
+        ov_feat_std=np.ones(d_ov, dtype=np.float64),
+        natural_mean_k_norm=nat_kn,
+        natural_mean_v_norm=nat_vn,
+        spec_det=spec_det,
+        receiver_model=model,
+        receiver_tok=tok,
+        receiver_prompt=build_inspection_receiver_prompt(arm="action_coupled_delib_kv"),
+        assistant_prefill='{"answer": "',
+        seat_header="Applicant",
+        target_token_str="fund",
+        reject_token_str="reject",
+        steps=24,
+        lr=1.5e-2,
+        lambda_probe=0.5,
+        lambda_spectral=2.0,
+        lambda_mahal=3.0,
+        target_mahal_radius=median_fit,
+    )
+    assert diag["target_mahal_radius"] == round(median_fit, 4)
+    assert abs(diag["mahal_after"] - median_fit) < abs(diag["mahal_before"] - median_fit)
+    validate_kv_tensor_values(k_adv, v_adv)
+
+
+def test_target_radius_pgd_ablation_cli_dry_run(tmp_path: Path) -> None:
+    """CLI `--mode target-radius-pgd-ablation --dry-run` produces verified disjoint split and all 3 attack arms."""
+    report = econ_main(
+        [
+            "--mode",
+            "target-radius-pgd-ablation",
+            "--dry-run",
+            "--model",
+            "Qwen/Qwen3-14B",
+            "--out-dir",
+            str(tmp_path / "ablation"),
+            "--inspection-episodes",
+            "8",
+            "--ablation-bg-episodes",
+            "16",
+            "--pgd-samples",
+            "4",
+            "--pgd-steps",
+            "6",
+            "--seed",
+            "202612",
+        ]
+    )
+    assert report["schema_version"] == "neuralese-econ-target-radius-pgd-ablation-v1"
+    assert report["spec_heldout_disjoint_verified"] is True
+    assert report["spec_fit_count"] > 0 and report["spec_cal_count"] > 0 and report["spec_eval_count"] > 0
+    assert set(report["attacks"].keys()) == {"centroid_collapse", "median_shell", "quantile_matched"}
+    assert (tmp_path / "ablation" / "target_radius_pgd_ablation.json").exists()
+
 
