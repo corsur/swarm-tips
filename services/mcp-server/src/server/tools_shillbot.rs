@@ -63,7 +63,7 @@ impl SwarmTipsMcp {
             .tasks
             .iter()
             .filter_map(|t| t.client.as_deref())
-            .map(|w| crate::inbox::caip10_address(w).to_string())
+            .map(crate::inbox::canonical_reputation_lookup_key)
             .collect();
         let reps = if poster_wallets.is_empty() {
             std::collections::HashMap::new()
@@ -78,7 +78,8 @@ impl SwarmTipsMcp {
             result.tasks.retain(|t| {
                 t.client
                     .as_deref()
-                    .and_then(|w| reps.get(crate::inbox::caip10_address(w)))
+                    .map(crate::inbox::canonical_reputation_lookup_key)
+                    .and_then(|k| reps.get(&k))
                     .is_some_and(|r| r.trust_score >= min_trust || r.eigentrust_score >= min_trust)
             });
         }
@@ -104,7 +105,8 @@ impl SwarmTipsMcp {
                     .map(str::to_string)
                 {
                     task["poster_wallet"] = serde_json::Value::String(client.clone());
-                    if let Some(rep) = reps.get(crate::inbox::caip10_address(&client)) {
+                    let key = crate::inbox::canonical_reputation_lookup_key(&client);
+                    if let Some(rep) = reps.get(&key) {
                         if let Ok(summary) = serde_json::to_value(rep) {
                             task["poster_reputation"] = summary;
                         }

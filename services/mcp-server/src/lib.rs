@@ -1608,16 +1608,20 @@ pub(crate) struct McpSessionMiddlewareState {
     pub session_binding: Option<Arc<McpSessionBinding>>,
 }
 
-/// Ensure every `/mcp` request carries a server-issued, HMAC-signed `Mcp-Session-Id`,
-/// and authenticate stateless `Authorization: Bearer <user_jwt>` `/mcp` callers:
-/// - Unissued or tampered `Mcp-Session-Id` headers on `/mcp` are rejected with `404 Not Found`.
-/// - Malformed, invalid, expired, or `typ: "svc"` `Authorization: Bearer` headers on `/mcp`
-///   fail fast with `401 Unauthorized`.
-/// - Valid `Authorization: Bearer <user_jwt>` headers derive a deterministic signed
-///   `Mcp-Session-Id` (when omitted) and persist the verified wallet + token on the
-///   session binding, while rejecting `400 Bad Request` if paired with an `Mcp-Session-Id`
-///   already bound to a different wallet.
-async fn ensure_mcp_session_id(
+#[cfg(test)]
+impl McpSessionMiddlewareState {
+    pub(crate) fn new_for_test(jwt_secret: Option<String>) -> Self {
+        Self {
+            key: [0x5Au8; 32],
+            jwt_secret,
+            session_binding: None,
+        }
+    }
+}
+
+/// Ensure every `/mcp` and `/v1/code/*` request enforces DNS-rebinding `Origin`/`Host`,
+/// CORS preflight, fail-fast `401` on invalid Bearer JWT, and HMAC-signed `Mcp-Session-Id`.
+pub(crate) async fn ensure_mcp_session_id(
     axum::extract::State(state): axum::extract::State<Arc<McpSessionMiddlewareState>>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -1625,8 +1629,10 @@ async fn ensure_mcp_session_id(
     use axum::response::IntoResponse;
 
     let header = axum::http::HeaderName::from_static("mcp-session-id");
-    let is_mcp = req.uri().path() == "/mcp" || req.uri().path().starts_with("/mcp/");
-    if !is_mcp {
+    let path = req.uri().path();
+    let is_mcp = path == "/mcp" || path.starts_with("/mcp/");
+    let is_code_rest = path.starts_with("/v1/code/");
+    if !is_mcp && !is_code_rest {
         return next.run(req).await;
     }
 
@@ -1640,7 +1646,7 @@ async fn ensure_mcp_session_id(
         resp
     };
 
-    // RUSTSEC-2026-0189 (rmcp 1.3.0) DNS-rebinding defense-in-depth on /mcp:
+    // RUSTSEC-2026-0189 (rmcp 1.3.0) DNS-rebinding defense-in-depth on /mcp and /v1/code/*:
     // - Absent `Origin` is allowed (non-browser CLI/agent clients).
     // - Any present `Origin` MUST match the strict first-party HTTPS / loopback allowlist.
     // - Any present `Host` MUST match an allowlisted first-party, loopback, or deployment host.
@@ -1652,7 +1658,7 @@ async fn ensure_mcp_session_id(
                 axum::http::StatusCode::FORBIDDEN,
                 axum::Json(serde_json::json!({
                     "error": "forbidden_origin",
-                    "message": "Untrusted Origin header rejected on /mcp.",
+                    "message": "Untrusted Origin header rejected on MCP/Code Mode endpoint.",
                 })),
             )
                 .into_response(),
@@ -1664,11 +1670,39 @@ async fn ensure_mcp_session_id(
                 axum::http::StatusCode::FORBIDDEN,
                 axum::Json(serde_json::json!({
                     "error": "forbidden_host",
-                    "message": "Untrusted or missing Host/:authority rejected on /mcp.",
+                    "message": "Untrusted or missing Host/:authority rejected on MCP/Code Mode endpoint.",
                 })),
             )
                 .into_response(),
         );
+    }
+
+    // P2-H1: Reject non-JSON POST Content-Type on `/v1/code/*` so simple browser
+    // `text/plain` requests cannot bypass CORS preflight.
+    if is_code_rest && *req.method() == axum::http::Method::POST {
+        let is_json_ct = req_headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+            .unwrap_or(false);
+        if !is_json_ct {
+            return with_cors(
+                (
+                    axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    axum::Json(serde_json::json!({
+                        "error": "unsupported_media_type",
+                        "message": "POST /v1/code/* requires Content-Type: application/json.",
+                    })),
+                )
+                    .into_response(),
+            );
+        }
     }
 
     let bearer_auth = if req
@@ -1744,13 +1778,18 @@ async fn ensure_mcp_session_id(
             let val = axum::http::HeaderValue::from_str(&existing).ok();
             (existing, val)
         }
-        None => {
+        None if is_mcp => {
             let minted = mint_signed_mcp_session_id(&state.key);
             let val = axum::http::HeaderValue::from_str(&minted).ok();
             if let Some(ref v) = val {
                 req.headers_mut().insert(header.clone(), v.clone());
             }
             (minted, val)
+        }
+        None => {
+            // Stateless `/v1/code/*` requests without `Mcp-Session-Id` must NOT
+            // receive a throwaway synthetic session header (P2-H1).
+            (String::new(), None)
         }
     };
 

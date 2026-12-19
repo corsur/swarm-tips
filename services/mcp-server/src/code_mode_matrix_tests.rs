@@ -276,7 +276,7 @@ fn tier_quota_table_is_strictly_monotone_and_aligned_with_limits_dto() {
             Some("wallet_verified"),
             Some(20),
         ),
-        (SenderTier::WalletVerified, Some("reputable"), None),
+        (SenderTier::WalletVerified, Some("reputable"), Some(120)),
         (SenderTier::Reputable, None, None),
     ];
 
@@ -581,6 +581,13 @@ async fn batch_read_blocks_every_non_read_only_declared_tool_across_all_4_tiers(
 
     for &(tier, wallet_opt) in wallets {
         for (idx, tool_name) in non_read_tools.iter().enumerate() {
+            let Some(owning_surface) = ALL_SURFACES
+                .into_iter()
+                .find(|s| crate::capabilities::listed_on(tool_name, *s, false))
+            else {
+                // Hidden/testnet-only tool is blocked even earlier with tool_not_on_surface.
+                continue;
+            };
             // Fresh harness per tool keeps rate-limiter buckets clean across 100+ cells.
             let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
             if let Some(w) = wallet_opt {
@@ -588,16 +595,22 @@ async fn batch_read_blocks_every_non_read_only_declared_tool_across_all_4_tiers(
             }
             let octet = idx.checked_rem(200).unwrap_or(0).saturating_add(10);
             let ip = format!("198.51.100.{octet}");
-            let parts = parts_for_caller(wallet_opt, &ip, "mcp.swarm.tips");
+            let parts = parts_for_caller(wallet_opt, &ip, owning_surface.host());
 
-            // Include a benign read tool BEFORE the mutator to prove atomic pre-validation.
+            // Include a benign read tool available on owning_surface BEFORE the mutator
+            // to prove atomic pre-validation.
+            let benign_tool = match owning_surface {
+                Surface::Swarm => "list_related_servers",
+                Surface::Shillbot => "shillbot_list_available_tasks",
+                Surface::Game => "xchain_supported_chains",
+            };
             let (status, err) = execute_batch_read(
-                &h.mcp_swarm,
+                h.mcp_for(owning_surface),
                 CodeBatchReadRequest {
                     calls: vec![
                         BatchReadCall {
                             id: Some("benign".into()),
-                            tool: "list_related_servers".into(),
+                            tool: benign_tool.into(),
                             args: None,
                         },
                         BatchReadCall {
@@ -614,7 +627,7 @@ async fn batch_read_blocks_every_non_read_only_declared_tool_across_all_4_tiers(
             assert_eq!(
                 status,
                 StatusCode::FORBIDDEN,
-                "expected 403 for tier={tier:?} tool={tool_name}"
+                "expected 403 for tier={tier:?} surface={owning_surface:?} tool={tool_name}"
             );
             assert_eq!(
                 err.error, "mutation_not_allowed",
@@ -883,13 +896,13 @@ async fn batch_read_enforces_rep_cap_across_all_4_rep_tools_dedups_case_and_caps
     let sv_wallet = "So11111111111111111111111111111111111111112";
     let parts = parts_for_caller(Some(sv_wallet), "198.51.100.31", "mcp.swarm.tips");
 
-    // 1. Concurrency proof: 6 concurrent `shillbot_list_available_tasks` calls in 1 batch
+    // 1. Concurrency proof: 6 distinct `shillbot_list_available_tasks` calls in 1 batch
     //    must NEVER exceed `MAX_CONCURRENT_SUBCALLS` (2) in flight simultaneously.
     let six_orch_calls: Vec<BatchReadCall> = (0..6)
         .map(|i| BatchReadCall {
             id: Some(format!("conc-{i}")),
             tool: "shillbot_list_available_tasks".into(),
-            args: Some(serde_json::json!({ "limit": 5 })),
+            args: Some(serde_json::json!({ "limit": 5 + i })),
         })
         .collect();
     let conc_res = execute_batch_read(
@@ -912,8 +925,9 @@ async fn batch_read_enforces_rep_cap_across_all_4_rep_tools_dedups_case_and_caps
         MAX_CONCURRENT_SUBCALLS
     );
 
-    // 2. Mixed across ALL 4 REPUTATION_RPC_SUBCALL_TOOLS -> 4 distinct fails with 429 cap=3.
-    assert_eq!(REPUTATION_RPC_SUBCALL_TOOLS.len(), 4);
+    // 2. Mixed across REPUTATION_RPC_SUBCALL_TOOLS (now 6 tools incl. leaderboard & earnings)
+    //    -> 4 distinct fails with 429 cap=3.
+    assert_eq!(REPUTATION_RPC_SUBCALL_TOOLS.len(), 6);
     let mixed_four = vec![
         BatchReadCall {
             id: Some("r1".into()),

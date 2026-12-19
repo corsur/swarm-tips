@@ -27,6 +27,9 @@ pub(super) fn session_id_from_parts(parts: Option<&http::request::Parts>) -> Opt
 /// (`hops[len - 2]` when LB hops are present), preventing `X-Forwarded-For`
 /// leftmost-hop spoofing.
 pub(super) fn client_ip_from_parts(parts: Option<&http::request::Parts>) -> Option<String> {
+    if let Some(caller) = api_transport::current_caller() {
+        return Some(caller.peer.ip().to_string());
+    }
     let parts = parts?;
     if let Some(caller) = parts.extensions.get::<api_transport::Caller>() {
         return Some(caller.peer.ip().to_string());
@@ -72,6 +75,9 @@ pub(super) fn native_wallet_address(bound: &str) -> &str {
 /// Validate signature encoding before proxying to `game-api` so callers who pass
 /// hex or base64 for Solana (instead of a base58-encoded 64-byte ed25519 signature)
 /// receive an immediate, actionable `-32602` error instead of a generic failure.
+///
+/// Hard length bounds run in `O(1)` BEFORE any scan or `bs58::decode` (`O(N^2)`)
+/// so oversized inputs can never starve a Tokio worker thread (`P2-C2`).
 pub(crate) fn validate_signature_encoding(native_wallet: &str, sig: &str) -> Result<(), McpError> {
     let trimmed = sig.trim();
     if native_wallet.starts_with("0x") || native_wallet.starts_with("0X") {
@@ -86,6 +92,14 @@ pub(crate) fn validate_signature_encoding(native_wallet: &str, sig: &str) -> Res
             ));
         }
         return Ok(());
+    }
+
+    // O(1) upper bound before any byte scan or quadratic bs58::decode.
+    // A valid 64-byte ed25519 signature is at most 88 base58 chars (128 hex / 88 base64).
+    if trimmed.len() > 256 {
+        return Err(invalid_input(
+            "Invalid Solana signature encoding: signature exceeds maximum length. Sign the UTF-8 ASCII bytes of the 64-char hex nonce with ed25519 and encode the 64-byte signature as base58 (64–88 chars).",
+        ));
     }
 
     let looks_hex = trimmed.starts_with("0x")
@@ -104,12 +118,21 @@ pub(crate) fn validate_signature_encoding(native_wallet: &str, sig: &str) -> Res
         ));
     }
 
-    match bs58::decode(trimmed).into_vec() {
-        Ok(bytes) if bytes.len() == 64 => Ok(()),
-        Ok(bytes) => Err(invalid_input(&format!(
-            "Invalid Solana signature length: base58 decoded to {} bytes, expected a 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce.",
-            bytes.len()
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return Err(invalid_input(
+            "Invalid Solana signature length: expected a base58-encoded 64-byte ed25519 signature (64–88 chars) over the UTF-8 ASCII bytes of the 64-char hex nonce.",
+        ));
+    }
+
+    let mut buf = [0u8; 64];
+    match bs58::decode(trimmed).onto(&mut buf) {
+        Ok(64) => Ok(()),
+        Ok(len) => Err(invalid_input(&format!(
+            "Invalid Solana signature length: base58 decoded to {len} bytes, expected a 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce."
         ))),
+        Err(bs58::decode::Error::BufferTooSmall) => Err(invalid_input(
+            "Invalid Solana signature length: base58 decoded to more than 64 bytes, expected a 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce.",
+        )),
         Err(_) => Err(invalid_input(
             "Invalid Solana signature encoding: not valid base58. Sign the UTF-8 ASCII bytes of the 64-char hex nonce with ed25519 and encode the 64-byte signature as base58 (not hex or base64).",
         )),
@@ -1112,6 +1135,15 @@ impl SwarmTipsMcp {
                 &prov,
             )
         })?;
+        if !crate::session_binding::is_valid_session_id(&session) {
+            return Err(self.inbox_reject(
+                "invalid_session",
+                None,
+                None,
+                "invalid Mcp-Session-Id format",
+                &prov,
+            ));
+        }
         match self.state.session_binding.resolve_verified(&session).await {
             Some(wallet) => crate::inbox::mailbox_address(wallet.as_str())
                 .map_err(|_| invalid_input("invalid bound mailbox")),

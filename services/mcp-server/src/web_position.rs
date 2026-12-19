@@ -219,6 +219,15 @@ fn compute_positions_for_extensions(
     ))
 }
 
+const EXTENSION_ERROR_COOLDOWN: Duration = Duration::from_secs(3);
+
+static EXTENSION_LAST_ERRORS: OnceLock<RwLock<HashMap<String, (Instant, String)>>> =
+    OnceLock::new();
+
+fn extension_last_errors() -> &'static RwLock<HashMap<String, (Instant, String)>> {
+    EXTENSION_LAST_ERRORS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 async fn read_cached_extensions_and_positions(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -248,8 +257,18 @@ async fn read_cached_extensions_and_positions(
 
     // Singleflight coalescing per `rpc_url` so concurrent cold-cache callers
     // share one `getProgramAccounts` RPC call and one EigenTrust solve.
+    // Under Code Mode non-blocking RPC reads (`P2-M3`), never block waiting on
+    // another caller's cold RPC fetch — fail fast with `Busy` instead.
     let singleflight = inflight_lock_for(rpc_url);
-    let _inflight_guard = singleflight.lock().await;
+    let _inflight_guard = if crate::solana_reads::is_nonblocking_rpc_reads() {
+        singleflight.try_lock().map_err(|_| {
+            crate::errors::McpServiceError::Busy(
+                "extension graph refresh already in flight; retry this sub-call".to_string(),
+            )
+        })?
+    } else {
+        singleflight.lock().await
+    };
 
     let now = Instant::now();
     {
@@ -265,8 +284,42 @@ async fn read_cached_extensions_and_positions(
             }
         }
     }
+    // P2-M3: Short failure cooldown prevents N serialized waiters from firing
+    // N consecutive 30s RPC timeouts back-to-back during an upstream outage.
+    {
+        let errs = extension_last_errors()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((failed_at, msg)) = errs.get(rpc_url) {
+            if now.saturating_duration_since(*failed_at) < EXTENSION_ERROR_COOLDOWN {
+                return Err(crate::errors::McpServiceError::Busy(format!(
+                    "extension RPC recently failed; backoff active: {msg}"
+                )));
+            }
+        }
+    }
 
-    let fresh = Arc::new(crate::solana_reads::read_all_extensions(client, rpc_url).await?);
+    let fresh = match crate::solana_reads::read_all_extensions(client, rpc_url).await {
+        Ok(list) => {
+            extension_last_errors()
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(rpc_url);
+            Arc::new(list)
+        }
+        Err(err) => {
+            if !matches!(err, crate::errors::McpServiceError::Busy(_)) {
+                let mut errs = extension_last_errors()
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if errs.len() >= 32 && !errs.contains_key(rpc_url) {
+                    errs.clear();
+                }
+                errs.insert(rpc_url.to_string(), (Instant::now(), err.to_string()));
+            }
+            return Err(err);
+        }
+    };
     let positions = compute_positions_for_extensions(&fresh, &delegates);
     {
         let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
@@ -305,7 +358,7 @@ pub async fn agent_web_position(
     rpc_url: &str,
     agent: &str,
 ) -> (Option<f64>, u64) {
-    match try_agent_web_position(client, rpc_url, agent).await {
+    match try_agent_web_position_typed(client, rpc_url, agent).await {
         Ok(position) => position,
         Err(error) => {
             tracing::warn!(%error,"optional credit-web signal unavailable");
@@ -314,11 +367,11 @@ pub async fn agent_web_position(
     }
 }
 
-pub async fn try_agent_web_position(
+pub async fn try_agent_web_position_typed(
     client: &reqwest::Client,
     rpc_url: &str,
     agent: &str,
-) -> anyhow::Result<(Option<f64>, u64)> {
+) -> Result<(Option<f64>, u64), crate::errors::McpServiceError> {
     let (extensions, positions) = read_cached_extensions_and_positions(client, rpc_url).await?;
     if extensions.is_empty() {
         return Ok((None, 0));
@@ -331,6 +384,16 @@ pub async fn try_agent_web_position(
         p.is_finite() && *p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
     });
     Ok((position, received))
+}
+
+pub async fn try_agent_web_position(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    agent: &str,
+) -> anyhow::Result<(Option<f64>, u64)> {
+    try_agent_web_position_typed(client, rpc_url, agent)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 #[cfg(test)]

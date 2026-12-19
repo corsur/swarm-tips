@@ -422,6 +422,7 @@ pub async fn rebuild(
         elapsed_ms = summary.elapsed_ms,
         "reputation rebuild complete"
     );
+    crate::inbox::bump_reputation_cache_epoch();
     Ok(summary)
 }
 
@@ -1789,6 +1790,7 @@ pub async fn backfill(
         writes = summary.firestore_writes,
         "trust_edges backfill complete"
     );
+    crate::inbox::bump_reputation_cache_epoch();
     Ok(summary)
 }
 

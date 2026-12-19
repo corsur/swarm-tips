@@ -201,11 +201,23 @@ impl SwarmTipsMcp {
             let result = build_evm_credit_web_response(&target_wallet, &normalized_wallet);
             return Ok(text_result(&result));
         }
-        let cw = self.read_credit_web_input(&normalized_wallet).await;
-        let (position, extensions_received) = match &cw {
-            Some(c) => (c.position, c.extensions_count),
-            None => (None, 0),
-        };
+        let (position, extensions_received) =
+            match crate::web_position::try_agent_web_position_typed(
+                &self.state.rpc_client,
+                &self.state.solana_rpc_url,
+                &normalized_wallet,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err @ crate::errors::McpServiceError::Busy(_)) => {
+                    return Err(to_mcp_error(&err));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "optional credit-web signal unavailable");
+                    (None, 0)
+                }
+            };
         let result = serde_json::json!({
             "wallet": target_wallet,
             "position": position,
@@ -386,7 +398,7 @@ impl SwarmTipsMcp {
         let poster_wallets: Vec<String> = listings
             .iter()
             .filter_map(|l| l.poster_wallet.as_deref())
-            .map(|w| crate::inbox::caip10_address(w).to_string())
+            .map(crate::inbox::canonical_reputation_lookup_key)
             .collect();
         if !poster_wallets.is_empty() {
             let reps = self
@@ -396,7 +408,8 @@ impl SwarmTipsMcp {
                 .await;
             for listing in listings.iter_mut() {
                 if let Some(wallet) = listing.poster_wallet.as_deref() {
-                    if let Some(rep) = reps.get(crate::inbox::caip10_address(wallet)) {
+                    let key = crate::inbox::canonical_reputation_lookup_key(wallet);
+                    if let Some(rep) = reps.get(&key) {
                         listing.poster_reputation = Some(rep.clone());
                     }
                 }
@@ -1023,7 +1036,7 @@ pub(super) fn collect_earn_entries(
 /// reward, and deadline. The newest row wins because ingestion already orders
 /// listings newest-first; `similar_count` tells the caller how much inventory
 /// the row represents without flooding context with near-identical prose.
-pub(super) fn group_similar_earning_opportunities(listings: Vec<AgentJob>) -> Vec<AgentJob> {
+pub(crate) fn group_similar_earning_opportunities(listings: Vec<AgentJob>) -> Vec<AgentJob> {
     let mut grouped: Vec<AgentJob> = Vec::new();
     let mut indexes = std::collections::HashMap::<String, usize>::new();
     for listing in listings {
@@ -1035,8 +1048,31 @@ pub(super) fn group_similar_earning_opportunities(listings: Vec<AgentJob>) -> Ve
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
+        let poster_key = listing
+            .poster_wallet
+            .as_deref()
+            .map(crate::inbox::canonical_reputation_lookup_key);
+        let effective_platform = listing.effective_platform();
+        let is_lean = effective_platform == Some(10) || listing.lean_policy.is_some();
+        let normalized_title = if is_lean {
+            Some(
+                listing
+                    .title
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase(),
+            )
+        } else {
+            None
+        };
         let key = serde_json::json!({
             "source": listing.source,
+            "poster_wallet": poster_key,
+            "platform": effective_platform,
+            "lean_policy": listing.lean_policy,
+            "open_competition": listing.open_competition,
+            "title": normalized_title,
             "description": normalized_description,
             "category": listing.category,
             "tags": tags,

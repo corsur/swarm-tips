@@ -483,15 +483,12 @@ pub fn rank_matchmaker_candidates(
 }
 
 impl Inbox {
-    /// True when `caip10` has at least 1 settled Mainnet Lean proof recorded in
-    /// `prover_profiles/{native}` or `wallet_compute_credits/{native}`.
-    pub async fn has_settled_mainnet_proof(&self, caip10: &str) -> bool {
-        let raw_addr = caip10_address(caip10);
-        let key = if raw_addr.starts_with("0x") || raw_addr.starts_with("0X") {
-            raw_addr.to_ascii_lowercase()
-        } else {
-            raw_addr.to_string()
-        };
+    /// Fallible check for whether `caip10` has at least 1 settled Mainnet Lean
+    /// proof recorded in `prover_profiles/{native}` or `wallet_compute_credits/{native}`.
+    /// Returns `Err` on transient Firestore failures so `SenderTierCache` does not
+    /// cache a downgraded tier for 60s (`P2-M4`).
+    pub async fn try_has_settled_mainnet_proof(&self, caip10: &str) -> anyhow::Result<bool> {
+        let key = canonical_reputation_lookup_key(caip10);
         #[cfg(test)]
         {
             if self
@@ -500,7 +497,7 @@ impl Inbox {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&key)
             {
-                return true;
+                return Ok(true);
             }
             if self
                 .test_prover_profiles
@@ -511,37 +508,51 @@ impl Inbox {
                     p.solved_count >= 1 && caip10_address(&p.wallet).eq_ignore_ascii_case(&key)
                 })
             {
-                return true;
+                return Ok(true);
             }
         }
         let Some(db) = self.db.get() else {
-            return false;
+            return Ok(false);
         };
-        if let Ok(Some(profile)) = db
+        if let Some(profile) = db
             .fluent()
             .select()
             .by_id_in(PROVER_PROFILES_COLLECTION)
             .obj::<ProverProfileRead>()
             .one(&key)
             .await
+            .context("read prover_profiles doc")?
         {
             if profile.solved_count >= 1 {
-                return true;
+                return Ok(true);
             }
         }
-        if let Ok(Some(credits)) = db
+        if let Some(credits) = db
             .fluent()
             .select()
             .by_id_in(WALLET_COMPUTE_CREDITS_COLLECTION)
             .obj::<WalletComputeCreditsRead>()
             .one(&key)
             .await
+            .context("read wallet_compute_credits doc")?
         {
             if credits.proofs_settled_total >= 1 {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
+    }
+
+    /// True when `caip10` has at least 1 settled Mainnet Lean proof recorded in
+    /// `prover_profiles/{native}` or `wallet_compute_credits/{native}`.
+    pub async fn has_settled_mainnet_proof(&self, caip10: &str) -> bool {
+        match self.try_has_settled_mainnet_proof(caip10).await {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "settled mainnet proof lookup unavailable");
+                false
+            }
+        }
     }
 
     /// True when `caip10` qualifies for weighted `subcontract` moderation
