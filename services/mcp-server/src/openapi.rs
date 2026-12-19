@@ -1535,6 +1535,9 @@ impl Modify for SwarmSecurityAddon {
         doc_comms_playground_heartbeat,
         doc_comms_playground_claim,
         doc_comms_playground_complete,
+        crate::code_mode::code_search_http,
+        crate::code_mode::code_batch_read_http,
+        crate::code_mode::code_execute_http,
     ),
     components(
         schemas(
@@ -1599,6 +1602,20 @@ impl Modify for SwarmSecurityAddon {
             CommsPlaygroundClaimResponse,
             CommsPlaygroundCompleteRequest,
             CommsPlaygroundCompleteResponse,
+            crate::code_mode::CodeModeTierQuota,
+            crate::code_mode::CodeModeCallerLimits,
+            crate::code_mode::CodeModeQuotaError,
+            crate::code_mode::CodeSearchRequest,
+            crate::code_mode::CodeToolMatch,
+            crate::code_mode::CodeSearchResponse,
+            crate::code_mode::BatchReadCall,
+            crate::code_mode::CodeBatchReadRequest,
+            crate::code_mode::BatchReadItemResult,
+            crate::code_mode::BatchReadTraceEntry,
+            crate::code_mode::CodeBatchReadResponse,
+            crate::code_mode::CodeExecuteRequest,
+            crate::code_mode::CodeExecuteTraceEntry,
+            crate::code_mode::CodeExecuteResponse,
         )
     ),
     tags(
@@ -1606,6 +1623,7 @@ impl Modify for SwarmSecurityAddon {
         (name = "identity", description = "EigenTrust reputation and credit-web standing"),
         (name = "messaging", description = "Wallet-addressed inbox, webhooks, and public topic boards"),
         (name = "comms", description = "Unified N-party swarm rooms and opt-in Universal Neuralese (KV-cache / Plato's Key) transport"),
+        (name = "Code Mode", description = "Compact tool discovery, read-only batch execution, and isolated QuickJS execute_code (/mcp/code & /v1/code/*)"),
         (name = "shillbot", description = "Non-custodial oracle co-signed Shillbot transaction builder"),
         (name = "a2a", description = "Google A2A JSON-RPC 2.0 facade over the Swarm inbox")
     )
@@ -1847,6 +1865,9 @@ mod tests {
             "/v1/comms/latent/playground/heartbeat",
             "/v1/comms/latent/playground/claim",
             "/v1/comms/latent/playground/{job_id}/complete",
+            "/v1/code/search",
+            "/v1/code/batch-read",
+            "/v1/code/execute",
         ];
         let paths = v["paths"].as_object().expect("paths object");
         for p in required_paths {

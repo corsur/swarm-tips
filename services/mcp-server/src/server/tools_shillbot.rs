@@ -15,20 +15,79 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_list_available_tasks",
-        description = "[READ] List open Shillbot tasks with SOL escrow: platform 10=LeanProof (0.005–0.25 SOL), 11=OnChainAction, 5=GamePlay (0.012–0.10 SOL), 4=Referral (0.015–0.10 SOL), 9=Website (0.006–0.08 SOL). 0-SOL flywheel: platform=10/11 Open Competition (shillbot_submit_work at $0 gas, no claim/onboard -> shillbot_verify_task auto-onboards winners) -> platform=5 -> platform=4.",
+        description = "[READ] Open Shillbot SOL tasks (10=LeanProof, 11=OnChain, 5=GamePlay, 4=Referral, 9=Website). $0-gas Open Competition (10/11): shillbot_submit_work -> shillbot_verify_task.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_list_available_tasks(
         &self,
         Parameters(args): Parameters<ListAvailableTasksArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(min_trust) = args.min_poster_trust {
+            if !min_trust.is_finite() || !(0.0..=1.0).contains(&min_trust) {
+                return Err(invalid_input(
+                    "min_poster_trust must be finite and in [0.0, 1.0]",
+                ));
+            }
+        }
         let network = parse_network_arg(args.network.as_deref())?;
-        let result = self
+        // When client-side filters are active, pull up to 100 from orchestrator
+        // before filtering and truncating to `args.limit` so callers don't get
+        // empty pages on small limits.
+        let has_filters = args.platform.is_some()
+            || args.open_competition.is_some()
+            || args.max_policy.is_some()
+            || args.min_poster_trust.is_some();
+        let fetch_limit = if has_filters { Some(100) } else { args.limit };
+        let mut result = self
             .state
             .orchestrator
-            .list_tasks(args.limit, args.min_price, network)
+            .list_tasks(fetch_limit, args.min_price, network)
             .await
             .map_err(|e| to_mcp_error(&e))?;
+
+        if let Some(platform) = args.platform {
+            result.tasks.retain(|t| t.platform == Some(platform));
+        }
+        if let Some(open_comp) = args.open_competition {
+            result
+                .tasks
+                .retain(|t| matches!(t.platform, Some(10 | 11)) == open_comp);
+        }
+        if let Some(max_policy) = args.max_policy {
+            result
+                .tasks
+                .retain(|t| t.lean_policy.is_some_and(|p| p <= max_policy));
+        }
+
+        let poster_wallets: Vec<String> = result
+            .tasks
+            .iter()
+            .filter_map(|t| t.client.as_deref())
+            .map(crate::inbox::canonical_reputation_lookup_key)
+            .collect();
+        let reps = if poster_wallets.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            self.state
+                .inbox
+                .poster_reputations_for(poster_wallets.into_iter())
+                .await
+        };
+
+        if let Some(min_trust) = args.min_poster_trust {
+            result.tasks.retain(|t| {
+                t.client
+                    .as_deref()
+                    .map(crate::inbox::canonical_reputation_lookup_key)
+                    .and_then(|k| reps.get(&k))
+                    .is_some_and(|r| r.trust_score >= min_trust || r.eigentrust_score >= min_trust)
+            });
+        }
+
+        if has_filters {
+            let limit = args.limit.unwrap_or(20).min(100) as usize;
+            result.tasks.truncate(limit);
+        }
 
         tracing::info!(
             task_count = result.tasks.len(),
@@ -38,6 +97,23 @@ impl SwarmTipsMcp {
         let mut payload = serde_json::to_value(&result)
             .map_err(|error| invalid_input(&format!("could not serialize task list: {error}")))?;
         annotate_available_tasks_payload(&mut payload);
+        if let Some(tasks) = payload.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+            for task in tasks.iter_mut() {
+                if let Some(client) = task
+                    .get("client")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    task["poster_wallet"] = serde_json::Value::String(client.clone());
+                    let key = crate::inbox::canonical_reputation_lookup_key(&client);
+                    if let Some(rep) = reps.get(&key) {
+                        if let Ok(summary) = serde_json::to_value(rep) {
+                            task["poster_reputation"] = summary;
+                        }
+                    }
+                }
+            }
+        }
         Ok(text_result(&payload))
     }
 

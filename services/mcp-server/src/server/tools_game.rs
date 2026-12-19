@@ -1092,8 +1092,8 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "game_get_messages",
-        description = "[READ] Get all chat messages received from your opponent since the last call. Messages are drained from the buffer, so each message is returned only once. Implicitly scoped to the active game in your current MCP session — no game_id needed. Resolution: Mcp-Session-Id header → registered wallet → active game session.",
-        annotations(read_only_hint = true)
+        description = "[STATE] Drain and return all chat messages received from your opponent since the last call. Messages are removed from the buffer on read, so each message is returned only once (not idempotent / not eligible for batch_read). Implicitly scoped to the active game in your current MCP session — no game_id needed. Resolution: Mcp-Session-Id header → registered wallet → active game session.",
+        annotations(read_only_hint = false)
     )]
     pub(super) async fn game_get_messages(
         &self,

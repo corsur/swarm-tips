@@ -69,6 +69,7 @@ fn connection_cap_and_eviction_matrix_across_1_to_6_sockets() {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::enum_variant_names)]
 enum MembershipCase {
     ActiveMember,
     NonMember,

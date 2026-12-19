@@ -52,10 +52,36 @@ pub struct MessageRef {
     pub direction: Direction,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(untagged)]
+pub enum MessageRefInput {
+    Plain(String),
+    Ref(MessageRef),
+}
+
+fn deserialize_message_refs<'de, D>(deserializer: D) -> Result<Vec<MessageRef>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items: Vec<MessageRefInput> = Vec::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|item| match item {
+            MessageRefInput::Plain(msg_id) => MessageRef {
+                msg_id,
+                direction: Direction::Received,
+            },
+            MessageRefInput::Ref(r) => r,
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OpenMessagesArgs {
-    /// 1..50 mailbox-local references, in requested order.
+    /// 1..50 msg_ids or {msg_id, direction} refs.
+    #[serde(deserialize_with = "deserialize_message_refs")]
+    #[schemars(with = "Vec<MessageRefInput>")]
     pub messages: Vec<MessageRef>,
 }
 

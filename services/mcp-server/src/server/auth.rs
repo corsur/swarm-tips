@@ -27,6 +27,9 @@ pub(super) fn session_id_from_parts(parts: Option<&http::request::Parts>) -> Opt
 /// (`hops[len - 2]` when LB hops are present), preventing `X-Forwarded-For`
 /// leftmost-hop spoofing.
 pub(super) fn client_ip_from_parts(parts: Option<&http::request::Parts>) -> Option<String> {
+    if let Some(caller) = api_transport::current_caller() {
+        return Some(caller.peer.ip().to_string());
+    }
     let parts = parts?;
     if let Some(caller) = parts.extensions.get::<api_transport::Caller>() {
         return Some(caller.peer.ip().to_string());
@@ -66,6 +69,73 @@ pub(super) fn native_wallet_address(bound: &str) -> &str {
         crate::inbox::caip10_address(bound)
     } else {
         bound
+    }
+}
+
+/// Validate signature encoding before proxying to `game-api` so callers who pass
+/// hex or base64 for Solana (instead of a base58-encoded 64-byte ed25519 signature)
+/// receive an immediate, actionable `-32602` error instead of a generic failure.
+///
+/// Hard length bounds run in `O(1)` BEFORE any scan or `bs58::decode` (`O(N^2)`)
+/// so oversized inputs can never starve a Tokio worker thread (`P2-C2`).
+pub(crate) fn validate_signature_encoding(native_wallet: &str, sig: &str) -> Result<(), McpError> {
+    let trimmed = sig.trim();
+    if native_wallet.starts_with("0x") || native_wallet.starts_with("0X") {
+        let hex_body = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"));
+        let valid_evm =
+            hex_body.is_some_and(|h| h.len() == 130 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !valid_evm {
+            return Err(invalid_input(
+                "Invalid EVM signature encoding: expected a 0x-prefixed 65-byte (130 hex char) EIP-191 personal_sign signature over the UTF-8 ASCII bytes of the 64-char hex nonce.",
+            ));
+        }
+        return Ok(());
+    }
+
+    // O(1) upper bound before any byte scan or quadratic bs58::decode.
+    // A valid 64-byte ed25519 signature is at most 88 base58 chars (128 hex / 88 base64).
+    if trimmed.len() > 256 {
+        return Err(invalid_input(
+            "Invalid Solana signature encoding: signature exceeds maximum length. Sign the UTF-8 ASCII bytes of the 64-char hex nonce with ed25519 and encode the 64-byte signature as base58 (64–88 chars).",
+        ));
+    }
+
+    let looks_hex = trimmed.starts_with("0x")
+        || trimmed.starts_with("0X")
+        || (trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()));
+    if looks_hex {
+        return Err(invalid_input(
+            "Invalid Solana signature encoding: received hex, expected a base58-encoded 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce (do not hex-decode the nonce; encode the 64-byte signature with base58).",
+        ));
+    }
+
+    let looks_base64 = trimmed.contains('+') || trimmed.contains('/') || trimmed.ends_with('=');
+    if looks_base64 {
+        return Err(invalid_input(
+            "Invalid Solana signature encoding: received base64, expected a base58-encoded 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce (decode base64 to 64 bytes and re-encode with base58).",
+        ));
+    }
+
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return Err(invalid_input(
+            "Invalid Solana signature length: expected a base58-encoded 64-byte ed25519 signature (64–88 chars) over the UTF-8 ASCII bytes of the 64-char hex nonce.",
+        ));
+    }
+
+    let mut buf = [0u8; 64];
+    match bs58::decode(trimmed).onto(&mut buf) {
+        Ok(64) => Ok(()),
+        Ok(len) => Err(invalid_input(&format!(
+            "Invalid Solana signature length: base58 decoded to {len} bytes, expected a 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce."
+        ))),
+        Err(bs58::decode::Error::BufferTooSmall) => Err(invalid_input(
+            "Invalid Solana signature length: base58 decoded to more than 64 bytes, expected a 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce.",
+        )),
+        Err(_) => Err(invalid_input(
+            "Invalid Solana signature encoding: not valid base58. Sign the UTF-8 ASCII bytes of the 64-char hex nonce with ed25519 and encode the 64-byte signature as base58 (not hex or base64).",
+        )),
     }
 }
 
@@ -761,18 +831,21 @@ impl SwarmTipsMcp {
 
         let native_wallet = native_wallet_address(wallet);
         let verified = match (signature, tx_signature) {
-            (Some(sig), None) => if native_wallet.starts_with("0x") {
-                self.state
-                    .game_api
-                    .auth_evm_verify(native_wallet, nonce, sig)
-                    .await
-            } else {
-                self.state
-                    .game_api
-                    .auth_verify(native_wallet, nonce, sig)
-                    .await
+            (Some(sig), None) => {
+                validate_signature_encoding(native_wallet, sig)?;
+                if native_wallet.starts_with("0x") {
+                    self.state
+                        .game_api
+                        .auth_evm_verify(native_wallet, nonce, sig)
+                        .await
+                } else {
+                    self.state
+                        .game_api
+                        .auth_verify(native_wallet, nonce, sig)
+                        .await
+                }
+                .map(|response| ("signed_nonce", sig.to_string(), response.token))
             }
-            .map(|response| ("signed_nonce", sig.to_string(), response.token)),
             (None, Some(tx)) => {
                 if native_wallet.starts_with("0x") {
                     return Err(invalid_input(
@@ -1062,6 +1135,15 @@ impl SwarmTipsMcp {
                 &prov,
             )
         })?;
+        if !crate::session_binding::is_valid_session_id(&session) {
+            return Err(self.inbox_reject(
+                "invalid_session",
+                None,
+                None,
+                "invalid Mcp-Session-Id format",
+                &prov,
+            ));
+        }
         match self.state.session_binding.resolve_verified(&session).await {
             Some(wallet) => crate::inbox::mailbox_address(wallet.as_str())
                 .map_err(|_| invalid_input("invalid bound mailbox")),

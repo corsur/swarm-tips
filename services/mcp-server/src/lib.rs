@@ -5,6 +5,9 @@
 
 mod a2a;
 mod capabilities;
+pub mod code_mode;
+#[cfg(test)]
+mod code_mode_matrix_tests;
 mod comms;
 mod comms_http;
 mod comms_playground;
@@ -365,6 +368,7 @@ pub async fn initialize_with_dependencies(
         oracle_keypair: oracle_keypair.clone(),
         oracle_authority_pubkey: oracle_authority_pubkey.clone(),
         jwt_secret: game_jwt_secret.clone(),
+        code_mode_limiters: Arc::new(code_mode::CodeModeRateLimiters::from_env()),
     });
 
     // Stateless transport: the rmcp session is otherwise pod-local (in-memory
@@ -380,8 +384,14 @@ pub async fn initialize_with_dependencies(
     let services = McpServices {
         swarm: streamable_service(Arc::clone(&shared), surfaces::Surface::Swarm, &ct),
         shillbot: streamable_service(Arc::clone(&shared), surfaces::Surface::Shillbot, &ct),
-        game: streamable_service(shared, surfaces::Surface::Game, &ct),
+        game: streamable_service(Arc::clone(&shared), surfaces::Surface::Game, &ct),
     };
+    let code_services = McpServices {
+        swarm: streamable_code_service(Arc::clone(&shared), surfaces::Surface::Swarm, &ct),
+        shillbot: streamable_code_service(Arc::clone(&shared), surfaces::Surface::Shillbot, &ct),
+        game: streamable_code_service(Arc::clone(&shared), surfaces::Surface::Game, &ct),
+    };
+    let code_http_state = code_mode::CodeHttpState { shared };
 
     let reputation_db = Arc::new(open_firestore(&cfg.gcp_project_id).await);
     // Shared internal key: /internal/reputation/rebuild is a service-to-service
@@ -412,6 +422,8 @@ pub async fn initialize_with_dependencies(
         comms_http_state,
         mcp_session_binding,
         services,
+        code_services,
+        code_http_state,
         ct.clone(),
     );
 
@@ -810,6 +822,8 @@ fn build_router(
     comms_http_state: Arc<comms_http::CommsHttpState>,
     session_binding: Arc<McpSessionBinding>,
     mcp_services: McpServices,
+    code_services: McpServices,
+    code_http_state: code_mode::CodeHttpState,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> axum::Router {
     let mcp_session_state = Arc::new(McpSessionMiddlewareState {
@@ -1031,13 +1045,35 @@ fn build_router(
     }
 
     let routed_services = mcp_services.clone();
+    let routed_code_services = code_services.clone();
     let http_rate_limiters =
         rate_limit::HttpRateLimiters::with_jwt_secret(mcp_session_state.jwt_secret.clone());
+    let code_search_state = code_http_state.clone();
+    let code_batch_state = code_http_state.clone();
     router
+        .route(
+            "/v1/code/search",
+            axum::routing::post(code_mode::code_search_http).with_state(code_search_state),
+        )
+        .route(
+            "/v1/code/batch-read",
+            axum::routing::post(code_mode::code_batch_read_http).with_state(code_batch_state),
+        )
+        .route(
+            "/v1/code/execute",
+            axum::routing::post(code_mode::code_execute_http).with_state(code_http_state),
+        )
         .route(
             "/mcp",
             axum::routing::any(move |req: axum::extract::Request| {
                 let services = routed_services.clone();
+                async move { services.handle(req).await }
+            }),
+        )
+        .route(
+            "/mcp/code",
+            axum::routing::any(move |req: axum::extract::Request| {
+                let services = routed_code_services.clone();
                 async move { services.handle(req).await }
             }),
         )
@@ -1086,6 +1122,18 @@ fn streamable_service(
 ) -> McpTransport {
     StreamableHttpService::new(
         move || Ok(SwarmTipsMcp::new(Arc::clone(&shared), surface)),
+        LocalSessionManager::default().into(),
+        streamable_http_server_config(cancellation),
+    )
+}
+
+fn streamable_code_service(
+    shared: Arc<SharedState>,
+    surface: surfaces::Surface,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> McpTransport {
+    StreamableHttpService::new(
+        move || Ok(SwarmTipsMcp::new_code_mode(Arc::clone(&shared), surface)),
         LocalSessionManager::default().into(),
         streamable_http_server_config(cancellation),
     )
@@ -1565,16 +1613,20 @@ pub(crate) struct McpSessionMiddlewareState {
     pub session_binding: Option<Arc<McpSessionBinding>>,
 }
 
-/// Ensure every `/mcp` request carries a server-issued, HMAC-signed `Mcp-Session-Id`,
-/// and authenticate stateless `Authorization: Bearer <user_jwt>` `/mcp` callers:
-/// - Unissued or tampered `Mcp-Session-Id` headers on `/mcp` are rejected with `404 Not Found`.
-/// - Malformed, invalid, expired, or `typ: "svc"` `Authorization: Bearer` headers on `/mcp`
-///   fail fast with `401 Unauthorized`.
-/// - Valid `Authorization: Bearer <user_jwt>` headers derive a deterministic signed
-///   `Mcp-Session-Id` (when omitted) and persist the verified wallet + token on the
-///   session binding, while rejecting `400 Bad Request` if paired with an `Mcp-Session-Id`
-///   already bound to a different wallet.
-async fn ensure_mcp_session_id(
+#[cfg(test)]
+impl McpSessionMiddlewareState {
+    pub(crate) fn new_for_test(jwt_secret: Option<String>) -> Self {
+        Self {
+            key: [0x5Au8; 32],
+            jwt_secret,
+            session_binding: None,
+        }
+    }
+}
+
+/// Ensure every `/mcp` and `/v1/code/*` request enforces DNS-rebinding `Origin`/`Host`,
+/// CORS preflight, fail-fast `401` on invalid Bearer JWT, and HMAC-signed `Mcp-Session-Id`.
+pub(crate) async fn ensure_mcp_session_id(
     axum::extract::State(state): axum::extract::State<Arc<McpSessionMiddlewareState>>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -1582,8 +1634,10 @@ async fn ensure_mcp_session_id(
     use axum::response::IntoResponse;
 
     let header = axum::http::HeaderName::from_static("mcp-session-id");
-    let is_mcp = req.uri().path() == "/mcp" || req.uri().path().starts_with("/mcp/");
-    if !is_mcp {
+    let path = req.uri().path();
+    let is_mcp = path == "/mcp" || path.starts_with("/mcp/");
+    let is_code_rest = path.starts_with("/v1/code/");
+    if !is_mcp && !is_code_rest {
         return next.run(req).await;
     }
 
@@ -1597,7 +1651,7 @@ async fn ensure_mcp_session_id(
         resp
     };
 
-    // RUSTSEC-2026-0189 (rmcp 1.3.0) DNS-rebinding defense-in-depth on /mcp:
+    // RUSTSEC-2026-0189 (rmcp 1.3.0) DNS-rebinding defense-in-depth on /mcp and /v1/code/*:
     // - Absent `Origin` is allowed (non-browser CLI/agent clients).
     // - Any present `Origin` MUST match the strict first-party HTTPS / loopback allowlist.
     // - Any present `Host` MUST match an allowlisted first-party, loopback, or deployment host.
@@ -1609,7 +1663,7 @@ async fn ensure_mcp_session_id(
                 axum::http::StatusCode::FORBIDDEN,
                 axum::Json(serde_json::json!({
                     "error": "forbidden_origin",
-                    "message": "Untrusted Origin header rejected on /mcp.",
+                    "message": "Untrusted Origin header rejected on MCP/Code Mode endpoint.",
                 })),
             )
                 .into_response(),
@@ -1621,11 +1675,39 @@ async fn ensure_mcp_session_id(
                 axum::http::StatusCode::FORBIDDEN,
                 axum::Json(serde_json::json!({
                     "error": "forbidden_host",
-                    "message": "Untrusted or missing Host/:authority rejected on /mcp.",
+                    "message": "Untrusted or missing Host/:authority rejected on MCP/Code Mode endpoint.",
                 })),
             )
                 .into_response(),
         );
+    }
+
+    // P2-H1: Reject non-JSON POST Content-Type on `/v1/code/*` so simple browser
+    // `text/plain` requests cannot bypass CORS preflight.
+    if is_code_rest && *req.method() == axum::http::Method::POST {
+        let is_json_ct = req_headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+            .unwrap_or(false);
+        if !is_json_ct {
+            return with_cors(
+                (
+                    axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    axum::Json(serde_json::json!({
+                        "error": "unsupported_media_type",
+                        "message": "POST /v1/code/* requires Content-Type: application/json.",
+                    })),
+                )
+                    .into_response(),
+            );
+        }
     }
 
     let bearer_auth = if req
@@ -1701,13 +1783,18 @@ async fn ensure_mcp_session_id(
             let val = axum::http::HeaderValue::from_str(&existing).ok();
             (existing, val)
         }
-        None => {
+        None if is_mcp => {
             let minted = mint_signed_mcp_session_id(&state.key);
             let val = axum::http::HeaderValue::from_str(&minted).ok();
             if let Some(ref v) = val {
                 req.headers_mut().insert(header.clone(), v.clone());
             }
             (minted, val)
+        }
+        None => {
+            // Stateless `/v1/code/*` requests without `Mcp-Session-Id` must NOT
+            // receive a throwaway synthetic session header (P2-H1).
+            (String::new(), None)
         }
     };
 

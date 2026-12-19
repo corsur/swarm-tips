@@ -21,3 +21,14 @@ pub fn for_surface(surface: Surface) -> String {
     };
     format!("{base}\nUse list_related_servers for first-party endpoints and missing catalogs; sessions are host-local.")
 }
+
+/// Compact instructions served ONLY on `/mcp/code` (`McpMode::Code`).
+/// Includes the 2-line `SenderTier` quota/upgrade summary while keeping `/mcp` byte-identical.
+pub fn for_code_mode(surface: Surface) -> String {
+    format!(
+        "Swarm Tips Code Mode ({}): use `search_tools` to discover tools, `batch_read` for declarative [READ] fan-out, and `execute_code` to run isolated zero-WASI QuickJS (`await swarm.call(tool, args)`, <=16 KiB, 16 MiB RAM, 50M fuel, 15s; read `swarm://codemode/types.d.ts` for typed bindings).\n\
+         SenderTier quotas: unproven (`batch_read` 5 calls, 10/min/IP) -> session_verified via $0 ed25519/EIP-191 sig (`batch_read` 10, `execute_code` read-only 8 calls, 10/min/IP+wallet) -> wallet_verified via on-chain proof (`batch_read` 15, `execute_code` 15 calls + opt-in allow_mutations + priority slot, 20/min) -> reputable (30/min).\n\
+         Zero user JWTs enter the sandbox; private keys stay local; message and task bodies carry untrusted_data=true.",
+        surface.host()
+    )
+}

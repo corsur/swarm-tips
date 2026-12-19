@@ -175,34 +175,177 @@ pub const WEB_POSITION_ROOT: &str = chain_registry::platform_constants::TREASURY
 
 const EXTENSION_CACHE_TTL: Duration = Duration::from_secs(60);
 
-type ExtensionCacheEntry = (Instant, Arc<Vec<crate::solana_reads::ExtensionData>>);
+struct ExtensionCacheEntry {
+    fetched_at: Instant,
+    extensions: Arc<Vec<crate::solana_reads::ExtensionData>>,
+    delegates_snapshot: HashSet<String>,
+    positions: Arc<HashMap<String, f64>>,
+}
 
 static EXTENSION_CACHE: OnceLock<RwLock<HashMap<String, ExtensionCacheEntry>>> = OnceLock::new();
+static EXTENSION_INFLIGHT: OnceLock<
+    std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+> = OnceLock::new();
 
-/// Read all active extensions for `rpc_url`, caching successful RPC responses
-/// in-memory for 60 seconds per `rpc_url` so repeated reputation lookups don't
-/// hammer Solana RPC `getProgramAccounts`. Errors are never cached.
-async fn read_cached_extensions(
+fn inflight_lock_for(rpc_url: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = EXTENSION_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(rpc_url.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn compute_positions_for_extensions(
+    extensions: &[crate::solana_reads::ExtensionData],
+    delegates: &HashSet<String>,
+) -> Arc<HashMap<String, f64>> {
+    if extensions.is_empty() {
+        return Arc::new(HashMap::new());
+    }
+    let edges: Vec<ExtensionEdge> = extensions
+        .iter()
+        .map(|e| ExtensionEdge {
+            extender: e.extender.clone(),
+            recipient: e.recipient.clone(),
+            bond_lamports: e.bond_lamports,
+        })
+        .collect();
+    Arc::new(compute_web_positions_with_delegates(
+        &edges,
+        WEB_POSITION_ROOT,
+        delegates,
+    ))
+}
+
+const EXTENSION_ERROR_COOLDOWN: Duration = Duration::from_secs(3);
+
+static EXTENSION_LAST_ERRORS: OnceLock<RwLock<HashMap<String, (Instant, String)>>> =
+    OnceLock::new();
+
+fn extension_last_errors() -> &'static RwLock<HashMap<String, (Instant, String)>> {
+    EXTENSION_LAST_ERRORS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+async fn read_cached_extensions_and_positions(
     client: &reqwest::Client,
     rpc_url: &str,
-) -> Result<Arc<Vec<crate::solana_reads::ExtensionData>>, crate::errors::McpServiceError> {
+) -> Result<
+    (
+        Arc<Vec<crate::solana_reads::ExtensionData>>,
+        Arc<HashMap<String, f64>>,
+    ),
+    crate::errors::McpServiceError,
+> {
     let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let delegates = resolve_web_position_delegates();
     let now = Instant::now();
     {
         let guard = cache.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((fetched_at, data)) = guard.get(rpc_url) {
-            if now.duration_since(*fetched_at) < EXTENSION_CACHE_TTL {
-                return Ok(Arc::clone(data));
+        if let Some(entry) = guard.get(rpc_url) {
+            if now.duration_since(entry.fetched_at) < EXTENSION_CACHE_TTL {
+                let positions = if entry.delegates_snapshot == delegates {
+                    Arc::clone(&entry.positions)
+                } else {
+                    compute_positions_for_extensions(&entry.extensions, &delegates)
+                };
+                return Ok((Arc::clone(&entry.extensions), positions));
             }
         }
     }
 
-    let fresh = Arc::new(crate::solana_reads::read_all_extensions(client, rpc_url).await?);
+    // Singleflight coalescing per `rpc_url` so concurrent cold-cache callers
+    // share one `getProgramAccounts` RPC call and one EigenTrust solve.
+    // Under Code Mode non-blocking RPC reads (`P2-M3`), never block waiting on
+    // another caller's cold RPC fetch — fail fast with `Busy` instead.
+    let singleflight = inflight_lock_for(rpc_url);
+    let _inflight_guard = if crate::solana_reads::is_nonblocking_rpc_reads() {
+        singleflight.try_lock().map_err(|_| {
+            crate::errors::McpServiceError::Busy(
+                "extension graph refresh already in flight; retry this sub-call".to_string(),
+            )
+        })?
+    } else {
+        singleflight.lock().await
+    };
+
+    let now = Instant::now();
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(rpc_url) {
+            if now.duration_since(entry.fetched_at) < EXTENSION_CACHE_TTL {
+                let positions = if entry.delegates_snapshot == delegates {
+                    Arc::clone(&entry.positions)
+                } else {
+                    compute_positions_for_extensions(&entry.extensions, &delegates)
+                };
+                return Ok((Arc::clone(&entry.extensions), positions));
+            }
+        }
+    }
+    // P2-M3: Short failure cooldown prevents N serialized waiters from firing
+    // N consecutive 30s RPC timeouts back-to-back during an upstream outage.
+    {
+        let errs = extension_last_errors()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((failed_at, msg)) = errs.get(rpc_url) {
+            if now.saturating_duration_since(*failed_at) < EXTENSION_ERROR_COOLDOWN {
+                return Err(crate::errors::McpServiceError::Busy(format!(
+                    "extension RPC recently failed; backoff active: {msg}"
+                )));
+            }
+        }
+    }
+
+    let fresh = match crate::solana_reads::read_all_extensions(client, rpc_url).await {
+        Ok(list) => {
+            extension_last_errors()
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(rpc_url);
+            Arc::new(list)
+        }
+        Err(err) => {
+            if !matches!(err, crate::errors::McpServiceError::Busy(_)) {
+                let mut errs = extension_last_errors()
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if errs.len() >= 32 && !errs.contains_key(rpc_url) {
+                    errs.clear();
+                }
+                errs.insert(rpc_url.to_string(), (Instant::now(), err.to_string()));
+            }
+            return Err(err);
+        }
+    };
+    let positions = compute_positions_for_extensions(&fresh, &delegates);
     {
         let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(rpc_url.to_string(), (Instant::now(), Arc::clone(&fresh)));
+        guard.insert(
+            rpc_url.to_string(),
+            ExtensionCacheEntry {
+                fetched_at: Instant::now(),
+                extensions: Arc::clone(&fresh),
+                delegates_snapshot: delegates,
+                positions: Arc::clone(&positions),
+            },
+        );
     }
-    Ok(fresh)
+    Ok((fresh, positions))
+}
+
+/// Read all active extensions for `rpc_url`, caching successful RPC responses
+/// in-memory for 60 seconds per `rpc_url` with singleflight coalescing so
+/// repeated reputation & `list_extensions` lookups don't hammer Solana RPC
+/// `getProgramAccounts`. Errors are never cached.
+pub async fn read_cached_extensions(
+    client: &reqwest::Client,
+    rpc_url: &str,
+) -> Result<Arc<Vec<crate::solana_reads::ExtensionData>>, crate::errors::McpServiceError> {
+    let (extensions, _) = read_cached_extensions_and_positions(client, rpc_url).await?;
+    Ok(extensions)
 }
 
 /// Read the live extension graph from `rpc_url` and return
@@ -215,7 +358,7 @@ pub async fn agent_web_position(
     rpc_url: &str,
     agent: &str,
 ) -> (Option<f64>, u64) {
-    match try_agent_web_position(client, rpc_url, agent).await {
+    match try_agent_web_position_typed(client, rpc_url, agent).await {
         Ok(position) => position,
         Err(error) => {
             tracing::warn!(%error,"optional credit-web signal unavailable");
@@ -224,12 +367,12 @@ pub async fn agent_web_position(
     }
 }
 
-pub async fn try_agent_web_position(
+pub async fn try_agent_web_position_typed(
     client: &reqwest::Client,
     rpc_url: &str,
     agent: &str,
-) -> anyhow::Result<(Option<f64>, u64)> {
-    let extensions = read_cached_extensions(client, rpc_url).await?;
+) -> Result<(Option<f64>, u64), crate::errors::McpServiceError> {
+    let (extensions, positions) = read_cached_extensions_and_positions(client, rpc_url).await?;
     if extensions.is_empty() {
         return Ok((None, 0));
     }
@@ -237,22 +380,20 @@ pub async fn try_agent_web_position(
     if received == 0 {
         return Ok((None, 0));
     }
-    let edges: Vec<ExtensionEdge> = extensions
-        .iter()
-        .map(|e| ExtensionEdge {
-            extender: e.extender.clone(),
-            recipient: e.recipient.clone(),
-            bond_lamports: e.bond_lamports,
-        })
-        .collect();
-    let delegates = resolve_web_position_delegates();
-    let position = compute_web_positions_with_delegates(&edges, WEB_POSITION_ROOT, &delegates)
-        .get(agent)
-        .copied()
-        .filter(|p| {
-            p.is_finite() && *p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
-        });
+    let position = positions.get(agent).copied().filter(|p| {
+        p.is_finite() && *p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
+    });
     Ok((position, received))
+}
+
+pub async fn try_agent_web_position(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    agent: &str,
+) -> anyhow::Result<(Option<f64>, u64)> {
+    try_agent_web_position_typed(client, rpc_url, agent)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 #[cfg(test)]
@@ -536,5 +677,38 @@ mod tests {
         let pos = compute_web_positions_with_delegates(&exts, ROOT, &delegates);
         assert!((pos["honest"] - 1.0).abs() < 1e-9);
         assert!((pos["attacker"] - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn extension_cache_singleflight_coalesces_concurrent_misses() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(60))
+                    .set_body_json(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": [] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let uri = server.uri();
+        let futs = (0..8).map(|_| read_cached_extensions(&client, &uri));
+        let results = futures_util::future::join_all(futs).await;
+        for r in results {
+            assert!(r.expect("singleflight read ok").is_empty());
+        }
+        // Follow-up web_position lookup reuses the cached extensions + score map.
+        let (pos, count) = try_agent_web_position(&client, &uri, "some_agent")
+            .await
+            .expect("cached web position ok");
+        assert_eq!((pos, count), (None, 0));
     }
 }

@@ -236,6 +236,11 @@ mod earning_group_tests {
             indexed_at: "2026-09-02T00:00:00Z".to_string(),
             claim_via: Some("shillbot_claim_task".to_string()),
             mcp_url: Some("https://mcp.shillbot.org/mcp".to_string()),
+            poster_wallet: None,
+            poster_reputation: None,
+            platform: None,
+            lean_policy: None,
+            open_competition: None,
             similar_count: 1,
         }
     }
@@ -774,6 +779,11 @@ fn shillbot_open_competition_listings_route_to_submit_work_not_claim() {
         indexed_at: "2026-12-03T00:00:00Z".to_string(),
         claim_via: None,
         mcp_url: None,
+        poster_wallet: None,
+        poster_reputation: None,
+        platform: None,
+        lean_policy: None,
+        open_competition: None,
         similar_count: 1,
     };
     assert_eq!(shillbot_entry_tool(&lean_job), "shillbot_submit_work");
@@ -824,6 +834,11 @@ fn collect_earn_entries_annotates_open_competition_and_m1_routes() {
         indexed_at: "2026-12-04T00:00:00Z".to_string(),
         claim_via: None,
         mcp_url: None,
+        poster_wallet: None,
+        poster_reputation: None,
+        platform: None,
+        lean_policy: None,
+        open_competition: None,
         similar_count: 1,
     };
 
@@ -2131,6 +2146,7 @@ fn build_test_mcp_instance(
         oracle_keypair: None,
         oracle_authority_pubkey: None,
         jwt_secret: None,
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
     });
     SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm)
 }
@@ -2165,12 +2181,14 @@ async fn register_wallet_then_agent_verify_wallet_without_nonce_uses_pending_non
         .mount(&game_api)
         .await;
 
+    let sol_sig = bs58::encode([0x11u8; 64]).into_string();
+
     Mock::given(method("POST"))
         .and(path("/auth/verify"))
         .and(body_partial_json(serde_json::json!({
             "wallet": pubkey_str,
             "nonce": "auto-session-nonce-99",
-            "signature": "sig-over-nonce-99",
+            "signature": sol_sig,
         })))
         .respond_with(
             ResponseTemplate::new(200)
@@ -2228,7 +2246,7 @@ async fn register_wallet_then_agent_verify_wallet_without_nonce_uses_pending_non
         .agent_verify_wallet(
             Parameters(AgentVerifyWalletArgs {
                 nonce: None,
-                signature: Some("sig-over-nonce-99".into()),
+                signature: Some(sol_sig),
                 tx_signature: None,
             }),
             Extension(make_parts()),
@@ -2250,6 +2268,7 @@ async fn register_wallet_accepts_caip10_evm_chain_and_verifies_native_address() 
     let rpc = MockServer::start().await;
     let evm_addr = "0x70d922d213235a78c7a5c66d7f56cb7226339433";
     let caip10 = format!("eip155:84532:{evm_addr}");
+    let evm_sig = format!("0x{}", "ab".repeat(65));
 
     Mock::given(method("POST"))
         .and(path("/auth/evm/challenge"))
@@ -2266,7 +2285,7 @@ async fn register_wallet_accepts_caip10_evm_chain_and_verifies_native_address() 
         .and(body_partial_json(serde_json::json!({
             "wallet": evm_addr,
             "nonce": "evm-sepolia-nonce-1",
-            "signature": "0xdeadbeef",
+            "signature": evm_sig,
         })))
         .respond_with(
             ResponseTemplate::new(200)
@@ -2313,7 +2332,7 @@ async fn register_wallet_accepts_caip10_evm_chain_and_verifies_native_address() 
         .agent_verify_wallet(
             Parameters(AgentVerifyWalletArgs {
                 nonce: Some("evm-sepolia-nonce-1".into()),
-                signature: Some("0xdeadbeef".into()),
+                signature: Some(evm_sig),
                 tx_signature: None,
             }),
             Extension(make_parts()),
@@ -2719,6 +2738,7 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         oracle_keypair: None,
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
 
@@ -3099,6 +3119,7 @@ async fn f4_8_selective_mailbox_and_agent_get_messages_respect_bearer_and_reject
         oracle_keypair: None,
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
 
@@ -3232,6 +3253,7 @@ async fn e6_6_reputation_tools_handle_evm_and_caip10_wallets_without_solana_rpc(
         oracle_keypair: None,
         oracle_authority_pubkey: None,
         jwt_secret: None,
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
     let parts = || http::Request::builder().body(()).unwrap().into_parts().0;
@@ -3351,6 +3373,7 @@ async fn s09b_p1_09_agent_manage_swarm_room_join_action_enrolls_member() {
         oracle_keypair: None,
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
     let parts_for = |bearer: &str| {
@@ -3502,6 +3525,7 @@ async fn shillbot_verify_task_fails_closed_without_cosign_or_oracle_keypair() {
         oracle_keypair: None,
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
     let parts = http::Request::builder()

@@ -201,11 +201,23 @@ impl SwarmTipsMcp {
             let result = build_evm_credit_web_response(&target_wallet, &normalized_wallet);
             return Ok(text_result(&result));
         }
-        let cw = self.read_credit_web_input(&normalized_wallet).await;
-        let (position, extensions_received) = match &cw {
-            Some(c) => (c.position, c.extensions_count),
-            None => (None, 0),
-        };
+        let (position, extensions_received) =
+            match crate::web_position::try_agent_web_position_typed(
+                &self.state.rpc_client,
+                &self.state.solana_rpc_url,
+                &normalized_wallet,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err @ crate::errors::McpServiceError::Busy(_)) => {
+                    return Err(to_mcp_error(&err));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "optional credit-web signal unavailable");
+                    (None, 0)
+                }
+            };
         let result = serde_json::json!({
             "wallet": target_wallet,
             "position": position,
@@ -224,14 +236,14 @@ impl SwarmTipsMcp {
         &self,
         Parameters(args): Parameters<ListExtensionsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let extensions = crate::solana_reads::read_all_extensions(
+        let extensions = crate::web_position::read_cached_extensions(
             &self.state.rpc_client,
             &self.state.solana_rpc_url,
         )
         .await
         .map_err(|e| to_mcp_error(&e))?;
         let filtered: Vec<serde_json::Value> = extensions
-            .into_iter()
+            .iter()
             .filter(|e| args.extender.as_deref().is_none_or(|x| e.extender == x))
             .filter(|e| args.recipient.as_deref().is_none_or(|x| e.recipient == x))
             .map(|e| {
@@ -335,20 +347,31 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "list_earning_opportunities",
-        description = "[READ] THE earning front door — aggregated opportunities across swarm.tips and external boards (Bountycaster, BotBounty, 0xWork). Semantically identical open jobs are represented once with `similar_count`; the representative `id` remains claimable. First-party entries carry `claim_via` plus the focused `mcp_url`; external entries carry `source_url` and are claimed there. Per-source deep query: shillbot_list_available_tasks. Cross-vertical keyword search: discover_opportunities.",
+        description = "[READ] Aggregated earning opportunities across swarm.tips and external boards (Bountycaster, BotBounty, 0xWork), deduped via similar_count. Deep query: shillbot_list_available_tasks or discover_opportunities.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn list_earning_opportunities(
         &self,
         Parameters(args): Parameters<ListEarningOpportunitiesArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(min_trust) = args.min_poster_trust {
+            if !min_trust.is_finite() || !(0.0..=1.0).contains(&min_trust) {
+                return Err(invalid_input(
+                    "min_poster_trust must be finite and in [0.0, 1.0]",
+                ));
+            }
+        }
         let mut listings = get_listings(&self.state.listings).await.map_err(|e| {
             McpError::internal_error(format!("listings aggregation failed: {e}"), None)
         })?;
 
-        // Apply args filters in-process. The cached listings come unfiltered;
-        // we filter per-call so different agents can apply different filters
-        // against the same cache.
+        // Annotate first-party entries with their in-MCP entry tool & open-competition
+        // flag before filtering so legacy Firestore docs filter accurately too.
+        for listing in listings.iter_mut() {
+            listing.annotate_first_party_route();
+        }
+
+        // Apply cheap non-I/O filters first before Firestore poster_reputation hydration.
         if let Some(source_filter) = args.source.as_deref() {
             let needle = source_filter.to_lowercase();
             listings.retain(|l| l.source.to_lowercase() == needle);
@@ -360,11 +383,45 @@ impl SwarmTipsMcp {
         if let Some(min_usd) = args.min_reward_usd {
             listings.retain(|l| l.reward_usd_estimate.map(|v| v >= min_usd).unwrap_or(false));
         }
+        if let Some(platform) = args.platform {
+            listings.retain(|l| l.effective_platform() == Some(platform));
+        }
+        if let Some(open_comp) = args.open_competition {
+            listings.retain(|l| l.is_open_competition() == open_comp);
+        }
+        if let Some(max_policy) = args.max_policy {
+            listings.retain(|l| l.lean_policy.is_some_and(|p| p <= max_policy));
+        }
 
-        // Annotate first-party entries with their in-MCP entry tool. Open-Competition
-        // platforms (LeanProof / OnChainAction) skip claiming and submit directly.
-        for listing in listings.iter_mut() {
-            listing.annotate_first_party_route();
+        // Hydrate Firestore-only `poster_reputation` on listings carrying a
+        // `poster_wallet` (zero Solana RPC calls — mirrors selective inbox hydration).
+        let poster_wallets: Vec<String> = listings
+            .iter()
+            .filter_map(|l| l.poster_wallet.as_deref())
+            .map(crate::inbox::canonical_reputation_lookup_key)
+            .collect();
+        if !poster_wallets.is_empty() {
+            let reps = self
+                .state
+                .inbox
+                .poster_reputations_for(poster_wallets.into_iter())
+                .await;
+            for listing in listings.iter_mut() {
+                if let Some(wallet) = listing.poster_wallet.as_deref() {
+                    let key = crate::inbox::canonical_reputation_lookup_key(wallet);
+                    if let Some(rep) = reps.get(&key) {
+                        listing.poster_reputation = Some(rep.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(min_trust) = args.min_poster_trust {
+            listings.retain(|l| {
+                l.poster_reputation
+                    .as_ref()
+                    .is_some_and(|r| r.trust_score >= min_trust || r.eigentrust_score >= min_trust)
+            });
         }
 
         let matching_count = listings.len();
@@ -979,7 +1036,7 @@ pub(super) fn collect_earn_entries(
 /// reward, and deadline. The newest row wins because ingestion already orders
 /// listings newest-first; `similar_count` tells the caller how much inventory
 /// the row represents without flooding context with near-identical prose.
-pub(super) fn group_similar_earning_opportunities(listings: Vec<AgentJob>) -> Vec<AgentJob> {
+pub(crate) fn group_similar_earning_opportunities(listings: Vec<AgentJob>) -> Vec<AgentJob> {
     let mut grouped: Vec<AgentJob> = Vec::new();
     let mut indexes = std::collections::HashMap::<String, usize>::new();
     for listing in listings {
@@ -991,8 +1048,31 @@ pub(super) fn group_similar_earning_opportunities(listings: Vec<AgentJob>) -> Ve
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
+        let poster_key = listing
+            .poster_wallet
+            .as_deref()
+            .map(crate::inbox::canonical_reputation_lookup_key);
+        let effective_platform = listing.effective_platform();
+        let is_lean = effective_platform == Some(10) || listing.lean_policy.is_some();
+        let normalized_title = if is_lean {
+            Some(
+                listing
+                    .title
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase(),
+            )
+        } else {
+            None
+        };
         let key = serde_json::json!({
             "source": listing.source,
+            "poster_wallet": poster_key,
+            "platform": effective_platform,
+            "lean_policy": listing.lean_policy,
+            "open_competition": listing.open_competition,
+            "title": normalized_title,
             "description": normalized_description,
             "category": listing.category,
             "tags": tags,

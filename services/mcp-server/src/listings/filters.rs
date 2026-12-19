@@ -65,6 +65,10 @@ mod tests {
             escrow: true,
             posted_at: Utc::now(),
             deadline: None,
+            poster_wallet: None,
+            platform: None,
+            lean_policy: None,
+            open_competition: None,
         }
     }
 

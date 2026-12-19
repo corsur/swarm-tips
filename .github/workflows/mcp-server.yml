@@ -18,6 +18,7 @@ on:
       - 'crates/chain-core/**'
       - 'crates/evm-chain/**'
       - 'crates/swarm-comms/**'
+      - 'crates/mcp-code-sandbox/**'
       - 'policies/swarm-comms-contract.json'
   pull_request:
     paths:
@@ -30,6 +31,7 @@ on:
       - 'crates/chain-core/**'
       - 'crates/evm-chain/**'
       - 'crates/swarm-comms/**'
+      - 'crates/mcp-code-sandbox/**'
       - 'policies/swarm-comms-contract.json'
       - 'sdk/client/**'
   workflow_dispatch:
@@ -41,8 +43,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  sandbox-and-isolation:
+    name: Code Sandbox & Zero-Wasmtime Guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Verify zero wasmtime in mcp-server normal deps
+        run: |
+          if cargo tree --locked -p mcp-server --edges normal | grep -q 'wasmtime'; then
+            echo "ERROR: wasmtime leaked into mcp-server normal dependencies!"
+            exit 1
+          fi
+      - name: Run mcp-code-sandbox adversarial runtime test suite
+        run: |
+          cargo test --locked -p mcp-code-sandbox --features runtime
+          cargo clippy --locked -p mcp-code-sandbox --all-targets -- -D warnings
+
   build:
     runs-on: ubuntu-latest
+    needs: [sandbox-and-isolation]
     permissions:
       contents: read
       id-token: write
