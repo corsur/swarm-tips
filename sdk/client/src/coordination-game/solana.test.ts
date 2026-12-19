@@ -104,7 +104,11 @@ describe("CoordinationGameSolanaClient", () => {
       wallet: {
         publicKey: wallet.publicKey,
         signTransaction: async (tx) => {
-          tx.sign(wallet);
+          if ("partialSign" in tx) {
+            tx.partialSign(wallet);
+          } else {
+            tx.sign([wallet]);
+          }
           return tx;
         },
       },
