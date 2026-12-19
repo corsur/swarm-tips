@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![deny(warnings)]
 #![deny(clippy::all)]
 
@@ -6,12 +7,25 @@
 //! Defends against:
 //! - Non-HTTPS downgrade (`http://`, `file://`, `ftp://`, `gopher://`)
 //! - Trailing-dot FQDN filter bypasses (`https://metadata.google.internal./`, `https://svc.run.app./`)
+//! - Internal Swarm/GCP domains (`swarm.tips`, `shillbot.org`, `coordination.game`, `*.run.app`,
+//!   `*.internal`, `*.googleapis.com`) including uppercase, trailing-dot, and IDNA variants
 //! - Cloud metadata (`169.254.169.254`, `metadata.google.internal`), loopback, RFC1918, CGNAT,
-//!   multicast, benchmarking, unique-local (`fc00::/7`), link-local (`fe80::/10`), NAT64 (`64:ff9b::/96`),
-//!   6to4 (`2002::/16`), Teredo (`2001::/32`), and IPv4-mapped IPv6 (`::ffff:0:0/96`)
+//!   multicast, benchmarking, unique-local (`fc00::/7`), link-local (`fe80::/10`),
+//!   NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/32`),
+//!   and IPv4-mapped IPv6 (`::ffff:0:0/96`)
 //! - DNS rebinding TOCTOU between resolution check and socket connect (via `PinnedPublicTarget`)
-//! - Open redirect chains (`301`/`302`/`307`/`308` to internal hosts)
-//! - Unbounded response-body memory exhaustion (streamed chunk ceiling)
+//! - Open redirect chains (`301`/`302`/`307`/`308` to internal or non-allowlisted hosts)
+//! - Unbounded request/response-body memory exhaustion (pre-send request ceiling + streamed chunk ceiling)
+
+pub mod external;
+
+pub use external::{
+    is_forbidden_caller_header, resolve_and_pin_external_url, resolve_and_pin_external_url_before,
+    validate_allowed_host_pattern, validate_external_url, ExternalFetchError,
+    ExternalProviderPolicy, DEFAULT_EXTERNAL_CONNECT_TIMEOUT, DEFAULT_EXTERNAL_MAX_REQUEST_BYTES,
+    DEFAULT_EXTERNAL_MAX_RESPONSE_BYTES, DEFAULT_EXTERNAL_TIMEOUT, HARD_MAX_EXTERNAL_REQUEST_BYTES,
+    HARD_MAX_EXTERNAL_RESPONSE_BYTES,
+};
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -27,6 +41,11 @@ pub const DEFAULT_FORBIDDEN_HOSTS: &[&str] = &[
     "instance-data",
     "run.app",
     "googleapis.com",
+    "internal",
+    "local",
+    "swarm.tips",
+    "shillbot.org",
+    "coordination.game",
 ];
 pub const DEFAULT_FORBIDDEN_HOST_SUFFIXES: &[&str] = &[
     ".run.app",
@@ -37,6 +56,40 @@ pub const DEFAULT_FORBIDDEN_HOST_SUFFIXES: &[&str] = &[
     ".nip.io",
     ".sslip.io",
     ".xip.io",
+    ".swarm.tips",
+    ".shillbot.org",
+    ".coordination.game",
+];
+
+/// Complete defense-in-depth internal-domain denylist enforced unconditionally by
+/// `ExternalProviderPolicy` and `is_internal_domain_host` (cannot be overridden by allowlists).
+pub const INTERNAL_DENYLIST_DOMAINS: &[&str] = &[
+    "swarm.tips",
+    "shillbot.org",
+    "coordination.game",
+    "run.app",
+    "internal",
+    "googleapis.com",
+    "localhost",
+    "local",
+    "metadata",
+    "instance-data",
+    "nip.io",
+    "sslip.io",
+    "xip.io",
+];
+
+/// Core internal Swarm/GCP domains ALWAYS blocked by `validate_public_url` regardless of
+/// custom `FetchPolicy::with_forbidden_hosts` / `with_forbidden_host_suffixes` overrides.
+const ALWAYS_FORBIDDEN_INTERNAL_DOMAINS: &[&str] = &[
+    "swarm.tips",
+    "shillbot.org",
+    "coordination.game",
+    "run.app",
+    "internal",
+    "localhost",
+    "metadata",
+    "instance-data",
 ];
 
 #[derive(Debug, Clone)]
@@ -193,8 +246,9 @@ pub fn ipv6_is_non_global(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
     // Strict IANA global unicast allowlist: reject everything outside `2000::/3`
     // (covers loopback, unspecified, multicast, ULA `fc00::/7`, link-local `fe80::/10`,
-    // deprecated site-local `fec0::/10`, NAT64 `64:ff9b::/96`, IPv4-compatible `::/96`,
-    // IPv4-translated `::ffff:0:0:0/96`, discard `100::/64`, and all reserved space).
+    // deprecated site-local `fec0::/10`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`,
+    // IPv4-compatible `::/96`, IPv4-translated `::ffff:0:0:0/96`, discard `100::/64`,
+    // and all reserved space).
     if (s[0] & 0xe000) != 0x2000 {
         return true;
     }
@@ -226,6 +280,67 @@ pub fn ip_is_non_global(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => ipv4_is_non_global(v4),
         IpAddr::V6(v6) => ipv6_is_non_global(v6),
     }
+}
+
+fn is_domain_dot(c: char) -> bool {
+    matches!(c, '.' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}')
+}
+
+/// Normalize a domain hostname via UTS #46 / IDNA (`url::Host::parse`), trimming outer
+/// whitespace and trailing ASCII/Unicode dots, and lowercasing to canonical ASCII/punycode.
+/// Returns `None` for empty inputs, IP literals, embedded whitespace/control characters, or
+/// syntactically invalid hostnames.
+pub fn normalize_host_for_denylist(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(is_domain_dot);
+    if stripped.is_empty() {
+        return None;
+    }
+    match Host::parse(stripped) {
+        Ok(Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            let final_stripped = lower.trim_end_matches('.');
+            if final_stripped.is_empty() {
+                None
+            } else {
+                Some(final_stripped.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Exact apex or strict label-boundary subdomain match (never matches partial suffixes
+/// like `notswarm.tips` against `swarm.tips`).
+pub fn host_matches_domain_or_subdomain(normalized_host: &str, domain: &str) -> bool {
+    normalized_host == domain
+        || (normalized_host.len() > domain.len()
+            && normalized_host.ends_with(domain)
+            && normalized_host.as_bytes()[normalized_host.len() - domain.len() - 1] == b'.')
+}
+
+/// Returns `true` when `raw_host` (case-insensitive, stripping whitespace & trailing dots,
+/// and normalizing IDNA/punycode) resolves to an apex or subdomain of any Swarm, GCP, or
+/// local internal domain (`swarm.tips`, `shillbot.org`, `coordination.game`, `*.run.app`,
+/// `*.internal`, `*.googleapis.com`, `localhost`, etc.).
+pub fn is_internal_domain_host(raw_host: &str) -> bool {
+    if let Some(norm) = normalize_host_for_denylist(raw_host) {
+        return INTERNAL_DENYLIST_DOMAINS
+            .iter()
+            .any(|denied| host_matches_domain_or_subdomain(&norm, denied));
+    }
+    let fallback = raw_host
+        .trim()
+        .trim_start_matches("*.")
+        .trim_end_matches(is_domain_dot)
+        .to_ascii_lowercase();
+    !fallback.is_empty()
+        && INTERNAL_DENYLIST_DOMAINS
+            .iter()
+            .any(|denied| host_matches_domain_or_subdomain(&fallback, denied))
 }
 
 /// Pure, synchronous URL boundary validation (no DNS I/O).
@@ -264,7 +379,11 @@ pub fn validate_public_url(
             if stripped.is_empty() || lower.ends_with('.') {
                 return Err(SafeFetchError::ForbiddenHost(lower));
             }
-            let forbidden = policy.forbidden_hosts.contains(&stripped)
+            let always_internal = ALWAYS_FORBIDDEN_INTERNAL_DOMAINS
+                .iter()
+                .any(|denied| host_matches_domain_or_subdomain(stripped, denied));
+            let forbidden = always_internal
+                || policy.forbidden_hosts.contains(&stripped)
                 || policy
                     .forbidden_host_suffixes
                     .iter()
@@ -333,7 +452,7 @@ pub fn join_redirect_location(base_url: &Url, location: &str) -> Result<Url, Saf
         .map_err(|e| SafeFetchError::InvalidRedirectLocation(e.to_string()))
 }
 
-fn pin_resolved_addrs(
+pub(crate) fn pin_resolved_addrs(
     validated: ValidatedUrl,
     resolved: impl IntoIterator<Item = SocketAddr>,
 ) -> Result<PinnedPublicTarget, SafeFetchError> {
@@ -412,6 +531,9 @@ pub mod reqwest_client {
     use super::{
         join_redirect_location, resolve_and_pin_public_url_before, FetchPolicy, PinnedPublicTarget,
         SafeFetchError,
+    };
+    pub use crate::external::reqwest_ext::{
+        safe_get_with_policy, safe_post_with_policy, safe_request_with_policy,
     };
     use std::future::Future;
 
@@ -1103,6 +1225,618 @@ mod tests {
         .expect_err("zero total_timeout must fail closed");
         assert!(matches!(zero_err, SafeFetchError::HttpClient(_)));
     }
+
+    #[test]
+    fn internal_swarm_and_gcp_domains_blocked_across_apex_subdomain_case_trailing_dot_and_idna() {
+        let strict = FetchPolicy::strict_domain_only(64 * 1024);
+        let webhook = FetchPolicy::webhook(16 * 1024, 10);
+
+        let blocked_hosts = [
+            "swarm.tips",
+            "api.swarm.tips",
+            "a.b.swarm.tips",
+            "SWARM.TIPS",
+            "API.SWARM.TIPS.",
+            "swarm.tips.",
+            "  swarm.tips.  ",
+            "shillbot.org",
+            "api.shillbot.org",
+            "api.shillbot.org.",
+            "API.SHILLBOT.ORG.",
+            "coordination.game",
+            "sub.coordination.game",
+            "sub.coordination.game.",
+            "SUB.COORDINATION.GAME.",
+            "run.app",
+            "foo.run.app",
+            "foo.run.app.",
+            "FOO.RUN.APP.",
+            "internal",
+            "foo.internal",
+            "metadata.google.internal",
+            "metadata.google.internal.",
+            "METADATA.GOOGLE.INTERNAL.",
+            "googleapis.com",
+            "storage.googleapis.com",
+            "storage.googleapis.com.",
+            // Fullwidth / IDNA dot variants normalized by UTS #46
+            "\u{ff53}\u{ff57}\u{ff41}\u{ff52}\u{ff4d}.\u{ff54}\u{ff49}\u{ff50}\u{ff53}",
+            "api\u{3002}shillbot\u{3002}org\u{3002}",
+            "sub\u{ff0e}coordination\u{ff0e}game\u{ff0e}",
+        ];
+
+        for host in blocked_hosts {
+            assert!(
+                is_internal_domain_host(host),
+                "is_internal_domain_host must block {host:?}"
+            );
+            let url = format!("https://{}/secret", host.trim());
+            assert!(
+                matches!(
+                    validate_public_url(&url, &strict),
+                    Err(SafeFetchError::ForbiddenHost(_))
+                ),
+                "strict validate_public_url must reject {url:?}"
+            );
+            assert!(
+                matches!(
+                    validate_public_url(&url, &webhook),
+                    Err(SafeFetchError::ForbiddenHost(_))
+                ),
+                "webhook validate_public_url must reject {url:?}"
+            );
+
+            // Even if a broken caller tries to allowlist the host in ExternalProviderPolicy,
+            // the internal-domain denylist ALWAYS overrides the allowlist.
+            let hostile_policy = ExternalProviderPolicy::new(vec![host.trim().to_string()]);
+            assert!(
+                matches!(
+                    validate_external_url(&url, &hostile_policy),
+                    Err(ExternalFetchError::SafeFetch(
+                        SafeFetchError::ForbiddenHost(_)
+                    ))
+                ),
+                "ExternalProviderPolicy must never permit internal host {url:?}"
+            );
+        }
+
+        // Non-internal lookalikes must NOT be falsely classified as internal.
+        for allowed in [
+            "api.github.com",
+            "notswarm.tips",
+            "myshillbot.org",
+            "mycoordination.game",
+            "notrun.app",
+            "example.internal-docs.org",
+        ] {
+            assert!(
+                !is_internal_domain_host(allowed),
+                "must not false-positive on public host {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_loopback_link_local_cgnat_nat64_and_mapped_ips_are_blocked() {
+        let webhook = FetchPolicy::webhook(16 * 1024, 10);
+        let ext_policy = ExternalProviderPolicy::new(vec!["api.example.com".to_string()]);
+
+        let blocked_ips = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "3fff::1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1::1",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+        ];
+
+        for ip_str in blocked_ips {
+            let ip: IpAddr = ip_str.parse().expect("valid ip literal");
+            assert!(
+                ip_is_non_global(ip),
+                "{ip_str} must be classified as non-global"
+            );
+            let url = match ip {
+                IpAddr::V4(_) => format!("https://{ip_str}/meta"),
+                IpAddr::V6(_) => format!("https://[{ip_str}]/meta"),
+            };
+            assert!(
+                matches!(
+                    validate_public_url(&url, &webhook),
+                    Err(SafeFetchError::ForbiddenAddress(_))
+                ),
+                "validate_public_url must reject {url}"
+            );
+            assert!(
+                matches!(
+                    validate_external_url(&url, &ext_policy),
+                    Err(ExternalFetchError::SafeFetch(
+                        SafeFetchError::ForbiddenAddress(_)
+                    ))
+                ),
+                "validate_external_url must reject {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_provider_allowlist_matching_and_denylist_override() {
+        let policy = ExternalProviderPolicy::new(vec![
+            "api.github.com".to_string(),
+            "*.example.com".to_string(),
+        ]);
+        assert!(policy.validate().is_ok());
+
+        // Exact & wildcard allowlist hits succeed (case-insensitive).
+        assert!(validate_external_url("https://api.github.com/repos/a/b", &policy).is_ok());
+        assert!(validate_external_url("https://API.GITHUB.COM/repos/a/b", &policy).is_ok());
+        assert!(validate_external_url("https://sub.example.com/v1", &policy).is_ok());
+        assert!(validate_external_url("https://a.b.example.com/v1", &policy).is_ok());
+
+        // Non-allowlisted hosts fail closed with HostNotAllowlisted.
+        assert_eq!(
+            validate_external_url("https://gist.github.com/u/1", &policy).unwrap_err(),
+            ExternalFetchError::HostNotAllowlisted("gist.github.com".to_string())
+        );
+        assert_eq!(
+            validate_external_url("https://example.com/apex", &policy).unwrap_err(),
+            ExternalFetchError::HostNotAllowlisted("example.com".to_string())
+        );
+        assert_eq!(
+            validate_external_url("https://notexample.com/v1", &policy).unwrap_err(),
+            ExternalFetchError::HostNotAllowlisted("notexample.com".to_string())
+        );
+
+        // Trailing dot and HTTP downgrade fail closed.
+        assert!(matches!(
+            validate_external_url("https://api.github.com./repos/a/b", &policy),
+            Err(ExternalFetchError::SafeFetch(
+                SafeFetchError::ForbiddenHost(_)
+            ))
+        ));
+        assert_eq!(
+            validate_external_url("http://api.github.com/repos/a/b", &policy).unwrap_err(),
+            ExternalFetchError::SafeFetch(SafeFetchError::NonHttpsScheme)
+        );
+
+        // Internal-domain wildcards or exact entries cannot be registered in policy.
+        for bad_pattern in [
+            "swarm.tips",
+            "*.swarm.tips",
+            "*.shillbot.org",
+            "*.coordination.game",
+            "*.run.app",
+            "*.internal",
+            "*.googleapis.com",
+            "metadata.google.internal",
+            "*.com",
+        ] {
+            let bad = ExternalProviderPolicy::new(vec![bad_pattern.to_string()]);
+            assert!(
+                bad.validate().is_err(),
+                "policy with {bad_pattern:?} must fail validation"
+            );
+        }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn external_redirect_hop_validates_denylist_allowlist_ips_and_strips_cross_origin_secrets(
+    ) {
+        use reqwest::header::{HeaderMap, HeaderValue, LOCATION};
+        use reqwest::Method;
+
+        let public_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let policy = ExternalProviderPolicy::new(vec!["*.example.com".to_string()])
+            .with_injected_header("Authorization", "Bearer provider-secret");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        let resolve_public = |url: String| {
+            let policy = policy.clone();
+            async move {
+                let validated = validate_external_url(&url, &policy)?;
+                Ok(pin_resolved_addrs(validated, [public_addr])?)
+            }
+        };
+
+        // 1. Redirect to internal Swarm / GCP domains is blocked immediately.
+        for internal_loc in [
+            "https://swarm.tips/admin",
+            "https://api.shillbot.org./tasks",
+            "https://sub.coordination.game/internal",
+            "https://svc.run.app/secret",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://storage.googleapis.com/private",
+        ] {
+            let err = external::reqwest_ext::execute_external_hop_loop_with_deadline(
+                Method::GET,
+                "https://api.example.com/start",
+                &policy,
+                None,
+                deadline,
+                resolve_public,
+                |_, _, _, _| async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(LOCATION, HeaderValue::from_str(internal_loc).unwrap());
+                    Ok(reqwest_client::SafeResponse {
+                        status: 302,
+                        headers,
+                        body: Vec::new(),
+                    })
+                },
+            )
+            .await
+            .expect_err("redirect to internal domain must fail");
+            assert!(
+                matches!(
+                    err,
+                    ExternalFetchError::SafeFetch(SafeFetchError::ForbiddenHost(_))
+                ),
+                "expected ForbiddenHost for redirect to {internal_loc}, got {err:?}"
+            );
+        }
+
+        // 2. Redirect to non-allowlisted external host is blocked with HostNotAllowlisted.
+        let unlisted_err = external::reqwest_ext::execute_external_hop_loop_with_deadline(
+            Method::GET,
+            "https://api.example.com/start",
+            &policy,
+            None,
+            deadline,
+            resolve_public,
+            |_, _, _, _| async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    LOCATION,
+                    HeaderValue::from_static("https://evil.other-domain.org/exfil"),
+                );
+                Ok(reqwest_client::SafeResponse {
+                    status: 302,
+                    headers,
+                    body: Vec::new(),
+                })
+            },
+        )
+        .await
+        .expect_err("redirect to non-allowlisted host must fail");
+        assert_eq!(
+            unlisted_err,
+            ExternalFetchError::HostNotAllowlisted("evil.other-domain.org".to_string())
+        );
+
+        // 3. Redirect to allowlisted subdomain resolving to NAT64/metadata IP fails with ForbiddenAddress.
+        let rebind_err = external::reqwest_ext::execute_external_hop_loop_with_deadline(
+            Method::GET,
+            "https://api.example.com/start",
+            &policy,
+            None,
+            deadline,
+            |url| {
+                let policy = policy.clone();
+                async move {
+                    let validated = validate_external_url(&url, &policy)?;
+                    let ip: IpAddr = if validated.host == "rebind.example.com" {
+                        "64:ff9b:1::a9fe:a9fe".parse().unwrap()
+                    } else {
+                        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))
+                    };
+                    Ok(pin_resolved_addrs(validated, [SocketAddr::new(ip, 443)])?)
+                }
+            },
+            |_, _, _, _| async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    LOCATION,
+                    HeaderValue::from_static("https://rebind.example.com/secret"),
+                );
+                Ok(reqwest_client::SafeResponse {
+                    status: 302,
+                    headers,
+                    body: Vec::new(),
+                })
+            },
+        )
+        .await
+        .expect_err("redirect to NAT64 IP must fail");
+        assert!(matches!(
+            rebind_err,
+            ExternalFetchError::SafeFetch(SafeFetchError::ForbiddenAddress(_))
+        ));
+
+        // 4. Redirect to another allowlisted subdomain succeeds AND marks same_origin=false so
+        // injected credentials are not leaked cross-origin.
+        let mut hop_origins = Vec::new();
+        let ok = external::reqwest_ext::execute_external_hop_loop_with_deadline(
+            Method::POST,
+            "https://api.example.com/start",
+            &policy,
+            Some(b"{}".to_vec()),
+            deadline,
+            resolve_public,
+            |method, target, body, same_origin| {
+                hop_origins.push((
+                    target.host.clone(),
+                    method.clone(),
+                    body.is_some(),
+                    same_origin,
+                ));
+                async move {
+                    if target.host == "api.example.com" {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            LOCATION,
+                            HeaderValue::from_static("https://cdn.example.com/result"),
+                        );
+                        Ok(reqwest_client::SafeResponse {
+                            status: 302,
+                            headers,
+                            body: Vec::new(),
+                        })
+                    } else {
+                        Ok(reqwest_client::SafeResponse {
+                            status: 200,
+                            headers: HeaderMap::new(),
+                            body: b"ok".to_vec(),
+                        })
+                    }
+                }
+            },
+        )
+        .await
+        .expect("allowlisted redirect hop must succeed");
+        assert_eq!(ok.status, 200);
+        assert_eq!(
+            hop_origins,
+            vec![
+                ("api.example.com".to_string(), Method::POST, true, true),
+                ("cdn.example.com".to_string(), Method::GET, false, false),
+            ]
+        );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn external_bounded_post_streaming_response_and_header_isolation() {
+        use wiremock::matchers::{header, header_exists, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+
+        let policy = ExternalProviderPolicy::new(vec!["127.0.0.1".to_string()])
+            .with_allow_loopback_for_tests(port)
+            .with_max_response_bytes(1024)
+            .with_injected_header("X-Provider-Key", "super-secret-provider-key");
+
+        // Debug representation must never leak injected secret values.
+        let dbg = format!("{policy:?}");
+        assert!(!dbg.contains("super-secret-provider-key"));
+        assert!(dbg.contains("X-Provider-Key"));
+
+        // 1. Oversized POST (> 64 KiB default) rejected BEFORE touching the wire.
+        let oversized = vec![b'a'; HARD_MAX_EXTERNAL_REQUEST_BYTES + 1];
+        let req_err = reqwest_client::safe_post_with_policy(
+            &format!("{}/submit", server.uri()),
+            &policy,
+            &[],
+            &oversized,
+            Some("application/json"),
+            Some("safe-http-fetch-test"),
+        )
+        .await
+        .expect_err("oversized POST must be rejected before send");
+        assert_eq!(
+            req_err,
+            ExternalFetchError::RequestTooLarge {
+                max: HARD_MAX_EXTERNAL_REQUEST_BYTES
+            }
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "oversized POST must send zero bytes on the wire"
+        );
+
+        // 2. Caller Authorization/Cookie/Swarm/Proxy headers are stripped, provider header injected.
+        Mock::given(method("POST"))
+            .and(path("/echo"))
+            .and(header("x-provider-key", "super-secret-provider-key"))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"{\"ok\":true}"))
+            .mount(&server)
+            .await;
+
+        let caller_headers = vec![
+            (
+                "Authorization".to_string(),
+                "Bearer leaked-user-jwt".to_string(),
+            ),
+            ("Cookie".to_string(), "session=secret".to_string()),
+            ("X-Swarm-Internal".to_string(), "admin".to_string()),
+            ("X-Forwarded-For".to_string(), "127.0.0.1".to_string()),
+            ("Proxy-Authorization".to_string(), "Basic abc".to_string()),
+            ("Accept".to_string(), "application/json".to_string()),
+        ];
+        let ok = reqwest_client::safe_post_with_policy(
+            &format!("{}/echo", server.uri()),
+            &policy,
+            &caller_headers,
+            b"{\"q\":\"rust\"}",
+            Some("application/json"),
+            None,
+        )
+        .await
+        .expect("bounded POST with sanitized headers must succeed");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, b"{\"ok\":true}");
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        for forbidden in [
+            "authorization",
+            "cookie",
+            "x-swarm-internal",
+            "x-forwarded-for",
+            "proxy-authorization",
+        ] {
+            assert!(
+                !recorded[0].headers.contains_key(forbidden),
+                "forbidden caller header {forbidden} must not be sent upstream"
+            );
+        }
+
+        // 3. Oversized streaming response (> max_response_bytes) is rejected cleanly.
+        Mock::given(method("GET"))
+            .and(path("/big"))
+            .and(header_exists("x-provider-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'z'; 2048]))
+            .mount(&server)
+            .await;
+        let big_err = reqwest_client::safe_get_with_policy(
+            &format!("{}/big", server.uri()),
+            &policy,
+            &[],
+            None,
+        )
+        .await
+        .expect_err("response > 1024 bytes must fail");
+        assert_eq!(
+            big_err,
+            ExternalFetchError::SafeFetch(SafeFetchError::ResponseTooLarge { max: 1024 })
+        );
+
+        // 4. Hard 1 MiB ceiling clamps even an explicitly huge policy max_response_bytes.
+        let huge_policy = ExternalProviderPolicy::new(vec!["127.0.0.1".to_string()])
+            .with_allow_loopback_for_tests(port)
+            .with_max_response_bytes(10 * 1024 * 1024);
+        assert_eq!(
+            huge_policy.effective_max_response_bytes(),
+            HARD_MAX_EXTERNAL_RESPONSE_BYTES
+        );
+        Mock::given(method("GET"))
+            .and(path("/over-1mib"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
+                b'y';
+                HARD_MAX_EXTERNAL_RESPONSE_BYTES
+                    + 1
+            ]))
+            .mount(&server)
+            .await;
+        let cap_err = reqwest_client::safe_get_with_policy(
+            &format!("{}/over-1mib", server.uri()),
+            &huge_policy,
+            &[],
+            None,
+        )
+        .await
+        .expect_err("response > 1 MiB hard ceiling must fail");
+        assert_eq!(
+            cap_err,
+            ExternalFetchError::SafeFetch(SafeFetchError::ResponseTooLarge {
+                max: HARD_MAX_EXTERNAL_RESPONSE_BYTES
+            })
+        );
+
+        // 5. Real HTTP redirect from loopback server to swarm.tips or metadata IP is blocked.
+        Mock::given(method("GET"))
+            .and(path("/redir-swarm"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "https://swarm.tips/admin"),
+            )
+            .mount(&server)
+            .await;
+        let redir_swarm = reqwest_client::safe_get_with_policy(
+            &format!("{}/redir-swarm", server.uri()),
+            &policy,
+            &[],
+            None,
+        )
+        .await
+        .expect_err("redirect to swarm.tips must be blocked");
+        assert!(matches!(
+            redir_swarm,
+            ExternalFetchError::SafeFetch(SafeFetchError::ForbiddenHost(_))
+        ));
+
+        Mock::given(method("GET"))
+            .and(path("/redir-meta"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "http://169.254.169.254/latest/meta-data"),
+            )
+            .mount(&server)
+            .await;
+        let redir_meta = reqwest_client::safe_get_with_policy(
+            &format!("{}/redir-meta", server.uri()),
+            &policy,
+            &[],
+            None,
+        )
+        .await
+        .expect_err("redirect to metadata IP must be blocked");
+        assert!(matches!(
+            redir_meta,
+            ExternalFetchError::SafeFetch(SafeFetchError::ForbiddenAddress(_))
+        ));
+
+        // 6. Real chunked Transfer-Encoding stream (no Content-Length header) stops at ceiling.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let chunk_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let chunk_port = chunk_listener.local_addr().expect("addr").port();
+        let chunk_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = chunk_listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(header).await;
+                // Stream 3 chunks of 512 bytes (= 1536 > 1024 max_response_bytes).
+                let chunk_data = vec![b'c'; 512];
+                for _ in 0..3 {
+                    let _ = sock.write_all(b"200\r\n").await;
+                    let _ = sock.write_all(&chunk_data).await;
+                    let _ = sock.write_all(b"\r\n").await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let chunk_policy = ExternalProviderPolicy::new(vec!["127.0.0.1".to_string()])
+            .with_allow_loopback_for_tests(chunk_port)
+            .with_max_response_bytes(1024);
+        let chunk_err = reqwest_client::safe_get_with_policy(
+            &format!("http://127.0.0.1:{chunk_port}/stream"),
+            &chunk_policy,
+            &[],
+            None,
+        )
+        .await
+        .expect_err("chunked streaming response > 1024 bytes must fail");
+        assert_eq!(
+            chunk_err,
+            ExternalFetchError::SafeFetch(SafeFetchError::ResponseTooLarge { max: 1024 })
+        );
+        let _ = chunk_server.await;
+    }
 }
 
 #[allow(unexpected_cfgs)]
@@ -1199,7 +1933,7 @@ mod kani_proofs {
 
         /// Exhaustive across all 2^32 IPv4 addresses embedded inside IPv6:
         /// - IPv4-mapped `::ffff:a.b.c.d` matches `ipv4_is_non_global` identically,
-        /// - NAT64 `64:ff9b::a.b.c.d` rejects every non-global IPv4,
+        /// - NAT64 `64:ff9b::a.b.c.d` and `64:ff9b:1::/48` reject every embedded IPv4,
         /// - 6to4 `2002:aabb:ccdd::/48` rejects every non-global IPv4.
         #[kani::proof]
         fn verify_ipv6_embedded_ipv4_ssrf_rejected() {
@@ -1221,6 +1955,9 @@ mod kani_proofs {
             if v4_blocked {
                 assert!(ipv6_is_non_global(nat64));
             }
+            // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+            let nat64_local = Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, hi, lo);
+            assert!(ipv6_is_non_global(nat64_local));
             // 6to4 2002::/16 with arbitrary suffix
             let tail: [u16; 5] = kani::any();
             let six_to_four =

@@ -3473,6 +3473,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp-external-egress"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http",
+ "reqwest 0.12.28",
+ "safe-http-fetch",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "mcp-server"
 version = "0.7.1"
 dependencies = [

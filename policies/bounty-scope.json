@@ -258,6 +258,24 @@
       "notes": "Phase 3 Zero-IAM Wasmtime + pinned Zero-WASI QuickJS-NG WebSocket sandbox, WS RPC client, and 3+1 priority slot pool. Cash SOL bounties OFF by default until blind internal adversarial audit completes and founder promotes to in_scope."
     },
     {
+      "id": "mcp-external-egress",
+      "name": "Isolated External Tool Egress Proxy (mcp-external-egress)",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "crates/mcp-external-egress"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "xtask-guards.yml"
+      ],
+      "notes": "Isolated SSRF-hardened external API egress proxy for declarative MCP provider tools. Cash bounties OFF until pre-bounty blind internal audit completes and founder promotes to in_scope."
+    },
+    {
       "id": "examples",
       "name": "Runnable Examples & Experimental Workers",
       "status": "out_of_scope",
