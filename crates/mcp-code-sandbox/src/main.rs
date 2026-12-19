@@ -28,7 +28,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS);
 
     let engine = SandboxEngine::new().context("failed to initialize SandboxEngine")?;
-    let state = AppState::new(engine, max_concurrent_runs);
+    let ceilings = mcp_code_sandbox::protocol::SandboxRunLimits::from_env();
+    let state = AppState::with_ceilings(engine, max_concurrent_runs, ceilings);
     let app = build_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

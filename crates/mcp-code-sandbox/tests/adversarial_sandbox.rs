@@ -132,22 +132,25 @@ async fn guest_wasm_has_zero_wasi_imports_and_enforces_sha256_pin() {
 
 #[tokio::test]
 async fn health_endpoint_returns_wasmtime_quickjs() {
-    let srv = spawn_test_server(DEFAULT_MAX_CONCURRENT_RUNS).await;
-    let mut stream = tokio::net::TcpStream::connect(srv.addr)
-        .await
-        .expect("connect tcp");
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    stream
-        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .expect("write req");
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).await.expect("read resp");
-    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
-    let body = resp.split("\r\n\r\n").nth(1).expect("http body");
-    let health: HealthResponse = serde_json::from_str(body).expect("parse health json");
-    assert_eq!(health.status, "ok");
-    assert_eq!(health.engine, SANDBOX_ENGINE_ID);
+    let srv = spawn_test_server(DEFAULT_MAX_CONCURRENT_RUNS).await;
+    for path in ["/health", "/healthz"] {
+        let mut stream = tokio::net::TcpStream::connect(srv.addr)
+            .await
+            .expect("connect tcp");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.expect("write req");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.expect("read resp");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "path={path} resp={resp}"
+        );
+        let body = resp.split("\r\n\r\n").nth(1).expect("http body");
+        let health: HealthResponse = serde_json::from_str(body).expect("parse health json");
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.engine, SANDBOX_ENGINE_ID);
+    }
 }
 
 #[tokio::test]

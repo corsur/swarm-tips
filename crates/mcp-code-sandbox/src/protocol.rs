@@ -113,6 +113,31 @@ impl Default for SandboxRunLimits {
 }
 
 impl SandboxRunLimits {
+    /// Load server-level ceilings from `infra/code-sandbox.tf` env vars, clamped to hard ceilings.
+    pub fn from_env() -> Self {
+        let env_u64 = |k: &str, d: u64| -> u64 {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d)
+        };
+        let env_usize = |k: &str, d: usize| -> usize {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d)
+        };
+        Self {
+            max_tool_calls: DEFAULT_MAX_TOOL_CALLS,
+            max_concurrent_subcalls: HARD_MAX_CONCURRENT_SUBCALLS,
+            wall_clock_ms: env_u64("SANDBOX_MAX_WALL_MS", HARD_MAX_WALL_CLOCK_MS),
+            max_return_bytes: env_usize("SANDBOX_MAX_RESULT_BYTES", HARD_MAX_RETURN_BYTES),
+            fuel_limit: env_u64("SANDBOX_MAX_FUEL", HARD_MAX_FUEL_LIMIT),
+            memory_limit_bytes: env_usize("SANDBOX_MAX_MEM_BYTES", HARD_MAX_MEMORY_BYTES),
+        }
+        .clamp_to_hard_limits()
+    }
+
     /// Clamp every field to the sandbox's non-negotiable hard limits.
     pub fn clamp_to_hard_limits(&self) -> Self {
         Self {
@@ -126,6 +151,23 @@ impl SandboxRunLimits {
             memory_limit_bytes: self
                 .memory_limit_bytes
                 .clamp(HARD_MIN_MEMORY_BYTES, HARD_MAX_MEMORY_BYTES),
+        }
+    }
+
+    /// Intersect caller-requested limits with server-configured ceilings.
+    pub fn intersect_with(&self, ceiling: &Self) -> Self {
+        let a = self.clamp_to_hard_limits();
+        let b = ceiling.clamp_to_hard_limits();
+        Self {
+            max_tool_calls: a.max_tool_calls.min(b.max_tool_calls),
+            max_concurrent_subcalls: a
+                .max_concurrent_subcalls
+                .min(b.max_concurrent_subcalls)
+                .max(1),
+            wall_clock_ms: a.wall_clock_ms.min(b.wall_clock_ms),
+            max_return_bytes: a.max_return_bytes.min(b.max_return_bytes),
+            fuel_limit: a.fuel_limit.min(b.fuel_limit),
+            memory_limit_bytes: a.memory_limit_bytes.min(b.memory_limit_bytes),
         }
     }
 }

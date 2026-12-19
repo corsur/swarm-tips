@@ -32,21 +32,36 @@ const START_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct AppState {
     pub engine: Arc<SandboxEngine>,
     pub run_slots: Arc<Semaphore>,
+    pub server_ceilings: crate::protocol::SandboxRunLimits,
 }
 
 impl AppState {
     pub fn new(engine: Arc<SandboxEngine>, max_concurrent_runs: usize) -> Self {
+        Self::with_ceilings(
+            engine,
+            max_concurrent_runs,
+            crate::protocol::SandboxRunLimits::default(),
+        )
+    }
+
+    pub fn with_ceilings(
+        engine: Arc<SandboxEngine>,
+        max_concurrent_runs: usize,
+        ceilings: crate::protocol::SandboxRunLimits,
+    ) -> Self {
         Self {
             engine,
             run_slots: Arc::new(Semaphore::new(max_concurrent_runs.max(1))),
+            server_ceilings: ceilings.clamp_to_hard_limits(),
         }
     }
 }
 
-/// Build the Axum router (`GET /health`, `GET /v1/run`).
+/// Build the Axum router (`GET /health`, `GET /healthz`, `GET /v1/run`).
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/healthz", get(health_handler))
         .route("/v1/run", get(ws_run_handler))
         .with_state(state)
 }
@@ -73,12 +88,16 @@ async fn ws_run_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> 
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            handle_ws_session(state.engine, socket).await;
+            handle_ws_session(state.engine, state.server_ceilings, socket).await;
         })
         .into_response()
 }
 
-async fn handle_ws_session(engine: Arc<SandboxEngine>, socket: WebSocket) {
+async fn handle_ws_session(
+    engine: Arc<SandboxEngine>,
+    server_ceilings: crate::protocol::SandboxRunLimits,
+    socket: WebSocket,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // Wait for initial `Start` JSON text frame.
@@ -113,7 +132,7 @@ async fn handle_ws_session(engine: Arc<SandboxEngine>, socket: WebSocket) {
         }
     };
 
-    let start_req: StartRequest = match serde_json::from_str(&first_msg) {
+    let mut start_req: StartRequest = match serde_json::from_str(&first_msg) {
         Ok(req) => req,
         Err(e) => {
             let done = SandboxToHostFrame::done_err(
@@ -127,6 +146,8 @@ async fn handle_ws_session(engine: Arc<SandboxEngine>, socket: WebSocket) {
             return;
         }
     };
+
+    start_req.limits = start_req.limits.intersect_with(&server_ceilings);
 
     if let Some(op) = start_req.op.as_deref() {
         if op != "start" {
