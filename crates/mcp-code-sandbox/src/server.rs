@@ -213,13 +213,15 @@ async fn handle_ws_session(
     let (disconnect_tx, mut disconnect_rx) = tokio::sync::oneshot::channel::<()>();
 
     // Outbound task: forward sandbox -> host `call_tool` / `done` frames with strict 2s write timeout (`P3-H4`).
+    // Returns `ws_tx` instead of immediately sending Close & dropping the socket so Cloud Run GFE
+    // finishes delivering the terminal `Done` frame over TLS before the backend TCP socket closes.
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = rx_out.recv().await {
             if send_frame(&mut ws_tx, &frame).await.is_err() {
-                return;
+                return ws_tx;
             }
         }
-        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Close(None))).await;
+        ws_tx
     });
 
     // Inbound task: forward host -> sandbox `tool_result` frames into engine channel,
@@ -257,20 +259,59 @@ async fn handle_ws_session(
         }
     };
 
+    let client_still_connected = maybe_done.is_some();
     if let Some(done) = maybe_done {
+        if let SandboxToHostFrame::Done {
+            ok,
+            ref error,
+            fuel_consumed,
+            elapsed_ms,
+            tool_calls_made,
+            ..
+        } = done
+        {
+            tracing::info!(
+                ok,
+                error = error.as_deref().unwrap_or(""),
+                fuel_consumed,
+                elapsed_ms,
+                tool_calls_made,
+                "sandbox run completed"
+            );
+        }
         // P3-H4: Bound terminal Done send & writer drain to 2s so slow readers never pin slots.
         let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, tx_out.send(done)).await;
     }
     drop(tx_out);
 
-    reader_task.abort();
     let mut writer_task = writer_task;
-    if tokio::time::timeout(WS_WRITE_TIMEOUT, &mut writer_task)
-        .await
-        .is_err()
-    {
-        writer_task.abort();
+    let maybe_ws_tx = match tokio::time::timeout(WS_WRITE_TIMEOUT, &mut writer_task).await {
+        Ok(Ok(ws_tx)) => Some(ws_tx),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            writer_task.abort();
+            None
+        }
+    };
+
+    // Wait up to 1s for the host client (`combined-api`) to receive the terminal `Done` frame
+    // and close its side (typically ~5ms). Dropping the backend TCP socket immediately after
+    // writing `Done` causes Cloud Run's GFE/Envoy proxy to tear down the client TLS stream
+    // without TLS `close_notify` before forwarding the final WebSocket frame.
+    if client_still_connected {
+        let client_closed = tokio::time::timeout(Duration::from_secs(1), &mut disconnect_rx).await;
+        if client_closed.is_err() {
+            if let Some(mut ws_tx) = maybe_ws_tx {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    ws_tx.send(Message::Close(None)),
+                )
+                .await;
+            }
+        }
     }
+
+    reader_task.abort();
 }
 
 async fn send_frame<S>(ws_tx: &mut S, frame: &SandboxToHostFrame) -> Result<(), String>
