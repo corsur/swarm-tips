@@ -216,3 +216,76 @@ where
     });
     ws_tx.send(Message::Text(text.into())).await
 }
+
+/// Boot and serve the Zero-IAM `mcp-code-sandbox` HTTP/WebSocket server using
+/// standard Cloud Run / `infra/code-sandbox.tf` environment variables (`PORT`,
+/// `SANDBOX_MAX_CONCURRENT_RUNS`, `SANDBOX_MAX_*`).
+///
+/// Does not initialize a global tracing subscriber so callers (such as
+/// `coordination-app/backend/mcp-code-sandbox` using `gcp-logging`) can configure
+/// their own structured logger prior to calling `run_server_from_env()`.
+pub async fn run_server_from_env() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::net::SocketAddr;
+    use tracing::info;
+
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(8080);
+
+    let max_concurrent_runs: usize = std::env::var("SANDBOX_MAX_CONCURRENT_RUNS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS);
+
+    let engine = SandboxEngine::new().context("failed to initialize SandboxEngine")?;
+    let ceilings = crate::protocol::SandboxRunLimits::from_env();
+    let state = AppState::with_ceilings(engine, max_concurrent_runs, ceilings.clone());
+    let app = build_router(state);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind {addr}"))?;
+
+    info!(
+        %addr,
+        max_concurrent_runs,
+        max_mem_bytes = ceilings.memory_limit_bytes,
+        max_fuel = ceilings.fuel_limit,
+        max_wall_ms = ceilings.wall_clock_ms,
+        engine = crate::protocol::SANDBOX_ENGINE_ID,
+        "mcp-code-sandbox listening"
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("axum server exited with error")?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}
