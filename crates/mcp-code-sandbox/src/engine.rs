@@ -12,6 +12,7 @@
 //!    `max_concurrent_subcalls <= 2` are enforced inside the sandbox bridge.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use wasmtime::{
     Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
 };
@@ -35,10 +35,14 @@ pub const GUEST_WASM_BYTES: &[u8] = include_bytes!("../guest/quickjs_guest.wasm"
 
 /// Exact pinned SHA-256 hex digest of `guest/quickjs_guest.wasm` (updated on rebuild).
 pub const PINNED_GUEST_WASM_SHA256: &str =
-    "7119388f4e0ef0dfea4026e8edc65333ed0031cb401b798610550b8a3e971dcc";
+    "7c3be3e0ed65bfdd237b630cd68af61c5d334e56fc10fe603b836b27d3946e02";
 
 /// Background epoch ticker cadence (ms) used for per-run relative epoch deadlines.
 const EPOCH_TICK_MS: u64 = 50;
+
+/// Cooperative async yield cadence in Wasmtime fuel units (`P3-H1`) so pure-CPU JS
+/// never starves Tokio workers, `/healthz`, or WebSocket disconnect cancellation.
+const FUEL_ASYNC_YIELD_INTERVAL: u64 = 100_000;
 
 /// Maximum serialized request payload accepted from the guest for a single tool call.
 const MAX_GUEST_TOOL_REQ_BYTES: usize = 64 * 1024;
@@ -57,12 +61,16 @@ pub struct SandboxEngine {
     engine: Engine,
     module: Module,
     linker: Linker<RunHostState>,
-    epoch_ticker: JoinHandle<()>,
+    ticker_stop: Arc<AtomicBool>,
+    epoch_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for SandboxEngine {
     fn drop(&mut self) {
-        self.epoch_ticker.abort();
+        self.ticker_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.epoch_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -93,13 +101,13 @@ struct GuestConfig<'a> {
     available_tools: &'a [String],
 }
 
+/// P3-M1: Always serialize `result` and `error` keys (even when null) so the guest never
+/// falls through to `Object.prototype` lookups on missing properties.
 #[derive(Debug, Serialize)]
 struct GuestToolResultWire {
     id: u64,
     ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -134,6 +142,13 @@ impl SandboxEngine {
         config.epoch_interruption(true);
         config.async_support(true);
         config.max_wasm_stack(1024 * 1024);
+        // P3-L1: Disable unused Wasm proposals (SIMD, relaxed SIMD, multi-memory, memory64).
+        // QuickJS + bridge + memset/memcpy/memmove/calloc are compiled with `-mcpu=mvp -mno-bulk-memory`
+        // so TypedArray.fill/copy/alloc burn O(N) Wasmtime fuel (musl libc.a retains bulk-memory for printf).
+        config.wasm_simd(false);
+        config.wasm_relaxed_simd(false);
+        config.wasm_multi_memory(false);
+        config.wasm_memory64(false);
 
         let engine = Engine::new(&config).context("failed to initialize wasmtime Engine")?;
         let module = Module::new(&engine, wasm_bytes)
@@ -167,21 +182,42 @@ impl SandboxEngine {
             )
             .context("failed to register env.host_wait_result")?;
 
+        // P3-H1: Dedicated OS thread advances the Wasmtime epoch clock independently of the
+        // Tokio worker pool using monotonic wall-clock deltas so CPU-heavy WASM can never
+        // deadlock epoch interruption.
         let ticker_engine = engine.clone();
-        let epoch_ticker = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(EPOCH_TICK_MS));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                ticker_engine.increment_epoch();
-            }
-        });
+        let ticker_stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&ticker_stop);
+        let epoch_thread = std::thread::Builder::new()
+            .name("sandbox-epoch-ticker".to_string())
+            .spawn(move || {
+                let step = Duration::from_millis(EPOCH_TICK_MS);
+                let mut last = Instant::now();
+                let mut carry_ms: u64 = 0;
+                while !stop_clone.load(Ordering::Acquire) {
+                    std::thread::sleep(step);
+                    if stop_clone.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let now = Instant::now();
+                    let elapsed_ms = now.saturating_duration_since(last).as_millis() as u64;
+                    last = now;
+                    carry_ms = carry_ms.saturating_add(elapsed_ms);
+                    let ticks = carry_ms / EPOCH_TICK_MS;
+                    carry_ms %= EPOCH_TICK_MS;
+                    for _ in 0..ticks.min(100) {
+                        ticker_engine.increment_epoch();
+                    }
+                }
+            })
+            .context("failed to spawn sandbox epoch ticker OS thread")?;
 
         Ok(Arc::new(Self {
             engine,
             module,
             linker,
-            epoch_ticker,
+            ticker_stop,
+            epoch_thread: Some(epoch_thread),
         }))
     }
 
@@ -271,6 +307,18 @@ impl SandboxEngine {
             return SandboxToHostFrame::done_err(
                 "engine_error",
                 format!("failed to set fuel: {e}"),
+                0,
+                started.elapsed().as_millis() as u64,
+                0,
+            );
+        }
+        // P3-H1: Yield cooperatively to Tokio every 100k fuel so pure-CPU JS cannot
+        // monopolize worker threads or block `/healthz` / WS disconnect cancellation.
+        let yield_interval = FUEL_ASYNC_YIELD_INTERVAL.min(limits.fuel_limit.max(1));
+        if let Err(e) = store.fuel_async_yield_interval(Some(yield_interval)) {
+            return SandboxToHostFrame::done_err(
+                "engine_error",
+                format!("failed to configure fuel async yield interval: {e}"),
                 0,
                 started.elapsed().as_millis() as u64,
                 0,
@@ -532,7 +580,7 @@ async fn handle_host_wait_result(
     buf_cap: u32,
 ) -> i32 {
     let cap = (buf_cap as usize).min(MAX_GUEST_TOOL_RESULT_BYTES);
-    if cap < 64 {
+    if cap < 128 {
         return -4;
     }
 
@@ -540,6 +588,9 @@ async fn handle_host_wait_result(
         let state = caller.data_mut();
         if let Some(pair) = state.ready_results.pop_front() {
             pair
+        } else if state.in_flight.is_empty() {
+            // P3-H3: Never block indefinitely on rx_in when zero host calls are in flight.
+            return -5;
         } else {
             loop {
                 let Some(next) = state.rx_in.recv().await else {
@@ -561,7 +612,7 @@ async fn handle_host_wait_result(
         error: frame.error,
     };
 
-    let mut bytes = match serde_json::to_vec(&wire) {
+    let bytes = match serde_json::to_vec(&wire) {
         Ok(b) if b.len() <= cap => b,
         _ => {
             let fallback = GuestToolResultWire {
@@ -570,13 +621,12 @@ async fn handle_host_wait_result(
                 result: None,
                 error: Some("tool_result_too_large".to_string()),
             };
-            serde_json::to_vec(&fallback).unwrap_or_default()
+            match serde_json::to_vec(&fallback) {
+                Ok(b) if b.len() <= cap => b,
+                _ => return -4,
+            }
         }
     };
-
-    if bytes.len() > cap {
-        bytes.truncate(cap);
-    }
 
     let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
         return -4;
@@ -591,7 +641,7 @@ async fn handle_host_wait_result(
 }
 
 fn classify_wasm_error(err: &anyhow::Error, limits: &SandboxRunLimits) -> (String, String) {
-    if let Some(trap) = err.downcast_ref::<Trap>() {
+    if let Some(trap) = err.chain().find_map(|cause| cause.downcast_ref::<Trap>()) {
         return match trap {
             Trap::OutOfFuel => (
                 "fuel_exhausted".to_string(),

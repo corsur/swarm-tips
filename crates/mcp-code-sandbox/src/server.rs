@@ -25,14 +25,23 @@ use crate::protocol::{
 /// Default concurrency bulkhead across simultaneous WebSocket runs on one pod.
 pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 16;
 
+/// Hard upper bound on simultaneous WebSocket runs on one pod (`P3-L2`).
+pub const MAX_CONCURRENT_RUNS_CEILING: usize = 64;
+
 /// Handshake deadline waiting for the initial `Start` frame after WS upgrade.
 const START_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-frame outbound WebSocket write timeout preventing slow-reader slot exhaustion (`P3-H4`).
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<SandboxEngine>,
     pub run_slots: Arc<Semaphore>,
     pub server_ceilings: crate::protocol::SandboxRunLimits,
+    /// When `true` (enabled when `SANDBOX_AUTH_MODE=cloud_run_iam` on Cloud Run),
+    /// require a non-empty `Authorization: Bearer <oidc-jwt>` header forwarded by GFE (`P3-L2`).
+    pub require_bearer: bool,
 }
 
 impl AppState {
@@ -51,9 +60,17 @@ impl AppState {
     ) -> Self {
         Self {
             engine,
-            run_slots: Arc::new(Semaphore::new(max_concurrent_runs.max(1))),
+            run_slots: Arc::new(Semaphore::new(
+                max_concurrent_runs.clamp(1, MAX_CONCURRENT_RUNS_CEILING),
+            )),
             server_ceilings: ceilings.clamp_to_hard_limits(),
+            require_bearer: false,
         }
+    }
+
+    pub fn with_require_bearer(mut self, require_bearer: bool) -> Self {
+        self.require_bearer = require_bearer;
+        self
     }
 }
 
@@ -70,7 +87,35 @@ async fn health_handler() -> Json<HealthResponse> {
     Json(HealthResponse::ok())
 }
 
-async fn ws_run_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
+fn has_non_empty_bearer(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .is_some_and(|tok| !tok.trim().is_empty())
+}
+
+async fn ws_run_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    if state.require_bearer && !has_non_empty_bearer(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "unauthorized",
+                "message": "missing Cloud Run IAM OIDC Bearer token",
+                "retryable": false
+            })),
+        )
+            .into_response();
+    }
+
     // Non-blocking fail-fast bulkhead so slow/flooding callers never OOM the pod.
     let Ok(permit) = state.run_slots.clone().try_acquire_owned() else {
         return (
@@ -165,18 +210,20 @@ async fn handle_ws_session(
 
     let (tx_out, mut rx_out) = mpsc::channel::<SandboxToHostFrame>(16);
     let (tx_in, rx_in) = mpsc::channel::<ToolResultFrame>(16);
+    let (disconnect_tx, mut disconnect_rx) = tokio::sync::oneshot::channel::<()>();
 
-    // Outbound task: forward sandbox -> host `call_tool` / `done` frames to WS sink.
+    // Outbound task: forward sandbox -> host `call_tool` / `done` frames with strict 2s write timeout (`P3-H4`).
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = rx_out.recv().await {
             if send_frame(&mut ws_tx, &frame).await.is_err() {
-                break;
+                return;
             }
         }
-        let _ = ws_tx.send(Message::Close(None)).await;
+        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Close(None))).await;
     });
 
-    // Inbound task: forward host -> sandbox `tool_result` frames into engine channel.
+    // Inbound task: forward host -> sandbox `tool_result` frames into engine channel,
+    // and notify disconnect immediately so CPU-bound WASM cancels on client drop (`P3-H1`).
     let reader_task = tokio::spawn(async move {
         while let Some(item) = ws_rx.next().await {
             match item {
@@ -197,24 +244,47 @@ async fn handle_ws_session(
                 Ok(_) => {}
             }
         }
+        let _ = disconnect_tx.send(());
     });
 
-    let done = engine.execute(start_req, tx_out.clone(), rx_in).await;
-    let _ = tx_out.send(done).await;
+    // P3-H1: Race engine execution against WS disconnect so dropped clients immediately
+    // cancel WASM execution (at next 100k-fuel async yield point) and release `_permit`.
+    let maybe_done = tokio::select! {
+        done = engine.execute(start_req, tx_out.clone(), rx_in) => Some(done),
+        _ = &mut disconnect_rx => {
+            debug!("client WebSocket disconnected; cancelling sandbox execution");
+            None
+        }
+    };
+
+    if let Some(done) = maybe_done {
+        // P3-H4: Bound terminal Done send & writer drain to 2s so slow readers never pin slots.
+        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, tx_out.send(done)).await;
+    }
     drop(tx_out);
 
     reader_task.abort();
-    let _ = writer_task.await;
+    let mut writer_task = writer_task;
+    if tokio::time::timeout(WS_WRITE_TIMEOUT, &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
-async fn send_frame<S>(ws_tx: &mut S, frame: &SandboxToHostFrame) -> Result<(), axum::Error>
+async fn send_frame<S>(ws_tx: &mut S, frame: &SandboxToHostFrame) -> Result<(), String>
 where
     S: SinkExt<Message, Error = axum::Error> + Unpin,
 {
     let text = serde_json::to_string(frame).unwrap_or_else(|_| {
         r#"{"op":"done","ok":false,"error":"serialization_error","message":"failed to encode frame","fuel_consumed":0,"elapsed_ms":0,"tool_calls_made":0}"#.to_string()
     });
-    ws_tx.send(Message::Text(text.into())).await
+    match tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(format!("ws send error: {e}")),
+        Err(_) => Err("ws send timed out".to_string()),
+    }
 }
 
 /// Boot and serve the Zero-IAM `mcp-code-sandbox` HTTP/WebSocket server using
@@ -234,14 +304,25 @@ pub async fn run_server_from_env() -> anyhow::Result<()> {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(8080);
 
-    let max_concurrent_runs: usize = std::env::var("SANDBOX_MAX_CONCURRENT_RUNS")
+    let max_concurrent_runs: usize = match std::env::var("SANDBOX_MAX_CONCURRENT_RUNS") {
+        Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+            Ok(n) => n.clamp(1, MAX_CONCURRENT_RUNS_CEILING),
+            Err(_) => {
+                warn!("ignoring invalid SANDBOX_MAX_CONCURRENT_RUNS={v:?}; using default {DEFAULT_MAX_CONCURRENT_RUNS}");
+                DEFAULT_MAX_CONCURRENT_RUNS
+            }
+        },
+        _ => DEFAULT_MAX_CONCURRENT_RUNS,
+    };
+
+    let require_bearer = std::env::var("SANDBOX_AUTH_MODE")
         .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS);
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cloud_run_iam"));
 
     let engine = SandboxEngine::new().context("failed to initialize SandboxEngine")?;
     let ceilings = crate::protocol::SandboxRunLimits::from_env();
-    let state = AppState::with_ceilings(engine, max_concurrent_runs, ceilings.clone());
+    let state = AppState::with_ceilings(engine, max_concurrent_runs, ceilings.clone())
+        .with_require_bearer(require_bearer);
     let app = build_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -252,6 +333,7 @@ pub async fn run_server_from_env() -> anyhow::Result<()> {
     info!(
         %addr,
         max_concurrent_runs,
+        require_bearer,
         max_mem_bytes = ceilings.memory_limit_bytes,
         max_fuel = ceilings.fuel_limit,
         max_wall_ms = ceilings.wall_clock_ms,

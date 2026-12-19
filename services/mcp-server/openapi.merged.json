@@ -9395,6 +9395,12 @@
           "ok": {
             "type": "boolean"
           },
+          "response_truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "slot_lane": {
             "type": "string"
           },

@@ -44,18 +44,20 @@ COPY bridge.c no_wasi_stubs.c /build/src/
 
 RUN set -eu; \
     CC="/opt/wasi-sdk/bin/clang"; \
-    CFLAGS="-Oz -DNDEBUG -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -ffunction-sections -fdata-sections -fno-exceptions -fdebug-prefix-map=/build=. -I/build/quickjs"; \
+    CFLAGS="-Oz -mcpu=mvp -DNDEBUG -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -mno-bulk-memory -fno-builtin-memcpy -fno-builtin-memmove -fno-builtin-memset -ffunction-sections -fdata-sections -fno-exceptions -fdebug-prefix-map=/build=. -I/build/quickjs"; \
     "$CC" $CFLAGS -c /build/quickjs/dtoa.c -o /build/dtoa.o; \
     "$CC" $CFLAGS -c /build/quickjs/libregexp.c -o /build/libregexp.o; \
     "$CC" $CFLAGS -c /build/quickjs/libunicode.c -o /build/libunicode.o; \
     "$CC" $CFLAGS -c /build/quickjs/quickjs.c -o /build/quickjs.o; \
     "$CC" $CFLAGS -Wall -Wextra -Werror -c /build/src/no_wasi_stubs.c -o /build/no_wasi_stubs.o; \
     "$CC" $CFLAGS -Wall -Wextra -Werror -c /build/src/bridge.c -o /build/bridge.o; \
-    "$CC" -Oz -mexec-model=reactor \
+    "$CC" -Oz -mcpu=mvp -mno-bulk-memory -mexec-model=reactor \
         -Wl,--allow-multiple-definition \
         -Wl,--gc-sections \
         -Wl,--strip-all \
+        -Wl,--stack-first \
         -Wl,-z,stack-size=1048576 \
+        -Wl,--max-memory=16777216 \
         -Wl,--export=guest_alloc \
         -Wl,--export=guest_free \
         -Wl,--export=guest_run \

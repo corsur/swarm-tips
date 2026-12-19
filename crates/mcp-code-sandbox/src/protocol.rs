@@ -116,16 +116,28 @@ impl SandboxRunLimits {
     /// Load server-level ceilings from `infra/code-sandbox.tf` env vars, clamped to hard ceilings.
     pub fn from_env() -> Self {
         let env_u64 = |k: &str, d: u64| -> u64 {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(d)
+            match std::env::var(k) {
+                Ok(v) if !v.trim().is_empty() => match v.trim().parse::<u64>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        tracing::warn!("ignoring invalid {k}={v:?}; using default {d}");
+                        d
+                    }
+                },
+                _ => d,
+            }
         };
         let env_usize = |k: &str, d: usize| -> usize {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(d)
+            match std::env::var(k) {
+                Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        tracing::warn!("ignoring invalid {k}={v:?}; using default {d}");
+                        d
+                    }
+                },
+                _ => d,
+            }
         };
         Self {
             max_tool_calls: DEFAULT_MAX_TOOL_CALLS,

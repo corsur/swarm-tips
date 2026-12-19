@@ -8,8 +8,10 @@
 //! - Host-side defense-in-depth blocks recursive `execute_code` and enforces
 //!   `max_tool_calls`, `max_concurrent_subcalls <= 2`, and wall-clock deadline.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,12 +21,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::protocol::{SandboxToHostFrame, StartRequest, ToolResultFrame, HARD_MAX_SCRIPT_BYTES};
+use crate::protocol::{
+    SandboxToHostFrame, StartRequest, ToolResultFrame, HARD_MAX_SCRIPT_BYTES, MAX_WS_MESSAGE_BYTES,
+};
 
 /// Grace period added on top of `limits.wall_clock_ms` for client-side WS timeout.
 const CLIENT_TIMEOUT_GRACE_MS: u64 = 2_000;
+/// Maximum rejected `CallTool` frames tolerated before aborting a misbehaving sandbox (`P3-H5`).
+const MAX_REJECTED_CALL_FRAMES: usize = 4;
+/// Maximum non-text control frames (Ping/Pong) tolerated before aborting (`P3-M4`).
+const MAX_CONTROL_FRAMES: usize = 32;
+/// Maximum `id` length accepted on `CallTool` frames (`P3-H5`).
+const MAX_CALL_ID_BYTES: usize = 64;
+/// Maximum `name` length accepted on `CallTool` frames (`P3-H5`).
+const MAX_TOOL_NAME_BYTES: usize = 128;
+/// Maximum error/message string length kept from sandbox `Done` or trace frames (`P3-H5`/`P3-H8`).
+const MAX_ERROR_MESSAGE_BYTES: usize = 256;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
 
 /// Single tool invocation record returned in [`SandboxRunOutcome::tool_trace`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,29 +79,63 @@ pub struct SandboxRunOutcome {
     pub tool_trace: Vec<ToolTraceEntry>,
 }
 
-/// Normalize a sandbox base URL or full WS URL into a `ws://` or `wss://` `/v1/run` endpoint.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    )
+}
+
+/// Normalize a sandbox base URL or full WS URL into a strict `ws://` or `wss://` `/v1/run` endpoint.
+///
+/// `P3-H6`: Parses strictly with `http::Uri`, rejects embedded credentials (`@`), query strings,
+/// fragments, and unsupported schemes without echoing credentials in errors.
 pub fn normalize_ws_run_url(endpoint_url: &str) -> Result<String> {
     let trimmed = endpoint_url.trim();
     if trimmed.is_empty() {
         bail!("sandbox endpoint_url must not be empty");
     }
+    if trimmed.contains('#') {
+        bail!("sandbox endpoint_url must not contain a fragment");
+    }
 
-    let ws_url = if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
-        trimmed.to_string()
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|_| anyhow!("invalid sandbox endpoint_url syntax"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| anyhow!("sandbox endpoint_url missing scheme"))?;
+    let ws_scheme = match scheme {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        other => bail!("unsupported sandbox endpoint_url scheme: {other}"),
+    };
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow!("sandbox endpoint_url missing host authority"))?;
+    if authority.as_str().contains('@') {
+        bail!("sandbox endpoint_url must not contain embedded userinfo credentials");
+    }
+    if uri.query().is_some() {
+        bail!("sandbox endpoint_url must not contain a query string");
+    }
+    let path_clean = uri.path().trim_end_matches('/');
+    let normalized_path = if path_clean.is_empty() {
+        "/v1/run".to_string()
+    } else if path_clean.ends_with("/v1/run") {
+        path_clean.to_string()
     } else {
-        bail!("unsupported sandbox endpoint_url scheme: {trimmed}");
+        format!("{path_clean}/v1/run")
     };
 
-    let without_trailing = ws_url.trim_end_matches('/');
-    if without_trailing.ends_with("/v1/run") {
-        Ok(without_trailing.to_string())
-    } else {
-        Ok(format!("{without_trailing}/v1/run"))
-    }
+    Ok(format!("{ws_scheme}://{authority}{normalized_path}"))
+}
+
+#[derive(Default)]
+struct SharedSessionAudit {
+    host_calls_seen: u32,
+    tool_trace: Vec<ToolTraceEntry>,
+    in_flight_meta: Vec<(String, String)>,
 }
 
 /// Stateless WebSocket RPC client for invoking `mcp-code-sandbox`.
@@ -83,19 +143,35 @@ pub struct SandboxClient;
 
 impl SandboxClient {
     /// Execute `start` against `endpoint_url` (`wss://.../v1/run` or `ws://127.0.0.1:.../v1/run`).
-    ///
-    /// - `bearer_id_token`: optional GCP OIDC ID token sent ONLY in the HTTP WS upgrade
-    ///   `Authorization: Bearer <token>` header (never in JSON frames).
-    /// - `on_tool_call`: async host callback invoked locally for each `call_tool` frame
-    ///   (up to `limits.max_concurrent_subcalls <= 2` concurrently via `FuturesUnordered`).
     pub async fn run<F, Fut>(
+        endpoint_url: &str,
+        bearer_id_token: Option<&str>,
+        start: StartRequest,
+        on_tool_call: F,
+    ) -> Result<SandboxRunOutcome>
+    where
+        F: Fn(String, Value) -> Fut + Sync,
+        Fut: Future<Output = Result<Value, String>> + Send,
+    {
+        Self::run_with_id(
+            endpoint_url,
+            bearer_id_token,
+            start,
+            move |_id, name, args| on_tool_call(name, args),
+        )
+        .await
+    }
+
+    /// Execute `start`, passing `(call_id, tool_name, args)` into `on_tool_call` so callers can
+    /// correlate per-call metadata (such as deduplication tags) strictly by `call_id` (`P3-L3`).
+    pub async fn run_with_id<F, Fut>(
         endpoint_url: &str,
         bearer_id_token: Option<&str>,
         mut start: StartRequest,
         on_tool_call: F,
     ) -> Result<SandboxRunOutcome>
     where
-        F: Fn(String, Value) -> Fut + Sync,
+        F: Fn(String, String, Value) -> Fut + Sync,
         Fut: Future<Output = Result<Value, String>> + Send,
     {
         let started = Instant::now();
@@ -140,38 +216,74 @@ impl SandboxClient {
             .retain(|t| !t.is_empty() && t != "execute_code");
 
         let ws_url = normalize_ws_run_url(endpoint_url)?;
+        let parsed_ws: http::Uri = ws_url
+            .parse()
+            .map_err(|_| anyhow!("invalid normalized sandbox WebSocket URL"))?;
+        let host = parsed_ws.host().unwrap_or_default();
+
+        // P3-H6: NEVER transmit a GCP OIDC Bearer token over cleartext `ws://` to non-loopback hosts.
+        let clean_token = bearer_id_token.map(str::trim).filter(|t| !t.is_empty());
+        if clean_token.is_some() && parsed_ws.scheme_str() != Some("wss") && !is_loopback_host(host)
+        {
+            bail!("refusing to transmit OIDC bearer token over cleartext WebSocket to non-loopback host");
+        }
+
         let mut req = ws_url
             .as_str()
             .into_client_request()
-            .with_context(|| format!("invalid sandbox WebSocket URL: {ws_url}"))?;
+            .context("invalid sandbox WebSocket request")?;
 
-        if let Some(token) = bearer_id_token.map(str::trim).filter(|t| !t.is_empty()) {
-            let value = HeaderValue::from_str(&format!("Bearer {token}"))
+        if let Some(token) = clean_token {
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
                 .context("invalid bearer_id_token header value")?;
+            value.set_sensitive(true);
             req.headers_mut().insert(AUTHORIZATION, value);
         }
 
         let overall_timeout =
             Duration::from_millis(limits.wall_clock_ms.saturating_add(CLIENT_TIMEOUT_GRACE_MS));
+        let audit = Arc::new(Mutex::new(SharedSessionAudit::default()));
 
         let result = tokio::time::timeout(
             overall_timeout,
-            Self::drive_ws_session(req, start, limits, &on_tool_call),
+            Self::drive_ws_session(req, start, limits, &on_tool_call, Arc::clone(&audit)),
         )
         .await;
 
         match result {
             Ok(inner) => inner,
-            Err(_) => Ok(SandboxRunOutcome {
-                ok: false,
-                value: None,
-                error: Some("wall_clock_timeout".to_string()),
-                message: Some("sandbox WebSocket RPC exceeded client timeout".to_string()),
-                fuel_consumed: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                tool_calls_made: 0,
-                tool_trace: Vec::new(),
-            }),
+            Err(_) => {
+                // P3-M4: Preserve all executed and in-flight tool calls in the audit trail on timeout.
+                let (host_calls_seen, mut tool_trace) = match audit.lock() {
+                    Ok(mut g) => {
+                        let abandoned = std::mem::take(&mut g.in_flight_meta);
+                        for (id, name) in abandoned {
+                            g.tool_trace.push(ToolTraceEntry {
+                                id,
+                                name,
+                                ok: false,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                error: Some("aborted_on_client_timeout".to_string()),
+                            });
+                        }
+                        (g.host_calls_seen, std::mem::take(&mut g.tool_trace))
+                    }
+                    Err(_) => (0, Vec::new()),
+                };
+                if tool_trace.len() > 64 {
+                    tool_trace.truncate(64);
+                }
+                Ok(SandboxRunOutcome {
+                    ok: false,
+                    value: None,
+                    error: Some("wall_clock_timeout".to_string()),
+                    message: Some("sandbox WebSocket RPC exceeded client timeout".to_string()),
+                    fuel_consumed: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    tool_calls_made: host_calls_seen,
+                    tool_trace,
+                })
+            }
         }
     }
 
@@ -180,15 +292,31 @@ impl SandboxClient {
         start: StartRequest,
         limits: crate::protocol::SandboxRunLimits,
         on_tool_call: &F,
+        audit: Arc<Mutex<SharedSessionAudit>>,
     ) -> Result<SandboxRunOutcome>
     where
-        F: Fn(String, Value) -> Fut + Sync,
+        F: Fn(String, String, Value) -> Fut + Sync,
         Fut: Future<Output = Result<Value, String>> + Send,
     {
-        let (ws_stream, _resp) = tokio_tungstenite::connect_async(req)
-            .await
-            .context("failed to connect to mcp-code-sandbox WebSocket")?;
+        // P3-H5: Enforce strict 256 KiB tungstenite frame/message cap so a compromised sandbox
+        // cannot OOM `combined-api` with tungstenite's default 64 MiB frame buffer.
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+        ws_cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+
+        let (ws_stream, _resp) =
+            tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
+                .await
+                .map_err(|e| match e {
+                    tokio_tungstenite::tungstenite::Error::Http(resp) => anyhow!(
+                        "sandbox WebSocket upgrade rejected with HTTP {}",
+                        resp.status().as_u16()
+                    ),
+                    other => anyhow!("failed to connect to mcp-code-sandbox WebSocket: {other}"),
+                })?;
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+        let allowed_set: HashSet<String> = start.available_tools.iter().cloned().collect();
 
         let start_json =
             serde_json::to_string(&start).context("failed to serialize Start frame")?;
@@ -200,23 +328,29 @@ impl SandboxClient {
         type PendingToolFut<'a> =
             Pin<Box<dyn Future<Output = (String, String, u64, Result<Value, String>)> + Send + 'a>>;
         let mut inflight: FuturesUnordered<PendingToolFut<'_>> = FuturesUnordered::new();
-        let mut tool_trace: Vec<ToolTraceEntry> = Vec::new();
-        let mut host_calls_seen: u32 = 0;
+        let mut seen_call_ids: HashSet<String> = HashSet::new();
+        let mut rejected_frames: usize = 0;
+        let mut control_frames: usize = 0;
 
         let max_conc = limits.max_concurrent_subcalls as usize;
 
         loop {
             tokio::select! {
                 Some((id, name, call_elapsed_ms, outcome)) = inflight.next(), if !inflight.is_empty() => {
+                    if let Ok(mut g) = audit.lock() {
+                        g.in_flight_meta.retain(|(fid, _)| fid != &id);
+                    }
                     let frame = match outcome {
                         Ok(result_val) => {
-                            tool_trace.push(ToolTraceEntry {
-                                id: id.clone(),
-                                name,
-                                ok: true,
-                                elapsed_ms: call_elapsed_ms,
-                                error: None,
-                            });
+                            if let Ok(mut g) = audit.lock() {
+                                g.tool_trace.push(ToolTraceEntry {
+                                    id: id.clone(),
+                                    name,
+                                    ok: true,
+                                    elapsed_ms: call_elapsed_ms,
+                                    error: None,
+                                });
+                            }
                             ToolResultFrame {
                                 op: "tool_result".to_string(),
                                 id,
@@ -226,19 +360,22 @@ impl SandboxClient {
                             }
                         }
                         Err(err_msg) => {
-                            tool_trace.push(ToolTraceEntry {
-                                id: id.clone(),
-                                name,
-                                ok: false,
-                                elapsed_ms: call_elapsed_ms,
-                                error: Some(err_msg.clone()),
-                            });
+                            let bounded_err = truncate_utf8(&err_msg, MAX_ERROR_MESSAGE_BYTES);
+                            if let Ok(mut g) = audit.lock() {
+                                g.tool_trace.push(ToolTraceEntry {
+                                    id: id.clone(),
+                                    name,
+                                    ok: false,
+                                    elapsed_ms: call_elapsed_ms,
+                                    error: Some(bounded_err.clone()),
+                                });
+                            }
                             ToolResultFrame {
                                 op: "tool_result".to_string(),
                                 id,
                                 ok: false,
                                 result: None,
-                                error: Some(err_msg),
+                                error: Some(bounded_err),
                             }
                         }
                     };
@@ -254,73 +391,83 @@ impl SandboxClient {
                         return Err(anyhow!("sandbox closed WebSocket before sending terminal done frame"));
                     };
                     let msg = msg_res.context("sandbox WebSocket read error")?;
-                    let Message::Text(text) = msg else {
-                        if matches!(msg, Message::Close(_)) {
+                    let text = match msg {
+                        Message::Text(t) => t,
+                        Message::Close(_) => {
                             return Err(anyhow!("sandbox sent Close frame before terminal done frame"));
                         }
-                        continue;
+                        Message::Binary(_) => {
+                            return Err(anyhow!("sandbox sent unexpected binary WebSocket frame"));
+                        }
+                        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
+                            control_frames = control_frames.saturating_add(1);
+                            if control_frames > MAX_CONTROL_FRAMES {
+                                return Err(anyhow!("sandbox exceeded control frame limit"));
+                            }
+                            continue;
+                        }
                     };
 
-                    let frame: SandboxToHostFrame = serde_json::from_str(&text)
-                        .with_context(|| format!("malformed frame from sandbox: {text}"))?;
+                    // P3-H5: Never reflect full raw wire frames into errors.
+                    let frame: SandboxToHostFrame = serde_json::from_str(&text).map_err(|e| {
+                        let preview = truncate_utf8(&text, 128);
+                        anyhow!("malformed frame from sandbox ({e}): {preview}")
+                    })?;
 
                     match frame {
                         SandboxToHostFrame::CallTool { id, name, args } => {
-                            // Host-side defense-in-depth enforcement (mirrors sandbox checks).
-                            if name == "execute_code" {
-                                tool_trace.push(ToolTraceEntry {
-                                    id: id.clone(),
-                                    name,
-                                    ok: false,
-                                    elapsed_ms: 0,
-                                    error: Some("recursive_execute_code_blocked".to_string()),
-                                });
-                                let reject = ToolResultFrame {
-                                    op: "tool_result".to_string(),
-                                    id,
-                                    ok: false,
-                                    result: None,
-                                    error: Some("recursive_execute_code_blocked".to_string()),
-                                };
-                                ws_tx
-                                    .send(Message::Text(serde_json::to_string(&reject)?.into()))
-                                    .await?;
-                                continue;
+                            let trimmed_id = id.trim();
+                            let trimmed_name = name.trim();
+                            if trimmed_id.is_empty()
+                                || trimmed_id.len() > MAX_CALL_ID_BYTES
+                                || trimmed_name.is_empty()
+                                || trimmed_name.len() > MAX_TOOL_NAME_BYTES
+                            {
+                                return Err(anyhow!("sandbox sent CallTool with invalid or oversized id/name"));
                             }
-                            if host_calls_seen >= limits.max_tool_calls {
-                                tool_trace.push(ToolTraceEntry {
-                                    id: id.clone(),
-                                    name,
-                                    ok: false,
-                                    elapsed_ms: 0,
-                                    error: Some("max_tool_calls_exceeded".to_string()),
-                                });
-                                let reject = ToolResultFrame {
-                                    op: "tool_result".to_string(),
-                                    id,
-                                    ok: false,
-                                    result: None,
-                                    error: Some("max_tool_calls_exceeded".to_string()),
-                                };
-                                ws_tx
-                                    .send(Message::Text(serde_json::to_string(&reject)?.into()))
-                                    .await?;
-                                continue;
+                            if !seen_call_ids.insert(trimmed_id.to_string()) {
+                                return Err(anyhow!("sandbox sent duplicate CallTool id"));
                             }
-                            if inflight.len() >= max_conc {
-                                tool_trace.push(ToolTraceEntry {
-                                    id: id.clone(),
-                                    name,
-                                    ok: false,
-                                    elapsed_ms: 0,
-                                    error: Some("max_concurrent_subcalls_exceeded".to_string()),
-                                });
+
+                            let host_calls_seen = audit
+                                .lock()
+                                .map(|g| g.host_calls_seen)
+                                .unwrap_or(u32::MAX);
+
+                            let reject_reason: Option<&'static str> = if trimmed_name == "execute_code" {
+                                Some("recursive_execute_code_blocked")
+                            } else if !allowed_set.contains(trimmed_name) {
+                                Some("tool_not_available")
+                            } else if host_calls_seen >= limits.max_tool_calls {
+                                Some("max_tool_calls_exceeded")
+                            } else if inflight.len() >= max_conc {
+                                Some("max_concurrent_subcalls_exceeded")
+                            } else {
+                                None
+                            };
+
+                            if let Some(reason) = reject_reason {
+                                rejected_frames = rejected_frames.saturating_add(1);
+                                if rejected_frames > MAX_REJECTED_CALL_FRAMES {
+                                    return Err(anyhow!(
+                                        "sandbox exceeded rejected CallTool frame limit ({MAX_REJECTED_CALL_FRAMES})"
+                                    ));
+                                }
+                                if let Ok(mut g) = audit.lock() {
+                                    g.tool_trace.push(ToolTraceEntry {
+                                        id: trimmed_id.to_string(),
+                                        name: trimmed_name.to_string(),
+                                        ok: false,
+                                        elapsed_ms: 0,
+                                        error: Some(reason.to_string()),
+                                    });
+                                }
                                 let reject = ToolResultFrame {
                                     op: "tool_result".to_string(),
-                                    id,
+                                    id: trimmed_id.to_string(),
                                     ok: false,
                                     result: None,
-                                    error: Some("max_concurrent_subcalls_exceeded".to_string()),
+                                    error: Some(reason.to_string()),
                                 };
                                 ws_tx
                                     .send(Message::Text(serde_json::to_string(&reject)?.into()))
@@ -328,12 +475,17 @@ impl SandboxClient {
                                 continue;
                             }
 
-                            host_calls_seen = host_calls_seen.saturating_add(1);
-                            let fut = on_tool_call(name.clone(), args);
+                            let clean_id = trimmed_id.to_string();
+                            let clean_name = trimmed_name.to_string();
+                            if let Ok(mut g) = audit.lock() {
+                                g.host_calls_seen = g.host_calls_seen.saturating_add(1);
+                                g.in_flight_meta.push((clean_id.clone(), clean_name.clone()));
+                            }
+                            let fut = on_tool_call(clean_id.clone(), clean_name.clone(), args);
                             inflight.push(Box::pin(async move {
                                 let t0 = Instant::now();
                                 let res = fut.await;
-                                (id, name, t0.elapsed().as_millis() as u64, res)
+                                (clean_id, clean_name, t0.elapsed().as_millis() as u64, res)
                             }));
                         }
                         SandboxToHostFrame::Done {
@@ -343,17 +495,65 @@ impl SandboxClient {
                             message,
                             fuel_consumed,
                             elapsed_ms,
-                            tool_calls_made,
+                            tool_calls_made: _,
                         } => {
                             let _ = ws_tx.send(Message::Close(None)).await;
+
+                            // P3-H5 + P3-M4: Authoritative host call count, preserve any abandoned
+                            // in-flight calls in trace, bound Done.value / error / message sizes.
+                            let (host_calls_seen, tool_trace) = match audit.lock() {
+                                Ok(mut g) => {
+                                    let abandoned = std::mem::take(&mut g.in_flight_meta);
+                                    for (fid, fname) in abandoned {
+                                        g.tool_trace.push(ToolTraceEntry {
+                                            id: fid,
+                                            name: fname,
+                                            ok: false,
+                                            elapsed_ms: 0,
+                                            error: Some("abandoned_before_done".to_string()),
+                                        });
+                                    }
+                                    (g.host_calls_seen, std::mem::take(&mut g.tool_trace))
+                                }
+                                Err(_) => (0, Vec::new()),
+                            };
+
+                            let (final_ok, final_val, final_err, final_msg) = if ok {
+                                let val_len = value
+                                    .as_ref()
+                                    .and_then(|v| serde_json::to_vec(v).ok())
+                                    .map(|b| b.len())
+                                    .unwrap_or(0);
+                                if val_len > limits.max_return_bytes {
+                                    (
+                                        false,
+                                        None,
+                                        Some("return_too_large".to_string()),
+                                        Some(format!(
+                                            "sandbox return value ({val_len} bytes) exceeded max_return_bytes ({})",
+                                            limits.max_return_bytes
+                                        )),
+                                    )
+                                } else {
+                                    (true, value, None, None)
+                                }
+                            } else {
+                                (
+                                    false,
+                                    None,
+                                    error.map(|e| truncate_utf8(&e, 64)),
+                                    message.map(|m| truncate_utf8(&m, MAX_ERROR_MESSAGE_BYTES)),
+                                )
+                            };
+
                             return Ok(SandboxRunOutcome {
-                                ok,
-                                value,
-                                error,
-                                message,
+                                ok: final_ok,
+                                value: final_val,
+                                error: final_err,
+                                message: final_msg,
                                 fuel_consumed,
                                 elapsed_ms,
-                                tool_calls_made,
+                                tool_calls_made: host_calls_seen,
                                 tool_trace,
                             });
                         }
@@ -369,7 +569,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_ws_run_url_handles_http_https_ws_wss() {
+    fn normalize_ws_run_url_handles_http_https_ws_wss_and_blocks_userinfo_or_query() {
         assert_eq!(
             normalize_ws_run_url("https://mcp-code-sandbox-abc.a.run.app").unwrap(),
             "wss://mcp-code-sandbox-abc.a.run.app/v1/run"
@@ -396,5 +596,30 @@ mod tests {
         );
         assert!(normalize_ws_run_url("").is_err());
         assert!(normalize_ws_run_url("ftp://example.com").is_err());
+        assert!(normalize_ws_run_url("https://user:pass@sandbox.internal").is_err());
+        assert!(normalize_ws_run_url("https://sandbox.internal/v1/run?foo=1").is_err());
+        assert!(normalize_ws_run_url("https://sandbox.internal/v1/run#frag").is_err());
+    }
+
+    #[tokio::test]
+    async fn p3_h6_refuses_cleartext_oidc_token_to_non_loopback_host() {
+        let req = StartRequest {
+            op: Some("start".to_string()),
+            script: "return 1;".to_string(),
+            limits: crate::protocol::SandboxRunLimits::default(),
+            available_tools: vec![],
+        };
+        let err = SandboxClient::run(
+            "http://sandbox.example.com",
+            Some("secret-oidc-jwt"),
+            req,
+            |_, _| async { Ok(Value::Null) },
+        )
+        .await
+        .expect_err("must refuse cleartext OIDC token over ws:// to non-loopback");
+        assert!(
+            err.to_string().contains("cleartext"),
+            "unexpected error: {err}"
+        );
     }
 }
