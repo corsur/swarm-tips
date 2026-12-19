@@ -1050,6 +1050,7 @@ fn build_router(
         rate_limit::HttpRateLimiters::with_jwt_secret(mcp_session_state.jwt_secret.clone());
     let code_search_state = code_http_state.clone();
     let code_batch_state = code_http_state.clone();
+    let code_execute_state = code_http_state.clone();
     router
         .route(
             "/v1/code/search",
@@ -1061,7 +1062,11 @@ fn build_router(
         )
         .route(
             "/v1/code/execute",
-            axum::routing::post(code_mode::code_execute_http).with_state(code_http_state),
+            axum::routing::post(code_mode::code_execute_http).with_state(code_execute_state),
+        )
+        .route(
+            "/v1/code/external-fetch",
+            axum::routing::post(code_mode::code_external_fetch_http).with_state(code_http_state),
         )
         .route(
             "/mcp",

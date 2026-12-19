@@ -155,6 +155,10 @@ impl SwarmTipsMcp {
         &self.state.code_mode_limiters
     }
 
+    pub(crate) fn orchestrator(&self) -> &crate::proxy::OrchestratorProxy {
+        &self.state.orchestrator
+    }
+
     pub(crate) fn declared_tool_meta(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.tool_router
             .get(name)

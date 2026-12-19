@@ -33,7 +33,12 @@ pub const EGRESS_USER_AGENT: &str = "swarm-tips-mcp-external-egress/0.1";
 pub enum EgressAuthConfig {
     /// Require constant-time match against `Authorization: Bearer <token>` or `X-Egress-Token: <token>`.
     Required(String),
-    /// Production fail-closed mode when auth is required but `EGRESS_INTERNAL_TOKEN` is missing.
+    /// Cloud Run IAM mode: GFE cryptographically verifies the Google OIDC ID token against the
+    /// authoritative `roles/run.invoker` IAM policy (exclusively `backend@`) and forwards
+    /// `Authorization: Bearer <oidc_jwt>`. Defense-in-depth still requires a non-empty Bearer token.
+    CloudRunIam,
+    /// Production fail-closed mode when auth is required but neither `EGRESS_INTERNAL_TOKEN` nor
+    /// explicit `EGRESS_AUTH_MODE=cloud_run_iam` (on Cloud Run) is configured.
     FailClosed,
     /// Unauthenticated local dev / unit-test mode.
     Disabled,
@@ -43,6 +48,7 @@ impl fmt::Debug for EgressAuthConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Required(_) => f.write_str("EgressAuthConfig::Required(<redacted>)"),
+            Self::CloudRunIam => f.write_str("EgressAuthConfig::CloudRunIam"),
             Self::FailClosed => f.write_str("EgressAuthConfig::FailClosed"),
             Self::Disabled => f.write_str("EgressAuthConfig::Disabled"),
         }
@@ -52,6 +58,7 @@ impl fmt::Debug for EgressAuthConfig {
 impl EgressAuthConfig {
     /// Resolve internal auth policy from process environment:
     /// - If `EGRESS_INTERNAL_TOKEN` is set and non-empty -> `Required(token)`
+    /// - Else if `K_SERVICE` is set and `EGRESS_AUTH_MODE=cloud_run_iam` -> `CloudRunIam`
     /// - Else if `EGRESS_REQUIRE_AUTH=true|1` or `K_SERVICE` (Cloud Run) is set -> `FailClosed`
     /// - Else -> `Disabled`
     pub fn from_env() -> Self {
@@ -62,13 +69,19 @@ impl EgressAuthConfig {
         if let Some(tok) = token {
             return Self::Required(tok);
         }
+        let running_on_cloud_run = std::env::var("K_SERVICE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let auth_mode = std::env::var("EGRESS_AUTH_MODE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        if running_on_cloud_run && auth_mode.as_deref() == Some("cloud_run_iam") {
+            return Self::CloudRunIam;
+        }
         let require_flag = std::env::var("EGRESS_REQUIRE_AUTH")
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
-        let running_on_cloud_run = std::env::var("K_SERVICE")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
         if require_flag || running_on_cloud_run {
             Self::FailClosed
         } else {
@@ -154,10 +167,11 @@ pub struct EgressCallResponse {
     pub provider_id: String,
 }
 
-/// Build the Axum router exposing `GET /health` and `POST /v1/egress/call`.
+/// Build the Axum router exposing `GET /health`, `GET /healthz`, and `POST /v1/egress/call`.
 pub fn build_router(state: EgressState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/healthz", get(health_handler))
         .route(
             "/v1/egress/call",
             post(egress_call_handler).layer(DefaultBodyLimit::max(MAX_HTTP_ENVELOPE_BYTES)),
@@ -177,6 +191,18 @@ fn constant_time_eq_str(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let auth = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let trimmed = auth.trim();
+    let rest = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))?;
+    let tok = rest.trim();
+    (!tok.is_empty()).then_some(tok)
+}
+
 fn extract_internal_token(headers: &HeaderMap) -> Option<&str> {
     if let Some(val) = headers.get("x-egress-token").and_then(|v| v.to_str().ok()) {
         let trimmed = val.trim();
@@ -184,31 +210,28 @@ fn extract_internal_token(headers: &HeaderMap) -> Option<&str> {
             return Some(trimmed);
         }
     }
-    if let Some(auth) = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = auth.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let tok = rest.trim();
-            if !tok.is_empty() {
-                return Some(tok);
-            }
-        }
-    }
-    None
+    extract_bearer_token(headers)
 }
 
 fn verify_internal_auth(auth: &EgressAuthConfig, headers: &HeaderMap) -> Option<Response> {
     match auth {
         EgressAuthConfig::Disabled => None,
+        EgressAuthConfig::CloudRunIam => {
+            if extract_bearer_token(headers).is_some() {
+                None
+            } else {
+                Some(error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "missing Cloud Run IAM OIDC Bearer token",
+                    false,
+                ))
+            }
+        }
         EgressAuthConfig::FailClosed => Some(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "auth_misconfigured",
-            "EGRESS_INTERNAL_TOKEN is required in production",
+            "EGRESS_INTERNAL_TOKEN or EGRESS_AUTH_MODE=cloud_run_iam is required in production",
             false,
         )),
         EgressAuthConfig::Required(expected) => {

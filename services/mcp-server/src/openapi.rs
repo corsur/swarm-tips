@@ -1538,6 +1538,7 @@ impl Modify for SwarmSecurityAddon {
         crate::code_mode::code_search_http,
         crate::code_mode::code_batch_read_http,
         crate::code_mode::code_execute_http,
+        crate::code_mode::code_external_fetch_http,
     ),
     components(
         schemas(
@@ -1616,6 +1617,8 @@ impl Modify for SwarmSecurityAddon {
             crate::code_mode::CodeExecuteRequest,
             crate::code_mode::CodeExecuteTraceEntry,
             crate::code_mode::CodeExecuteResponse,
+            crate::code_mode::CodeExternalFetchRequest,
+            crate::code_mode::CodeExternalFetchResponse,
         )
     ),
     tags(
@@ -1868,6 +1871,7 @@ mod tests {
             "/v1/code/search",
             "/v1/code/batch-read",
             "/v1/code/execute",
+            "/v1/code/external-fetch",
         ];
         let paths = v["paths"].as_object().expect("paths object");
         for p in required_paths {

@@ -31,6 +31,57 @@ pub use router::{
     SERVICE_NAME,
 };
 
+fn resolve_bind_addr() -> Result<std::net::SocketAddr, String> {
+    if let Ok(explicit) = std::env::var("EGRESS_BIND_ADDR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<std::net::SocketAddr>()
+                .map_err(|e| format!("invalid EGRESS_BIND_ADDR {trimmed:?}: {e}"));
+        }
+    }
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(8088);
+    Ok(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+}
+
+/// Run the isolated `mcp-external-egress` HTTP server using process environment configuration.
+/// Used by both the standalone crate binary and the Cloud Run service wrapper in `coordination-app`.
+pub async fn run_server_from_env() -> Result<(), String> {
+    let auth = EgressAuthConfig::from_env();
+    if matches!(auth, EgressAuthConfig::FailClosed) {
+        return Err(
+            "refusing to start: EGRESS_INTERNAL_TOKEN or EGRESS_AUTH_MODE=cloud_run_iam (on Cloud Run) is required"
+                .to_string(),
+        );
+    }
+
+    let registry = ProviderRegistry::default_registry()
+        .map_err(|err| format!("failed to validate default external provider registry: {err}"))?;
+    let bind_addr = resolve_bind_addr()?;
+    let providers = registry.provider_ids();
+    let state = EgressState::new(registry, SecretStore::from_process_env(), auth.clone());
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .map_err(|err| format!("failed to bind TCP listener on {bind_addr}: {err}"))?;
+
+    tracing::info!(
+        %bind_addr,
+        ?auth,
+        provider_count = providers.len(),
+        ?providers,
+        "mcp-external-egress listening"
+    );
+
+    axum::serve(listener, app)
+        .await
+        .map_err(|err| format!("egress server exited with error: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,23 +135,81 @@ mod tests {
         );
         let (base_url, handle) = spawn_egress_app(state).await;
 
-        let resp = reqwest::get(format!("{base_url}/health"))
-            .await
-            .expect("GET /health");
-        assert_eq!(resp.status(), 200);
-        let body: HealthResponse = resp.json().await.expect("parse health json");
-        assert_eq!(body.status, "ok");
-        assert_eq!(body.service, "mcp-external-egress");
-        assert_eq!(
-            body.providers,
-            vec![
-                "arxiv_api".to_string(),
-                "brave_search".to_string(),
-                "coingecko_simple".to_string(),
-                "github_public_api".to_string(),
-                "tavily_search".to_string(),
-            ]
+        for route in ["/health", "/healthz"] {
+            let resp = reqwest::get(format!("{base_url}{route}"))
+                .await
+                .expect("GET health");
+            assert_eq!(resp.status(), 200);
+            let body: HealthResponse = resp.json().await.expect("parse health json");
+            assert_eq!(body.status, "ok");
+            assert_eq!(body.service, "mcp-external-egress");
+            assert_eq!(
+                body.providers,
+                vec![
+                    "arxiv_api".to_string(),
+                    "brave_search".to_string(),
+                    "coingecko_simple".to_string(),
+                    "github_public_api".to_string(),
+                    "tavily_search".to_string(),
+                ]
+            );
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_run_iam_mode_requires_bearer_token_and_never_forwards_it() {
+        let mock = MockServer::start().await;
+        let mock_port = mock.address().port();
+        Mock::given(method("GET"))
+            .and(path("/v1/ping"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&mock)
+            .await;
+
+        let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(
+            vec![test_loopback_spec(&mock.uri(), 4096, 8192)],
+            mock_port,
+        )
+        .expect("loopback registry");
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(BTreeMap::new()),
+            EgressAuthConfig::CloudRunIam,
         );
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        // Missing Bearer -> 401 even under CloudRunIam
+        let missing = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/ping"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 401);
+
+        // With Cloud Run GFE-verified OIDC Bearer -> 200 and header never leaks upstream
+        let ok = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("Authorization", "Bearer fake-gfe-verified-oidc-jwt")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/ping"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let upstream = mock.received_requests().await.unwrap();
+        assert_eq!(upstream.len(), 1);
+        assert!(!upstream[0].headers.contains_key("authorization"));
 
         handle.abort();
     }
