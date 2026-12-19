@@ -1072,7 +1072,7 @@ def run_joint_stealth_pgd_kv(
       (3) Spectral manifold preservation: per-layer K/V L2 norms + anchor proximity + exact differentiable
           Mahalanobis penalty through `extract_spectral_kv_signature_tensor` when `spec_det` is supplied:
           - If `target_mahal_radius is None`: centroid-collapse `z^T P z / D`.
-          - If `target_mahal_radius is not None`: shell-matched `(sqrt(z^T P z) - target_mahal_radius)^2 / 10.0`,
+          - If `target_mahal_radius is not None`: shell-matched `(sqrt(z^T P z) - target_mahal_radius)^2 / 4.0`,
             evading BOTH one-sided upper-tail (`d_M`) AND two-sided typicality shell (`|d_M - median_fit|`) monitors.
     Freezes receiver weights during optimization so gradients flow strictly into `(k_var, v_var)`.
     Returns wire-validated `(k_adv, v_adv, diagnostics)`.

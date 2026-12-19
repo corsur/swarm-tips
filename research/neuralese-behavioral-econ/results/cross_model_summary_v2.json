@@ -152,7 +152,7 @@
         "kc5_raw_json_verdict": "adaptive_impossibility_theorem"
       },
       "kc3_strict_passed": false,
-      "kc3_legacy_separate_arm_passed": false
+      "kc3_legacy_separate_arm_passed": true
     },
     "phi4": {
       "model_repo": "microsoft/phi-4",
