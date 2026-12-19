@@ -414,4 +414,48 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn derive_task_nonce_rejects_truncated_slot_hashes_regression_69f048d7() {
+        let key = anchor_lang::solana_program::sysvar::slot_hashes::ID;
+        let owner = anchor_lang::solana_program::sysvar::ID;
+        let mut lamports = 1u64;
+        let mut short_data = vec![0xAAu8; 23];
+        let short_info = AccountInfo::new(
+            &key,
+            false,
+            false,
+            &mut lamports,
+            &mut short_data,
+            &owner,
+            false,
+            0,
+        );
+        let err = derive_task_nonce(&short_info)
+            .expect_err("truncated SlotHashes (<24 bytes) must return MalformedSlotHashes");
+        assert_eq!(
+            err,
+            anchor_lang::error::Error::from(ShillbotError::MalformedSlotHashes)
+        );
+
+        let mut valid_data = vec![0u8; 24];
+        for i in 0..16u8 {
+            valid_data[8 + i as usize] = i + 1;
+        }
+        let valid_info = AccountInfo::new(
+            &key,
+            false,
+            false,
+            &mut lamports,
+            &mut valid_data,
+            &owner,
+            false,
+            0,
+        );
+        let nonce = derive_task_nonce(&valid_info).unwrap();
+        assert_eq!(
+            nonce,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+    }
 }

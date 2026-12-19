@@ -3669,3 +3669,98 @@ fn shillbot_transaction_result_pins_verify_payout_to_against_tautological_bypass
     )
     .is_ok());
 }
+
+#[tokio::test]
+async fn resolve_wallet_never_leaks_other_wallet_from_game_sessions_regression_496c7367() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "result": { "context": { "slot": 1 }, "value": 1_000_000_000u64 },
+            "id": 1
+        })))
+        .mount(&rpc)
+        .await;
+
+    let alice =
+        solana_sdk::signer::Signer::pubkey(&solana_sdk::signature::Keypair::new()).to_string();
+    let game_sessions = Arc::new(GameSessionManager::new_for_test(
+        "http://127.0.0.1:9".into(),
+        rpc.uri(),
+    ));
+    // Populate Alice's wallet in pod-level in-memory game_sessions.
+    game_sessions
+        .register_wallet_with_verification(&alice, true)
+        .await
+        .expect("alice registers");
+    assert!(game_sessions.is_registered(&alice).await);
+
+    let session_binding = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    session_binding
+        .bind("sess-alice", &alice)
+        .await
+        .expect("bind alice");
+
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        ),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        solana_rpc_url: rpc.uri(),
+        solana_rpc_url_mainnet: rpc.uri(),
+        solana_rpc_url_devnet: rpc.uri(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions,
+        session_binding,
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: None,
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
+
+    // Bound session resolves to Alice.
+    let alice_parts = http::Request::builder()
+        .header(MCP_SESSION_ID_HEADER, "sess-alice")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    assert_eq!(
+        mcp.resolve_wallet(Some(&alice_parts)).await.as_deref(),
+        Some(alice.as_str())
+    );
+
+    // Fresh unbound MCP session MUST return None — never fall back to Alice via game_sessions.
+    let fresh_parts = http::Request::builder()
+        .header(MCP_SESSION_ID_HEADER, "sess-unbound-fresh")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    assert_eq!(
+        mcp.resolve_wallet(Some(&fresh_parts)).await,
+        None,
+        "unbound MCP session must never leak another agent's wallet from game_sessions"
+    );
+
+    // Missing session header MUST also return None.
+    let no_header_parts = http::Request::builder().body(()).unwrap().into_parts().0;
+    assert_eq!(mcp.resolve_wallet(Some(&no_header_parts)).await, None);
+}

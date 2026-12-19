@@ -1572,3 +1572,146 @@ async fn f4_6_evm_preimage_rejects_traversal_and_malformed_game_ids_and_wallets(
         "load_evm_preimage must reject traversal wallet"
     );
 }
+
+#[tokio::test]
+async fn ws_read_loop_replies_pong_with_matching_payload_on_ping_regression_9cffa244() {
+    use game_api_client::ws::WsMessage;
+
+    let wallet = "PingWallet111111111111111111111111111111111".to_string();
+    let (to_game_tx, mut to_game_rx) = tokio::sync::mpsc::channel::<WsMessage>(4);
+    let (from_game_tx, from_game_rx) = tokio::sync::mpsc::channel(4);
+    let (sink, mut stream) = WsConnection::from_channels(to_game_tx, from_game_rx).into_split();
+    let ws_sink = Arc::new(Mutex::new(sink));
+
+    let session = Arc::new(Mutex::new(GameSession {
+        wallet: wallet.clone(),
+        jwt: "jwt".to_string(),
+        state: GameSessionState::InGame,
+        game_id: Some(7),
+        tournament_id: Some(1),
+        session_id: Some("sess-ping".to_string()),
+        role: Some(0),
+        chat_buffer: Vec::new(),
+        match_found: None,
+        matchup_commitment: None,
+        commit_preimage: None,
+        game_ready: Some(7),
+        reveal_data: None,
+        network: Some("devnet".to_string()),
+    }));
+
+    from_game_tx
+        .send(Ok(WsMessage::Ping(b"heartbeat-42".to_vec().into())))
+        .await
+        .unwrap();
+    from_game_tx.send(Ok(WsMessage::Close(None))).await.unwrap();
+
+    let exit = run_ws_read_loop(
+        &session,
+        &mut stream,
+        &ws_sink,
+        &wallet,
+        None,
+        tokio::time::Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(exit, WsReadExit::Disconnected);
+    drop(ws_sink);
+
+    let reply = to_game_rx
+        .try_recv()
+        .expect("ws_read_loop must send Pong reply on Ping");
+    match reply {
+        WsMessage::Pong(payload) => assert_eq!(payload.as_ref(), b"heartbeat-42"),
+        other => panic!("expected WsMessage::Pong(b\"heartbeat-42\"), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn after_deposit_stake_reauthenticates_even_when_stale_jwt_cached_regression_1d2b9e33() {
+    use game_api_client::ws::{ConnectFuture, ConnectRequest, RealtimeConnector, WsMessage};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct StubConnector;
+    impl RealtimeConnector for StubConnector {
+        fn connect(&self, _req: ConnectRequest) -> ConnectFuture {
+            Box::pin(async {
+                let (to_game_tx, _to_game_rx) = tokio::sync::mpsc::channel::<WsMessage>(4);
+                let (from_game_tx, from_game_rx) = tokio::sync::mpsc::channel(4);
+                let _ = from_game_tx.send(Ok(WsMessage::Close(None))).await;
+                Ok(WsConnection::from_channels(to_game_tx, from_game_rx))
+            })
+        }
+    }
+
+    let game_api = MockServer::start().await;
+    let wallet =
+        solana_sdk::signer::Signer::pubkey(&solana_sdk::signature::Keypair::new()).to_string();
+
+    // Expect unconditional POST /auth/session returning a fresh JWT even though a stale JWT is cached.
+    Mock::given(method("POST"))
+        .and(path("/auth/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "fresh-jwt-after-stake",
+            "wallet": wallet,
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+
+    // Expect /queue/join to authenticate with the FRESH JWT (stale JWT would hit 401).
+    Mock::given(method("POST"))
+        .and(path("/queue/join"))
+        .and(header("authorization", "Bearer fresh-jwt-after-stake"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "matched": false,
+            "status": "queued",
+            "position": 1
+        })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+
+    let mut manager =
+        GameSessionManager::new_for_test(game_api.uri(), "http://127.0.0.1:9".to_string());
+    manager.realtime = Arc::new(StubConnector);
+
+    let existing = Arc::new(Mutex::new(GameSession {
+        wallet: wallet.clone(),
+        jwt: "stale-expired-jwt".to_string(),
+        state: GameSessionState::Connected,
+        game_id: None,
+        tournament_id: Some(1001),
+        session_id: None,
+        role: None,
+        chat_buffer: Vec::new(),
+        match_found: None,
+        matchup_commitment: None,
+        commit_preimage: None,
+        game_ready: None,
+        reveal_data: None,
+        network: Some("devnet".to_string()),
+    }));
+    manager
+        .sessions
+        .write()
+        .await
+        .insert(wallet.clone(), Arc::clone(&existing));
+
+    manager
+        .after_deposit_stake(
+            &wallet,
+            "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+            Some(Arc::clone(&existing)),
+            Some("devnet"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            Some(1001),
+        )
+        .await
+        .expect("after_deposit_stake must re-auth and join queue with fresh JWT");
+
+    assert_eq!(existing.lock().await.jwt, "fresh-jwt-after-stake");
+    manager.shutdown.cancel();
+}
