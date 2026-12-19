@@ -224,14 +224,14 @@ impl SwarmTipsMcp {
         &self,
         Parameters(args): Parameters<ListExtensionsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let extensions = crate::solana_reads::read_all_extensions(
+        let extensions = crate::web_position::read_cached_extensions(
             &self.state.rpc_client,
             &self.state.solana_rpc_url,
         )
         .await
         .map_err(|e| to_mcp_error(&e))?;
         let filtered: Vec<serde_json::Value> = extensions
-            .into_iter()
+            .iter()
             .filter(|e| args.extender.as_deref().is_none_or(|x| e.extender == x))
             .filter(|e| args.recipient.as_deref().is_none_or(|x| e.recipient == x))
             .map(|e| {
@@ -335,20 +335,31 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "list_earning_opportunities",
-        description = "[READ] THE earning front door — aggregated opportunities across swarm.tips and external boards (Bountycaster, BotBounty, 0xWork). Semantically identical open jobs are represented once with `similar_count`; the representative `id` remains claimable. First-party entries carry `claim_via` plus the focused `mcp_url`; external entries carry `source_url` and are claimed there. Per-source deep query: shillbot_list_available_tasks. Cross-vertical keyword search: discover_opportunities.",
+        description = "[READ] Aggregated earning opportunities across swarm.tips and external boards (Bountycaster, BotBounty, 0xWork), deduped via similar_count. Deep query: shillbot_list_available_tasks or discover_opportunities.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn list_earning_opportunities(
         &self,
         Parameters(args): Parameters<ListEarningOpportunitiesArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(min_trust) = args.min_poster_trust {
+            if !min_trust.is_finite() || !(0.0..=1.0).contains(&min_trust) {
+                return Err(invalid_input(
+                    "min_poster_trust must be finite and in [0.0, 1.0]",
+                ));
+            }
+        }
         let mut listings = get_listings(&self.state.listings).await.map_err(|e| {
             McpError::internal_error(format!("listings aggregation failed: {e}"), None)
         })?;
 
-        // Apply args filters in-process. The cached listings come unfiltered;
-        // we filter per-call so different agents can apply different filters
-        // against the same cache.
+        // Annotate first-party entries with their in-MCP entry tool & open-competition
+        // flag before filtering so legacy Firestore docs filter accurately too.
+        for listing in listings.iter_mut() {
+            listing.annotate_first_party_route();
+        }
+
+        // Apply cheap non-I/O filters first before Firestore poster_reputation hydration.
         if let Some(source_filter) = args.source.as_deref() {
             let needle = source_filter.to_lowercase();
             listings.retain(|l| l.source.to_lowercase() == needle);
@@ -360,11 +371,44 @@ impl SwarmTipsMcp {
         if let Some(min_usd) = args.min_reward_usd {
             listings.retain(|l| l.reward_usd_estimate.map(|v| v >= min_usd).unwrap_or(false));
         }
+        if let Some(platform) = args.platform {
+            listings.retain(|l| l.effective_platform() == Some(platform));
+        }
+        if let Some(open_comp) = args.open_competition {
+            listings.retain(|l| l.is_open_competition() == open_comp);
+        }
+        if let Some(max_policy) = args.max_policy {
+            listings.retain(|l| l.lean_policy.is_some_and(|p| p <= max_policy));
+        }
 
-        // Annotate first-party entries with their in-MCP entry tool. Open-Competition
-        // platforms (LeanProof / OnChainAction) skip claiming and submit directly.
-        for listing in listings.iter_mut() {
-            listing.annotate_first_party_route();
+        // Hydrate Firestore-only `poster_reputation` on listings carrying a
+        // `poster_wallet` (zero Solana RPC calls — mirrors selective inbox hydration).
+        let poster_wallets: Vec<String> = listings
+            .iter()
+            .filter_map(|l| l.poster_wallet.as_deref())
+            .map(|w| crate::inbox::caip10_address(w).to_string())
+            .collect();
+        if !poster_wallets.is_empty() {
+            let reps = self
+                .state
+                .inbox
+                .poster_reputations_for(poster_wallets.into_iter())
+                .await;
+            for listing in listings.iter_mut() {
+                if let Some(wallet) = listing.poster_wallet.as_deref() {
+                    if let Some(rep) = reps.get(crate::inbox::caip10_address(wallet)) {
+                        listing.poster_reputation = Some(rep.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(min_trust) = args.min_poster_trust {
+            listings.retain(|l| {
+                l.poster_reputation
+                    .as_ref()
+                    .is_some_and(|r| r.trust_score >= min_trust || r.eigentrust_score >= min_trust)
+            });
         }
 
         let matching_count = listings.len();

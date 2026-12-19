@@ -5,6 +5,7 @@
 
 mod a2a;
 mod capabilities;
+pub mod code_mode;
 mod comms;
 mod comms_http;
 mod comms_playground;
@@ -365,6 +366,7 @@ pub async fn initialize_with_dependencies(
         oracle_keypair: oracle_keypair.clone(),
         oracle_authority_pubkey: oracle_authority_pubkey.clone(),
         jwt_secret: game_jwt_secret.clone(),
+        code_mode_limiters: Arc::new(code_mode::CodeModeRateLimiters::new()),
     });
 
     // Stateless transport: the rmcp session is otherwise pod-local (in-memory
@@ -380,8 +382,14 @@ pub async fn initialize_with_dependencies(
     let services = McpServices {
         swarm: streamable_service(Arc::clone(&shared), surfaces::Surface::Swarm, &ct),
         shillbot: streamable_service(Arc::clone(&shared), surfaces::Surface::Shillbot, &ct),
-        game: streamable_service(shared, surfaces::Surface::Game, &ct),
+        game: streamable_service(Arc::clone(&shared), surfaces::Surface::Game, &ct),
     };
+    let code_services = McpServices {
+        swarm: streamable_code_service(Arc::clone(&shared), surfaces::Surface::Swarm, &ct),
+        shillbot: streamable_code_service(Arc::clone(&shared), surfaces::Surface::Shillbot, &ct),
+        game: streamable_code_service(Arc::clone(&shared), surfaces::Surface::Game, &ct),
+    };
+    let code_http_state = code_mode::CodeHttpState { shared };
 
     let reputation_db = Arc::new(open_firestore(&cfg.gcp_project_id).await);
     // Shared internal key: /internal/reputation/rebuild is a service-to-service
@@ -412,6 +420,8 @@ pub async fn initialize_with_dependencies(
         comms_http_state,
         mcp_session_binding,
         services,
+        code_services,
+        code_http_state,
         ct.clone(),
     );
 
@@ -810,6 +820,8 @@ fn build_router(
     comms_http_state: Arc<comms_http::CommsHttpState>,
     session_binding: Arc<McpSessionBinding>,
     mcp_services: McpServices,
+    code_services: McpServices,
+    code_http_state: code_mode::CodeHttpState,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> axum::Router {
     let mcp_session_state = Arc::new(McpSessionMiddlewareState {
@@ -1031,13 +1043,30 @@ fn build_router(
     }
 
     let routed_services = mcp_services.clone();
+    let routed_code_services = code_services.clone();
     let http_rate_limiters =
         rate_limit::HttpRateLimiters::with_jwt_secret(mcp_session_state.jwt_secret.clone());
+    let code_search_state = code_http_state.clone();
     router
+        .route(
+            "/v1/code/search",
+            axum::routing::post(code_mode::code_search_http).with_state(code_search_state),
+        )
+        .route(
+            "/v1/code/batch-read",
+            axum::routing::post(code_mode::code_batch_read_http).with_state(code_http_state),
+        )
         .route(
             "/mcp",
             axum::routing::any(move |req: axum::extract::Request| {
                 let services = routed_services.clone();
+                async move { services.handle(req).await }
+            }),
+        )
+        .route(
+            "/mcp/code",
+            axum::routing::any(move |req: axum::extract::Request| {
+                let services = routed_code_services.clone();
                 async move { services.handle(req).await }
             }),
         )
@@ -1086,6 +1115,18 @@ fn streamable_service(
 ) -> McpTransport {
     StreamableHttpService::new(
         move || Ok(SwarmTipsMcp::new(Arc::clone(&shared), surface)),
+        LocalSessionManager::default().into(),
+        streamable_http_server_config(cancellation),
+    )
+}
+
+fn streamable_code_service(
+    shared: Arc<SharedState>,
+    surface: surfaces::Surface,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> McpTransport {
+    StreamableHttpService::new(
+        move || Ok(SwarmTipsMcp::new_code_mode(Arc::clone(&shared), surface)),
         LocalSessionManager::default().into(),
         streamable_http_server_config(cancellation),
     )

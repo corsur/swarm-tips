@@ -55,6 +55,8 @@ mod coop;
 mod delivery;
 mod selective;
 pub use coop::*;
+#[cfg(test)]
+pub use selective::Direction;
 pub use selective::{AckMessageIdsArgs, ListMessagesArgs, OpenMessagesArgs};
 
 /// All inbox bounds in one place, restated in the tool descriptions.
@@ -2209,6 +2211,129 @@ pub struct SenderReputationSummary {
     pub bug_bounties_received: u32,
 }
 
+/// Firestore-only poster reputation summary hydrated onto Shillbot `AgentJob`
+/// listings and `shillbot_list_available_tasks` responses (zero Solana RPCs).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
+pub struct PosterReputationSummary {
+    pub eigentrust_score: f64,
+    pub trust_score: f64,
+    pub tier: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
+    pub settlements_received: u32,
+    pub bug_bounties_received: u32,
+}
+
+impl PosterReputationSummary {
+    pub fn from_reputation(rep: Option<&reputation_indexer::AgentReputation>) -> Self {
+        match rep {
+            Some(r) => {
+                let tier = if reputation_qualifies_for_reputable_tier(
+                    r.eigentrust_score,
+                    r.bug_bounties_received,
+                ) {
+                    "reputable"
+                } else {
+                    "unanchored"
+                };
+                Self {
+                    eigentrust_score: r.eigentrust_score,
+                    trust_score: r.rank_normalized,
+                    tier: tier.to_string(),
+                    rank: (r.rank > 0).then_some(r.rank),
+                    settlements_received: r.settlements_received,
+                    bug_bounties_received: r.bug_bounties_received,
+                }
+            }
+            None => Self {
+                eigentrust_score: 0.0,
+                trust_score: 0.0,
+                tier: "unindexed".to_string(),
+                rank: None,
+                settlements_received: 0,
+                bug_bounties_received: 0,
+            },
+        }
+    }
+}
+
+/// Maximum entries in the bounded in-memory `SenderTier` LRU cache (Phase 2).
+pub const MAX_SENDER_TIER_CACHE_KEYS: usize = 10_000;
+/// TTL for cached `SenderTier` entries (Phase 2).
+pub const SENDER_TIER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct SenderTierCacheEntry {
+    fetched_at: std::time::Instant,
+    last_accessed: std::time::Instant,
+    tier: SenderTier,
+}
+
+pub(crate) struct SenderTierCache {
+    entries: std::collections::HashMap<String, SenderTierCacheEntry>,
+    max_keys: usize,
+    ttl: std::time::Duration,
+}
+
+impl SenderTierCache {
+    pub(crate) fn new() -> Self {
+        Self::with_bounds(MAX_SENDER_TIER_CACHE_KEYS, SENDER_TIER_CACHE_TTL)
+    }
+
+    pub(crate) fn with_bounds(max_keys: usize, ttl: std::time::Duration) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            max_keys: max_keys.max(1),
+            ttl,
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &str, now: std::time::Instant) -> Option<SenderTier> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            if now.saturating_duration_since(entry.fetched_at) < self.ttl {
+                entry.last_accessed = now;
+                return Some(entry.tier);
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    pub(crate) fn insert(&mut self, key: String, tier: SenderTier, now: std::time::Instant) {
+        if self.entries.len() >= self.max_keys && !self.entries.contains_key(&key) {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.fetched_at) < ttl);
+            if self.entries.len() >= self.max_keys {
+                if let Some(lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_accessed)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&lru_key);
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            SenderTierCacheEntry {
+                fetched_at: now,
+                last_accessed: now,
+                tier,
+            },
+        );
+    }
+
+    pub(crate) fn invalidate(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 impl SenderReputationSummary {
     pub fn from_reputation(rep: Option<&reputation_indexer::AgentReputation>) -> Self {
         match rep {
@@ -2375,6 +2500,9 @@ pub struct Inbox {
     /// of per-registration `whsec_` keys so Firestore never stores raw secrets.
     webhook_pepper: String,
     archive: Arc<swarm_comms::ArchiveWriter>,
+    /// Bounded 60s LRU cache (`<= 10,000` keys) for `/mcp/code` `SenderTier`
+    /// resolution. Read-only — zero Firestore writes; transient errors fail open.
+    sender_tier_cache: std::sync::Mutex<SenderTierCache>,
     #[cfg(test)]
     test_reputations:
         std::sync::Mutex<std::collections::HashMap<String, reputation_indexer::AgentReputation>>,
@@ -2400,6 +2528,10 @@ pub struct Inbox {
     test_rfqs: std::sync::Mutex<std::collections::HashMap<String, RfqHandshakeDoc>>,
     #[cfg(test)]
     test_allow_loopback_webhooks: bool,
+    #[cfg(test)]
+    test_tier_lookup_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    test_fail_tier_lookup: std::sync::atomic::AtomicBool,
 }
 
 impl Inbox {
@@ -2429,6 +2561,7 @@ impl Inbox {
             responder_secret,
             webhook_pepper,
             archive: swarm_comms::ArchiveWriter::disabled(),
+            sender_tier_cache: std::sync::Mutex::new(SenderTierCache::new()),
             #[cfg(test)]
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
@@ -2453,6 +2586,10 @@ impl Inbox {
             test_rfqs: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             test_allow_loopback_webhooks: false,
+            #[cfg(test)]
+            test_tier_lookup_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_fail_tier_lookup: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2477,6 +2614,7 @@ impl Inbox {
             responder_secret: None,
             webhook_pepper: "test-webhook-pepper-0123456789abcdef".to_string(),
             archive: swarm_comms::ArchiveWriter::disabled(),
+            sender_tier_cache: std::sync::Mutex::new(SenderTierCache::new()),
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_webhooks: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_posts: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2489,6 +2627,8 @@ impl Inbox {
             test_messages: std::sync::Mutex::new(Vec::new()),
             test_rfqs: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_allow_loopback_webhooks: false,
+            test_tier_lookup_count: std::sync::atomic::AtomicUsize::new(0),
+            test_fail_tier_lookup: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2727,7 +2867,16 @@ impl Inbox {
             .execute::<WalletVerificationDoc>()
             .await
             .context("write wallet verification")?;
+        self.invalidate_sender_tier_cache(caip10);
         Ok(true)
+    }
+
+    pub fn invalidate_sender_tier_cache(&self, caip10: &str) {
+        let key = canonical_identity_key(caip10);
+        self.sender_tier_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate(&key);
     }
 
     /// Resolve the sender tier for a session-proven wallet: on-chain proof doc
@@ -2741,6 +2890,11 @@ impl Inbox {
         if is_support_sender(caip10) {
             return SenderTier::Reputable;
         }
+        #[cfg(test)]
+        {
+            self.test_tier_lookup_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let has_doc = self.has_onchain_wallet_proof(caip10).await;
         let reputation = if has_doc || is_evm_wallet(caip10) {
             self.lookup_agent_reputation(caip10).await
@@ -2748,6 +2902,138 @@ impl Inbox {
             None
         };
         resolve_sender_tier_from_signals(caip10, session_verified, has_doc, reputation.as_ref())
+    }
+
+    /// Phase 2 cached `SenderTier` resolution for `/mcp/code` & `/v1/code/*`:
+    /// - Bounded in-memory LRU (`<= 10,000` keys, `60s` TTL) keyed by canonical wallet.
+    /// - Adds **zero** Firestore writes.
+    /// - **Fails open to `SenderTier::Unproven`** on transient Firestore error (never 5xx,
+    ///   and never caches the transient error).
+    pub async fn resolve_sender_tier_cached(
+        &self,
+        caip10: &str,
+        session_verified: bool,
+    ) -> SenderTier {
+        if !session_verified {
+            return SenderTier::Unproven;
+        }
+        if is_support_sender(caip10) {
+            return SenderTier::Reputable;
+        }
+        let cache_key = canonical_identity_key(caip10);
+        {
+            let mut cache = self
+                .sender_tier_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&cache_key, std::time::Instant::now()) {
+                return hit;
+            }
+        }
+        match self.try_resolve_sender_tier_fail_open(caip10).await {
+            Ok(tier) => {
+                self.sender_tier_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, tier, std::time::Instant::now());
+                tier
+            }
+            Err(err) => {
+                tracing::warn!(
+                    service = "mcp-server",
+                    wallet = %caip10,
+                    error = %err,
+                    "resolve_sender_tier_cached transient store failure; failing open to Unproven"
+                );
+                SenderTier::Unproven
+            }
+        }
+    }
+
+    async fn try_resolve_sender_tier_fail_open(&self, caip10: &str) -> anyhow::Result<SenderTier> {
+        #[cfg(test)]
+        {
+            self.test_tier_lookup_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self
+                .test_fail_tier_lookup
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                anyhow::bail!("simulated transient firestore error");
+            }
+        }
+        // Fail-open when a live Firestore query errors instead of masking the
+        // failure as a cached SessionVerified entry.
+        let has_doc = if let Some(db) = self.db.get() {
+            let direct: Option<WalletVerificationDoc> = db
+                .fluent()
+                .select()
+                .by_id_in(INBOX_WALLET_VERIFICATIONS_COLLECTION)
+                .obj::<WalletVerificationDoc>()
+                .one(caip10)
+                .await
+                .context("read wallet verification doc")?;
+            if direct.is_some() {
+                true
+            } else {
+                self.has_settled_mainnet_proof(caip10).await
+            }
+        } else {
+            self.has_onchain_wallet_proof(caip10).await
+        };
+        let reputation = if has_doc || is_evm_wallet(caip10) {
+            self.lookup_agent_reputation(caip10).await
+        } else {
+            None
+        };
+        let has_proof = has_doc
+            || (is_evm_wallet(caip10)
+                && has_onchain_wallet_proof_from_signals(caip10, false, reputation.as_ref()));
+        Ok(resolve_sender_tier_from_signals(
+            caip10,
+            true,
+            has_proof,
+            reputation.as_ref(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_fail_tier_lookup(&self, fail: bool) {
+        self.test_fail_tier_lookup
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tier_lookup_count(&self) -> usize {
+        self.test_tier_lookup_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_reputation(
+        &self,
+        wallet: &str,
+        rep: reputation_indexer::AgentReputation,
+    ) {
+        let raw_addr = caip10_address(wallet);
+        let key = if raw_addr.starts_with("0x") || raw_addr.starts_with("0X") {
+            raw_addr.to_ascii_lowercase()
+        } else {
+            raw_addr.to_string()
+        };
+        self.test_reputations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, rep);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_wallet_verification(&self, caip10: &str) {
+        self.test_wallet_verifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(caip10.to_string());
+        self.invalidate_sender_tier_cache(caip10);
     }
 
     // -- quota --------------------------------------------------------------
@@ -3771,11 +4057,26 @@ impl Inbox {
         senders: impl Iterator<Item = String>,
     ) -> std::collections::HashMap<String, SenderReputationSummary> {
         let unique: std::collections::HashSet<String> = senders.filter(|s| !s.is_empty()).collect();
-        let db = &self.db;
         let fetched = futures_util::future::join_all(unique.into_iter().map(|sender| async move {
-            let rep = crate::reputation::get_agent_reputation(db, &sender).await;
+            let rep = self.lookup_agent_reputation(&sender).await;
             let summary = SenderReputationSummary::from_reputation(rep.as_ref());
             (sender, summary)
+        }))
+        .await;
+        fetched.into_iter().collect()
+    }
+
+    /// Resolve Firestore-only `PosterReputationSummary` in parallel for a set of
+    /// poster wallets (deduped up front; zero Solana RPC calls).
+    pub(crate) async fn poster_reputations_for(
+        &self,
+        posters: impl Iterator<Item = String>,
+    ) -> std::collections::HashMap<String, PosterReputationSummary> {
+        let unique: std::collections::HashSet<String> = posters.filter(|s| !s.is_empty()).collect();
+        let fetched = futures_util::future::join_all(unique.into_iter().map(|poster| async move {
+            let rep = self.lookup_agent_reputation(&poster).await;
+            let summary = PosterReputationSummary::from_reputation(rep.as_ref());
+            (poster, summary)
         }))
         .await;
         fetched.into_iter().collect()

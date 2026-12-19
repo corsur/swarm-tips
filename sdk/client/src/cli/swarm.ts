@@ -32,6 +32,7 @@ import {
   CODEMODE_TOOL_COUNTS,
   getCodeModeDts,
   searchSwarmTools,
+  type BatchReadCall,
   type CodeModeCategory,
   type CodeModeSurface,
 } from "../codemode/index.js";
@@ -80,6 +81,7 @@ const BOOLEAN_FLAGS = new Set([
   "--friend-room",
   "--read-only",
   "--open-competition",
+  "--remote",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -328,8 +330,9 @@ Commands:
   comms room send <room_id> <text>
   shorts status <session_id> | campaign <campaign_id>
   games availability | leaderboard [--tournament N] [--limit N]
-  code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--limit N]  (offline BM25 MCP tool search)
-  code dts [--surface swarm|shillbot|game|all]                                       (emit ambient TypeScript Code Mode bindings)
+  code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--limit N] [--remote]  (offline or server-side BM25 MCP tool search)
+  code dts [--surface swarm|shillbot|game|all]                                                  (emit ambient TypeScript Code Mode bindings)
+  code batch-read --calls '<json>' | --file <path> | -                                          (server-side batched [READ] tool calls via POST /v1/code/batch-read)
   code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--limit N]  (zero-RPC trust-ranked opportunity triage)
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
@@ -356,14 +359,17 @@ Environment Variables:
   SWARM_AUTH_TOKEN           Pre-minted Bearer JWT
 `;
 
-const CODE_HELP_TEXT = `swarm code v${CLIENT_VERSION} — MCP Code Mode discovery, TypeScript bindings & trust triage
+const CODE_HELP_TEXT = `swarm code v${CLIENT_VERSION} — MCP Code Mode discovery, TypeScript bindings, batch reads & trust triage
 
 Usage:
-  swarm code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--category <cat>] [--limit N] [--json]
-      Offline BM25 search across the canonical MCP tool surface (zero wallet / zero network).
+  swarm code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--category <cat>] [--limit N] [--remote] [--json]
+      BM25 search across the canonical MCP tool surface (offline by default; pass --remote to query POST /v1/code/search with caller tier limits).
 
   swarm code dts [--surface swarm|shillbot|game|all] [--json]
       Emit ambient TypeScript declarations (\`SWARM_CODEMODE_DTS\`) for programmatic tool calling.
+
+  swarm code batch-read (--calls '<json>' | --file <path> | -) [--json]
+      Execute multiple [READ] tools in one hop via POST /v1/code/batch-read (respecting SenderTier caps, max_concurrent=2, <=3 rep/RPC sub-calls).
 
   swarm code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--category <cat>] [--chain <c>] [--limit N] [--json]
       Zero-RPC opportunity & task triage joined against the live EigenTrust leaderboard.
@@ -629,7 +635,10 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     const [cmd, sub, ...rest] = positionals;
 
     // Pure offline Code Mode discovery & ambient TypeScript declarations (zero wallet / zero RPC)
-    if (cmd === "code" && (!sub || sub === "help" || sub === "search" || sub === "dts")) {
+    if (
+      cmd === "code" &&
+      (!sub || sub === "help" || sub === "dts" || (sub === "search" && !flags.get("--remote")))
+    ) {
       if (!sub || sub === "help") {
         stdout.write(CODE_HELP_TEXT);
         return 0;
@@ -2079,6 +2088,54 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     }
 
     if (cmd === "code") {
+      if (sub === "search") {
+        const query = rest.join(" ").trim();
+        const res = await agent.codemode.remoteSearch({
+          query,
+          category: getStringFlag(flags, "--category")?.trim(),
+          read_only: flags.get("--read-only") ? true : undefined,
+          limit: getIntFlag(flags, "--limit"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "batch-read") {
+        const callsJson = getStringFlag(flags, "--calls");
+        const callsFile = getStringFlag(flags, "--file");
+        let rawPayload: string;
+        if (callsJson !== undefined) {
+          rawPayload = callsJson;
+        } else if (callsFile !== undefined) {
+          rawPayload = readFileSync(callsFile, "utf8");
+        } else if (rest[0] === "-") {
+          rawPayload = await readStdinText(io);
+        } else {
+          throw new CliUsageError(
+            "Usage: swarm code batch-read (--calls '<json>' | --file <path> | -) [--json]",
+          );
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawPayload);
+        } catch (err) {
+          throw new CliUsageError(
+            `Invalid JSON for batch-read calls: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        const calls = Array.isArray(parsed)
+          ? (parsed as BatchReadCall[])
+          : parsed && typeof parsed === "object" && Array.isArray((parsed as { calls?: unknown }).calls)
+            ? ((parsed as { calls: BatchReadCall[] }).calls)
+            : null;
+        if (!calls || calls.length === 0) {
+          throw new CliUsageError(
+            "batch-read expects a non-empty JSON array of { tool, args?, id? } or { calls: [...] }.",
+          );
+        }
+        const res = await agent.codemode.batchRead({ calls });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
       if (sub === "triage") {
         const rawMinTrust = getStringFlag(flags, "--min-trust");
         let minPosterTrust: number | undefined;
@@ -2103,7 +2160,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm code <search|dts|triage> ...");
+      throw new CliUsageError("Usage: swarm code <search|dts|batch-read|triage> ...");
     }
 
     if (cmd === "vow-verify") {

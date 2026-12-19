@@ -68,11 +68,23 @@ task_ref_args!(
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 pub struct ListAvailableTasksArgs {
-    /// Maximum number of tasks to return (default 20, max 100).
+    /// Limit (1..=100).
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<u32>,
-    /// Minimum price in lamports to filter tasks (optional).
+    /// Min lamports.
     pub min_price: Option<u64>,
+    /// Platform (10=Lean, 11=OnChain).
+    #[serde(default)]
+    pub platform: Option<u8>,
+    /// Open Competition only.
+    #[serde(default)]
+    pub open_competition: Option<bool>,
+    /// Max policy (1..=8).
+    #[serde(default)]
+    pub max_policy: Option<u32>,
+    /// Min poster trust [0,1].
+    #[serde(default)]
+    pub min_poster_trust: Option<f64>,
     #[schemars(description = NETWORK_ARG_DOC)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
@@ -787,14 +799,26 @@ pub struct GameCommitGuessArgs {
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 pub struct ListEarningOpportunitiesArgs {
-    /// Filter by source platform (e.g., "shillbot", "bountycaster", "botbounty", "0xwork"). Omit for all sources.
+    /// Source (shillbot|bountycaster|botbounty|0xwork).
     pub source: Option<String>,
-    /// Filter by category (e.g., "code", "content", "agent-services"). Omit for all categories.
+    /// Category (formal-proof|onchain-action|content|code).
     pub category: Option<String>,
-    /// Minimum reward in USD. Omit for no floor. Listings without a USD estimate are excluded when set.
+    /// Min USD.
     #[schemars(range(min = 0.0))]
     pub min_reward_usd: Option<f64>,
-    /// Maximum results to return. Default 50, max 200.
+    /// Platform (10=Lean, 11=OnChain, 5/4/9).
+    #[serde(default)]
+    pub platform: Option<u8>,
+    /// Open Competition only.
+    #[serde(default)]
+    pub open_competition: Option<bool>,
+    /// Max policy (1..=8).
+    #[serde(default)]
+    pub max_policy: Option<u32>,
+    /// Min poster trust [0,1].
+    #[serde(default)]
+    pub min_poster_trust: Option<f64>,
+    /// Limit (1..=200).
     #[schemars(range(min = 1, max = 200))]
     pub limit: Option<u32>,
 }

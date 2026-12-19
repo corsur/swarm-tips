@@ -39,6 +39,18 @@ export interface AgentJob {
   claims_remaining?: number | null;
   required_capabilities?: string[];
   client_address?: string;
+  poster_wallet?: string;
+  platform?: number;
+  lean_policy?: number;
+  open_competition?: boolean;
+  poster_reputation?: {
+    eigentrust_score: number;
+    trust_score: number;
+    tier: string;
+    rank?: number;
+    settlements_received: number;
+    bug_bounties_received: number;
+  } | null;
   how_to_start?: string;
   indexed_at: string;
   slots_open?: number;

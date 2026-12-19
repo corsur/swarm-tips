@@ -1,5 +1,6 @@
 import { CoordinationGameApiClient } from "../coordination-game/api.js";
 import { SwarmClientError } from "../errors.js";
+import { HttpClient, type FetchLike } from "../http.js";
 import {
   CODEMODE_SPEC_VERSION,
   CODEMODE_TOOLS,
@@ -1454,4 +1455,141 @@ export async function vetSpecialists(
     reputation_lookups_performed: walletsToLookup.length,
     untrusted_data: true,
   };
+}
+
+/** Canonical default host for server-side MCP Code Mode REST endpoints (`/v1/code/*`). */
+export const DEFAULT_CODEMODE_BASE_URL = "https://mcp.swarm.tips";
+
+export interface RemoteCodeModeCallerLimits {
+  readonly caller_tier: SenderTier;
+  readonly batch_max_calls: number;
+  readonly batch_per_min: number;
+  readonly max_concurrent_subcalls: number;
+  readonly max_reputation_rpc_subcalls: number;
+  readonly max_response_bytes: number;
+  readonly next_tier?: SenderTier | null;
+  readonly upgrade_hint?: string | null;
+}
+
+export interface CodeSearchRequest {
+  query?: string;
+  category?: CodeModeCategory | string;
+  read_only?: boolean;
+  limit?: number;
+}
+
+export interface CodeToolMatch {
+  readonly name: string;
+  readonly description: string;
+  readonly ts_signature: string;
+  readonly category: string;
+  readonly economics: string;
+  readonly read_only: boolean;
+  readonly destructive: boolean;
+  readonly score: number;
+}
+
+export interface CodeSearchResponse {
+  readonly surface: string;
+  readonly query: string;
+  readonly total_available: number;
+  readonly caller_tier: SenderTier;
+  readonly limits: RemoteCodeModeCallerLimits;
+  readonly matches: readonly CodeToolMatch[];
+}
+
+export interface BatchReadCall {
+  id?: string;
+  tool: string;
+  args?: Record<string, unknown>;
+}
+
+export interface CodeBatchReadRequest {
+  calls: readonly BatchReadCall[];
+}
+
+export interface BatchReadItemResult {
+  readonly id: string;
+  readonly tool: string;
+  readonly ok: boolean;
+  readonly result?: unknown;
+  readonly error?: string;
+  readonly message?: string;
+  readonly retryable?: boolean;
+  readonly deduplicated: boolean;
+  readonly duration_ms: number;
+}
+
+export interface BatchReadTraceEntry {
+  readonly id: string;
+  readonly tool: string;
+  readonly ok: boolean;
+  readonly deduplicated: boolean;
+  readonly duration_ms: number;
+}
+
+export interface CodeBatchReadResponse {
+  readonly caller_tier: SenderTier;
+  readonly limits: RemoteCodeModeCallerLimits;
+  readonly results: readonly BatchReadItemResult[];
+  readonly tool_trace: readonly BatchReadTraceEntry[];
+  readonly untrusted_data: boolean;
+  readonly response_truncated?: boolean;
+}
+
+export interface CodeModeClientOptions {
+  baseUrl?: string;
+  fetch?: FetchLike;
+  getToken?: () => Promise<string | null | undefined> | string | null | undefined;
+  onUnauthorized?: () => Promise<void> | void;
+}
+
+/**
+ * Zero-Web3 pure-HTTP client for server-side MCP Code Mode REST endpoints
+ * (`POST /v1/code/search`, `POST /v1/code/batch-read`).
+ */
+export class CodeModeClient {
+  readonly http: HttpClient;
+  readonly baseUrl: string;
+
+  constructor(options: CodeModeClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? DEFAULT_CODEMODE_BASE_URL).replace(/\/$/, "");
+    this.http = new HttpClient({
+      baseUrl: this.baseUrl,
+      fetch: options.fetch,
+      getToken: options.getToken,
+      onUnauthorized: options.onUnauthorized,
+    });
+  }
+
+  /** Server-side BM25 search over the target MCP host surface (`POST /v1/code/search`). */
+  async search(request: CodeSearchRequest = {}): Promise<CodeSearchResponse> {
+    return this.http.post<CodeSearchResponse>("/v1/code/search", {
+      query: request.query ?? "",
+      ...(request.category !== undefined ? { category: request.category } : {}),
+      ...(request.read_only !== undefined ? { read_only: request.read_only } : {}),
+      ...(request.limit !== undefined ? { limit: request.limit } : {}),
+    });
+  }
+
+  /**
+   * Server-side declarative batch execution of `[READ]` tools in a single hop
+   * (`POST /v1/code/batch-read`). Enforces caller `SenderTier` caps, `<= 2` concurrent
+   * sub-calls, `<= 3` distinct reputation/RPC sub-calls, and `64 KiB` response cap.
+   */
+  async batchRead(
+    callsOrRequest: readonly BatchReadCall[] | CodeBatchReadRequest,
+  ): Promise<CodeBatchReadResponse> {
+    const body: CodeBatchReadRequest = Array.isArray(callsOrRequest)
+      ? { calls: callsOrRequest }
+      : (callsOrRequest as CodeBatchReadRequest);
+    if (!body || !Array.isArray(body.calls) || body.calls.length === 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.batchRead",
+        message: "calls must be a non-empty array of { tool, args?, id? } entries",
+      });
+    }
+    return this.http.post<CodeBatchReadResponse>("/v1/code/batch-read", body);
+  }
 }

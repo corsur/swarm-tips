@@ -17,8 +17,155 @@
 //! `fetch_account_data`.
 
 use base64::Engine;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::errors::McpServiceError;
+
+/// Maximum concurrent outbound Solana JSON-RPC reads across the server (Phase 2).
+/// Prevents `/mcp/code` `batch_read` or reputation fan-out from saturating public RPCs.
+pub const MAX_CONCURRENT_SOLANA_RPC_READS: usize = 8;
+
+/// Bounded LRU ceiling for cached `AgentState` PDA reads keyed by `(rpc_url, wallet)`.
+pub const MAX_AGENT_STATE_CACHE_KEYS: usize = 4_096;
+
+/// TTL for cached `AgentState` PDA reads (30–60s target window per Consensus Plan v3).
+pub const AGENT_STATE_CACHE_TTL: Duration = Duration::from_secs(45);
+
+static SOLANA_RPC_READS_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+pub(crate) fn solana_rpc_reads_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    SOLANA_RPC_READS_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SOLANA_RPC_READS)))
+}
+
+tokio::task_local! {
+    /// When set to `true` (e.g. inside `/mcp/code` `batch_read` sub-calls),
+    /// outbound Solana RPC reads use non-blocking `try_acquire()` and fail fast
+    /// with `McpServiceError::Busy` instead of queueing behind saturated lanes.
+    static SOLANA_RPC_NONBLOCKING: bool;
+}
+
+/// Run `fut` with non-blocking Solana RPC read semaphore semantics so saturated
+/// lanes immediately return `McpServiceError::Busy`.
+pub(crate) async fn with_nonblocking_rpc_reads<F, T>(fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    SOLANA_RPC_NONBLOCKING.scope(true, fut).await
+}
+
+async fn acquire_solana_rpc_read() -> Result<tokio::sync::OwnedSemaphorePermit, McpServiceError> {
+    let nonblocking = SOLANA_RPC_NONBLOCKING.try_with(|v| *v).unwrap_or(false);
+    if nonblocking {
+        Arc::clone(solana_rpc_reads_semaphore())
+            .try_acquire_owned()
+            .map_err(|_| {
+                McpServiceError::Busy(
+                    "Solana RPC read lane saturated (max 8 concurrent); retry this sub-call"
+                        .to_string(),
+                )
+            })
+    } else {
+        Arc::clone(solana_rpc_reads_semaphore())
+            .acquire_owned()
+            .await
+            .map_err(|_| McpServiceError::Internal("solana_rpc_reads semaphore closed".to_string()))
+    }
+}
+
+/// Non-blocking permit check for Code Mode sub-calls so saturated RPC lanes fail
+/// fast with `{ "error": "busy", "retryable": true }` rather than queueing forever.
+#[cfg(test)]
+pub(crate) fn try_acquire_solana_rpc_read() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    Arc::clone(solana_rpc_reads_semaphore())
+        .try_acquire_owned()
+        .ok()
+}
+
+struct AgentStateCacheEntry {
+    fetched_at: Instant,
+    last_accessed: Instant,
+    value: Option<AgentStateData>,
+}
+
+struct AgentStateLru {
+    entries: HashMap<(String, String), AgentStateCacheEntry>,
+}
+
+impl AgentStateLru {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, rpc_url: &str, wallet: &str, now: Instant) -> Option<Option<AgentStateData>> {
+        let key = (rpc_url.to_string(), wallet.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if now.saturating_duration_since(entry.fetched_at) < AGENT_STATE_CACHE_TTL {
+                entry.last_accessed = now;
+                return Some(entry.value.clone());
+            }
+            self.entries.remove(&key);
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        rpc_url: String,
+        wallet: String,
+        value: Option<AgentStateData>,
+        now: Instant,
+    ) {
+        if self.entries.len() >= MAX_AGENT_STATE_CACHE_KEYS
+            && !self
+                .entries
+                .contains_key(&(rpc_url.clone(), wallet.clone()))
+        {
+            self.entries.retain(|_, entry| {
+                now.saturating_duration_since(entry.fetched_at) < AGENT_STATE_CACHE_TTL
+            });
+            if self.entries.len() >= MAX_AGENT_STATE_CACHE_KEYS {
+                if let Some(lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_accessed)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&lru_key);
+                }
+            }
+        }
+        self.entries.insert(
+            (rpc_url, wallet),
+            AgentStateCacheEntry {
+                fetched_at: now,
+                last_accessed: now,
+                value,
+            },
+        );
+    }
+}
+
+static AGENT_STATE_CACHE: OnceLock<Mutex<AgentStateLru>> = OnceLock::new();
+
+fn agent_state_cache() -> &'static Mutex<AgentStateLru> {
+    AGENT_STATE_CACHE.get_or_init(|| Mutex::new(AgentStateLru::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_agent_state_cache_for_test() {
+    if let Some(cache) = AGENT_STATE_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clear();
+    }
+}
 
 /// Shillbot program ID (mainnet + devnet — same address).
 pub(crate) const SHILLBOT_PROGRAM_ID_BASE58: &str =
@@ -160,9 +307,28 @@ pub async fn read_agent_state(
     agent_pubkey_b58: &str,
 ) -> Result<Option<AgentStateData>, McpServiceError> {
     let pda = agent_state_pda(agent_pubkey_b58)?;
+    {
+        let mut cache = agent_state_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(rpc_url, agent_pubkey_b58, Instant::now()) {
+            return Ok(hit);
+        }
+    }
     let expected_disc = anchor_discriminator("AgentState");
     let body = match fetch_account_data(client, rpc_url, &pda, Some(&expected_disc)).await? {
-        None => return Ok(None),
+        None => {
+            agent_state_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    rpc_url.to_string(),
+                    agent_pubkey_b58.to_string(),
+                    None,
+                    Instant::now(),
+                );
+            return Ok(None);
+        }
         Some(b) => b,
     };
     if body.len() < AGENT_STATE_MIN_BODY_LEN {
@@ -174,7 +340,7 @@ pub async fn read_agent_state(
     let agent_bytes: [u8; 32] = body[0..32]
         .try_into()
         .map_err(|_| McpServiceError::OrchestratorError("AgentState agent slice".to_string()))?;
-    Ok(Some(AgentStateData {
+    let parsed = Some(AgentStateData {
         agent: bs58::encode(agent_bytes).into_string(),
         claimed_count: body[32],
         total_completed: read_u64_le(&body[33..41])?,
@@ -182,7 +348,17 @@ pub async fn read_agent_state(
         total_score_sum: read_u64_le(&body[49..57])?,
         total_tasks_claimed: read_u64_le(&body[57..65])?,
         total_challenges_lost: read_u64_le(&body[65..73])?,
-    }))
+    });
+    agent_state_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            rpc_url.to_string(),
+            agent_pubkey_b58.to_string(),
+            parsed.clone(),
+            Instant::now(),
+        );
+    Ok(parsed)
 }
 
 /// Read the PlayerProfile account for `(wallet, tournament_id)`. Returns
@@ -367,6 +543,7 @@ pub async fn read_all_extensions(
         ],
     });
 
+    let _rpc_permit = acquire_solana_rpc_read().await?;
     let resp = client
         .post(rpc_url)
         .json(&request)
@@ -477,6 +654,7 @@ async fn fetch_account_data(
         ],
     });
 
+    let _rpc_permit = acquire_solana_rpc_read().await?;
     let resp = client
         .post(rpc_url)
         .json(&request)
@@ -754,5 +932,70 @@ mod tests {
             err.to_string().contains("exceeds"),
             "expected size-cap error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_agent_state_lru_caches_within_ttl_and_skips_repeat_rpc() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        clear_agent_state_cache_for_test();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "value": null } }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let wallet = "11111111111111111111111111111111";
+        let first = read_agent_state(&client, &server.uri(), wallet)
+            .await
+            .expect("first read");
+        let second = read_agent_state(&client, &server.uri(), wallet)
+            .await
+            .expect("second read must hit LRU cache");
+        assert!(first.is_none() && second.is_none());
+    }
+
+    #[tokio::test]
+    async fn solana_rpc_reads_semaphore_caps_at_8_and_fails_fast_when_nonblocking() {
+        clear_agent_state_cache_for_test();
+        assert_eq!(MAX_CONCURRENT_SOLANA_RPC_READS, 8);
+        let mut permits = Vec::new();
+        while let Some(permit) = try_acquire_solana_rpc_read() {
+            permits.push(permit);
+            assert!(
+                permits.len() <= MAX_CONCURRENT_SOLANA_RPC_READS,
+                "acquired more permits than MAX_CONCURRENT_SOLANA_RPC_READS"
+            );
+        }
+        assert!(
+            try_acquire_solana_rpc_read().is_none(),
+            "saturated semaphore must reject additional nonblocking permit"
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let err = with_nonblocking_rpc_reads(fetch_account_data(
+            &client,
+            "http://127.0.0.1:9",
+            "11111111111111111111111111111111",
+            None,
+        ))
+        .await
+        .expect_err("saturated nonblocking RPC read must fail fast with Busy");
+        assert!(
+            matches!(err, McpServiceError::Busy(_)),
+            "expected Busy, got {err:?}"
+        );
+        drop(permits);
+        assert!(try_acquire_solana_rpc_read().is_some());
     }
 }

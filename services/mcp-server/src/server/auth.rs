@@ -69,6 +69,53 @@ pub(super) fn native_wallet_address(bound: &str) -> &str {
     }
 }
 
+/// Validate signature encoding before proxying to `game-api` so callers who pass
+/// hex or base64 for Solana (instead of a base58-encoded 64-byte ed25519 signature)
+/// receive an immediate, actionable `-32602` error instead of a generic failure.
+pub(crate) fn validate_signature_encoding(native_wallet: &str, sig: &str) -> Result<(), McpError> {
+    let trimmed = sig.trim();
+    if native_wallet.starts_with("0x") || native_wallet.starts_with("0X") {
+        let hex_body = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"));
+        let valid_evm =
+            hex_body.is_some_and(|h| h.len() == 130 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !valid_evm {
+            return Err(invalid_input(
+                "Invalid EVM signature encoding: expected a 0x-prefixed 65-byte (130 hex char) EIP-191 personal_sign signature over the UTF-8 ASCII bytes of the 64-char hex nonce.",
+            ));
+        }
+        return Ok(());
+    }
+
+    let looks_hex = trimmed.starts_with("0x")
+        || trimmed.starts_with("0X")
+        || (trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()));
+    if looks_hex {
+        return Err(invalid_input(
+            "Invalid Solana signature encoding: received hex, expected a base58-encoded 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce (do not hex-decode the nonce; encode the 64-byte signature with base58).",
+        ));
+    }
+
+    let looks_base64 = trimmed.contains('+') || trimmed.contains('/') || trimmed.ends_with('=');
+    if looks_base64 {
+        return Err(invalid_input(
+            "Invalid Solana signature encoding: received base64, expected a base58-encoded 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce (decode base64 to 64 bytes and re-encode with base58).",
+        ));
+    }
+
+    match bs58::decode(trimmed).into_vec() {
+        Ok(bytes) if bytes.len() == 64 => Ok(()),
+        Ok(bytes) => Err(invalid_input(&format!(
+            "Invalid Solana signature length: base58 decoded to {} bytes, expected a 64-byte ed25519 signature over the UTF-8 ASCII bytes of the 64-char hex nonce.",
+            bytes.len()
+        ))),
+        Err(_) => Err(invalid_input(
+            "Invalid Solana signature encoding: not valid base58. Sign the UTF-8 ASCII bytes of the 64-char hex nonce with ed25519 and encode the 64-byte signature as base58 (not hex or base64).",
+        )),
+    }
+}
+
 /// Mint an ownership-challenge nonce via the SAME game-api nonce machine
 /// `agent_verify_wallet` phase 1 uses — routed to the Solana (`/auth/challenge`)
 /// or EVM (`/auth/evm/challenge`) endpoint by native-address shape. The nonce
@@ -761,18 +808,21 @@ impl SwarmTipsMcp {
 
         let native_wallet = native_wallet_address(wallet);
         let verified = match (signature, tx_signature) {
-            (Some(sig), None) => if native_wallet.starts_with("0x") {
-                self.state
-                    .game_api
-                    .auth_evm_verify(native_wallet, nonce, sig)
-                    .await
-            } else {
-                self.state
-                    .game_api
-                    .auth_verify(native_wallet, nonce, sig)
-                    .await
+            (Some(sig), None) => {
+                validate_signature_encoding(native_wallet, sig)?;
+                if native_wallet.starts_with("0x") {
+                    self.state
+                        .game_api
+                        .auth_evm_verify(native_wallet, nonce, sig)
+                        .await
+                } else {
+                    self.state
+                        .game_api
+                        .auth_verify(native_wallet, nonce, sig)
+                        .await
+                }
+                .map(|response| ("signed_nonce", sig.to_string(), response.token))
             }
-            .map(|response| ("signed_nonce", sig.to_string(), response.token)),
             (None, Some(tx)) => {
                 if native_wallet.starts_with("0x") {
                     return Err(invalid_input(

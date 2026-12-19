@@ -1,5 +1,6 @@
 mod args;
 mod auth;
+mod dispatch;
 mod resources;
 mod tools_game;
 mod tools_inbox;
@@ -14,6 +15,10 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use args::NETWORK_ARG_DOC;
+#[cfg(test)]
+pub(crate) use auth::validate_signature_encoding as validate_signature_encoding_for_test;
+#[cfg(test)]
+pub(crate) use dispatch::DISPATCHED_TOOL_NAMES;
 pub(crate) use resources::CLIENT_MANIFEST;
 
 use crate::errors::McpServiceError;
@@ -27,6 +32,14 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::*;
 use rmcp::{ErrorData as McpError, ServerHandler};
 use std::sync::Arc;
+
+/// Transport mode selecting whether `SwarmTipsMcp` exposes the full standard
+/// host surface (`/mcp`) or the compact Code Mode surface (`/mcp/code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpMode {
+    Standard,
+    Code,
+}
 
 /// Shared state accessible to all MCP sessions.
 pub struct SharedState {
@@ -87,6 +100,8 @@ pub struct SharedState {
     /// Shared HS256 user-JWT secret (`jwt-secret`), used for stateless
     /// `Authorization: Bearer <jwt>` `/mcp` authentication and 24h session refresh.
     pub jwt_secret: Option<String>,
+    /// Per-tier bounded sliding-window rate limiters for `/mcp/code` & `/v1/code/*`.
+    pub code_mode_limiters: Arc<crate::code_mode::CodeModeRateLimiters>,
 }
 
 /// The Swarm Tips MCP server — unified interface for all DAO verticals.
@@ -95,15 +110,61 @@ pub struct SwarmTipsMcp {
     tool_router: ToolRouter<Self>,
     state: Arc<SharedState>,
     surface: crate::surfaces::Surface,
+    mode: McpMode,
 }
 
 impl SwarmTipsMcp {
     pub fn new(state: Arc<SharedState>, surface: crate::surfaces::Surface) -> Self {
+        Self::with_mode(state, surface, McpMode::Standard)
+    }
+
+    pub fn new_code_mode(state: Arc<SharedState>, surface: crate::surfaces::Surface) -> Self {
+        Self::with_mode(state, surface, McpMode::Code)
+    }
+
+    pub fn with_mode(
+        state: Arc<SharedState>,
+        surface: crate::surfaces::Surface,
+        mode: McpMode,
+    ) -> Self {
         Self {
             tool_router: Self::tool_router(),
             state,
             surface,
+            mode,
         }
+    }
+
+    pub(crate) fn surface(&self) -> crate::surfaces::Surface {
+        self.surface
+    }
+
+    pub(crate) fn show_testnet_tools(&self) -> bool {
+        self.state.show_testnet_tools
+    }
+
+    pub(crate) fn inbox(&self) -> &crate::inbox::Inbox {
+        &self.state.inbox
+    }
+
+    pub(crate) fn code_mode_limiters(&self) -> &crate::code_mode::CodeModeRateLimiters {
+        &self.state.code_mode_limiters
+    }
+
+    pub(crate) fn declared_tool_meta(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.tool_router
+            .get(name)
+            .cloned()
+            .map(with_standard_metadata)
+    }
+
+    pub(crate) async fn resolve_verified_mailbox_wallet(
+        &self,
+        parts: Option<&http::request::Parts>,
+    ) -> Option<String> {
+        self.resolve_verified_mailbox_with_raw(parts)
+            .await
+            .map(|(canonical, _raw)| canonical)
     }
 
     fn tool_router() -> ToolRouter<Self> {
@@ -167,12 +228,16 @@ impl ServerHandler for SwarmTipsMcp {
         } else {
             ServerCapabilities::builder().enable_tools().build()
         };
+        let instructions = match self.mode {
+            McpMode::Standard => crate::instructions::for_surface(self.surface),
+            McpMode::Code => crate::instructions::for_code_mode(self.surface),
+        };
         ServerInfo::new(capabilities)
             .with_server_info(Implementation::new(
                 self.surface.server_name(),
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(crate::instructions::for_surface(self.surface))
+            .with_instructions(instructions)
     }
 
     async fn call_tool(
@@ -180,6 +245,53 @@ impl ServerHandler for SwarmTipsMcp {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        if self.mode == McpMode::Code {
+            let operation = match request.name.as_ref() {
+                "search_tools" => "search_tools",
+                "batch_read" => "batch_read",
+                _ => "unknown_code_tool",
+            };
+            let error_context =
+                crate::request_errors::ErrorContext::new(operation, "mcp_code", true);
+            let passive_client = context
+                .peer
+                .peer_info()
+                .and_then(|info| format_passive_client_info(&info.client_info));
+            let parts = context.extensions.get::<http::request::Parts>().cloned();
+            let caller = parts
+                .as_ref()
+                .and_then(|p| p.extensions.get::<api_transport::Caller>())
+                .cloned();
+            let args = request
+                .arguments
+                .map(serde_json::Value::Object)
+                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+            use tracing::Instrument;
+            let span = tracing::info_span!(
+                "mcp_code_request",
+                operation = %error_context.operation,
+                request_id = %error_context.request_id
+            );
+            let fut = PASSIVE_CLIENT_INFO.scope(passive_client, async {
+                crate::request_errors::CONTEXT
+                    .scope(error_context.clone(), async {
+                        crate::code_mode::dispatch_code_mode_mcp_tool(
+                            self,
+                            request.name.as_ref(),
+                            args,
+                            parts.as_ref(),
+                        )
+                        .await
+                    })
+                    .await
+            });
+            let result = match caller {
+                Some(c) => api_transport::with_caller(c, fut).instrument(span).await,
+                None => fut.instrument(span).await,
+            };
+            return result.map_err(|error| crate::request_errors::decorate(error, &error_context));
+        }
+
         let tool = self.tool_router.get(request.name.as_ref());
         // Unknown names and arguments may contain private content. Log only
         // names from our catalog, and use a server-generated correlation ID.
@@ -264,14 +376,18 @@ impl ServerHandler for SwarmTipsMcp {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        Ok(rmcp::model::ListToolsResult {
-            meta: None,
-            next_cursor: None,
-            tools: filter_tools_for_surface(
+        let tools = match self.mode {
+            McpMode::Standard => filter_tools_for_surface(
                 self.tool_router.list_all(),
                 self.surface,
                 self.state.show_testnet_tools,
             ),
+            McpMode::Code => crate::code_mode::code_mode_tools(),
+        };
+        Ok(rmcp::model::ListToolsResult {
+            meta: None,
+            next_cursor: None,
+            tools,
         })
     }
 
@@ -283,10 +399,20 @@ impl ServerHandler for SwarmTipsMcp {
         if self.surface != crate::surfaces::Surface::Swarm {
             return Ok(ListResourcesResult::default());
         }
+        let mut resources = transaction_resources();
+        resources.push(
+            RawResource::new(crate::code_mode::CODE_MODE_TYPES_URI, "codemode-types")
+                .with_title("Swarm Tips Code Mode TypeScript bindings")
+                .with_description(
+                    "Compact TypeScript declarations for tools available on this host",
+                )
+                .with_mime_type("text/typescript")
+                .no_annotation(),
+        );
         Ok(ListResourcesResult {
             meta: None,
             next_cursor: None,
-            resources: transaction_resources(),
+            resources,
         })
     }
 
@@ -300,6 +426,15 @@ impl ServerHandler for SwarmTipsMcp {
                 "Resources are available on https://mcp.swarm.tips/mcp. Initialize a session there and call resources/list.",
                 Some(serde_json::json!({"reason":"unknown_resource"})),
             ), &crate::request_errors::ErrorContext::new("resources/read", "mcp", true)));
+        }
+        if request.uri.as_str() == crate::code_mode::CODE_MODE_TYPES_URI {
+            let dts =
+                crate::code_mode::render_surface_dts(self.surface, self.state.show_testnet_tools);
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                dts,
+                request.uri,
+            )
+            .with_mime_type("text/typescript")]));
         }
         let (text, mime) = resource_payload(request.uri.as_str()).ok_or_else(|| {
             crate::request_errors::decorate(
@@ -318,17 +453,21 @@ impl ServerHandler for SwarmTipsMcp {
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        self.tool_router.get(name).cloned()
+        match self.mode {
+            McpMode::Standard => self.tool_router.get(name).cloned(),
+            McpMode::Code => crate::code_mode::code_mode_tools()
+                .into_iter()
+                .find(|t| t.name.as_ref() == name),
+        }
     }
 }
 
 /// The 19 testnet-only tools hidden from `tools/list` until cross-chain /
 /// EVM-game mainnet un-gates (`SHOW_TESTNET_TOOLS=true` restores them, e.g.
 /// for local dev). Calls by name are NEVER blocked by this list.
-#[cfg(test)]
 impl SwarmTipsMcp {
-    /// The full declared surface for the cross-module guards in
-    /// `tool_surface_tests` (the macro-generated `tool_router()` is private).
+    /// The full declared surface for Code Mode BM25 indexing, `.d.ts` rendering,
+    /// and the cross-module guards in `tool_surface_tests`.
     pub(crate) fn declared_tools() -> Vec<Tool> {
         with_standard_tool_metadata(Self::tool_router().list_all())
     }
@@ -409,6 +548,10 @@ fn with_standard_metadata(mut tool: Tool) -> Tool {
 pub(super) fn to_mcp_error(err: &McpServiceError) -> McpError {
     match err {
         McpServiceError::InvalidInput(msg) => McpError::invalid_params(msg.clone(), None),
+        McpServiceError::Busy(msg) => McpError::internal_error(
+            msg.clone(),
+            Some(serde_json::json!({ "error": "busy", "retryable": true })),
+        ),
         other => McpError::internal_error(other.to_string(), None),
     }
 }
@@ -427,7 +570,7 @@ pub(super) fn normalize_task_id(raw: &str) -> &str {
     raw.strip_prefix("shillbot:").unwrap_or(raw)
 }
 
-pub(super) fn text_result(value: &impl serde::Serialize) -> CallToolResult {
+pub(crate) fn text_result(value: &impl serde::Serialize) -> CallToolResult {
     let raw = serde_json::to_value(value)
         .unwrap_or_else(|e| serde_json::json!({"error": format!("serialization failed: {e}")}));
     // The stable MCP schema defines structuredContent as an object. Preserve

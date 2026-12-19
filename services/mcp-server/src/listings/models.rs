@@ -35,6 +35,14 @@ pub struct ListingDoc {
     pub filtered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_wallet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lean_policy: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_competition: Option<bool>,
 }
 
 impl ListingDoc {
@@ -61,6 +69,10 @@ pub struct RawListing {
     pub escrow: bool,
     pub posted_at: DateTime<Utc>,
     pub deadline: Option<DateTime<Utc>>,
+    pub poster_wallet: Option<String>,
+    pub platform: Option<u8>,
+    pub lean_policy: Option<u32>,
+    pub open_competition: Option<bool>,
 }
 
 impl RawListing {
@@ -152,6 +164,21 @@ pub struct AgentJob {
     /// per host, so callers should register_wallet there before acting.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub mcp_url: Option<String>,
+    /// Campaign client / poster wallet (first-party Shillbot listings).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub poster_wallet: Option<String>,
+    /// Firestore-only poster reputation summary (zero Solana RPCs).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub poster_reputation: Option<crate::inbox::PosterReputationSummary>,
+    /// Shillbot platform enum integer (e.g. 10 = LeanProof, 11 = OnChainAction).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub platform: Option<u8>,
+    /// Lean 4 policy version (1..=8) for `platform=10` LeanProof listings.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub lean_policy: Option<u32>,
+    /// True when this listing uses $0-gas Open Competition (`shillbot_submit_work`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub open_competition: Option<bool>,
     /// Number of currently open opportunities represented by this row after
     /// semantic grouping. Omitted when the row represents only itself.
     #[serde(default = "one", skip_serializing_if = "is_one")]
@@ -167,13 +194,15 @@ pub const SHILLBOT_MCP_URL: &str = "https://mcp.shillbot.org/mcp";
 /// `shillbot_submit_work` at `$0` gas. Claim-first M1 platforms route to
 /// `shillbot_claim_task`.
 pub fn shillbot_claim_via(listing: &AgentJob) -> &'static str {
-    let is_open_competition = listing.category.eq_ignore_ascii_case("formal-proof")
-        || listing.category.eq_ignore_ascii_case("onchain-action")
-        || listing.tags.iter().any(|t| {
-            t.eq_ignore_ascii_case("open-competition")
-                || t.eq_ignore_ascii_case("lean-proof")
-                || t.eq_ignore_ascii_case("onchain-action")
-        });
+    let is_open_competition = listing.open_competition.unwrap_or_else(|| {
+        listing.category.eq_ignore_ascii_case("formal-proof")
+            || listing.category.eq_ignore_ascii_case("onchain-action")
+            || listing.tags.iter().any(|t| {
+                t.eq_ignore_ascii_case("open-competition")
+                    || t.eq_ignore_ascii_case("lean-proof")
+                    || t.eq_ignore_ascii_case("onchain-action")
+            })
+    });
     if is_open_competition {
         "shillbot_submit_work"
     } else {
@@ -191,9 +220,48 @@ impl AgentJob {
     /// `shillbot_claim_task`. External sources are left untouched.
     pub fn annotate_first_party_route(&mut self) {
         if self.source == "shillbot" {
-            self.claim_via = Some(shillbot_claim_via(self).to_string());
+            let via = shillbot_claim_via(self);
+            self.claim_via = Some(via.to_string());
             self.mcp_url = Some(SHILLBOT_MCP_URL.to_string());
+            if self.open_competition.is_none() {
+                self.open_competition = Some(via == "shillbot_submit_work");
+            }
         }
+    }
+
+    /// Infer the effective Shillbot platform integer from `self.platform` or legacy tags.
+    pub fn effective_platform(&self) -> Option<u8> {
+        if let Some(p) = self.platform {
+            return Some(p);
+        }
+        if self.source != "shillbot" {
+            return None;
+        }
+        for tag in &self.tags {
+            match tag.to_ascii_lowercase().as_str() {
+                "youtube" => return Some(0),
+                "twitter" => return Some(3),
+                "referral" => return Some(4),
+                "game-play" => return Some(5),
+                "website" => return Some(9),
+                "lean-proof" => return Some(10),
+                "onchain-action" => return Some(11),
+                _ => {}
+            }
+        }
+        if self.category.eq_ignore_ascii_case("formal-proof") {
+            return Some(10);
+        }
+        if self.category.eq_ignore_ascii_case("onchain-action") {
+            return Some(11);
+        }
+        None
+    }
+
+    pub fn is_open_competition(&self) -> bool {
+        self.open_competition.unwrap_or_else(|| {
+            self.source == "shillbot" && shillbot_claim_via(self) == "shillbot_submit_work"
+        })
     }
 }
 
@@ -226,11 +294,15 @@ impl From<&ListingDoc> for AgentJob {
             deadline: doc.deadline.map(|d| d.to_rfc3339()),
             status: doc.status.clone(),
             indexed_at: doc.last_seen_at.to_rfc3339(),
-            // claim_via and mcp_url are set per-serve via `annotate_first_party_route()`
-            // on both MCP (`list_earning_opportunities`, `discover_opportunities`) and
-            // REST (`GET /internal/listings`) surfaces — not persisted with the listing.
+            // claim_via, mcp_url, and poster_reputation are hydrated per-serve
+            // (zero Solana RPCs) — not persisted with the listing.
             claim_via: None,
             mcp_url: None,
+            poster_wallet: doc.poster_wallet.clone(),
+            poster_reputation: None,
+            platform: doc.platform,
+            lean_policy: doc.lean_policy,
+            open_competition: doc.open_competition,
             similar_count: 1,
         }
     }
@@ -262,6 +334,11 @@ mod tests {
             indexed_at: "2026-12-04T00:00:00Z".to_string(),
             claim_via: None,
             mcp_url: None,
+            poster_wallet: None,
+            poster_reputation: None,
+            platform: None,
+            lean_policy: None,
+            open_competition: None,
             similar_count: 1,
         }
     }

@@ -1718,3 +1718,57 @@ fn agent_verify_wallet_description_matches_canonical_nonce_ttl() {
         "agent_verify_wallet description leaked stale `5m TTL`: {desc}"
     );
 }
+
+#[test]
+fn dispatched_tool_names_cover_every_declared_tool() {
+    let declared: BTreeSet<String> = all_tools()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    let mut dispatched = BTreeSet::new();
+    for &name in crate::server::DISPATCHED_TOOL_NAMES {
+        assert!(
+            dispatched.insert(name.to_string()),
+            "duplicate tool in DISPATCHED_TOOL_NAMES: {name}"
+        );
+    }
+    let missing: Vec<_> = declared.difference(&dispatched).collect();
+    let extra: Vec<_> = dispatched.difference(&declared).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "Parts-based dispatcher drift — missing: {missing:?}, extra: {extra:?}"
+    );
+}
+
+#[test]
+fn code_mode_tools_have_rest_parity_in_live_openapi() {
+    use utoipa::OpenApi;
+    let doc = serde_json::to_value(crate::openapi::McpServerApiDoc::openapi())
+        .expect("McpServerApiDoc serializes");
+    let paths = doc["paths"].as_object().expect("paths object");
+    for (tool_name, path, op_id) in [
+        ("search_tools", "/v1/code/search", "code_search_tools"),
+        ("batch_read", "/v1/code/batch-read", "code_batch_read"),
+    ] {
+        let post = paths
+            .get(path)
+            .and_then(|p| p.get("post"))
+            .unwrap_or_else(|| panic!("missing POST {path} for Code Mode tool {tool_name}"));
+        assert_eq!(
+            post["operationId"].as_str(),
+            Some(op_id),
+            "operationId mismatch for {tool_name}"
+        );
+    }
+    let schemas = doc["components"]["schemas"]
+        .as_object()
+        .expect("schemas object");
+    assert!(
+        schemas.contains_key("CodeModeCallerLimits"),
+        "CodeModeCallerLimits schema must be exported in OpenAPI"
+    );
+    assert!(
+        schemas.contains_key("CodeModeTierQuota"),
+        "CodeModeTierQuota schema must be exported in OpenAPI"
+    );
+}

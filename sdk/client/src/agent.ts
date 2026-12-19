@@ -108,14 +108,20 @@ import {
 import type { Verdict } from "./vow/types.js";
 import { verifyVow } from "./vow/verify.js";
 import {
+  CodeModeClient,
   createCodeModeToolMap,
   getCodeModeDts,
   searchSwarmTools,
   triageByTrust,
   vetSpecialists,
+  type BatchReadCall,
+  type CodeBatchReadRequest,
+  type CodeBatchReadResponse,
   type CodeModeSurface,
   type CodeModeToolMap,
   type CodeModeToolSearchResult,
+  type CodeSearchRequest,
+  type CodeSearchResponse,
   type CreateCodeModeToolMapOptions,
   type SearchSwarmToolsOptions,
   type TriageByTrustOptions,
@@ -778,12 +784,19 @@ export class SwarmAgent {
   readonly shorts: ShortsClient;
 
   readonly codemode: {
+    readonly api: CodeModeClient;
     dts: (surface?: CodeModeSurface | "all") => string;
     search: (query: string, opts?: SearchSwarmToolsOptions) => CodeModeToolSearchResult[];
+    remoteSearch: (req?: CodeSearchRequest) => Promise<CodeSearchResponse>;
+    batchRead: (
+      callsOrRequest: readonly BatchReadCall[] | CodeBatchReadRequest,
+    ) => Promise<CodeBatchReadResponse>;
     createToolMap: (opts?: CreateCodeModeToolMapOptions) => CodeModeToolMap;
     triageByTrust: (opts?: TriageByTrustOptions) => Promise<TriageByTrustResult>;
     vetSpecialists: (opts?: VetSpecialistsOptions) => Promise<VetSpecialistsResult>;
   };
+
+  private readonly codeModeClient: CodeModeClient;
 
   constructor(options: SwarmAgentOptions = {}) {
     this.network = options.network ?? "mainnet";
@@ -832,6 +845,13 @@ export class SwarmAgent {
     this.swarmClient = new SwarmClient({
       baseUrl: this.mcpUrl,
       fetch: this.fetchImpl,
+    });
+
+    this.codeModeClient = new CodeModeClient({
+      baseUrl: this.mcpUrl,
+      fetch: this.fetchImpl,
+      getToken,
+      onUnauthorized,
     });
 
     this.inboxClient = new InboxClient({
@@ -1173,8 +1193,11 @@ export class SwarmAgent {
     };
 
     this.codemode = {
+      api: self.codeModeClient,
       dts: (surface) => getCodeModeDts(surface),
       search: (query, opts) => searchSwarmTools(query, opts),
+      remoteSearch: (req) => self.codeModeClient.search(req),
+      batchRead: (callsOrReq) => self.codeModeClient.batchRead(callsOrReq),
       createToolMap: (opts) =>
         createCodeModeToolMap(
           {

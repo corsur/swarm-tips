@@ -113,6 +113,7 @@ fn build_matrix_mcp() -> SwarmTipsMcp {
         oracle_keypair: None,
         oracle_authority_pubkey: None,
         jwt_secret: Some(TEST_JWT_SECRET.into()),
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
     });
     SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm)
 }

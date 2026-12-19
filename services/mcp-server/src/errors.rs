@@ -15,6 +15,9 @@ pub enum McpServiceError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[error("busy: {0}")]
+    Busy(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }

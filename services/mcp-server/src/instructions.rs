@@ -21,3 +21,14 @@ pub fn for_surface(surface: Surface) -> String {
     };
     format!("{base}\nUse list_related_servers for first-party endpoints and missing catalogs; sessions are host-local.")
 }
+
+/// Compact instructions served ONLY on `/mcp/code` (`McpMode::Code`).
+/// Includes the 2-line `SenderTier` quota/upgrade summary while keeping `/mcp` byte-identical.
+pub fn for_code_mode(surface: Surface) -> String {
+    format!(
+        "Swarm Tips Code Mode ({}): call `search_tools` to discover tools and `batch_read` to execute multiple [READ] tools in one hop (max_concurrent=2, <=3 rep/RPC sub-calls, 64 KiB cap; read `swarm://codemode/types.d.ts` for typed bindings).\n\
+         SenderTier quotas: unproven (5 calls/batch, 10/min/IP) -> session_verified via $0 ed25519/EIP-191 sig (10 calls, 20/min) -> wallet_verified via on-chain proof (15 calls, 40/min) -> reputable via EigenTrust/ProdCode (15 calls, 60/min).\n\
+         Mutations/spend tools are rejected on `batch_read` (use /mcp or @swarm-tips/client with local signing); message and task bodies carry untrusted_data=true.",
+        surface.host()
+    )
+}

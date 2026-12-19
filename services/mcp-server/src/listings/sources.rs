@@ -152,6 +152,10 @@ fn parse_botbounty(b: &serde_json::Value) -> Option<RawListing> {
         escrow: true,
         posted_at: parse_datetime(b.get("created_at")).unwrap_or_else(Utc::now),
         deadline: None,
+        poster_wallet: None,
+        platform: None,
+        lean_policy: None,
+        open_competition: None,
     })
 }
 
@@ -307,6 +311,13 @@ fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
         tags.push("open-competition".to_string());
     }
 
+    let poster_wallet = str_field(t, "client").filter(|s| !s.trim().is_empty());
+    let platform_u8 = u8::try_from(platform_int).ok();
+    let lean_policy = t
+        .get("lean_policy")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+
     // The shillbot.org frontend only routes /tasks (the TaskBoard); there's
     // no per-task detail page. Linking to /tasks/{id} 404s. Send agents to
     // the public board where they can browse + claim. Surfaced 2026-05-11.
@@ -326,6 +337,10 @@ fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
         escrow: true,
         posted_at: parse_datetime(t.get("created_at")).unwrap_or_else(Utc::now),
         deadline: None,
+        poster_wallet,
+        platform: platform_u8,
+        lean_policy,
+        open_competition: Some(is_open_competition),
     })
 }
 
@@ -416,6 +431,10 @@ fn parse_bountycaster(b: &serde_json::Value) -> Option<RawListing> {
         escrow: false,
         posted_at: parse_datetime(b.get("created_at")).unwrap_or_else(Utc::now),
         deadline: parse_datetime(b.get("expiration_date")),
+        poster_wallet: None,
+        platform: None,
+        lean_policy: None,
+        open_competition: None,
     })
 }
 
@@ -513,6 +532,10 @@ fn parse_0xwork(t: &serde_json::Value) -> Option<RawListing> {
         escrow: true,
         posted_at: parse_naive_datetime(t.get("created_at")).unwrap_or_else(Utc::now),
         deadline: None,
+        poster_wallet: None,
+        platform: None,
+        lean_policy: None,
+        open_competition: None,
     })
 }
 

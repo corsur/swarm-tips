@@ -368,6 +368,11 @@ async fn write_cache(state: &Arc<ListingsState>, agent_jobs: &[AgentJob], now: D
     });
 }
 
+#[cfg(test)]
+pub(crate) async fn write_cache_for_test(state: &Arc<ListingsState>, agent_jobs: &[AgentJob]) {
+    write_cache(state, agent_jobs, Utc::now()).await;
+}
+
 /// Active live-bounty upstream sources fetched on refresh (excludes `defillama-ai`,
 /// which downloaded up to 64 MiB of non-bounty protocols only to discard 100% of rows).
 const ACTIVE_LISTING_SOURCES: &[&str] = &["shillbot", "botbounty", "bountycaster", "0xwork"];
@@ -490,6 +495,10 @@ async fn build_listing_doc(
         updated.source_url.clone_from(&raw.source_url);
         updated.category.clone_from(&raw.category);
         updated.tags.clone_from(&raw.tags);
+        updated.poster_wallet.clone_from(&raw.poster_wallet);
+        updated.platform = raw.platform;
+        updated.lean_policy = raw.lean_policy;
+        updated.open_competition = raw.open_competition;
         if updated.status == "disappeared" {
             updated.status = "open".to_string();
             updated.disappeared_at = None;
@@ -519,6 +528,10 @@ async fn build_listing_doc(
             disappeared_at: None,
             filtered: filter_result.filtered,
             filter_reason: filter_result.reason.clone(),
+            poster_wallet: raw.poster_wallet.clone(),
+            platform: raw.platform,
+            lean_policy: raw.lean_policy,
+            open_competition: raw.open_competition,
         };
         emit_event(db, doc_id, "first_seen", None, None).await;
         doc
@@ -992,6 +1005,11 @@ mod cors_tests {
             indexed_at: "2026-12-04T00:00:00Z".to_string(),
             claim_via: None,
             mcp_url: None,
+            poster_wallet: None,
+            poster_reputation: None,
+            platform: None,
+            lean_policy: None,
+            open_competition: None,
             similar_count: 1,
         };
 
@@ -1091,6 +1109,11 @@ mod singleflight_tests {
             indexed_at: "2026-12-04T00:00:00Z".to_string(),
             claim_via: None,
             mcp_url: None,
+            poster_wallet: None,
+            poster_reputation: None,
+            platform: None,
+            lean_policy: None,
+            open_competition: None,
             similar_count: 1,
         }
     }

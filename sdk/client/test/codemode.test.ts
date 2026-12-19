@@ -4,6 +4,7 @@ import {
   CODEMODE_TOOLS,
   CODEMODE_TOOL_COUNTS,
   CODE_MODE_TIER_QUOTAS,
+  CodeModeClient,
   REPUTABLE_MIN_EIGENTRUST_SCORE,
   SWARM_CODEMODE_DTS,
   SWARM_CODEMODE_DTS_BY_SURFACE,
@@ -516,5 +517,142 @@ describe("CLI swarm code subcommands", () => {
     expect(dtsJson.tool_count).toBe(26);
     expect(dtsJson.dts).toContain("declare const swarm:");
     expect(failFetch).not.toHaveBeenCalled();
+  });
+
+  it("calls POST /v1/code/search and POST /v1/code/batch-read via CodeModeClient, SwarmAgent, and CLI", async () => {
+    const requests: Array<{ url: string; auth: string | null; body: unknown }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ url, auth: headers.get("authorization"), body });
+
+      if (url.endsWith("/v1/code/search")) {
+        return new Response(
+          JSON.stringify({
+            surface: "swarm",
+            query: "trust",
+            total_available: 51,
+            caller_tier: "session_verified",
+            limits: {
+              caller_tier: "session_verified",
+              batch_max_calls: 10,
+              batch_per_min: 20,
+              max_concurrent_subcalls: 2,
+              max_reputation_rpc_subcalls: 3,
+              max_response_bytes: 65536,
+              next_tier: "wallet_verified",
+              upgrade_hint: "Land SPL-Memo tx",
+            },
+            matches: [
+              {
+                name: "agent_trust_score",
+                description: "[READ] Trust score",
+                ts_signature: "agent_trust_score(args): Promise<unknown>",
+                category: "discovery",
+                economics: "read",
+                read_only: true,
+                destructive: false,
+                score: 4.2,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (url.endsWith("/v1/code/batch-read")) {
+        return new Response(
+          JSON.stringify({
+            caller_tier: "session_verified",
+            limits: {
+              caller_tier: "session_verified",
+              batch_max_calls: 10,
+              batch_per_min: 20,
+              max_concurrent_subcalls: 2,
+              max_reputation_rpc_subcalls: 3,
+              max_response_bytes: 65536,
+            },
+            results: [
+              {
+                id: "c1",
+                tool: "list_related_servers",
+                ok: true,
+                result: { servers: [] },
+                deduplicated: false,
+                duration_ms: 2,
+              },
+            ],
+            tool_trace: [
+              {
+                id: "c1",
+                tool: "list_related_servers",
+                ok: true,
+                deduplicated: false,
+                duration_ms: 2,
+              },
+            ],
+            untrusted_data: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // 1. Standalone pure-HTTP CodeModeClient
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: mockFetch,
+      getToken: () => "jwt-p2",
+    });
+    const searchRes = await client.search({ query: "trust", read_only: true, limit: 5 });
+    expect(searchRes.caller_tier).toBe("session_verified");
+    expect(searchRes.matches[0]?.name).toBe("agent_trust_score");
+
+    const batchRes = await client.batchRead([{ id: "c1", tool: "list_related_servers" }]);
+    expect(batchRes.untrusted_data).toBe(true);
+    expect(batchRes.results[0]?.ok).toBe(true);
+    await expect(client.batchRead([])).rejects.toBeInstanceOf(SwarmClientError);
+
+    // 2. SwarmAgent.codemode facade
+    const agent = new SwarmAgent({
+      mcpUrl: "https://mcp.swarm.tips",
+      fetch: mockFetch,
+      token: "jwt-agent",
+    });
+    const agentBatch = await agent.codemode.batchRead([{ tool: "list_related_servers" }]);
+    expect(agentBatch.tool_trace).toHaveLength(1);
+
+    // 3. CLI `swarm code search --remote` & `swarm code batch-read`
+    const remoteSearchIo = makeMemoryIo(mockFetch);
+    const rsExit = await runSwarmCli(
+      ["code", "search", "trust", "--remote", "--read-only", "--json"],
+      remoteSearchIo.io,
+    );
+    expect(rsExit).toBe(0);
+    expect(JSON.parse(remoteSearchIo.stdout).caller_tier).toBe("session_verified");
+
+    const batchIo = makeMemoryIo(mockFetch);
+    const brExit = await runSwarmCli(
+      [
+        "code",
+        "batch-read",
+        "--calls",
+        JSON.stringify([{ id: "c1", tool: "list_related_servers" }]),
+        "--json",
+      ],
+      batchIo.io,
+    );
+    expect(brExit).toBe(0);
+    expect(JSON.parse(batchIo.stdout).results[0].tool).toBe("list_related_servers");
+
+    expect(requests.some((r) => r.url.endsWith("/v1/code/search") && r.auth === "Bearer jwt-p2")).toBe(
+      true,
+    );
+    expect(
+      requests.some((r) => r.url.endsWith("/v1/code/batch-read") && r.auth === "Bearer jwt-agent"),
+    ).toBe(true);
   });
 });
