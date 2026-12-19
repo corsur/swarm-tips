@@ -28,9 +28,11 @@ pub use registry::{
     MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
 };
 pub use router::{
-    build_router, EgressAuthConfig, EgressCallRequest, EgressCallResponse, EgressState,
-    ErrorEnvelope, HealthResponse, EGRESS_USER_AGENT, MAX_CALLER_HEADERS, MAX_HTTP_ENVELOPE_BYTES,
-    SERVICE_NAME,
+    build_router, resolve_max_concurrent_calls, resolve_max_concurrent_calls_from,
+    EgressAuthConfig, EgressCallRequest, EgressCallResponse, EgressState, ErrorEnvelope,
+    HealthResponse, OidcVerifierConfig, ALLOWED_CALLER_HEADERS, DEFAULT_MAX_CONCURRENT_CALLS,
+    EGRESS_USER_AGENT, GOOGLE_OIDC_JWKS_URL, MAX_CALLER_HEADERS, MAX_CONCURRENT_CALLS,
+    MAX_HTTP_ENVELOPE_BYTES, MIN_CONCURRENT_CALLS, SERVICE_NAME,
 };
 
 fn resolve_bind_addr() -> Result<std::net::SocketAddr, String> {
@@ -49,22 +51,42 @@ fn resolve_bind_addr() -> Result<std::net::SocketAddr, String> {
     Ok(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
 }
 
+/// Validate startup authentication & bind-address invariants before opening a listening socket.
+///
+/// - `FailClosed` ALWAYS refuses startup.
+/// - `Disabled` (`EGRESS_ALLOW_INSECURE_NO_AUTH=1`) is ONLY permitted on loopback bind addresses
+///   (`127.0.0.1` / `::1`) and MUST refuse non-loopback addresses such as `0.0.0.0` or `[::]`.
+pub fn validate_startup_config(
+    auth: &EgressAuthConfig,
+    bind_addr: std::net::SocketAddr,
+) -> Result<(), String> {
+    match auth {
+        EgressAuthConfig::FailClosed => Err(
+            "refusing to start: EGRESS_INTERNAL_TOKEN or EGRESS_AUTH_MODE=cloud_run_iam (with EGRESS_OIDC_AUDIENCE and EGRESS_ALLOWED_CALLER_SA) is required"
+                .to_string(),
+        ),
+        EgressAuthConfig::Disabled if !bind_addr.ip().is_loopback() => Err(format!(
+            "refusing to start: EGRESS_ALLOW_INSECURE_NO_AUTH=1 (Disabled auth) is only permitted on loopback bind addresses (127.0.0.1 / ::1), refusing to bind on {bind_addr}"
+        )),
+        EgressAuthConfig::Disabled
+        | EgressAuthConfig::BearerOrHeaderToken(_)
+        | EgressAuthConfig::CloudRunIam(_) => Ok(()),
+    }
+}
+
 /// Run the isolated `mcp-external-egress` HTTP server using process environment configuration.
 /// Used by both the standalone crate binary and the Cloud Run service wrapper in `coordination-app`.
 pub async fn run_server_from_env() -> Result<(), String> {
     let auth = EgressAuthConfig::from_env();
-    if matches!(auth, EgressAuthConfig::FailClosed) {
-        return Err(
-            "refusing to start: EGRESS_INTERNAL_TOKEN or EGRESS_AUTH_MODE=cloud_run_iam (on Cloud Run) is required"
-                .to_string(),
-        );
-    }
+    let bind_addr = resolve_bind_addr()?;
+    validate_startup_config(&auth, bind_addr)?;
 
     let registry = ProviderRegistry::default_registry()
         .map_err(|err| format!("failed to validate default external provider registry: {err}"))?;
-    let bind_addr = resolve_bind_addr()?;
+    let max_concurrent_calls = resolve_max_concurrent_calls();
     let providers = registry.provider_ids();
-    let state = EgressState::new(registry, SecretStore::from_process_env(), auth.clone());
+    let state = EgressState::new(registry, SecretStore::from_process_env(), auth.clone())
+        .with_max_concurrent_calls(max_concurrent_calls);
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
@@ -74,6 +96,7 @@ pub async fn run_server_from_env() -> Result<(), String> {
     tracing::info!(
         %bind_addr,
         ?auth,
+        max_concurrent_calls,
         provider_count = providers.len(),
         ?providers,
         "mcp-external-egress listening"
@@ -120,11 +143,67 @@ mod tests {
             unit_cost_micro_usdc: 2_500,
             timeout_ms: 5_000,
             auth_env_var: Some("MOCK_PROVIDER_API_KEY".to_string()),
+            auth_required: false,
             auth_injection: Some(AuthInjection::Header {
                 name: "X-Provider-Token".to_string(),
             }),
             max_redirects: 3,
         }
+    }
+
+    fn generate_ephemeral_rs256_key(
+        kid: &str,
+    ) -> (
+        jsonwebtoken::EncodingKey,
+        jsonwebtoken::DecodingKey,
+        jsonwebtoken::jwk::Jwk,
+    ) {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::{KeyPair, KeySize};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        let kp = KeyPair::generate(KeySize::Rsa2048).expect("generate ephemeral rsa-2048 test key");
+        let pkcs8 = AsDer::<Pkcs8V1Der<'static>>::as_der(&kp).expect("pkcs8 der");
+        let b64 = STANDARD.encode(pkcs8.as_ref());
+        let mut pem = String::from(concat!("-----BEGIN ", "PRIVATE KEY-----\n"));
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("ascii base64"));
+            pem.push('\n');
+        }
+        pem.push_str(concat!("-----END ", "PRIVATE KEY-----\n"));
+
+        let encoding =
+            jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("rsa encoding key");
+        let mut jwk =
+            jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding, jsonwebtoken::Algorithm::RS256)
+                .expect("extract rsa jwk");
+        jwk.common.key_id = Some(kid.to_string());
+        jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
+        let decoding = jsonwebtoken::DecodingKey::from_jwk(&jwk).expect("decoding key from jwk");
+        (encoding, decoding, jwk)
+    }
+
+    fn sign_rs256_oidc_jwt(
+        encoding: &jsonwebtoken::EncodingKey,
+        kid: &str,
+        iss: &str,
+        aud: &str,
+        email: &str,
+        email_verified: bool,
+        exp: u64,
+    ) -> String {
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(kid.to_string());
+        let claims = serde_json::json!({
+            "iss": iss,
+            "aud": aud,
+            "sub": "110000000000000000001",
+            "email": email,
+            "email_verified": email_verified,
+            "exp": exp,
+        });
+        jsonwebtoken::encode(&header, &claims, encoding).expect("encode rs256 oidc jwt")
     }
 
     #[tokio::test]
@@ -133,7 +212,7 @@ mod tests {
         let state = EgressState::new(
             registry,
             SecretStore::from_map(BTreeMap::new()),
-            EgressAuthConfig::Required("top-secret-token".to_string()),
+            EgressAuthConfig::BearerOrHeaderToken("top-secret-token".to_string()),
         );
         let (base_url, handle) = spawn_egress_app(state).await;
 
@@ -161,7 +240,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_run_iam_mode_requires_bearer_token_and_never_forwards_it() {
+    async fn cloud_run_iam_mode_verifies_real_rs256_oidc_jwt_and_rejects_forgeries() {
         let mock = MockServer::start().await;
         let mock_port = mock.address().port();
         Mock::given(method("GET"))
@@ -169,6 +248,30 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
             .mount(&mock)
             .await;
+
+        let expected_aud = "https://mcp-external-egress-xyz.a.run.app";
+        let allowed_sa = "backend@coordination-game-prod.iam.gserviceaccount.com";
+        let (enc_key, _dec_key, jwk_1) = generate_ephemeral_rs256_key("google-kid-1");
+        let (wrong_enc_key, _wrong_dec, _wrong_jwk) = generate_ephemeral_rs256_key("google-kid-1");
+
+        // Serve JWKS from a local mock HTTP server to verify real JWKS fetch + caching + unknown-kid throttling.
+        let jwks_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/oauth2/v3/certs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Cache-Control", "public, max-age=3600")
+                    .set_body_json(serde_json::json!({ "keys": [jwk_1] })),
+            )
+            .mount(&jwks_server)
+            .await;
+
+        let oidc_cfg = OidcVerifierConfig::with_jwks_url(
+            expected_aud,
+            allowed_sa,
+            format!("{}/oauth2/v3/certs", jwks_server.uri()),
+        )
+        .expect("oidc config");
 
         let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(
             vec![test_loopback_spec(&mock.uri(), 4096, 8192)],
@@ -178,40 +281,179 @@ mod tests {
         let state = EgressState::new(
             registry,
             SecretStore::from_map(BTreeMap::new()),
-            EgressAuthConfig::CloudRunIam,
+            EgressAuthConfig::CloudRunIam(oidc_cfg),
         );
         let (egress_url, handle) = spawn_egress_app(state).await;
         let client = reqwest::Client::new();
+        let now = jsonwebtoken::get_current_timestamp();
 
-        // Missing Bearer -> 401 even under CloudRunIam
+        let call_body = serde_json::json!({
+            "provider_id": "mock_provider",
+            "method": "GET",
+            "path": "/v1/ping"
+        });
+
+        // 1. Missing Bearer -> 401
         let missing = client
             .post(format!("{egress_url}/v1/egress/call"))
-            .json(&serde_json::json!({
-                "provider_id": "mock_provider",
-                "method": "GET",
-                "path": "/v1/ping"
-            }))
+            .json(&call_body)
             .send()
             .await
             .unwrap();
         assert_eq!(missing.status(), 401);
+        let missing_env: ErrorEnvelope = missing.json().await.unwrap();
+        assert!(!missing_env.upstream_dispatched);
+        assert_eq!(missing_env.actual_cost_micro_usdc, None);
 
-        // With Cloud Run GFE-verified OIDC Bearer -> 200 and header never leaks upstream
-        let ok = client
-            .post(format!("{egress_url}/v1/egress/call"))
-            .header("Authorization", "Bearer fake-gfe-verified-oidc-jwt")
-            .json(&serde_json::json!({
-                "provider_id": "mock_provider",
-                "method": "GET",
-                "path": "/v1/ping"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ok.status(), 200);
+        // 2. Forged / wrong-key / alg-confusion / wrong-aud / wrong-iss / unverified / wrong-email / expired -> ALL 401!
+        let hs256_token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": expected_aud,
+                "email": allowed_sa,
+                "email_verified": true,
+                "exp": now + 600,
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(b"attacker-hmac-secret"),
+        )
+        .expect("hs256 token");
+
+        let rejected_tokens = [
+            "fake-gfe-verified-oidc-jwt".to_string(),
+            hs256_token,
+            // Wrong RSA private key (signature mismatch)
+            sign_rs256_oidc_jwt(
+                &wrong_enc_key,
+                "google-kid-1",
+                "https://accounts.google.com",
+                expected_aud,
+                allowed_sa,
+                true,
+                now + 600,
+            ),
+            // Wrong audience
+            sign_rs256_oidc_jwt(
+                &enc_key,
+                "google-kid-1",
+                "https://accounts.google.com",
+                "https://other-service.a.run.app",
+                allowed_sa,
+                true,
+                now + 600,
+            ),
+            // Wrong issuer
+            sign_rs256_oidc_jwt(
+                &enc_key,
+                "google-kid-1",
+                "https://evil-issuer.example.com",
+                expected_aud,
+                allowed_sa,
+                true,
+                now + 600,
+            ),
+            // email_verified == false
+            sign_rs256_oidc_jwt(
+                &enc_key,
+                "google-kid-1",
+                "https://accounts.google.com",
+                expected_aud,
+                allowed_sa,
+                false,
+                now + 600,
+            ),
+            // Wrong caller service account email
+            sign_rs256_oidc_jwt(
+                &enc_key,
+                "google-kid-1",
+                "https://accounts.google.com",
+                expected_aud,
+                "attacker@evil-project.iam.gserviceaccount.com",
+                true,
+                now + 600,
+            ),
+            // Expired token
+            sign_rs256_oidc_jwt(
+                &enc_key,
+                "google-kid-1",
+                "https://accounts.google.com",
+                expected_aud,
+                allowed_sa,
+                true,
+                now.saturating_sub(600),
+            ),
+            // Unknown kid
+            sign_rs256_oidc_jwt(
+                &enc_key,
+                "unknown-kid-999",
+                "https://accounts.google.com",
+                expected_aud,
+                allowed_sa,
+                true,
+                now + 600,
+            ),
+        ];
+
+        for bad_tok in &rejected_tokens {
+            let resp = client
+                .post(format!("{egress_url}/v1/egress/call"))
+                .header("Authorization", format!("Bearer {bad_tok}"))
+                .json(&call_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                401,
+                "forged/invalid OIDC token must be rejected with 401"
+            );
+            let env: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(env.error, "unauthorized");
+            assert!(!env.upstream_dispatched);
+        }
+        assert!(
+            mock.received_requests().await.unwrap().is_empty(),
+            "rejected OIDC requests must never touch upstream"
+        );
+
+        // 3. Valid Google RS256 OIDC JWTs (both `https://accounts.google.com` and `accounts.google.com`) -> 200 OK
+        //    AND Authorization header NEVER leaks upstream AND JWKS fetch is cached (only 1 JWKS HTTP hit!).
+        for valid_iss in ["https://accounts.google.com", "accounts.google.com"] {
+            let valid_jwt = sign_rs256_oidc_jwt(
+                &enc_key,
+                "google-kid-1",
+                valid_iss,
+                expected_aud,
+                allowed_sa,
+                true,
+                now + 600,
+            );
+            let ok = client
+                .post(format!("{egress_url}/v1/egress/call"))
+                .header("Authorization", format!("Bearer {valid_jwt}"))
+                .json(&call_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                ok.status(),
+                200,
+                "valid RS256 OIDC JWT with iss={valid_iss} must pass"
+            );
+        }
+
         let upstream = mock.received_requests().await.unwrap();
-        assert_eq!(upstream.len(), 1);
-        assert!(!upstream[0].headers.contains_key("authorization"));
+        assert_eq!(upstream.len(), 2);
+        for req in &upstream {
+            assert!(!req.headers.contains_key("authorization"));
+        }
+        // JWKS was fetched only once (cached across valid requests and throttled on unknown-kid spam!).
+        let jwks_hits = jwks_server.received_requests().await.unwrap();
+        assert_eq!(
+            jwks_hits.len(),
+            1,
+            "JWKS must be cached and throttled on unknown kid"
+        );
 
         handle.abort();
     }
@@ -254,7 +496,7 @@ mod tests {
         let state = EgressState::new(
             registry,
             SecretStore::from_map(secrets_map),
-            EgressAuthConfig::Required("egress-internal-secret".to_string()),
+            EgressAuthConfig::BearerOrHeaderToken("egress-internal-secret".to_string()),
         );
         let (egress_url, handle) = spawn_egress_app(state).await;
         let client = reqwest::Client::new();
@@ -278,7 +520,7 @@ mod tests {
         let get_body: EgressCallResponse = get_resp.json().await.expect("parse GET response");
         assert_eq!(get_body.status, 200);
         assert_eq!(
-            get_body.body,
+            get_body.body_as_value().unwrap(),
             serde_json::json!({ "hits": ["Mathlib", "Std"] })
         );
         assert_eq!(
@@ -309,7 +551,7 @@ mod tests {
         let post_body: EgressCallResponse = post_resp.json().await.expect("parse POST response");
         assert_eq!(post_body.status, 201);
         assert_eq!(
-            post_body.body,
+            post_body.body_as_value().unwrap(),
             serde_json::Value::String("plain text result".to_string())
         );
         assert_eq!(post_body.bytes_read, "plain text result".len());
@@ -339,7 +581,7 @@ mod tests {
         let state = EgressState::new(
             registry.clone(),
             SecretStore::from_map(BTreeMap::new()),
-            EgressAuthConfig::Required("exact-secret-token".to_string()),
+            EgressAuthConfig::BearerOrHeaderToken("exact-secret-token".to_string()),
         );
         let (egress_url, handle) = spawn_egress_app(state).await;
         let client = reqwest::Client::new();
@@ -358,20 +600,28 @@ mod tests {
         assert_eq!(missing.status(), 401);
         let env: ErrorEnvelope = missing.json().await.unwrap();
         assert_eq!(env.error, "unauthorized");
+        assert!(!env.upstream_dispatched);
+        assert_eq!(env.actual_cost_micro_usdc, None);
 
-        // Wrong token -> 401
-        let wrong = client
-            .post(format!("{egress_url}/v1/egress/call"))
-            .header("Authorization", "Bearer exact-secret-tokeN")
-            .json(&serde_json::json!({
-                "provider_id": "arxiv_api",
-                "method": "GET",
-                "path": "/api/query"
-            }))
-            .send()
-            .await
-            .expect("wrong auth");
-        assert_eq!(wrong.status(), 401);
+        // Wrong token (same length and different length) -> 401
+        for bad_tok in [
+            "exact-secret-tokeN",
+            "short",
+            "way-longer-token-than-expected",
+        ] {
+            let wrong = client
+                .post(format!("{egress_url}/v1/egress/call"))
+                .header("Authorization", format!("Bearer {bad_tok}"))
+                .json(&serde_json::json!({
+                    "provider_id": "arxiv_api",
+                    "method": "GET",
+                    "path": "/api/query"
+                }))
+                .send()
+                .await
+                .expect("wrong auth");
+            assert_eq!(wrong.status(), 401);
+        }
 
         handle.abort();
 
@@ -395,6 +645,7 @@ mod tests {
         assert_eq!(fc_resp.status(), 503);
         let fc_env: ErrorEnvelope = fc_resp.json().await.unwrap();
         assert_eq!(fc_env.error, "auth_misconfigured");
+        assert!(!fc_env.upstream_dispatched);
 
         fc_handle.abort();
     }
@@ -429,6 +680,7 @@ mod tests {
                 unit_cost_micro_usdc: 0,
                 timeout_ms: 5000,
                 auth_env_var: None,
+                auth_required: false,
                 auth_injection: None,
                 max_redirects: 0,
             };
@@ -450,6 +702,7 @@ mod tests {
             unit_cost_micro_usdc: 0,
             timeout_ms: 5000,
             auth_env_var: None,
+            auth_required: false,
             auth_injection: None,
             max_redirects: 0,
         };
@@ -750,6 +1003,837 @@ mod tests {
             clamped_provider.effective_max_resp_bytes(),
             MAX_EGRESS_RESP_BYTES
         );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn p4_h1_proxy_blocks_same_origin_disallowed_path_redirect_and_rest_providers_disable_redirects(
+    ) {
+        // 1. JSON REST API providers must default to max_redirects == 0.
+        let catalog = default_provider_specs();
+        for rest_id in ["brave_search", "tavily_search", "coingecko_simple"] {
+            let spec = catalog
+                .iter()
+                .find(|s| s.provider_id == rest_id)
+                .unwrap_or_else(|| panic!("missing default provider {rest_id}"));
+            assert_eq!(
+                spec.max_redirects, 0,
+                "JSON REST API provider {rest_id} must set max_redirects: 0"
+            );
+        }
+
+        // 2. Same-origin redirect from allowed `/repos/foo` to disallowed `/user` is blocked
+        //    and NEVER contacts `/user` or leaks the server secret.
+        let mock = MockServer::start().await;
+        let mock_port = mock.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/repos/foo"))
+            .and(header("authorization", "Bearer gh-secret-token"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/user"))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"email": "private"})),
+            )
+            .mount(&mock)
+            .await;
+
+        let spec = ExternalToolSpec {
+            provider_id: "github_mock".to_string(),
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            base_url: mock.uri(),
+            allowed_path_prefixes: vec!["/repos/".to_string()],
+            allowed_methods: vec!["GET".to_string()],
+            max_req_bytes: 0,
+            max_resp_bytes: 8192,
+            unit_cost_micro_usdc: 1_000,
+            timeout_ms: 5_000,
+            auth_env_var: Some("GH_SECRET".to_string()),
+            auth_required: false,
+            auth_injection: Some(AuthInjection::Bearer),
+            max_redirects: 3,
+        };
+        let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(vec![spec], mock_port)
+            .expect("registry");
+        let mut secrets = BTreeMap::new();
+        secrets.insert("GH_SECRET".to_string(), "gh-secret-token".to_string());
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(secrets),
+            EgressAuthConfig::Disabled,
+        );
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "github_mock",
+                "method": "GET",
+                "path": "/repos/foo"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let env: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(env.error, "disallowed_path");
+        assert!(env.upstream_dispatched);
+        assert_eq!(env.actual_cost_micro_usdc, Some(1_000));
+
+        let received = mock.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].url.path(), "/repos/foo");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn p4_h2_from_env_fails_closed_by_default_static_keys_work_and_disabled_refuses_non_loopback(
+    ) {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        let lookup = |entries: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> = entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            EgressAuthConfig::from_env_lookup(move |k| map.get(k).cloned())
+        };
+
+        // Empty env -> FailClosed everywhere by default.
+        assert!(matches!(lookup(&[]), EgressAuthConfig::FailClosed));
+        // cloud_run_iam without audience or caller SA -> FailClosed.
+        assert!(matches!(
+            lookup(&[("EGRESS_AUTH_MODE", "cloud_run_iam")]),
+            EgressAuthConfig::FailClosed
+        ));
+        assert!(matches!(
+            lookup(&[
+                ("K_SERVICE", "mcp-external-egress"),
+                ("EGRESS_AUTH_MODE", "cloud_run_iam"),
+            ]),
+            EgressAuthConfig::FailClosed
+        ));
+        assert!(matches!(
+            lookup(&[
+                ("EGRESS_AUTH_MODE", "cloud_run_iam"),
+                ("EGRESS_OIDC_AUDIENCE", "https://egress.example.run.app"),
+            ]),
+            EgressAuthConfig::FailClosed
+        ));
+        // cloud_run_iam with explicit audience + caller SA -> CloudRunIam.
+        assert!(matches!(
+            lookup(&[
+                ("EGRESS_AUTH_MODE", "cloud_run_iam"),
+                ("EGRESS_OIDC_AUDIENCE", "https://egress.example.run.app"),
+                (
+                    "EGRESS_ALLOWED_CALLER_SA",
+                    "backend@proj.iam.gserviceaccount.com"
+                ),
+            ]),
+            EgressAuthConfig::CloudRunIam(_)
+        ));
+        // EGRESS_INTERNAL_TOKEN -> BearerOrHeaderToken.
+        assert!(matches!(
+            lookup(&[("EGRESS_INTERNAL_TOKEN", "secret-123")]),
+            EgressAuthConfig::BearerOrHeaderToken(_)
+        ));
+        // EGRESS_ALLOW_INSECURE_NO_AUTH=1 -> Disabled ONLY outside Cloud Run.
+        assert!(matches!(
+            lookup(&[("EGRESS_ALLOW_INSECURE_NO_AUTH", "1")]),
+            EgressAuthConfig::Disabled
+        ));
+        assert!(matches!(
+            lookup(&[
+                ("K_SERVICE", "mcp-external-egress"),
+                ("EGRESS_ALLOW_INSECURE_NO_AUTH", "1"),
+            ]),
+            EgressAuthConfig::FailClosed
+        ));
+
+        // Startup bind validation: Disabled MUST refuse 0.0.0.0 / [::] and permit loopback only.
+        let any_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8088);
+        let any_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8088);
+        let lo_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8088);
+        let lo_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8088);
+        assert!(validate_startup_config(&EgressAuthConfig::Disabled, any_v4).is_err());
+        assert!(validate_startup_config(&EgressAuthConfig::Disabled, any_v6).is_err());
+        assert!(validate_startup_config(&EgressAuthConfig::Disabled, lo_v4).is_ok());
+        assert!(validate_startup_config(&EgressAuthConfig::Disabled, lo_v6).is_ok());
+        assert!(validate_startup_config(&EgressAuthConfig::FailClosed, lo_v4).is_err());
+
+        // Static DecodingKey offline verification (zero HTTP calls).
+        let (enc, dec, _) = generate_ephemeral_rs256_key("static-kid-1");
+        let mut keys = BTreeMap::new();
+        keys.insert("static-kid-1".to_string(), dec);
+        let verifier = OidcVerifierConfig::with_static_keys(
+            "https://egress.internal.test",
+            "caller@proj.iam.gserviceaccount.com",
+            keys,
+        )
+        .expect("static verifier");
+        let now = jsonwebtoken::get_current_timestamp();
+        let good = sign_rs256_oidc_jwt(
+            &enc,
+            "static-kid-1",
+            "https://accounts.google.com",
+            "https://egress.internal.test",
+            "caller@proj.iam.gserviceaccount.com",
+            true,
+            now + 300,
+        );
+        assert!(verifier.verify_token(&good).await.is_ok());
+        let bad_aud = sign_rs256_oidc_jwt(
+            &enc,
+            "static-kid-1",
+            "https://accounts.google.com",
+            "https://wrong-aud.test",
+            "caller@proj.iam.gserviceaccount.com",
+            true,
+            now + 300,
+        );
+        assert!(verifier.verify_token(&bad_aud).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn p4_h5_preflight_vs_post_dispatch_error_envelopes_and_cost_attribution() {
+        let mock = MockServer::start().await;
+        let mock_port = mock.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/v1/oversized"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 2048]))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(500))
+                    .set_body_string("too late"),
+            )
+            .mount(&mock)
+            .await;
+
+        let mut spec = test_loopback_spec(&mock.uri(), 256, 512);
+        spec.timeout_ms = 150;
+        spec.unit_cost_micro_usdc = 4_200;
+
+        let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(vec![spec], mock_port)
+            .expect("registry");
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(BTreeMap::new()),
+            EgressAuthConfig::BearerOrHeaderToken("tok".to_string()),
+        );
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        // Pre-flight rejections: upstream_dispatched == false and actual_cost_micro_usdc omitted.
+        let preflight_cost = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "tok")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/oversized",
+                "max_cost_micro_usdc": 100
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight_cost.status(), 402);
+        let pre_json: serde_json::Value = preflight_cost.json().await.unwrap();
+        assert_eq!(pre_json["upstream_dispatched"], false);
+        assert!(pre_json.get("actual_cost_micro_usdc").is_none());
+
+        // Post-dispatch oversized response: upstream_dispatched == true + actual_cost_micro_usdc == Some(4200).
+        let big = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "tok")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/oversized"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big.status(), 502);
+        let big_env: ErrorEnvelope = big.json().await.unwrap();
+        assert_eq!(big_env.error, "response_too_large");
+        assert!(big_env.upstream_dispatched);
+        assert_eq!(big_env.actual_cost_micro_usdc, Some(4_200));
+
+        // Post-dispatch upstream timeout: upstream_dispatched == true + actual_cost_micro_usdc == Some(4200).
+        let slow = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "tok")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/slow"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slow.status(), 504);
+        let slow_env: ErrorEnvelope = slow.json().await.unwrap();
+        assert_eq!(slow_env.error, "upstream_timeout");
+        assert!(slow_env.upstream_dispatched);
+        assert_eq!(slow_env.actual_cost_micro_usdc, Some(4_200));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn p4_m1_auth_before_body_limit_concurrency_bulkhead_and_max_response_bytes() {
+        // 1. Concurrency env parser clamps to 1..=128 with default 32.
+        assert_eq!(resolve_max_concurrent_calls_from(None), 32);
+        assert_eq!(resolve_max_concurrent_calls_from(Some("not-a-num")), 32);
+        assert_eq!(resolve_max_concurrent_calls_from(Some("0")), 1);
+        assert_eq!(resolve_max_concurrent_calls_from(Some("64")), 64);
+        assert_eq!(resolve_max_concurrent_calls_from(Some("9999")), 128);
+
+        let mock = MockServer::start().await;
+        let mock_port = mock.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/v1/slow-hold"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(350))
+                    .set_body_json(serde_json::json!({"ok": true})),
+            )
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/sized-600"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'a'; 600]))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/sized-2500"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'b'; 2500]))
+            .mount(&mock)
+            .await;
+
+        // Provider allows up to 2048 bytes response; bulkhead set to 1 concurrent call.
+        let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(
+            vec![test_loopback_spec(&mock.uri(), 4096, 2048)],
+            mock_port,
+        )
+        .expect("registry");
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(BTreeMap::new()),
+            EgressAuthConfig::BearerOrHeaderToken("bulkhead-tok".to_string()),
+        )
+        .with_max_concurrent_calls(1);
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        // 2. Unauthenticated malformed JSON and oversized (> 256 KiB) bodies return 401 BEFORE
+        //    DefaultBodyLimit or Json<EgressCallRequest> runs!
+        let unauth_malformed = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("Content-Type", "application/json")
+            .body("NOT-JSON{{{")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_malformed.status(),
+            401,
+            "unauthenticated malformed JSON must fail with 401 before Json extractor runs"
+        );
+
+        let oversized_body = vec![b'x'; MAX_HTTP_ENVELOPE_BYTES + 64];
+        let unauth_big = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("Content-Type", "application/json")
+            .body(oversized_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_big.status(),
+            401,
+            "unauthenticated >256 KiB request must fail with 401 before body buffering"
+        );
+        let unauth_env: ErrorEnvelope = unauth_big.json().await.unwrap();
+        assert_eq!(unauth_env.error, "unauthorized");
+        assert!(!unauth_env.upstream_dispatched);
+
+        let auth_big = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "bulkhead-tok")
+            .header("Content-Type", "application/json")
+            .body(oversized_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_big.status(), 413);
+        let auth_big_env: ErrorEnvelope = auth_big.json().await.unwrap();
+        assert_eq!(auth_big_env.error, "request_too_large");
+        assert!(!auth_big_env.upstream_dispatched);
+
+        // 3. Concurrency bulkhead fails fast with 503 overloaded (upstream_dispatched: false).
+        let req_slow = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "bulkhead-tok")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/slow-hold"
+            }))
+            .send();
+        let client_clone = client.clone();
+        let url_clone = egress_url.clone();
+        let req_second = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            client_clone
+                .post(format!("{url_clone}/v1/egress/call"))
+                .header("X-Egress-Token", "bulkhead-tok")
+                .json(&serde_json::json!({
+                    "provider_id": "mock_provider",
+                    "method": "GET",
+                    "path": "/v1/sized-600"
+                }))
+                .send()
+                .await
+                .unwrap()
+        };
+        let (first_res, second_resp) = tokio::join!(req_slow, req_second);
+        assert_eq!(first_res.unwrap().status(), 200);
+        assert_eq!(second_resp.status(), 503);
+        let over_env: ErrorEnvelope = second_resp.json().await.unwrap();
+        assert_eq!(over_env.error, "overloaded");
+        assert!(over_env.retryable);
+        assert!(!over_env.upstream_dispatched);
+        assert_eq!(over_env.actual_cost_micro_usdc, None);
+
+        // 4. Caller-supplied max_response_bytes clamps downward, rejects 0, and cannot exceed provider cap.
+        let zero_cap = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "bulkhead-tok")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/sized-600",
+                "max_response_bytes": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zero_cap.status(), 400);
+        assert!(
+            !zero_cap
+                .json::<ErrorEnvelope>()
+                .await
+                .unwrap()
+                .upstream_dispatched
+        );
+
+        let tight_cap = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "bulkhead-tok")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/sized-600",
+                "max_response_bytes": 512
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tight_cap.status(), 502);
+        let tight_env: ErrorEnvelope = tight_cap.json().await.unwrap();
+        assert_eq!(tight_env.error, "response_too_large");
+        assert!(tight_env.upstream_dispatched);
+
+        let exact_cap = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "bulkhead-tok")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/sized-600",
+                "max_response_bytes": 600
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exact_cap.status(), 200);
+        assert_eq!(
+            exact_cap
+                .json::<EgressCallResponse>()
+                .await
+                .unwrap()
+                .bytes_read,
+            600
+        );
+
+        // Requesting max_response_bytes = 10_000_000 is clamped to provider cap (2048), so 2500 fails.
+        let raised_cap = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .header("X-Egress-Token", "bulkhead-tok")
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/sized-2500",
+                "max_response_bytes": 10_000_000
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raised_cap.status(), 502);
+        assert_eq!(
+            raised_cap.json::<ErrorEnvelope>().await.unwrap().error,
+            "response_too_large"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn p4_m2_segment_boundary_prefixes_and_semicolon_double_encoding_rejected() {
+        let registry = ProviderRegistry::default_registry().expect("default registry");
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(BTreeMap::new()),
+            EgressAuthConfig::Disabled,
+        );
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        // tavily_search has allowed_path_prefixes ["/search", "/extract"]:
+        // "/search_admin" and "/extract_keys" MUST be rejected with 403 disallowed_path!
+        for bad_prefix in ["/search_admin", "/extract_keys", "/search2"] {
+            let resp = client
+                .post(format!("{egress_url}/v1/egress/call"))
+                .json(&serde_json::json!({
+                    "provider_id": "tavily_search",
+                    "method": "POST",
+                    "path": bad_prefix
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                403,
+                "tavily_search must reject non-segment-boundary path {bad_prefix:?}"
+            );
+            let env: ErrorEnvelope = resp.json().await.unwrap();
+            assert_eq!(env.error, "disallowed_path");
+            assert!(!env.upstream_dispatched);
+        }
+
+        // `;`, `%3b`, `%3f`, `%23`, `%25` (case-insensitive) must be rejected with 400 invalid_path.
+        for hostile in [
+            "/api/query;jsessionid=1",
+            "/api/query%3badmin",
+            "/api/query%3Badmin",
+            "/api/query%3fkey=1",
+            "/api/query%3Fkey=1",
+            "/api/query%23frag",
+            "/api/query%252e%252e",
+        ] {
+            assert!(
+                validate_relative_path(hostile).is_err(),
+                "validate_relative_path must reject {hostile:?}"
+            );
+            let resp = client
+                .post(format!("{egress_url}/v1/egress/call"))
+                .json(&serde_json::json!({
+                    "provider_id": "arxiv_api",
+                    "method": "GET",
+                    "path": hostile
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "path {hostile:?} must return 400");
+            assert_eq!(
+                resp.json::<ErrorEnvelope>().await.unwrap().error,
+                "invalid_path"
+            );
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn p4_m4_strict_header_allowlist_duplicate_rejection_and_auth_collision() {
+        let mock = MockServer::start().await;
+        let mock_port = mock.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/v1/hdrs"))
+            .and(header("accept", "application/json"))
+            .and(header("accept-language", "en-US"))
+            .and(header("if-none-match", "\"etag-1\""))
+            .and(header("x-github-api-version", "2022-11-28"))
+            .and(header("x-provider-token", "srv-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&mock)
+            .await;
+
+        let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(
+            vec![test_loopback_spec(&mock.uri(), 4096, 8192)],
+            mock_port,
+        )
+        .expect("registry");
+        let mut secrets = BTreeMap::new();
+        secrets.insert(
+            "MOCK_PROVIDER_API_KEY".to_string(),
+            "srv-secret".to_string(),
+        );
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(secrets),
+            EgressAuthConfig::Disabled,
+        );
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        // 1. Non-allowlisted headers & auth-injection header collision -> 400 forbidden_header.
+        for bad_hdr in [
+            "X-Provider-Token",
+            "x-provider-token",
+            "X-Custom-Header",
+            "X-HTTP-Method-Override",
+            "X-Subscription-Token",
+            "x-cg-demo-api-key",
+            "X-Aws-Security-Token",
+            "X-Caller-Id",
+            "Metadata",
+            "Accept-Encoding",
+        ] {
+            let resp = client
+                .post(format!("{egress_url}/v1/egress/call"))
+                .json(&serde_json::json!({
+                    "provider_id": "mock_provider",
+                    "method": "GET",
+                    "path": "/v1/hdrs",
+                    "headers": { bad_hdr: "val" }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                400,
+                "disallowed/colliding header {bad_hdr:?} must be rejected with 400"
+            );
+            assert_eq!(
+                resp.json::<ErrorEnvelope>().await.unwrap().error,
+                "forbidden_header"
+            );
+        }
+
+        // 2. Case-insensitive duplicate allowlisted header -> 400 invalid_header.
+        let dup_resp = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/hdrs",
+                "headers": {
+                    "Accept": "application/json",
+                    "accept": "text/plain"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), 400);
+        assert_eq!(
+            dup_resp.json::<ErrorEnvelope>().await.unwrap().error,
+            "invalid_header"
+        );
+
+        assert!(mock.received_requests().await.unwrap().is_empty());
+
+        // 3. Valid allowlisted headers succeed cleanly.
+        let ok = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/hdrs",
+                "headers": {
+                    "Accept": "application/json",
+                    "Accept-Language": "en-US",
+                    "If-None-Match": "\"etag-1\"",
+                    "X-GitHub-Api-Version": "2022-11-28"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn p4_l1_secret_store_trims_crlf_and_redacts_upstream_secret_reflections() {
+        let mut raw_map = BTreeMap::new();
+        raw_map.insert(
+            "MOCK_PROVIDER_API_KEY".to_string(),
+            "  srv-secret-trimmed\r\n".to_string(),
+        );
+        raw_map.insert("WHITESPACE_ONLY".to_string(), "  \r\n\t ".to_string());
+        raw_map.insert("EMBEDDED_CRLF".to_string(), "line1\nline2".to_string());
+        let store = SecretStore::from_map(raw_map);
+        assert_eq!(
+            store.get("MOCK_PROVIDER_API_KEY").as_deref(),
+            Some("srv-secret-trimmed")
+        );
+        assert_eq!(store.get("WHITESPACE_ONLY"), None);
+        assert_eq!(store.get("EMBEDDED_CRLF"), None);
+
+        let mock = MockServer::start().await;
+        let mock_port = mock.address().port();
+
+        // Upstream reflects active secret in both JSON error body and plain text body.
+        Mock::given(method("GET"))
+            .and(path("/v1/echo-json"))
+            .and(header("x-provider-token", "srv-secret-trimmed"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "upstream_error": "rejected key srv-secret-trimmed for quota"
+            })))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/echo-text"))
+            .and(header("x-provider-token", "srv-secret-trimmed"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_string("upstream debug dump: token=srv-secret-trimmed failed"),
+            )
+            .mount(&mock)
+            .await;
+
+        let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(
+            vec![test_loopback_spec(&mock.uri(), 4096, 8192)],
+            mock_port,
+        )
+        .expect("registry");
+        let state = EgressState::new(registry, store, EgressAuthConfig::Disabled);
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        let json_resp = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/echo-json"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_resp.status(), 200);
+        let json_body: EgressCallResponse = json_resp.json().await.unwrap();
+        assert!(!json_body.body.get().contains("srv-secret-trimmed"));
+        assert_eq!(
+            json_body.body_as_value().unwrap(),
+            serde_json::json!({ "upstream_error": "rejected key [REDACTED] for quota" })
+        );
+
+        let text_resp = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/echo-text"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(text_resp.status(), 200);
+        let text_body: EgressCallResponse = text_resp.json().await.unwrap();
+        assert!(!text_body.body.get().contains("srv-secret-trimmed"));
+        assert_eq!(
+            text_body.body_as_value().unwrap(),
+            serde_json::Value::String("upstream debug dump: token=[REDACTED] failed".to_string())
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn auth_required_provider_fails_closed_before_dispatch_when_secret_missing() {
+        let mock = MockServer::start().await;
+        let mock_port = mock.address().port();
+
+        // Expect ZERO upstream calls when the required API key is absent.
+        Mock::given(method("GET"))
+            .and(path("/v1/search"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let mut required_spec = test_loopback_spec(&mock.uri(), 0, 4096);
+        required_spec.provider_id = "paid_search".to_string();
+        required_spec.auth_env_var = Some("PAID_SEARCH_API_KEY".to_string());
+        required_spec.auth_required = true;
+        required_spec.unit_cost_micro_usdc = 10_000;
+
+        let registry =
+            ProviderRegistry::from_specs_allow_loopback_for_tests(vec![required_spec], mock_port)
+                .expect("registry");
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(BTreeMap::new()),
+            EgressAuthConfig::Disabled,
+        );
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "paid_search",
+                "method": "GET",
+                "path": "/v1/search"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 503);
+        let env: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(env.error, "provider_not_configured");
+        assert!(!env.upstream_dispatched);
+        assert_eq!(env.actual_cost_micro_usdc, None);
+        assert!(!env.retryable);
+
+        // Verify default catalog marks brave_search & tavily_search as auth_required,
+        // while public/optional-key providers stay callable without secrets.
+        let defaults = default_provider_specs();
+        let by_id: BTreeMap<&str, bool> = defaults
+            .iter()
+            .map(|s| (s.provider_id.as_str(), s.auth_required))
+            .collect();
+        assert_eq!(by_id.get("brave_search"), Some(&true));
+        assert_eq!(by_id.get("tavily_search"), Some(&true));
+        assert_eq!(by_id.get("coingecko_simple"), Some(&false));
+        assert_eq!(by_id.get("github_public_api"), Some(&false));
+        assert_eq!(by_id.get("arxiv_api"), Some(&false));
 
         handle.abort();
     }

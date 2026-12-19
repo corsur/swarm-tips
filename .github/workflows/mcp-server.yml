@@ -19,6 +19,8 @@ on:
       - 'crates/evm-chain/**'
       - 'crates/swarm-comms/**'
       - 'crates/mcp-code-sandbox/**'
+      - 'crates/safe-http-fetch/**'
+      - 'crates/mcp-external-egress/**'
       - 'policies/swarm-comms-contract.json'
   pull_request:
     paths:
@@ -32,6 +34,8 @@ on:
       - 'crates/evm-chain/**'
       - 'crates/swarm-comms/**'
       - 'crates/mcp-code-sandbox/**'
+      - 'crates/safe-http-fetch/**'
+      - 'crates/mcp-external-egress/**'
       - 'policies/swarm-comms-contract.json'
       - 'sdk/client/**'
   workflow_dispatch:
@@ -61,6 +65,12 @@ jobs:
         run: |
           cargo test --locked -p mcp-code-sandbox --features runtime
           cargo clippy --locked -p mcp-code-sandbox --all-targets -- -D warnings
+      - name: Run safe-http-fetch and mcp-external-egress security test suites
+        run: |
+          cargo test --locked -p safe-http-fetch
+          cargo test --locked -p safe-http-fetch --features test-loopback
+          cargo test --locked -p mcp-external-egress
+          cargo clippy --locked -p safe-http-fetch -p mcp-external-egress --all-targets -- -D warnings
 
   build:
     runs-on: ubuntu-latest

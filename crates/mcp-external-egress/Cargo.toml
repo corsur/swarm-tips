@@ -17,10 +17,12 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8"
 http = "1"
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 reqwest = { workspace = true }
 safe-http-fetch = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = "0.10"
 subtle = "2"
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -29,5 +31,7 @@ tracing-subscriber = { workspace = true }
 url = "2.5"
 
 [dev-dependencies]
+aws-lc-rs = "1"
+base64 = "0.22"
 safe-http-fetch = { workspace = true, features = ["test-loopback"] }
 wiremock = "0.6"

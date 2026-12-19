@@ -291,7 +291,7 @@ fn uses_read_or_rpc_bucket(method: &Method, path: &str) -> bool {
         || *method == Method::HEAD
         || path == "/mcp"
         || path.starts_with("/mcp/")
-        || path.starts_with("/v1/code/")
+        || (path.starts_with("/v1/code/") && !path.starts_with("/v1/code/external-fetch"))
 }
 
 /// Axum middleware enforcing C8 bounded rate limits across public HTTP routes.
@@ -715,5 +715,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn p4_h6_external_fetch_uses_strict_write_bucket_not_read_rpc_bucket() {
+        assert!(!uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/v1/code/external-fetch"
+        ));
+        assert!(!uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/v1/code/external-fetch/"
+        ));
+        assert!(uses_read_or_rpc_bucket(&Method::POST, "/v1/code/search"));
+        assert!(uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/v1/code/batch-read"
+        ));
+        assert!(uses_read_or_rpc_bucket(&Method::POST, "/v1/code/execute"));
+
+        let limiters = HttpRateLimiters {
+            read: Arc::new(RateLimiter::with_max_buckets(
+                5,
+                Duration::from_secs(60),
+                16,
+            )),
+            write: Arc::new(RateLimiter::with_max_buckets(
+                1,
+                Duration::from_secs(60),
+                16,
+            )),
+            comms_write_ip: Arc::new(RateLimiter::with_max_buckets(
+                4,
+                Duration::from_secs(60),
+                16,
+            )),
+            jwt_secret: None,
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/code/external-fetch",
+                axum::routing::post(|| async { "ext-ok" }),
+            )
+            .route(
+                "/v1/code/search",
+                axum::routing::post(|| async { "search-ok" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                limiters,
+                enforce_http_rate_limit,
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let r1 = client
+            .post(format!("http://{addr}/v1/code/external-fetch"))
+            .header("x-forwarded-for", "198.51.100.88")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // 2nd POST /v1/code/external-fetch hits the strict write bucket (cap=1), NOT read (cap=5)!
+        let r2 = client
+            .post(format!("http://{addr}/v1/code/external-fetch"))
+            .header("x-forwarded-for", "198.51.100.88")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // POST /v1/code/search from the same IP still uses the read/RPC bucket.
+        let s1 = client
+            .post(format!("http://{addr}/v1/code/search"))
+            .header("x-forwarded-for", "198.51.100.88")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s1.status(), StatusCode::OK);
     }
 }

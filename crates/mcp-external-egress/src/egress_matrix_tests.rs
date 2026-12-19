@@ -64,6 +64,7 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
         unit_cost_micro_usdc: 5_000,
         timeout_ms: 5_000,
         auth_env_var: Some("HEADER_PROVIDER_KEY".to_string()),
+        auth_required: false,
         auth_injection: Some(AuthInjection::Header {
             name: "X-Provider-Key".to_string(),
         }),
@@ -81,6 +82,7 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
         unit_cost_micro_usdc: 7_500,
         timeout_ms: 5_000,
         auth_env_var: Some("BEARER_PROVIDER_KEY".to_string()),
+        auth_required: false,
         auth_injection: Some(AuthInjection::Bearer),
         max_redirects: 2,
     };
@@ -104,12 +106,12 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
     let state = EgressState::new(
         registry,
         SecretStore::from_map(secrets),
-        EgressAuthConfig::Required("proxy-tok".to_string()),
+        EgressAuthConfig::BearerOrHeaderToken("proxy-tok".to_string()),
     );
     let (proxy_url, handle) = spawn_proxy(state).await;
     let client = reqwest::Client::new();
 
-    // 1. Pre-flight rejection sweep: 65537-byte text/plain body + unit_cost-1 -> ZERO upstream requests!
+    // 1. Pre-flight rejection sweep: 65537-byte text/plain body + unit_cost-1 + auth-header collision -> ZERO upstream requests!
     let over_64k = "a".repeat(MAX_EGRESS_REQ_BYTES + 1);
     let r_over = client
         .post(format!("{proxy_url}/v1/egress/call"))
@@ -125,10 +127,10 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
         .await
         .unwrap();
     assert_eq!(r_over.status(), 413);
-    assert_eq!(
-        r_over.json::<ErrorEnvelope>().await.unwrap().error,
-        "request_too_large"
-    );
+    let over_env = r_over.json::<ErrorEnvelope>().await.unwrap();
+    assert_eq!(over_env.error, "request_too_large");
+    assert!(!over_env.upstream_dispatched);
+    assert_eq!(over_env.actual_cost_micro_usdc, None);
 
     let r_under_cost = client
         .post(format!("{proxy_url}/v1/egress/call"))
@@ -143,20 +145,12 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
         .await
         .unwrap();
     assert_eq!(r_under_cost.status(), 402);
-    assert_eq!(
-        r_under_cost.json::<ErrorEnvelope>().await.unwrap().error,
-        "cost_limit_exceeded"
-    );
+    let cost_env = r_under_cost.json::<ErrorEnvelope>().await.unwrap();
+    assert_eq!(cost_env.error, "cost_limit_exceeded");
+    assert!(!cost_env.upstream_dispatched);
 
-    assert!(
-        upstream.received_requests().await.unwrap().is_empty(),
-        "pre-flight 413 and 402 rejections must trigger zero upstream calls"
-    );
-
-    // 2. Exact 65536-byte text/plain body with exact unit_cost (5000) succeeds AND overwrites
-    //    any caller-supplied `X-Provider-Key` with the server-side secret, receiving exact 2048 bytes!
-    let exact_64k = "a".repeat(MAX_EGRESS_REQ_BYTES);
-    let r_exact = client
+    // Caller attempting to pass the provider's auth_injection header (`X-Provider-Key`) is rejected pre-flight.
+    let r_auth_collide = client
         .post(format!("{proxy_url}/v1/egress/call"))
         .header("X-Egress-Token", "proxy-tok")
         .json(&serde_json::json!({
@@ -166,6 +160,34 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
             "headers": {
                 "Content-Type": "text/plain",
                 "X-Provider-Key": "caller-spoofed-key"
+            },
+            "body": "ok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_auth_collide.status(), 400);
+    let collide_env = r_auth_collide.json::<ErrorEnvelope>().await.unwrap();
+    assert_eq!(collide_env.error, "forbidden_header");
+    assert!(!collide_env.upstream_dispatched);
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "pre-flight 413, 402, and 400 rejections must trigger zero upstream calls"
+    );
+
+    // 2. Exact 65536-byte text/plain body with exact unit_cost (5000) succeeds AND injects
+    //    only the server-side `X-Provider-Key` secret, receiving exact 2048 bytes!
+    let exact_64k = "a".repeat(MAX_EGRESS_REQ_BYTES);
+    let r_exact = client
+        .post(format!("{proxy_url}/v1/egress/call"))
+        .header("X-Egress-Token", "proxy-tok")
+        .json(&serde_json::json!({
+            "provider_id": "header_provider",
+            "method": "POST",
+            "path": "/v1/blob",
+            "headers": {
+                "Content-Type": "text/plain"
             },
             "body": exact_64k,
             "max_cost_micro_usdc": 5000
@@ -179,7 +201,8 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
     assert_eq!(exact_resp.bytes_read, 2048);
     assert_eq!(exact_resp.actual_cost_micro_usdc, 5_000);
 
-    // 3. Response of 2049 bytes (> max_resp_bytes 2048) fails with 502 response_too_large.
+    // 3. Response of 2049 bytes (> max_resp_bytes 2048) fails with 502 response_too_large
+    //    and reports upstream_dispatched=true + actual_cost_micro_usdc=Some(5000).
     let r_resp_over = client
         .post(format!("{proxy_url}/v1/egress/call"))
         .header("X-Egress-Token", "proxy-tok")
@@ -192,10 +215,10 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
         .await
         .unwrap();
     assert_eq!(r_resp_over.status(), 502);
-    assert_eq!(
-        r_resp_over.json::<ErrorEnvelope>().await.unwrap().error,
-        "response_too_large"
-    );
+    let resp_over_env = r_resp_over.json::<ErrorEnvelope>().await.unwrap();
+    assert_eq!(resp_over_env.error, "response_too_large");
+    assert!(resp_over_env.upstream_dispatched);
+    assert_eq!(resp_over_env.actual_cost_micro_usdc, Some(5_000));
 
     // 4. Bearer provider with `max_cost_micro_usdc: None` succeeds with server Bearer secret
     //    and NEVER leaks proxy `Authorization: Bearer proxy-tok`!
@@ -213,7 +236,10 @@ async fn proxy_exact_64kib_body_boundary_cost_boundary_and_secret_overwrite_matr
     assert_eq!(r_bearer.status(), 200);
     let bearer_resp: EgressCallResponse = r_bearer.json().await.unwrap();
     assert_eq!(bearer_resp.actual_cost_micro_usdc, 7_500);
-    assert_eq!(bearer_resp.body, serde_json::json!({ "ok": true }));
+    assert_eq!(
+        bearer_resp.body_as_value().unwrap(),
+        serde_json::json!({ "ok": true })
+    );
 
     // Inspect all received upstream requests: zero proxy token leakage, exact server secret on POST.
     let received = upstream.received_requests().await.unwrap();

@@ -152,10 +152,17 @@ function getStringFlag(flags: Map<string, string | boolean>, name: string): stri
 function getIntFlag(flags: Map<string, string | boolean>, name: string): number | undefined {
   const raw = getStringFlag(flags, name);
   if (raw === undefined) return undefined;
-  if (!/^\d+$/.test(raw.trim())) {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
     throw new CliUsageError(`Invalid integer for ${name}: ${raw}`);
   }
-  return Number(raw.trim());
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new CliUsageError(
+      `Integer out of safe range for ${name}: ${raw} (max ${Number.MAX_SAFE_INTEGER})`,
+    );
+  }
+  return parsed;
 }
 
 function getBigIntFlag(flags: Map<string, string | boolean>, name: string): bigint | undefined {
@@ -533,6 +540,7 @@ interface CliStructuredErrorDetails {
   retryAfterSecs?: number;
   recovery?: string;
   requestId?: string;
+  paymentRequired?: string;
 }
 
 function writeError(
@@ -557,6 +565,7 @@ function writeError(
           : {}),
         ...(details?.recovery ? { recovery: details.recovery } : {}),
         ...(details?.requestId ? { requestId: details.requestId } : {}),
+        ...(details?.paymentRequired ? { paymentRequired: details.paymentRequired } : {}),
       })}\n`,
     );
   } else {
@@ -2170,6 +2179,18 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       if (sub === "exec") {
         const scriptInline = getStringFlag(flags, "--script");
         const scriptFile = getStringFlag(flags, "--file");
+        const unexpectedPositionals =
+          scriptInline !== undefined || scriptFile !== undefined
+            ? rest
+            : rest[0] === "-"
+              ? rest.slice(1)
+              : [];
+        if (unexpectedPositionals.length > 0) {
+          throw new CliUsageError(
+            `Unexpected positional argument(s) for \`swarm code exec\`: ${unexpectedPositionals.join(" ")}. ` +
+              "Boolean flags require `--flag=false` syntax (not space-separated `--flag false`).",
+          );
+        }
         let script: string;
         if (scriptInline !== undefined) {
           script = scriptInline;
@@ -2354,6 +2375,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         retryAfterSecs: err.retryAfterSecs,
         recovery: err.recovery,
         requestId: err.requestId,
+        paymentRequired: err.paymentRequired,
       });
       return exitCode;
     }
@@ -2381,6 +2403,8 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
                   : undefined,
             recovery: typeof errObj.recovery === "string" ? errObj.recovery : undefined,
             requestId: typeof errObj.requestId === "string" ? errObj.requestId : undefined,
+            paymentRequired:
+              typeof errObj.paymentRequired === "string" ? errObj.paymentRequired : undefined,
           }
         : undefined;
     writeError(stdout, stderr, jsonMode, message, undefined, extraDetails);

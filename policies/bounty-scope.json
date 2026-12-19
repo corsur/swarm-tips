@@ -271,6 +271,7 @@
       "approved_at": null,
       "audit_commit": null,
       "required_checks": [
+        "mcp-server.yml",
         "xtask-guards.yml"
       ],
       "notes": "Isolated SSRF-hardened external API egress proxy for declarative MCP provider tools. Cash bounties OFF until pre-bounty blind internal audit completes and founder promotes to in_scope."

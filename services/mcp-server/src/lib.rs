@@ -350,6 +350,16 @@ pub async fn initialize_with_dependencies(
                 .filter(|v| !v.is_empty())
         });
     let mcp_session_binding = Arc::clone(&session_binding);
+    // Shared internal key: gates `/internal/reputation/rebuild` AND authenticates
+    // server-to-server Bucket 2 prepaid credit reserve/settle/refund calls (`P4-M9`).
+    let internal_api_key =
+        config::load_optional_secret(&cfg.gcp_project_id, "shillbot-api-key").await;
+    let egress_internal_token =
+        config::load_optional_secret(&cfg.gcp_project_id, "egress-internal-token").await;
+    let code_mode_limiters = Arc::new(code_mode::CodeModeRateLimiters::from_env_with_secrets(
+        egress_internal_token,
+        internal_api_key.clone(),
+    ));
     let shared = Arc::new(SharedState {
         orchestrator: orchestrator.clone(),
         game_api: game_proxy(&cfg.game_api_url, &dependencies, game_jwt_secret.clone())?,
@@ -368,7 +378,7 @@ pub async fn initialize_with_dependencies(
         oracle_keypair: oracle_keypair.clone(),
         oracle_authority_pubkey: oracle_authority_pubkey.clone(),
         jwt_secret: game_jwt_secret.clone(),
-        code_mode_limiters: Arc::new(code_mode::CodeModeRateLimiters::from_env()),
+        code_mode_limiters,
     });
 
     // Stateless transport: the rmcp session is otherwise pod-local (in-memory
@@ -394,12 +404,6 @@ pub async fn initialize_with_dependencies(
     let code_http_state = code_mode::CodeHttpState { shared };
 
     let reputation_db = Arc::new(open_firestore(&cfg.gcp_project_id).await);
-    // Shared internal key: /internal/reputation/rebuild is a service-to-service
-    // webhook from shillbot-api's settlement-finalize path. Gate it on the same
-    // shillbot-api-key the caller sends so it isn't a public unauthenticated
-    // EigenTrust-recompute trigger. None → the route rejects all callers.
-    let internal_api_key =
-        config::load_optional_secret(&cfg.gcp_project_id, "shillbot-api-key").await;
     let verify_state = BuildVerifyState {
         orchestrator,
         jwt_secret: game_jwt_secret,

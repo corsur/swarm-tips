@@ -22,6 +22,7 @@ pub const DEFAULT_EXTERNAL_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_EXTERNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const FORBIDDEN_CALLER_HEADERS_EXACT: &[&str] = &[
+    "accept-encoding",
     "authorization",
     "proxy-authorization",
     "cookie",
@@ -29,6 +30,7 @@ const FORBIDDEN_CALLER_HEADERS_EXACT: &[&str] = &[
     "host",
     "forwarded",
     "x-real-ip",
+    "metadata",
     "metadata-flavor",
     "content-length",
     "transfer-encoding",
@@ -40,6 +42,13 @@ const FORBIDDEN_CALLER_HEADERS_EXACT: &[&str] = &[
     "mcp-session-id",
     "x-inbox-session",
     "x-api-key",
+    "x-http-method-override",
+    "x-method-override",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-subscription-token",
+    "x-cg-demo-api-key",
+    "x-cg-pro-api-key",
 ];
 
 const FORBIDDEN_CALLER_HEADER_PREFIXES: &[&str] = &[
@@ -52,6 +61,8 @@ const FORBIDDEN_CALLER_HEADER_PREFIXES: &[&str] = &[
     "x-egress-",
     "x-goog-",
     "x-cloud-",
+    "x-aws-",
+    "x-caller-",
 ];
 
 /// Returns `true` if `name` is a sensitive, hop-by-hop, proxy, or internal Swarm/GCP header
@@ -67,6 +78,64 @@ pub fn is_forbidden_caller_header(name: &str) -> bool {
             .any(|prefix| lower.starts_with(prefix))
 }
 
+/// Segment-boundary path prefix match:
+/// - If `prefix` ends with `/` (e.g. `"/repos/"` or `"/"`), matches any path starting with `prefix`.
+/// - Otherwise (e.g. `"/search"`), matches ONLY exact `path == prefix` OR `path` starting with
+///   `"{prefix}/"` (NEVER `"/search_admin"` or `"/search2"`).
+pub fn path_matches_allowed_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || !prefix.starts_with('/') || !path.starts_with('/') {
+        return false;
+    }
+    if prefix.ends_with('/') {
+        path.starts_with(prefix)
+    } else {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+}
+
+fn validate_allowed_path_prefix_entry(prefix: &str) -> Result<(), ExternalFetchError> {
+    if prefix.is_empty() || !prefix.starts_with('/') {
+        return Err(ExternalFetchError::InvalidPolicy(format!(
+            "allowed_path_prefixes entry {prefix:?} must start with '/'"
+        )));
+    }
+    if prefix.chars().any(|c| c.is_whitespace() || c.is_control())
+        || prefix.contains(['?', '#', '\\', ';'])
+        || prefix.contains("//")
+        || prefix.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(ExternalFetchError::InvalidPolicy(format!(
+            "allowed_path_prefixes entry {prefix:?} contains invalid path characters or traversal"
+        )));
+    }
+    Ok(())
+}
+
+fn raw_path_slice(raw: &str) -> &str {
+    let after_scheme = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+    let before_qf = after_scheme.split(['?', '#']).next().unwrap_or("");
+    match before_qf.find('/') {
+        Some(idx) => &before_qf[idx..],
+        None => "",
+    }
+}
+
+fn path_contains_encoded_traversal_or_delim(path: &str) -> bool {
+    if path.contains(['\\', ';']) {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    for forbidden in [
+        "%2e", "%2f", "%5c", "%00", "%0a", "%0d", "%3b", "%3f", "%23", "%25",
+    ] {
+        if lower.contains(forbidden) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ExternalFetchError {
     #[error(transparent)]
@@ -75,6 +144,8 @@ pub enum ExternalFetchError {
     InvalidPolicy(String),
     #[error("host {0:?} is not in provider allowlist")]
     HostNotAllowlisted(String),
+    #[error("path {0:?} is not in provider allowed_path_prefixes")]
+    PathNotAllowlisted(String),
     #[error("request body exceeds {max} bytes")]
     RequestTooLarge { max: usize },
     #[error("http method {0:?} is not allowed")]
@@ -232,6 +303,9 @@ pub fn validate_allowed_host_pattern(pattern: &str) -> Result<String, ExternalFe
 #[derive(Clone)]
 pub struct ExternalProviderPolicy {
     pub allowed_hosts: Vec<String>,
+    /// Optional segment-boundary path prefix allowlist enforced on every request and redirect hop.
+    /// Empty means any path is permitted.
+    pub allowed_path_prefixes: Vec<String>,
     pub allowed_schemes: Vec<String>,
     pub allowed_ports: Vec<u16>,
     pub max_url_bytes: usize,
@@ -254,6 +328,7 @@ impl fmt::Debug for ExternalProviderPolicy {
             .collect();
         let mut s = f.debug_struct("ExternalProviderPolicy");
         s.field("allowed_hosts", &self.allowed_hosts)
+            .field("allowed_path_prefixes", &self.allowed_path_prefixes)
             .field("allowed_schemes", &self.allowed_schemes)
             .field("allowed_ports", &self.allowed_ports)
             .field("max_url_bytes", &self.max_url_bytes)
@@ -274,6 +349,7 @@ impl ExternalProviderPolicy {
     pub fn new(allowed_hosts: Vec<String>) -> Self {
         Self {
             allowed_hosts,
+            allowed_path_prefixes: Vec::new(),
             allowed_schemes: vec!["https".to_string()],
             allowed_ports: vec![443],
             max_url_bytes: DEFAULT_MAX_URL_BYTES,
@@ -286,6 +362,11 @@ impl ExternalProviderPolicy {
             #[cfg(any(test, feature = "test-loopback"))]
             allow_loopback_for_tests: false,
         }
+    }
+
+    pub fn with_allowed_path_prefixes(mut self, allowed_path_prefixes: Vec<String>) -> Self {
+        self.allowed_path_prefixes = allowed_path_prefixes;
+        self
     }
 
     pub fn with_max_request_bytes(mut self, max_request_bytes: usize) -> Self {
@@ -375,7 +456,7 @@ impl ExternalProviderPolicy {
     }
 
     /// Validate that this policy has a non-empty, syntactically valid allowlist containing zero
-    /// internal-denylist domains and valid scheme configuration.
+    /// internal-denylist domains and valid scheme/path-prefix configuration.
     pub fn validate(&self) -> Result<(), ExternalFetchError> {
         if self.allowed_schemes.is_empty() {
             return Err(ExternalFetchError::InvalidPolicy(
@@ -406,6 +487,9 @@ impl ExternalProviderPolicy {
             return Err(ExternalFetchError::InvalidPolicy(
                 "max_response_bytes must be > 0".to_string(),
             ));
+        }
+        for prefix in &self.allowed_path_prefixes {
+            validate_allowed_path_prefix_entry(prefix)?;
         }
         let _ = self.parsed_patterns()?;
         Ok(())
@@ -593,6 +677,21 @@ pub fn validate_external_url(
     if !port_allowed {
         return Err(SafeFetchError::DisallowedPort(port).into());
     }
+    if !policy.allowed_path_prefixes.is_empty() {
+        let raw_path = raw_path_slice(raw);
+        let target_path = validated.url.path();
+        if path_contains_encoded_traversal_or_delim(raw_path)
+            || path_contains_encoded_traversal_or_delim(target_path)
+            || !policy
+                .allowed_path_prefixes
+                .iter()
+                .any(|prefix| path_matches_allowed_prefix(target_path, prefix))
+        {
+            return Err(ExternalFetchError::PathNotAllowlisted(
+                target_path.to_string(),
+            ));
+        }
+    }
     Ok(validated)
 }
 
@@ -651,11 +750,14 @@ pub mod reqwest_ext {
         is_forbidden_caller_header, resolve_and_pin_external_url_before, ExternalFetchError,
         ExternalProviderPolicy,
     };
-    use crate::reqwest_client::{read_response_bounded, SafeResponse};
+    use crate::reqwest_client::{apply_fail_closed_dns_pin, read_response_bounded, SafeResponse};
     use crate::{join_redirect_location, PinnedPublicTarget, SafeFetchError};
-    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, LOCATION};
+    use reqwest::header::{
+        HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_TYPE, LOCATION,
+    };
     use reqwest::Method;
     use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn is_redirect_status(status: u16) -> bool {
         matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -732,8 +834,16 @@ pub mod reqwest_ext {
             }
         };
 
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .default_headers(default_headers)
             .https_only(https_only)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(bounded_connect)
@@ -742,9 +852,7 @@ pub mod reqwest_ext {
         if let Some(ua) = user_agent {
             builder = builder.user_agent(ua);
         }
-        if target.needs_dns_pin {
-            builder = builder.resolve_to_addrs(&target.host, &target.addrs);
-        }
+        builder = apply_fail_closed_dns_pin(builder, target);
         builder
             .build()
             .map_err(|e| SafeFetchError::HttpClient(e.to_string()).into())
@@ -770,6 +878,10 @@ pub mod reqwest_ext {
         let mut current_method = initial_method;
         let mut current_body = initial_body;
         let mut initial_origin: Option<(String, String, u16)> = None;
+        // Monotonic latch: once a redirect leaves the initial origin (`A -> B`),
+        // `still_same_origin` becomes `false` permanently and can NEVER become `true`
+        // again on an `A -> B -> A` bounce.
+        let mut still_same_origin = true;
 
         for hop in 0..=policy.max_redirects {
             let remaining_resolve = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -785,13 +897,14 @@ pub mod reqwest_ext {
                 })??;
             let target_url = target.url.clone();
             let this_origin = url_origin_key(&target_url);
-            let same_origin = match &initial_origin {
+            match &initial_origin {
                 None => {
                     initial_origin = Some(this_origin);
-                    true
                 }
-                Some(orig) => *orig == this_origin,
-            };
+                Some(orig) => {
+                    still_same_origin &= *orig == this_origin;
+                }
+            }
 
             let remaining_send = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining_send.is_zero() {
@@ -805,7 +918,7 @@ pub mod reqwest_ext {
                     current_method.clone(),
                     target,
                     current_body.clone(),
-                    same_origin,
+                    still_same_origin,
                 ),
             )
             .await
@@ -845,10 +958,10 @@ pub mod reqwest_ext {
 
     /// Execute a bounded, SSRF-hardened `GET` or `POST` request enforcing `ExternalProviderPolicy`:
     /// - Rejects request bodies exceeding `policy.effective_max_request_bytes()` (`<= 64 KiB`) BEFORE network I/O
-    /// - Enforces internal-domain denylist + explicit host allowlist + DNS IP pinning on EVERY redirect hop
-    /// - Never forwards caller `Authorization` / `Cookie` / `Host` / proxy / internal Swarm headers
-    /// - Injects `policy.injected_headers` strictly on same-origin requests (never leaked across redirect origins)
-    /// - Streams response body chunk-by-chunk up to `policy.effective_max_response_bytes()` (`<= 1 MiB`)
+    /// - Enforces internal-domain denylist + explicit host & path-prefix allowlists + fail-closed DNS IP pinning on EVERY redirect hop
+    /// - Never forwards caller `Authorization` / `Cookie` / `Host` / `Accept-Encoding` / proxy / internal Swarm headers
+    /// - Injects `policy.injected_headers` strictly on monotonically same-origin requests (never leaked across redirects or `A -> B -> A` bounces)
+    /// - Disables transparent response decompression (`Accept-Encoding: identity`) and streams response body chunk-by-chunk up to `policy.effective_max_response_bytes()` (`<= 1 MiB`)
     pub async fn safe_request_with_policy(
         method: Method,
         raw_url: &str,
@@ -856,6 +969,35 @@ pub mod reqwest_ext {
         caller_headers: &[(String, String)],
         body: Option<&[u8]>,
         user_agent: Option<&str>,
+    ) -> Result<SafeResponse, ExternalFetchError> {
+        let dispatched = AtomicBool::new(false);
+        safe_request_with_policy_tracked(
+            method,
+            raw_url,
+            policy,
+            caller_headers,
+            body,
+            user_agent,
+            &dispatched,
+        )
+        .await
+    }
+
+    /// Same as [`safe_request_with_policy`], additionally latching `outbound_dispatched` to `true`
+    /// immediately before the first outbound HTTP request initiates network I/O.
+    ///
+    /// Callers can use `outbound_dispatched.load(Ordering::Acquire)` on error to distinguish
+    /// pre-flight rejections (zero bytes sent to billed upstream) from post-dispatch failures
+    /// (timeouts, oversized responses, or mid-chain redirect blocks).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn safe_request_with_policy_tracked(
+        method: Method,
+        raw_url: &str,
+        policy: &ExternalProviderPolicy,
+        caller_headers: &[(String, String)],
+        body: Option<&[u8]>,
+        user_agent: Option<&str>,
+        outbound_dispatched: &AtomicBool,
     ) -> Result<SafeResponse, ExternalFetchError> {
         if method != Method::GET && method != Method::POST {
             return Err(ExternalFetchError::MethodNotAllowed(method.to_string()));
@@ -877,6 +1019,7 @@ pub mod reqwest_ext {
         let sanitized_caller = build_sanitized_caller_headers(caller_headers)?;
         let max_resp = policy.effective_max_response_bytes();
         let deadline = tokio::time::Instant::now() + policy.timeout;
+        let initial_was_post = method == Method::POST;
 
         execute_external_hop_loop_with_deadline(
             method,
@@ -898,6 +1041,12 @@ pub mod reqwest_ext {
                     let client =
                         build_external_pinned_client(&target, policy, remaining, user_agent)?;
                     let mut headers = sanitized_caller;
+                    // Clear stale Content-Type after a 301/302/303 POST->GET downgrade drops the body.
+                    if initial_was_post && hop_method == Method::GET && hop_body.is_none() {
+                        headers.remove(CONTENT_TYPE);
+                    }
+                    // Always enforce identity encoding to prevent decompression-bomb bypasses.
+                    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
                     if same_origin {
                         apply_injected_headers(&mut headers, &policy.injected_headers)?;
                     }
@@ -907,10 +1056,14 @@ pub mod reqwest_ext {
                     if let Some(bytes) = hop_body {
                         req = req.body(bytes);
                     }
-                    let resp = req
-                        .send()
-                        .await
-                        .map_err(|e| SafeFetchError::HttpClient(e.to_string()))?;
+                    outbound_dispatched.store(true, Ordering::Release);
+                    let resp = req.send().await.map_err(|e| {
+                        if e.is_timeout() {
+                            SafeFetchError::HttpClient(format!("request timed out: {e}"))
+                        } else {
+                            SafeFetchError::HttpClient(e.to_string())
+                        }
+                    })?;
                     if is_redirect_status(resp.status().as_u16()) {
                         Ok(SafeResponse {
                             status: resp.status().as_u16(),

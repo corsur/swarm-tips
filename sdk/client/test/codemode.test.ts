@@ -981,4 +981,137 @@ describe("CLI swarm code subcommands", () => {
       amount_micro_usdc: 1000000,
     });
   });
+
+  it("P4-L2: rejects trailing positionals on swarm code exec, enforces safe integers, and preserves HTTP 402 PAYMENT-REQUIRED header", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const challengeHeader = "eyJ4NDAyVmVyc2lvbiI6MiwiYWNjZXB0cyI6W119";
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (init?.body) {
+        bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      }
+      if (url.endsWith("/v1/credits/prepaid/deposit")) {
+        return new Response(
+          JSON.stringify({ error: "payment_required", message: "x402 payment required" }),
+          {
+            status: 402,
+            headers: {
+              "content-type": "application/json",
+              "PAYMENT-REQUIRED": challengeHeader,
+            },
+          },
+        );
+      }
+      if (url.endsWith("/v1/code/execute")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            value: { ok: true },
+            caller_tier: "wallet_verified",
+            limits: {
+              caller_tier: "wallet_verified",
+              batch_max_calls: 15,
+              batch_per_min: 40,
+              execute_allowed: true,
+              execute_allow_mutations: true,
+              execute_max_tool_calls: 15,
+              execute_per_min: 20,
+              execute_priority_slot: false,
+              max_concurrent_subcalls: 2,
+              max_reputation_rpc_subcalls: 3,
+              max_response_bytes: 65536,
+            },
+            slot_lane: "shared",
+            fuel_consumed: 1000,
+            elapsed_ms: 5,
+            tool_calls_made: 0,
+            tool_trace: [],
+            untrusted_data: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // 1. Space-separated `--allow-external-egress false` leaves `"false"` as an unexpected positional -> exit 2 without hitting network.
+    const footgunIo = makeMemoryIo(mockFetch);
+    const footgunExit = await runSwarmCli(
+      ["code", "exec", "--script", "return 1;", "--allow-external-egress", "false", "--json"],
+      footgunIo.io,
+    );
+    expect(footgunExit).toBe(2);
+    expect(footgunIo.stderr).toMatch(/Unexpected positional/i);
+    expect(bodies).toHaveLength(0);
+
+    // 2. Extra positional after stdin `-` also exits 2 without hitting network.
+    const stdinFootgunIo = makeMemoryIo(mockFetch);
+    const stdinFootgunExit = await runSwarmCli(
+      ["code", "exec", "-", "--allow-external-egress", "false", "--json"],
+      stdinFootgunIo.io,
+    );
+    expect(stdinFootgunExit).toBe(2);
+    expect(stdinFootgunIo.stderr).toMatch(/Unexpected positional/i);
+    expect(bodies).toHaveLength(0);
+
+    // 3. Explicit `--allow-external-egress=false` works and sends `allow_external_egress: false`.
+    const explicitFalseIo = makeMemoryIo(mockFetch);
+    const explicitFalseExit = await runSwarmCli(
+      ["code", "exec", "--script", "return 1;", "--allow-external-egress=false", "--json"],
+      explicitFalseIo.io,
+    );
+    expect(explicitFalseExit).toBe(0);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]?.allow_external_egress).toBe(false);
+
+    // 4. Unsafe integer (`> Number.MAX_SAFE_INTEGER`) is rejected by `getIntFlag` with exit 2.
+    const unsafeIntIo = makeMemoryIo(mockFetch);
+    const unsafeIntExit = await runSwarmCli(
+      [
+        "code",
+        "exec",
+        "--script",
+        "return 1;",
+        "--max-external-cost",
+        "99999999999999999999",
+        "--json",
+      ],
+      unsafeIntIo.io,
+    );
+    expect(unsafeIntExit).toBe(2);
+    expect(unsafeIntIo.stderr).toMatch(/integer/i);
+    expect(bodies).toHaveLength(1);
+
+    // 5. ShillbotApiClient.prepaidDeposit preserves HTTP 402 PAYMENT-REQUIRED header on SwarmClientError.
+    const api = new ShillbotApiClient({
+      baseUrl: "https://api.swarm.tips",
+      fetch: mockFetch,
+      getToken: () => "jwt-402",
+    });
+    let caught402: unknown;
+    try {
+      await api.prepaidDeposit({ network: "eip155:8453", amount_micro_usdc: 1000000 });
+    } catch (err) {
+      caught402 = err;
+    }
+    expect(caught402).toBeInstanceOf(SwarmClientError);
+    expect((caught402 as SwarmClientError).status).toBe(402);
+    expect((caught402 as SwarmClientError).paymentRequired).toBe(challengeHeader);
+
+    // 6. CLI `swarm credits prepaid-deposit --json` surfaces `paymentRequired` on HTTP 402.
+    const cli402Io = makeMemoryIo(mockFetch);
+    const cli402Exit = await runSwarmCli(
+      ["credits", "prepaid-deposit", "--chain", "eip155:8453", "--json"],
+      cli402Io.io,
+    );
+    expect(cli402Exit).toBe(1);
+    const parsed402 = JSON.parse(cli402Io.stdout) as {
+      ok: boolean;
+      status: number;
+      paymentRequired?: string;
+    };
+    expect(parsed402.ok).toBe(false);
+    expect(parsed402.status).toBe(402);
+    expect(parsed402.paymentRequired).toBe(challengeHeader);
+  });
 });

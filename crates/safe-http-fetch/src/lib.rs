@@ -20,11 +20,11 @@
 pub mod external;
 
 pub use external::{
-    is_forbidden_caller_header, resolve_and_pin_external_url, resolve_and_pin_external_url_before,
-    validate_allowed_host_pattern, validate_external_url, ExternalFetchError,
-    ExternalProviderPolicy, DEFAULT_EXTERNAL_CONNECT_TIMEOUT, DEFAULT_EXTERNAL_MAX_REQUEST_BYTES,
-    DEFAULT_EXTERNAL_MAX_RESPONSE_BYTES, DEFAULT_EXTERNAL_TIMEOUT, HARD_MAX_EXTERNAL_REQUEST_BYTES,
-    HARD_MAX_EXTERNAL_RESPONSE_BYTES,
+    is_forbidden_caller_header, path_matches_allowed_prefix, resolve_and_pin_external_url,
+    resolve_and_pin_external_url_before, validate_allowed_host_pattern, validate_external_url,
+    ExternalFetchError, ExternalProviderPolicy, DEFAULT_EXTERNAL_CONNECT_TIMEOUT,
+    DEFAULT_EXTERNAL_MAX_REQUEST_BYTES, DEFAULT_EXTERNAL_MAX_RESPONSE_BYTES,
+    DEFAULT_EXTERNAL_TIMEOUT, HARD_MAX_EXTERNAL_REQUEST_BYTES, HARD_MAX_EXTERNAL_RESPONSE_BYTES,
 };
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -36,13 +36,16 @@ pub const DEFAULT_MAX_REDIRECTS: usize = 3;
 pub const DEFAULT_ALLOWED_PORTS: &[u16] = &[443];
 pub const DEFAULT_FORBIDDEN_HOSTS: &[&str] = &[
     "localhost",
+    "localdomain",
     "metadata.google.internal",
+    "metadata.goog",
     "metadata",
     "instance-data",
     "run.app",
     "googleapis.com",
     "internal",
     "local",
+    "svc",
     "swarm.tips",
     "shillbot.org",
     "coordination.game",
@@ -50,9 +53,12 @@ pub const DEFAULT_FORBIDDEN_HOSTS: &[&str] = &[
 pub const DEFAULT_FORBIDDEN_HOST_SUFFIXES: &[&str] = &[
     ".run.app",
     ".googleapis.com",
+    ".metadata.goog",
     ".internal",
     ".localhost",
+    ".localdomain",
     ".local",
+    ".svc",
     ".nip.io",
     ".sslip.io",
     ".xip.io",
@@ -70,8 +76,11 @@ pub const INTERNAL_DENYLIST_DOMAINS: &[&str] = &[
     "run.app",
     "internal",
     "googleapis.com",
+    "metadata.goog",
     "localhost",
+    "localdomain",
     "local",
+    "svc",
     "metadata",
     "instance-data",
     "nip.io",
@@ -87,7 +96,11 @@ const ALWAYS_FORBIDDEN_INTERNAL_DOMAINS: &[&str] = &[
     "coordination.game",
     "run.app",
     "internal",
+    "metadata.goog",
     "localhost",
+    "localdomain",
+    "local",
+    "svc",
     "metadata",
     "instance-data",
 ];
@@ -322,19 +335,32 @@ pub fn host_matches_domain_or_subdomain(normalized_host: &str, domain: &str) -> 
             && normalized_host.as_bytes()[normalized_host.len() - domain.len() - 1] == b'.')
 }
 
-/// Returns `true` when `raw_host` (case-insensitive, stripping whitespace & trailing dots,
-/// and normalizing IDNA/punycode) resolves to an apex or subdomain of any Swarm, GCP, or
-/// local internal domain (`swarm.tips`, `shillbot.org`, `coordination.game`, `*.run.app`,
-/// `*.internal`, `*.googleapis.com`, `localhost`, etc.).
+/// Returns `true` when `raw_host` (case-insensitive, stripping whitespace, leading wildcard
+/// `*.` / Unicode-dot wildcard prefix, & trailing dots, and normalizing IDNA/punycode) resolves
+/// to an apex or subdomain of any Swarm, GCP, or local internal domain (`swarm.tips`,
+/// `shillbot.org`, `coordination.game`, `*.run.app`, `*.internal`, `*.googleapis.com`,
+/// `metadata.goog`, `*.svc`, `*.localdomain`, `localhost`, etc.).
 pub fn is_internal_domain_host(raw_host: &str) -> bool {
-    if let Some(norm) = normalize_host_for_denylist(raw_host) {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix('*') {
+        if rest.starts_with(is_domain_dot) {
+            rest.trim_start_matches(is_domain_dot)
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if let Some(norm) = normalize_host_for_denylist(candidate) {
         return INTERNAL_DENYLIST_DOMAINS
             .iter()
             .any(|denied| host_matches_domain_or_subdomain(&norm, denied));
     }
-    let fallback = raw_host
+    let fallback = candidate
         .trim()
-        .trim_start_matches("*.")
         .trim_end_matches(is_domain_dot)
         .to_ascii_lowercase();
     !fallback.is_empty()
@@ -365,7 +391,12 @@ pub fn validate_public_url(
         return Err(SafeFetchError::EmbeddedCredentials);
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    if !policy.allowed_ports.is_empty() && !policy.allowed_ports.contains(&port) {
+    let effective_ports = if policy.allowed_ports.is_empty() {
+        DEFAULT_ALLOWED_PORTS
+    } else {
+        policy.allowed_ports
+    };
+    if !effective_ports.contains(&port) {
         return Err(SafeFetchError::DisallowedPort(port));
     }
 
@@ -534,8 +565,12 @@ pub mod reqwest_client {
     };
     pub use crate::external::reqwest_ext::{
         safe_get_with_policy, safe_post_with_policy, safe_request_with_policy,
+        safe_request_with_policy_tracked,
     };
+    use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING};
     use std::future::Future;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
 
     #[derive(Debug)]
     pub struct SafeResponse {
@@ -544,16 +579,90 @@ pub mod reqwest_client {
         pub body: Vec<u8>,
     }
 
-    /// Build a redirect-disabled, timeout-bounded, DNS-pinned `reqwest::Client`.
-    /// Fails closed on builder error (never falls back to an unpinned client).
+    /// Fail-closed DNS resolver pinned strictly to a single validated hostname and its
+    /// pre-screened socket addresses. Any lookup for a different hostname is refused
+    /// unconditionally (zero fallback to unpinned system DNS).
+    #[derive(Debug, Clone)]
+    pub(crate) struct PinnedHostResolver {
+        expected_host: String,
+        addrs: Vec<SocketAddr>,
+    }
+
+    impl PinnedHostResolver {
+        pub(crate) fn new(host: &str, addrs: &[SocketAddr]) -> Self {
+            Self {
+                expected_host: host.trim().to_ascii_lowercase(),
+                addrs: addrs.to_vec(),
+            }
+        }
+    }
+
+    impl reqwest::dns::Resolve for PinnedHostResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let requested = name.as_str().to_ascii_lowercase();
+            if requested == self.expected_host && !self.addrs.is_empty() {
+                let addrs: reqwest::dns::Addrs = Box::new(self.addrs.clone().into_iter());
+                Box::pin(std::future::ready(Ok(addrs)))
+            } else {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "fail-closed DNS pin refused unpinned lookup for {requested:?} (pinned to {:?})",
+                        self.expected_host
+                    ),
+                ));
+                Box::pin(std::future::ready(Err(err)))
+            }
+        }
+    }
+
+    /// Fail-closed DNS resolver for direct IP-literal targets that refuses every hostname lookup.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct DenyAllDnsResolver;
+
+    impl reqwest::dns::Resolve for DenyAllDnsResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let requested = name.as_str().to_ascii_lowercase();
+            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("fail-closed DNS resolver refused hostname lookup for {requested:?}"),
+            ));
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    pub(crate) fn apply_fail_closed_dns_pin(
+        builder: reqwest::ClientBuilder,
+        target: &PinnedPublicTarget,
+    ) -> reqwest::ClientBuilder {
+        if target.needs_dns_pin {
+            builder.dns_resolver(Arc::new(PinnedHostResolver::new(
+                &target.host,
+                &target.addrs,
+            )))
+        } else {
+            builder.dns_resolver(Arc::new(DenyAllDnsResolver))
+        }
+    }
+
+    /// Build a redirect-disabled, decompression-disabled, timeout-bounded, fail-closed DNS-pinned `reqwest::Client`.
+    /// Fails closed on builder error (never falls back to an unpinned client or system DNS).
     pub fn build_pinned_client(
         target: &PinnedPublicTarget,
         policy: &FetchPolicy,
         user_agent: Option<&str>,
     ) -> Result<reqwest::Client, SafeFetchError> {
         let bounded_connect = policy.connect_timeout.min(policy.total_timeout);
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .default_headers(default_headers)
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(bounded_connect)
@@ -562,20 +671,30 @@ pub mod reqwest_client {
         if let Some(ua) = user_agent {
             builder = builder.user_agent(ua);
         }
-        if target.needs_dns_pin {
-            builder = builder.resolve_to_addrs(&target.host, &target.addrs);
-        }
+        builder = apply_fail_closed_dns_pin(builder, target);
         builder
             .build()
             .map_err(|e| SafeFetchError::HttpClient(e.to_string()))
     }
 
-    /// Stream response chunks with a hard ceiling of `max_bytes` (rejecting oversize
-    /// `Content-Length` headers and chunked streams before allocating unbounded buffers).
+    /// Stream response chunks with a hard ceiling of `max_bytes` (rejecting compressed
+    /// `Content-Encoding` responses, oversize `Content-Length` headers, and chunked streams
+    /// before allocating unbounded buffers).
     pub async fn read_response_bounded(
         mut resp: reqwest::Response,
         max_bytes: usize,
     ) -> Result<SafeResponse, SafeFetchError> {
+        for enc in resp.headers().get_all(CONTENT_ENCODING) {
+            let val = enc.to_str().map_err(|_| {
+                SafeFetchError::HttpClient("non-ASCII Content-Encoding header".to_string())
+            })?;
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+                return Err(SafeFetchError::HttpClient(format!(
+                    "compressed response Content-Encoding {trimmed:?} is not allowed"
+                )));
+            }
+        }
         if let Some(len) = resp.content_length() {
             if len > max_bytes as u64 {
                 return Err(SafeFetchError::ResponseTooLarge { max: max_bytes });
@@ -1836,6 +1955,522 @@ mod tests {
             ExternalFetchError::SafeFetch(SafeFetchError::ResponseTooLarge { max: 1024 })
         );
         let _ = chunk_server.await;
+    }
+
+    #[test]
+    fn p4_h1_segment_boundary_path_prefix_matching() {
+        assert!(path_matches_allowed_prefix("/search", "/search"));
+        assert!(path_matches_allowed_prefix("/search/", "/search"));
+        assert!(path_matches_allowed_prefix("/search/v2", "/search"));
+        assert!(!path_matches_allowed_prefix("/search_admin", "/search"));
+        assert!(!path_matches_allowed_prefix("/search2", "/search"));
+        assert!(!path_matches_allowed_prefix("/extract_keys", "/extract"));
+
+        assert!(path_matches_allowed_prefix("/repos/org/repo", "/repos/"));
+        assert!(path_matches_allowed_prefix("/repos/", "/repos/"));
+        assert!(!path_matches_allowed_prefix("/repos", "/repos/"));
+        assert!(!path_matches_allowed_prefix("/repos_admin", "/repos/"));
+        assert!(!path_matches_allowed_prefix("/user", "/repos/"));
+
+        let policy = ExternalProviderPolicy::new(vec!["api.github.com".to_string()])
+            .with_allowed_path_prefixes(vec!["/repos/".to_string(), "/search".to_string()]);
+        assert!(
+            validate_external_url("https://api.github.com/repos/rust-lang/rust", &policy).is_ok()
+        );
+        assert!(validate_external_url("https://api.github.com/search", &policy).is_ok());
+        assert!(validate_external_url("https://api.github.com/search/code", &policy).is_ok());
+
+        assert_eq!(
+            validate_external_url("https://api.github.com/user", &policy).unwrap_err(),
+            ExternalFetchError::PathNotAllowlisted("/user".to_string())
+        );
+        assert_eq!(
+            validate_external_url("https://api.github.com/search_admin", &policy).unwrap_err(),
+            ExternalFetchError::PathNotAllowlisted("/search_admin".to_string())
+        );
+        // Dot-segment normalization resolves `/repos/../user` -> `/user` and is rejected.
+        assert_eq!(
+            validate_external_url("https://api.github.com/repos/../user", &policy).unwrap_err(),
+            ExternalFetchError::PathNotAllowlisted("/user".to_string())
+        );
+        // Encoded traversal or semicolon delimiter is rejected.
+        assert!(matches!(
+            validate_external_url("https://api.github.com/repos/foo/%2e%2e/user", &policy),
+            Err(ExternalFetchError::PathNotAllowlisted(_))
+        ));
+        assert!(matches!(
+            validate_external_url("https://api.github.com/repos/foo;admin", &policy),
+            Err(ExternalFetchError::PathNotAllowlisted(_))
+        ));
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn p4_h1_same_origin_disallowed_path_redirect_rejected_and_never_sends_secret() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/repos/foo"))
+            .and(header("authorization", "Bearer gh-server-secret"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/user"))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("private-user-data"))
+            .mount(&server)
+            .await;
+
+        let policy = ExternalProviderPolicy::new(vec!["127.0.0.1".to_string()])
+            .with_allow_loopback_for_tests(port)
+            .with_allowed_path_prefixes(vec!["/repos/".to_string()])
+            .with_max_redirects(3)
+            .with_injected_header("Authorization", "Bearer gh-server-secret");
+
+        let err = reqwest_client::safe_get_with_policy(
+            &format!("{}/repos/foo", server.uri()),
+            &policy,
+            &[],
+            None,
+        )
+        .await
+        .expect_err("same-origin redirect from /repos/foo to /user must be rejected");
+        assert_eq!(
+            err,
+            ExternalFetchError::PathNotAllowlisted("/user".to_string())
+        );
+
+        // Verify `/user` was NEVER contacted and never received the server secret.
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].url.path(), "/repos/foo");
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn p4_h1_a_b_a_redirect_bounce_never_reattaches_injected_secret() {
+        use reqwest::header::{HeaderMap, HeaderValue, LOCATION};
+        use reqwest::Method;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 1. Live dual-origin A -> B -> A loopback wiremock test.
+        let origin_a = MockServer::start().await;
+        let origin_b = MockServer::start().await;
+        let port_a = origin_a.address().port();
+        let port_b = origin_b.address().port();
+        assert_ne!(port_a, port_b);
+
+        Mock::given(method("GET"))
+            .and(path("/repos/start"))
+            .and(header("authorization", "Bearer origin-a-secret"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/repos/bounce", origin_b.uri())),
+            )
+            .mount(&origin_a)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/bounce"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/repos/finish", origin_a.uri())),
+            )
+            .mount(&origin_b)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/finish"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("done"))
+            .mount(&origin_a)
+            .await;
+
+        let policy = ExternalProviderPolicy::new(vec!["127.0.0.1".to_string()])
+            .with_allow_loopback_for_tests(port_a)
+            .with_allow_loopback_for_tests(port_b)
+            .with_allowed_path_prefixes(vec!["/repos/".to_string()])
+            .with_max_redirects(3)
+            .with_injected_header("Authorization", "Bearer origin-a-secret");
+
+        let resp = reqwest_client::safe_get_with_policy(
+            &format!("{}/repos/start", origin_a.uri()),
+            &policy,
+            &[],
+            None,
+        )
+        .await
+        .expect("allowlisted A->B->A redirect chain finishes");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"done");
+
+        let a_reqs = origin_a.received_requests().await.unwrap();
+        assert_eq!(a_reqs.len(), 2);
+        assert_eq!(a_reqs[0].url.path(), "/repos/start");
+        assert_eq!(
+            a_reqs[0]
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer origin-a-secret")
+        );
+        assert_eq!(a_reqs[1].url.path(), "/repos/finish");
+        assert!(
+            !a_reqs[1].headers.contains_key("authorization"),
+            "A->B->A redirect bounce MUST NOT re-attach injected Authorization on hop 2"
+        );
+
+        let b_reqs = origin_b.received_requests().await.unwrap();
+        assert_eq!(b_reqs.len(), 1);
+        assert!(
+            !b_reqs[0].headers.contains_key("authorization"),
+            "hop 1 on origin B MUST NOT receive origin A secret"
+        );
+
+        // 2. Unit-level verification of monotonic still_same_origin latch in hop loop.
+        let public_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let loop_policy =
+            ExternalProviderPolicy::new(vec!["*.example.com".to_string()]).with_max_redirects(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut flags = Vec::new();
+        let loop_resp = external::reqwest_ext::execute_external_hop_loop_with_deadline(
+            Method::GET,
+            "https://a.example.com/1",
+            &loop_policy,
+            None,
+            deadline,
+            |url| {
+                let p = loop_policy.clone();
+                async move {
+                    let v = validate_external_url(&url, &p)?;
+                    Ok(pin_resolved_addrs(v, [public_addr])?)
+                }
+            },
+            |_, target, _, still_same_origin| {
+                flags.push((target.url.to_string(), still_same_origin));
+                async move {
+                    let mut headers = HeaderMap::new();
+                    match target.url.as_str() {
+                        "https://a.example.com/1" => {
+                            headers.insert(
+                                LOCATION,
+                                HeaderValue::from_static("https://b.example.com/2"),
+                            );
+                            Ok(reqwest_client::SafeResponse {
+                                status: 302,
+                                headers,
+                                body: Vec::new(),
+                            })
+                        }
+                        "https://b.example.com/2" => {
+                            headers.insert(
+                                LOCATION,
+                                HeaderValue::from_static("https://a.example.com/3"),
+                            );
+                            Ok(reqwest_client::SafeResponse {
+                                status: 302,
+                                headers,
+                                body: Vec::new(),
+                            })
+                        }
+                        "https://a.example.com/3" => Ok(reqwest_client::SafeResponse {
+                            status: 200,
+                            headers,
+                            body: b"ok".to_vec(),
+                        }),
+                        other => panic!("unexpected hop: {other}"),
+                    }
+                }
+            },
+        )
+        .await
+        .expect("A->B->A hop loop succeeds");
+        assert_eq!(loop_resp.status, 200);
+        assert_eq!(
+            flags,
+            vec![
+                ("https://a.example.com/1".to_string(), true),
+                ("https://b.example.com/2".to_string(), false),
+                ("https://a.example.com/3".to_string(), false),
+            ]
+        );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn p4_m3_identity_encoding_enforced_and_compressed_responses_rejected() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/plain"))
+            .and(header("accept-encoding", "identity"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Encoding", "identity")
+                    .set_body_string("uncompressed"),
+            )
+            .mount(&server)
+            .await;
+
+        for encoding in ["gzip", "br", "deflate", "zstd"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/enc-{encoding}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("Content-Encoding", encoding)
+                        .set_body_bytes(b"compressed-payload".to_vec()),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let policy = ExternalProviderPolicy::new(vec!["127.0.0.1".to_string()])
+            .with_allow_loopback_for_tests(port)
+            .with_max_response_bytes(4096);
+
+        // Caller trying to send `Accept-Encoding: gzip, br` is stripped and overridden with `identity`.
+        let ok = reqwest_client::safe_get_with_policy(
+            &format!("{}/plain", server.uri()),
+            &policy,
+            &[("Accept-Encoding".to_string(), "gzip, br".to_string())],
+            None,
+        )
+        .await
+        .expect("identity response must succeed");
+        assert_eq!(ok.body, b"uncompressed");
+
+        // Any compressed response (`gzip`, `br`, `deflate`, `zstd`) is rejected before body streaming.
+        for encoding in ["gzip", "br", "deflate", "zstd"] {
+            let err = reqwest_client::safe_get_with_policy(
+                &format!("{}/enc-{encoding}", server.uri()),
+                &policy,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("compressed response must be rejected");
+            assert!(
+                matches!(
+                    err,
+                    ExternalFetchError::SafeFetch(SafeFetchError::HttpClient(ref msg))
+                        if msg.contains("Content-Encoding")
+                ),
+                "expected Content-Encoding rejection for {encoding}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p4_m4_expanded_forbidden_caller_headers_blocked() {
+        for hdr in [
+            "accept-encoding",
+            "Accept-Encoding",
+            "x-http-method-override",
+            "X-HTTP-Method-Override",
+            "x-method-override",
+            "x-original-url",
+            "x-rewrite-url",
+            "x-subscription-token",
+            "X-Subscription-Token",
+            "x-cg-demo-api-key",
+            "x-cg-pro-api-key",
+            "metadata",
+            "Metadata",
+            "x-aws-ec2-metadata-token",
+            "X-AWS-Access-Key",
+            "x-caller-identity",
+            "X-Caller-Sa",
+        ] {
+            assert!(
+                is_forbidden_caller_header(hdr),
+                "is_forbidden_caller_header must block {hdr:?}"
+            );
+        }
+        for allowed in [
+            "accept",
+            "accept-language",
+            "content-type",
+            "if-none-match",
+            "if-modified-since",
+            "x-github-api-version",
+        ] {
+            assert!(
+                !is_forbidden_caller_header(allowed),
+                "safe header {allowed:?} must not be classified forbidden"
+            );
+        }
+    }
+
+    #[test]
+    fn p4_l1_internal_denylists_wildcard_idna_and_empty_allowed_ports() {
+        // Newly added static internal domains: metadata.goog, *.svc, *.localdomain, local.
+        let custom_empty_policy = FetchPolicy::strict_domain_only(64 * 1024)
+            .with_forbidden_hosts(&[])
+            .with_forbidden_host_suffixes(&[]);
+        for host in [
+            "metadata.goog",
+            "compute.metadata.goog",
+            "svc",
+            "kube-dns.kube-system.svc",
+            "localdomain",
+            "localhost.localdomain",
+            "local",
+            "printer.local",
+        ] {
+            assert!(
+                is_internal_domain_host(host),
+                "is_internal_domain_host must block {host:?}"
+            );
+            let url = format!("https://{host}/secret");
+            assert!(
+                matches!(
+                    validate_public_url(&url, &custom_empty_policy),
+                    Err(SafeFetchError::ForbiddenHost(_))
+                ),
+                "validate_public_url must always block {url:?} even with empty custom overrides"
+            );
+        }
+
+        // Wildcard + IDNA / Unicode dot combinations must be blocked by is_internal_domain_host.
+        for wildcard_idna in [
+            "*.\u{ff53}\u{ff57}\u{ff41}\u{ff52}\u{ff4d}.\u{ff54}\u{ff49}\u{ff50}\u{ff53}",
+            "*\u{3002}swarm\u{3002}tips",
+            "*.api\u{3002}shillbot\u{3002}org\u{3002}",
+            "*\u{ff0e}metadata\u{ff0e}goog",
+            "*..svc",
+        ] {
+            assert!(
+                is_internal_domain_host(wildcard_idna),
+                "wildcard-IDNA host {wildcard_idna:?} must be blocked"
+            );
+        }
+
+        // Empty FetchPolicy::allowed_ports defaults fail-closed to &[443].
+        let mut empty_ports_policy = FetchPolicy::strict_domain_only(64 * 1024);
+        empty_ports_policy.allowed_ports = &[];
+        assert!(validate_public_url("https://example.com/ok", &empty_ports_policy).is_ok());
+        assert_eq!(
+            validate_public_url("https://example.com:8443/ok", &empty_ports_policy).unwrap_err(),
+            SafeFetchError::DisallowedPort(8443)
+        );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn p4_l1_fail_closed_dns_resolver_and_post_redirect_clears_content_type() {
+        use reqwest::dns::{Name, Resolve};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 1. Fail-closed PinnedHostResolver resolves ONLY the pinned host (case-insensitive) and refuses others.
+        let pinned_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let resolver = reqwest_client::PinnedHostResolver::new("api.example.com", &[pinned_addr]);
+        let ok_addrs: Vec<SocketAddr> = resolver
+            .resolve("API.EXAMPLE.COM".parse::<Name>().unwrap())
+            .await
+            .expect("pinned host resolves")
+            .collect();
+        assert_eq!(ok_addrs, vec![pinned_addr]);
+
+        let refused = resolver
+            .resolve("other.example.com".parse::<Name>().unwrap())
+            .await;
+        assert!(
+            refused.is_err(),
+            "PinnedHostResolver must fail closed for any unpinned hostname"
+        );
+
+        let deny_all = reqwest_client::DenyAllDnsResolver;
+        assert!(deny_all
+            .resolve("example.com".parse::<Name>().unwrap())
+            .await
+            .is_err());
+
+        // 2. 301..=303 POST->GET redirect clears stale Content-Type; 307 preserves it.
+        let server = MockServer::start().await;
+        let port = server.address().port();
+
+        Mock::given(method("POST"))
+            .and(path("/r303"))
+            .respond_with(ResponseTemplate::new(303).insert_header("Location", "/after-303"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/after-303"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("get-ok"))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/r307"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", "/after-307"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/after-307"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("post-ok"))
+            .mount(&server)
+            .await;
+
+        let policy = ExternalProviderPolicy::new(vec!["127.0.0.1".to_string()])
+            .with_allow_loopback_for_tests(port)
+            .with_max_redirects(2);
+
+        let r303 = reqwest_client::safe_post_with_policy(
+            &format!("{}/r303", server.uri()),
+            &policy,
+            &[],
+            b"{\"a\":1}",
+            Some("application/json"),
+            None,
+        )
+        .await
+        .expect("303 redirect succeeds");
+        assert_eq!(r303.body, b"get-ok");
+
+        let r307 = reqwest_client::safe_post_with_policy(
+            &format!("{}/r307", server.uri()),
+            &policy,
+            &[],
+            b"{\"a\":1}",
+            Some("application/json"),
+            None,
+        )
+        .await
+        .expect("307 redirect succeeds");
+        assert_eq!(r307.body, b"post-ok");
+
+        let reqs = server.received_requests().await.unwrap();
+        let after_303 = reqs
+            .iter()
+            .find(|r| r.url.path() == "/after-303")
+            .expect("saw /after-303");
+        assert!(
+            !after_303.headers.contains_key("content-type"),
+            "303 POST->GET downgrade must clear Content-Type header"
+        );
+
+        let after_307 = reqs
+            .iter()
+            .find(|r| r.url.path() == "/after-307")
+            .expect("saw /after-307");
+        assert_eq!(
+            after_307
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json"),
+            "307 POST redirect must preserve Content-Type header"
+        );
     }
 }
 

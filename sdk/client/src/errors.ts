@@ -26,6 +26,8 @@ export interface SwarmClientErrorOptions {
   recovery?: string;
   /** Optional server-provided correlation request ID (`request_id` / `x-request-id`). */
   requestId?: string;
+  /** Optional raw x402 `PAYMENT-REQUIRED` challenge header returned on HTTP 402 responses. */
+  paymentRequired?: string;
 }
 
 /** Stable error boundary shared by every headless client entrypoint. */
@@ -39,6 +41,7 @@ export class SwarmClientError extends Error {
   readonly retryAfterSecs?: number;
   readonly recovery?: string;
   readonly requestId?: string;
+  readonly paymentRequired?: string;
 
   constructor(options: SwarmClientErrorOptions) {
     super(options.message);
@@ -52,6 +55,7 @@ export class SwarmClientError extends Error {
     this.retryAfterSecs = options.retryAfterSecs;
     this.recovery = options.recovery;
     this.requestId = options.requestId;
+    this.paymentRequired = options.paymentRequired;
   }
 }
 

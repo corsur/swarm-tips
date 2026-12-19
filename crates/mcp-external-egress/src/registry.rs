@@ -1,7 +1,7 @@
 use safe_http_fetch::{
-    is_internal_domain_host, validate_allowed_host_pattern, validate_external_url,
-    ExternalFetchError, ExternalProviderPolicy, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_URL_BYTES,
-    HARD_MAX_EXTERNAL_REQUEST_BYTES, HARD_MAX_EXTERNAL_RESPONSE_BYTES,
+    is_internal_domain_host, path_matches_allowed_prefix, validate_allowed_host_pattern,
+    validate_external_url, ExternalFetchError, ExternalProviderPolicy, DEFAULT_MAX_REDIRECTS,
+    DEFAULT_MAX_URL_BYTES, HARD_MAX_EXTERNAL_REQUEST_BYTES, HARD_MAX_EXTERNAL_RESPONSE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -57,6 +57,10 @@ pub struct ExternalToolSpec {
     /// NEVER populated from caller headers or user JWTs.
     #[serde(default)]
     pub auth_env_var: Option<String>,
+    /// When `true`, requests fail closed (`503 provider_not_configured`, `upstream_dispatched: false`)
+    /// before any outbound network I/O if `auth_env_var` is unset or empty in `SecretStore`.
+    #[serde(default)]
+    pub auth_required: bool,
     /// Header injection strategy when `auth_env_var` is present (defaults to `AuthInjection::Bearer`).
     #[serde(default)]
     pub auth_injection: Option<AuthInjection>,
@@ -122,7 +126,9 @@ fn is_valid_env_var_name(name: &str) -> bool {
 
 fn contains_forbidden_percent_escape(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    for forbidden in ["%2e", "%2f", "%5c", "%40", "%00", "%0a", "%0d"] {
+    for forbidden in [
+        "%2e", "%2f", "%5c", "%40", "%00", "%0a", "%0d", "%3b", "%3f", "%23", "%25",
+    ] {
         if lower.contains(forbidden) {
             return true;
         }
@@ -132,8 +138,8 @@ fn contains_forbidden_percent_escape(path: &str) -> bool {
 
 /// Strictly validate a caller-supplied relative path:
 /// - Must start with `/`
-/// - No `//`, `@`, `\`, `:`, `?`, `#`, whitespace, or control characters
-/// - No `.` or `..` traversal segments and no percent-encoded traversal/separators
+/// - No `//`, `@`, `\`, `;`, `:`, `?`, `#`, whitespace, or control characters
+/// - No `.` or `..` traversal segments and no percent-encoded traversal/separators/double-encoding
 pub fn validate_relative_path(path: &str) -> Result<(), PathBuildError> {
     if path.is_empty() {
         return Err(PathBuildError::InvalidPath(
@@ -170,6 +176,11 @@ pub fn validate_relative_path(path: &str) -> Result<(), PathBuildError> {
             "path must not contain '\\'".to_string(),
         ));
     }
+    if path.contains(';') {
+        return Err(PathBuildError::InvalidPath(
+            "path must not contain ';'".to_string(),
+        ));
+    }
     if path.contains("://") || path.starts_with("/http:") || path.starts_with("/https:") {
         return Err(PathBuildError::InvalidPath(
             "path must not embed a URL scheme".to_string(),
@@ -194,6 +205,15 @@ pub fn validate_relative_path(path: &str) -> Result<(), PathBuildError> {
         }
     }
     Ok(())
+}
+
+fn sanitize_secret_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Server-side secret lookup table for provider API keys.
@@ -232,15 +252,15 @@ impl SecretStore {
         }
     }
 
+    /// Resolve a server-side secret, trimming leading/trailing whitespace, `\r`, and `\n`.
     pub fn get(&self, env_var: &str) -> Option<String> {
         if let Some(val) = self.overrides.get(env_var) {
-            if !val.trim().is_empty() {
-                return Some(val.clone());
-            }
-            return None;
+            return sanitize_secret_value(val);
         }
         if self.allow_process_env {
-            return std::env::var(env_var).ok().filter(|v| !v.trim().is_empty());
+            return std::env::var(env_var)
+                .ok()
+                .and_then(|v| sanitize_secret_value(&v));
         }
         None
     }
@@ -273,12 +293,53 @@ impl RegisteredProvider {
         self.spec.allowed_methods.iter().any(|m| m == &upper)
     }
 
+    /// Return the lowercased HTTP header name reserved for server-side auth injection on this provider,
+    /// if configured (either explicit `auth_injection` or default `authorization` when `auth_env_var` is set).
+    pub fn auth_injection_header_name(&self) -> Option<String> {
+        match &self.spec.auth_injection {
+            Some(AuthInjection::Header { name }) => Some(name.trim().to_ascii_lowercase()),
+            Some(AuthInjection::Bearer) => Some("authorization".to_string()),
+            None if self.spec.auth_env_var.is_some() => Some("authorization".to_string()),
+            None => None,
+        }
+    }
+
+    /// Return active server-side secret values for this provider so outbound error/body
+    /// reflections can be redacted before returning to callers.
+    pub fn active_secret_values(&self, secrets: &SecretStore) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ref env_var) = self.spec.auth_env_var {
+            if let Some(secret_val) = secrets.get(env_var) {
+                out.push(secret_val);
+            }
+        }
+        out
+    }
+
+    /// Effective URL path prefixes combining any non-root `base_url` path with `spec.allowed_path_prefixes`.
+    fn effective_allowed_url_path_prefixes(&self) -> Vec<String> {
+        let base_path = self.parsed_base_url.path().trim_end_matches('/');
+        self.spec
+            .allowed_path_prefixes
+            .iter()
+            .map(|p| {
+                if base_path.is_empty() {
+                    p.clone()
+                } else {
+                    format!("{base_path}{p}")
+                }
+            })
+            .collect()
+    }
+
     /// Build the `ExternalProviderPolicy` for an outbound request to this provider,
-    /// injecting ONLY server-side secrets resolved from `spec.auth_env_var`.
+    /// wiring allowed path prefixes onto every hop and injecting ONLY server-side secrets
+    /// resolved from `spec.auth_env_var`.
     pub fn build_policy(&self, secrets: &SecretStore) -> ExternalProviderPolicy {
         let timeout = self.effective_timeout();
         let connect_timeout = Duration::from_secs(5).min(timeout);
         let mut policy = ExternalProviderPolicy::new(self.spec.allowed_hosts.clone())
+            .with_allowed_path_prefixes(self.effective_allowed_url_path_prefixes())
             .with_max_request_bytes(self.effective_max_req_bytes())
             .with_max_response_bytes(self.effective_max_resp_bytes())
             .with_timeout(timeout)
@@ -316,8 +377,9 @@ impl RegisteredProvider {
     ///
     /// Guarantees that the resulting URL:
     /// 1. Preserves the exact `(scheme, host, port)` of `spec.base_url` with zero userinfo
-    /// 2. Matches `spec.allowed_path_prefixes` when configured
-    /// 3. Re-passes `safe_http_fetch::validate_external_url` (internal-domain denylist + allowlist)
+    /// 2. Matches `spec.allowed_path_prefixes` at segment boundaries when configured
+    /// 3. Preserves exact canonical path with zero injected query/fragment prior to appending structured `query`
+    /// 4. Re-passes `safe_http_fetch::validate_external_url` (internal-domain denylist + host & path allowlists)
     pub fn build_target_url(
         &self,
         path: &str,
@@ -330,7 +392,7 @@ impl RegisteredProvider {
                 .spec
                 .allowed_path_prefixes
                 .iter()
-                .any(|prefix| path.starts_with(prefix))
+                .any(|prefix| path_matches_allowed_prefix(path, prefix))
         {
             return Err(PathBuildError::DisallowedPathPrefix(path.to_string()));
         }
@@ -357,6 +419,23 @@ impl RegisteredProvider {
             ));
         }
 
+        // Post-parse path/query/fragment fidelity check BEFORE appending structured query params.
+        let base_path = self.parsed_base_url.path().trim_end_matches('/');
+        let expected_path = if base_path.is_empty() {
+            path.to_string()
+        } else {
+            format!("{base_path}{path}")
+        };
+        if constructed.path() != expected_path
+            || constructed.query().is_some()
+            || constructed.fragment().is_some()
+        {
+            return Err(PathBuildError::InvalidPath(
+                "constructed URL path, query, or fragment diverged from validated relative path"
+                    .to_string(),
+            ));
+        }
+
         if !query.is_empty() {
             let mut pairs = constructed.query_pairs_mut();
             for (k, v) in query {
@@ -369,7 +448,7 @@ impl RegisteredProvider {
             }
         }
 
-        // Re-verify constructed URL against internal-domain denylist + provider allowlist.
+        // Re-verify constructed URL against internal-domain denylist + provider host/path allowlists.
         let _ = validate_external_url(constructed.as_str(), policy)?;
         Ok(constructed)
     }
@@ -510,6 +589,12 @@ impl ProviderRegistry {
             spec.max_redirects = spec.max_redirects.min(MAX_EGRESS_REDIRECTS);
 
             // Validate auth_env_var and custom header name if configured.
+            if spec.auth_required && spec.auth_env_var.is_none() {
+                return Err(RegistryError::InvalidAuthConfig {
+                    provider_id: spec.provider_id,
+                    reason: "auth_required=true requires auth_env_var to be set".to_string(),
+                });
+            }
             if let Some(ref var_name) = spec.auth_env_var {
                 if !is_valid_env_var_name(var_name) {
                     return Err(RegistryError::InvalidAuthConfig {
@@ -619,10 +704,11 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             unit_cost_micro_usdc: 5_000,
             timeout_ms: 10_000,
             auth_env_var: Some("BRAVE_SEARCH_API_KEY".to_string()),
+            auth_required: true,
             auth_injection: Some(AuthInjection::Header {
                 name: "X-Subscription-Token".to_string(),
             }),
-            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_redirects: 0,
         },
         ExternalToolSpec {
             provider_id: "tavily_search".to_string(),
@@ -635,8 +721,9 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             unit_cost_micro_usdc: 10_000,
             timeout_ms: 15_000,
             auth_env_var: Some("TAVILY_API_KEY".to_string()),
+            auth_required: true,
             auth_injection: Some(AuthInjection::Bearer),
-            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_redirects: 0,
         },
         ExternalToolSpec {
             provider_id: "coingecko_simple".to_string(),
@@ -649,10 +736,11 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             unit_cost_micro_usdc: 1_000,
             timeout_ms: 10_000,
             auth_env_var: Some("COINGECKO_DEMO_API_KEY".to_string()),
+            auth_required: false,
             auth_injection: Some(AuthInjection::Header {
                 name: "x-cg-demo-api-key".to_string(),
             }),
-            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_redirects: 0,
         },
         ExternalToolSpec {
             provider_id: "github_public_api".to_string(),
@@ -670,6 +758,7 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             unit_cost_micro_usdc: 1_000,
             timeout_ms: 10_000,
             auth_env_var: Some("GITHUB_PUBLIC_API_TOKEN".to_string()),
+            auth_required: false,
             auth_injection: Some(AuthInjection::Bearer),
             max_redirects: DEFAULT_MAX_REDIRECTS,
         },
@@ -684,6 +773,7 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             unit_cost_micro_usdc: 500,
             timeout_ms: 15_000,
             auth_env_var: None,
+            auth_required: false,
             auth_injection: None,
             max_redirects: DEFAULT_MAX_REDIRECTS,
         },

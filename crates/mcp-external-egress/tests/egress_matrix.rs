@@ -62,6 +62,7 @@ fn minimal_spec(id: &str, allowed_hosts: Vec<String>, base_url: &str) -> Externa
         unit_cost_micro_usdc: 1_000,
         timeout_ms: 5_000,
         auth_env_var: None,
+        auth_required: false,
         auth_injection: None,
         max_redirects: 2,
     }
@@ -77,8 +78,11 @@ fn internal_domain_denylist_and_non_global_ip_cartesian_matrix() {
         "internal",
         "googleapis.com",
         "google.internal",
+        "metadata.goog",
         "localhost",
+        "localdomain",
         "local",
+        "svc",
         "metadata",
         "instance-data",
         "nip.io",
@@ -324,7 +328,7 @@ async fn proxy_preflight_auth_methods_paths_headers_and_cost_cartesian_matrix() 
     let (auth_url, auth_handle) = spawn_egress_app(EgressState::new(
         registry.clone(),
         SecretStore::from_map(BTreeMap::new()),
-        EgressAuthConfig::Required(secret.to_string()),
+        EgressAuthConfig::BearerOrHeaderToken(secret.to_string()),
     ))
     .await;
 
@@ -428,6 +432,7 @@ async fn proxy_preflight_auth_methods_paths_headers_and_cost_cartesian_matrix() 
 
     // Complete forbidden caller header matrix (exact + every prefix + mixed-case).
     let forbidden_headers = [
+        "Accept-Encoding",
         "Authorization",
         "authorization",
         "AUTHORIZATION",
@@ -437,6 +442,7 @@ async fn proxy_preflight_auth_methods_paths_headers_and_cost_cartesian_matrix() 
         "Host",
         "Forwarded",
         "X-Real-Ip",
+        "Metadata",
         "Metadata-Flavor",
         "Content-Length",
         "Transfer-Encoding",
@@ -445,6 +451,13 @@ async fn proxy_preflight_auth_methods_paths_headers_and_cost_cartesian_matrix() 
         "Te",
         "Trailer",
         "Upgrade",
+        "X-HTTP-Method-Override",
+        "X-Method-Override",
+        "X-Original-Url",
+        "X-Rewrite-Url",
+        "X-Subscription-Token",
+        "X-Cg-Demo-Api-Key",
+        "X-Cg-Pro-Api-Key",
         "X-Forwarded-For",
         "X-Forwarded-Host",
         "X-Forwarded-Proto",
@@ -457,6 +470,8 @@ async fn proxy_preflight_auth_methods_paths_headers_and_cost_cartesian_matrix() 
         "X-Egress-Token",
         "X-Goog-Api-Key",
         "X-Cloud-Trace-Context",
+        "X-Aws-Security-Token",
+        "X-Caller-Sa",
     ];
     for hdr in forbidden_headers {
         assert!(
@@ -545,6 +560,12 @@ async fn proxy_preflight_auth_methods_paths_headers_and_cost_cartesian_matrix() 
         "/api/%40swarm.tips",
         "/api/%00null",
         "/api/%0d%0aInjected",
+        "/api/foo;matrix=1",
+        "/api/foo%3bmatrix=1",
+        "/api/foo%3Bmatrix=1",
+        "/api/foo%3fbar=1",
+        "/api/foo%23frag",
+        "/api/foo%252e%252e",
         "/api/foo\\bar",
         "/api/query?k=v",
         "/api/query#frag",

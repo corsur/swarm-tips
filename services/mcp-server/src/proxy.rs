@@ -1741,29 +1741,70 @@ impl OrchestratorProxy {
             .json(req)
             .send()
             .await
-            .map_err(|e| PrepaidApiError {
-                status: 502,
-                code: "prepaid_ledger_unreachable".to_string(),
-                message: format!("prepaid credit {action} request failed: {e}"),
-                retryable: true,
+            .map_err(|e| {
+                tracing::warn!(
+                    service = "mcp-server",
+                    action,
+                    error = %e,
+                    "prepaid credit internal request failed"
+                );
+                PrepaidApiError {
+                    status: 502,
+                    code: "prepaid_ledger_unreachable".to_string(),
+                    message: format!("Prepaid credit {action} service is temporarily unreachable."),
+                    retryable: true,
+                }
             })?;
 
         let status = response.status();
         let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
             .await
-            .map_err(|e| PrepaidApiError {
-                status: 502,
-                code: "prepaid_ledger_read_error".to_string(),
-                message: format!("failed to read prepaid credit {action} response: {e}"),
-                retryable: true,
+            .map_err(|e| {
+                tracing::warn!(
+                    service = "mcp-server",
+                    action,
+                    status = status.as_u16(),
+                    error = %e,
+                    "failed to read prepaid credit internal response"
+                );
+                PrepaidApiError {
+                    status: 502,
+                    code: "prepaid_ledger_read_error".to_string(),
+                    message: format!(
+                        "Prepaid credit {action} service returned an unreadable response."
+                    ),
+                    retryable: true,
+                }
             })?;
 
         if !status.is_success() {
             let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
-            let code = parsed
+            let raw_code = parsed
                 .as_ref()
                 .and_then(|v| v.get("error").and_then(|e| e.as_str()))
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.trim().is_empty());
+            let raw_message = parsed
+                .as_ref()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()))
+                .filter(|s| !s.trim().is_empty());
+            tracing::warn!(
+                service = "mcp-server",
+                action,
+                status = status.as_u16(),
+                code = raw_code.unwrap_or(""),
+                raw_message = raw_message.unwrap_or(""),
+                "prepaid credit internal call returned non-success status"
+            );
+            // Never relay internal 401 auth errors as HTTP 401 to external callers.
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(PrepaidApiError {
+                    status: 503,
+                    code: "prepaid_ledger_auth_failed".to_string(),
+                    message: "Prepaid credit service authentication failed.".to_string(),
+                    retryable: true,
+                });
+            }
+            let code = raw_code
                 .unwrap_or(match status.as_u16() {
                     402 => "insufficient_prepaid_credits",
                     403 => "bucket_mismatch",
@@ -1772,18 +1813,22 @@ impl OrchestratorProxy {
                     _ => "prepaid_ledger_error",
                 })
                 .to_string();
-            let message = parsed
-                .as_ref()
-                .and_then(|v| v.get("message").and_then(|m| m.as_str()))
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if body.trim().is_empty() {
-                        format!("prepaid credit {action} failed with HTTP {status}")
-                    } else {
-                        body.trim().to_string()
-                    }
-                });
+            let message = match code.as_str() {
+                "insufficient_prepaid_credits" => {
+                    "Insufficient Bucket 2 prepaid x402 USDC credit balance.".to_string()
+                }
+                "bucket_mismatch" => {
+                    "External egress requires Bucket 2 prepaid x402 USDC credits.".to_string()
+                }
+                "reservation_not_found" => "Prepaid credit reservation was not found.".to_string(),
+                "reservation_conflict" => {
+                    "Prepaid credit reservation is already finalized or conflicted.".to_string()
+                }
+                _ if status.is_server_error() => {
+                    format!("Prepaid credit {action} service is temporarily unavailable.")
+                }
+                _ => format!("Prepaid credit {action} request was rejected."),
+            };
             let retryable = parsed
                 .as_ref()
                 .and_then(|v| v.get("retryable").and_then(|r| r.as_bool()))
@@ -1796,11 +1841,19 @@ impl OrchestratorProxy {
             });
         }
 
-        serde_json::from_str::<Resp>(&body).map_err(|e| PrepaidApiError {
-            status: 502,
-            code: "prepaid_ledger_invalid_response".to_string(),
-            message: format!("invalid prepaid credit {action} response JSON: {e}"),
-            retryable: false,
+        serde_json::from_str::<Resp>(&body).map_err(|e| {
+            tracing::warn!(
+                service = "mcp-server",
+                action,
+                error = %e,
+                "invalid prepaid credit internal response JSON"
+            );
+            PrepaidApiError {
+                status: 502,
+                code: "prepaid_ledger_invalid_response".to_string(),
+                message: format!("Prepaid credit {action} service returned an invalid response."),
+                retryable: false,
+            }
         })
     }
 }

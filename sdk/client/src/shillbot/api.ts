@@ -1075,8 +1075,8 @@ export class ShillbotApiClient {
   /**
    * Verify and settle an x402 Base/Solana USDC deposit to finality and credit Bucket 2
    * (`POST /v1/credits/prepaid/deposit`). Passes `paymentSignature` via the `PAYMENT-SIGNATURE`
-   * header when provided; calling without payment proof returns HTTP 402 with a `PAYMENT-REQUIRED`
-   * x402 challenge header.
+   * header when provided; calling without payment proof throws a `SwarmClientError` (`status: 402`)
+   * with the raw `PAYMENT-REQUIRED` x402 challenge header preserved on `err.paymentRequired`.
    */
   prepaidDeposit(
     request: PrepaidDepositRequest = {},

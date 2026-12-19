@@ -99,6 +99,10 @@ export class HttpClient {
     let retryAfterSecs: number | undefined;
     let recovery: string | undefined;
     let requestId: string | undefined = response.headers?.get?.("x-request-id")?.trim() || undefined;
+    const paymentRequired: string | undefined =
+      response.headers?.get?.("payment-required")?.trim() ||
+      response.headers?.get?.("PAYMENT-REQUIRED")?.trim() ||
+      undefined;
     const retryHeader = response.headers?.get?.("retry-after")?.trim();
     if (retryHeader) {
       if (/^\d+$/.test(retryHeader)) {
@@ -163,6 +167,7 @@ export class HttpClient {
       ...(retryAfterSecs !== undefined ? { retryAfterSecs } : {}),
       ...(recovery ? { recovery } : {}),
       ...(requestId ? { requestId } : {}),
+      ...(paymentRequired ? { paymentRequired } : {}),
     });
   }
 
