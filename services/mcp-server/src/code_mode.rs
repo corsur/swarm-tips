@@ -1829,7 +1829,8 @@ mod tests {
         assert!(dedup_res.results.iter().all(|r| r.ok));
 
         // Saturate solana_rpc_reads (8 permits) -> Solana agent_profile returns busy partial result
-        crate::solana_reads::clear_agent_state_cache_for_test();
+        let _rpc_sem_guard = crate::solana_reads::test_rpc_semaphore_lock().lock().await;
+        crate::solana_reads::clear_agent_state_cache_for_url_for_test("http://127.0.0.1:9");
         let mut held = Vec::new();
         for _ in 0..crate::solana_reads::MAX_CONCURRENT_SOLANA_RPC_READS {
             held.push(crate::solana_reads::try_acquire_solana_rpc_read().expect("permit"));
@@ -1857,6 +1858,7 @@ mod tests {
         .await
         .expect("partial busy result must return HTTP 200 envelope");
         drop(held);
+        drop(_rpc_sem_guard);
         assert!(busy_res.results[0].ok);
         assert!(!busy_res.results[1].ok);
         assert_eq!(busy_res.results[1].error.as_deref(), Some("busy"));

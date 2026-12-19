@@ -6,6 +6,8 @@
 mod a2a;
 mod capabilities;
 pub mod code_mode;
+#[cfg(test)]
+mod code_mode_matrix_tests;
 mod comms;
 mod comms_http;
 mod comms_playground;

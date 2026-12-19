@@ -157,14 +157,20 @@ fn agent_state_cache() -> &'static Mutex<AgentStateLru> {
 }
 
 #[cfg(test)]
-pub(crate) fn clear_agent_state_cache_for_test() {
+pub(crate) fn clear_agent_state_cache_for_url_for_test(rpc_url: &str) {
     if let Some(cache) = AGENT_STATE_CACHE.get() {
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries
-            .clear();
+            .retain(|(url, _), _| url != rpc_url);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_rpc_semaphore_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Shillbot program ID (mainnet + devnet — same address).
@@ -939,7 +945,6 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        clear_agent_state_cache_for_test();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(
@@ -965,7 +970,8 @@ mod tests {
 
     #[tokio::test]
     async fn solana_rpc_reads_semaphore_caps_at_8_and_fails_fast_when_nonblocking() {
-        clear_agent_state_cache_for_test();
+        let _rpc_sem_guard = test_rpc_semaphore_lock().lock().await;
+        clear_agent_state_cache_for_url_for_test("http://127.0.0.1:9");
         assert_eq!(MAX_CONCURRENT_SOLANA_RPC_READS, 8);
         let mut permits = Vec::new();
         while let Some(permit) = try_acquire_solana_rpc_read() {

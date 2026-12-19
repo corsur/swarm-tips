@@ -295,13 +295,6 @@ pub async fn read_cached_extensions(
     Ok(extensions)
 }
 
-#[cfg(test)]
-pub(crate) fn clear_extension_cache_for_test() {
-    if let Some(cache) = EXTENSION_CACHE.get() {
-        cache.write().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-}
-
 /// Read the live extension graph from `rpc_url` and return
 /// `(web_position, received_extension_count)` for `agent`. Shared by the
 /// `agent_trust_score` MCP tool and the `/internal/agent-reputation` HTTP
@@ -628,7 +621,6 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        clear_extension_cache_for_test();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
