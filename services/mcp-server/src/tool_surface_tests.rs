@@ -1749,6 +1749,7 @@ fn code_mode_tools_have_rest_parity_in_live_openapi() {
     for (tool_name, path, op_id) in [
         ("search_tools", "/v1/code/search", "code_search_tools"),
         ("batch_read", "/v1/code/batch-read", "code_batch_read"),
+        ("execute_code", "/v1/code/execute", "code_execute"),
     ] {
         let post = paths
             .get(path)

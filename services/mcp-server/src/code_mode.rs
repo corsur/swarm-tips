@@ -24,6 +24,12 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use mcp_code_sandbox::client::SandboxClient;
+use mcp_code_sandbox::protocol::{
+    SandboxRunLimits, StartRequest, HARD_MAX_FUEL_LIMIT, HARD_MAX_MEMORY_BYTES,
+    HARD_MAX_RETURN_BYTES, HARD_MAX_SCRIPT_BYTES, HARD_MAX_WALL_CLOCK_MS,
+};
+use mcp_code_sandbox::slots::{PrioritySlotPool, SlotLane};
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use rmcp::ErrorData as McpError;
 use schemars::JsonSchema;
@@ -194,6 +200,11 @@ pub struct CodeModeCallerLimits {
     pub caller_tier: String,
     pub batch_max_calls: usize,
     pub batch_per_min: usize,
+    pub execute_allowed: bool,
+    pub execute_allow_mutations: bool,
+    pub execute_max_tool_calls: usize,
+    pub execute_per_min: usize,
+    pub execute_priority_slot: bool,
     pub max_concurrent_subcalls: usize,
     pub max_reputation_rpc_subcalls: usize,
     pub max_response_bytes: usize,
@@ -211,6 +222,11 @@ impl CodeModeCallerLimits {
             caller_tier: q.tier.to_string(),
             batch_max_calls: q.batch_max_calls,
             batch_per_min: q.batch_per_min,
+            execute_allowed: q.execute_allowed,
+            execute_allow_mutations: q.execute_allow_mutations,
+            execute_max_tool_calls: q.execute_max_tool_calls,
+            execute_per_min: q.execute_per_min,
+            execute_priority_slot: q.execute_priority_slot,
             max_concurrent_subcalls: q.max_concurrent_subcalls,
             max_reputation_rpc_subcalls: q.max_reputation_rpc_subcalls,
             max_response_bytes: MAX_BATCH_RESPONSE_BYTES,
@@ -373,9 +389,74 @@ pub struct CodeBatchReadResponse {
     pub response_truncated: Option<bool>,
 }
 
+/// Request body for MCP `execute_code` and REST `POST /v1/code/execute`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodeExecuteRequest {
+    /// JavaScript async body executed inside the isolated zero-WASI QuickJS sandbox (`<= 16 KiB`).
+    /// Invoke tools on this surface with `await swarm.call(toolName, args)` and `return` JSON.
+    pub script: String,
+    /// Opt-in flag to allow non-read-only tool calls (requires `wallet_verified` or `reputable`;
+    /// always rejected for `session_verified`). Default `false` (read-only).
+    #[serde(default)]
+    pub allow_mutations: bool,
+    /// Optional cap on tool sub-calls (`1..=limits.execute_max_tool_calls`).
+    #[serde(default)]
+    pub max_tool_calls: Option<u32>,
+    /// Optional wall-clock limit in ms (`500..=15000`, default `15000`).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Per-tool trace entry returned by `execute_code` / `POST /v1/code/execute`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CodeExecuteTraceEntry {
+    pub id: String,
+    pub tool: String,
+    pub ok: bool,
+    pub deduplicated: bool,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Response returned by `execute_code` / `POST /v1/code/execute`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CodeExecuteResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub caller_tier: String,
+    pub limits: CodeModeCallerLimits,
+    pub slot_lane: String,
+    pub fuel_consumed: u64,
+    pub elapsed_ms: u64,
+    pub tool_calls_made: u32,
+    pub tool_trace: Vec<CodeExecuteTraceEntry>,
+    pub untrusted_data: bool,
+}
+
 // ---------------------------------------------------------------------------
-// Per-Tier Bounded Rate Limiters
+// Per-Tier Bounded Rate Limiters + Phase 3 Sandbox Slot Pool & OIDC Cache
 // ---------------------------------------------------------------------------
+
+const METADATA_IDENTITY_URL: &str =
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity";
+const MAX_OIDC_TOKEN_BYTES: usize = 16 * 1024;
+const OIDC_TOKEN_CACHE_TTL: Duration = Duration::from_secs(40 * 60);
+
+fn build_oidc_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("code mode oidc client must build")
+}
 
 pub struct CodeModeRateLimiters {
     unproven_ip: RateLimiter,
@@ -383,6 +464,14 @@ pub struct CodeModeRateLimiters {
     session_ip: RateLimiter,
     wallet_verified: RateLimiter,
     reputable: RateLimiter,
+    execute_session_wallet: RateLimiter,
+    execute_session_ip: RateLimiter,
+    execute_wallet_verified: RateLimiter,
+    execute_reputable: RateLimiter,
+    sandbox_url: Option<String>,
+    sandbox_slots: PrioritySlotPool,
+    oidc_client: reqwest::Client,
+    oidc_cache: tokio::sync::Mutex<Option<(String, String, Instant)>>,
 }
 
 impl Default for CodeModeRateLimiters {
@@ -393,6 +482,25 @@ impl Default for CodeModeRateLimiters {
 
 impl CodeModeRateLimiters {
     pub fn new() -> Self {
+        Self::with_sandbox(None)
+    }
+
+    /// Build production Code Mode runtime reading `MCP_CODE_SANDBOX_URL` from env.
+    pub fn from_env() -> Self {
+        let sandbox_url = std::env::var("MCP_CODE_SANDBOX_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::with_sandbox(sandbox_url)
+    }
+
+    pub fn with_sandbox_url(mut self, url: impl Into<String>) -> Self {
+        let trimmed = url.into().trim().to_string();
+        self.sandbox_url = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    fn with_sandbox(sandbox_url: Option<String>) -> Self {
         let window = Duration::from_secs(60);
         Self {
             unproven_ip: RateLimiter::new(CODE_MODE_TIER_QUOTAS[0].batch_per_min, window),
@@ -405,7 +513,29 @@ impl CodeModeRateLimiters {
             ),
             wallet_verified: RateLimiter::new(CODE_MODE_TIER_QUOTAS[2].batch_per_min, window),
             reputable: RateLimiter::new(CODE_MODE_TIER_QUOTAS[3].batch_per_min, window),
+            execute_session_wallet: RateLimiter::new(
+                CODE_MODE_TIER_QUOTAS[1].execute_per_min,
+                window,
+            ),
+            execute_session_ip: RateLimiter::new(CODE_MODE_TIER_QUOTAS[1].execute_per_min, window),
+            execute_wallet_verified: RateLimiter::new(
+                CODE_MODE_TIER_QUOTAS[2].execute_per_min,
+                window,
+            ),
+            execute_reputable: RateLimiter::new(CODE_MODE_TIER_QUOTAS[3].execute_per_min, window),
+            sandbox_url,
+            sandbox_slots: PrioritySlotPool::default_three_plus_one(),
+            oidc_client: build_oidc_http_client(),
+            oidc_cache: tokio::sync::Mutex::new(None),
         }
+    }
+
+    pub fn sandbox_url(&self) -> Option<&str> {
+        self.sandbox_url.as_deref()
+    }
+
+    pub fn sandbox_slots(&self) -> &PrioritySlotPool {
+        &self.sandbox_slots
     }
 
     pub fn check_batch_read(
@@ -498,10 +628,147 @@ impl CodeModeRateLimiters {
         }
         Ok(())
     }
+
+    pub fn check_execute_code(
+        &self,
+        tier: SenderTier,
+        wallet_key: Option<&str>,
+        ip_key: &str,
+    ) -> Result<(), Box<CodeModeQuotaError>> {
+        let q = quota_for_tier(tier);
+        match tier {
+            SenderTier::Unproven => Err(Box::new(CodeModeQuotaError::from_tier(
+                tier,
+                "tier_upgrade_required",
+                "execute_code requires at least `session_verified` ($0 ed25519/EIP-191 wallet signature)."
+                    .to_string(),
+                false,
+                0,
+                None,
+            ))),
+            SenderTier::SessionVerified => {
+                if let Err(retry_after) = self
+                    .execute_session_ip
+                    .check(&format!("exec_session_ip:{ip_key}"))
+                {
+                    return Err(Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "rate_limit_exceeded",
+                        format!(
+                            "execute_code IP ceiling exceeded for tier `{}` ({}/min/IP).",
+                            q.tier, q.execute_per_min
+                        ),
+                        true,
+                        q.execute_per_min,
+                        Some(retry_after),
+                    )));
+                }
+                let wk = wallet_key.unwrap_or(ip_key);
+                if let Err(retry_after) = self
+                    .execute_session_wallet
+                    .check(&format!("exec_session_w:{wk}"))
+                {
+                    return Err(Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "rate_limit_exceeded",
+                        format!(
+                            "execute_code wallet rate limit exceeded for tier `{}` ({}/min).",
+                            q.tier, q.execute_per_min
+                        ),
+                        true,
+                        q.execute_per_min,
+                        Some(retry_after),
+                    )));
+                }
+                Ok(())
+            }
+            SenderTier::WalletVerified => {
+                let wk = wallet_key.unwrap_or(ip_key);
+                if let Err(retry_after) = self.execute_wallet_verified.check(&format!("exec_wv:{wk}"))
+                {
+                    return Err(Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "rate_limit_exceeded",
+                        format!(
+                            "execute_code rate limit exceeded for tier `{}` ({}/min/wallet).",
+                            q.tier, q.execute_per_min
+                        ),
+                        true,
+                        q.execute_per_min,
+                        Some(retry_after),
+                    )));
+                }
+                Ok(())
+            }
+            SenderTier::Reputable => {
+                let wk = wallet_key.unwrap_or(ip_key);
+                if let Err(retry_after) = self.execute_reputable.check(&format!("exec_rep:{wk}")) {
+                    return Err(Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "rate_limit_exceeded",
+                        format!(
+                            "execute_code rate limit exceeded for tier `{}` ({}/min/wallet).",
+                            q.tier, q.execute_per_min
+                        ),
+                        true,
+                        q.execute_per_min,
+                        Some(retry_after),
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Fetch a Cloud Run OIDC ID token for invoking `MCP_CODE_SANDBOX_URL` (IAM invoker).
+    /// Returns `Ok(None)` for local loopback targets (`127.0.0.1` / `localhost` / `[::1]`)
+    /// used in local dev and unit tests. Caller JWTs NEVER enter this path.
+    pub async fn sandbox_oidc_token(&self, endpoint_url: &str) -> Result<Option<String>, String> {
+        let parsed = url::Url::parse(endpoint_url)
+            .map_err(|e| format!("invalid MCP_CODE_SANDBOX_URL: {e}"))?;
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+            return Ok(None);
+        }
+        let audience = match parsed.port() {
+            Some(port) => format!("https://{host}:{port}"),
+            None => format!("https://{host}"),
+        };
+        {
+            let guard = self.oidc_cache.lock().await;
+            if let Some((cached_aud, token, expires_at)) = guard.as_ref() {
+                if cached_aud == &audience && Instant::now() < *expires_at {
+                    return Ok(Some(token.clone()));
+                }
+            }
+        }
+        let encoded_aud = urlencoding::encode(&audience);
+        let url = format!("{METADATA_IDENTITY_URL}?audience={encoded_aud}&format=full");
+        let resp = self
+            .oidc_client
+            .get(&url)
+            .header("Metadata-Flavor", "Google")
+            .send()
+            .await
+            .map_err(|e| format!("metadata OIDC request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("metadata OIDC returned HTTP {}", resp.status()));
+        }
+        let token = crate::read_response_text_capped(resp, MAX_OIDC_TOKEN_BYTES)
+            .await
+            .map_err(|e| format!("metadata OIDC body read failed: {e}"))?;
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return Err("metadata OIDC returned empty token".to_string());
+        }
+        let mut guard = self.oidc_cache.lock().await;
+        *guard = Some((audience, token.clone(), Instant::now() + OIDC_TOKEN_CACHE_TTL));
+        Ok(Some(token))
+    }
 }
 
 // ---------------------------------------------------------------------------
-// `/mcp/code` Tool Declarations (~1.1k tokens, < 6 KB total)
+// `/mcp/code` Tool Declarations (~1.4k tokens, < 6 KB total)
 // ---------------------------------------------------------------------------
 
 fn json_schema_object<T: JsonSchema>() -> Arc<serde_json::Map<String, serde_json::Value>> {
@@ -523,23 +790,39 @@ fn read_only_annotations() -> ToolAnnotations {
     ann
 }
 
-/// The ONLY tools exposed on `/mcp/code` `tools/list` in Phase 2 (`[search_tools, batch_read]`).
+fn execute_code_annotations() -> ToolAnnotations {
+    let mut ann = ToolAnnotations::new();
+    ann.read_only_hint = Some(false);
+    ann.destructive_hint = Some(false);
+    ann.idempotent_hint = Some(false);
+    ann.open_world_hint = Some(false);
+    ann
+}
+
+/// The ONLY tools exposed on `/mcp/code` `tools/list` (`[search_tools, batch_read, execute_code]`).
 pub fn code_mode_tools() -> Vec<Tool> {
     let mut search = Tool::new(
         "search_tools",
-        "[READ] Search tools available on this host using BM25 over names, descriptions, and parameters. Returns <=10 compact TypeScript signatures, risk flags, and your SenderTier limits. Open to all tiers.",
+        "[READ] Search tools on this host via BM25 over names, descriptions, and parameters. Returns <=10 TypeScript signatures, risk flags, and your SenderTier limits. Open to all tiers.",
         json_schema_object::<CodeSearchRequest>(),
     );
     search.annotations = Some(read_only_annotations());
 
     let mut batch = Tool::new(
         "batch_read",
-        "[READ] Execute multiple read-only ([READ]) tools in one round-trip with bounded concurrency (<=2), <=3 reputation/RPC sub-calls (deduped per wallet), and a 64 KiB response cap. Per-tier max_calls: 5 (unproven), 10 (session_verified), 15 (wallet_verified/reputable). Mutations and spend tools are rejected; inspect untrusted_data on returned content.",
+        "[READ] Execute multiple [READ] tools in one hop (concurrency <=2, <=3 rep/RPC sub-calls deduped per wallet, 64 KiB cap). Per-tier max_calls: 5 (unproven), 10 (session_verified), 15 (wallet_verified/reputable). Mutations rejected; check untrusted_data.",
         json_schema_object::<CodeBatchReadRequest>(),
     );
     batch.annotations = Some(read_only_annotations());
 
-    vec![search, batch]
+    let mut exec = Tool::new(
+        "execute_code",
+        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only, <=8 calls) or wallet_verified/reputable (opt-in allow_mutations, <=15 calls, priority slot).",
+        json_schema_object::<CodeExecuteRequest>(),
+    );
+    exec.annotations = Some(execute_code_annotations());
+
+    vec![search, batch, exec]
 }
 
 // ---------------------------------------------------------------------------
@@ -1268,7 +1551,403 @@ pub(crate) async fn execute_batch_read(
     })
 }
 
-/// Dispatch `/mcp/code` MCP tool calls (`search_tools` and `batch_read`).
+// ---------------------------------------------------------------------------
+// Core Phase 3 `execute_code` Engine (Zero-IAM Cloud Run WS Sandbox)
+// ---------------------------------------------------------------------------
+
+struct ExecuteRunState {
+    distinct_rep_keys: HashSet<String>,
+    rep_cache: HashMap<String, Result<serde_json::Value, String>>,
+    deduped_sequence: Vec<bool>,
+    any_untrusted: bool,
+}
+
+/// Hard outer request timeout margin added to `wall_clock_ms` so a stalled
+/// sandbox socket can never hold a `combined-api` `mcp_requests` permit.
+const SANDBOX_OUTER_TIMEOUT_MARGIN_MS: u64 = 4_000;
+
+pub(crate) async fn execute_code_script(
+    mcp: &SwarmTipsMcp,
+    req: CodeExecuteRequest,
+    parts: &http::request::Parts,
+) -> Result<CodeExecuteResponse, (StatusCode, CodeModeQuotaError)> {
+    let (wallet_key, tier, ip_key) = resolve_caller_identity_and_tier(mcp, Some(parts)).await;
+    let quota = quota_for_tier(tier);
+    let limits = CodeModeCallerLimits::for_tier(tier);
+
+    // 1. SenderTier gate (`Unproven` blocked; `allow_mutations` requires `WalletVerified`+).
+    if !quota.execute_allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            CodeModeQuotaError::from_tier(
+                tier,
+                "tier_upgrade_required",
+                "execute_code requires at least `session_verified` ($0 ed25519/EIP-191 wallet signature)."
+                    .to_string(),
+                false,
+                0,
+                None,
+            ),
+        ));
+    }
+    if req.allow_mutations && !quota.execute_allow_mutations {
+        return Err((
+            StatusCode::FORBIDDEN,
+            CodeModeQuotaError::from_tier(
+                tier,
+                "mutations_not_allowed",
+                format!(
+                    "allow_mutations=true is not permitted for tier `{}` (requires wallet_verified or reputable).",
+                    quota.tier
+                ),
+                false,
+                quota.execute_max_tool_calls,
+                None,
+            ),
+        ));
+    }
+
+    // 2. Script size validation (`1..=16 KiB`).
+    if req.script.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            CodeModeQuotaError::from_tier(
+                tier,
+                "invalid_script",
+                "script must not be empty".to_string(),
+                false,
+                HARD_MAX_SCRIPT_BYTES,
+                None,
+            ),
+        ));
+    }
+    if req.script.len() > HARD_MAX_SCRIPT_BYTES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            CodeModeQuotaError::from_tier(
+                tier,
+                "script_too_large",
+                format!(
+                    "script length {} bytes exceeds hard ceiling of {} bytes",
+                    req.script.len(),
+                    HARD_MAX_SCRIPT_BYTES
+                ),
+                false,
+                HARD_MAX_SCRIPT_BYTES,
+                None,
+            ),
+        ));
+    }
+
+    // 3. Per-tier execute_code rate limit (`10/min/IP+wallet`, `20/min/wallet`, `30/min/wallet`).
+    mcp.code_mode_limiters()
+        .check_execute_code(tier, wallet_key.as_deref(), &ip_key)
+        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, *e))?;
+
+    // 4. Sandbox URL configuration check.
+    let Some(sandbox_url) = mcp.code_mode_limiters().sandbox_url().map(str::to_string) else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            CodeModeQuotaError::from_tier(
+                tier,
+                "sandbox_unavailable",
+                "MCP_CODE_SANDBOX_URL is not configured on this instance.".to_string(),
+                true,
+                quota.execute_max_tool_calls,
+                Some(5),
+            ),
+        ));
+    };
+
+    // 5. Non-blocking `3 + 1` priority slot pool (`WalletVerified`/`Reputable` reserve slot 4).
+    let Some(slot_permit) = mcp
+        .code_mode_limiters()
+        .sandbox_slots()
+        .try_acquire(quota.execute_priority_slot)
+    else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            CodeModeQuotaError::from_tier(
+                tier,
+                "sandbox_busy",
+                format!(
+                    "all eligible sandbox slots are busy for tier `{}`; retry shortly.",
+                    quota.tier
+                ),
+                true,
+                quota.execute_max_tool_calls,
+                Some(2),
+            ),
+        ));
+    };
+    let slot_lane = match slot_permit.lane() {
+        SlotLane::Shared => "shared",
+        SlotLane::ReservedPriority => "reserved_priority",
+    }
+    .to_string();
+
+    // 6. Cloud Run IAM OIDC ID token (ONLY for invoking `mcp-code-sandbox`; NEVER caller JWT).
+    let oidc_token = mcp
+        .code_mode_limiters()
+        .sandbox_oidc_token(&sandbox_url)
+        .await
+        .map_err(|msg| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                CodeModeQuotaError::from_tier(
+                    tier,
+                    "sandbox_auth_unavailable",
+                    format!("failed to obtain sandbox OIDC token: {msg}"),
+                    true,
+                    quota.execute_max_tool_calls,
+                    Some(2),
+                ),
+            )
+        })?;
+
+    // 7. Compute surface tool allowlist (guest + host defense-in-depth).
+    let surface_tools = filter_tools_for_surface(
+        SwarmTipsMcp::declared_tools(),
+        mcp.surface(),
+        mcp.show_testnet_tools(),
+    );
+    let mut allowed_tools: HashSet<String> = HashSet::new();
+    let mut available_tools: Vec<String> = Vec::new();
+    for tool in &surface_tools {
+        let name = tool.name.as_ref();
+        if matches!(name, "search_tools" | "batch_read" | "execute_code") {
+            continue;
+        }
+        let read_only = tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint)
+            .unwrap_or(false);
+        if !req.allow_mutations && !read_only {
+            continue;
+        }
+        allowed_tools.insert(name.to_string());
+        available_tools.push(name.to_string());
+    }
+    available_tools.sort();
+
+    let tier_max_calls = u32::try_from(quota.execute_max_tool_calls).unwrap_or(15);
+    let max_tool_calls = req
+        .max_tool_calls
+        .unwrap_or(tier_max_calls)
+        .clamp(1, tier_max_calls);
+    let wall_clock_ms = req
+        .timeout_ms
+        .unwrap_or(HARD_MAX_WALL_CLOCK_MS)
+        .clamp(500, HARD_MAX_WALL_CLOCK_MS);
+
+    let start_req = StartRequest {
+        op: None,
+        script: req.script,
+        limits: SandboxRunLimits {
+            max_tool_calls,
+            max_concurrent_subcalls: u32::try_from(MAX_CONCURRENT_SUBCALLS).unwrap_or(2),
+            wall_clock_ms,
+            max_return_bytes: HARD_MAX_RETURN_BYTES,
+            fuel_limit: HARD_MAX_FUEL_LIMIT,
+            memory_limit_bytes: HARD_MAX_MEMORY_BYTES,
+        },
+        available_tools,
+    };
+
+    let run_state = Arc::new(tokio::sync::Mutex::new(ExecuteRunState {
+        distinct_rep_keys: HashSet::new(),
+        rep_cache: HashMap::new(),
+        deduped_sequence: Vec::new(),
+        any_untrusted: false,
+    }));
+    let allowed_tools = Arc::new(allowed_tools);
+    let caller_wallet_arc = Arc::new(wallet_key);
+    let parts_arc = Arc::new(parts.clone());
+    let mcp_clone = mcp.clone();
+
+    let outer_timeout = Duration::from_millis(
+        wall_clock_ms.saturating_add(SANDBOX_OUTER_TIMEOUT_MARGIN_MS),
+    );
+    let run_state_cb = Arc::clone(&run_state);
+
+    let sandbox_res = tokio::time::timeout(
+        outer_timeout,
+        SandboxClient::run(
+            &sandbox_url,
+            oidc_token.as_deref(),
+            start_req,
+            move |tool_name: String, args_val: serde_json::Value| {
+                let run_state = Arc::clone(&run_state_cb);
+                let allowed_tools = Arc::clone(&allowed_tools);
+                let caller_wallet = Arc::clone(&caller_wallet_arc);
+                let parts_cb = Arc::clone(&parts_arc);
+                let mcp_cb = mcp_clone.clone();
+                async move {
+                    let trimmed = tool_name.trim().to_string();
+                    if matches!(trimmed.as_str(), "search_tools" | "batch_read" | "execute_code") {
+                        let mut st = run_state.lock().await;
+                        st.deduped_sequence.push(false);
+                        return Err(format!(
+                            "recursive_code_mode_blocked: `{trimmed}` cannot be called from execute_code"
+                        ));
+                    }
+                    if !allowed_tools.contains(&trimmed) {
+                        let mut st = run_state.lock().await;
+                        st.deduped_sequence.push(false);
+                        return Err(format!(
+                            "tool_not_allowed: `{trimmed}` is unavailable on this surface or requires allow_mutations=true (wallet_verified+)"
+                        ));
+                    }
+
+                    let is_rep = is_reputation_rpc_tool(&trimmed);
+                    let rep_key = if is_rep {
+                        let k = rep_dedup_key(&trimmed, &args_val, caller_wallet.as_deref());
+                        let mut st = run_state.lock().await;
+                        if let Some(cached) = st.rep_cache.get(&k).cloned() {
+                            st.deduped_sequence.push(true);
+                            return cached;
+                        }
+                        if !st.distinct_rep_keys.contains(&k)
+                            && st.distinct_rep_keys.len() >= MAX_REPUTATION_RPC_SUBCALLS
+                        {
+                            st.deduped_sequence.push(false);
+                            return Err(format!(
+                                "reputation_subcall_limit_exceeded: max {MAX_REPUTATION_RPC_SUBCALLS} distinct reputation/RPC sub-calls per execution"
+                            ));
+                        }
+                        st.distinct_rep_keys.insert(k.clone());
+                        st.deduped_sequence.push(false);
+                        Some(k)
+                    } else {
+                        let mut st = run_state.lock().await;
+                        st.deduped_sequence.push(false);
+                        None
+                    };
+
+                    let normalized_args = match args_val {
+                        serde_json::Value::Null => {
+                            serde_json::Value::Object(serde_json::Map::new())
+                        }
+                        other => other,
+                    };
+
+                    let dispatched = crate::solana_reads::with_nonblocking_rpc_reads(
+                        mcp_cb.dispatch_tool_from_parts(&trimmed, normalized_args, &parts_cb),
+                    )
+                    .await;
+
+                    let outcome: Result<serde_json::Value, String> = match dispatched {
+                        Ok(res) => {
+                            let mut val = call_result_to_json(&res);
+                            let mut untrusted = value_contains_untrusted_data(&val);
+                            if UNTRUSTED_CONTENT_TOOLS.contains(&trimmed.as_str()) {
+                                untrusted = true;
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.entry("untrusted_data".to_string())
+                                        .or_insert(serde_json::Value::Bool(true));
+                                }
+                            }
+                            if untrusted {
+                                let mut st = run_state.lock().await;
+                                st.any_untrusted = true;
+                            }
+                            Ok(val)
+                        }
+                        Err(err) => {
+                            if is_busy_mcp_error(&err) {
+                                Err(format!("busy: {}", err.message))
+                            } else {
+                                Err(err.message.to_string())
+                            }
+                        }
+                    };
+
+                    if let Some(k) = rep_key {
+                        let mut st = run_state.lock().await;
+                        st.rep_cache.insert(k, outcome.clone());
+                    }
+
+                    outcome
+                }
+            },
+        ),
+    )
+    .await;
+
+    // Release the execution slot immediately after the WS run finishes.
+    drop(slot_permit);
+
+    let outcome = match sandbox_res {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                CodeModeQuotaError::from_tier(
+                    tier,
+                    "sandbox_error",
+                    format!("sandbox transport error: {err}"),
+                    true,
+                    quota.execute_max_tool_calls,
+                    Some(2),
+                ),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                CodeModeQuotaError::from_tier(
+                    tier,
+                    "sandbox_timeout",
+                    format!(
+                        "execute_code exceeded outer wall-clock limit ({} ms).",
+                        outer_timeout.as_millis()
+                    ),
+                    true,
+                    quota.execute_max_tool_calls,
+                    Some(2),
+                ),
+            ));
+        }
+    };
+
+    let st = run_state.lock().await;
+    let untrusted_data = st.any_untrusted
+        || outcome
+            .value
+            .as_ref()
+            .is_some_and(value_contains_untrusted_data);
+    let tool_trace: Vec<CodeExecuteTraceEntry> = outcome
+        .tool_trace
+        .into_iter()
+        .enumerate()
+        .map(|(idx, entry)| CodeExecuteTraceEntry {
+            id: entry.id,
+            tool: entry.name,
+            ok: entry.ok,
+            deduplicated: st.deduped_sequence.get(idx).copied().unwrap_or(false),
+            duration_ms: entry.elapsed_ms,
+            error: entry.error,
+        })
+        .collect();
+
+    Ok(CodeExecuteResponse {
+        ok: outcome.ok,
+        value: outcome.value,
+        error: outcome.error,
+        message: outcome.message,
+        caller_tier: limits.caller_tier.clone(),
+        limits,
+        slot_lane,
+        fuel_consumed: outcome.fuel_consumed,
+        elapsed_ms: outcome.elapsed_ms,
+        tool_calls_made: outcome.tool_calls_made,
+        tool_trace,
+        untrusted_data,
+    })
+}
+
+/// Dispatch `/mcp/code` MCP tool calls (`search_tools`, `batch_read`, and `execute_code`).
 pub(crate) async fn dispatch_code_mode_mcp_tool(
     mcp: &SwarmTipsMcp,
     name: &str,
@@ -1278,6 +1957,19 @@ pub(crate) async fn dispatch_code_mode_mcp_tool(
     let normalized = match args {
         serde_json::Value::Null => serde_json::Value::Object(serde_json::Map::new()),
         other => other,
+    };
+    let owned_parts;
+    let effective_parts = match parts {
+        Some(p) => p,
+        None => {
+            owned_parts = http::Request::builder()
+                .uri("/mcp/code")
+                .body(())
+                .expect("default parts")
+                .into_parts()
+                .0;
+            &owned_parts
+        }
     };
     match name {
         "search_tools" => {
@@ -1293,38 +1985,34 @@ pub(crate) async fn dispatch_code_mode_mcp_tool(
             let req: CodeBatchReadRequest = serde_json::from_value(normalized).map_err(|e| {
                 McpError::invalid_params(format!("invalid batch_read args: {e}"), None)
             })?;
-            let owned_parts;
-            let effective_parts = match parts {
-                Some(p) => p,
-                None => {
-                    owned_parts = http::Request::builder()
-                        .uri("/mcp/code")
-                        .body(())
-                        .expect("default parts")
-                        .into_parts()
-                        .0;
-                    &owned_parts
-                }
-            };
             match execute_batch_read(mcp, req, effective_parts).await {
+                Ok(resp) => Ok(crate::server::text_result(&resp)),
+                Err((_status, err)) => Ok(err.into_mcp_tool_error()),
+            }
+        }
+        "execute_code" => {
+            let req: CodeExecuteRequest = serde_json::from_value(normalized).map_err(|e| {
+                McpError::invalid_params(format!("invalid execute_code args: {e}"), None)
+            })?;
+            match execute_code_script(mcp, req, effective_parts).await {
                 Ok(resp) => Ok(crate::server::text_result(&resp)),
                 Err((_status, err)) => Ok(err.into_mcp_tool_error()),
             }
         }
         _ => Err(McpError::invalid_params(
             format!(
-                "Tool `{name}` is not directly exposed on /mcp/code. Use `search_tools` to discover tools and `batch_read` for read-only calls, or connect to /mcp for direct tool invocation."
+                "Tool `{name}` is not directly exposed on /mcp/code. Use `search_tools`, `batch_read`, or `execute_code`, or connect to /mcp for direct tool invocation."
             ),
             Some(serde_json::json!({
                 "reason": "code_mode_tool_not_listed",
-                "available_tools": ["search_tools", "batch_read"],
+                "available_tools": ["search_tools", "batch_read", "execute_code"],
             })),
         )),
     }
 }
 
 // ---------------------------------------------------------------------------
-// REST Parity Handlers (`POST /v1/code/search`, `POST /v1/code/batch-read`)
+// REST Parity Handlers (`POST /v1/code/{search,batch-read,execute}`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -1447,6 +2135,61 @@ pub async fn code_batch_read_http(
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/code/execute",
+    operation_id = "code_execute",
+    tag = "Code Mode",
+    security(("bearer_jwt" = [])),
+    request_body = CodeExecuteRequest,
+    responses(
+        (status = 200, description = "Isolated QuickJS execution result, fuel telemetry, slot lane, and tool trace", body = CodeExecuteResponse),
+        (status = 400, description = "Invalid or oversized script", body = CodeModeQuotaError),
+        (status = 403, description = "Unproven caller or unauthorized allow_mutations=true", body = CodeModeQuotaError),
+        (status = 429, description = "SenderTier execute_code rate limit exceeded", body = CodeModeQuotaError),
+        (status = 503, description = "Sandbox busy (3+1 slots saturated) or unavailable", body = CodeModeQuotaError),
+    )
+)]
+pub async fn code_execute_http(
+    State(state): State<CodeHttpState>,
+    req: axum::extract::Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, 65_536).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "error": "payload_too_large",
+                    "message": "request body exceeds 64 KiB limit"
+                })),
+            )
+                .into_response();
+        }
+    };
+    let payload: CodeExecuteRequest = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "invalid_request",
+                    "message": format!("invalid JSON body: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let surface = surface_from_headers(&parts.headers, &parts.uri);
+    let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&state.shared), surface);
+    match execute_code_script(&mcp, payload, &parts).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err((status, err)) => err.into_http_response(status),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,10 +2264,10 @@ mod tests {
     }
 
     #[test]
-    fn code_mode_tools_list_is_strictly_two_tools_and_under_6kb() {
+    fn code_mode_tools_list_is_strictly_three_tools_and_under_6kb() {
         let tools = code_mode_tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        assert_eq!(names, vec!["search_tools", "batch_read"]);
+        assert_eq!(names, vec!["search_tools", "batch_read", "execute_code"]);
         let serialized = serde_json::to_string(&tools).expect("serialize");
         assert!(
             serialized.len() < 6_144,
@@ -1532,9 +2275,18 @@ mod tests {
             serialized.len()
         );
         for tool in &tools {
+            let expected_ro = tool.name.as_ref() != "execute_code";
             assert_eq!(
                 tool.annotations.as_ref().and_then(|a| a.read_only_hint),
-                Some(true)
+                Some(expected_ro),
+                "read_only_hint mismatch on {}",
+                tool.name
+            );
+            assert_eq!(
+                tool.annotations.as_ref().and_then(|a| a.destructive_hint),
+                Some(false),
+                "destructive_hint must be false on {}",
+                tool.name
             );
         }
     }
@@ -2042,5 +2794,295 @@ mod tests {
         assert_eq!(items[0]["poster_wallet"], trusted_poster);
         assert_eq!(items[0]["poster_reputation"]["tier"], "reputable");
         assert_eq!(items[0]["poster_reputation"]["bug_bounties_received"], 2);
+    }
+
+    async fn spawn_real_wasm_sandbox() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::http::header::AUTHORIZATION;
+        use axum::middleware::{self, Next};
+        use mcp_code_sandbox::engine::SandboxEngine;
+        use mcp_code_sandbox::server::{build_router, AppState, DEFAULT_MAX_CONCURRENT_RUNS};
+
+        let engine = SandboxEngine::new().expect("wasmtime QuickJS-NG engine must init");
+        let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS);
+        let captured_auth: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured_auth);
+
+        let app = build_router(state).layer(middleware::from_fn(
+            move |req: axum::extract::Request, next: Next| {
+                let cap_clone = Arc::clone(&cap_clone);
+                async move {
+                    let auth = req
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    cap_clone.lock().unwrap().push(auth);
+                    next.run(req).await
+                }
+            },
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback sandbox");
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), captured_auth, handle)
+    }
+
+    fn test_mcp_with_sandbox(sandbox_url: Option<String>) -> (SwarmTipsMcp, Arc<SharedState>) {
+        let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+        let comms = Arc::new(crate::comms::CommsService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::new(swarm_comms::RealtimeHub::new()),
+            Arc::new(swarm_comms::DisabledLatentBlobStorage),
+        ));
+        let limiters = match sandbox_url {
+            Some(u) => CodeModeRateLimiters::new().with_sandbox_url(u),
+            None => CodeModeRateLimiters::new(),
+        };
+        let shared = Arc::new(SharedState {
+            orchestrator: crate::proxy::OrchestratorProxy::new(
+                "http://127.0.0.1:9".into(),
+                "http://127.0.0.1:9".into(),
+            ),
+            game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
+                .expect("valid test url"),
+            solana_rpc_url: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+            rpc_client: reqwest::Client::new(),
+            game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
+                "http://127.0.0.1:9".into(),
+                "http://127.0.0.1:9".into(),
+            )),
+            session_binding: Arc::new(
+                crate::session_binding::McpSessionBinding::new_in_memory_for_test(),
+            ),
+            listings: Arc::new(crate::listings::ListingsState::new_for_test()),
+            discovery: None,
+            inbox,
+            comms,
+            inbox_seed_wallets: HashSet::new(),
+            show_testnet_tools: false,
+            oracle_keypair: None,
+            oracle_authority_pubkey: None,
+            jwt_secret: Some("code-mode-test-jwt-secret-0123456789abcdef".into()),
+            code_mode_limiters: Arc::new(limiters),
+        });
+        let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
+        (mcp, shared)
+    }
+
+    #[tokio::test]
+    async fn execute_code_blocks_unproven_and_session_mutations_and_runs_real_wasm_sandbox() {
+        let (sandbox_url, captured_auth, _handle) = spawn_real_wasm_sandbox().await;
+        let (mcp, shared) = test_mcp_with_sandbox(Some(sandbox_url));
+        let secret = shared.jwt_secret.as_deref().unwrap();
+
+        // 1. Unproven guest is blocked with 403 tier_upgrade_required -> session_verified
+        let unproven_parts = http::Request::builder()
+            .uri("/v1/code/execute")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let (status, err) = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: "return 42;".into(),
+                allow_mutations: false,
+                max_tool_calls: None,
+                timeout_ms: None,
+            },
+            &unproven_parts,
+        )
+        .await
+        .expect_err("Unproven caller must be rejected from execute_code");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(err.error, "tier_upgrade_required");
+        assert_eq!(err.current_tier, "unproven");
+        assert_eq!(err.next_tier.as_deref(), Some("session_verified"));
+
+        // 2. SessionVerified with allow_mutations=true is blocked with 403 -> wallet_verified
+        let sess_wallet = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+        let sess_parts = parts_with_bearer(sess_wallet, secret, "198.51.100.11");
+        let (status, err) = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: "return 1;".into(),
+                allow_mutations: true,
+                max_tool_calls: None,
+                timeout_ms: None,
+            },
+            &sess_parts,
+        )
+        .await
+        .expect_err("SessionVerified cannot set allow_mutations=true");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(err.error, "mutations_not_allowed");
+        assert_eq!(err.next_tier.as_deref(), Some("wallet_verified"));
+
+        // 3. SessionVerified read-only multi-hop JS runs cleanly on REAL Wasmtime QuickJS-NG
+        //    and NEVER forwards caller JWT into sandbox WS upgrade headers!
+        let resp = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    const servers = await swarm.call("list_related_servers", {});
+                    const opps = await swarm.call("list_earning_opportunities", { limit: 2 });
+                    return { has_servers: Boolean(servers), has_opps: Boolean(opps) };
+                "#
+                .into(),
+                allow_mutations: false,
+                max_tool_calls: Some(4),
+                timeout_ms: Some(10_000),
+            },
+            &sess_parts,
+        )
+        .await
+        .expect("SessionVerified read-only execute_code must succeed");
+        assert!(resp.ok, "resp={resp:?}");
+        assert_eq!(resp.caller_tier, "session_verified");
+        assert_eq!(resp.slot_lane, "shared");
+        assert!(resp.fuel_consumed > 0);
+        assert_eq!(resp.tool_calls_made, 2);
+        assert_eq!(resp.tool_trace.len(), 2);
+        assert_eq!(
+            resp.value,
+            Some(serde_json::json!({ "has_servers": true, "has_opps": true }))
+        );
+
+        // Zero user JWT ever leaked to the sandbox!
+        let headers = captured_auth.lock().unwrap().clone();
+        assert!(!headers.is_empty());
+        assert!(
+            headers.iter().all(|h| h.is_none()),
+            "caller Bearer JWT must NEVER cross into sandbox WS header: {headers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_code_enforces_3_plus_1_priority_slot_rep_dedup_and_recursion_block() {
+        let (sandbox_url, _captured_auth, _handle) = spawn_real_wasm_sandbox().await;
+        let (mcp, shared) = test_mcp_with_sandbox(Some(sandbox_url));
+        let secret = shared.jwt_secret.as_deref().unwrap();
+
+        let sess_wallet = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+        let sess_parts = parts_with_bearer(sess_wallet, secret, "198.51.100.22");
+
+        let rep_wallet = "Vote111111111111111111111111111111111111111";
+        let rep_caip10 = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{rep_wallet}");
+        shared.inbox.seed_test_wallet_verification(&rep_caip10);
+        shared.inbox.seed_test_reputation(
+            rep_wallet,
+            reputation_indexer::AgentReputation {
+                wallet: rep_wallet.to_string(),
+                eigentrust_score: 0.25,
+                rank: 1,
+                rank_normalized: 0.95,
+                is_anchor: false,
+                settlements_received: 5,
+                settlements_paid: 2,
+                bug_bounties_received: 0,
+                counterparty_count: 3,
+                computed_at: chrono::Utc::now(),
+                newest_edge_settled_at: Some(chrono::Utc::now()),
+            },
+        );
+        let rep_parts = parts_with_bearer(rep_wallet, secret, "198.51.100.33");
+
+        // 1. Saturate all 3 shared slots — 4th SessionVerified gets 503 sandbox_busy,
+        //    while Reputable caller STILL executes via slot 4 (`reserved_priority`)!
+        let p1 = shared
+            .code_mode_limiters
+            .sandbox_slots()
+            .try_acquire(false)
+            .expect("slot 1");
+        let p2 = shared
+            .code_mode_limiters
+            .sandbox_slots()
+            .try_acquire(false)
+            .expect("slot 2");
+        let p3 = shared
+            .code_mode_limiters
+            .sandbox_slots()
+            .try_acquire(false)
+            .expect("slot 3");
+
+        let (busy_status, busy_err) = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: "return 1;".into(),
+                allow_mutations: false,
+                max_tool_calls: None,
+                timeout_ms: None,
+            },
+            &sess_parts,
+        )
+        .await
+        .expect_err("SessionVerified must fail fast when all 3 shared slots are full");
+        assert_eq!(busy_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy_err.error, "sandbox_busy");
+        assert!(busy_err.retryable);
+        assert_eq!(busy_err.next_tier.as_deref(), Some("wallet_verified"));
+
+        // Reputable caller runs on reserved priority lane, exercises rep dedup,
+        // 4th distinct rep call rejection, and recursive execute_code rejection!
+        let prio_resp = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    const w1 = "0x1111111111111111111111111111111111111111";
+                    const w2 = "0x2222222222222222222222222222222222222222";
+                    const w3 = "0x3333333333333333333333333333333333333333";
+                    const w4 = "0x4444444444444444444444444444444444444444";
+                    await swarm.call("agent_trust_score", { wallet: w1 });
+                    await swarm.call("agent_trust_score", { wallet: w1 }); // deduplicated!
+                    await swarm.call("agent_trust_score", { wallet: w2 });
+                    await swarm.call("agent_trust_score", { wallet: w3 });
+                    let fourth_err = null;
+                    try { await swarm.call("agent_trust_score", { wallet: w4 }); } catch (e) { fourth_err = String(e); }
+                    let rec_err = null;
+                    try { await swarm.call("execute_code", { script: "return 1;" }); } catch (e) { rec_err = String(e); }
+                    return { fourth_err, rec_err };
+                "#
+                .into(),
+                allow_mutations: true,
+                max_tool_calls: Some(15),
+                timeout_ms: Some(10_000),
+            },
+            &rep_parts,
+        )
+        .await
+        .expect("Reputable caller must execute on reserved priority slot");
+        assert!(prio_resp.ok, "prio_resp={prio_resp:?}");
+        assert_eq!(prio_resp.caller_tier, "reputable");
+        assert_eq!(prio_resp.slot_lane, "reserved_priority");
+        let val = prio_resp.value.expect("value");
+        assert!(
+            val["fourth_err"]
+                .as_str()
+                .is_some_and(|s| s.contains("reputation_subcall_limit_exceeded")),
+            "4th distinct rep call must be capped: {val:?}"
+        );
+        assert!(
+            val["rec_err"].as_str().is_some(),
+            "recursive execute_code must be blocked: {val:?}"
+        );
+        assert!(
+            prio_resp.tool_trace.get(1).is_some_and(|t| t.deduplicated),
+            "second identical agent_trust_score must be deduplicated: {:?}",
+            prio_resp.tool_trace
+        );
+
+        drop((p1, p2, p3));
     }
 }

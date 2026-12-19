@@ -598,6 +598,44 @@ describe("CLI swarm code subcommands", () => {
         );
       }
 
+      if (url.endsWith("/v1/code/execute")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            value: { answer: 42 },
+            caller_tier: "wallet_verified",
+            limits: {
+              caller_tier: "wallet_verified",
+              batch_max_calls: 15,
+              batch_per_min: 40,
+              execute_allowed: true,
+              execute_allow_mutations: true,
+              execute_max_tool_calls: 15,
+              execute_per_min: 20,
+              execute_priority_slot: true,
+              max_concurrent_subcalls: 2,
+              max_reputation_rpc_subcalls: 3,
+              max_response_bytes: 65536,
+            },
+            slot_lane: "reserved_priority",
+            fuel_consumed: 12345,
+            elapsed_ms: 9,
+            tool_calls_made: 1,
+            tool_trace: [
+              {
+                id: "1",
+                tool: "list_related_servers",
+                ok: true,
+                deduplicated: false,
+                duration_ms: 2,
+              },
+            ],
+            untrusted_data: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
       return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
     }) as unknown as typeof fetch;
 
@@ -616,6 +654,12 @@ describe("CLI swarm code subcommands", () => {
     expect(batchRes.results[0]?.ok).toBe(true);
     await expect(client.batchRead([])).rejects.toBeInstanceOf(SwarmClientError);
 
+    const execRes = await client.execute({ script: "return { answer: 42 };", max_tool_calls: 4 });
+    expect(execRes.ok).toBe(true);
+    expect(execRes.slot_lane).toBe("reserved_priority");
+    expect(execRes.value).toEqual({ answer: 42 });
+    await expect(client.execute({ script: "   " })).rejects.toBeInstanceOf(SwarmClientError);
+
     // 2. SwarmAgent.codemode facade
     const agent = new SwarmAgent({
       mcpUrl: "https://mcp.swarm.tips",
@@ -624,8 +668,10 @@ describe("CLI swarm code subcommands", () => {
     });
     const agentBatch = await agent.codemode.batchRead([{ tool: "list_related_servers" }]);
     expect(agentBatch.tool_trace).toHaveLength(1);
+    const agentExec = await agent.codemode.execute({ script: "return 1;", allow_mutations: true });
+    expect(agentExec.ok).toBe(true);
 
-    // 3. CLI `swarm code search --remote` & `swarm code batch-read`
+    // 3. CLI `swarm code search --remote`, `swarm code batch-read`, & `swarm code exec`
     const remoteSearchIo = makeMemoryIo(mockFetch);
     const rsExit = await runSwarmCli(
       ["code", "search", "trust", "--remote", "--read-only", "--json"],
@@ -648,11 +694,22 @@ describe("CLI swarm code subcommands", () => {
     expect(brExit).toBe(0);
     expect(JSON.parse(batchIo.stdout).results[0].tool).toBe("list_related_servers");
 
+    const execIo = makeMemoryIo(mockFetch);
+    const execExit = await runSwarmCli(
+      ["code", "exec", "--script", "return { answer: 42 };", "--allow-mutations", "--json"],
+      execIo.io,
+    );
+    expect(execExit).toBe(0);
+    expect(JSON.parse(execIo.stdout).slot_lane).toBe("reserved_priority");
+
     expect(requests.some((r) => r.url.endsWith("/v1/code/search") && r.auth === "Bearer jwt-p2")).toBe(
       true,
     );
     expect(
       requests.some((r) => r.url.endsWith("/v1/code/batch-read") && r.auth === "Bearer jwt-agent"),
+    ).toBe(true);
+    expect(
+      requests.some((r) => r.url.endsWith("/v1/code/execute") && r.auth === "Bearer jwt-agent"),
     ).toBe(true);
   });
 });

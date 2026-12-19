@@ -366,7 +366,7 @@ pub async fn initialize_with_dependencies(
         oracle_keypair: oracle_keypair.clone(),
         oracle_authority_pubkey: oracle_authority_pubkey.clone(),
         jwt_secret: game_jwt_secret.clone(),
-        code_mode_limiters: Arc::new(code_mode::CodeModeRateLimiters::new()),
+        code_mode_limiters: Arc::new(code_mode::CodeModeRateLimiters::from_env()),
     });
 
     // Stateless transport: the rmcp session is otherwise pod-local (in-memory
@@ -1047,6 +1047,7 @@ fn build_router(
     let http_rate_limiters =
         rate_limit::HttpRateLimiters::with_jwt_secret(mcp_session_state.jwt_secret.clone());
     let code_search_state = code_http_state.clone();
+    let code_batch_state = code_http_state.clone();
     router
         .route(
             "/v1/code/search",
@@ -1054,7 +1055,11 @@ fn build_router(
         )
         .route(
             "/v1/code/batch-read",
-            axum::routing::post(code_mode::code_batch_read_http).with_state(code_http_state),
+            axum::routing::post(code_mode::code_batch_read_http).with_state(code_batch_state),
+        )
+        .route(
+            "/v1/code/execute",
+            axum::routing::post(code_mode::code_execute_http).with_state(code_http_state),
         )
         .route(
             "/mcp",

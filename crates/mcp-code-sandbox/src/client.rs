@@ -95,8 +95,8 @@ impl SandboxClient {
         on_tool_call: F,
     ) -> Result<SandboxRunOutcome>
     where
-        F: Fn(String, Value) -> Fut,
-        Fut: Future<Output = Result<Value, String>>,
+        F: Fn(String, Value) -> Fut + Sync,
+        Fut: Future<Output = Result<Value, String>> + Send,
     {
         let started = Instant::now();
 
@@ -182,8 +182,8 @@ impl SandboxClient {
         on_tool_call: &F,
     ) -> Result<SandboxRunOutcome>
     where
-        F: Fn(String, Value) -> Fut,
-        Fut: Future<Output = Result<Value, String>>,
+        F: Fn(String, Value) -> Fut + Sync,
+        Fut: Future<Output = Result<Value, String>> + Send,
     {
         let (ws_stream, _resp) = tokio_tungstenite::connect_async(req)
             .await
@@ -198,7 +198,7 @@ impl SandboxClient {
             .context("failed to send Start frame to sandbox")?;
 
         type PendingToolFut<'a> =
-            Pin<Box<dyn Future<Output = (String, String, u64, Result<Value, String>)> + 'a>>;
+            Pin<Box<dyn Future<Output = (String, String, u64, Result<Value, String>)> + Send + 'a>>;
         let mut inflight: FuturesUnordered<PendingToolFut<'_>> = FuturesUnordered::new();
         let mut tool_trace: Vec<ToolTraceEntry> = Vec::new();
         let mut host_calls_seen: u32 = 0;

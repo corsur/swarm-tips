@@ -3498,6 +3498,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http",
+ "mcp-code-sandbox",
  "rand 0.8.8",
  "reputation-indexer",
  "reqwest 0.12.28",

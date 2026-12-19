@@ -117,6 +117,8 @@ import {
   type BatchReadCall,
   type CodeBatchReadRequest,
   type CodeBatchReadResponse,
+  type CodeExecuteRequest,
+  type CodeExecuteResponse,
   type CodeModeSurface,
   type CodeModeToolMap,
   type CodeModeToolSearchResult,
@@ -791,6 +793,7 @@ export class SwarmAgent {
     batchRead: (
       callsOrRequest: readonly BatchReadCall[] | CodeBatchReadRequest,
     ) => Promise<CodeBatchReadResponse>;
+    execute: (req: CodeExecuteRequest) => Promise<CodeExecuteResponse>;
     createToolMap: (opts?: CreateCodeModeToolMapOptions) => CodeModeToolMap;
     triageByTrust: (opts?: TriageByTrustOptions) => Promise<TriageByTrustResult>;
     vetSpecialists: (opts?: VetSpecialistsOptions) => Promise<VetSpecialistsResult>;
@@ -1198,6 +1201,7 @@ export class SwarmAgent {
       search: (query, opts) => searchSwarmTools(query, opts),
       remoteSearch: (req) => self.codeModeClient.search(req),
       batchRead: (callsOrReq) => self.codeModeClient.batchRead(callsOrReq),
+      execute: (req) => self.codeModeClient.execute(req),
       createToolMap: (opts) =>
         createCodeModeToolMap(
           {

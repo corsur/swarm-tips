@@ -82,6 +82,7 @@ const BOOLEAN_FLAGS = new Set([
   "--read-only",
   "--open-competition",
   "--remote",
+  "--allow-mutations",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -333,6 +334,7 @@ Commands:
   code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--limit N] [--remote]  (offline or server-side BM25 MCP tool search)
   code dts [--surface swarm|shillbot|game|all]                                                  (emit ambient TypeScript Code Mode bindings)
   code batch-read --calls '<json>' | --file <path> | -                                          (server-side batched [READ] tool calls via POST /v1/code/batch-read)
+  code exec --script '<js>' | --file <path> | - [--allow-mutations] [--max-calls N]             (isolated zero-WASI QuickJS execution via POST /v1/code/execute)
   code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--limit N]  (zero-RPC trust-ranked opportunity triage)
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
@@ -359,7 +361,7 @@ Environment Variables:
   SWARM_AUTH_TOKEN           Pre-minted Bearer JWT
 `;
 
-const CODE_HELP_TEXT = `swarm code v${CLIENT_VERSION} — MCP Code Mode discovery, TypeScript bindings, batch reads & trust triage
+const CODE_HELP_TEXT = `swarm code v${CLIENT_VERSION} — MCP Code Mode discovery, TypeScript bindings, batch reads, sandbox exec & trust triage
 
 Usage:
   swarm code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--category <cat>] [--limit N] [--remote] [--json]
@@ -370,6 +372,9 @@ Usage:
 
   swarm code batch-read (--calls '<json>' | --file <path> | -) [--json]
       Execute multiple [READ] tools in one hop via POST /v1/code/batch-read (respecting SenderTier caps, max_concurrent=2, <=3 rep/RPC sub-calls).
+
+  swarm code exec (--script '<js>' | --file <path> | -) [--allow-mutations] [--max-calls N] [--timeout-ms N] [--json]
+      Run an isolated zero-WASI QuickJS script via POST /v1/code/execute (requires session_verified+; allow-mutations requires wallet_verified+).
 
   swarm code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--category <cat>] [--chain <c>] [--limit N] [--json]
       Zero-RPC opportunity & task triage joined against the live EigenTrust leaderboard.
@@ -2136,6 +2141,30 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
+      if (sub === "exec") {
+        const scriptInline = getStringFlag(flags, "--script");
+        const scriptFile = getStringFlag(flags, "--file");
+        let script: string;
+        if (scriptInline !== undefined) {
+          script = scriptInline;
+        } else if (scriptFile !== undefined) {
+          script = readFileSync(scriptFile, "utf8");
+        } else if (rest[0] === "-") {
+          script = await readStdinText(io);
+        } else {
+          throw new CliUsageError(
+            "Usage: swarm code exec (--script '<js>' | --file <path> | -) [--allow-mutations] [--max-calls N] [--timeout-ms N] [--json]",
+          );
+        }
+        const res = await agent.codemode.execute({
+          script,
+          allow_mutations: Boolean(flags.get("--allow-mutations")),
+          max_tool_calls: getIntFlag(flags, "--max-calls"),
+          timeout_ms: getIntFlag(flags, "--timeout-ms"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
       if (sub === "triage") {
         const rawMinTrust = getStringFlag(flags, "--min-trust");
         let minPosterTrust: number | undefined;
@@ -2160,7 +2189,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm code <search|dts|batch-read|triage> ...");
+      throw new CliUsageError("Usage: swarm code <search|dts|batch-read|exec|triage> ...");
     }
 
     if (cmd === "vow-verify") {

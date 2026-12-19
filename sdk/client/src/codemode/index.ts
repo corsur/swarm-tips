@@ -1464,6 +1464,11 @@ export interface RemoteCodeModeCallerLimits {
   readonly caller_tier: SenderTier;
   readonly batch_max_calls: number;
   readonly batch_per_min: number;
+  readonly execute_allowed?: boolean;
+  readonly execute_allow_mutations?: boolean;
+  readonly execute_max_tool_calls?: number;
+  readonly execute_per_min?: number;
+  readonly execute_priority_slot?: boolean;
   readonly max_concurrent_subcalls: number;
   readonly max_reputation_rpc_subcalls: number;
   readonly max_response_bytes: number;
@@ -1537,6 +1542,37 @@ export interface CodeBatchReadResponse {
   readonly response_truncated?: boolean;
 }
 
+export interface CodeExecuteRequest {
+  script: string;
+  allow_mutations?: boolean;
+  max_tool_calls?: number;
+  timeout_ms?: number;
+}
+
+export interface CodeExecuteTraceEntry {
+  readonly id: string;
+  readonly tool: string;
+  readonly ok: boolean;
+  readonly deduplicated: boolean;
+  readonly duration_ms: number;
+  readonly error?: string;
+}
+
+export interface CodeExecuteResponse {
+  readonly ok: boolean;
+  readonly value?: unknown;
+  readonly error?: string;
+  readonly message?: string;
+  readonly caller_tier: SenderTier;
+  readonly limits: RemoteCodeModeCallerLimits;
+  readonly slot_lane: "shared" | "reserved_priority" | string;
+  readonly fuel_consumed: number;
+  readonly elapsed_ms: number;
+  readonly tool_calls_made: number;
+  readonly tool_trace: readonly CodeExecuteTraceEntry[];
+  readonly untrusted_data: boolean;
+}
+
 export interface CodeModeClientOptions {
   baseUrl?: string;
   fetch?: FetchLike;
@@ -1546,7 +1582,7 @@ export interface CodeModeClientOptions {
 
 /**
  * Zero-Web3 pure-HTTP client for server-side MCP Code Mode REST endpoints
- * (`POST /v1/code/search`, `POST /v1/code/batch-read`).
+ * (`POST /v1/code/search`, `POST /v1/code/batch-read`, `POST /v1/code/execute`).
  */
 export class CodeModeClient {
   readonly http: HttpClient;
@@ -1591,5 +1627,30 @@ export class CodeModeClient {
       });
     }
     return this.http.post<CodeBatchReadResponse>("/v1/code/batch-read", body);
+  }
+
+  /**
+   * Execute an isolated zero-WASI QuickJS script on the remote sandbox via
+   * `POST /v1/code/execute` (`session_verified+` read-only, `wallet_verified`/`reputable`
+   * opt-in `allow_mutations` + priority slot). Zero user JWTs leave `mcp-server`.
+   */
+  async execute(request: CodeExecuteRequest): Promise<CodeExecuteResponse> {
+    if (!request || typeof request.script !== "string" || request.script.trim().length === 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.execute",
+        message: "script must be a non-empty JavaScript string (<= 16 KiB)",
+      });
+    }
+    return this.http.post<CodeExecuteResponse>("/v1/code/execute", {
+      script: request.script,
+      ...(request.allow_mutations !== undefined
+        ? { allow_mutations: request.allow_mutations }
+        : {}),
+      ...(request.max_tool_calls !== undefined
+        ? { max_tool_calls: request.max_tool_calls }
+        : {}),
+      ...(request.timeout_ms !== undefined ? { timeout_ms: request.timeout_ms } : {}),
+    });
   }
 }

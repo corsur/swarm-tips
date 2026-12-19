@@ -26,9 +26,9 @@ pub fn for_surface(surface: Surface) -> String {
 /// Includes the 2-line `SenderTier` quota/upgrade summary while keeping `/mcp` byte-identical.
 pub fn for_code_mode(surface: Surface) -> String {
     format!(
-        "Swarm Tips Code Mode ({}): call `search_tools` to discover tools and `batch_read` to execute multiple [READ] tools in one hop (max_concurrent=2, <=3 rep/RPC sub-calls, 64 KiB cap; read `swarm://codemode/types.d.ts` for typed bindings).\n\
-         SenderTier quotas: unproven (5 calls/batch, 10/min/IP) -> session_verified via $0 ed25519/EIP-191 sig (10 calls, 20/min) -> wallet_verified via on-chain proof (15 calls, 40/min) -> reputable via EigenTrust/ProdCode (15 calls, 60/min).\n\
-         Mutations/spend tools are rejected on `batch_read` (use /mcp or @swarm-tips/client with local signing); message and task bodies carry untrusted_data=true.",
+        "Swarm Tips Code Mode ({}): use `search_tools` to discover tools, `batch_read` for declarative [READ] fan-out, and `execute_code` to run isolated zero-WASI QuickJS (`await swarm.call(tool, args)`, <=16 KiB, 16 MiB RAM, 50M fuel, 15s; read `swarm://codemode/types.d.ts` for typed bindings).\n\
+         SenderTier quotas: unproven (`batch_read` 5 calls, 10/min/IP) -> session_verified via $0 ed25519/EIP-191 sig (`batch_read` 10, `execute_code` read-only 8 calls, 10/min/IP+wallet) -> wallet_verified via on-chain proof (`batch_read` 15, `execute_code` 15 calls + opt-in allow_mutations + priority slot, 20/min) -> reputable (30/min).\n\
+         Zero user JWTs enter the sandbox; private keys stay local; message and task bodies carry untrusted_data=true.",
         surface.host()
     )
 }

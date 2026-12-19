@@ -18,6 +18,7 @@ backoff = "0.4"
 api-transport = { workspace = true }
 swarm-comms = { workspace = true }
 safe-http-fetch = { workspace = true }
+mcp-code-sandbox = { path = "../../crates/mcp-code-sandbox", default-features = false }
 rmcp = { version = "1.8", features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
 schemars = "1.0"
 axum = { version = "0.8", features = ["ws"] }
@@ -62,5 +63,6 @@ urlencoding = "2"
 utoipa = { workspace = true }
 
 [dev-dependencies]
+mcp-code-sandbox = { path = "../../crates/mcp-code-sandbox", features = ["runtime"] }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 wiremock = "0.6"
