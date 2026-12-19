@@ -19,7 +19,7 @@ api-transport = { workspace = true }
 swarm-comms = { workspace = true }
 safe-http-fetch = { workspace = true }
 mcp-code-sandbox = { path = "../../crates/mcp-code-sandbox", default-features = false }
-rmcp = { version = "1.8", features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
+rmcp = { version = "2.1", features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
 schemars = "1.0"
 axum = { version = "0.8", features = ["ws"] }
 http = "1"
