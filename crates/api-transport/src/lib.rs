@@ -329,8 +329,9 @@ mod tests {
 
     #[tokio::test]
     async fn bodyless_post_put_patch_inject_content_length_zero_regression_893490e3() {
+        type CapturedHeaders = Arc<std::sync::Mutex<Vec<(reqwest::Method, Option<String>)>>>;
         struct InspectHeaders {
-            seen: Arc<std::sync::Mutex<Vec<(reqwest::Method, Option<String>)>>>,
+            seen: CapturedHeaders,
         }
         impl RequestTransport for InspectHeaders {
             fn execute(&self, request: reqwest::Request) -> TransportFuture {
