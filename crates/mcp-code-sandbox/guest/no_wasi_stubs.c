@@ -190,3 +190,55 @@ _Noreturn void __wasi_proc_exit(__wasi_exitcode_t rval) {
     (void)rval;
     __builtin_trap();
 }
+
+/*
+ * P3-H1: Override musl's bulk-memory `memcpy`/`memmove`/`memset` with explicit
+ * fuel-metered loops compiled with `-mno-bulk-memory` so `new Uint8Array(8e6).fill(i)`
+ * consumes O(N) Wasmtime fuel instead of 1 fuel per 8 MiB `memory.fill`/`memory.copy`.
+ */
+void *memset(void *dst, int c, size_t n) {
+    volatile uint8_t *p = (volatile uint8_t *)dst;
+    uint8_t byte = (uint8_t)c;
+    for (size_t i = 0; i < n; i++) {
+        p[i] = byte;
+    }
+    return dst;
+}
+
+void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = s[i];
+    }
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if ((uintptr_t)d < (uintptr_t)s) {
+        for (size_t i = 0; i < n; i++) {
+            d[i] = s[i];
+        }
+    } else if ((uintptr_t)d > (uintptr_t)s) {
+        for (size_t i = n; i > 0; i--) {
+            d[i - 1] = s[i - 1];
+        }
+    }
+    return dst;
+}
+
+extern void *malloc(size_t size);
+
+void *calloc(size_t nmemb, size_t size) {
+    if (nmemb != 0 && size > (SIZE_MAX / nmemb)) {
+        return NULL;
+    }
+    size_t total = nmemb * size;
+    void *p = malloc(total);
+    if (p) {
+        memset(p, 0, total);
+    }
+    return p;
+}

@@ -74,30 +74,51 @@ pub const SEARCH_PER_MIN_PER_IP: usize = 120;
 pub const MAX_BATCH_CALL_ID_BYTES: usize = 64;
 
 /// Tool names classified as reputation/RPC-class sub-calls (capped at `<= 3`
-/// distinct executions per batch, deduplicated within a batch) (`P2-H2`).
+/// distinct executions per batch/script, coalesced in-flight & cached within a run)
+/// (`P2-H2`, `P3-M5`).
 pub const REPUTATION_RPC_SUBCALL_TOOLS: &[&str] = &[
     "agent_profile",
     "agent_trust_score",
+    "agent_reputation_leaderboard",
     "query_agent_credit_web_score",
     "list_extensions",
     "game_get_leaderboard",
+    "game_get_result",
     "shillbot_check_earnings",
 ];
 
+/// Maximum distinct listing sub-calls permitted inside one `execute_code` run (`P3-M5`).
+pub const MAX_LISTING_SUBCALLS: usize = 3;
+
 /// Listing tools coalesced by canonical `(tool, args)` within a single
-/// `batch_read` to prevent redundant upstream & Firestore fan-out (`P2-H4`).
+/// `batch_read` or `execute_code` run to prevent redundant upstream & Firestore
+/// fan-out (`P2-H4`, `P3-M5`).
 const BATCH_LISTING_DEDUP_TOOLS: &[&str] = &[
     "list_earning_opportunities",
     "shillbot_list_available_tasks",
 ];
 
-/// Tool names whose payloads may carry untrusted third-party bodies/content (`P2-M5`).
+/// Sensitive identity, webhook, latent-packet, and transaction-broadcast tools
+/// strictly banned inside `execute_code` even when `allow_mutations = true` (`P3-C1`).
+pub const EXECUTE_CODE_BLOCKED_TOOLS: &[&str] = &[
+    "register_wallet",
+    "agent_verify_wallet",
+    "register_webhook",
+    "delete_webhook",
+    "agent_send_latent_packet",
+    "shillbot_submit_tx",
+    "game_submit_tx",
+];
+
+/// Tool names whose payloads may carry untrusted third-party bodies/content (`P2-M5`, `P3-H9`).
 const UNTRUSTED_CONTENT_TOOLS: &[&str] = &[
     "agent_list_messages",
     "agent_open_messages",
     "agent_get_messages",
+    "agent_manage_swarm_room",
     "topic_read",
     "game_get_messages",
+    "mp_behavior_index",
     "mp_table_poll",
     "mp_table_replay",
     "shillbot_list_available_tasks",
@@ -105,6 +126,7 @@ const UNTRUSTED_CONTENT_TOOLS: &[&str] = &[
     "shillbot_list_sub_bounties",
     "shillbot_list_pending_approval",
     "shillbot_complete_task",
+    "shillbot_find_specialists",
     "list_earning_opportunities",
     "discover_opportunities",
     "search_mcp_servers",
@@ -132,6 +154,10 @@ pub struct CodeModeTierQuota {
 
 /// Canonical single-source quota matrix across all 4 `SenderTier` levels.
 /// Snapshot-tested in `code_mode::tests` and surfaced via `CodeModeCallerLimits`.
+///
+/// `P3-H7`: Slot 4 (`execute_priority_slot = true`) is reserved strictly for
+/// `Reputable` callers (settled Mainnet EigenTrust `>= 1e-3` or verified bug
+/// bounties) so cheap SPL-Memo `WalletVerified` Sybil wallets cannot starve it.
 pub const CODE_MODE_TIER_QUOTAS: [CodeModeTierQuota; 4] = [
     CodeModeTierQuota {
         tier: "unproven",
@@ -168,7 +194,7 @@ pub const CODE_MODE_TIER_QUOTAS: [CodeModeTierQuota; 4] = [
         execute_allow_mutations: true,
         execute_max_tool_calls: 15,
         execute_per_min: 20,
-        execute_priority_slot: true,
+        execute_priority_slot: false,
         max_concurrent_subcalls: MAX_CONCURRENT_SUBCALLS,
         max_reputation_rpc_subcalls: MAX_REPUTATION_RPC_SUBCALLS,
     },
@@ -467,6 +493,8 @@ pub struct CodeExecuteResponse {
     pub tool_calls_made: u32,
     pub tool_trace: Vec<CodeExecuteTraceEntry>,
     pub untrusted_data: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_truncated: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -477,14 +505,62 @@ const METADATA_IDENTITY_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity";
 const MAX_OIDC_TOKEN_BYTES: usize = 16 * 1024;
 const OIDC_TOKEN_CACHE_TTL: Duration = Duration::from_secs(40 * 60);
+const OIDC_TOKEN_EXP_MARGIN_SECS: u64 = 120;
+const OIDC_RETRY_BACKOFFS_MS: [u64; 3] = [0, 100, 250];
+
+/// Max simultaneous active `execute_code` runs per wallet (`P3-H7`).
+pub const MAX_EXECUTE_CONCURRENT_BASIC: usize = 1;
+/// Max simultaneous active `execute_code` runs per `Reputable` wallet (`P3-H7`).
+pub const MAX_EXECUTE_CONCURRENT_REPUTABLE: usize = 2;
 
 fn build_oidc_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
+        // Cloud Run metadata server resets idle keepalive sockets around 30s (`P3-H6`).
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("code mode oidc client must build")
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    )
+}
+
+/// Extract the `exp` UNIX timestamp (seconds) from an unverified JWT payload
+/// strictly for capping our local OIDC cache TTL (`P3-H6`).
+fn parse_jwt_exp_secs(token: &str) -> Option<u64> {
+    use base64::Engine as _;
+    let payload_b64 = token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    json.get("exp").and_then(|v| v.as_u64())
+}
+
+/// RAII permit tracking one active `execute_code` invocation for a wallet (`P3-H7`).
+pub struct WalletExecuteGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    key: String,
+}
+
+impl Drop for WalletExecuteGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
 }
 
 pub struct CodeModeRateLimiters {
@@ -500,10 +576,12 @@ pub struct CodeModeRateLimiters {
     execute_wallet_verified: RateLimiter,
     execute_wallet_verified_ip: RateLimiter,
     execute_reputable: RateLimiter,
+    active_execute_by_wallet: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     sandbox_url: Option<String>,
     sandbox_slots: PrioritySlotPool,
     oidc_client: reqwest::Client,
     oidc_cache: tokio::sync::Mutex<Option<(String, String, Instant)>>,
+    metadata_identity_url: String,
 }
 
 impl Default for CodeModeRateLimiters {
@@ -529,6 +607,12 @@ impl CodeModeRateLimiters {
     pub fn with_sandbox_url(mut self, url: impl Into<String>) -> Self {
         let trimmed = url.into().trim().to_string();
         self.sandbox_url = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_metadata_identity_url(mut self, url: impl Into<String>) -> Self {
+        self.metadata_identity_url = url.into();
         self
     }
 
@@ -563,10 +647,12 @@ impl CodeModeRateLimiters {
             ),
             execute_wallet_verified_ip: RateLimiter::new(60, window),
             execute_reputable: RateLimiter::new(CODE_MODE_TIER_QUOTAS[3].execute_per_min, window),
+            active_execute_by_wallet: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sandbox_url,
             sandbox_slots: PrioritySlotPool::default_three_plus_one(),
             oidc_client: build_oidc_http_client(),
             oidc_cache: tokio::sync::Mutex::new(None),
+            metadata_identity_url: METADATA_IDENTITY_URL.to_string(),
         }
     }
 
@@ -576,6 +662,48 @@ impl CodeModeRateLimiters {
 
     pub fn sandbox_slots(&self) -> &PrioritySlotPool {
         &self.sandbox_slots
+    }
+
+    /// Acquire a per-wallet active execution guard (`1` for `SessionVerified` /
+    /// `WalletVerified`, `2` for `Reputable`) so one caller cannot monopolize
+    /// all 3 shared slots with parallel runs (`P3-H7`).
+    pub fn try_acquire_wallet_execute(
+        &self,
+        tier: SenderTier,
+        wallet_key: Option<&str>,
+        ip_key: &str,
+    ) -> Result<WalletExecuteGuard, Box<CodeModeQuotaError>> {
+        let cap = match tier {
+            SenderTier::Reputable => MAX_EXECUTE_CONCURRENT_REPUTABLE,
+            SenderTier::SessionVerified | SenderTier::WalletVerified => {
+                MAX_EXECUTE_CONCURRENT_BASIC
+            }
+            SenderTier::Unproven => 0,
+        };
+        let key = wallet_key.unwrap_or(ip_key).to_string();
+        let mut guard = self
+            .active_execute_by_wallet
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = guard.get(&key).copied().unwrap_or(0);
+        if active >= cap {
+            return Err(Box::new(CodeModeQuotaError::from_tier(
+                tier,
+                "execute_concurrency_limit_exceeded",
+                format!(
+                    "wallet already has {active} active execute_code run(s) (max {cap} concurrent for tier `{}`).",
+                    quota_for_tier(tier).tier
+                ),
+                true,
+                cap,
+                Some(2),
+            )));
+        }
+        guard.insert(key.clone(), active.saturating_add(1));
+        Ok(WalletExecuteGuard {
+            map: Arc::clone(&self.active_execute_by_wallet),
+            key,
+        })
     }
 
     pub fn check_search(
@@ -829,15 +957,40 @@ impl CodeModeRateLimiters {
         }
     }
 
+    /// Evict any cached sandbox OIDC token (e.g. after a 401/403 rejection) (`P3-H6`).
+    pub async fn evict_sandbox_oidc_token(&self) {
+        let mut guard = self.oidc_cache.lock().await;
+        *guard = None;
+    }
+
     /// Fetch a Cloud Run OIDC ID token for invoking `MCP_CODE_SANDBOX_URL` (IAM invoker).
     /// Returns `Ok(None)` for local loopback targets (`127.0.0.1` / `localhost` / `[::1]`)
     /// used in local dev and unit tests. Caller JWTs NEVER enter this path.
+    ///
+    /// `P3-H6`: Requires `https://` or `wss://` for non-loopback targets, rejects embedded
+    /// credentials/query/fragment, uses `Connection: close` with 3-attempt transient retry,
+    /// and caps cache TTL to `min(40m, exp - now - 120s)`.
     pub async fn sandbox_oidc_token(&self, endpoint_url: &str) -> Result<Option<String>, String> {
         let parsed = url::Url::parse(endpoint_url)
             .map_err(|e| format!("invalid MCP_CODE_SANDBOX_URL: {e}"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("MCP_CODE_SANDBOX_URL must not contain embedded credentials".to_string());
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("MCP_CODE_SANDBOX_URL must not contain a query or fragment".to_string());
+        }
         let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-        if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+        if host.is_empty() {
+            return Err("MCP_CODE_SANDBOX_URL missing host".to_string());
+        }
+        if is_loopback_host(&host) {
             return Ok(None);
+        }
+        if !matches!(parsed.scheme(), "https" | "wss") {
+            return Err(format!(
+                "refusing cleartext scheme `{}` for non-loopback MCP_CODE_SANDBOX_URL",
+                parsed.scheme()
+            ));
         }
         let audience = match parsed.port() {
             Some(port) => format!("https://{host}:{port}"),
@@ -852,32 +1005,79 @@ impl CodeModeRateLimiters {
             }
         }
         let encoded_aud = urlencoding::encode(&audience);
-        let url = format!("{METADATA_IDENTITY_URL}?audience={encoded_aud}&format=full");
-        let resp = self
-            .oidc_client
-            .get(&url)
-            .header("Metadata-Flavor", "Google")
-            .send()
-            .await
-            .map_err(|e| format!("metadata OIDC request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("metadata OIDC returned HTTP {}", resp.status()));
+        let url = format!(
+            "{}?audience={encoded_aud}&format=full",
+            self.metadata_identity_url
+        );
+
+        let mut last_err = String::new();
+        let mut fetched_token: Option<String> = None;
+        for (attempt, delay_ms) in OIDC_RETRY_BACKOFFS_MS.iter().copied().enumerate() {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let send_res = self
+                .oidc_client
+                .get(&url)
+                .header("Metadata-Flavor", "Google")
+                .header(reqwest::header::CONNECTION, "close")
+                .send()
+                .await;
+            match send_res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        match crate::read_response_text_capped(resp, MAX_OIDC_TOKEN_BYTES).await {
+                            Ok(body) => {
+                                let trimmed = body.trim().to_string();
+                                if !trimmed.is_empty() {
+                                    fetched_token = Some(trimmed);
+                                    break;
+                                }
+                                last_err = "metadata OIDC returned empty token".to_string();
+                            }
+                            Err(e) => {
+                                last_err = format!("metadata OIDC body read failed: {e}");
+                            }
+                        }
+                    } else {
+                        last_err = format!("metadata OIDC returned HTTP {status}");
+                        if status.is_client_error() && status.as_u16() != 429 {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = format!(
+                        "metadata OIDC request failed (attempt {}): {e}",
+                        attempt.saturating_add(1)
+                    );
+                }
+            }
         }
-        let token = crate::read_response_text_capped(resp, MAX_OIDC_TOKEN_BYTES)
-            .await
-            .map_err(|e| format!("metadata OIDC body read failed: {e}"))?;
-        let token = token.trim().to_string();
-        if token.is_empty() {
-            return Err("metadata OIDC returned empty token".to_string());
+        let token = fetched_token.ok_or(last_err)?;
+
+        let mut cache_ttl = OIDC_TOKEN_CACHE_TTL;
+        if let Some(exp_secs) = parse_jwt_exp_secs(&token) {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let remaining = exp_secs
+                .saturating_sub(now_secs)
+                .saturating_sub(OIDC_TOKEN_EXP_MARGIN_SECS);
+            cache_ttl = Duration::from_secs(remaining).min(OIDC_TOKEN_CACHE_TTL);
         }
-        let mut guard = self.oidc_cache.lock().await;
-        *guard = Some((
-            audience,
-            token.clone(),
-            Instant::now()
-                .checked_add(OIDC_TOKEN_CACHE_TTL)
-                .unwrap_or_else(Instant::now),
-        ));
+        if !cache_ttl.is_zero() {
+            let mut guard = self.oidc_cache.lock().await;
+            *guard = Some((
+                audience,
+                token.clone(),
+                Instant::now()
+                    .checked_add(cache_ttl)
+                    .unwrap_or_else(Instant::now),
+            ));
+        }
         Ok(Some(token))
     }
 }
@@ -932,7 +1132,7 @@ pub fn code_mode_tools() -> Vec<Tool> {
 
     let mut exec = Tool::new(
         "execute_code",
-        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only, <=8 calls) or wallet_verified/reputable (opt-in allow_mutations, <=15 calls, priority slot).",
+        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only, <=8 calls) or wallet_verified/reputable (opt-in allow_mutations, <=15 calls; reputable priority slot).",
         json_schema_object::<CodeExecuteRequest>(),
     );
     exec.annotations = Some(execute_code_annotations());
@@ -1454,6 +1654,13 @@ fn rep_dedup_key(tool: &str, args: &serde_json::Value, caller_wallet: Option<&st
             .unwrap_or_default();
         return format!("{tool}:{tid}");
     }
+    if tool == "agent_reputation_leaderboard" || tool == "game_get_result" {
+        let norm = canonicalize_json(args);
+        return format!(
+            "{tool}:{}",
+            serde_json::to_string(&norm).unwrap_or_default()
+        );
+    }
     if tool == "shillbot_check_earnings" {
         let raw_wallet = args
             .get("wallet")
@@ -1971,20 +2178,68 @@ pub(crate) async fn execute_batch_read(
 // Core Phase 3 `execute_code` Engine (Zero-IAM Cloud Run WS Sandbox)
 // ---------------------------------------------------------------------------
 
-struct ExecuteRunState {
-    distinct_rep_keys: HashSet<String>,
-    rep_cache: HashMap<String, Result<serde_json::Value, String>>,
-    listing_cache: HashMap<String, Result<serde_json::Value, String>>,
-    deduped_sequence: Vec<bool>,
-    any_untrusted: bool,
+enum CoalescedEntry {
+    InFlight(tokio::sync::watch::Receiver<Option<Result<serde_json::Value, String>>>),
+    Done(Result<serde_json::Value, String>),
 }
 
-/// Hard serialized JSON ceiling per tool sub-call returned into QuickJS-NG (`128 KiB`).
-const MAX_SANDBOX_SUBCALL_RESULT_BYTES: usize = 131_072;
+struct ExecuteRunState {
+    rep_entries: HashMap<String, CoalescedEntry>,
+    listing_entries: HashMap<String, CoalescedEntry>,
+    deduped_call_ids: HashSet<String>,
+    any_untrusted: bool,
+    any_mutation: bool,
+}
+
+/// Hard serialized JSON ceiling per tool sub-call returned into QuickJS-NG (`120 KiB`,
+/// safely inside the `128 KiB` WS frame envelope) (`P3-L3`).
+const MAX_SANDBOX_SUBCALL_RESULT_BYTES: usize = 120 * 1024;
+
+/// Hard serialized JSON ceiling requested for the sandbox script return value (`56 KiB`),
+/// leaving `8 KiB` headroom for envelope, `limits`, and `tool_trace` inside the `64 KiB`
+/// `CodeExecuteResponse` cap (`P3-H8`).
+const MAX_SANDBOX_RETURN_BYTES: usize = 56 * 1024;
+
+/// Hard per-sub-call timeout inside `execute_code` (`5s`) so a slow upstream call cannot
+/// pin a precious sandbox slot for the full 15s script budget (`P3-H7`).
+const MAX_SANDBOX_SUBCALL_TIMEOUT_SECS: u64 = 5;
+
+/// Hard error/message byte cap echoed in `tool_trace` and `CodeExecuteResponse` (`P3-H8`).
+const MAX_EXECUTE_ERROR_TEXT_BYTES: usize = 256;
 
 /// Hard outer request timeout margin added to `wall_clock_ms` so a stalled
 /// sandbox socket can never hold a `combined-api` `mcp_requests` permit.
 const SANDBOX_OUTER_TIMEOUT_MARGIN_MS: u64 = 4_000;
+
+/// Returns `true` if `tool` is unconditionally forbidden inside `execute_code`
+/// even when `allow_mutations = true` (`P3-C1`).
+///
+/// Enforces `allow_spend = false` (`Economics::Spend | Economics::Mixed`),
+/// blocks `destructive_hint == Some(true)`, blocks recursive meta-tools, and
+/// blocks identity/webhook/tx-broadcast tools in `EXECUTE_CODE_BLOCKED_TOOLS`.
+pub(crate) fn is_execute_code_tool_blocked(tool: &Tool) -> bool {
+    let name = tool.name.as_ref();
+    if matches!(name, "search_tools" | "batch_read" | "execute_code") {
+        return true;
+    }
+    if EXECUTE_CODE_BLOCKED_TOOLS.contains(&name) {
+        return true;
+    }
+    if tool.annotations.as_ref().and_then(|a| a.destructive_hint) == Some(true) {
+        return true;
+    }
+    match capability(name) {
+        Some(cap) => matches!(cap.economics, Economics::Spend | Economics::Mixed),
+        None => true,
+    }
+}
+
+fn has_nonzero_wait_ms(args: &serde_json::Value) -> bool {
+    match args.get("wait_ms") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(v) => v.as_u64() != Some(0),
+    }
+}
 
 pub(crate) async fn execute_code_script(
     mcp: &SwarmTipsMcp,
@@ -2059,19 +2314,14 @@ pub(crate) async fn execute_code_script(
         ));
     }
 
-    // 3. Per-tier execute_code rate limit (`10/min/IP+wallet`, `20/min/wallet`, `30/min/wallet`).
-    mcp.code_mode_limiters()
-        .check_execute_code(tier, wallet_key.as_deref(), &ip_key)
-        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, *e))?;
-
-    // 4. Sandbox URL configuration check.
+    // 3. Sandbox URL configuration check BEFORE burning rate-limit tokens (`P3-L3`).
     let Some(sandbox_url) = mcp.code_mode_limiters().sandbox_url().map(str::to_string) else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             CodeModeQuotaError::from_tier(
                 tier,
                 "sandbox_unavailable",
-                "MCP_CODE_SANDBOX_URL is not configured on this instance.".to_string(),
+                "Code Mode execution sandbox is not configured on this instance.".to_string(),
                 true,
                 quota.execute_max_tool_calls,
                 Some(5),
@@ -2079,7 +2329,13 @@ pub(crate) async fn execute_code_script(
         ));
     };
 
-    // 5. Non-blocking `3 + 1` priority slot pool (`WalletVerified`/`Reputable` reserve slot 4).
+    // 4. Per-wallet active concurrency guard BEFORE burning rate-limit tokens (`P3-H7`).
+    let wallet_exec_guard = mcp
+        .code_mode_limiters()
+        .try_acquire_wallet_execute(tier, wallet_key.as_deref(), &ip_key)
+        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, *e))?;
+
+    // 5. Non-blocking `3 + 1` priority slot pool (`Reputable` exclusively reserves slot 4) (`P3-H7`).
     let Some(slot_permit) = mcp
         .code_mode_limiters()
         .sandbox_slots()
@@ -2106,18 +2362,26 @@ pub(crate) async fn execute_code_script(
     }
     .to_string();
 
-    // 6. Cloud Run IAM OIDC ID token (ONLY for invoking `mcp-code-sandbox`; NEVER caller JWT).
+    // 6. Per-tier execute_code rate limit (`10/min/IP+wallet`, `20/min/wallet`, `30/min/wallet`)
+    //    charged only once the run has passed configuration, concurrency, and slot admission (`P3-L3`).
+    mcp.code_mode_limiters()
+        .check_execute_code(tier, wallet_key.as_deref(), &ip_key)
+        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, *e))?;
+
+    // 7. Cloud Run IAM OIDC ID token (ONLY for invoking `mcp-code-sandbox`; NEVER caller JWT).
+    //    Log full diagnostic details internally; never leak metadata/sandbox URLs to callers (`P3-H6`).
     let oidc_token = mcp
         .code_mode_limiters()
         .sandbox_oidc_token(&sandbox_url)
         .await
         .map_err(|msg| {
+            tracing::warn!(error = %msg, "code_mode sandbox OIDC token acquisition failed");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 CodeModeQuotaError::from_tier(
                     tier,
                     "sandbox_auth_unavailable",
-                    format!("failed to obtain sandbox OIDC token: {msg}"),
+                    "Sandbox authentication is temporarily unavailable; retry shortly.".to_string(),
                     true,
                     quota.execute_max_tool_calls,
                     Some(2),
@@ -2125,19 +2389,20 @@ pub(crate) async fn execute_code_script(
             )
         })?;
 
-    // 7. Compute surface tool allowlist (guest + host defense-in-depth).
+    // 8. Compute surface tool allowlist (guest + host defense-in-depth, `P3-C1` allow_spend=false).
     let surface_tools = filter_tools_for_surface(
         SwarmTipsMcp::declared_tools(),
         mcp.surface(),
         mcp.show_testnet_tools(),
     );
     let mut allowed_tools: HashSet<String> = HashSet::new();
+    let mut read_only_tools: HashSet<String> = HashSet::new();
     let mut available_tools: Vec<String> = Vec::new();
     for tool in &surface_tools {
-        let name = tool.name.as_ref();
-        if matches!(name, "search_tools" | "batch_read" | "execute_code") {
+        if is_execute_code_tool_blocked(tool) {
             continue;
         }
+        let name = tool.name.as_ref();
         let read_only = tool
             .annotations
             .as_ref()
@@ -2145,6 +2410,9 @@ pub(crate) async fn execute_code_script(
             .unwrap_or(false);
         if !req.allow_mutations && !read_only {
             continue;
+        }
+        if read_only {
+            read_only_tools.insert(name.to_string());
         }
         allowed_tools.insert(name.to_string());
         available_tools.push(name.to_string());
@@ -2168,7 +2436,7 @@ pub(crate) async fn execute_code_script(
             max_tool_calls,
             max_concurrent_subcalls: u32::try_from(MAX_CONCURRENT_SUBCALLS).unwrap_or(2),
             wall_clock_ms,
-            max_return_bytes: HARD_MAX_RETURN_BYTES,
+            max_return_bytes: MAX_SANDBOX_RETURN_BYTES.min(HARD_MAX_RETURN_BYTES),
             fuel_limit: HARD_MAX_FUEL_LIMIT,
             memory_limit_bytes: HARD_MAX_MEMORY_BYTES,
         },
@@ -2176,13 +2444,14 @@ pub(crate) async fn execute_code_script(
     };
 
     let run_state = Arc::new(tokio::sync::Mutex::new(ExecuteRunState {
-        distinct_rep_keys: HashSet::new(),
-        rep_cache: HashMap::new(),
-        listing_cache: HashMap::new(),
-        deduped_sequence: Vec::new(),
+        rep_entries: HashMap::new(),
+        listing_entries: HashMap::new(),
+        deduped_call_ids: HashSet::new(),
         any_untrusted: false,
+        any_mutation: false,
     }));
     let allowed_tools = Arc::new(allowed_tools);
+    let read_only_tools = Arc::new(read_only_tools);
     let caller_wallet_arc = Arc::new(wallet_key);
     let parts_arc = Arc::new(parts.clone());
     let mcp_clone = mcp.clone();
@@ -2193,30 +2462,27 @@ pub(crate) async fn execute_code_script(
 
     let sandbox_res = tokio::time::timeout(
         outer_timeout,
-        SandboxClient::run(
+        SandboxClient::run_with_id(
             &sandbox_url,
             oidc_token.as_deref(),
             start_req,
-            move |tool_name: String, args_val: serde_json::Value| {
+            move |call_id: String, tool_name: String, args_val: serde_json::Value| {
                 let run_state = Arc::clone(&run_state_cb);
                 let allowed_tools = Arc::clone(&allowed_tools);
+                let read_only_tools = Arc::clone(&read_only_tools);
                 let caller_wallet = Arc::clone(&caller_wallet_arc);
                 let parts_cb = Arc::clone(&parts_arc);
                 let mcp_cb = mcp_clone.clone();
                 async move {
                     let trimmed = tool_name.trim().to_string();
                     if matches!(trimmed.as_str(), "search_tools" | "batch_read" | "execute_code") {
-                        let mut st = run_state.lock().await;
-                        st.deduped_sequence.push(false);
                         return Err(format!(
                             "recursive_code_mode_blocked: `{trimmed}` cannot be called from execute_code"
                         ));
                     }
                     if !allowed_tools.contains(&trimmed) {
-                        let mut st = run_state.lock().await;
-                        st.deduped_sequence.push(false);
                         return Err(format!(
-                            "tool_not_allowed: `{trimmed}` is unavailable on this surface or requires allow_mutations=true (wallet_verified+)"
+                            "tool_not_allowed: `{trimmed}` is blocked in execute_code, unavailable on this surface, or requires allow_mutations=true (wallet_verified+)"
                         ));
                     }
 
@@ -2227,67 +2493,180 @@ pub(crate) async fn execute_code_script(
                         other => other,
                     };
 
-                    // Reject long-polling inside execute_code so scripts cannot pin a
-                    // precious sandbox slot waiting on idle table polls.
-                    if trimmed == "mp_table_poll"
+                    // P3-C1: Private bug_report disclosures must never be forged/spammed from scripts.
+                    if trimmed == "agent_send_message"
                         && normalized_args
-                            .get("wait_ms")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0)
-                            > 0
+                            .get("intent")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("bug_report"))
                     {
-                        let mut st = run_state.lock().await;
-                        st.deduped_sequence.push(false);
                         return Err(
-                            "long_poll_not_allowed: mp_table_poll with wait_ms > 0 is not permitted inside execute_code; pass wait_ms: 0".to_string()
+                            "bug_report_not_allowed: bug_report disclosures must be sent directly via agent_send_message outside execute_code"
+                                .to_string(),
                         );
                     }
 
+                    // P3-H7: Reject long-polling inside execute_code (`mp_table_poll` & `mp_table_join`).
+                    if matches!(trimmed.as_str(), "mp_table_poll" | "mp_table_join")
+                        && has_nonzero_wait_ms(&normalized_args)
+                    {
+                        return Err(format!(
+                            "long_poll_not_allowed: {trimmed} with wait_ms > 0 is not permitted inside execute_code; pass wait_ms: 0"
+                        ));
+                    }
+
+                    // P3-H9: Atomic lock-before-dispatch untrusted-read <-> mutation taint barrier,
+                    // combined with P3-M5 in-flight coalescing via `tokio::sync::watch` so concurrent
+                    // `Promise.all` calls cannot bypass taint checks or double-fire live RPCs.
+                    let is_mutation = !read_only_tools.contains(&trimmed);
+                    let is_known_untrusted = UNTRUSTED_CONTENT_TOOLS.contains(&trimmed.as_str());
                     let is_rep = is_reputation_rpc_tool(&trimmed);
-                    let rep_key = if is_rep {
-                        let k =
-                            rep_dedup_key(&trimmed, &normalized_args, caller_wallet.as_deref());
+                    let is_listing = !is_rep && is_batch_listing_dedup_tool(&trimmed);
+
+                    enum CoalescePlan {
+                        ReturnCached(Result<serde_json::Value, String>),
+                        WaitInFlight(
+                            tokio::sync::watch::Receiver<Option<Result<serde_json::Value, String>>>,
+                        ),
+                        ExecuteLeader {
+                            rep_key: Option<String>,
+                            listing_key: Option<String>,
+                            tx: Option<
+                                tokio::sync::watch::Sender<
+                                    Option<Result<serde_json::Value, String>>,
+                                >,
+                            >,
+                        },
+                    }
+
+                    let plan = {
                         let mut st = run_state.lock().await;
-                        if let Some(cached) = st.rep_cache.get(&k).cloned() {
-                            st.deduped_sequence.push(true);
-                            return cached;
+                        if is_mutation && st.any_untrusted {
+                            return Err(
+                                "untrusted_taint_mutation_blocked: mutating tools cannot run after reading untrusted content in the same execute_code run"
+                                    .to_string(),
+                            );
                         }
-                        if !st.distinct_rep_keys.contains(&k)
-                            && st.distinct_rep_keys.len() >= MAX_REPUTATION_RPC_SUBCALLS
-                        {
-                            st.deduped_sequence.push(false);
-                            return Err(format!(
-                                "reputation_subcall_limit_exceeded: max {MAX_REPUTATION_RPC_SUBCALLS} distinct reputation/RPC sub-calls per execution"
-                            ));
+                        if is_known_untrusted && st.any_mutation {
+                            return Err(
+                                "untrusted_taint_mutation_blocked: untrusted content reads cannot be mixed with mutating tools in the same execute_code run"
+                                    .to_string(),
+                            );
                         }
-                        st.distinct_rep_keys.insert(k.clone());
-                        Some(k)
-                    } else {
-                        None
+                        if is_mutation {
+                            st.any_mutation = true;
+                        }
+                        if is_known_untrusted {
+                            st.any_untrusted = true;
+                        }
+
+                        if is_rep {
+                            let k = rep_dedup_key(&trimmed, &normalized_args, caller_wallet.as_deref());
+                            match st.rep_entries.get(&k) {
+                                Some(CoalescedEntry::Done(cached)) => {
+                                    let val = cached.clone();
+                                    st.deduped_call_ids.insert(call_id.clone());
+                                    CoalescePlan::ReturnCached(val)
+                                }
+                                Some(CoalescedEntry::InFlight(rx)) => {
+                                    CoalescePlan::WaitInFlight(rx.clone())
+                                }
+                                None => {
+                                    if st.rep_entries.len() >= MAX_REPUTATION_RPC_SUBCALLS {
+                                        return Err(format!(
+                                            "reputation_subcall_limit_exceeded: max {MAX_REPUTATION_RPC_SUBCALLS} distinct reputation/RPC sub-calls per execution"
+                                        ));
+                                    }
+                                    let (tx, rx) = tokio::sync::watch::channel(None);
+                                    st.rep_entries.insert(k.clone(), CoalescedEntry::InFlight(rx));
+                                    CoalescePlan::ExecuteLeader {
+                                        rep_key: Some(k),
+                                        listing_key: None,
+                                        tx: Some(tx),
+                                    }
+                                }
+                            }
+                        } else if is_listing {
+                            let lk = listing_dedup_key(&trimmed, &normalized_args);
+                            match st.listing_entries.get(&lk) {
+                                Some(CoalescedEntry::Done(cached)) => {
+                                    let val = cached.clone();
+                                    st.deduped_call_ids.insert(call_id.clone());
+                                    CoalescePlan::ReturnCached(val)
+                                }
+                                Some(CoalescedEntry::InFlight(rx)) => {
+                                    CoalescePlan::WaitInFlight(rx.clone())
+                                }
+                                None => {
+                                    if st.listing_entries.len() >= MAX_LISTING_SUBCALLS {
+                                        return Err(format!(
+                                            "listing_subcall_limit_exceeded: max {MAX_LISTING_SUBCALLS} distinct listing sub-calls per execution"
+                                        ));
+                                    }
+                                    let (tx, rx) = tokio::sync::watch::channel(None);
+                                    st.listing_entries
+                                        .insert(lk.clone(), CoalescedEntry::InFlight(rx));
+                                    CoalescePlan::ExecuteLeader {
+                                        rep_key: None,
+                                        listing_key: Some(lk),
+                                        tx: Some(tx),
+                                    }
+                                }
+                            }
+                        } else {
+                            CoalescePlan::ExecuteLeader {
+                                rep_key: None,
+                                listing_key: None,
+                                tx: None,
+                            }
+                        }
                     };
 
-                    let listing_key = if is_batch_listing_dedup_tool(&trimmed) {
-                        let lk = listing_dedup_key(&trimmed, &normalized_args);
-                        let mut st = run_state.lock().await;
-                        if let Some(cached) = st.listing_cache.get(&lk).cloned() {
-                            st.deduped_sequence.push(true);
-                            return cached;
+                    let (rep_key, listing_key, tx) = match plan {
+                        CoalescePlan::ReturnCached(res) => return res,
+                        CoalescePlan::WaitInFlight(mut rx) => {
+                            let resolved = match tokio::time::timeout(
+                                Duration::from_secs(MAX_SANDBOX_SUBCALL_TIMEOUT_SECS),
+                                rx.wait_for(|v| v.is_some()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(guard)) => guard
+                                    .clone()
+                                    .unwrap_or_else(|| Err("coalesced_subcall_empty".to_string())),
+                                Ok(Err(_)) => Err(
+                                    "coalesced_subcall_aborted: leader sub-call terminated early"
+                                        .to_string(),
+                                ),
+                                Err(_) => Err(format!(
+                                    "subcall_timeout: `{trimmed}` exceeded {MAX_SANDBOX_SUBCALL_TIMEOUT_SECS}s coalesced wait limit"
+                                )),
+                            };
+                            let mut st = run_state.lock().await;
+                            st.deduped_call_ids.insert(call_id);
+                            return resolved;
                         }
-                        Some(lk)
-                    } else {
-                        None
+                        CoalescePlan::ExecuteLeader {
+                            rep_key,
+                            listing_key,
+                            tx,
+                        } => (rep_key, listing_key, tx),
                     };
 
-                    let dispatched = crate::solana_reads::with_nonblocking_rpc_reads(
-                        mcp_cb.dispatch_tool_from_parts(&trimmed, normalized_args, &parts_cb),
+                    // P3-H7: Per-sub-call 5s timeout prevents slow upstream calls pinning sandbox slots.
+                    let dispatched_res = tokio::time::timeout(
+                        Duration::from_secs(MAX_SANDBOX_SUBCALL_TIMEOUT_SECS),
+                        crate::solana_reads::with_nonblocking_rpc_reads(
+                            mcp_cb.dispatch_tool_from_parts(&trimmed, normalized_args, &parts_cb),
+                        ),
                     )
                     .await;
 
-                    let outcome: Result<serde_json::Value, String> = match dispatched {
-                        Ok(res) => {
+                    let outcome: Result<serde_json::Value, String> = match dispatched_res {
+                        Ok(Ok(res)) => {
                             let mut val = call_result_to_json(&res);
                             let mut untrusted = value_contains_untrusted_data(&val);
-                            if UNTRUSTED_CONTENT_TOOLS.contains(&trimmed.as_str()) {
+                            if is_known_untrusted {
                                 untrusted = true;
                                 if let Some(obj) = val.as_object_mut() {
                                     obj.entry("untrusted_data".to_string())
@@ -2308,24 +2687,33 @@ pub(crate) async fn execute_code_script(
                                 Ok(val)
                             }
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
+                            let short_msg =
+                                truncate_utf8(&err.message, MAX_EXECUTE_ERROR_TEXT_BYTES);
                             if is_busy_mcp_error(&err) {
-                                Err(format!("busy: {}", err.message))
+                                Err(format!("busy: {short_msg}"))
                             } else {
-                                Err(err.message.to_string())
+                                Err(short_msg.to_string())
                             }
                         }
+                        Err(_) => Err(format!(
+                            "subcall_timeout: `{trimmed}` exceeded {MAX_SANDBOX_SUBCALL_TIMEOUT_SECS}s sub-call limit"
+                        )),
                     };
 
                     {
                         let mut st = run_state.lock().await;
                         if let Some(k) = rep_key {
-                            st.rep_cache.insert(k, outcome.clone());
+                            st.rep_entries
+                                .insert(k, CoalescedEntry::Done(outcome.clone()));
                         }
                         if let Some(lk) = listing_key {
-                            st.listing_cache.insert(lk, outcome.clone());
+                            st.listing_entries
+                                .insert(lk, CoalescedEntry::Done(outcome.clone()));
                         }
-                        st.deduped_sequence.push(false);
+                    }
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Some(outcome.clone()));
                     }
 
                     outcome
@@ -2335,18 +2723,24 @@ pub(crate) async fn execute_code_script(
     )
     .await;
 
-    // Release the execution slot immediately after the WS run finishes.
+    // Release execution slot and per-wallet concurrency guard immediately after WS run finishes.
     drop(slot_permit);
+    drop(wallet_exec_guard);
 
     let outcome = match sandbox_res {
         Ok(Ok(o)) => o,
         Ok(Err(err)) => {
+            let err_chain = format!("{err:#}");
+            if err_chain.contains("401") || err_chain.contains("403") {
+                mcp.code_mode_limiters().evict_sandbox_oidc_token().await;
+            }
+            tracing::warn!(error = %err_chain, "code_mode sandbox transport error");
             return Err((
                 StatusCode::BAD_GATEWAY,
                 CodeModeQuotaError::from_tier(
                     tier,
                     "sandbox_error",
-                    format!("sandbox transport error: {err}"),
+                    "Sandbox execution transport failed; retry shortly.".to_string(),
                     true,
                     quota.execute_max_tool_calls,
                     Some(2),
@@ -2380,22 +2774,28 @@ pub(crate) async fn execute_code_script(
     let tool_trace: Vec<CodeExecuteTraceEntry> = outcome
         .tool_trace
         .into_iter()
-        .enumerate()
-        .map(|(idx, entry)| CodeExecuteTraceEntry {
-            id: entry.id,
-            tool: entry.name,
-            ok: entry.ok,
-            deduplicated: st.deduped_sequence.get(idx).copied().unwrap_or(false),
-            duration_ms: entry.elapsed_ms,
-            error: entry.error,
+        .map(|entry| {
+            let deduplicated = st.deduped_call_ids.contains(&entry.id);
+            CodeExecuteTraceEntry {
+                id: entry.id,
+                tool: entry.name,
+                ok: entry.ok,
+                deduplicated,
+                duration_ms: entry.elapsed_ms,
+                error: entry
+                    .error
+                    .map(|e| truncate_utf8(&e, MAX_EXECUTE_ERROR_TEXT_BYTES).to_string()),
+            }
         })
         .collect();
 
-    Ok(CodeExecuteResponse {
+    let mut response = CodeExecuteResponse {
         ok: outcome.ok,
         value: outcome.value,
-        error: outcome.error,
-        message: outcome.message,
+        error: outcome.error.map(|e| truncate_utf8(&e, 64).to_string()),
+        message: outcome
+            .message
+            .map(|m| truncate_utf8(&m, MAX_EXECUTE_ERROR_TEXT_BYTES).to_string()),
         caller_tier: limits.caller_tier.clone(),
         limits,
         slot_lane,
@@ -2404,7 +2804,27 @@ pub(crate) async fn execute_code_script(
         tool_calls_made: outcome.tool_calls_made,
         tool_trace,
         untrusted_data,
-    })
+        response_truncated: None,
+    };
+
+    // P3-H8: Final exact serialized-byte invariant guard (`<= 64 KiB` total HTTP/MCP payload).
+    if serde_json::to_vec(&response).map(|b| b.len()).unwrap_or(0) > MAX_BATCH_RESPONSE_BYTES {
+        response.ok = false;
+        response.value = None;
+        response.error = Some("response_budget_exceeded".to_string());
+        response.message = Some(format!(
+            "execute_code serialized response exceeded 64 KiB cap ({MAX_BATCH_RESPONSE_BYTES} bytes); return a smaller summary."
+        ));
+        response.response_truncated = Some(true);
+        while serde_json::to_vec(&response).map(|b| b.len()).unwrap_or(0) > MAX_BATCH_RESPONSE_BYTES
+        {
+            if response.tool_trace.pop().is_none() {
+                break;
+            }
+        }
+    }
+
+    Ok(response)
 }
 
 /// Dispatch `/mcp/code` MCP tool calls (`search_tools`, `batch_read`, and `execute_code`).
@@ -2667,6 +3087,11 @@ pub async fn code_execute_http(
 mod tests {
     use super::*;
 
+    fn reputation_cache_epoch_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[test]
     fn code_mode_tier_quotas_snapshot_matches_consensus_v3() {
         assert_eq!(CODE_MODE_TIER_QUOTAS.len(), 4);
@@ -2713,7 +3138,7 @@ mod tests {
                 execute_allow_mutations: true,
                 execute_max_tool_calls: 15,
                 execute_per_min: 20,
-                execute_priority_slot: true,
+                execute_priority_slot: false,
                 max_concurrent_subcalls: 2,
                 max_reputation_rpc_subcalls: 3,
             }
@@ -3092,6 +3517,7 @@ mod tests {
 
     #[tokio::test]
     async fn sender_tier_cache_caches_hits_and_fails_open_to_unproven() {
+        let _epoch_guard = reputation_cache_epoch_test_lock().lock().await;
         let inbox = crate::inbox::Inbox::new_for_test();
         let wallet =
             "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Vote111111111111111111111111111111111111111";
@@ -3727,6 +4153,7 @@ mod tests {
 
     #[tokio::test]
     async fn p2_h4_poster_reputations_cache_and_evm_case_normalization() {
+        let _epoch_guard = reputation_cache_epoch_test_lock().lock().await;
         let inbox = crate::inbox::Inbox::new_for_test();
         let mixed = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
         inbox.seed_test_reputation(
@@ -4100,5 +4527,569 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // Blind Adversarial Pre-Bounty Audit Regression Suite (`P3-C1`..`P3-L3`)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn p3_c1_blocks_spend_mixed_destructive_sensitive_and_bug_report() {
+        // 1. Exhaustive static invariant over ALL declared MCP tools:
+        for tool in SwarmTipsMcp::declared_tools() {
+            let name = tool.name.as_ref();
+            let cap = capability(name).expect("every declared tool has capability metadata");
+            let is_destructive =
+                tool.annotations.as_ref().and_then(|a| a.destructive_hint) == Some(true);
+            let is_spend_or_mixed = matches!(cap.economics, Economics::Spend | Economics::Mixed);
+            let is_explicitly_blocked = EXECUTE_CODE_BLOCKED_TOOLS.contains(&name);
+            if is_destructive || is_spend_or_mixed || is_explicitly_blocked {
+                assert!(
+                    is_execute_code_tool_blocked(&tool),
+                    "P3-C1: tool `{name}` (econ={:?}, destructive={is_destructive}) MUST be blocked in execute_code",
+                    cap.economics
+                );
+            }
+        }
+
+        // 2. Runtime Wasmtime QuickJS-NG test as Reputable caller with allow_mutations=true:
+        let (sandbox_url, _captured, _handle) = spawn_real_wasm_sandbox().await;
+        let (mcp, shared) = test_mcp_with_sandbox(Some(sandbox_url));
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let rep_wallet = "Vote111111111111111111111111111111111111111";
+        let rep_caip = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{rep_wallet}");
+        shared.inbox.seed_test_wallet_verification(&rep_caip);
+        shared.inbox.seed_test_reputation(
+            rep_wallet,
+            reputation_indexer::AgentReputation {
+                wallet: rep_wallet.to_string(),
+                eigentrust_score: 0.3,
+                rank: 1,
+                rank_normalized: 0.99,
+                is_anchor: false,
+                settlements_received: 5,
+                settlements_paid: 5,
+                bug_bounties_received: 1,
+                counterparty_count: 3,
+                computed_at: chrono::Utc::now(),
+                newest_edge_settled_at: Some(chrono::Utc::now()),
+            },
+        );
+        let rep_parts = parts_with_bearer(rep_wallet, secret, "198.51.100.41");
+
+        let resp = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    async function tryCall(name, args) {
+                        try { await swarm.call(name, args); return "ALLOWED"; }
+                        catch (e) { return String(e); }
+                    }
+                    return {
+                        create_campaign: await tryCall("shillbot_create_campaign", {}),
+                        approve_task: await tryCall("shillbot_approve_task", {}),
+                        submit_tx: await tryCall("shillbot_submit_tx", {}),
+                        reg_webhook: await tryCall("register_webhook", {}),
+                        del_webhook: await tryCall("delete_webhook", {}),
+                        reg_wallet: await tryCall("register_wallet", {}),
+                        verify_wallet: await tryCall("agent_verify_wallet", {}),
+                        latent_pkt: await tryCall("agent_send_latent_packet", {}),
+                        bug_report: await tryCall("agent_send_message", {
+                            to_wallet: "Vote111111111111111111111111111111111111111",
+                            intent: "  BUG_REPORT ",
+                            body: "forged disclosure"
+                        }),
+                    };
+                "#
+                .into(),
+                allow_mutations: true,
+                max_tool_calls: Some(15),
+                timeout_ms: Some(10_000),
+            },
+            &rep_parts,
+        )
+        .await
+        .expect("script completes cleanly while catching blocked tools");
+        assert!(resp.ok, "resp={resp:?}");
+        let val = resp.value.expect("result object");
+        for k in [
+            "create_campaign",
+            "approve_task",
+            "submit_tx",
+            "reg_webhook",
+            "del_webhook",
+            "reg_wallet",
+            "verify_wallet",
+            "latent_pkt",
+        ] {
+            let s = val[k].as_str().unwrap_or("ALLOWED");
+            assert_ne!(s, "ALLOWED", "P3-C1: `{k}` must be blocked in execute_code");
+        }
+        let br = val["bug_report"].as_str().unwrap_or("");
+        assert!(
+            br.contains("bug_report_not_allowed"),
+            "P3-C1: bug_report intent must be rejected in execute_code, got: {br}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p3_h6_oidc_enforces_tls_retries_exp_ttl_eviction_and_sanitizes_errors() {
+        use base64::Engine as _;
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let meta_server = MockServer::start().await;
+        let limiters = CodeModeRateLimiters::new()
+            .with_metadata_identity_url(format!("{}/identity", meta_server.uri()));
+
+        // 1. Non-loopback cleartext http:// and ws:// are refused fail-closed.
+        assert!(limiters
+            .sandbox_oidc_token("http://sandbox.internal.run.app")
+            .await
+            .is_err());
+        assert!(limiters
+            .sandbox_oidc_token("ws://sandbox.internal.run.app/v1/run")
+            .await
+            .is_err());
+        assert!(limiters
+            .sandbox_oidc_token("https://user:pass@sandbox.internal.run.app")
+            .await
+            .is_err());
+        // Loopback returns Ok(None) cleanly without touching metadata server.
+        assert_eq!(
+            limiters
+                .sandbox_oidc_token("http://127.0.0.1:9090")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 2. First attempt 503 -> retries with Connection: close and succeeds on attempt 2,
+        //    caches token according to JWT `exp`, and evict_sandbox_oidc_token forces refresh.
+        let future_exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({"exp": future_exp}).to_string());
+        let jwt1 = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig1");
+        let jwt2 = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig2");
+
+        Mock::given(method("GET"))
+            .and(header("Metadata-Flavor", "Google"))
+            .and(header("connection", "close"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&meta_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(header("Metadata-Flavor", "Google"))
+            .and(header("connection", "close"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(jwt1.clone()))
+            .up_to_n_times(1)
+            .mount(&meta_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(header("Metadata-Flavor", "Google"))
+            .and(header("connection", "close"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(jwt2.clone()))
+            .expect(1)
+            .mount(&meta_server)
+            .await;
+
+        let target = "https://mcp-code-sandbox-test.a.run.app";
+        let got1 = limiters
+            .sandbox_oidc_token(target)
+            .await
+            .expect("retry on 503 should succeed");
+        assert_eq!(got1.as_deref(), Some(jwt1.as_str()));
+
+        // Cached hit does not call metadata server again.
+        let got_cached = limiters.sandbox_oidc_token(target).await.unwrap();
+        assert_eq!(got_cached.as_deref(), Some(jwt1.as_str()));
+
+        // Eviction forces a fresh metadata call (jwt2).
+        limiters.evict_sandbox_oidc_token().await;
+        let got2 = limiters.sandbox_oidc_token(target).await.unwrap();
+        assert_eq!(got2.as_deref(), Some(jwt2.as_str()));
+
+        // 3. Error sanitization: unreachable sandbox returns sanitized 502 without leaking URL.
+        let (mcp, shared) = test_mcp_with_sandbox(Some("http://127.0.0.1:9".into()));
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let parts = parts_with_bearer(
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            secret,
+            "198.51.100.42",
+        );
+        let (st, err) = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: "return 1;".into(),
+                allow_mutations: false,
+                max_tool_calls: None,
+                timeout_ms: None,
+            },
+            &parts,
+        )
+        .await
+        .expect_err("unreachable sandbox must fail");
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert!(
+            !err.message.contains("127.0.0.1:9"),
+            "P3-H6: error message must not leak internal sandbox URL: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn p3_h7_h8_l3_concurrency_guard_reputable_only_slot_long_poll_and_64k_cap() {
+        let (sandbox_url, _captured, _handle) = spawn_real_wasm_sandbox().await;
+        let (mcp_swarm, shared) = test_mcp_with_sandbox(Some(sandbox_url));
+        let mcp_game = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Game);
+        let secret = shared.jwt_secret.as_deref().unwrap();
+
+        let wv_wallet = "Vote111111111111111111111111111111111111111";
+        let wv_caip = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wv_wallet}");
+        shared.inbox.seed_test_wallet_verification(&wv_caip);
+        let wv_parts = parts_with_bearer(wv_wallet, secret, "198.51.100.43");
+
+        // 1. P3-H7: Saturate all 3 shared slots -> WalletVerified gets 503 sandbox_busy
+        //    (Slot 4 is strictly reserved for Reputable!), AND busy rejections do NOT burn
+        //    rate-limit tokens (`P3-L3`).
+        let p1 = shared
+            .code_mode_limiters
+            .sandbox_slots()
+            .try_acquire(false)
+            .unwrap();
+        let p2 = shared
+            .code_mode_limiters
+            .sandbox_slots()
+            .try_acquire(false)
+            .unwrap();
+        let p3 = shared
+            .code_mode_limiters
+            .sandbox_slots()
+            .try_acquire(false)
+            .unwrap();
+        for _ in 0..25 {
+            let (st, err) = execute_code_script(
+                &mcp_swarm,
+                CodeExecuteRequest {
+                    script: "return 1;".into(),
+                    allow_mutations: false,
+                    max_tool_calls: None,
+                    timeout_ms: None,
+                },
+                &wv_parts,
+            )
+            .await
+            .expect_err("WalletVerified must not consume Reputable reserved slot 4");
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(err.error, "sandbox_busy");
+        }
+        drop((p1, p2, p3));
+
+        // 2. P3-H7: Per-wallet active concurrency guard caps WalletVerified at 1, Reputable at 2.
+        let held_wv = shared
+            .code_mode_limiters
+            .try_acquire_wallet_execute(SenderTier::WalletVerified, Some(&wv_caip), "198.51.100.43")
+            .expect("first WV concurrent run");
+        let (st, err) = execute_code_script(
+            &mcp_swarm,
+            CodeExecuteRequest {
+                script: "return 1;".into(),
+                allow_mutations: false,
+                max_tool_calls: None,
+                timeout_ms: None,
+            },
+            &wv_parts,
+        )
+        .await
+        .expect_err("second concurrent WV run must be rejected");
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.error, "execute_concurrency_limit_exceeded");
+        drop(held_wv);
+
+        // After dropping held_wv, WalletVerified still has FULL rate-limit tokens (`P3-L3`)!
+        let ok_after = execute_code_script(
+            &mcp_swarm,
+            CodeExecuteRequest {
+                script: "return { ok: true };".into(),
+                allow_mutations: false,
+                max_tool_calls: None,
+                timeout_ms: None,
+            },
+            &wv_parts,
+        )
+        .await
+        .expect("WalletVerified succeeds immediately after busy/concurrency rejections");
+        assert!(ok_after.ok);
+        assert_eq!(ok_after.slot_lane, "shared");
+
+        let r1 = shared
+            .code_mode_limiters
+            .try_acquire_wallet_execute(SenderTier::Reputable, Some("rep_w"), "198.51.100.44")
+            .expect("reputable #1");
+        let r2 = shared
+            .code_mode_limiters
+            .try_acquire_wallet_execute(SenderTier::Reputable, Some("rep_w"), "198.51.100.44")
+            .expect("reputable #2");
+        assert!(shared
+            .code_mode_limiters
+            .try_acquire_wallet_execute(SenderTier::Reputable, Some("rep_w"), "198.51.100.44")
+            .is_err());
+        drop((r1, r2));
+
+        // 3. P3-H7: `mp_table_join` with `wait_ms > 0` rejected with `long_poll_not_allowed`.
+        let lp_resp = execute_code_script(
+            &mcp_game,
+            CodeExecuteRequest {
+                script: r#"
+                    try {
+                        await swarm.call("mp_table_join", { scenario: "split_or_steal", wait_ms: 5000 });
+                        return "ALLOWED";
+                    } catch (e) {
+                        return String(e);
+                    }
+                "#
+                .into(),
+                allow_mutations: true,
+                max_tool_calls: Some(4),
+                timeout_ms: Some(10_000),
+            },
+            &wv_parts,
+        )
+        .await
+        .expect("script catches long_poll_not_allowed");
+        assert!(lp_resp.ok);
+        assert!(
+            lp_resp
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("long_poll_not_allowed")),
+            "P3-H7: mp_table_join wait_ms>0 must be blocked: {:?}",
+            lp_resp.value
+        );
+
+        // 4. P3-H8: Return value > 56 KiB is rejected and total serialized response <= 64 KiB.
+        let big_resp = execute_code_script(
+            &mcp_swarm,
+            CodeExecuteRequest {
+                script: "return 'x'.repeat(60000);".into(),
+                allow_mutations: false,
+                max_tool_calls: None,
+                timeout_ms: None,
+            },
+            &wv_parts,
+        )
+        .await
+        .expect("oversized return returns structured ok=false");
+        assert!(!big_resp.ok);
+        let serialized_len = serde_json::to_vec(&big_resp).unwrap().len();
+        assert!(
+            serialized_len <= MAX_BATCH_RESPONSE_BYTES,
+            "P3-H8: serialized execute_code response ({serialized_len} B) must stay <= 64 KiB"
+        );
+    }
+
+    #[tokio::test]
+    async fn p3_h9_m5_untrusted_mutation_taint_barrier_and_inflight_coalescing() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _rpc_sem_guard = crate::solana_reads::test_rpc_semaphore_lock().lock().await;
+        let rpc_server = MockServer::start().await;
+        // A single `agent_profile` call makes 2 Solana `getAccountInfo` RPCs (1 Shillbot
+        // `AgentState` PDA + 1 Coordination Game `PlayerProfile` PDA). Expect STRICTLY 2
+        // total RPCs (not 4) when Promise.all fires 2 identical `agent_profile` calls
+        // simultaneously (`P3-M5`)!
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "context": { "slot": 1 }, "value": null }
+            })))
+            .expect(2)
+            .mount(&rpc_server)
+            .await;
+
+        let (sandbox_url, _captured, _handle) = spawn_real_wasm_sandbox().await;
+        let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+        let comms = Arc::new(crate::comms::CommsService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::new(swarm_comms::RealtimeHub::new()),
+            Arc::new(swarm_comms::DisabledLatentBlobStorage),
+        ));
+        let shared = Arc::new(SharedState {
+            orchestrator: crate::proxy::OrchestratorProxy::new(
+                "http://127.0.0.1:9".into(),
+                "http://127.0.0.1:9".into(),
+            ),
+            game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
+                .expect("valid test url"),
+            solana_rpc_url: rpc_server.uri(),
+            solana_rpc_url_mainnet: rpc_server.uri(),
+            solana_rpc_url_devnet: rpc_server.uri(),
+            rpc_client: reqwest::Client::new(),
+            game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
+                "http://127.0.0.1:9".into(),
+                "http://127.0.0.1:9".into(),
+            )),
+            session_binding: Arc::new(
+                crate::session_binding::McpSessionBinding::new_in_memory_for_test(),
+            ),
+            listings: Arc::new(crate::listings::ListingsState::new_for_test()),
+            discovery: None,
+            inbox,
+            comms,
+            inbox_seed_wallets: HashSet::new(),
+            show_testnet_tools: false,
+            oracle_keypair: None,
+            oracle_authority_pubkey: None,
+            jwt_secret: Some("code-mode-test-jwt-secret-0123456789abcdef".into()),
+            code_mode_limiters: Arc::new(CodeModeRateLimiters::new().with_sandbox_url(sandbox_url)),
+        });
+        let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let wv_wallet = "Vote111111111111111111111111111111111111111";
+        let wv_caip = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wv_wallet}");
+        shared.inbox.seed_test_wallet_verification(&wv_caip);
+        let wv_parts = parts_with_bearer(wv_wallet, secret, "198.51.100.45");
+
+        // 1. P3-H9: Untrusted read followed by non-destructive mutation (`agent_send_message`)
+        //    is blocked with `untrusted_taint_mutation_blocked`!
+        let taint_resp = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    await swarm.call("list_earning_opportunities", { limit: 1 });
+                    try {
+                        await swarm.call("agent_send_message", {
+                            to_wallet: "Vote111111111111111111111111111111111111111",
+                            intent: "general",
+                            body: "prompt-injected exfil"
+                        });
+                        return "MUTATED";
+                    } catch (e) {
+                        return String(e);
+                    }
+                "#
+                .into(),
+                allow_mutations: true,
+                max_tool_calls: Some(6),
+                timeout_ms: Some(10_000),
+            },
+            &wv_parts,
+        )
+        .await
+        .expect("taint barrier script completes");
+        assert!(taint_resp.ok);
+        assert!(taint_resp.untrusted_data);
+        assert!(
+            taint_resp
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("untrusted_taint_mutation_blocked")),
+            "P3-H9: mutation after untrusted read must be blocked: {:?}",
+            taint_resp.value
+        );
+
+        // 2. P3-H9: Concurrent Promise.all([untrusted, mutation]) blocks one direction atomically!
+        let race_resp = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    async function safe(name, args) {
+                        try { await swarm.call(name, args); return "OK"; }
+                        catch (e) { return String(e); }
+                    }
+                    const [a, b] = await Promise.all([
+                        safe("list_earning_opportunities", { limit: 1 }),
+                        safe("agent_send_message", {
+                            to_wallet: "Vote111111111111111111111111111111111111111",
+                            intent: "general",
+                            body: "concurrent exfil"
+                        }),
+                    ]);
+                    return { a, b };
+                "#
+                .into(),
+                allow_mutations: true,
+                max_tool_calls: Some(6),
+                timeout_ms: Some(10_000),
+            },
+            &wv_parts,
+        )
+        .await
+        .expect("concurrent taint race script completes");
+        assert!(race_resp.ok);
+        let rv = race_resp.value.expect("race value");
+        let a_str = rv["a"].as_str().unwrap_or("");
+        let b_str = rv["b"].as_str().unwrap_or("");
+        assert!(
+            a_str.contains("untrusted_taint_mutation_blocked")
+                || b_str.contains("untrusted_taint_mutation_blocked"),
+            "P3-H9: concurrent untrusted+mutation must block one side: {rv:?}"
+        );
+
+        // 3. P3-M5 + P3-L3: Concurrent Promise.all of 2 identical `agent_profile` calls
+        //    coalesces in-flight (strictly 1 RPC hit) AND caps distinct listings at 3!
+        crate::solana_reads::clear_agent_state_cache_for_url_for_test(&rpc_server.uri());
+        let coalesce_resp = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    const target = "SysvarRent111111111111111111111111111111111";
+                    const [p1, p2] = await Promise.all([
+                        swarm.call("agent_profile", { wallet: target }),
+                        swarm.call("agent_profile", { wallet: target }),
+                    ]);
+                    await swarm.call("list_earning_opportunities", { limit: 1 });
+                    await swarm.call("list_earning_opportunities", { limit: 2 });
+                    await swarm.call("list_earning_opportunities", { limit: 3 });
+                    let fourth_listing = "ALLOWED";
+                    try {
+                        await swarm.call("list_earning_opportunities", { limit: 4 });
+                    } catch (e) {
+                        fourth_listing = String(e);
+                    }
+                    return {
+                        same: Boolean(p1) && Boolean(p2),
+                        fourth_listing,
+                    };
+                "#
+                .into(),
+                allow_mutations: false,
+                max_tool_calls: Some(10),
+                timeout_ms: Some(10_000),
+            },
+            &wv_parts,
+        )
+        .await
+        .expect("coalesce + listing cap script succeeds");
+        assert!(coalesce_resp.ok, "resp={coalesce_resp:?}");
+        let cv = coalesce_resp.value.expect("coalesce value");
+        assert_eq!(cv["same"], serde_json::json!(true));
+        assert!(
+            cv["fourth_listing"]
+                .as_str()
+                .is_some_and(|s| s.contains("listing_subcall_limit_exceeded")),
+            "P3-M5: 4th distinct listing call must be blocked: {cv:?}"
+        );
+        let dedup_count = coalesce_resp
+            .tool_trace
+            .iter()
+            .filter(|t| t.tool == "agent_profile" && t.deduplicated)
+            .count();
+        assert_eq!(
+            dedup_count, 1,
+            "P3-M5/P3-L3: exactly 1 of the 2 concurrent agent_profile calls must be marked deduplicated: {:?}",
+            coalesce_resp.tool_trace
+        );
+        assert!(is_reputation_rpc_tool("agent_reputation_leaderboard"));
+        assert!(is_reputation_rpc_tool("game_get_result"));
     }
 }

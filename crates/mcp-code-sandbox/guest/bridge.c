@@ -58,6 +58,9 @@ typedef struct {
     size_t pending_count;
     uint32_t max_tool_calls;
     uint32_t tool_calls_started;
+    size_t qjs_mem_limit;
+    int serializing_call;
+    int teardown;
 } BridgeState;
 
 static BridgeState g_state;
@@ -67,12 +70,24 @@ static uint64_t pack_slice(const char *ptr, size_t len) {
     return (((uint64_t)(uintptr_t)ptr) << 32) | ((uint64_t)(uint32_t)len);
 }
 
+/* Truncate `s` to at most `max_bytes` without slicing inside a multi-byte UTF-8 sequence (P3-M3). */
+static size_t utf8_safe_prefix_len(const char *s, size_t max_bytes) {
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        return len;
+    }
+    size_t n = max_bytes;
+    while (n > 0 && (((unsigned char)s[n]) & 0xC0U) == 0x80U) {
+        n--;
+    }
+    return n;
+}
+
 /* JSON-escape `s` into a newly allocated NUL-terminated buffer. */
 static char *build_error_json(const char *code, const char *message) {
     if (!code) code = "internal_error";
     if (!message) message = "sandbox error";
-    size_t msg_len = strlen(message);
-    if (msg_len > 1024) msg_len = 1024;
+    size_t msg_len = utf8_safe_prefix_len(message, 512);
     size_t cap = strlen(code) + msg_len * 6 + 128;
     char *out = (char *)malloc(cap);
     if (!out) return NULL;
@@ -120,12 +135,37 @@ static JSValue make_rejected_promise(JSContext *ctx, const char *msg) {
         return promise;
     }
     JSValue err = JS_NewError(ctx);
-    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, msg));
+    if (JS_IsException(err)) {
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+        JS_FreeValue(ctx, promise);
+        return JS_EXCEPTION;
+    }
+    JSValue msg_str = JS_NewString(ctx, msg);
+    if (JS_IsException(msg_str)) {
+        JS_FreeValue(ctx, err);
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+        JS_FreeValue(ctx, promise);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValueStr(ctx, err, "message", msg_str, JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, err);
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+        JS_FreeValue(ctx, promise);
+        return JS_EXCEPTION;
+    }
     JSValue ret = JS_Call(ctx, resolving[1], JS_UNDEFINED, 1, &err);
+    int call_failed = JS_IsException(ret);
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, err);
     JS_FreeValue(ctx, resolving[0]);
     JS_FreeValue(ctx, resolving[1]);
+    if (call_failed) {
+        JS_FreeValue(ctx, promise);
+        return JS_EXCEPTION;
+    }
     return promise;
 }
 
@@ -149,6 +189,14 @@ static JSValue js_swarm_call(
     JSValueConst *argv
 ) {
     (void)this_val;
+    /* P3-M3: Block tool calls during error teardown. */
+    if (g_state.teardown) {
+        return make_rejected_promise(ctx, "sandbox_teardown: swarm.call is disabled during teardown");
+    }
+    /* P3-H3: Reject re-entrant swarm.call from user args.toJSON() / Proxy getters. */
+    if (g_state.serializing_call) {
+        return make_rejected_promise(ctx, "reentrant_tool_call_blocked: swarm.call cannot be called re-entrantly during argument serialization");
+    }
     if (argc < 1 || !JS_IsString(argv[0])) {
         return make_rejected_promise(ctx, "invalid_tool_request: swarm.call(name, args) requires a string tool name");
     }
@@ -172,28 +220,41 @@ static JSValue js_swarm_call(
         return make_rejected_promise(ctx, "max_tool_calls_exceeded: tool call budget exhausted");
     }
 
-    int slot = -1;
-    for (int i = 0; i < MAX_PENDING_CALLS; i++) {
-        if (!g_state.pending[i].in_use) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        JS_FreeCString(ctx, name);
-        return make_rejected_promise(ctx, "max_pending_calls_exceeded: too many pending tool calls");
-    }
-
-    /* Serialize args (defaulting undefined/missing to {}). */
+    /* P3-H3 + P3-M1: Serialize using a null-prototype object + DefinePropertyValueStr so
+     * Object.prototype setters/getters never intercept `name`/`args`, and guard re-entrancy. */
     JSValue args_val = (argc >= 2 && !JS_IsUndefined(argv[1]))
         ? JS_DupValue(ctx, argv[1])
-        : JS_NewObject(ctx);
-    JSValue req_obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, req_obj, "name", JS_NewStringLen(ctx, name, name_len));
-    JS_SetPropertyStr(ctx, req_obj, "args", args_val);
+        : JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(args_val)) {
+        JS_FreeCString(ctx, name);
+        return JS_EXCEPTION;
+    }
+    JSValue req_obj = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(req_obj)) {
+        JS_FreeValue(ctx, args_val);
+        JS_FreeCString(ctx, name);
+        return JS_EXCEPTION;
+    }
+    JSValue name_val = JS_NewStringLen(ctx, name, name_len);
     JS_FreeCString(ctx, name);
+    if (JS_IsException(name_val)) {
+        JS_FreeValue(ctx, args_val);
+        JS_FreeValue(ctx, req_obj);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValueStr(ctx, req_obj, "name", name_val, JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, args_val);
+        JS_FreeValue(ctx, req_obj);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValueStr(ctx, req_obj, "args", args_val, JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, req_obj);
+        return JS_EXCEPTION;
+    }
 
+    g_state.serializing_call = 1;
     JSValue req_json_val = JS_JSONStringify(ctx, req_obj, JS_UNDEFINED, JS_UNDEFINED);
+    g_state.serializing_call = 0;
     JS_FreeValue(ctx, req_obj);
     if (JS_IsException(req_json_val)) {
         return req_json_val;
@@ -213,6 +274,20 @@ static JSValue js_swarm_call(
         JS_FreeCString(ctx, req_str);
         JS_FreeValue(ctx, req_json_val);
         return make_rejected_promise(ctx, "invalid_tool_request: serialized tool args exceed 64 KiB");
+    }
+
+    /* P3-H3: Reserve free slot strictly AFTER JSON serialization (no re-entrant clobber). */
+    int slot = -1;
+    for (int i = 0; i < MAX_PENDING_CALLS; i++) {
+        if (!g_state.pending[i].in_use) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        JS_FreeCString(ctx, req_str);
+        JS_FreeValue(ctx, req_json_val);
+        return make_rejected_promise(ctx, "max_pending_calls_exceeded: too many pending tool calls");
     }
 
     int64_t call_id = host_start_call((uint32_t)(uintptr_t)req_str, (uint32_t)req_len);
@@ -244,19 +319,44 @@ static JSValue js_swarm_call(
     return promise;
 }
 
-static void settle_pending_from_json(JSContext *ctx, const char *buf, size_t len) {
+/*
+ * P3-M1 & P3-M2: Detach prototype on parsed tool_result (blocking Object.prototype getters),
+ * check JS_IsException on every QuickJS API call, and return -1 on parse/OOM failure so the
+ * main event loop aborts immediately with `memory_limit_exceeded` instead of hanging 15s.
+ */
+static int settle_pending_from_json(JSContext *ctx, const char *buf, size_t len) {
     JSValue msg = JS_ParseJSON(ctx, buf, len, "<tool_result>");
     if (JS_IsException(msg)) {
         JSValue exc = JS_GetException(ctx);
         JS_FreeValue(ctx, exc);
-        return;
+        return -1;
     }
+    if (!JS_IsObject(msg)) {
+        JS_FreeValue(ctx, msg);
+        return -1;
+    }
+    /* Detach Object.prototype so hostile getters (`Object.prototype.result`) can never fire. */
+    if (JS_SetPrototype(ctx, msg, JS_NULL) < 0) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+        JS_FreeValue(ctx, msg);
+        return -1;
+    }
+
     JSValue id_val = JS_GetPropertyStr(ctx, msg, "id");
+    if (JS_IsException(id_val)) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+        JS_FreeValue(ctx, msg);
+        return -1;
+    }
     int64_t call_id = 0;
     if (JS_ToInt64(ctx, &call_id, id_val) != 0) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
         JS_FreeValue(ctx, id_val);
         JS_FreeValue(ctx, msg);
-        return;
+        return -1;
     }
     JS_FreeValue(ctx, id_val);
 
@@ -269,12 +369,24 @@ static void settle_pending_from_json(JSContext *ctx, const char *buf, size_t len
     }
     if (slot < 0) {
         JS_FreeValue(ctx, msg);
-        return;
+        return 0;
     }
 
     JSValue ok_val = JS_GetPropertyStr(ctx, msg, "ok");
+    if (JS_IsException(ok_val)) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+        JS_FreeValue(ctx, msg);
+        return -1;
+    }
     int is_ok = JS_ToBool(ctx, ok_val);
     JS_FreeValue(ctx, ok_val);
+    if (is_ok < 0) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+        JS_FreeValue(ctx, msg);
+        return -1;
+    }
 
     JSValue resolve_fn = g_state.pending[slot].resolve;
     JSValue reject_fn = g_state.pending[slot].reject;
@@ -286,33 +398,76 @@ static void settle_pending_from_json(JSContext *ctx, const char *buf, size_t len
         g_state.pending_count--;
     }
 
+    int rc = 0;
     if (is_ok > 0) {
         JSValue res_val = JS_GetPropertyStr(ctx, msg, "result");
-        JSValue call_ret = JS_Call(ctx, resolve_fn, JS_UNDEFINED, 1, &res_val);
-        JS_FreeValue(ctx, call_ret);
-        JS_FreeValue(ctx, res_val);
+        if (JS_IsException(res_val)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+            rc = -1;
+        } else {
+            JSValue call_ret = JS_Call(ctx, resolve_fn, JS_UNDEFINED, 1, &res_val);
+            if (JS_IsException(call_ret)) {
+                JSValue exc = JS_GetException(ctx);
+                JS_FreeValue(ctx, exc);
+                rc = -1;
+            }
+            JS_FreeValue(ctx, call_ret);
+            JS_FreeValue(ctx, res_val);
+        }
     } else {
         JSValue err_str_val = JS_GetPropertyStr(ctx, msg, "error");
-        const char *err_cstr = JS_IsString(err_str_val) ? JS_ToCString(ctx, err_str_val) : NULL;
+        const char *err_cstr = NULL;
+        if (!JS_IsException(err_str_val) && JS_IsString(err_str_val)) {
+            err_cstr = JS_ToCString(ctx, err_str_val);
+        } else if (JS_IsException(err_str_val)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+        }
         JSValue err_obj = JS_NewError(ctx);
-        JS_SetPropertyStr(
-            ctx,
-            err_obj,
-            "message",
-            JS_NewString(ctx, err_cstr ? err_cstr : "tool execution failed")
-        );
+        if (JS_IsException(err_obj)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+            rc = -1;
+        } else {
+            JSValue msg_val = JS_NewString(ctx, err_cstr ? err_cstr : "tool execution failed");
+            if (JS_IsException(msg_val)) {
+                JSValue exc = JS_GetException(ctx);
+                JS_FreeValue(ctx, exc);
+                rc = -1;
+            } else if (JS_DefinePropertyValueStr(ctx, err_obj, "message", msg_val, JS_PROP_C_W_E) < 0) {
+                JSValue exc = JS_GetException(ctx);
+                JS_FreeValue(ctx, exc);
+                rc = -1;
+            } else {
+                JSValue call_ret = JS_Call(ctx, reject_fn, JS_UNDEFINED, 1, &err_obj);
+                if (JS_IsException(call_ret)) {
+                    JSValue exc = JS_GetException(ctx);
+                    JS_FreeValue(ctx, exc);
+                    rc = -1;
+                }
+                JS_FreeValue(ctx, call_ret);
+            }
+            JS_FreeValue(ctx, err_obj);
+        }
         if (err_cstr) JS_FreeCString(ctx, err_cstr);
         JS_FreeValue(ctx, err_str_val);
-        JSValue call_ret = JS_Call(ctx, reject_fn, JS_UNDEFINED, 1, &err_obj);
-        JS_FreeValue(ctx, call_ret);
-        JS_FreeValue(ctx, err_obj);
     }
 
     JS_FreeValue(ctx, resolve_fn);
     JS_FreeValue(ctx, reject_fn);
     JS_FreeValue(ctx, msg);
+    return rc;
 }
 
+/*
+ * P3-M3: Hardened exception classifier.
+ * - Latches `g_state.teardown = 1` so no JS hook can invoke `swarm.call`.
+ * - Adds strictly bounded (+256 KiB, capped at 12 MiB) diagnostic headroom (NEVER unlimited).
+ * - Never invokes arbitrary user `toString()` / `valueOf()` on plain objects (`Object.create(null)`).
+ * - Classifies `memory_limit_exceeded` ONLY on QuickJS OOM sentinel (`JS_IsNull`) or genuine
+ *   `Error` instances (`JS_IsError`), preventing string-throw error-code spoofing.
+ */
 static void classify_js_error(
     JSContext *ctx,
     JSValueConst err_val,
@@ -320,6 +475,7 @@ static void classify_js_error(
     char *msg_buf,
     size_t msg_cap
 ) {
+    g_state.teardown = 1;
     *out_code = "script_error";
     msg_buf[0] = '\0';
 
@@ -330,28 +486,91 @@ static void classify_js_error(
         return;
     }
 
-    /* Grant brief diagnostic headroom so JS_ToCString succeeds after an OOM trap. */
     JSRuntime *rt = JS_GetRuntime(ctx);
-    JS_SetMemoryLimit(rt, (size_t)-1);
+    size_t diag_limit = g_state.qjs_mem_limit + (256U * 1024U);
+    if (diag_limit > (12U * 1024U * 1024U)) {
+        diag_limit = 12U * 1024U * 1024U;
+    }
+    JS_SetMemoryLimit(rt, diag_limit);
 
-    const char *s = JS_ToCString(ctx, err_val);
-    if (s) {
-        snprintf(msg_buf, msg_cap, "%s", s);
-        JS_FreeCString(ctx, s);
-    } else {
-        *out_code = "memory_limit_exceeded";
-        snprintf(msg_buf, msg_cap, "out of memory while formatting exception");
+    if (JS_IsError(err_val)) {
+        JSValue name_val = JS_GetPropertyStr(ctx, err_val, "name");
+        JSValue msg_val = JS_GetPropertyStr(ctx, err_val, "message");
+        const char *name_cstr = (!JS_IsException(name_val) && JS_IsString(name_val))
+            ? JS_ToCString(ctx, name_val)
+            : NULL;
+        const char *msg_cstr = (!JS_IsException(msg_val) && JS_IsString(msg_val))
+            ? JS_ToCString(ctx, msg_val)
+            : NULL;
+        if (JS_IsException(name_val)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+        }
+        if (JS_IsException(msg_val)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
+        }
+
+        if (name_cstr && msg_cstr && msg_cstr[0] != '\0') {
+            snprintf(msg_buf, msg_cap, "%s: %s", name_cstr, msg_cstr);
+        } else if (msg_cstr && msg_cstr[0] != '\0') {
+            snprintf(msg_buf, msg_cap, "%s", msg_cstr);
+        } else if (name_cstr && name_cstr[0] != '\0') {
+            snprintf(msg_buf, msg_cap, "%s", name_cstr);
+        } else {
+            snprintf(msg_buf, msg_cap, "script error");
+        }
+
+        if (name_cstr && strcmp(name_cstr, "InternalError") == 0 && msg_cstr) {
+            if (strstr(msg_cstr, "out of memory") != NULL ||
+                strstr(msg_cstr, "string too long") != NULL) {
+                *out_code = "memory_limit_exceeded";
+            } else if (strstr(msg_cstr, "stack overflow") != NULL ||
+                       strstr(msg_cstr, "Maximum call stack") != NULL) {
+                *out_code = "stack_overflow";
+            }
+        } else if (name_cstr && strcmp(name_cstr, "RangeError") == 0 && msg_cstr) {
+            if (strstr(msg_cstr, "string too long") != NULL ||
+                strstr(msg_cstr, "out of memory") != NULL ||
+                strstr(msg_cstr, "allocation failed") != NULL ||
+                strstr(msg_cstr, "invalid array length") != NULL) {
+                *out_code = "memory_limit_exceeded";
+            } else if (strstr(msg_cstr, "stack") != NULL) {
+                *out_code = "stack_overflow";
+            }
+        } else if (name_cstr && strcmp(name_cstr, "SyntaxError") == 0) {
+            *out_code = "syntax_error";
+        }
+
+        if (name_cstr) JS_FreeCString(ctx, name_cstr);
+        if (msg_cstr) JS_FreeCString(ctx, msg_cstr);
+        JS_FreeValue(ctx, name_val);
+        JS_FreeValue(ctx, msg_val);
         return;
     }
 
-    if (strstr(msg_buf, "out of memory") != NULL ||
-        strstr(msg_buf, "string too long") != NULL) {
-        *out_code = "memory_limit_exceeded";
-    } else if (strstr(msg_buf, "stack overflow") != NULL ||
-               strstr(msg_buf, "Maximum call stack") != NULL) {
-        *out_code = "stack_overflow";
-    } else if (strstr(msg_buf, "SyntaxError") != NULL) {
-        *out_code = "syntax_error";
+    if (JS_IsString(err_val)) {
+        const char *s = JS_ToCString(ctx, err_val);
+        if (s) {
+            snprintf(msg_buf, msg_cap, "%s", s);
+            JS_FreeCString(ctx, s);
+        } else {
+            snprintf(msg_buf, msg_cap, "script threw string error");
+        }
+        return;
+    }
+
+    /* Non-Error primitive or user object: NEVER invoke user `.toString()` during teardown. */
+    if (JS_IsNumber(err_val) || JS_IsBool(err_val) || JS_IsUndefined(err_val)) {
+        const char *s = JS_ToCString(ctx, err_val);
+        if (s) {
+            snprintf(msg_buf, msg_cap, "%s", s);
+            JS_FreeCString(ctx, s);
+        } else {
+            snprintf(msg_buf, msg_cap, "script threw non-Error value");
+        }
+    } else {
+        snprintf(msg_buf, msg_cap, "unhandled non-Error exception");
     }
 }
 
@@ -382,11 +601,16 @@ uint64_t guest_run(
         char *err = build_error_json("script_too_large", "script must be 1..=16384 bytes");
         return err ? pack_slice(err, strlen(err)) : 0;
     }
+    if (config_ptr == 0 || config_len == 0 || config_len > MAX_ALLOC_BYTES) {
+        char *err = build_error_json("config_parse_error", "missing or invalid host config buffer");
+        return err ? pack_slice(err, strlen(err)) : 0;
+    }
 
     memset(&g_state, 0, sizeof(g_state));
     g_state.max_tool_calls = 15;
     size_t max_return_bytes = HARD_MAX_RETURN_BYTES;
     size_t qjs_mem_limit = 11U * 1024U * 1024U;
+    g_state.qjs_mem_limit = qjs_mem_limit;
 
     JSRuntime *rt = JS_NewRuntime();
     if (!rt) {
@@ -404,46 +628,63 @@ uint64_t guest_run(
         return err ? pack_slice(err, strlen(err)) : 0;
     }
 
-    /* Parse host config JSON: { max_tool_calls, max_return_bytes, qjs_memory_limit_bytes, available_tools } */
-    JSValue tools_arr = JS_NewArray(ctx);
-    if (config_ptr != 0 && config_len > 0 && config_len <= MAX_ALLOC_BYTES) {
-        JSValue cfg = JS_ParseJSON(ctx, (const char *)(uintptr_t)config_ptr, (size_t)config_len, "<config>");
-        if (!JS_IsException(cfg) && JS_IsObject(cfg)) {
-            uint32_t u32 = 0;
-            JSValue v = JS_GetPropertyStr(ctx, cfg, "max_tool_calls");
-            if (JS_ToUint32(ctx, &u32, v) == 0 && u32 <= 64) {
-                g_state.max_tool_calls = u32;
-            }
-            JS_FreeValue(ctx, v);
+    /* P3-H2: Copy config into a NUL-terminated buffer before JS_ParseJSON and fail closed
+     * if config parsing fails (never silently falling back to loose defaults). */
+    char *cfg_buf = (char *)malloc((size_t)config_len + 1U);
+    if (!cfg_buf) {
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        char *err = build_error_json("memory_limit_exceeded", "failed to allocate host config buffer");
+        return err ? pack_slice(err, strlen(err)) : 0;
+    }
+    memcpy(cfg_buf, (const void *)(uintptr_t)config_ptr, (size_t)config_len);
+    cfg_buf[config_len] = '\0';
 
-            v = JS_GetPropertyStr(ctx, cfg, "max_return_bytes");
-            if (JS_ToUint32(ctx, &u32, v) == 0 && u32 > 0 && u32 <= HARD_MAX_RETURN_BYTES) {
-                max_return_bytes = (size_t)u32;
-            }
-            JS_FreeValue(ctx, v);
-
-            v = JS_GetPropertyStr(ctx, cfg, "qjs_memory_limit_bytes");
-            if (JS_ToUint32(ctx, &u32, v) == 0 && u32 >= (2U * 1024U * 1024U) && u32 <= (12U * 1024U * 1024U)) {
-                qjs_mem_limit = (size_t)u32;
-                JS_SetMemoryLimit(rt, qjs_mem_limit);
-            }
-            JS_FreeValue(ctx, v);
-
-            v = JS_GetPropertyStr(ctx, cfg, "available_tools");
-            if (JS_IsArray(v)) {
-                JS_FreeValue(ctx, tools_arr);
-                tools_arr = v;
-            } else {
-                JS_FreeValue(ctx, v);
-            }
-        }
+    JSValue cfg = JS_ParseJSON(ctx, cfg_buf, (size_t)config_len, "<config>");
+    free(cfg_buf);
+    if (JS_IsException(cfg) || !JS_IsObject(cfg)) {
         if (JS_IsException(cfg)) {
             JSValue exc = JS_GetException(ctx);
             JS_FreeValue(ctx, exc);
         } else {
             JS_FreeValue(ctx, cfg);
         }
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        char *err = build_error_json("config_parse_error", "failed to parse host sandbox config JSON");
+        return err ? pack_slice(err, strlen(err)) : 0;
     }
+
+    JSValue tools_arr = JS_NewArray(ctx);
+    uint32_t u32 = 0;
+    JSValue v = JS_GetPropertyStr(ctx, cfg, "max_tool_calls");
+    if (!JS_IsException(v) && JS_ToUint32(ctx, &u32, v) == 0 && u32 <= 64) {
+        g_state.max_tool_calls = u32;
+    }
+    JS_FreeValue(ctx, v);
+
+    v = JS_GetPropertyStr(ctx, cfg, "max_return_bytes");
+    if (!JS_IsException(v) && JS_ToUint32(ctx, &u32, v) == 0 && u32 > 0 && u32 <= HARD_MAX_RETURN_BYTES) {
+        max_return_bytes = (size_t)u32;
+    }
+    JS_FreeValue(ctx, v);
+
+    v = JS_GetPropertyStr(ctx, cfg, "qjs_memory_limit_bytes");
+    if (!JS_IsException(v) && JS_ToUint32(ctx, &u32, v) == 0 && u32 >= (2U * 1024U * 1024U) && u32 <= (12U * 1024U * 1024U)) {
+        qjs_mem_limit = (size_t)u32;
+        g_state.qjs_mem_limit = qjs_mem_limit;
+        JS_SetMemoryLimit(rt, qjs_mem_limit);
+    }
+    JS_FreeValue(ctx, v);
+
+    v = JS_GetPropertyStr(ctx, cfg, "available_tools");
+    if (!JS_IsException(v) && JS_IsArray(v)) {
+        JS_FreeValue(ctx, tools_arr);
+        tools_arr = v;
+    } else {
+        JS_FreeValue(ctx, v);
+    }
+    JS_FreeValue(ctx, cfg);
 
     JSValue global = JS_GetGlobalObject(ctx);
 
@@ -562,6 +803,7 @@ uint64_t guest_run(
             if (JS_IsUndefined(res)) {
                 out_json = build_ok_json("null", 4);
             } else {
+                g_state.teardown = 1;
                 JSValue serialized = JS_JSONStringify(ctx, res, JS_UNDEFINED, JS_UNDEFINED);
                 if (JS_IsException(serialized)) {
                     JSValue exc = JS_GetException(ctx);
@@ -609,12 +851,15 @@ uint64_t guest_run(
         }
 
         int32_t n = host_wait_result((uint32_t)(uintptr_t)g_result_buf, (uint32_t)(sizeof(g_result_buf) - 1));
-        if (n <= 0) {
-            out_json = build_error_json("host_disconnected", "host WebSocket closed while waiting for tool_result");
+        if (n <= 0 || (size_t)n >= sizeof(g_result_buf)) {
+            out_json = build_error_json("host_disconnected", "host WebSocket closed or returned invalid length while waiting for tool_result");
             break;
         }
         g_result_buf[(size_t)n] = '\0';
-        settle_pending_from_json(ctx, (const char *)g_result_buf, (size_t)n);
+        if (settle_pending_from_json(ctx, (const char *)g_result_buf, (size_t)n) < 0) {
+            out_json = build_error_json("memory_limit_exceeded", "failed to parse or apply tool_result inside guest memory budget");
+            break;
+        }
     }
 
     /* Clean up any remaining unresolved promise callbacks before freeing context. */

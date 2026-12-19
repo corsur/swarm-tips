@@ -40,13 +40,13 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request as WiremockRequest, Respond, ResponseTemplate};
 
 use crate::code_mode::{
-    code_batch_read_http, code_mode_tools, code_search_http, dispatch_code_mode_mcp_tool,
-    execute_batch_read, next_tier_upgrade, quota_for_tier, render_surface_dts,
-    search_surface_tools, BatchReadCall, CodeBatchReadRequest, CodeBatchReadResponse,
-    CodeHttpState, CodeModeCallerLimits, CodeModeQuotaError, CodeModeRateLimiters,
-    CodeSearchRequest, CodeSearchResponse, CODE_MODE_TIER_QUOTAS, MAX_BATCH_RESPONSE_BYTES,
-    MAX_CONCURRENT_SUBCALLS, MAX_REPUTATION_RPC_SUBCALLS, MAX_SEARCH_RESULTS,
-    REPUTATION_RPC_SUBCALL_TOOLS,
+    code_batch_read_http, code_execute_http, code_mode_tools, code_search_http,
+    dispatch_code_mode_mcp_tool, execute_batch_read, execute_code_script, next_tier_upgrade,
+    quota_for_tier, render_surface_dts, search_surface_tools, BatchReadCall, CodeBatchReadRequest,
+    CodeBatchReadResponse, CodeExecuteRequest, CodeExecuteResponse, CodeHttpState,
+    CodeModeCallerLimits, CodeModeQuotaError, CodeModeRateLimiters, CodeSearchRequest,
+    CodeSearchResponse, CODE_MODE_TIER_QUOTAS, MAX_BATCH_RESPONSE_BYTES, MAX_CONCURRENT_SUBCALLS,
+    MAX_REPUTATION_RPC_SUBCALLS, MAX_SEARCH_RESULTS, REPUTATION_RPC_SUBCALL_TOOLS,
 };
 use crate::inbox::{mailbox_address, Inbox, SenderTier, SenderTierCache};
 use crate::listings::models::AgentJob;
@@ -67,12 +67,24 @@ struct MatrixHarness {
 
 impl MatrixHarness {
     fn new(orchestrator_url: &str, solana_rpc_url: &str) -> Self {
+        Self::new_with_sandbox(orchestrator_url, solana_rpc_url, None)
+    }
+
+    fn new_with_sandbox(
+        orchestrator_url: &str,
+        solana_rpc_url: &str,
+        sandbox_url: Option<String>,
+    ) -> Self {
         let inbox = Arc::new(Inbox::new_for_test());
         let comms = Arc::new(crate::comms::CommsService::new_for_test(
             Arc::clone(&inbox),
             Arc::new(swarm_comms::RealtimeHub::new()),
             Arc::new(swarm_comms::DisabledLatentBlobStorage),
         ));
+        let limiters = match sandbox_url {
+            Some(url) => CodeModeRateLimiters::new().with_sandbox_url(url),
+            None => CodeModeRateLimiters::new(),
+        };
         let shared = Arc::new(SharedState {
             orchestrator: crate::proxy::OrchestratorProxy::new(
                 orchestrator_url.to_string(),
@@ -103,7 +115,7 @@ impl MatrixHarness {
             oracle_keypair: None,
             oracle_authority_pubkey: None,
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
-            code_mode_limiters: Arc::new(CodeModeRateLimiters::new()),
+            code_mode_limiters: Arc::new(limiters),
         });
         let mcp_swarm = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         let mcp_shillbot = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Shillbot);
@@ -925,9 +937,9 @@ async fn batch_read_enforces_rep_cap_across_all_4_rep_tools_dedups_case_and_caps
         MAX_CONCURRENT_SUBCALLS
     );
 
-    // 2. Mixed across REPUTATION_RPC_SUBCALL_TOOLS (now 6 tools incl. leaderboard & earnings)
+    // 2. Mixed across REPUTATION_RPC_SUBCALL_TOOLS (now 8 tools incl. rep leaderboard & game result)
     //    -> 4 distinct fails with 429 cap=3.
-    assert_eq!(REPUTATION_RPC_SUBCALL_TOOLS.len(), 6);
+    assert_eq!(REPUTATION_RPC_SUBCALL_TOOLS.len(), 8);
     let mixed_four = vec![
         BatchReadCall {
             id: Some("r1".into()),
@@ -1332,6 +1344,7 @@ async fn poster_trust_filtering_makes_zero_solana_rpc_calls_on_both_listing_and_
 #[tokio::test]
 async fn list_extensions_and_web_position_share_extension_cache_and_read_agent_state_isolates_rpc_urls(
 ) {
+    let _rpc_sem_guard = crate::solana_reads::test_rpc_semaphore_lock().lock().await;
     // 1. Concurrent `list_extensions` MCP calls + `try_agent_web_position` coalesce into 1 RPC call.
     let rpc_ext = MockServer::start().await;
     Mock::given(method("POST"))
@@ -1366,6 +1379,8 @@ async fn list_extensions_and_web_position_share_extension_cache_and_read_agent_s
     // 2. `read_agent_state` caches per `(rpc_url, wallet)` so mainnet & devnet never collide.
     let rpc_a = MockServer::start().await;
     let rpc_b = MockServer::start().await;
+    crate::solana_reads::clear_agent_state_cache_for_url_for_test(&rpc_a.uri());
+    crate::solana_reads::clear_agent_state_cache_for_url_for_test(&rpc_b.uri());
     for srv in [&rpc_a, &rpc_b] {
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(
@@ -1627,4 +1642,646 @@ async fn rest_code_http_handlers_enforce_parity_across_hosts_tiers_and_error_env
     assert_eq!(limited_err.error, "rate_limit_exceeded");
     assert_eq!(limited_err.current_tier, "unproven");
     assert_eq!(limited_err.limit, 10);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Phase 3 `execute_code` Combinatorial Matrix (4 Tiers × Mutations × Rate
+//    Limits × 3+1 Priority Slots × Adversarial Traps × Zero-JWT / Zero-Trust)
+// ---------------------------------------------------------------------------
+
+async fn spawn_matrix_wasm_sandbox() -> (
+    String,
+    Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::http::header::AUTHORIZATION;
+    use axum::middleware::{self, Next};
+
+    let engine = mcp_code_sandbox::engine::SandboxEngine::new().expect("wasmtime engine init");
+    let state = mcp_code_sandbox::server::AppState::new(
+        engine,
+        mcp_code_sandbox::server::DEFAULT_MAX_CONCURRENT_RUNS,
+    );
+    let captured_auth: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_auth);
+
+    let app = mcp_code_sandbox::server::build_router(state).layer(middleware::from_fn(
+        move |req: axum::extract::Request, next: Next| {
+            let cap_clone = Arc::clone(&cap_clone);
+            async move {
+                let auth = req
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                cap_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(auth);
+                next.run(req).await
+            }
+        },
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback sandbox");
+    let addr = listener.local_addr().expect("sandbox local addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), captured_auth, handle)
+}
+
+#[test]
+fn execute_code_rate_limiter_matrix_covers_all_4_tiers_and_ip_ceilings() {
+    let limiters = CodeModeRateLimiters::new();
+
+    // 1. Unproven always blocked at rate limiter (`execute_allowed == false`).
+    let u_err = limiters
+        .check_execute_code(SenderTier::Unproven, None, "203.0.113.100")
+        .expect_err("Unproven execute_code must fail");
+    assert_eq!(u_err.current_tier, "unproven");
+    assert_eq!(u_err.next_tier.as_deref(), Some("session_verified"));
+
+    // 2a. SessionVerified IP ceiling: 10 distinct $0 wallets from 1 IP -> 11th blocked.
+    for i in 0..10usize {
+        let w = format!("exec_sv_ip_{i}");
+        assert!(limiters
+            .check_execute_code(SenderTier::SessionVerified, Some(&w), "203.0.113.101")
+            .is_ok());
+    }
+    let sv_ip = limiters
+        .check_execute_code(
+            SenderTier::SessionVerified,
+            Some("exec_sv_ip_11"),
+            "203.0.113.101",
+        )
+        .expect_err("11th SessionVerified wallet from same IP must hit IP ceiling");
+    assert_eq!(sv_ip.error, "rate_limit_exceeded");
+    assert_eq!(sv_ip.limit, 10);
+    assert_eq!(sv_ip.next_tier.as_deref(), Some("wallet_verified"));
+
+    // 2b. SessionVerified wallet ceiling: 1 wallet rotating 10 IPs -> 11th blocked.
+    for i in 0..10usize {
+        let ip = format!("198.51.101.{i}");
+        assert!(limiters
+            .check_execute_code(SenderTier::SessionVerified, Some("exec_sv_roam"), &ip)
+            .is_ok());
+    }
+    let sv_w = limiters
+        .check_execute_code(
+            SenderTier::SessionVerified,
+            Some("exec_sv_roam"),
+            "198.51.101.99",
+        )
+        .expect_err("11th SessionVerified call for same wallet across IPs must fail");
+    assert_eq!(sv_w.limit, 10);
+
+    // 3. WalletVerified: 20/min/wallet and 60/min/IP across 3 distinct wallets.
+    for (w_idx, w) in ["exec_wv_a", "exec_wv_b", "exec_wv_c"]
+        .into_iter()
+        .enumerate()
+    {
+        for _ in 0..20 {
+            assert!(limiters
+                .check_execute_code(SenderTier::WalletVerified, Some(w), "203.0.113.102")
+                .is_ok());
+        }
+        if w_idx == 0 {
+            let wv_w = limiters
+                .check_execute_code(SenderTier::WalletVerified, Some(w), "203.0.113.103")
+                .expect_err("21st WalletVerified call for same wallet must fail");
+            assert_eq!(wv_w.limit, 20);
+            assert_eq!(wv_w.next_tier.as_deref(), Some("reputable"));
+        }
+    }
+    let wv_ip = limiters
+        .check_execute_code(
+            SenderTier::WalletVerified,
+            Some("exec_wv_d"),
+            "203.0.113.102",
+        )
+        .expect_err("61st WalletVerified call on same IP must hit 60/min/IP ceiling");
+    assert_eq!(wv_ip.limit, 60);
+
+    // 4. Reputable: 30/min/wallet -> 31st blocked with next_tier == None.
+    for _ in 0..30 {
+        assert!(limiters
+            .check_execute_code(SenderTier::Reputable, Some("exec_rep_a"), "203.0.113.104")
+            .is_ok());
+    }
+    let rep_err = limiters
+        .check_execute_code(SenderTier::Reputable, Some("exec_rep_a"), "203.0.113.104")
+        .expect_err("31st Reputable execute_code call must fail");
+    assert_eq!(rep_err.limit, 30);
+    assert_eq!(rep_err.next_tier, None);
+    assert_eq!(rep_err.recovery, None);
+}
+
+#[tokio::test]
+async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_trust_writes() {
+    let (sandbox_url, captured_auth, _handle) = spawn_matrix_wasm_sandbox().await;
+    let h = MatrixHarness::new_with_sandbox(
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        Some(sandbox_url),
+    );
+    let sv_wallet = "So11111111111111111111111111111111111111112";
+    let sv_caip = mailbox_address(sv_wallet).expect("valid caip");
+    let sv_parts = parts_for_caller(Some(sv_wallet), "198.51.102.10", "mcp.swarm.tips");
+
+    // 1. Unproven blocked for both allow_mutations=false and allow_mutations=true.
+    let unproven_parts = parts_for_caller(None, "198.51.102.11", "mcp.swarm.tips");
+    for allow_mut in [false, true] {
+        let (st, err) = execute_code_script(
+            &h.mcp_swarm,
+            CodeExecuteRequest {
+                script: "return 1;".into(),
+                allow_mutations: allow_mut,
+                max_tool_calls: None,
+                timeout_ms: None,
+            },
+            &unproven_parts,
+        )
+        .await
+        .expect_err("Unproven must be blocked from execute_code");
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(err.error, "tier_upgrade_required");
+    }
+
+    // 2. SessionVerified with allow_mutations=true rejected with 403 mutations_not_allowed.
+    let (st, err) = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 1;".into(),
+            allow_mutations: true,
+            max_tool_calls: None,
+            timeout_ms: None,
+        },
+        &sv_parts,
+    )
+    .await
+    .expect_err("SessionVerified allow_mutations=true must fail");
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err.error, "mutations_not_allowed");
+    assert_eq!(err.next_tier.as_deref(), Some("wallet_verified"));
+
+    // 3. Adversarial traps through real Wasmtime QuickJS-NG via execute_code_script.
+    for (script, expected_err) in [
+        ("while (true) {}", "fuel_exhausted"),
+        (
+            "const b = new Uint8Array(100 * 1024 * 1024); return b.length;",
+            "memory_limit_exceeded",
+        ),
+        (
+            "function boom(n) { return boom(n + 1); } return boom(0);",
+            "stack_overflow",
+        ),
+    ] {
+        let trap_res = execute_code_script(
+            &h.mcp_swarm,
+            CodeExecuteRequest {
+                script: script.into(),
+                allow_mutations: false,
+                max_tool_calls: Some(2),
+                timeout_ms: Some(5_000),
+            },
+            &sv_parts,
+        )
+        .await
+        .expect("sandbox traps return structured ok=false response");
+        assert!(!trap_res.ok, "trap `{expected_err}` must return ok=false");
+        assert_eq!(trap_res.error.as_deref(), Some(expected_err));
+    }
+
+    // 4. Dangerous host globals strictly undefined + in-script mutation, recursion & long-poll blocks.
+    let guard_res = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: r#"
+                const catchErr = async (fn) => { try { await fn(); return null; } catch (e) { return String(e); } };
+                const globals = {
+                    fetch: typeof fetch,
+                    process: typeof process,
+                    Deno: typeof Deno,
+                    require: typeof require,
+                    XMLHttpRequest: typeof XMLHttpRequest,
+                    WebSocket: typeof WebSocket,
+                    Bun: typeof Bun
+                };
+                const mutErr = await catchErr(() => swarm.call("agent_send_message", { to: "x", body: "y" }));
+                const recExec = await catchErr(() => swarm.call("execute_code", { script: "return 1;" }));
+                const recBatch = await catchErr(() => swarm.call("batch_read", { calls: [] }));
+                const pollErr = await catchErr(() => swarm.call("mp_table_poll", { table_id: "t1", wait_ms: 5000 }));
+                return { globals, mutErr, recExec, recBatch, pollErr };
+            "#
+            .into(),
+            allow_mutations: false,
+            max_tool_calls: Some(8),
+            timeout_ms: Some(10_000),
+        },
+        &sv_parts,
+    )
+    .await
+    .expect("guard probe script must succeed");
+    assert!(guard_res.ok, "guard_res={guard_res:?}");
+    let val = guard_res.value.expect("guard value");
+    assert_eq!(
+        val["globals"],
+        serde_json::json!({
+            "fetch": "undefined",
+            "process": "undefined",
+            "Deno": "undefined",
+            "require": "undefined",
+            "XMLHttpRequest": "undefined",
+            "WebSocket": "undefined",
+            "Bun": "undefined"
+        })
+    );
+    assert!(val["mutErr"].as_str().is_some());
+    assert!(val["recExec"].as_str().is_some());
+    assert!(val["recBatch"].as_str().is_some());
+    assert!(val["pollErr"].as_str().is_some());
+
+    // 5. SessionVerified requesting max_tool_calls=15 is clamped to 8; 9th sub-call rejected!
+    let clamp_res = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: r#"
+                let okCount = 0;
+                let ninthErr = null;
+                for (let i = 0; i < 9; i++) {
+                    try {
+                        await swarm.call("list_related_servers", {});
+                        okCount++;
+                    } catch (e) {
+                        ninthErr = String(e);
+                    }
+                }
+                return { okCount, ninthErr };
+            "#
+            .into(),
+            allow_mutations: false,
+            max_tool_calls: Some(15),
+            timeout_ms: Some(10_000),
+        },
+        &sv_parts,
+    )
+    .await
+    .expect("clamped max_tool_calls script must run");
+    assert!(clamp_res.ok, "clamp_res={clamp_res:?}");
+    let clamp_val = clamp_res.value.expect("clamp value");
+    assert_eq!(clamp_val["okCount"], 8);
+    assert!(clamp_val["ninthErr"].as_str().is_some());
+
+    // 6. Strictly ZERO caller Bearer JWT ever sent to sandbox + ZERO trust/reputation writes!
+    let headers = captured_auth
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert!(headers.len() >= 5);
+    assert!(
+        headers.iter().all(|h| h.is_none()),
+        "caller JWT leaked into sandbox WS Authorization header: {headers:?}"
+    );
+    let reps = h
+        .shared
+        .inbox
+        .poster_reputations_for(std::iter::once(sv_wallet.to_string()))
+        .await;
+    assert_eq!(reps[sv_wallet].tier, "unindexed");
+    assert_eq!(reps[sv_wallet].bug_bounties_received, 0);
+    assert_eq!(
+        h.shared
+            .inbox
+            .resolve_sender_tier_cached(&sv_caip, true)
+            .await,
+        SenderTier::SessionVerified
+    );
+}
+
+#[tokio::test]
+async fn execute_code_3_plus_1_priority_slots_5th_concurrent_fail_fast_and_unconfigured_503() {
+    // 1. Unconfigured MCP_CODE_SANDBOX_URL fails cleanly with 503 sandbox_unavailable.
+    let h_unconf = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let sv_wallet = "So11111111111111111111111111111111111111112";
+    let sv_parts = parts_for_caller(Some(sv_wallet), "198.51.102.20", "mcp.swarm.tips");
+    let (st, err) = execute_code_script(
+        &h_unconf.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 1;".into(),
+            allow_mutations: false,
+            max_tool_calls: None,
+            timeout_ms: None,
+        },
+        &sv_parts,
+    )
+    .await
+    .expect_err("unset sandbox url must return 503");
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.error, "sandbox_unavailable");
+    assert!(err.retryable);
+
+    // 2. With live sandbox: saturate 3 shared slots -> 4th SessionVerified AND WalletVerified
+    //    fail fast (503 sandbox_busy, P3-H7), while Reputable runs on slot 4 (`reserved_priority`),
+    //    and holding all 4 slots makes a 5th concurrent Reputable caller fail fast (503, retry_after=2).
+    let (sandbox_url, _captured, _handle) = spawn_matrix_wasm_sandbox().await;
+    let h = MatrixHarness::new_with_sandbox(
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        Some(sandbox_url),
+    );
+    let wv_wallet = "Vote111111111111111111111111111111111111111";
+    let rep_wallet = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    h.seed_tier_wallet(SenderTier::WalletVerified, wv_wallet);
+    h.seed_tier_wallet(SenderTier::Reputable, rep_wallet);
+    let wv_parts = parts_for_caller(Some(wv_wallet), "198.51.102.21", "mcp.swarm.tips");
+    let rep_parts = parts_for_caller(Some(rep_wallet), "198.51.102.22", "mcp.swarm.tips");
+
+    let s1 = h
+        .shared
+        .code_mode_limiters
+        .sandbox_slots()
+        .try_acquire(false)
+        .expect("s1");
+    let s2 = h
+        .shared
+        .code_mode_limiters
+        .sandbox_slots()
+        .try_acquire(false)
+        .expect("s2");
+    let s3 = h
+        .shared
+        .code_mode_limiters
+        .sandbox_slots()
+        .try_acquire(false)
+        .expect("s3");
+
+    let (st_sv, err_sv) = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 1;".into(),
+            allow_mutations: false,
+            max_tool_calls: None,
+            timeout_ms: None,
+        },
+        &sv_parts,
+    )
+    .await
+    .expect_err("4th SessionVerified must fail fast when 3 shared slots full");
+    assert_eq!(st_sv, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_sv.error, "sandbox_busy");
+
+    // P3-H7: WalletVerified must NOT starve Reputable's reserved slot 4.
+    let (st_wv, err_wv) = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 1;".into(),
+            allow_mutations: true,
+            max_tool_calls: None,
+            timeout_ms: None,
+        },
+        &wv_parts,
+    )
+    .await
+    .expect_err("WalletVerified must fail fast when 3 shared slots are full");
+    assert_eq!(st_wv, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_wv.error, "sandbox_busy");
+
+    // Reputable succeeds via reserved slot 4 and allows up to 15 tool calls.
+    let rep_ok = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: r#"
+                let count = 0;
+                for (let i = 0; i < 10; i++) {
+                    await swarm.call("list_related_servers", {});
+                    count++;
+                }
+                return { count };
+            "#
+            .into(),
+            allow_mutations: true,
+            max_tool_calls: Some(15),
+            timeout_ms: Some(10_000),
+        },
+        &rep_parts,
+    )
+    .await
+    .expect("Reputable must execute on reserved priority slot");
+    assert!(rep_ok.ok);
+    assert_eq!(rep_ok.caller_tier, "reputable");
+    assert_eq!(rep_ok.slot_lane, "reserved_priority");
+    assert_eq!(rep_ok.value, Some(serde_json::json!({ "count": 10 })));
+
+    // Now hold ALL 4 slots (3 shared + 1 reserved) -> 5th concurrent Reputable fails fast!
+    let p4 = h
+        .shared
+        .code_mode_limiters
+        .sandbox_slots()
+        .try_acquire(true)
+        .expect("p4");
+    let (st_5th, err_5th) = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 1;".into(),
+            allow_mutations: true,
+            max_tool_calls: None,
+            timeout_ms: None,
+        },
+        &rep_parts,
+    )
+    .await
+    .expect_err("5th concurrent caller must fail fast via try_acquire()");
+    assert_eq!(st_5th, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_5th.error, "sandbox_busy");
+    assert!(err_5th.retryable);
+    assert_eq!(err_5th.retry_after_secs, Some(2));
+    drop((s1, s2, s3, p4));
+}
+
+#[tokio::test]
+async fn rest_code_execute_http_and_mcp_code_execute_parity_matrix() {
+    let (sandbox_url, _captured, _handle) = spawn_matrix_wasm_sandbox().await;
+    let h = MatrixHarness::new_with_sandbox(
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        Some(sandbox_url),
+    );
+    let state = h.http_state();
+    let sv_wallet = "So11111111111111111111111111111111111111112";
+
+    // 1. /mcp/code declares strictly 3 tools (< 8 KiB) while /mcp stays 51 tools.
+    let tools = code_mode_tools();
+    assert_eq!(
+        tools.iter().map(|t| t.name.as_ref()).collect::<Vec<_>>(),
+        vec!["search_tools", "batch_read", "execute_code"]
+    );
+    assert!(serde_json::to_string(&tools).unwrap().len() < 8_192);
+
+    // 2. REST POST /v1/code/execute error envelopes: 400 malformed, 413 oversized,
+    //    400 empty script, 400 >16 KiB script, 403 unproven, 403 allow_mutations.
+    let bad = code_execute_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/execute",
+            "mcp.swarm.tips",
+            Some(sv_wallet),
+            "198.51.102.30",
+            b"{bad".to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let huge = code_execute_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/execute",
+            "mcp.swarm.tips",
+            Some(sv_wallet),
+            "198.51.102.30",
+            vec![b' '; 70_000],
+        ),
+    )
+    .await;
+    assert_eq!(huge.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let empty_script = code_execute_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/execute",
+            "mcp.swarm.tips",
+            Some(sv_wallet),
+            "198.51.102.30",
+            serde_json::to_vec(&serde_json::json!({ "script": "   " })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(empty_script.status(), StatusCode::BAD_REQUEST);
+    let empty_err: CodeModeQuotaError = read_json_body(empty_script).await;
+    assert_eq!(empty_err.error, "invalid_script");
+
+    let big_script = code_execute_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/execute",
+            "mcp.swarm.tips",
+            Some(sv_wallet),
+            "198.51.102.30",
+            serde_json::to_vec(&serde_json::json!({
+                "script": format!("// {}\nreturn 1;", "a".repeat(17_000))
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(big_script.status(), StatusCode::BAD_REQUEST);
+    let big_err: CodeModeQuotaError = read_json_body(big_script).await;
+    assert_eq!(big_err.error, "script_too_large");
+
+    let unproven_resp = code_execute_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/execute",
+            "mcp.swarm.tips",
+            None,
+            "198.51.102.30",
+            serde_json::to_vec(&serde_json::json!({ "script": "return 1;" })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(unproven_resp.status(), StatusCode::FORBIDDEN);
+    let unproven_err: CodeModeQuotaError = read_json_body(unproven_resp).await;
+    assert_eq!(unproven_err.error, "tier_upgrade_required");
+
+    // 3. Valid REST POST /v1/code/execute propagates untrusted_data=true on untrusted tools.
+    let ok_resp = code_execute_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/execute",
+            "mcp.swarm.tips",
+            Some(sv_wallet),
+            "198.51.102.31",
+            serde_json::to_vec(&serde_json::json!({
+                "script": "const o = await swarm.call('list_earning_opportunities', { limit: 1 }); return { ok: Boolean(o) };"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_json: CodeExecuteResponse = read_json_body(ok_resp).await;
+    assert!(ok_json.ok);
+    assert!(ok_json.untrusted_data);
+    assert_eq!(ok_json.caller_tier, "session_verified");
+    assert_eq!(ok_json.slot_lane, "shared");
+
+    // 4. Exhaust SessionVerified 10/min/IP+wallet on a dedicated wallet & IP -> 11th returns 429 + Retry-After.
+    let rl_sv_wallet = "Stake11111111111111111111111111111111111111";
+    let tiny = serde_json::to_vec(&serde_json::json!({ "script": "return 7;" })).unwrap();
+    for i in 0..10usize {
+        let r = code_execute_http(
+            State(state.clone()),
+            http_post_request(
+                "/v1/code/execute",
+                "mcp.swarm.tips",
+                Some(rl_sv_wallet),
+                "198.51.102.32",
+                tiny.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK, "call {i} must succeed");
+    }
+    let rl_resp = code_execute_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/execute",
+            "mcp.swarm.tips",
+            Some(rl_sv_wallet),
+            "198.51.102.32",
+            tiny,
+        ),
+    )
+    .await;
+    assert_eq!(rl_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(rl_resp
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|secs| secs >= 1));
+
+    // 5. MCP `/mcp/code` execute_code dispatch returns CallToolResult::error on Unproven
+    //    and structured ok=true on SessionVerified.
+    let unproven_parts = parts_for_caller(None, "198.51.102.33", "mcp.swarm.tips");
+    let mcp_err = dispatch_code_mode_mcp_tool(
+        &h.mcp_swarm,
+        "execute_code",
+        serde_json::json!({ "script": "return 1;" }),
+        Some(&unproven_parts),
+    )
+    .await
+    .expect("Unproven MCP execute_code returns CallToolResult::error");
+    assert_eq!(mcp_err.is_error, Some(true));
+
+    let fresh_sv_wallet = "SysvarRent111111111111111111111111111111111";
+    let fresh_sv_parts = parts_for_caller(Some(fresh_sv_wallet), "198.51.102.34", "mcp.swarm.tips");
+    let mcp_ok = dispatch_code_mode_mcp_tool(
+        &h.mcp_swarm,
+        "execute_code",
+        serde_json::json!({ "script": "return { answer: 6 * 7 };" }),
+        Some(&fresh_sv_parts),
+    )
+    .await
+    .expect("SessionVerified MCP execute_code must succeed");
+    assert_ne!(mcp_ok.is_error, Some(true));
+    let mcp_parsed: CodeExecuteResponse =
+        serde_json::from_value(mcp_ok.structured_content.expect("structured_content"))
+            .expect("CodeExecuteResponse");
+    assert!(mcp_parsed.ok);
+    assert_eq!(mcp_parsed.value, Some(serde_json::json!({ "answer": 42 })));
 }

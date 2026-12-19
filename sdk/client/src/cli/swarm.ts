@@ -105,7 +105,11 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     if (eqIndex !== -1) {
       const key = token.slice(0, eqIndex);
       const val = token.slice(eqIndex + 1);
-      flags.set(key, val);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags.set(key, parseStrictBooleanFlagValue(key, val));
+      } else {
+        flags.set(key, val);
+      }
       continue;
     }
     if (BOOLEAN_FLAGS.has(token)) {
@@ -121,6 +125,22 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   }
 
   return { positionals, flags };
+}
+
+function parseStrictBooleanFlagValue(name: string, raw: string): boolean {
+  const norm = raw.trim().toLowerCase();
+  if (norm === "true" || norm === "1" || norm === "yes") return true;
+  if (norm === "false" || norm === "0" || norm === "no") return false;
+  throw new CliUsageError(
+    `Invalid boolean value for ${name}: "${raw}" (expected true/false, 1/0, or yes/no).`,
+  );
+}
+
+function getBooleanFlag(flags: Map<string, string | boolean>, name: string): boolean | undefined {
+  const val = flags.get(name);
+  if (val === undefined) return undefined;
+  if (typeof val === "boolean") return val;
+  return parseStrictBooleanFlagValue(name, val);
 }
 
 function getStringFlag(flags: Map<string, string | boolean>, name: string): string | undefined {
@@ -2098,7 +2118,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const res = await agent.codemode.remoteSearch({
           query,
           category: getStringFlag(flags, "--category")?.trim(),
-          read_only: flags.get("--read-only") ? true : undefined,
+          read_only: getBooleanFlag(flags, "--read-only"),
           limit: getIntFlag(flags, "--limit"),
         });
         writeOutput(stdout, jsonMode, res);
@@ -2158,12 +2178,12 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         }
         const res = await agent.codemode.execute({
           script,
-          allow_mutations: Boolean(flags.get("--allow-mutations")),
+          allow_mutations: getBooleanFlag(flags, "--allow-mutations") ?? false,
           max_tool_calls: getIntFlag(flags, "--max-calls"),
           timeout_ms: getIntFlag(flags, "--timeout-ms"),
         });
         writeOutput(stdout, jsonMode, res);
-        return 0;
+        return res.ok ? 0 : 1;
       }
       if (sub === "triage") {
         const rawMinTrust = getStringFlag(flags, "--min-trust");
@@ -2183,7 +2203,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           chain: getStringFlag(flags, "--chain"),
           platform: getIntFlag(flags, "--platform"),
           maxPolicy: getIntFlag(flags, "--max-policy"),
-          openCompetitionOnly: Boolean(flags.get("--open-competition")),
+          openCompetitionOnly: getBooleanFlag(flags, "--open-competition") ?? false,
           limit: getIntFlag(flags, "--limit"),
         });
         writeOutput(stdout, jsonMode, res);

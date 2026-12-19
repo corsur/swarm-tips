@@ -103,7 +103,7 @@ describe("Generated Code Mode bindings & single-source tier quotas", () => {
       executeMaxCalls: 15,
       executeRpm: 20,
       executeAllowMutations: true,
-      executePrioritySlotEligible: true,
+      executePrioritySlotEligible: false,
     });
     expect(CODE_MODE_TIER_QUOTAS.reputable).toMatchObject({
       batchMaxCalls: 15,
@@ -711,5 +711,70 @@ describe("CLI swarm code subcommands", () => {
     expect(
       requests.some((r) => r.url.endsWith("/v1/code/execute") && r.auth === "Bearer jwt-agent"),
     ).toBe(true);
+  });
+
+  it("P3-M6 & P3-L3: strictly parses --allow-mutations=false, rejects invalid bools, and exits 1 on ok=false", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let returnOk = true;
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          ok: returnOk,
+          value: returnOk ? { ok: true } : undefined,
+          error: returnOk ? undefined : "fuel_exhausted",
+          message: returnOk ? undefined : "script exceeded fuel limit",
+          caller_tier: "session_verified",
+          limits: {
+            caller_tier: "session_verified",
+            batch_max_calls: 10,
+            batch_per_min: 20,
+            execute_allowed: true,
+            execute_allow_mutations: false,
+            execute_max_tool_calls: 8,
+            execute_per_min: 10,
+            execute_priority_slot: false,
+            max_concurrent_subcalls: 2,
+            max_reputation_rpc_subcalls: 3,
+            max_response_bytes: 65536,
+          },
+          slot_lane: "shared",
+          fuel_consumed: 50000000,
+          elapsed_ms: 12,
+          tool_calls_made: 0,
+          tool_trace: [],
+          untrusted_data: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    // 1. `--allow-mutations=false` MUST send `allow_mutations: false` (never truthy string!)
+    const falseIo = makeMemoryIo(mockFetch);
+    const falseExit = await runSwarmCli(
+      ["code", "exec", "--script", "return 1;", "--allow-mutations=false", "--json"],
+      falseIo.io,
+    );
+    expect(falseExit).toBe(0);
+    expect(bodies[0]?.allow_mutations).toBe(false);
+
+    // 2. Invalid boolean value fails cleanly with usage exit code 2 without hitting network.
+    const badIo = makeMemoryIo(mockFetch);
+    const badExit = await runSwarmCli(
+      ["code", "exec", "--script", "return 1;", "--allow-mutations=maybe", "--json"],
+      badIo.io,
+    );
+    expect(badExit).toBe(2);
+    expect(bodies).toHaveLength(1);
+
+    // 3. When execute_code returns `ok: false`, CLI exits 1 (`P3-L3`).
+    returnOk = false;
+    const failIo = makeMemoryIo(mockFetch);
+    const failExit = await runSwarmCli(
+      ["code", "exec", "--script", "while(true){}", "--json"],
+      failIo.io,
+    );
+    expect(failExit).toBe(1);
+    expect(JSON.parse(failIo.stdout).error).toBe("fuel_exhausted");
   });
 });

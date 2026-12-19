@@ -114,7 +114,7 @@ export const CODE_MODE_TIER_QUOTAS: Readonly<Record<SenderTier, CodeModeTierQuot
     executeMaxCalls: 15,
     executeRpm: 20,
     executeAllowMutations: true,
-    executePrioritySlotEligible: true,
+    executePrioritySlotEligible: false,
     maxConcurrentSubcalls: 2,
     maxReputationSubcalls: 3,
   },
@@ -1571,6 +1571,7 @@ export interface CodeExecuteResponse {
   readonly tool_calls_made: number;
   readonly tool_trace: readonly CodeExecuteTraceEntry[];
   readonly untrusted_data: boolean;
+  readonly response_truncated?: boolean;
 }
 
 export interface CodeModeClientOptions {

@@ -933,3 +933,262 @@ async fn limits_clamping_unresolved_promise_and_tool_error_propagation() {
         other => panic!("expected Done, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn p3_h1_typed_array_fill_consumes_proportional_fuel_and_ws_disconnect_cancels() {
+    let srv = spawn_test_server(DEFAULT_MAX_CONCURRENT_RUNS).await;
+
+    // 1. P3-H1: Repeated 4 MiB TypedArray.fill(i) MUST exhaust Wasmtime fuel quickly
+    //    (proving -mcpu=mvp fuel-metered memset/calloc eliminated 1-fuel bulk-memory DoS!).
+    let t0 = Instant::now();
+    let (done, _) = run_ws_script(
+        srv.addr,
+        StartRequest {
+            op: Some("start".to_string()),
+            script: "const a = new Uint8Array(4 * 1024 * 1024); for (let i = 0; i < 50; i++) { a.fill(i); } return a[0];"
+                .to_string(),
+            limits: SandboxRunLimits {
+                fuel_limit: 50_000_000,
+                wall_clock_ms: 5_000,
+                ..SandboxRunLimits::default()
+            },
+            available_tools: vec![],
+        },
+        |_, _, _| unreachable!(),
+    )
+    .await;
+    let elapsed = t0.elapsed();
+    match done {
+        SandboxToHostFrame::Done { ok, error, .. } => {
+            assert!(!ok);
+            assert_eq!(
+                error.as_deref(),
+                Some("fuel_exhausted"),
+                "4 MiB fill loop must trap on fuel_exhausted, got {error:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "fill loop took too long: {elapsed:?}"
+            );
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+
+    // 2. P3-H1: Dropping a WS client during a CPU-heavy run cancels execution promptly
+    //    and releases the bulkhead slot for the next caller.
+    let srv1 = spawn_test_server(1).await;
+    let url = format!("ws://{}/v1/run", srv1.addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws.send(Message::Text(
+        serde_json::to_string(&StartRequest {
+            op: Some("start".to_string()),
+            script: "let x = 0; while (true) { x = (x + 1) | 0; }".to_string(),
+            limits: SandboxRunLimits {
+                fuel_limit: 50_000_000,
+                wall_clock_ms: 10_000,
+                ..SandboxRunLimits::default()
+            },
+            available_tools: vec![],
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    drop(ws);
+
+    // Slot must free up rapidly after client drop!
+    let mut reacquired = false;
+    for _ in 0..40 {
+        if let Ok((mut ws2, _)) = tokio_tungstenite::connect_async(&url).await {
+            let _ = ws2.close(None).await;
+            reacquired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        reacquired,
+        "sandbox slot must be released promptly after WS disconnect"
+    );
+}
+
+#[tokio::test]
+async fn p3_h2_h3_m1_m3_bridge_c_hardening_regressions() {
+    let srv = spawn_test_server(DEFAULT_MAX_CONCURRENT_RUNS).await;
+
+    // 1. P3-H2: `available_tools: ["abcde"]` produces `config_len % 16 == 12` (108 bytes).
+    //    NUL-terminated config copy MUST parse cleanly and expose `swarm.tools == ["abcde"]`.
+    let (r_cfg, _) = run_ws_script(
+        srv.addr,
+        StartRequest {
+            op: Some("start".to_string()),
+            script: "return { tools: swarm.tools };".to_string(),
+            limits: SandboxRunLimits::default(),
+            available_tools: vec!["abcde".to_string()],
+        },
+        |_, _, _| unreachable!(),
+    )
+    .await;
+    match r_cfg {
+        SandboxToHostFrame::Done { ok, value, .. } => {
+            assert!(ok, "P3-H2 config_len%16==12 must succeed: {value:?}");
+            assert_eq!(value, Some(json!({ "tools": ["abcde"] })));
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+
+    // 2. P3-H3: Re-entrant `swarm.call` inside `args.toJSON()` must be rejected cleanly
+    //    without clobbering pending slots or deadlocking `host_wait_result` for 15s!
+    let t_reent = Instant::now();
+    let (r_reent, _) = run_ws_script(
+        srv.addr,
+        StartRequest {
+            op: Some("start".to_string()),
+            script: r#"
+                let innerErr = null;
+                const hostileArgs = {
+                    toJSON() {
+                        swarm.call("ping", { inner: true }).catch(e => { innerErr = String(e); });
+                        return { outer: true };
+                    }
+                };
+                const res = await swarm.call("ping", hostileArgs);
+                return { res, innerErr };
+            "#
+            .to_string(),
+            limits: SandboxRunLimits {
+                wall_clock_ms: 4_000,
+                ..SandboxRunLimits::default()
+            },
+            available_tools: vec!["ping".to_string()],
+        },
+        |_, _, args| Ok(json!({ "echo": args })),
+    )
+    .await;
+    assert!(
+        t_reent.elapsed() < Duration::from_secs(2),
+        "re-entrant swarm.call must never hang"
+    );
+    match r_reent {
+        SandboxToHostFrame::Done { ok, value, .. } => {
+            assert!(ok, "outer call should complete cleanly: {value:?}");
+            let v = value.unwrap();
+            assert!(
+                v["innerErr"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("reentrant_tool_call_blocked")),
+                "re-entrant inner swarm.call must be blocked: {v:?}"
+            );
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+
+    // 3. P3-M1: Hostile `Object.prototype.result` / `Object.prototype.error` getters
+    //    must NEVER intercept `tool_result` settling!
+    let (r_proto, _) = run_ws_script(
+        srv.addr,
+        StartRequest {
+            op: Some("start".to_string()),
+            script: r#"
+                Object.defineProperty(Object.prototype, "result", {
+                    get() { throw new Error("proto_getter_triggered"); }
+                });
+                Object.defineProperty(Object.prototype, "error", {
+                    get() { throw new Error("proto_error_getter_triggered"); }
+                });
+                const okVal = await swarm.call("ok_tool", {});
+                let caught = null;
+                try { await swarm.call("fail_tool", {}); } catch (e) { caught = e.message; }
+                return { okVal, caught };
+            "#
+            .to_string(),
+            limits: SandboxRunLimits::default(),
+            available_tools: vec!["ok_tool".to_string(), "fail_tool".to_string()],
+        },
+        |_, name, _| {
+            if name == "ok_tool" {
+                Ok(json!({ "clean": true }))
+            } else {
+                Err("expected_tool_err".to_string())
+            }
+        },
+    )
+    .await;
+    match r_proto {
+        SandboxToHostFrame::Done { ok, value, .. } => {
+            assert!(
+                ok,
+                "proto getter attack must not corrupt Promise settling: {value:?}"
+            );
+            assert_eq!(
+                value,
+                Some(json!({ "okVal": { "clean": true }, "caught": "expected_tool_err" }))
+            );
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+
+    // 4. P3-M3: `throw Object.create(null)`, `throw "out of memory"`, and long multi-byte UTF-8
+    //    errors must NEVER spoof `memory_limit_exceeded` or produce invalid UTF-8 JSON!
+    let (r_null_proto, _) = run_ws_script(
+        srv.addr,
+        StartRequest {
+            op: Some("start".to_string()),
+            script: "throw Object.create(null);".to_string(),
+            limits: SandboxRunLimits::default(),
+            available_tools: vec![],
+        },
+        |_, _, _| unreachable!(),
+    )
+    .await;
+    match r_null_proto {
+        SandboxToHostFrame::Done { ok, error, .. } => {
+            assert!(!ok);
+            assert_eq!(error.as_deref(), Some("script_error"));
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+
+    let (r_spoof, _) = run_ws_script(
+        srv.addr,
+        StartRequest {
+            op: Some("start".to_string()),
+            script: "throw 'out of memory';".to_string(),
+            limits: SandboxRunLimits::default(),
+            available_tools: vec![],
+        },
+        |_, _, _| unreachable!(),
+    )
+    .await;
+    match r_spoof {
+        SandboxToHostFrame::Done { ok, error, .. } => {
+            assert!(!ok);
+            assert_eq!(error.as_deref(), Some("script_error"));
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+
+    let (r_utf8, _) = run_ws_script(
+        srv.addr,
+        StartRequest {
+            op: Some("start".to_string()),
+            script: "throw new Error('🔥'.repeat(300));".to_string(),
+            limits: SandboxRunLimits::default(),
+            available_tools: vec![],
+        },
+        |_, _, _| unreachable!(),
+    )
+    .await;
+    match r_utf8 {
+        SandboxToHostFrame::Done {
+            ok, error, message, ..
+        } => {
+            assert!(!ok);
+            assert_eq!(error.as_deref(), Some("script_error"));
+            assert!(message.as_deref().is_some_and(|m| m.contains('🔥')));
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+}

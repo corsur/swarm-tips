@@ -235,6 +235,7 @@ export interface OpenApiSchemas {
     limits: OpenApiSchemas["CodeModeCallerLimits"];
     message?: string | null;
     ok: boolean;
+    response_truncated?: boolean | null;
     slot_lane: string;
     tool_calls_made: number;
     tool_trace: Array<OpenApiSchemas["CodeExecuteTraceEntry"]>;
