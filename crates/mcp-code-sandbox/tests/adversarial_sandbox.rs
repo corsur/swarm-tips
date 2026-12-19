@@ -1,5 +1,7 @@
 //! Adversarial and end-to-end WebSocket test suite for `mcp-code-sandbox`.
 
+#![cfg(feature = "runtime")]
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

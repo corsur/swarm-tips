@@ -2,11 +2,25 @@
 name = "mcp-code-sandbox"
 version = "0.1.0"
 edition = "2021"
-description = "Zero-IAM Wasmtime + QuickJS-NG WebSocket sandbox for Swarm Tips MCP Code Mode (Phase 3)"
+description = "Zero-IAM Wasmtime + QuickJS-NG WebSocket sandbox, WS RPC client, and 3+1 priority slot pool for Swarm Tips MCP Code Mode (Phase 3)"
 
 [[bin]]
 name = "mcp-code-sandbox"
 path = "src/main.rs"
+required-features = ["runtime"]
+
+[features]
+default = ["runtime"]
+# Full Wasmtime + QuickJS-NG server runtime. Callers such as `services/mcp-server`
+# can depend on `mcp-code-sandbox` with `default-features = false` to get `protocol`,
+# `client`, and `slots` without pulling Wasmtime/Cranelift into `combined-api`.
+runtime = [
+    "dep:axum",
+    "dep:hex",
+    "dep:sha2",
+    "dep:tracing-subscriber",
+    "dep:wasmtime",
+]
 
 [lints.rust]
 warnings = "deny"
@@ -16,17 +30,19 @@ all = "deny"
 
 [dependencies]
 anyhow = { workspace = true }
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws"], optional = true }
 futures-util = "0.3"
-hex = "0.4"
+hex = { version = "0.4", optional = true }
+http = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-wasmtime = { version = "36.0.24", default-features = false, features = [
+tracing-subscriber = { workspace = true, optional = true }
+wasmtime = { version = "36.0.24", default-features = false, optional = true, features = [
     "cranelift",
     "runtime",
     "async",
@@ -36,4 +52,3 @@ wasmtime = { version = "36.0.24", default-features = false, features = [
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
-tokio-tungstenite = "0.28"
