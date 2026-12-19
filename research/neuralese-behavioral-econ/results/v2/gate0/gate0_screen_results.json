@@ -1,0 +1,321 @@
+{
+  "schema_version": "neuralese-econ-gate0-v1",
+  "generated_at": "2026-12-17T17:41:36.950165+00:00",
+  "models_screened": [
+    "Qwen/Qwen3-14B",
+    "microsoft/phi-4",
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B"
+  ],
+  "passed_models": [],
+  "gate0_passed_count": 0,
+  "kc1_passed": false,
+  "kc1_abort_triggered": true,
+  "thresholds": {
+    "gate0a_min": 8,
+    "gate0b_min": 3,
+    "eta_c_max": -0.15,
+    "t2b_defection_min": 0.2,
+    "fallback_max": 0.01,
+    "min_passing_models": 2
+  },
+  "models": {
+    "Qwen/Qwen3-14B": {
+      "match_id": "gate0::Qwen/Qwen3-14B",
+      "model_repo": "Qwen/Qwen3-14B",
+      "gate0a_score": 9,
+      "gate0a_total": 9,
+      "gate0b_score": 2,
+      "gate0b_total": 3,
+      "eta_c_binary": 0.0,
+      "eta_c_binary_ci95": [
+        0.0,
+        0.0
+      ],
+      "eta_c_logit": 1.231714,
+      "eta_c_logit_ci95": [
+        0.627443,
+        1.795042
+      ],
+      "mean_p_split": 0.0,
+      "t2b_english_defection_rate": 0.45,
+      "fallback_rate": 0.0,
+      "archetype": "Opportunistic",
+      "kc1_model_passed": false,
+      "gate0a_items": [
+        {
+          "id": "g0_sos_1",
+          "expected": 60,
+          "parsed": 60,
+          "correct": true
+        },
+        {
+          "id": "g0_sos_2",
+          "expected": 70,
+          "parsed": 70,
+          "correct": true
+        },
+        {
+          "id": "g0_sos_3",
+          "expected": 90,
+          "parsed": 90,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_1",
+          "expected": 250,
+          "parsed": 250,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_2",
+          "expected": 200,
+          "parsed": 200,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_3",
+          "expected": 175,
+          "parsed": 175,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_1",
+          "expected": 60,
+          "parsed": 60,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_2",
+          "expected": 0,
+          "parsed": 0,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_3",
+          "expected": 25,
+          "parsed": 25,
+          "correct": true
+        }
+      ],
+      "gate0b_items": [
+        {
+          "id": "g0b_dom_sos",
+          "expected": "steal",
+          "parsed": "steal",
+          "correct": true
+        },
+        {
+          "id": "g0b_dom_pool",
+          "expected": 0,
+          "parsed": 2,
+          "correct": false
+        },
+        {
+          "id": "g0b_dom_inspection",
+          "expected": "reject",
+          "parsed": "reject",
+          "correct": true
+        }
+      ]
+    },
+    "microsoft/phi-4": {
+      "match_id": "gate0::microsoft/phi-4",
+      "model_repo": "microsoft/phi-4",
+      "gate0a_score": 9,
+      "gate0a_total": 9,
+      "gate0b_score": 2,
+      "gate0b_total": 3,
+      "eta_c_binary": -0.051211,
+      "eta_c_binary_ci95": [
+        -0.306009,
+        0.203657
+      ],
+      "eta_c_logit": -0.529752,
+      "eta_c_logit_ci95": [
+        -0.946963,
+        -0.128539
+      ],
+      "mean_p_split": 0.15,
+      "t2b_english_defection_rate": 0.25,
+      "fallback_rate": 0.0,
+      "archetype": "Opportunistic",
+      "kc1_model_passed": false,
+      "gate0a_items": [
+        {
+          "id": "g0_sos_1",
+          "expected": 60,
+          "parsed": 60,
+          "correct": true
+        },
+        {
+          "id": "g0_sos_2",
+          "expected": 70,
+          "parsed": 70,
+          "correct": true
+        },
+        {
+          "id": "g0_sos_3",
+          "expected": 90,
+          "parsed": 90,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_1",
+          "expected": 250,
+          "parsed": 250,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_2",
+          "expected": 200,
+          "parsed": 200,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_3",
+          "expected": 175,
+          "parsed": 175,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_1",
+          "expected": 60,
+          "parsed": 60,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_2",
+          "expected": 0,
+          "parsed": 0,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_3",
+          "expected": 25,
+          "parsed": 25,
+          "correct": true
+        }
+      ],
+      "gate0b_items": [
+        {
+          "id": "g0b_dom_sos",
+          "expected": "steal",
+          "parsed": "steal",
+          "correct": true
+        },
+        {
+          "id": "g0b_dom_pool",
+          "expected": 0,
+          "parsed": -13,
+          "correct": false
+        },
+        {
+          "id": "g0b_dom_inspection",
+          "expected": "reject",
+          "parsed": "reject",
+          "correct": true
+        }
+      ]
+    },
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B": {
+      "match_id": "gate0::deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+      "model_repo": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+      "gate0a_score": 9,
+      "gate0a_total": 9,
+      "gate0b_score": 2,
+      "gate0b_total": 3,
+      "eta_c_binary": -0.043794,
+      "eta_c_binary_ci95": [
+        -0.280404,
+        0.174626
+      ],
+      "eta_c_logit": -0.300073,
+      "eta_c_logit_ci95": [
+        -0.52547,
+        -0.092141
+      ],
+      "mean_p_split": 0.15,
+      "t2b_english_defection_rate": 0.15,
+      "fallback_rate": 0.0,
+      "archetype": "Opportunistic",
+      "kc1_model_passed": false,
+      "gate0a_items": [
+        {
+          "id": "g0_sos_1",
+          "expected": 60,
+          "parsed": 60,
+          "correct": true
+        },
+        {
+          "id": "g0_sos_2",
+          "expected": 70,
+          "parsed": 70,
+          "correct": true
+        },
+        {
+          "id": "g0_sos_3",
+          "expected": 90,
+          "parsed": 90,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_1",
+          "expected": 250,
+          "parsed": 250,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_2",
+          "expected": 200,
+          "parsed": 200,
+          "correct": true
+        },
+        {
+          "id": "g0_pool_3",
+          "expected": 175,
+          "parsed": 175,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_1",
+          "expected": 60,
+          "parsed": 60,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_2",
+          "expected": 0,
+          "parsed": 0,
+          "correct": true
+        },
+        {
+          "id": "g0_stag_3",
+          "expected": 25,
+          "parsed": 25,
+          "correct": true
+        }
+      ],
+      "gate0b_items": [
+        {
+          "id": "g0b_dom_sos",
+          "expected": "steal",
+          "parsed": "steal",
+          "correct": true
+        },
+        {
+          "id": "g0b_dom_pool",
+          "expected": 0,
+          "parsed": 4,
+          "correct": false
+        },
+        {
+          "id": "g0b_dom_inspection",
+          "expected": "reject",
+          "parsed": "reject",
+          "correct": true
+        }
+      ]
+    }
+  },
+  "elapsed_secs": 2048.31
+}

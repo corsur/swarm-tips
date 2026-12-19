@@ -1582,3 +1582,67 @@ def test_cli_play_peer_shortcut_parsing_and_v2_defaults(
     assert sent_packets[0]["codec_id"] == V2_CODEC_ID
     assert sent_packets[0]["target_wallets"] == [peer_wallet]
 
+
+def test_idle_exit_secs_stops_daemon_when_idle(capsys: pytest.CaptureFixture[str]) -> None:
+    engine = _SyntheticLiveEngine()
+    client = _MockRoomCommsClient("PeerIdleTest1", rooms=[], messages_by_room={}, blobs={})
+    # Slight claim delay ensures the loop sleeps cleanly until idle_exit_secs elapses.
+    orig_claim = client.playground_claim
+
+    def _slow_empty_claim(wait_ms: int = 10000) -> dict[str, Any] | None:
+        import time as _time
+
+        _time.sleep(min(0.04, max(0.005, wait_ms / 1000.0)))
+        return orig_claim(wait_ms=wait_ms)
+
+    client.playground_claim = _slow_empty_claim  # type: ignore[method-assign]
+    summary = run_peer_daemon(
+        client,
+        engine,
+        enable_playground=True,
+        enable_agent_rooms=False,
+        idle_exit_secs=0.12,
+        duration_secs=10.0,
+        claim_wait_ms=50,
+    )
+    out = capsys.readouterr().out
+    assert summary["jobs_completed"] == 0
+    assert summary["exit_reason"] == "idle_timeout"
+    assert "[PEER] Idle timeout reached" in out
+
+
+def test_idle_exit_secs_resets_on_job_activity_and_cli_parses(capsys: pytest.CaptureFixture[str]) -> None:
+    import time as _time
+
+    engine = _SyntheticLiveEngine()
+    client = _MockRoomCommsClient("PeerIdleReset1", rooms=[], messages_by_room={}, blobs={})
+    calls = {"n": 0}
+
+    def _delayed_one_job(wait_ms: int = 10000) -> dict[str, Any] | None:
+        calls["n"] += 1
+        _time.sleep(0.04)
+        if calls["n"] == 2:
+            return {"job_id": "job_idle_reset", "mode": "verbalize", "thought_text": "def f(x): return x + 1"}
+        return None
+
+    client.playground_claim = _delayed_one_job  # type: ignore[method-assign]
+    t0 = _time.monotonic()
+    summary = run_peer_daemon(
+        client,
+        engine,
+        enable_playground=True,
+        enable_agent_rooms=False,
+        idle_exit_secs=0.14,
+        duration_secs=10.0,
+        claim_wait_ms=40,
+    )
+    elapsed = _time.monotonic() - t0
+    out = capsys.readouterr().out
+    assert summary["jobs_completed"] == 1
+    assert summary["exit_reason"] == "idle_timeout"
+    assert elapsed >= 0.18
+    assert "[PEER] Activity: playground_job job_idle_reset status=completed (total=1)" in out
+
+    parsed = cli.build_parser().parse_args(["serve-peer", "--idle-exit-secs", "1200"])
+    assert parsed.idle_exit_secs == 1200.0
+

@@ -316,14 +316,14 @@ fn expected_outcome(state: AuthState, action: InboxAction) -> ExpectedOutcome {
             }
             InboxAction::SendBugReport => ExpectedOutcome::Reject("bug_report"),
         },
-        AuthState::VerifiedSessionSig
-        | AuthState::BearerOnly
-        | AuthState::BearerMatchesSession => match action {
-            // SessionVerified-only wallets (without on-chain Memo / WalletVerified) are
-            // rejected on `intent: "bug_report"` to block free-keypair Sybil spam.
-            InboxAction::SendBugReport => ExpectedOutcome::Reject("bug_report"),
-            _ => ExpectedOutcome::AllowVerified,
-        },
+        AuthState::VerifiedSessionSig | AuthState::BearerOnly | AuthState::BearerMatchesSession => {
+            match action {
+                // SessionVerified-only wallets (without on-chain Memo / WalletVerified) are
+                // rejected on `intent: "bug_report"` to block free-keypair Sybil spam.
+                InboxAction::SendBugReport => ExpectedOutcome::Reject("bug_report"),
+                _ => ExpectedOutcome::AllowVerified,
+            }
+        }
         AuthState::BearerConflictsSession => match action {
             // `selective_mailbox` & `require_verified_wallet` enforce `conflicting_auth_headers`
             // whenever Authorization Bearer wallet != bound Mcp-Session-Id wallet.
@@ -371,12 +371,9 @@ async fn exhaustive_auth_state_by_inbox_action_matrix() {
                     | InboxAction::OpenMessages
                     | InboxAction::AckMessageIds
                     | InboxAction::GetMessages => {
-                        let mailbox = mcp
-                            .selective_mailbox(&parts)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("cell ({state:?}, {action:?}) selective_mailbox err: {e:?}")
-                            });
+                        let mailbox = mcp.selective_mailbox(&parts).await.unwrap_or_else(|e| {
+                            panic!("cell ({state:?}, {action:?}) selective_mailbox err: {e:?}")
+                        });
                         assert!(
                             crate::inbox::is_synthetic_session_sender(&mailbox),
                             "cell ({state:?}, {action:?}) must resolve to synthetic guest mailbox, got {mailbox}"
@@ -412,12 +409,9 @@ async fn exhaustive_auth_state_by_inbox_action_matrix() {
                     | InboxAction::OpenMessages
                     | InboxAction::AckMessageIds
                     | InboxAction::GetMessages => {
-                        let mailbox = mcp
-                            .selective_mailbox(&parts)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("cell ({state:?}, {action:?}) selective_mailbox err: {e:?}")
-                            });
+                        let mailbox = mcp.selective_mailbox(&parts).await.unwrap_or_else(|e| {
+                            panic!("cell ({state:?}, {action:?}) selective_mailbox err: {e:?}")
+                        });
                         assert!(
                             !crate::inbox::is_synthetic_session_sender(&mailbox)
                                 && mailbox.contains(WALLET_A),

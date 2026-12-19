@@ -2,95 +2,52 @@
 
 *The generative structure of technical-interview problems, and the myth of company-specific preparation.*
 
-A paper + reproducible pipeline. Headline findings (see `paper.tex`): (1) big-tech firms are
-largely **interchangeable** in algorithmic interview profile — scheme-level bias-corrected Cramér's
-**V = 0.091** (95% bootstrap CI [0.06, 0.12], small at most); six of the seven are mutually
-indistinguishable and only **Uber** stands out (leaning on graph relaxation); (2) on a
-**pre-registered random sample** of 100 problems (seed fixed before the draw), **71 are one of
-four recursion schemes** — streaming fold, DP, graph relaxation, bisection — each backed by a proof:
-69 machine-checked here in Lean, 2 citing existing formal proofs of MST (LC 1489) / graph-bridges
-(LC 1192); 95% Wilson [0.61, 0.79]. The other 29 are a genuine tail (incl. Add Digits, whose optimal solution is an O(1) formula). Every classification was
-cross-checked against the problem's published editorial (`EDITORIAL_VERIFICATION.md`).
-So **~three-quarters of interview problems reduce to four ideas**, the streaming fold the
-single most common, unifying techniques memorized as unrelated (two-pointers, hashing, stack,
-prefix-sum, XOR, reversal).
+> **Status & Reproducibility Notice (Updated December 17, 2026):**
+> 1. **Manuscript Status — On Hold:** Following internal peer-review audit, this archival working draft is **On Hold** (not submitted to arXiv or SIGCSE/ITiCSE) pending: (i) a **paired-data statistical revision** accounting for overlapping problem appearances across the seven firms' lists (`n = 1,400` firm-problem entries over `769` distinct problems, rather than i.i.d. multinomial draws), (ii) an **independent human inter-rater ($\kappa$) check** on the scheme classifications, and (iii) stricter formal-specification auditing of the Lean 4 certificates (`proofs/Gate.lean`).
+> 2. **Reproducibility Scope (`data/frequencies.csv` Withheld):** Raw per-problem scrape data and `data/frequencies.csv` are withheld per platform terms of service. Consequently, empirical analysis scripts (`scripts/analyze.py`, `scripts/significance.py`, `scripts/company_analysis.py`, `scripts/sensitivity.py`) cannot be re-executed out-of-the-box from this public mirror without supplying local aggregate frequency tables; the pre-registered sample (`data/sample.csv`), surface labels (`data/labels.csv`), editorial verification log, and Lean 4 project (`proofs/`) remain publicly inspectable.
+
+**Swarm Tips Research** (`https://swarm.tips`)
+
+A working draft + archival pipeline. Headline findings in the June 2026 snapshot (`paper.tex`, subject to the On Hold revisions noted above): (1) big-tech firms are largely **interchangeable** in algorithmic interview profile — scheme-level bias-corrected Cramér's **V = 0.091** (95% bootstrap CI [0.06, 0.12], small at most); six of the seven are mutually indistinguishable and only **Uber** stands out (leaning on graph relaxation); (2) on a **pre-registered random sample** of 100 problems (seed fixed before the draw), **71 are classified as one of four recursion schemes** — streaming fold, DP, graph relaxation, bisection — backed by 69 Lean 4 certificates in `proofs/` and 2 citations to existing formal proofs of MST (LC 1489) / graph-bridges (LC 1192); 95% Wilson [0.61, 0.79]. The other 29 are a genuine tail (incl. Add Digits, whose optimal solution is an O(1) formula). Every classification was cross-checked against the problem's published editorial (`EDITORIAL_VERIFICATION.md`).
 
 ## The paper
 
 - `paper.tex` — single source, arXiv-safe preamble.
-- `./build.sh all` → `paper.pdf` (tectonic), `paper.html` + `paper.md` (pandoc, for blog).
-  - `./build.sh arxiv` — PDF only (upload `paper.tex` + `figs/*.png`; arXiv category **cs.CY**).
-  - `./build.sh blog` — HTML/Markdown for Substack / static site.
+- `./scripts/build.sh all` → `paper.pdf` (tectonic), `paper.html` + `paper.md` (pandoc, for blog).
+  - `./scripts/build.sh arxiv` — PDF only (upload `paper.tex` + `figs/*.png`; arXiv category **cs.CY**).
+  - `./scripts/build.sh blog` — HTML/Markdown for Substack / static site.
   - SIGCSE/ITiCSE short paper: trim the formal sections; the empirical half is the contribution.
 
 ## The pipeline
 
 ```
-data/raw/{company}__{window}.json   rank-ordered frequency lists (35 strata, 7 companies)
-data/raw/problems.json              num -> {name, diff}  (769 problems)
+data/raw/{company}__{window}.json   rank-ordered frequency lists (35 strata, 7 companies; withheld)
+data/raw/problems.json              num -> {name, diff}  (769 problems; withheld)
         │
-        ├── taxonomy.json           43 families -> 20 macros -> core/periphery
-        ├── do_labels.py            -> labels.csv   (num -> family; validated complete)
-        └── analyze.py              -> stats + figs + frequencies.csv
+        ├── data/taxonomy.json      43 families -> 20 macros -> core/periphery
+        ├── data/labels.csv         num -> family; validated complete
+        └── scripts/analyze.py      -> stats + figs + frequencies.csv (requires local data)
 ```
 
-- **`do_labels.py`** — the labeling (simplest interviewer-accepted solution rule). Validates
-  every problem is covered with a valid family. (`make_labels.py` emits a blank template.)
-- **`analyze.py`** — permutation test + Cramér's V, BH-corrected pairwise, core/periphery,
-  family concentration, PCA. `python analyze.py --window six-months --weight count`.
-  `--weight rank` is the robustness pass.
-- **`lproofs/`** — Lean 4 / Mathlib project (build: `cd lproofs && lake build`; all standard
-  axioms, no `sorry`).
-  - **`lake exe gate`** — the mechanical genuineness gate (added 2026-07-19, replacing the former
-    hand-maintained `NOT_GENUINE` blacklist in `build_manifest.py`). A Lean metaprogram recomputes
-    every certificate's verdict from the **elaborated environment**: the file designates `sol`;
-    the *types* of `cls` and `corr` reference it; a closed kernel-checked **ground-instance
-    theorem** (`vec*`) evaluates `sol` on a concrete input (usually the problem's published
-    example — an abstract placeholder cannot produce one); and the transitive axiom closure of
-    all three stays within `{propext, Quot.sound, Classical.choice}` (mechanically rejecting
-    `sorry` and `native_decide`). Emits `gate.csv`, consumed by `build_manifest.py`; all 69
-    in-sample certs pass, and every certificate the 2026-06-19 panel had blacklisted fails the
-    gate naturally, with no list consulted.
-  - Deferred (recorded, not planned): a mutation harness (corr must fail on a gutted `sol`) is
-    largely subsumed by the gate's sol-reference check — definitional mutants already break the
-    `rfl`/`unfold`-tied proofs; its only residual value is against self-referentially trivial
-    `corr` statements (e.g. `sol xs = sol xs`), which no current certificate has.
-  - `Generators.lean` — `range_fold` (group scan), `agg_hom` (semiring polymorphism), `bellman_*` (relaxation = least fixpoint).
-  - `Classify.lean` — per-problem classification certs (Climbing Stairs = DP fold, Range Sum = scan, reachability = lfp).
-  - `Patterns.lean` — the **four recursion schemes** (~80% of load): `IsFold` with 5 instances proving prefix-sum/XOR/reverse/running-max/seen-set are *one fold* (the merge); `bisection_threshold`/`bisection_isLeast` (binary search); `depth_isCata` (tree), `subsets_card` (backtracking).
+- **`scripts/analyze.py`** — permutation test + Cramér's V, BH-corrected pairwise, core/periphery, family concentration, PCA (`python scripts/analyze.py --window six-months --weight count`; requires local `data/frequencies.csv`). `--weight rank` is the robustness pass.
+- **`proofs/`** — Lean 4 / Mathlib project (build: `cd proofs && lake build`; all standard axioms, no `sorry`).
+  - **`lake exe gate`** — mechanical certificate check (`proofs/Gate.lean`) verifying that each certificate designates `sol`, that `cls` and `corr` reference `sol`, that a ground-instance theorem (`vec*`) evaluates `sol` on a concrete input, and that transitive axioms stay within `{propext, Quot.sound, Classical.choice}`. Emits `proofs/gate.csv`, consumed by `scripts/build_manifest.py`. *(Note: as flagged in the On Hold notice above, `Gate.lean` does not yet enforce non-triviality or scheme-predicate usage across all `cls` theorems.)*
+  - `proofs/Lproofs/Generators.lean` — `range_fold` (group scan), `agg_hom` (semiring polymorphism), `bellman_*` (relaxation = least fixpoint).
+  - `proofs/Lproofs/Classify.lean` — per-problem classification certs (Climbing Stairs = DP fold, Range Sum = scan, reachability = lfp).
+  - `proofs/Lproofs/Patterns.lean` — the **four recursion schemes**: `IsFold` with 5 instances proving prefix-sum/XOR/reverse/running-max/seen-set are *one fold*; `bisection_threshold`/`bisection_isLeast` (binary search); `depth_isCata` (tree), `subsets_card` (backtracking).
 
-## Headline numbers (data snapshot June 2026)
+## Headline numbers (June 2026 Snapshot — Pending Paired-Data & $\kappa$ Revision)
 
-- Between-firm divergence (scheme level): **bias-corrected V = 0.091** (95% bootstrap CI
-  [0.06, 0.12], small at most) — the paper's headline (`significance.py`); the omnibus is
-  significant (6-month permutation **p = 0.0003**) yet the effect size is bounded below moderate.
-  The finer 20-family grouping is smaller still (V = 0.064, `--level family`).
-- Google/Amazon/Microsoft/Meta/Bloomberg/Apple: **mutually indistinguishable**. Uber is the lone
-  outlier (largest gap, vs Google, is a "small" effect).
-- Family concentration: **Gini 0.30**; 6 families = 50%, but **4 recursion schemes = ~82.3%** (fold 48.4, DP 18.0, relaxation 8.2, bisection 7.7; cross-check vs 4 empirical generators = 67.4%).
-- Algebraic fraction of load: **~30%** (semiring catamorphism + lattice fixpoint + monoid scan; ~20% strict) — a subset of the ~82% scheme-classifiable.
-- Label robustness: company-comparison headlines hold in **100%** of 2,000 Monte-Carlo relabelings; frequency-weighted four-scheme *load* coverage (a distinct measure from the 71/100 per-problem proof count) stays **79–84%** (`sensitivity.py`).
+- Between-firm divergence (scheme level): **bias-corrected V = 0.091** (95% bootstrap CI [0.06, 0.12], small at most) — `scripts/significance.py`; omnibus 6-month permutation **p = 0.0003** under i.i.d. cell resampling (paired-data revision pending). Finer 20-family grouping: V = 0.064 (`--level family`).
+- Google/Amazon/Microsoft/Meta/Bloomberg/Apple: **mutually indistinguishable** in the June 2026 snapshot. Uber is the lone outlier (largest gap, vs Google, is a "small" effect).
+- Family concentration: **Gini 0.30**; 6 families = 50%, vs. **4 recursion schemes = ~82.3%** (fold 48.4, DP 18.0, relaxation 8.2, bisection 7.7; cross-check vs 4 empirical generators = 67.4%).
+- Algebraic fraction of load: **~30%** (semiring catamorphism + lattice fixpoint + monoid scan; ~20% strict).
+- Label robustness: company-comparison headlines held in **100%** of 2,000 Monte-Carlo relabelings; frequency-weighted four-scheme *load* coverage stayed **79–84%** (`scripts/sensitivity.py`).
 
-## Status / before submission
+## Status
 
-Done: data, labeling, analysis, Lean core (**proof-classified coverage on the pre-registered sample
-(seed 20260619, fixed before drawing): 71/100 proven to be one of the four ideas — 69 machine-checked
-in Lean + 2 citation-backed (1489 MST → AFP Kruskal, 1192 bridges → AFP DFS_Framework); all 71 in-scheme
-classified, none refuted; the 29 tail genuinely outside the four (incl. 258 Add Digits, reclassified —
-optimal is O(1) arithmetic); old seed-7 76/100 was the best-of-2000
-draw and is discarded** — see PREREGISTRATION.md, CITATIONS.md, EDITORIAL_VERIFICATION.md; cls≡corr closed
-for the flagship folds Kadane/Product/Single Number), scheme-level
-residual figure, **label sensitivity** (`sensitivity.py`: every headline holds in 100% of 2,000
-relabelings), Related-work section + citations, draft. **Outstanding:** nothing blocking — the former
-κ item is closed: classification is settled per problem by the machine-checked certificates behind the
-mechanical gate (`lake exe gate`), so no second human rater is needed; the 2,000-draw sensitivity
-Monte-Carlo remains as robustness for the surface-family labels. Certificate
-strength (post-strengthening runs, 2026-07-19): 49/69 full correctness or complete characterization
-(incl. exact tree diameter via genuine path lengths), 20 exact identities of definitional-spec models
-(no algorithm/spec gap to close; platform acceptance is the implementation-correctness oracle), 2 with
-the classical content citation-closed (AFP TortoiseHare; Monad_Memo_DP LCS); see UPGRADE_PLAN.md.
+**On Hold (Archived Working Draft).** Completed in the June 2026 snapshot: pre-registered random sample (`PREREGISTRATION.md`, seed `20260619`), editorial cross-check (`EDITORIAL_VERIFICATION.md`), Lean 4 `proofs/` project (`69` certificates + `2` AFP citations), and draft manuscript (`paper.tex` / `paper.pdf`). **Required before any external submission:** (1) paired-data statistical tests respecting shared problem identities across the 7 firms (`769` distinct problems across `1,400` firm-problem entries), (2) independent human inter-rater reliability ($\kappa$) audit of problem-to-scheme assignments, and (3) strengthening `proofs/Gate.lean` and individual certificates so every `cls` theorem mechanically checks its target scheme predicate.
 
 ## Data / ToS
 
-Raw per-problem frequency tables are **withheld** (platform terms); only derived aggregates
-are published. `analyze.py` reproduces every number from the local data.
+Raw per-problem scrape JSONs and `data/frequencies.csv` are **withheld** under platform terms; derived labels (`data/labels.csv`), pre-registered sample (`data/sample.csv`), and Lean 4 formalizations (`proofs/`) are published. Re-running `scripts/analyze.py` and `scripts/significance.py` requires supplying local aggregate frequency tables.
