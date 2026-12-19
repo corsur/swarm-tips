@@ -3731,6 +3731,7 @@ async fn resolve_wallet_never_leaks_other_wallet_from_game_sessions_regression_4
         oracle_keypair: None,
         oracle_authority_pubkey: None,
         jwt_secret: None,
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
 
