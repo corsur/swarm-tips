@@ -687,4 +687,54 @@ mod tests {
         let result = find_timeout(&game, 99999);
         assert!(result.is_err(), "should error for Pending state");
     }
+
+    #[test]
+    fn assert_lamport_conservation_rejects_mismatched_total_regression_69f048d7() {
+        let stake = 20_000_000u64;
+        let one_winner = TimeoutOutcome::OneWinner {
+            winner_is_p1: true,
+            slashed_player: Pubkey::new_unique(),
+        };
+        let valid_resolved = TimeoutResult {
+            p1_won: true,
+            p2_won: false,
+            both_stakes: stake * 2,
+            pool_gain: 0,
+            slashed_player: Pubkey::new_unique(),
+        };
+        assert!(assert_lamport_conservation(&one_winner, &valid_resolved, 0, 0, stake).is_ok());
+
+        // Mismatched total (short by 1 lamport) must error ArithmeticOverflow.
+        let bad_resolved = TimeoutResult {
+            both_stakes: stake * 2 - 1,
+            ..valid_resolved
+        };
+        assert!(assert_lamport_conservation(&one_winner, &bad_resolved, 0, 0, stake).is_err());
+
+        // BothForfeited: treasury_share + tournament_share must equal 2 * stake.
+        let both_forfeited = TimeoutOutcome::BothForfeited;
+        let forfeit_resolved = TimeoutResult {
+            p1_won: false,
+            p2_won: false,
+            both_stakes: 0,
+            pool_gain: stake * 2,
+            slashed_player: Pubkey::default(),
+        };
+        assert!(assert_lamport_conservation(
+            &both_forfeited,
+            &forfeit_resolved,
+            stake,
+            stake,
+            stake
+        )
+        .is_ok());
+        assert!(assert_lamport_conservation(
+            &both_forfeited,
+            &forfeit_resolved,
+            stake,
+            stake - 1,
+            stake
+        )
+        .is_err());
+    }
 }

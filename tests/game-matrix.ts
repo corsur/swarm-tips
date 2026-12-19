@@ -151,3 +151,152 @@ describe("coordination-game same-chain (bankrun, harness)", () => {
     });
   });
 });
+
+describe("regression backfill: deposit_stake / deposit_stake_session stake migration (169e2805)", () => {
+  it("169e2805: re-depositing an unconsumed escrow after stake re-peg succeeds instead of StakeMismatch", async () => {
+    const { SystemProgram } = await import("@solana/web3.js");
+    const { assert } = await import("chai");
+
+    const handle = await startBankrun();
+    const treasury = Keypair.generate().publicKey;
+    const ctx = await setupGame(handle.runtime, { treasury, splitBps: 5000 });
+    const tournamentId = new BN(9169);
+    const tournamentPda = await createTournament(ctx, tournamentId);
+
+    const directPlayer = Keypair.generate();
+    const sessionPlayer = Keypair.generate();
+    const sessionKey = Keypair.generate();
+    await handle.runtime.fund(directPlayer.publicKey, 2 * LAMPORTS_PER_SOL);
+    await handle.runtime.fund(sessionPlayer.publicKey, 2 * LAMPORTS_PER_SOL);
+    await handle.runtime.fund(sessionKey.publicKey, 2 * LAMPORTS_PER_SOL);
+
+    const u64le = (n: bigint) => {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(n);
+      return b;
+    };
+    const directEscrow = ctx.rt.pda([
+      Buffer.from("escrow"),
+      u64le(BigInt(tournamentId.toString())),
+      directPlayer.publicKey.toBuffer(),
+    ]);
+    const sessionEscrow = ctx.rt.pda([
+      Buffer.from("escrow"),
+      u64le(BigInt(tournamentId.toString())),
+      sessionPlayer.publicKey.toBuffer(),
+    ]);
+    const sessionAuthority = ctx.rt.pda([
+      Buffer.from("game_session"),
+      sessionPlayer.publicKey.toBuffer(),
+      sessionKey.publicKey.toBuffer(),
+    ]);
+
+    // Authorize session key for sessionPlayer.
+    await ctx.rt.program.methods
+      .createPlayerSession()
+      .accountsPartial({
+        sessionAuthority,
+        player: sessionPlayer.publicKey,
+        sessionKey: sessionKey.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .signers([sessionPlayer])
+      .rpc();
+
+    // 1. Both players deposit at initial stake (50_000_000 lamports).
+    await ctx.rt.program.methods
+      .depositStake()
+      .accountsPartial({
+        escrow: directEscrow,
+        tournament: tournamentPda,
+        player: directPlayer.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .remainingAccounts([
+        { pubkey: ctx.globalConfigPda, isWritable: false, isSigner: false },
+      ])
+      .signers([directPlayer])
+      .rpc();
+
+    await ctx.rt.program.methods
+      .depositStakeSession()
+      .accountsPartial({
+        escrow: sessionEscrow,
+        tournament: tournamentPda,
+        globalConfig: ctx.globalConfigPda,
+        player: sessionPlayer.publicKey,
+        sessionAuthority,
+        sessionSigner: sessionKey.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .signers([sessionKey])
+      .rpc();
+
+    assert.equal(
+      (
+        await ctx.rt.program.account.stakeEscrow.fetch(directEscrow)
+      ).amount.toString(),
+      "50000000"
+    );
+    assert.equal(
+      (
+        await ctx.rt.program.account.stakeEscrow.fetch(sessionEscrow)
+      ).amount.toString(),
+      "50000000"
+    );
+
+    // 2. Authority re-pegs stake upward to 75_000_000 lamports.
+    const newStakeUp = new BN(75_000_000);
+    await ctx.rt.program.methods
+      .setStakeLamports(newStakeUp)
+      .accountsPartial({
+        globalConfig: ctx.globalConfigPda,
+        authority: ctx.rt.payer,
+      })
+      .rpc();
+
+    // Before 169e2805, both calls reverted with StakeMismatch on the unconsumed 50M escrow.
+    await ctx.rt.program.methods
+      .depositStake()
+      .accountsPartial({
+        escrow: directEscrow,
+        tournament: tournamentPda,
+        player: directPlayer.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .remainingAccounts([
+        { pubkey: ctx.globalConfigPda, isWritable: false, isSigner: false },
+      ])
+      .signers([directPlayer])
+      .rpc();
+
+    await ctx.rt.program.methods
+      .depositStakeSession()
+      .accountsPartial({
+        escrow: sessionEscrow,
+        tournament: tournamentPda,
+        globalConfig: ctx.globalConfigPda,
+        player: sessionPlayer.publicKey,
+        sessionAuthority,
+        sessionSigner: sessionKey.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .signers([sessionKey])
+      .rpc();
+
+    assert.equal(
+      (
+        await ctx.rt.program.account.stakeEscrow.fetch(directEscrow)
+      ).amount.toString(),
+      "75000000",
+      "deposit_stake must migrate unconsumed escrow to new stake"
+    );
+    assert.equal(
+      (
+        await ctx.rt.program.account.stakeEscrow.fetch(sessionEscrow)
+      ).amount.toString(),
+      "75000000",
+      "deposit_stake_session must migrate unconsumed escrow to new stake"
+    );
+  });
+});
