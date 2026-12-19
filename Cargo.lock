@@ -3224,6 +3224,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "mcp-external-egress"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http",
+ "reqwest 0.12.28",
+ "safe-http-fetch",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "mcp-server"
 version = "0.7.1"
 dependencies = [

@@ -1,0 +1,691 @@
+use safe_http_fetch::{
+    is_internal_domain_host, validate_allowed_host_pattern, validate_external_url,
+    ExternalFetchError, ExternalProviderPolicy, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_URL_BYTES,
+    HARD_MAX_EXTERNAL_REQUEST_BYTES, HARD_MAX_EXTERNAL_RESPONSE_BYTES,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use url::Url;
+
+/// Hard request body byte ceiling enforced across every registered external tool (64 KiB).
+pub const MAX_EGRESS_REQ_BYTES: usize = HARD_MAX_EXTERNAL_REQUEST_BYTES;
+/// Hard response body byte ceiling enforced across every registered external tool (1 MiB).
+pub const MAX_EGRESS_RESP_BYTES: usize = HARD_MAX_EXTERNAL_RESPONSE_BYTES;
+/// Minimum allowed per-provider timeout (100 ms).
+pub const MIN_TIMEOUT_MS: u64 = 100;
+/// Maximum allowed per-provider timeout (30 s).
+pub const MAX_TIMEOUT_MS: u64 = 30_000;
+/// Hard cap on query parameter pairs accepted per egress call.
+pub const MAX_QUERY_PARAMS: usize = 64;
+/// Hard cap on redirect hops allowed for any registered provider.
+pub const MAX_EGRESS_REDIRECTS: usize = 5;
+
+fn default_max_redirects() -> usize {
+    DEFAULT_MAX_REDIRECTS
+}
+
+/// How a server-side provider API key (`auth_env_var`) is injected onto outbound provider requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuthInjection {
+    /// Injects `Authorization: Bearer <secret>`.
+    Bearer,
+    /// Injects `<name>: <secret>` (e.g. `X-Subscription-Token` for Brave Search).
+    Header { name: String },
+}
+
+/// Declarative specification for an external provider accessible via `mcp-external-egress`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalToolSpec {
+    pub provider_id: String,
+    pub allowed_hosts: Vec<String>,
+    pub base_url: String,
+    /// Optional allowed relative path prefixes (when non-empty, caller `path` must start with one).
+    #[serde(default)]
+    pub allowed_path_prefixes: Vec<String>,
+    pub allowed_methods: Vec<String>,
+    /// Maximum request body size in bytes (clamped to `<= 64 KiB`).
+    pub max_req_bytes: usize,
+    /// Maximum response body size in bytes (clamped to `<= 1 MiB`).
+    pub max_resp_bytes: usize,
+    /// Fixed unit cost in micro-USDC (`1_000_000` = 1 USDC) enforced against caller `max_cost_micro_usdc`.
+    pub unit_cost_micro_usdc: u64,
+    /// Wall-clock timeout in milliseconds (clamped to `100..=30_000`).
+    pub timeout_ms: u64,
+    /// Optional server-side environment variable holding the provider API key.
+    /// NEVER populated from caller headers or user JWTs.
+    #[serde(default)]
+    pub auth_env_var: Option<String>,
+    /// Header injection strategy when `auth_env_var` is present (defaults to `AuthInjection::Bearer`).
+    #[serde(default)]
+    pub auth_injection: Option<AuthInjection>,
+    /// Maximum validated redirect hops for this provider (clamped to `<= 5`).
+    #[serde(default = "default_max_redirects")]
+    pub max_redirects: usize,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RegistryError {
+    #[error("invalid provider_id {0:?}: must be 1..=64 chars of [a-z0-9_-]")]
+    InvalidProviderId(String),
+    #[error("duplicate provider_id {0:?}")]
+    DuplicateProviderId(String),
+    #[error("provider {provider_id:?} has invalid allowed_hosts: {reason}")]
+    InvalidAllowedHosts { provider_id: String, reason: String },
+    #[error("provider {provider_id:?} attempted to register forbidden internal host {host:?}")]
+    ForbiddenInternalHost { provider_id: String, host: String },
+    #[error("provider {provider_id:?} has invalid base_url {base_url:?}: {reason}")]
+    InvalidBaseUrl {
+        provider_id: String,
+        base_url: String,
+        reason: String,
+    },
+    #[error("provider {provider_id:?} has invalid allowed_methods: {reason}")]
+    InvalidAllowedMethods { provider_id: String, reason: String },
+    #[error("provider {provider_id:?} has invalid allowed_path_prefixes: {reason}")]
+    InvalidPathPrefix { provider_id: String, reason: String },
+    #[error("provider {provider_id:?} has invalid bounds: {reason}")]
+    InvalidBounds { provider_id: String, reason: String },
+    #[error("provider {provider_id:?} has invalid auth configuration: {reason}")]
+    InvalidAuthConfig { provider_id: String, reason: String },
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PathBuildError {
+    #[error("invalid relative path: {0}")]
+    InvalidPath(String),
+    #[error("path {0:?} is outside allowed prefixes for this provider")]
+    DisallowedPathPrefix(String),
+    #[error("too many query parameters (max {max})")]
+    TooManyQueryParams { max: usize },
+    #[error("constructed url blocked by egress policy: {0}")]
+    PolicyBlocked(#[from] ExternalFetchError),
+}
+
+fn is_valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn contains_forbidden_percent_escape(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    for forbidden in ["%2e", "%2f", "%5c", "%40", "%00", "%0a", "%0d"] {
+        if lower.contains(forbidden) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly validate a caller-supplied relative path:
+/// - Must start with `/`
+/// - No `//`, `@`, `\`, `:`, `?`, `#`, whitespace, or control characters
+/// - No `.` or `..` traversal segments and no percent-encoded traversal/separators
+pub fn validate_relative_path(path: &str) -> Result<(), PathBuildError> {
+    if path.is_empty() {
+        return Err(PathBuildError::InvalidPath(
+            "path must not be empty".to_string(),
+        ));
+    }
+    if !path.starts_with('/') {
+        return Err(PathBuildError::InvalidPath(
+            "path must be relative and start with '/'".to_string(),
+        ));
+    }
+    if path.len() > DEFAULT_MAX_URL_BYTES {
+        return Err(PathBuildError::InvalidPath(format!(
+            "path exceeds {DEFAULT_MAX_URL_BYTES} bytes"
+        )));
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(PathBuildError::InvalidPath(
+            "path must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    if path.contains("//") {
+        return Err(PathBuildError::InvalidPath(
+            "path must not contain '//'".to_string(),
+        ));
+    }
+    if path.contains('@') {
+        return Err(PathBuildError::InvalidPath(
+            "path must not contain '@'".to_string(),
+        ));
+    }
+    if path.contains('\\') {
+        return Err(PathBuildError::InvalidPath(
+            "path must not contain '\\'".to_string(),
+        ));
+    }
+    if path.contains("://") || path.starts_with("/http:") || path.starts_with("/https:") {
+        return Err(PathBuildError::InvalidPath(
+            "path must not embed a URL scheme".to_string(),
+        ));
+    }
+    if path.contains('?') || path.contains('#') {
+        return Err(PathBuildError::InvalidPath(
+            "path must not contain '?' or '#' (pass query parameters via the `query` object)"
+                .to_string(),
+        ));
+    }
+    if contains_forbidden_percent_escape(path) {
+        return Err(PathBuildError::InvalidPath(
+            "path contains forbidden percent-encoded control or traversal sequence".to_string(),
+        ));
+    }
+    for seg in path.split('/') {
+        if seg == "." || seg == ".." {
+            return Err(PathBuildError::InvalidPath(
+                "path must not contain '.' or '..' traversal segments".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Server-side secret lookup table for provider API keys.
+/// In production this reads from process environment (`std::env::var`); tests may pass
+/// isolated overrides to avoid racing on process-global environment variables.
+#[derive(Clone, Default)]
+pub struct SecretStore {
+    overrides: BTreeMap<String, String>,
+    allow_process_env: bool,
+}
+
+impl std::fmt::Debug for SecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.overrides.keys().map(String::as_str).collect();
+        f.debug_struct("SecretStore")
+            .field("override_keys", &keys)
+            .field("allow_process_env", &self.allow_process_env)
+            .finish()
+    }
+}
+
+impl SecretStore {
+    /// Production secret resolver backed by process environment variables.
+    pub fn from_process_env() -> Self {
+        Self {
+            overrides: BTreeMap::new(),
+            allow_process_env: true,
+        }
+    }
+
+    /// Deterministic in-memory secret resolver (useful for isolated tests).
+    pub fn from_map(overrides: BTreeMap<String, String>) -> Self {
+        Self {
+            overrides,
+            allow_process_env: false,
+        }
+    }
+
+    pub fn get(&self, env_var: &str) -> Option<String> {
+        if let Some(val) = self.overrides.get(env_var) {
+            if !val.trim().is_empty() {
+                return Some(val.clone());
+            }
+            return None;
+        }
+        if self.allow_process_env {
+            return std::env::var(env_var).ok().filter(|v| !v.trim().is_empty());
+        }
+        None
+    }
+}
+
+/// Validated, immutable registered provider entry stored inside [`ProviderRegistry`].
+#[derive(Debug, Clone)]
+pub struct RegisteredProvider {
+    pub spec: ExternalToolSpec,
+    parsed_base_url: Url,
+    #[cfg(test)]
+    loopback_port_for_tests: Option<u16>,
+}
+
+impl RegisteredProvider {
+    pub fn effective_max_req_bytes(&self) -> usize {
+        self.spec.max_req_bytes.min(MAX_EGRESS_REQ_BYTES)
+    }
+
+    pub fn effective_max_resp_bytes(&self) -> usize {
+        self.spec.max_resp_bytes.min(MAX_EGRESS_RESP_BYTES)
+    }
+
+    pub fn effective_timeout(&self) -> Duration {
+        Duration::from_millis(self.spec.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS))
+    }
+
+    pub fn allows_method(&self, method: &str) -> bool {
+        let upper = method.trim().to_ascii_uppercase();
+        self.spec.allowed_methods.iter().any(|m| m == &upper)
+    }
+
+    /// Build the `ExternalProviderPolicy` for an outbound request to this provider,
+    /// injecting ONLY server-side secrets resolved from `spec.auth_env_var`.
+    pub fn build_policy(&self, secrets: &SecretStore) -> ExternalProviderPolicy {
+        let timeout = self.effective_timeout();
+        let connect_timeout = Duration::from_secs(5).min(timeout);
+        let mut policy = ExternalProviderPolicy::new(self.spec.allowed_hosts.clone())
+            .with_max_request_bytes(self.effective_max_req_bytes())
+            .with_max_response_bytes(self.effective_max_resp_bytes())
+            .with_timeout(timeout)
+            .with_connect_timeout(connect_timeout)
+            .with_max_redirects(self.spec.max_redirects.min(MAX_EGRESS_REDIRECTS));
+
+        #[cfg(test)]
+        if let Some(port) = self.loopback_port_for_tests {
+            policy = policy.with_allow_loopback_for_tests(port);
+        }
+
+        if let Some(ref env_var) = self.spec.auth_env_var {
+            if let Some(secret_val) = secrets.get(env_var) {
+                match self
+                    .spec
+                    .auth_injection
+                    .as_ref()
+                    .unwrap_or(&AuthInjection::Bearer)
+                {
+                    AuthInjection::Bearer => {
+                        policy = policy
+                            .with_injected_header("Authorization", format!("Bearer {secret_val}"));
+                    }
+                    AuthInjection::Header { name } => {
+                        policy = policy.with_injected_header(name.clone(), secret_val);
+                    }
+                }
+            }
+        }
+        policy
+    }
+
+    /// Construct a fully validated destination URL from this provider's registered `base_url`
+    /// plus a strictly validated caller-supplied relative `path` and structured `query` map.
+    ///
+    /// Guarantees that the resulting URL:
+    /// 1. Preserves the exact `(scheme, host, port)` of `spec.base_url` with zero userinfo
+    /// 2. Matches `spec.allowed_path_prefixes` when configured
+    /// 3. Re-passes `safe_http_fetch::validate_external_url` (internal-domain denylist + allowlist)
+    pub fn build_target_url(
+        &self,
+        path: &str,
+        query: &BTreeMap<String, String>,
+        policy: &ExternalProviderPolicy,
+    ) -> Result<Url, PathBuildError> {
+        validate_relative_path(path)?;
+        if !self.spec.allowed_path_prefixes.is_empty()
+            && !self
+                .spec
+                .allowed_path_prefixes
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        {
+            return Err(PathBuildError::DisallowedPathPrefix(path.to_string()));
+        }
+        if query.len() > MAX_QUERY_PARAMS {
+            return Err(PathBuildError::TooManyQueryParams {
+                max: MAX_QUERY_PARAMS,
+            });
+        }
+
+        let base_trimmed = self.parsed_base_url.as_str().trim_end_matches('/');
+        let candidate = format!("{base_trimmed}{path}");
+        let mut constructed =
+            Url::parse(&candidate).map_err(|e| PathBuildError::InvalidPath(e.to_string()))?;
+
+        // Post-construction origin lock: caller path must never alter scheme, host, port, or credentials.
+        if constructed.scheme() != self.parsed_base_url.scheme()
+            || constructed.host_str() != self.parsed_base_url.host_str()
+            || constructed.port_or_known_default() != self.parsed_base_url.port_or_known_default()
+            || !constructed.username().is_empty()
+            || constructed.password().is_some()
+        {
+            return Err(PathBuildError::InvalidPath(
+                "path attempted to escape provider base_url origin".to_string(),
+            ));
+        }
+
+        if !query.is_empty() {
+            let mut pairs = constructed.query_pairs_mut();
+            for (k, v) in query {
+                if k.chars().any(|c| c.is_control()) || v.chars().any(|c| c.is_control()) {
+                    return Err(PathBuildError::InvalidPath(
+                        "query parameter contains control characters".to_string(),
+                    ));
+                }
+                pairs.append_pair(k, v);
+            }
+        }
+
+        // Re-verify constructed URL against internal-domain denylist + provider allowlist.
+        let _ = validate_external_url(constructed.as_str(), policy)?;
+        Ok(constructed)
+    }
+}
+
+/// Validated registry of declarative external tool providers.
+#[derive(Debug, Clone)]
+pub struct ProviderRegistry {
+    providers: BTreeMap<String, RegisteredProvider>,
+}
+
+impl ProviderRegistry {
+    /// Construct the default production provider registry (`brave_search`, `tavily_search`,
+    /// `coingecko_simple`, `github_public_api`, `arxiv_api`).
+    pub fn default_registry() -> Result<Self, RegistryError> {
+        Self::from_specs(default_provider_specs())
+    }
+
+    /// Validate and register declarative provider specs.
+    /// Fails closed if ANY spec tries to register an internal domain, non-HTTPS `base_url`,
+    /// IP literal, or invalid bounds.
+    pub fn from_specs(specs: Vec<ExternalToolSpec>) -> Result<Self, RegistryError> {
+        Self::from_specs_internal(
+            specs,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// Test-only constructor enabling loopback mock HTTP providers on a specific ephemeral port,
+    /// while still enforcing the internal-domain denylist and all other invariants.
+    #[cfg(test)]
+    pub fn from_specs_allow_loopback_for_tests(
+        specs: Vec<ExternalToolSpec>,
+        loopback_port: u16,
+    ) -> Result<Self, RegistryError> {
+        Self::from_specs_internal(specs, Some(loopback_port))
+    }
+
+    fn from_specs_internal(
+        specs: Vec<ExternalToolSpec>,
+        #[cfg(test)] loopback_port_for_tests: Option<u16>,
+    ) -> Result<Self, RegistryError> {
+        let mut providers = BTreeMap::new();
+        for mut spec in specs {
+            if !is_valid_provider_id(&spec.provider_id) {
+                return Err(RegistryError::InvalidProviderId(spec.provider_id));
+            }
+            if providers.contains_key(&spec.provider_id) {
+                return Err(RegistryError::DuplicateProviderId(spec.provider_id));
+            }
+            if spec.allowed_hosts.is_empty() {
+                return Err(RegistryError::InvalidAllowedHosts {
+                    provider_id: spec.provider_id,
+                    reason: "allowed_hosts must not be empty".to_string(),
+                });
+            }
+
+            // Validate every allowed_hosts entry against the internal-domain denylist.
+            for host in &spec.allowed_hosts {
+                if is_internal_domain_host(host) {
+                    return Err(RegistryError::ForbiddenInternalHost {
+                        provider_id: spec.provider_id,
+                        host: host.clone(),
+                    });
+                }
+                #[cfg(test)]
+                let is_test_loopback = loopback_port_for_tests.is_some()
+                    && host
+                        .trim()
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                #[cfg(not(test))]
+                let is_test_loopback = false;
+
+                if !is_test_loopback {
+                    validate_allowed_host_pattern(host).map_err(|e| match e {
+                        ExternalFetchError::SafeFetch(
+                            safe_http_fetch::SafeFetchError::ForbiddenHost(h),
+                        ) => RegistryError::ForbiddenInternalHost {
+                            provider_id: spec.provider_id.clone(),
+                            host: h,
+                        },
+                        other => RegistryError::InvalidAllowedHosts {
+                            provider_id: spec.provider_id.clone(),
+                            reason: other.to_string(),
+                        },
+                    })?;
+                }
+            }
+
+            // Validate methods: non-empty, normalized uppercase, strictly GET or POST.
+            if spec.allowed_methods.is_empty() {
+                return Err(RegistryError::InvalidAllowedMethods {
+                    provider_id: spec.provider_id,
+                    reason: "allowed_methods must not be empty".to_string(),
+                });
+            }
+            let mut normalized_methods = Vec::with_capacity(spec.allowed_methods.len());
+            for method in &spec.allowed_methods {
+                let upper = method.trim().to_ascii_uppercase();
+                if upper != "GET" && upper != "POST" {
+                    return Err(RegistryError::InvalidAllowedMethods {
+                        provider_id: spec.provider_id,
+                        reason: format!("unsupported method {method:?} (only GET/POST allowed)"),
+                    });
+                }
+                if !normalized_methods.contains(&upper) {
+                    normalized_methods.push(upper);
+                }
+            }
+            spec.allowed_methods = normalized_methods;
+
+            // Validate optional path prefixes.
+            for prefix in &spec.allowed_path_prefixes {
+                validate_relative_path(prefix).map_err(|e| RegistryError::InvalidPathPrefix {
+                    provider_id: spec.provider_id.clone(),
+                    reason: e.to_string(),
+                })?;
+            }
+
+            // Enforce hard ceilings on request/response bytes and timeouts.
+            if spec.max_resp_bytes == 0 {
+                return Err(RegistryError::InvalidBounds {
+                    provider_id: spec.provider_id,
+                    reason: "max_resp_bytes must be > 0".to_string(),
+                });
+            }
+            if spec.timeout_ms == 0 {
+                return Err(RegistryError::InvalidBounds {
+                    provider_id: spec.provider_id,
+                    reason: "timeout_ms must be > 0".to_string(),
+                });
+            }
+            spec.max_req_bytes = spec.max_req_bytes.min(MAX_EGRESS_REQ_BYTES);
+            spec.max_resp_bytes = spec.max_resp_bytes.min(MAX_EGRESS_RESP_BYTES);
+            spec.timeout_ms = spec.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+            spec.max_redirects = spec.max_redirects.min(MAX_EGRESS_REDIRECTS);
+
+            // Validate auth_env_var and custom header name if configured.
+            if let Some(ref var_name) = spec.auth_env_var {
+                if !is_valid_env_var_name(var_name) {
+                    return Err(RegistryError::InvalidAuthConfig {
+                        provider_id: spec.provider_id,
+                        reason: format!("invalid auth_env_var {var_name:?}"),
+                    });
+                }
+            }
+            if let Some(AuthInjection::Header { ref name }) = spec.auth_injection {
+                if name.trim().is_empty()
+                    || name.contains(['\r', '\n'])
+                    || http::header::HeaderName::from_bytes(name.trim().as_bytes()).is_err()
+                {
+                    return Err(RegistryError::InvalidAuthConfig {
+                        provider_id: spec.provider_id,
+                        reason: format!("invalid auth header name {name:?}"),
+                    });
+                }
+            }
+
+            // Parse and strictly validate `base_url` against ExternalProviderPolicy.
+            let parsed_base =
+                Url::parse(spec.base_url.trim()).map_err(|e| RegistryError::InvalidBaseUrl {
+                    provider_id: spec.provider_id.clone(),
+                    base_url: spec.base_url.clone(),
+                    reason: e.to_string(),
+                })?;
+            if parsed_base.query().is_some() || parsed_base.fragment().is_some() {
+                return Err(RegistryError::InvalidBaseUrl {
+                    provider_id: spec.provider_id,
+                    base_url: spec.base_url,
+                    reason: "base_url must not include query string or fragment".to_string(),
+                });
+            }
+            if let Some(host_str) = parsed_base.host_str() {
+                if is_internal_domain_host(host_str) {
+                    return Err(RegistryError::ForbiddenInternalHost {
+                        provider_id: spec.provider_id,
+                        host: host_str.to_string(),
+                    });
+                }
+            }
+
+            let validation_policy = ExternalProviderPolicy::new(spec.allowed_hosts.clone())
+                .with_max_request_bytes(spec.max_req_bytes)
+                .with_max_response_bytes(spec.max_resp_bytes)
+                .with_timeout(Duration::from_millis(spec.timeout_ms))
+                .with_max_redirects(spec.max_redirects);
+            #[cfg(test)]
+            let validation_policy = if let Some(port) = loopback_port_for_tests {
+                validation_policy.with_allow_loopback_for_tests(port)
+            } else {
+                validation_policy
+            };
+
+            validate_external_url(parsed_base.as_str(), &validation_policy).map_err(
+                |e| match e {
+                    ExternalFetchError::SafeFetch(
+                        safe_http_fetch::SafeFetchError::ForbiddenHost(h),
+                    ) => RegistryError::ForbiddenInternalHost {
+                        provider_id: spec.provider_id.clone(),
+                        host: h,
+                    },
+                    other => RegistryError::InvalidBaseUrl {
+                        provider_id: spec.provider_id.clone(),
+                        base_url: spec.base_url.clone(),
+                        reason: other.to_string(),
+                    },
+                },
+            )?;
+
+            let id = spec.provider_id.clone();
+            providers.insert(
+                id,
+                RegisteredProvider {
+                    spec,
+                    parsed_base_url: parsed_base,
+                    #[cfg(test)]
+                    loopback_port_for_tests,
+                },
+            );
+        }
+
+        Ok(Self { providers })
+    }
+
+    pub fn get(&self, provider_id: &str) -> Option<&RegisteredProvider> {
+        self.providers.get(provider_id)
+    }
+
+    pub fn provider_ids(&self) -> Vec<String> {
+        self.providers.keys().cloned().collect()
+    }
+}
+
+/// Default declarative external tool provider catalog.
+pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
+    vec![
+        ExternalToolSpec {
+            provider_id: "brave_search".to_string(),
+            allowed_hosts: vec!["api.search.brave.com".to_string()],
+            base_url: "https://api.search.brave.com".to_string(),
+            allowed_path_prefixes: vec!["/res/v1/".to_string()],
+            allowed_methods: vec!["GET".to_string()],
+            max_req_bytes: 0,
+            max_resp_bytes: 262_144,
+            unit_cost_micro_usdc: 5_000,
+            timeout_ms: 10_000,
+            auth_env_var: Some("BRAVE_SEARCH_API_KEY".to_string()),
+            auth_injection: Some(AuthInjection::Header {
+                name: "X-Subscription-Token".to_string(),
+            }),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        },
+        ExternalToolSpec {
+            provider_id: "tavily_search".to_string(),
+            allowed_hosts: vec!["api.tavily.com".to_string()],
+            base_url: "https://api.tavily.com".to_string(),
+            allowed_path_prefixes: vec!["/search".to_string(), "/extract".to_string()],
+            allowed_methods: vec!["POST".to_string()],
+            max_req_bytes: 16_384,
+            max_resp_bytes: 262_144,
+            unit_cost_micro_usdc: 10_000,
+            timeout_ms: 15_000,
+            auth_env_var: Some("TAVILY_API_KEY".to_string()),
+            auth_injection: Some(AuthInjection::Bearer),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        },
+        ExternalToolSpec {
+            provider_id: "coingecko_simple".to_string(),
+            allowed_hosts: vec!["api.coingecko.com".to_string()],
+            base_url: "https://api.coingecko.com".to_string(),
+            allowed_path_prefixes: vec!["/api/v3/simple/".to_string()],
+            allowed_methods: vec!["GET".to_string()],
+            max_req_bytes: 0,
+            max_resp_bytes: 131_072,
+            unit_cost_micro_usdc: 1_000,
+            timeout_ms: 10_000,
+            auth_env_var: Some("COINGECKO_DEMO_API_KEY".to_string()),
+            auth_injection: Some(AuthInjection::Header {
+                name: "x-cg-demo-api-key".to_string(),
+            }),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        },
+        ExternalToolSpec {
+            provider_id: "github_public_api".to_string(),
+            allowed_hosts: vec!["api.github.com".to_string()],
+            base_url: "https://api.github.com".to_string(),
+            allowed_path_prefixes: vec![
+                "/repos/".to_string(),
+                "/search/".to_string(),
+                "/users/".to_string(),
+                "/gists/".to_string(),
+            ],
+            allowed_methods: vec!["GET".to_string()],
+            max_req_bytes: 0,
+            max_resp_bytes: 524_288,
+            unit_cost_micro_usdc: 1_000,
+            timeout_ms: 10_000,
+            auth_env_var: Some("GITHUB_PUBLIC_API_TOKEN".to_string()),
+            auth_injection: Some(AuthInjection::Bearer),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        },
+        ExternalToolSpec {
+            provider_id: "arxiv_api".to_string(),
+            allowed_hosts: vec!["export.arxiv.org".to_string()],
+            base_url: "https://export.arxiv.org".to_string(),
+            allowed_path_prefixes: vec!["/api/".to_string()],
+            allowed_methods: vec!["GET".to_string()],
+            max_req_bytes: 0,
+            max_resp_bytes: 524_288,
+            unit_cost_micro_usdc: 500,
+            timeout_ms: 15_000,
+            auth_env_var: None,
+            auth_injection: None,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+        },
+    ]
+}

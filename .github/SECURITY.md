@@ -40,6 +40,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `swarm-comms-neuralese` | `crates/swarm-comms` | Experimental latent tensor wire protocol (<5 organic external peers). Cash bounties OFF until internal audit + organic usage + founder promotion. |
 | `vow-verifier-py` | `sdk/vow-verifier-py` | Reference verifier; cash bounties OFF unless promoted by founder. |
 | `aeneas-cert` | `crates/aeneas-cert` | Pre-audit pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4. |
+| `mcp-external-egress` | `crates/mcp-external-egress` | Isolated SSRF-hardened external API egress proxy for declarative MCP provider tools. Cash bounties OFF until pre-bounty blind internal audit completes and founder promotes to in_scope. |
 
 ### Out of Scope (No Cash Bounties)
 
