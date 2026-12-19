@@ -56,9 +56,12 @@ where
     SOLANA_RPC_NONBLOCKING.scope(true, fut).await
 }
 
+pub(crate) fn is_nonblocking_rpc_reads() -> bool {
+    SOLANA_RPC_NONBLOCKING.try_with(|v| *v).unwrap_or(false)
+}
+
 async fn acquire_solana_rpc_read() -> Result<tokio::sync::OwnedSemaphorePermit, McpServiceError> {
-    let nonblocking = SOLANA_RPC_NONBLOCKING.try_with(|v| *v).unwrap_or(false);
-    if nonblocking {
+    if is_nonblocking_rpc_reads() {
         Arc::clone(solana_rpc_reads_semaphore())
             .try_acquire_owned()
             .map_err(|_| {
@@ -157,14 +160,20 @@ fn agent_state_cache() -> &'static Mutex<AgentStateLru> {
 }
 
 #[cfg(test)]
-pub(crate) fn clear_agent_state_cache_for_test() {
+pub(crate) fn clear_agent_state_cache_for_url_for_test(rpc_url: &str) {
     if let Some(cache) = AGENT_STATE_CACHE.get() {
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries
-            .clear();
+            .retain(|(url, _), _| url != rpc_url);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_rpc_semaphore_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Shillbot program ID (mainnet + devnet — same address).
@@ -397,14 +406,88 @@ pub async fn read_player_profile(
 /// Read all PlayerProfile accounts for a given tournament_id via
 /// `getProgramAccounts` with a discriminator + tournament_id memcmp
 /// filter. Decodes each into `PlayerProfileData` and returns them sorted
+const PLAYER_PROFILES_CACHE_TTL: Duration = Duration::from_secs(45);
+const MAX_PLAYER_PROFILES_CACHE_KEYS: usize = 64;
+
+struct PlayerProfilesCacheEntry {
+    fetched_at: Instant,
+    profiles: Vec<PlayerProfileData>,
+}
+
+static PLAYER_PROFILES_CACHE: OnceLock<Mutex<HashMap<(String, u64), PlayerProfilesCacheEntry>>> =
+    OnceLock::new();
+
+type PlayerProfilesInflightMap = HashMap<(String, u64), Arc<tokio::sync::Mutex<()>>>;
+
+static PLAYER_PROFILES_INFLIGHT: OnceLock<Mutex<PlayerProfilesInflightMap>> = OnceLock::new();
+
+fn player_profiles_cache() -> &'static Mutex<HashMap<(String, u64), PlayerProfilesCacheEntry>> {
+    PLAYER_PROFILES_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn player_profiles_inflight(rpc_url: &str, tournament_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+    let map = PLAYER_PROFILES_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (rpc_url.to_string(), tournament_id);
+    if guard.len() >= MAX_PLAYER_PROFILES_CACHE_KEYS && !guard.contains_key(&key) {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
 /// by `score` descending (the leaderboard order). Used by the
 /// `game_get_leaderboard` MCP tool — PlayerProfile data lives entirely
 /// on-chain, so we go directly to RPC instead of through game-api.
+///
+/// Bounded by the shared `solana_rpc_reads` semaphore (`<= 8`) and a 45s
+/// singleflight cache (`P2-H2`) so `batch_read` / burst callers cannot hammer
+/// uncached `getProgramAccounts`.
 pub async fn read_all_player_profiles_for_tournament(
     client: &reqwest::Client,
     rpc_url: &str,
     tournament_id: u64,
 ) -> Result<Vec<PlayerProfileData>, McpServiceError> {
+    let cache_key = (rpc_url.to_string(), tournament_id);
+    {
+        let now = Instant::now();
+        let mut guard = player_profiles_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&cache_key) {
+            if now.saturating_duration_since(entry.fetched_at) < PLAYER_PROFILES_CACHE_TTL {
+                return Ok(entry.profiles.clone());
+            }
+            guard.remove(&cache_key);
+        }
+    }
+
+    let singleflight = player_profiles_inflight(rpc_url, tournament_id);
+    let _inflight_guard = if is_nonblocking_rpc_reads() {
+        singleflight.try_lock().map_err(|_| {
+            McpServiceError::Busy(
+                "leaderboard RPC refresh already in flight; retry this sub-call".to_string(),
+            )
+        })?
+    } else {
+        singleflight.lock().await
+    };
+
+    {
+        let now = Instant::now();
+        let guard = player_profiles_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&cache_key) {
+            if now.saturating_duration_since(entry.fetched_at) < PLAYER_PROFILES_CACHE_TTL {
+                return Ok(entry.profiles.clone());
+            }
+        }
+    }
+
     let expected_disc = anchor_discriminator("PlayerProfile");
     let disc_b58 = bs58::encode(expected_disc).into_string();
     let tid_b58 = bs58::encode(tournament_id.to_le_bytes()).into_string();
@@ -427,6 +510,7 @@ pub async fn read_all_player_profiles_for_tournament(
         ],
     });
 
+    let _rpc_permit = acquire_solana_rpc_read().await?;
     let resp = client
         .post(rpc_url)
         .json(&request)
@@ -451,6 +535,12 @@ pub async fn read_all_player_profiles_for_tournament(
                     "getProgramAccounts JSON parse failed: {e}"
                 ))
             })?;
+
+    if let Some(err) = body.get("error") {
+        return Err(McpServiceError::OrchestratorError(format!(
+            "getProgramAccounts RPC error: {err}"
+        )));
+    }
 
     let result_arr = body
         .get("result")
@@ -505,6 +595,33 @@ pub async fn read_all_player_profiles_for_tournament(
     // Leaderboard order: highest score first. Stable secondary sort by
     // wallet to keep ordering deterministic across calls when scores tie.
     out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.wallet.cmp(&b.wallet)));
+    {
+        let mut guard = player_profiles_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if guard.len() >= MAX_PLAYER_PROFILES_CACHE_KEYS && !guard.contains_key(&cache_key) {
+            guard.retain(|_, entry| {
+                now.saturating_duration_since(entry.fetched_at) < PLAYER_PROFILES_CACHE_TTL
+            });
+            if guard.len() >= MAX_PLAYER_PROFILES_CACHE_KEYS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        guard.insert(
+            cache_key,
+            PlayerProfilesCacheEntry {
+                fetched_at: now,
+                profiles: out.clone(),
+            },
+        );
+    }
     Ok(out)
 }
 
@@ -568,6 +685,11 @@ pub async fn read_all_extensions(
                     "getProgramAccounts(extensions) JSON: {e}"
                 ))
             })?;
+    if let Some(err) = body.get("error") {
+        return Err(McpServiceError::OrchestratorError(format!(
+            "getProgramAccounts(extensions) RPC error: {err}"
+        )));
+    }
     let result_arr = body
         .get("result")
         .and_then(|v| v.as_array())
@@ -674,7 +796,18 @@ async fn fetch_account_data(
             .await
             .map_err(|e| McpServiceError::OrchestratorError(format!("RPC parse failed: {e}")))?;
 
-    let value = body.get("result").and_then(|r| r.get("value"));
+    // P2-H3: JSON-RPC errors (e.g. HTTP 200 with `-32005 Node is behind` or
+    // upstream 429 wrapped in HTTP 200) MUST return Err — never Ok(None), which
+    // would poison AGENT_STATE_CACHE for 45 seconds!
+    if let Some(err) = body.get("error") {
+        return Err(McpServiceError::OrchestratorError(format!(
+            "RPC error: {err}"
+        )));
+    }
+    let result = body.get("result").ok_or_else(|| {
+        McpServiceError::OrchestratorError(format!("RPC response missing result object: {body}"))
+    })?;
+    let value = result.get("value");
     let value = match value {
         None | Some(serde_json::Value::Null) => return Ok(None),
         Some(v) => v,
@@ -939,7 +1072,6 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        clear_agent_state_cache_for_test();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(
@@ -965,7 +1097,8 @@ mod tests {
 
     #[tokio::test]
     async fn solana_rpc_reads_semaphore_caps_at_8_and_fails_fast_when_nonblocking() {
-        clear_agent_state_cache_for_test();
+        let _rpc_sem_guard = test_rpc_semaphore_lock().lock().await;
+        clear_agent_state_cache_for_url_for_test("http://127.0.0.1:9");
         assert_eq!(MAX_CONCURRENT_SOLANA_RPC_READS, 8);
         let mut permits = Vec::new();
         while let Some(permit) = try_acquire_solana_rpc_read() {

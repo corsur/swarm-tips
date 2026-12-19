@@ -16,8 +16,8 @@
 //!   wallet deduplication, non-blocking `try_acquire()` busy partial results,
 //!   `<= 64 KiB` serialized response cap, and `untrusted_data: true` preservation.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -55,19 +55,43 @@ pub const MAX_REPUTATION_RPC_SUBCALLS: usize = 3;
 /// Hard response size ceiling for a `batch_read` payload (`64 KiB`).
 pub const MAX_BATCH_RESPONSE_BYTES: usize = 65_536;
 
+/// Hard wall-clock deadline for one `batch_read` execution (`P2-H5`).
+pub const MAX_BATCH_WALL_CLOCK_SECS: u64 = 10;
+
 /// Maximum matches returned by `search_tools` / `POST /v1/code/search`.
 pub const MAX_SEARCH_RESULTS: usize = 10;
 
+/// Hard byte cap on `CodeSearchRequest.query` (`P2-C1`).
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
+
+/// Hard distinct-token cap on BM25 scoring (`P2-C1`).
+pub const MAX_SEARCH_QUERY_TOKENS: usize = 16;
+
+/// Per-IP rate limit on `search_tools` / `POST /v1/code/search` (`P2-C1`).
+pub const SEARCH_PER_MIN_PER_IP: usize = 120;
+
+/// Hard ASCII length cap on `BatchReadCall.id` (`P2-H6`).
+pub const MAX_BATCH_CALL_ID_BYTES: usize = 64;
+
 /// Tool names classified as reputation/RPC-class sub-calls (capped at `<= 3`
-/// distinct executions per batch, deduplicated by `(tool, wallet)` within a batch).
+/// distinct executions per batch, deduplicated within a batch) (`P2-H2`).
 pub const REPUTATION_RPC_SUBCALL_TOOLS: &[&str] = &[
     "agent_profile",
     "agent_trust_score",
     "query_agent_credit_web_score",
     "list_extensions",
+    "game_get_leaderboard",
+    "shillbot_check_earnings",
 ];
 
-/// Tool names whose payloads may carry untrusted third-party bodies/content.
+/// Listing tools coalesced by canonical `(tool, args)` within a single
+/// `batch_read` to prevent redundant upstream & Firestore fan-out (`P2-H4`).
+const BATCH_LISTING_DEDUP_TOOLS: &[&str] = &[
+    "list_earning_opportunities",
+    "shillbot_list_available_tasks",
+];
+
+/// Tool names whose payloads may carry untrusted third-party bodies/content (`P2-M5`).
 const UNTRUSTED_CONTENT_TOOLS: &[&str] = &[
     "agent_list_messages",
     "agent_open_messages",
@@ -78,8 +102,13 @@ const UNTRUSTED_CONTENT_TOOLS: &[&str] = &[
     "mp_table_replay",
     "shillbot_list_available_tasks",
     "shillbot_get_task_details",
+    "shillbot_list_sub_bounties",
+    "shillbot_list_pending_approval",
+    "shillbot_complete_task",
     "list_earning_opportunities",
     "discover_opportunities",
+    "search_mcp_servers",
+    "agent_discover_latent_peers",
 ];
 
 // ---------------------------------------------------------------------------
@@ -134,7 +163,7 @@ pub const CODE_MODE_TIER_QUOTAS: [CodeModeTierQuota; 4] = [
         tier: "wallet_verified",
         batch_max_calls: 15,
         batch_per_min: 40,
-        batch_ip_ceiling_per_min: None,
+        batch_ip_ceiling_per_min: Some(120),
         execute_allowed: true,
         execute_allow_mutations: true,
         execute_max_tool_calls: 15,
@@ -459,14 +488,17 @@ fn build_oidc_http_client() -> reqwest::Client {
 }
 
 pub struct CodeModeRateLimiters {
+    search_ip: RateLimiter,
     unproven_ip: RateLimiter,
+    free_ip: RateLimiter,
     session_wallet: RateLimiter,
-    session_ip: RateLimiter,
     wallet_verified: RateLimiter,
+    wallet_verified_ip: RateLimiter,
     reputable: RateLimiter,
     execute_session_wallet: RateLimiter,
     execute_session_ip: RateLimiter,
     execute_wallet_verified: RateLimiter,
+    execute_wallet_verified_ip: RateLimiter,
     execute_reputable: RateLimiter,
     sandbox_url: Option<String>,
     sandbox_slots: PrioritySlotPool,
@@ -503,15 +535,22 @@ impl CodeModeRateLimiters {
     fn with_sandbox(sandbox_url: Option<String>) -> Self {
         let window = Duration::from_secs(60);
         Self {
+            search_ip: RateLimiter::new(SEARCH_PER_MIN_PER_IP, window),
             unproven_ip: RateLimiter::new(CODE_MODE_TIER_QUOTAS[0].batch_per_min, window),
-            session_wallet: RateLimiter::new(CODE_MODE_TIER_QUOTAS[1].batch_per_min, window),
-            session_ip: RateLimiter::new(
+            free_ip: RateLimiter::new(
                 CODE_MODE_TIER_QUOTAS[1]
                     .batch_ip_ceiling_per_min
                     .unwrap_or(20),
                 window,
             ),
+            session_wallet: RateLimiter::new(CODE_MODE_TIER_QUOTAS[1].batch_per_min, window),
             wallet_verified: RateLimiter::new(CODE_MODE_TIER_QUOTAS[2].batch_per_min, window),
+            wallet_verified_ip: RateLimiter::new(
+                CODE_MODE_TIER_QUOTAS[2]
+                    .batch_ip_ceiling_per_min
+                    .unwrap_or(120),
+                window,
+            ),
             reputable: RateLimiter::new(CODE_MODE_TIER_QUOTAS[3].batch_per_min, window),
             execute_session_wallet: RateLimiter::new(
                 CODE_MODE_TIER_QUOTAS[1].execute_per_min,
@@ -522,6 +561,7 @@ impl CodeModeRateLimiters {
                 CODE_MODE_TIER_QUOTAS[2].execute_per_min,
                 window,
             ),
+            execute_wallet_verified_ip: RateLimiter::new(60, window),
             execute_reputable: RateLimiter::new(CODE_MODE_TIER_QUOTAS[3].execute_per_min, window),
             sandbox_url,
             sandbox_slots: PrioritySlotPool::default_three_plus_one(),
@@ -538,6 +578,24 @@ impl CodeModeRateLimiters {
         &self.sandbox_slots
     }
 
+    pub fn check_search(
+        &self,
+        tier: SenderTier,
+        ip_key: &str,
+    ) -> Result<(), Box<CodeModeQuotaError>> {
+        if let Err(retry_after) = self.search_ip.check(&format!("search_ip:{ip_key}")) {
+            return Err(Box::new(CodeModeQuotaError::from_tier(
+                tier,
+                "rate_limit_exceeded",
+                format!("search_tools rate limit exceeded ({SEARCH_PER_MIN_PER_IP}/min/IP)."),
+                true,
+                SEARCH_PER_MIN_PER_IP,
+                Some(retry_after),
+            )));
+        }
+        Ok(())
+    }
+
     pub fn check_batch_read(
         &self,
         tier: SenderTier,
@@ -547,6 +605,9 @@ impl CodeModeRateLimiters {
         let q = quota_for_tier(tier);
         match tier {
             SenderTier::Unproven => {
+                // P2-H7: Enforce BOTH Unproven's 10/min/IP cap AND the shared
+                // 20/min/IP free ceiling (shared with SessionVerified) so one $0
+                // IP cannot combine Unproven + SessionVerified for 30/min.
                 if let Err(retry_after) = self.unproven_ip.check(&format!("unproven:{ip_key}")) {
                     return Err(Box::new(CodeModeQuotaError::from_tier(
                         tier,
@@ -560,11 +621,26 @@ impl CodeModeRateLimiters {
                         Some(retry_after),
                     )));
                 }
+                if let Err(retry_after) = self.free_ip.check(&format!("free_ip:{ip_key}")) {
+                    let ip_cap = CODE_MODE_TIER_QUOTAS[1]
+                        .batch_ip_ceiling_per_min
+                        .unwrap_or(20);
+                    return Err(Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "rate_limit_exceeded",
+                        format!(
+                            "batch_read shared free-tier IP ceiling exceeded ({ip_cap}/min/IP)."
+                        ),
+                        true,
+                        ip_cap,
+                        Some(retry_after),
+                    )));
+                }
             }
             SenderTier::SessionVerified => {
-                // Enforce BOTH IP ceiling and wallet bucket so rotating free $0
-                // ed25519/EIP-191 wallets from one IP cannot bypass the ceiling.
-                if let Err(retry_after) = self.session_ip.check(&format!("session_ip:{ip_key}")) {
+                // Enforce BOTH shared free-tier IP ceiling and wallet bucket so rotating
+                // free $0 ed25519/EIP-191 wallets from one IP cannot bypass the ceiling.
+                if let Err(retry_after) = self.free_ip.check(&format!("free_ip:{ip_key}")) {
                     let ip_cap = q.batch_ip_ceiling_per_min.unwrap_or(q.batch_per_min);
                     return Err(Box::new(CodeModeQuotaError::from_tier(
                         tier,
@@ -594,6 +670,23 @@ impl CodeModeRateLimiters {
                 }
             }
             SenderTier::WalletVerified => {
+                // P2-H7: Enforce finite per-IP ceiling (120/min/IP) alongside
+                // per-wallet quota (40/min/wallet) to prevent cheap SPL-Memo Sybil bursts.
+                if let Err(retry_after) = self.wallet_verified_ip.check(&format!("wv_ip:{ip_key}"))
+                {
+                    let ip_cap = q.batch_ip_ceiling_per_min.unwrap_or(120);
+                    return Err(Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "rate_limit_exceeded",
+                        format!(
+                            "batch_read IP ceiling exceeded for tier `{}` ({ip_cap}/min/IP).",
+                            q.tier
+                        ),
+                        true,
+                        ip_cap,
+                        Some(retry_after),
+                    )));
+                }
                 let wk = wallet_key.unwrap_or(ip_key);
                 if let Err(retry_after) = self.wallet_verified.check(&format!("wv:{wk}")) {
                     return Err(Box::new(CodeModeQuotaError::from_tier(
@@ -683,6 +776,22 @@ impl CodeModeRateLimiters {
                 Ok(())
             }
             SenderTier::WalletVerified => {
+                if let Err(retry_after) = self
+                    .execute_wallet_verified_ip
+                    .check(&format!("exec_wv_ip:{ip_key}"))
+                {
+                    return Err(Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "rate_limit_exceeded",
+                        format!(
+                            "execute_code IP ceiling exceeded for tier `{}` (60/min/IP).",
+                            q.tier
+                        ),
+                        true,
+                        60,
+                        Some(retry_after),
+                    )));
+                }
                 let wk = wallet_key.unwrap_or(ip_key);
                 if let Err(retry_after) = self.execute_wallet_verified.check(&format!("exec_wv:{wk}"))
                 {
@@ -762,7 +871,13 @@ impl CodeModeRateLimiters {
             return Err("metadata OIDC returned empty token".to_string());
         }
         let mut guard = self.oidc_cache.lock().await;
-        *guard = Some((audience, token.clone(), Instant::now() + OIDC_TOKEN_CACHE_TTL));
+        *guard = Some((
+            audience,
+            token.clone(),
+            Instant::now()
+                .checked_add(OIDC_TOKEN_CACHE_TTL)
+                .unwrap_or_else(Instant::now),
+        ));
         Ok(Some(token))
     }
 }
@@ -978,59 +1093,57 @@ fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// In-memory BM25 search over the active `Surface`'s visible tools.
-pub fn search_surface_tools(
-    surface: Surface,
-    show_testnet: bool,
-    req: &CodeSearchRequest,
-    caller_tier: SenderTier,
-) -> CodeSearchResponse {
+/// Truncate `s` to at most `max_bytes` on a UTF-8 char boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    &s[..end]
+}
+
+struct IndexedTool {
+    name: String,
+    name_lower: String,
+    short_description: String,
+    ts_signature: String,
+    category: &'static str,
+    economics: &'static str,
+    read_only: bool,
+    destructive: bool,
+    tokens: Vec<String>,
+}
+
+type SurfaceCatalogMap = HashMap<(u8, bool), Arc<Vec<IndexedTool>>>;
+
+fn surface_cache_id(surface: Surface) -> u8 {
+    match surface {
+        Surface::Swarm => 0,
+        Surface::Shillbot => 1,
+        Surface::Game => 2,
+    }
+}
+
+fn build_indexed_catalog(surface: Surface, show_testnet: bool) -> Arc<Vec<IndexedTool>> {
     let mut tools = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, show_testnet);
     tools.sort_by(|a, b| a.name.cmp(&b.name));
-    let total_available = tools.len();
-
-    let category_filter = req
-        .category
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
-
-    let filtered: Vec<&Tool> = tools
-        .iter()
-        .filter(|t| {
-            let ro = t
+    let indexed = tools
+        .into_iter()
+        .map(|t| {
+            let cap = capability(t.name.as_ref());
+            let read_only = t
                 .annotations
                 .as_ref()
                 .and_then(|a| a.read_only_hint)
                 .unwrap_or(false);
-            if let Some(want_ro) = req.read_only {
-                if ro != want_ro {
-                    return false;
-                }
-            }
-            if let Some(ref cat_filter) = category_filter {
-                let cat = capability(t.name.as_ref())
-                    .map(|c| category_label(c.category))
-                    .unwrap_or("other");
-                if cat != cat_filter.as_str() {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-
-    let query_tokens = tokenize(&req.query);
-    let limit = req
-        .limit
-        .unwrap_or(MAX_SEARCH_RESULTS)
-        .clamp(1, MAX_SEARCH_RESULTS);
-
-    // Build per-document token bags (boosting tool name tokens 3x for exact name precision).
-    let docs: Vec<Vec<String>> = filtered
-        .iter()
-        .map(|t| {
+            let destructive = t
+                .annotations
+                .as_ref()
+                .and_then(|a| a.destructive_hint)
+                .unwrap_or(false);
             let mut toks = Vec::new();
             let name_toks = tokenize(t.name.as_ref());
             for _ in 0..3 {
@@ -1044,44 +1157,166 @@ pub fn search_surface_tools(
                     toks.extend(tokenize(key));
                 }
             }
-            toks
+            IndexedTool {
+                name_lower: t.name.to_ascii_lowercase(),
+                short_description: t
+                    .description
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .take(240)
+                    .collect(),
+                ts_signature: tool_ts_signature(&t),
+                category: cap.map(|c| category_label(c.category)).unwrap_or("other"),
+                economics: cap.map(|c| economics_label(c.economics)).unwrap_or("free"),
+                read_only,
+                destructive,
+                name: t.name.to_string(),
+                tokens: toks,
+            }
+        })
+        .collect();
+    Arc::new(indexed)
+}
+
+fn cached_surface_catalog(surface: Surface, show_testnet: bool) -> &'static [IndexedTool] {
+    static CATALOGS: OnceLock<SurfaceCatalogMap> = OnceLock::new();
+    let map = CATALOGS.get_or_init(|| {
+        let mut m = HashMap::with_capacity(6);
+        for s in [Surface::Swarm, Surface::Shillbot, Surface::Game] {
+            for show in [false, true] {
+                m.insert((surface_cache_id(s), show), build_indexed_catalog(s, show));
+            }
+        }
+        m
+    });
+    map.get(&(surface_cache_id(surface), show_testnet))
+        .map(|arc| arc.as_slice())
+        .unwrap_or(&[])
+}
+
+fn validate_search_request(
+    req: &CodeSearchRequest,
+    tier: SenderTier,
+) -> Result<(), Box<CodeModeQuotaError>> {
+    if req.query.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(Box::new(CodeModeQuotaError::from_tier(
+            tier,
+            "invalid_query",
+            format!(
+                "search_tools query length {} exceeds maximum of {MAX_SEARCH_QUERY_BYTES} bytes.",
+                req.query.len()
+            ),
+            false,
+            MAX_SEARCH_QUERY_BYTES,
+            None,
+        )));
+    }
+    if req
+        .category
+        .as_deref()
+        .is_some_and(|c| c.len() > MAX_BATCH_CALL_ID_BYTES)
+    {
+        return Err(Box::new(CodeModeQuotaError::from_tier(
+            tier,
+            "invalid_query",
+            format!("search_tools category exceeds {MAX_BATCH_CALL_ID_BYTES} bytes."),
+            false,
+            MAX_BATCH_CALL_ID_BYTES,
+            None,
+        )));
+    }
+    Ok(())
+}
+
+/// In-memory BM25 search over the active `Surface`'s pre-tokenized visible tools.
+///
+/// Strictly bounded against algorithmic DoS (`P2-C1`): query is truncated to
+/// `<= 256` bytes, query tokens are deduplicated and capped at `<= 16`, and the
+/// tokenized surface catalog is cached once per process in `OnceLock`.
+pub fn search_surface_tools(
+    surface: Surface,
+    show_testnet: bool,
+    req: &CodeSearchRequest,
+    caller_tier: SenderTier,
+) -> CodeSearchResponse {
+    let catalog = cached_surface_catalog(surface, show_testnet);
+    let total_available = catalog.len();
+
+    let category_filter = req
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8(s, MAX_BATCH_CALL_ID_BYTES).to_ascii_lowercase());
+
+    let filtered: Vec<&IndexedTool> = catalog
+        .iter()
+        .filter(|t| {
+            if let Some(want_ro) = req.read_only {
+                if t.read_only != want_ro {
+                    return false;
+                }
+            }
+            if let Some(ref cat_filter) = category_filter {
+                if t.category != cat_filter.as_str() {
+                    return false;
+                }
+            }
+            true
         })
         .collect();
 
-    let n_docs = docs.len() as f64;
-    let avg_dl = if docs.is_empty() {
+    let bounded_query = truncate_utf8(&req.query, MAX_SEARCH_QUERY_BYTES);
+    let mut seen_tokens: HashSet<String> = HashSet::new();
+    let mut query_tokens: Vec<String> = Vec::with_capacity(MAX_SEARCH_QUERY_TOKENS);
+    for tok in tokenize(bounded_query) {
+        if seen_tokens.insert(tok.clone()) {
+            query_tokens.push(tok);
+            if query_tokens.len() >= MAX_SEARCH_QUERY_TOKENS {
+                break;
+            }
+        }
+    }
+    let limit = req
+        .limit
+        .unwrap_or(MAX_SEARCH_RESULTS)
+        .clamp(1, MAX_SEARCH_RESULTS);
+
+    let n_docs = filtered.len() as f64;
+    let avg_dl = if filtered.is_empty() {
         1.0
     } else {
-        docs.iter().map(|d| d.len() as f64).sum::<f64>() / n_docs
+        filtered.iter().map(|d| d.tokens.len() as f64).sum::<f64>() / n_docs
     };
 
-    // Document frequency per query term.
-    let mut df: HashMap<&str, usize> = HashMap::new();
+    // Document frequency per unique query term (bounded at `<= 16` terms).
+    let mut df: HashMap<&str, usize> = HashMap::with_capacity(query_tokens.len());
     for qt in &query_tokens {
-        if df.contains_key(qt.as_str()) {
-            continue;
-        }
-        let count = docs
+        let count = filtered
             .iter()
-            .filter(|doc| doc.iter().any(|tok| tok == qt || tok.contains(qt.as_str())))
+            .filter(|doc| {
+                doc.tokens
+                    .iter()
+                    .any(|tok| tok == qt || tok.contains(qt.as_str()))
+            })
             .count();
         df.insert(qt.as_str(), count);
     }
 
     let k1 = 1.5_f64;
     let b = 0.75_f64;
-    let mut scored: Vec<(f64, &Tool)> = filtered
+    let mut scored: Vec<(f64, &IndexedTool)> = filtered
         .iter()
-        .zip(docs.iter())
-        .filter_map(|(tool, doc)| {
+        .filter_map(|tool| {
             if query_tokens.is_empty() {
                 return Some((1.0, *tool));
             }
-            let dl = doc.len() as f64;
+            let dl = tool.tokens.len() as f64;
             let mut score = 0.0_f64;
-            let name_lower = tool.name.to_ascii_lowercase();
             for qt in &query_tokens {
-                let tf = doc
+                let tf = tool
+                    .tokens
                     .iter()
                     .filter(|tok| *tok == qt || tok.contains(qt.as_str()))
                     .count() as f64;
@@ -1090,7 +1325,7 @@ pub fn search_surface_tools(
                     let idf = ((n_docs - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
                     score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl));
                 }
-                if name_lower == *qt {
+                if tool.name_lower == *qt {
                     score += 5.0;
                 }
             }
@@ -1107,40 +1342,15 @@ pub fn search_surface_tools(
 
     let matches = scored
         .into_iter()
-        .map(|(score, t)| {
-            let cap = capability(t.name.as_ref());
-            let ro = t
-                .annotations
-                .as_ref()
-                .and_then(|a| a.read_only_hint)
-                .unwrap_or(false);
-            let destructive = t
-                .annotations
-                .as_ref()
-                .and_then(|a| a.destructive_hint)
-                .unwrap_or(false);
-            CodeToolMatch {
-                name: t.name.to_string(),
-                description: t
-                    .description
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
-                    .take(240)
-                    .collect(),
-                ts_signature: tool_ts_signature(t),
-                category: cap
-                    .map(|c| category_label(c.category))
-                    .unwrap_or("other")
-                    .to_string(),
-                economics: cap
-                    .map(|c| economics_label(c.economics))
-                    .unwrap_or("free")
-                    .to_string(),
-                read_only: ro,
-                destructive,
-                score: (score * 1000.0).round() / 1000.0,
-            }
+        .map(|(score, t)| CodeToolMatch {
+            name: t.name.clone(),
+            description: t.short_description.clone(),
+            ts_signature: t.ts_signature.clone(),
+            category: t.category.to_string(),
+            economics: t.economics.to_string(),
+            read_only: t.read_only,
+            destructive: t.destructive,
+            score: (score * 1000.0).round() / 1000.0,
         })
         .collect();
 
@@ -1152,7 +1362,7 @@ pub fn search_surface_tools(
     let limits = CodeModeCallerLimits::for_tier(caller_tier);
     CodeSearchResponse {
         surface: surface_id.to_string(),
-        query: req.query.clone(),
+        query: bounded_query.to_string(),
         total_available,
         caller_tier: limits.caller_tier.clone(),
         limits,
@@ -1168,14 +1378,18 @@ pub(crate) async fn resolve_caller_identity_and_tier(
     mcp: &SwarmTipsMcp,
     parts: Option<&http::request::Parts>,
 ) -> (Option<String>, SenderTier, String) {
-    let ip_key = parts
-        .and_then(|p| {
-            if let Some(caller) = p.extensions.get::<api_transport::Caller>() {
-                return Some(caller.peer.ip().to_string());
-            }
-            crate::rate_limit::extract_gcp_lb_client_ip(&p.headers).map(|ip| ip.to_string())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    let ip_key = if let Some(caller) = api_transport::current_caller() {
+        caller.peer.ip().to_string()
+    } else {
+        parts
+            .and_then(|p| {
+                if let Some(caller) = p.extensions.get::<api_transport::Caller>() {
+                    return Some(caller.peer.ip().to_string());
+                }
+                crate::rate_limit::extract_gcp_lb_client_ip(&p.headers).map(|ip| ip.to_string())
+            })
+            .unwrap_or_else(|| "unknown".to_string())
+    };
 
     let verified_wallet = mcp.resolve_verified_mailbox_wallet(parts).await;
     let tier = match verified_wallet.as_deref() {
@@ -1189,21 +1403,73 @@ fn is_reputation_rpc_tool(name: &str) -> bool {
     REPUTATION_RPC_SUBCALL_TOOLS.contains(&name)
 }
 
+fn is_batch_listing_dedup_tool(name: &str) -> bool {
+    BATCH_LISTING_DEDUP_TOOLS.contains(&name)
+}
+
+fn canonicalize_json(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<String, serde_json::Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize_json(v)))
+                .collect();
+            serde_json::Value::Object(sorted.into_iter().collect())
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(canonicalize_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn listing_dedup_key(tool: &str, args: &serde_json::Value) -> String {
+    let norm = canonicalize_json(args);
+    format!(
+        "listing:{tool}:{}",
+        serde_json::to_string(&norm).unwrap_or_default()
+    )
+}
+
 fn rep_dedup_key(tool: &str, args: &serde_json::Value, caller_wallet: Option<&str>) -> String {
     if tool == "list_extensions" {
+        // P2-L1: Solana base58 pubkeys are case-sensitive — NEVER lowercase them.
         let ext = args
             .get("extender")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+            .trim();
         let rec = args
             .get("recipient")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim();
+        return format!("{tool}:{ext}:{rec}");
+    }
+    if tool == "game_get_leaderboard" {
+        let tid = args
+            .get("tournament_id")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        return format!("{tool}:{tid}");
+    }
+    if tool == "shillbot_check_earnings" {
+        let raw_wallet = args
+            .get("wallet")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(caller_wallet)
+            .unwrap_or("");
+        let norm = crate::inbox::canonical_identity_key(raw_wallet);
+        let net = args
+            .get("network")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        return format!("{tool}:{ext}:{rec}");
+        return format!("{tool}:{norm}:{net}");
     }
     let raw_wallet = args
         .get("wallet")
@@ -1272,7 +1538,7 @@ pub(crate) async fn execute_batch_read(
     let quota = quota_for_tier(tier);
     let limits = CodeModeCallerLimits::for_tier(tier);
 
-    // 1. Per-tier rate limit (IP + wallet for SessionVerified, IP for Unproven, wallet for WV/Rep).
+    // 1. Per-tier rate limit (unified free IP ceiling, WalletVerified IP ceiling + wallet).
     mcp.code_mode_limiters()
         .check_batch_read(tier, wallet_key.as_deref(), &ip_key)
         .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, *e))?;
@@ -1310,12 +1576,35 @@ pub(crate) async fn execute_batch_read(
         ));
     }
 
-    // 3. Strictly validate every requested tool is declared, read-only (`read_only_hint == true`),
-    //    and non-recursive; also count distinct reputation/RPC sub-calls (`<= 3`).
+    // 3. Strictly validate every requested call:
+    //    - `call.id <= 64` printable ASCII bytes (`P2-H6`)
+    //    - non-recursive, listed on active host surface (`P2-M1`), read-only (`P2-M2`)
+    //    - `mp_table_poll` with `wait_ms > 0` rejected (`P2-H5`)
+    //    - `<= 3` distinct reputation/RPC sub-calls + listing dedup (`P2-H2`, `P2-H4`)
     let mut distinct_rep_keys: HashMap<String, usize> = HashMap::new();
-    let mut rep_leader_for_index: Vec<Option<usize>> = vec![None; req.calls.len()];
+    let mut distinct_listing_keys: HashMap<String, usize> = HashMap::new();
+    let mut leader_for_index: Vec<Option<usize>> = vec![None; req.calls.len()];
 
     for (idx, call) in req.calls.iter().enumerate() {
+        if let Some(ref raw_id) = call.id {
+            if raw_id.len() > MAX_BATCH_CALL_ID_BYTES
+                || !raw_id.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    CodeModeQuotaError::from_tier(
+                        tier,
+                        "invalid_call_id",
+                        format!(
+                            "Batch call id must be at most {MAX_BATCH_CALL_ID_BYTES} printable ASCII characters."
+                        ),
+                        false,
+                        MAX_BATCH_CALL_ID_BYTES,
+                        None,
+                    ),
+                ));
+            }
+        }
         let tool_name = call.tool.trim();
         if matches!(tool_name, "batch_read" | "execute_code") {
             return Err((
@@ -1357,6 +1646,23 @@ pub(crate) async fn execute_batch_read(
                 ),
             ));
         };
+        // P2-M1: Enforce surface & testnet gate isolation on every Code Mode sub-call.
+        if !crate::capabilities::listed_on(tool_name, mcp.surface(), mcp.show_testnet_tools()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                CodeModeQuotaError::from_tier(
+                    tier,
+                    "tool_not_on_surface",
+                    format!(
+                        "Tool `{tool_name}` is not exposed on host `{}`.",
+                        mcp.surface().host()
+                    ),
+                    false,
+                    quota.batch_max_calls,
+                    None,
+                ),
+            ));
+        }
         let is_read_only = meta
             .annotations
             .as_ref()
@@ -1378,14 +1684,37 @@ pub(crate) async fn execute_batch_read(
             ));
         }
 
+        let args_val = call
+            .args
+            .clone()
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+
+        // P2-H5: Reject long-polling inside `batch_read` so callers cannot pin
+        // `mcp_requests` bulkhead slots for 45-120s per request.
+        if tool_name == "mp_table_poll"
+            && args_val
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                > 0
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                CodeModeQuotaError::from_tier(
+                    tier,
+                    "long_poll_not_allowed",
+                    "mp_table_poll with wait_ms > 0 is not permitted inside batch_read; pass wait_ms: 0 or call mp_table_poll directly.".to_string(),
+                    false,
+                    0,
+                    None,
+                ),
+            ));
+        }
+
         if is_reputation_rpc_tool(tool_name) {
-            let args_val = call
-                .args
-                .clone()
-                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
             let dkey = rep_dedup_key(tool_name, &args_val, wallet_key.as_deref());
             if let Some(&leader_idx) = distinct_rep_keys.get(&dkey) {
-                rep_leader_for_index[idx] = Some(leader_idx);
+                leader_for_index[idx] = Some(leader_idx);
             } else {
                 if distinct_rep_keys.len() >= MAX_REPUTATION_RPC_SUBCALLS {
                     return Err((
@@ -1394,7 +1723,7 @@ pub(crate) async fn execute_batch_read(
                             tier,
                             "reputation_subcall_limit_exceeded",
                             format!(
-                                "batch_read allows at most {MAX_REPUTATION_RPC_SUBCALLS} distinct reputation/RPC sub-calls per batch (deduped by wallet)."
+                                "batch_read allows at most {MAX_REPUTATION_RPC_SUBCALLS} distinct reputation/RPC sub-calls per batch (deduped within batch)."
                             ),
                             true,
                             MAX_REPUTATION_RPC_SUBCALLS,
@@ -1404,15 +1733,22 @@ pub(crate) async fn execute_batch_read(
                 }
                 distinct_rep_keys.insert(dkey, idx);
             }
+        } else if is_batch_listing_dedup_tool(tool_name) {
+            let lkey = listing_dedup_key(tool_name, &args_val);
+            if let Some(&leader_idx) = distinct_listing_keys.get(&lkey) {
+                leader_for_index[idx] = Some(leader_idx);
+            } else {
+                distinct_listing_keys.insert(lkey, idx);
+            }
         }
     }
 
-    // 4. Execute unique (leader) sub-calls with bounded concurrency (`<= 2`) and
-    //    non-blocking Solana RPC semaphore semantics (`try_acquire()` -> busy partial result).
+    // 4. Execute unique (leader) sub-calls with bounded concurrency (`<= 2`),
+    //    non-blocking Solana RPC semaphore semantics, and hard 10s wall-clock cap (`P2-H5`).
     let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_SUBCALLS));
     let mut leader_futs = Vec::new();
     for (idx, call) in req.calls.iter().enumerate() {
-        if rep_leader_for_index[idx].is_some() {
+        if leader_for_index[idx].is_some() {
             continue;
         }
         let sem = Arc::clone(&concurrency);
@@ -1434,7 +1770,27 @@ pub(crate) async fn execute_batch_read(
         });
     }
 
-    let leader_outcomes = futures_util::future::join_all(leader_futs).await;
+    let leader_outcomes = tokio::time::timeout(
+        Duration::from_secs(MAX_BATCH_WALL_CLOCK_SECS),
+        futures_util::future::join_all(leader_futs),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            CodeModeQuotaError::from_tier(
+                tier,
+                "batch_timeout",
+                format!(
+                    "batch_read exceeded the {MAX_BATCH_WALL_CLOCK_SECS}s wall-clock ceiling; split slow reads or retry."
+                ),
+                true,
+                MAX_BATCH_WALL_CLOCK_SECS as usize,
+                Some(2),
+            ),
+        )
+    })?;
+
     let mut leader_map: HashMap<usize, (Result<serde_json::Value, McpError>, u64)> =
         HashMap::with_capacity(leader_outcomes.len());
     for (idx, tool_name, outcome, duration_ms) in leader_outcomes {
@@ -1451,12 +1807,18 @@ pub(crate) async fn execute_batch_read(
         leader_map.insert(idx, (converted, duration_ms));
     }
 
-    // 5. Assemble ordered results + tool_trace while enforcing the `64 KiB` response cap.
+    // 5. Assemble ordered results + tool_trace while strictly enforcing the
+    //    `64 KiB` serialized response cap including envelope, limits, and trace (`P2-H6`).
     let mut results = Vec::with_capacity(req.calls.len());
     let mut tool_trace = Vec::with_capacity(req.calls.len());
     let mut any_untrusted = false;
-    let mut used_bytes: usize = 512; // envelope overhead reserve
     let mut truncated = false;
+
+    let limits_bytes = serde_json::to_vec(&limits).map(|b| b.len()).unwrap_or(512);
+    // Reserve exact envelope + limits + worst-case per-item stub/trace budget up front.
+    let mut used_bytes: usize = 256usize.saturating_add(limits_bytes);
+    let mut reserved_stubs: usize = req.calls.len().saturating_mul(260);
+    used_bytes = used_bytes.saturating_add(reserved_stubs);
 
     for (idx, call) in req.calls.iter().enumerate() {
         let call_id = call
@@ -1465,8 +1827,8 @@ pub(crate) async fn execute_batch_read(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| idx.to_string());
         let tool_name = call.tool.trim().to_string();
-        let deduplicated = rep_leader_for_index[idx].is_some();
-        let source_idx = rep_leader_for_index[idx].unwrap_or(idx);
+        let deduplicated = leader_for_index[idx].is_some();
+        let source_idx = leader_for_index[idx].unwrap_or(idx);
 
         let (outcome, duration_ms) = leader_map
             .get(&source_idx)
@@ -1503,7 +1865,7 @@ pub(crate) async fn execute_batch_read(
                     } else {
                         "tool_error".to_string()
                     }),
-                    message: Some(err.message.to_string()),
+                    message: Some(truncate_utf8(&err.message, 512).to_string()),
                     retryable: Some(busy),
                     deduplicated,
                     duration_ms: if deduplicated { 0 } else { *duration_ms },
@@ -1511,8 +1873,32 @@ pub(crate) async fn execute_batch_read(
             }
         };
 
-        let item_bytes = serde_json::to_vec(&item).map(|b| b.len()).unwrap_or(256);
-        if used_bytes.saturating_add(item_bytes) > MAX_BATCH_RESPONSE_BYTES {
+        // Release this slot's 260-byte reservation and measure exact item + trace bytes.
+        let slot_reserve = reserved_stubs.min(260);
+        reserved_stubs = reserved_stubs.saturating_sub(slot_reserve);
+        used_bytes = used_bytes.saturating_sub(slot_reserve);
+
+        let trace_entry = BatchReadTraceEntry {
+            id: call_id.clone(),
+            tool: tool_name.clone(),
+            ok: item.ok,
+            deduplicated: item.deduplicated,
+            duration_ms: item.duration_ms,
+        };
+        let trace_bytes = serde_json::to_vec(&trace_entry)
+            .map(|b| b.len())
+            .unwrap_or(96)
+            .saturating_add(1);
+        let item_bytes = serde_json::to_vec(&item)
+            .map(|b| b.len())
+            .unwrap_or(256)
+            .saturating_add(1);
+
+        if used_bytes
+            .saturating_add(item_bytes)
+            .saturating_add(trace_bytes)
+            > MAX_BATCH_RESPONSE_BYTES
+        {
             truncated = true;
             item = BatchReadItemResult {
                 id: call_id.clone(),
@@ -1527,8 +1913,17 @@ pub(crate) async fn execute_batch_read(
                 deduplicated,
                 duration_ms: item.duration_ms,
             };
+            let stub_bytes = serde_json::to_vec(&item)
+                .map(|b| b.len())
+                .unwrap_or(220)
+                .saturating_add(1);
+            used_bytes = used_bytes
+                .saturating_add(stub_bytes)
+                .saturating_add(trace_bytes);
         } else {
-            used_bytes = used_bytes.saturating_add(item_bytes);
+            used_bytes = used_bytes
+                .saturating_add(item_bytes)
+                .saturating_add(trace_bytes);
         }
 
         tool_trace.push(BatchReadTraceEntry {
@@ -1541,14 +1936,35 @@ pub(crate) async fn execute_batch_read(
         results.push(item);
     }
 
-    Ok(CodeBatchReadResponse {
+    let mut response = CodeBatchReadResponse {
         caller_tier: limits.caller_tier.clone(),
         limits,
         results,
         tool_trace,
         untrusted_data: any_untrusted,
         response_truncated: truncated.then_some(true),
-    })
+    };
+
+    // P2-H6 final exact serialized-byte invariant guard: trim largest items
+    // from the tail if the serialized JSON envelope ever exceeds 64 KiB.
+    while serde_json::to_vec(&response).map(|b| b.len()).unwrap_or(0) > MAX_BATCH_RESPONSE_BYTES {
+        if let Some(pos) = response.results.iter().rposition(|r| r.result.is_some()) {
+            let item = &mut response.results[pos];
+            item.ok = false;
+            item.result = None;
+            item.error = Some("response_budget_exceeded".to_string());
+            item.message = Some("batch_read 64 KiB response cap exceeded.".to_string());
+            item.retryable = Some(false);
+            if let Some(t) = response.tool_trace.get_mut(pos) {
+                t.ok = false;
+            }
+            response.response_truncated = Some(true);
+        } else {
+            break;
+        }
+    }
+
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1558,9 +1974,13 @@ pub(crate) async fn execute_batch_read(
 struct ExecuteRunState {
     distinct_rep_keys: HashSet<String>,
     rep_cache: HashMap<String, Result<serde_json::Value, String>>,
+    listing_cache: HashMap<String, Result<serde_json::Value, String>>,
     deduped_sequence: Vec<bool>,
     any_untrusted: bool,
 }
+
+/// Hard serialized JSON ceiling per tool sub-call returned into QuickJS-NG (`128 KiB`).
+const MAX_SANDBOX_SUBCALL_RESULT_BYTES: usize = 131_072;
 
 /// Hard outer request timeout margin added to `wall_clock_ms` so a stalled
 /// sandbox socket can never hold a `combined-api` `mcp_requests` permit.
@@ -1758,6 +2178,7 @@ pub(crate) async fn execute_code_script(
     let run_state = Arc::new(tokio::sync::Mutex::new(ExecuteRunState {
         distinct_rep_keys: HashSet::new(),
         rep_cache: HashMap::new(),
+        listing_cache: HashMap::new(),
         deduped_sequence: Vec::new(),
         any_untrusted: false,
     }));
@@ -1766,9 +2187,8 @@ pub(crate) async fn execute_code_script(
     let parts_arc = Arc::new(parts.clone());
     let mcp_clone = mcp.clone();
 
-    let outer_timeout = Duration::from_millis(
-        wall_clock_ms.saturating_add(SANDBOX_OUTER_TIMEOUT_MARGIN_MS),
-    );
+    let outer_timeout =
+        Duration::from_millis(wall_clock_ms.saturating_add(SANDBOX_OUTER_TIMEOUT_MARGIN_MS));
     let run_state_cb = Arc::clone(&run_state);
 
     let sandbox_res = tokio::time::timeout(
@@ -1800,9 +2220,33 @@ pub(crate) async fn execute_code_script(
                         ));
                     }
 
+                    let normalized_args = match args_val {
+                        serde_json::Value::Null => {
+                            serde_json::Value::Object(serde_json::Map::new())
+                        }
+                        other => other,
+                    };
+
+                    // Reject long-polling inside execute_code so scripts cannot pin a
+                    // precious sandbox slot waiting on idle table polls.
+                    if trimmed == "mp_table_poll"
+                        && normalized_args
+                            .get("wait_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                            > 0
+                    {
+                        let mut st = run_state.lock().await;
+                        st.deduped_sequence.push(false);
+                        return Err(
+                            "long_poll_not_allowed: mp_table_poll with wait_ms > 0 is not permitted inside execute_code; pass wait_ms: 0".to_string()
+                        );
+                    }
+
                     let is_rep = is_reputation_rpc_tool(&trimmed);
                     let rep_key = if is_rep {
-                        let k = rep_dedup_key(&trimmed, &args_val, caller_wallet.as_deref());
+                        let k =
+                            rep_dedup_key(&trimmed, &normalized_args, caller_wallet.as_deref());
                         let mut st = run_state.lock().await;
                         if let Some(cached) = st.rep_cache.get(&k).cloned() {
                             st.deduped_sequence.push(true);
@@ -1817,19 +2261,21 @@ pub(crate) async fn execute_code_script(
                             ));
                         }
                         st.distinct_rep_keys.insert(k.clone());
-                        st.deduped_sequence.push(false);
                         Some(k)
                     } else {
-                        let mut st = run_state.lock().await;
-                        st.deduped_sequence.push(false);
                         None
                     };
 
-                    let normalized_args = match args_val {
-                        serde_json::Value::Null => {
-                            serde_json::Value::Object(serde_json::Map::new())
+                    let listing_key = if is_batch_listing_dedup_tool(&trimmed) {
+                        let lk = listing_dedup_key(&trimmed, &normalized_args);
+                        let mut st = run_state.lock().await;
+                        if let Some(cached) = st.listing_cache.get(&lk).cloned() {
+                            st.deduped_sequence.push(true);
+                            return cached;
                         }
-                        other => other,
+                        Some(lk)
+                    } else {
+                        None
                     };
 
                     let dispatched = crate::solana_reads::with_nonblocking_rpc_reads(
@@ -1852,7 +2298,15 @@ pub(crate) async fn execute_code_script(
                                 let mut st = run_state.lock().await;
                                 st.any_untrusted = true;
                             }
-                            Ok(val)
+                            let serialized_len =
+                                serde_json::to_vec(&val).map(|b| b.len()).unwrap_or(0);
+                            if serialized_len > MAX_SANDBOX_SUBCALL_RESULT_BYTES {
+                                Err(format!(
+                                    "tool_response_too_large: `{trimmed}` returned {serialized_len} bytes (max {MAX_SANDBOX_SUBCALL_RESULT_BYTES}); narrow filters/limit"
+                                ))
+                            } else {
+                                Ok(val)
+                            }
                         }
                         Err(err) => {
                             if is_busy_mcp_error(&err) {
@@ -1863,9 +2317,15 @@ pub(crate) async fn execute_code_script(
                         }
                     };
 
-                    if let Some(k) = rep_key {
+                    {
                         let mut st = run_state.lock().await;
-                        st.rep_cache.insert(k, outcome.clone());
+                        if let Some(k) = rep_key {
+                            st.rep_cache.insert(k, outcome.clone());
+                        }
+                        if let Some(lk) = listing_key {
+                            st.listing_cache.insert(lk, outcome.clone());
+                        }
+                        st.deduped_sequence.push(false);
                     }
 
                     outcome
@@ -1976,7 +2436,13 @@ pub(crate) async fn dispatch_code_mode_mcp_tool(
             let req: CodeSearchRequest = serde_json::from_value(normalized).map_err(|e| {
                 McpError::invalid_params(format!("invalid search_tools args: {e}"), None)
             })?;
-            let (_wallet, tier, _ip) = resolve_caller_identity_and_tier(mcp, parts).await;
+            let (_wallet, tier, ip_key) = resolve_caller_identity_and_tier(mcp, parts).await;
+            if let Err(err) = mcp.code_mode_limiters().check_search(tier, &ip_key) {
+                return Ok(err.into_mcp_tool_error());
+            }
+            if let Err(err) = validate_search_request(&req, tier) {
+                return Ok(err.into_mcp_tool_error());
+            }
             let resp =
                 search_surface_tools(mcp.surface(), mcp.show_testnet_tools(), &req, tier);
             Ok(crate::server::text_result(&resp))
@@ -2037,6 +2503,7 @@ fn surface_from_headers(headers: &HeaderMap, uri: &axum::http::Uri) -> Surface {
     responses(
         (status = 200, description = "Matching tools with compact TypeScript signatures and caller SenderTier limits", body = CodeSearchResponse),
         (status = 400, description = "Invalid search request", body = crate::openapi::ApiErrorResponse),
+        (status = 429, description = "Search rate limit exceeded", body = CodeModeQuotaError),
     )
 )]
 pub async fn code_search_http(
@@ -2077,7 +2544,13 @@ pub async fn code_search_http(
 
     let surface = surface_from_headers(&parts.headers, &parts.uri);
     let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&state.shared), surface);
-    let (_wallet, tier, _ip) = resolve_caller_identity_and_tier(&mcp, Some(&parts)).await;
+    let (_wallet, tier, ip_key) = resolve_caller_identity_and_tier(&mcp, Some(&parts)).await;
+    if let Err(err) = mcp.code_mode_limiters().check_search(tier, &ip_key) {
+        return err.into_http_response(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if let Err(err) = validate_search_request(&payload, tier) {
+        return err.into_http_response(StatusCode::BAD_REQUEST);
+    }
     let resp = search_surface_tools(surface, state.shared.show_testnet_tools, &payload, tier);
     (StatusCode::OK, Json(resp)).into_response()
 }
@@ -2235,7 +2708,7 @@ mod tests {
                 tier: "wallet_verified",
                 batch_max_calls: 15,
                 batch_per_min: 40,
-                batch_ip_ceiling_per_min: None,
+                batch_ip_ceiling_per_min: Some(120),
                 execute_allowed: true,
                 execute_allow_mutations: true,
                 execute_max_tool_calls: 15,
@@ -2581,7 +3054,8 @@ mod tests {
         assert!(dedup_res.results.iter().all(|r| r.ok));
 
         // Saturate solana_rpc_reads (8 permits) -> Solana agent_profile returns busy partial result
-        crate::solana_reads::clear_agent_state_cache_for_test();
+        let _rpc_sem_guard = crate::solana_reads::test_rpc_semaphore_lock().lock().await;
+        crate::solana_reads::clear_agent_state_cache_for_url_for_test("http://127.0.0.1:9");
         let mut held = Vec::new();
         for _ in 0..crate::solana_reads::MAX_CONCURRENT_SOLANA_RPC_READS {
             held.push(crate::solana_reads::try_acquire_solana_rpc_read().expect("permit"));
@@ -2609,6 +3083,7 @@ mod tests {
         .await
         .expect("partial busy result must return HTTP 200 envelope");
         drop(held);
+        drop(_rpc_sem_guard);
         assert!(busy_res.results[0].ok);
         assert!(!busy_res.results[1].ok);
         assert_eq!(busy_res.results[1].error.as_deref(), Some("busy"));
@@ -3084,5 +3559,546 @@ mod tests {
         );
 
         drop((p1, p2, p3));
+    }
+
+    // -----------------------------------------------------------------------
+    // Blind Adversarial Pre-Bounty Audit Regression Suite (`P2-C1`..`P2-L2`)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn p2_c1_search_tools_query_and_token_dos_is_bounded_and_fast() {
+        // Warm OnceLock pre-tokenized surface catalog once before timing the attack.
+        let _ = search_surface_tools(
+            Surface::Swarm,
+            false,
+            &CodeSearchRequest::default(),
+            SenderTier::Unproven,
+        );
+        let huge = "a ".repeat(50_000);
+        let started = Instant::now();
+        let resp = search_surface_tools(
+            Surface::Swarm,
+            false,
+            &CodeSearchRequest {
+                query: huge.clone(),
+                ..Default::default()
+            },
+            SenderTier::Unproven,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(25),
+            "P2-C1: bounded search took {elapsed:?} (must be < 25ms)"
+        );
+        assert!(
+            resp.query.len() <= MAX_SEARCH_QUERY_BYTES,
+            "P2-C1: echoed query length {} exceeds {MAX_SEARCH_QUERY_BYTES}",
+            resp.query.len()
+        );
+        let err = validate_search_request(
+            &CodeSearchRequest {
+                query: huge,
+                ..Default::default()
+            },
+            SenderTier::Unproven,
+        )
+        .expect_err("oversized query must be rejected by validate_search_request");
+        assert_eq!(err.error, "invalid_query");
+    }
+
+    #[test]
+    fn p2_c2_validate_signature_encoding_rejects_huge_solana_input_in_o1() {
+        let huge = "z".repeat(131_072);
+        let started = Instant::now();
+        let err = crate::server::validate_signature_encoding(
+            "Vote111111111111111111111111111111111111111",
+            &huge,
+        )
+        .expect_err("oversized signature must be rejected");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "P2-C2: oversized Solana signature check took {elapsed:?} (must be < 5ms)"
+        );
+        assert!(err.message.contains("maximum length"));
+    }
+
+    #[tokio::test]
+    async fn p2_h2_leaderboard_uses_rpc_semaphore_cache_and_rep_subcall_cap() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let _guard = crate::solana_reads::test_rpc_semaphore_lock().lock().await;
+
+        // First: saturate all 8 permits -> non-blocking leaderboard read fails fast with Busy.
+        let mut held = Vec::new();
+        while let Some(p) = crate::solana_reads::try_acquire_solana_rpc_read() {
+            held.push(p);
+        }
+        let busy_err = crate::solana_reads::with_nonblocking_rpc_reads(
+            crate::solana_reads::read_all_player_profiles_for_tournament(
+                &client,
+                &server.uri(),
+                99,
+            ),
+        )
+        .await
+        .expect_err("P2-H2: leaderboard must respect solana_rpc_reads semaphore");
+        assert!(
+            matches!(busy_err, crate::errors::McpServiceError::Busy(_)),
+            "expected Busy, got {busy_err:?}"
+        );
+        drop(held);
+
+        // Second: two calls hit cache (mock expects strictly 1 RPC call!).
+        let first = crate::solana_reads::read_all_player_profiles_for_tournament(
+            &client,
+            &server.uri(),
+            99,
+        )
+        .await
+        .expect("cold leaderboard read");
+        let second = crate::solana_reads::read_all_player_profiles_for_tournament(
+            &client,
+            &server.uri(),
+            99,
+        )
+        .await
+        .expect("cached leaderboard read");
+        assert_eq!(first.len(), 0);
+        assert_eq!(second.len(), 0);
+        drop(_guard);
+
+        // Third: game_get_leaderboard & shillbot_check_earnings are in REPUTATION_RPC_SUBCALL_TOOLS.
+        assert!(is_reputation_rpc_tool("game_get_leaderboard"));
+        assert!(is_reputation_rpc_tool("shillbot_check_earnings"));
+    }
+
+    #[tokio::test]
+    async fn p2_h3_jsonrpc_http_200_error_does_not_poison_agent_state_cache() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": { "code": -32005, "message": "Node is behind" }
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "context": { "slot": 1 }, "value": null }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let wallet = "Vote111111111111111111111111111111111111111";
+        let first = crate::solana_reads::read_agent_state(&client, &server.uri(), wallet).await;
+        assert!(
+            first.is_err(),
+            "P2-H3: JSON-RPC HTTP 200 error must return Err, not Ok(None)"
+        );
+        // Second call must NOT be poisoned by the error above (must hit mock #2).
+        let second = crate::solana_reads::read_agent_state(&client, &server.uri(), wallet)
+            .await
+            .expect("second call after JSON-RPC error must succeed");
+        assert!(second.is_none());
+    }
+
+    #[tokio::test]
+    async fn p2_h4_poster_reputations_cache_and_evm_case_normalization() {
+        let inbox = crate::inbox::Inbox::new_for_test();
+        let mixed = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+        inbox.seed_test_reputation(
+            mixed,
+            reputation_indexer::AgentReputation {
+                wallet: mixed.to_ascii_lowercase(),
+                eigentrust_score: 0.42,
+                rank: 2,
+                rank_normalized: 0.9,
+                is_anchor: false,
+                settlements_received: 3,
+                settlements_paid: 1,
+                bug_bounties_received: 1,
+                counterparty_count: 2,
+                computed_at: chrono::Utc::now(),
+                newest_edge_settled_at: Some(chrono::Utc::now()),
+            },
+        );
+        let r1 = inbox
+            .poster_reputations_for(vec![mixed.to_string(), mixed.to_ascii_lowercase()].into_iter())
+            .await;
+        assert_eq!(r1.len(), 1);
+        assert_eq!(inbox.test_poster_rep_lookup_count(), 1);
+        // Second call hits 60s cache -> still 1 lookup total!
+        let r2 = inbox
+            .poster_reputations_for(vec![mixed.to_string()].into_iter())
+            .await;
+        assert_eq!(r2.len(), 1);
+        assert_eq!(inbox.test_poster_rep_lookup_count(), 1);
+        // Bumping reputation cache epoch invalidates immediately (`P2-M4`).
+        crate::inbox::bump_reputation_cache_epoch();
+        let _ = inbox
+            .poster_reputations_for(vec![mixed.to_string()].into_iter())
+            .await;
+        assert_eq!(inbox.test_poster_rep_lookup_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn p2_h5_h6_m1_m2_batch_read_guards_long_poll_call_id_surface_and_game_get_messages() {
+        let (mcp_shillbot, _shared) = {
+            let (mcp_swarm, shared) = test_mcp_with_state();
+            let _ = mcp_swarm;
+            (
+                SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Shillbot),
+                shared,
+            )
+        };
+        let (mcp_swarm, _shared2) = test_mcp_with_state();
+        let (mcp_game, _shared3) = {
+            let (_, shared) = test_mcp_with_state();
+            (
+                SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Game),
+                shared,
+            )
+        };
+        let parts = http::Request::builder()
+            .uri("/v1/code/batch-read")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+
+        // P2-H6: call.id > 64 bytes rejected cleanly.
+        let (st, err) = execute_batch_read(
+            &mcp_swarm,
+            CodeBatchReadRequest {
+                calls: vec![BatchReadCall {
+                    id: Some("x".repeat(65)),
+                    tool: "list_related_servers".into(),
+                    args: None,
+                }],
+            },
+            &parts,
+        )
+        .await
+        .expect_err("oversized call.id must fail");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err.error, "invalid_call_id");
+
+        // P2-M1: Cross-surface tool (`game_get_leaderboard` on Shillbot surface) rejected.
+        let (st, err) = execute_batch_read(
+            &mcp_shillbot,
+            CodeBatchReadRequest {
+                calls: vec![BatchReadCall {
+                    id: Some("cross".into()),
+                    tool: "game_get_leaderboard".into(),
+                    args: None,
+                }],
+            },
+            &parts,
+        )
+        .await
+        .expect_err("cross-surface tool must be blocked");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err.error, "tool_not_on_surface");
+
+        // P2-M2: Destructive `game_get_messages` rejected by batch_read as non-read-only.
+        let (st, err) = execute_batch_read(
+            &mcp_game,
+            CodeBatchReadRequest {
+                calls: vec![BatchReadCall {
+                    id: Some("drain".into()),
+                    tool: "game_get_messages".into(),
+                    args: None,
+                }],
+            },
+            &parts,
+        )
+        .await
+        .expect_err("game_get_messages must be rejected by batch_read");
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(err.error, "mutation_not_allowed");
+
+        // P2-H5: `mp_table_poll` with `wait_ms > 0` rejected by batch_read.
+        let (st, err) = execute_batch_read(
+            &mcp_game,
+            CodeBatchReadRequest {
+                calls: vec![BatchReadCall {
+                    id: Some("lp".into()),
+                    tool: "mp_table_poll".into(),
+                    args: Some(serde_json::json!({ "table_id": "t1", "wait_ms": 15000 })),
+                }],
+            },
+            &parts,
+        )
+        .await
+        .expect_err("mp_table_poll wait_ms > 0 must be blocked in batch_read");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err.error, "long_poll_not_allowed");
+    }
+
+    #[test]
+    fn p2_h7_l1_rate_limit_unified_free_ceiling_wallet_verified_ip_and_base58_case() {
+        let limiters = CodeModeRateLimiters::new();
+        let ip = "198.51.100.77";
+        // 10 Unproven + 10 SessionVerified from 1 IP consumes the unified 20/min free_ip ceiling.
+        for _ in 0..10 {
+            limiters
+                .check_batch_read(SenderTier::Unproven, None, ip)
+                .expect("unproven 1..=10");
+        }
+        assert!(limiters
+            .check_batch_read(SenderTier::Unproven, None, ip)
+            .is_err());
+        for i in 0..10 {
+            limiters
+                .check_batch_read(SenderTier::SessionVerified, Some(&format!("w{i}")), ip)
+                .expect("session 11..=20");
+        }
+        // 21st free call on same IP MUST fail (no 10 + 20 = 30 loophole!).
+        assert!(limiters
+            .check_batch_read(SenderTier::SessionVerified, Some("w_extra"), ip)
+            .is_err());
+
+        // WalletVerified enforces finite 120/min/IP ceiling across rotated verified wallets.
+        let wv_ip = "198.51.100.78";
+        for i in 0..120 {
+            limiters
+                .check_batch_read(SenderTier::WalletVerified, Some(&format!("wv_{i}")), wv_ip)
+                .expect("wv 1..=120");
+        }
+        assert!(limiters
+            .check_batch_read(SenderTier::WalletVerified, Some("wv_overflow"), wv_ip)
+            .is_err());
+
+        // Multi-header X-Forwarded-For parsing (`P2-H7`).
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("1.2.3.4"),
+        );
+        headers.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("198.51.100.99, 35.191.0.1"),
+        );
+        assert_eq!(
+            crate::rate_limit::extract_gcp_lb_client_ip(&headers).map(|ip| ip.to_string()),
+            Some("198.51.100.99".to_string())
+        );
+
+        // P2-L1: Base58 case-sensitivity preserved in list_extensions dedup key.
+        let k1 = rep_dedup_key(
+            "list_extensions",
+            &serde_json::json!({ "extender": "AbCd1111" }),
+            None,
+        );
+        let k2 = rep_dedup_key(
+            "list_extensions",
+            &serde_json::json!({ "extender": "abcd1111" }),
+            None,
+        );
+        assert_ne!(k1, k2, "P2-L1: base58 pubkeys must not be lowercased");
+    }
+
+    #[test]
+    fn p2_m6_listing_eclipse_blocked_across_posters_and_lean_policies() {
+        let mk = |id: &str, poster: &str, title: &str, policy: Option<u32>| {
+            crate::listings::models::AgentJob {
+                id: id.into(),
+                source: "shillbot".into(),
+                source_id: id.into(),
+                source_url: "https://shillbot.org/tasks".into(),
+                title: title.into(),
+                description: "Prove the Lean 4 theorem cleanly".into(),
+                category: "formal-verification".into(),
+                tags: vec!["lean4".into()],
+                reward_amount: "0.5".into(),
+                reward_token: "SOL".into(),
+                reward_chain: "solana".into(),
+                reward_usd_estimate: Some(75.0),
+                payment_model: "fixed".into(),
+                escrow: true,
+                posted_at: "2026-12-19T00:00:00Z".into(),
+                deadline: None,
+                status: "open".into(),
+                indexed_at: "2026-12-19T00:00:00Z".into(),
+                claim_via: None,
+                mcp_url: None,
+                poster_wallet: Some(poster.into()),
+                poster_reputation: None,
+                platform: Some(10),
+                lean_policy: policy,
+                open_competition: Some(true),
+                similar_count: 1,
+            }
+        };
+        let grouped = crate::server::group_similar_earning_opportunities(vec![
+            mk(
+                "attacker",
+                "11111111111111111111111111111111",
+                "Theorem A",
+                Some(5),
+            ),
+            mk(
+                "reputable",
+                "Vote111111111111111111111111111111111111111",
+                "Theorem A",
+                Some(5),
+            ),
+            mk(
+                "diff_policy",
+                "Vote111111111111111111111111111111111111111",
+                "Theorem A",
+                Some(8),
+            ),
+            mk(
+                "diff_title",
+                "Vote111111111111111111111111111111111111111",
+                "Theorem B",
+                Some(5),
+            ),
+        ]);
+        assert_eq!(
+            grouped.len(),
+            4,
+            "P2-M6: distinct posters, Lean policies, and Lean theorem titles must never eclipse each other"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_h1_l2_code_rest_ingress_guards_and_cross_surface_dts_resource() {
+        // P2-L2: Shillbot & Game `/mcp/code` advertise resources capability and serve types.d.ts.
+        let (_, shared) = test_mcp_with_state();
+        for surface in [Surface::Swarm, Surface::Shillbot, Surface::Game] {
+            let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), surface);
+            let info = rmcp::ServerHandler::get_info(&mcp);
+            assert!(
+                info.capabilities.resources.is_some(),
+                "P2-L2: {surface:?} /mcp/code must advertise resources capability"
+            );
+        }
+
+        // P2-H1 & P2-L2: Full middleware stack on `/v1/code/*` over real loopback HTTP:
+        let secret = shared.jwt_secret.clone();
+        let router = axum::Router::new()
+            .route(
+                "/v1/code/search",
+                axum::routing::post(code_search_http).with_state(CodeHttpState {
+                    shared: Arc::clone(&shared),
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(crate::McpSessionMiddlewareState::new_for_test(secret)),
+                crate::ensure_mcp_session_id,
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let url = format!("http://{addr}/v1/code/search");
+        let http = reqwest::Client::new();
+
+        // 1. OPTIONS preflight returns 204 with allowlisted CORS.
+        let preflight = http
+            .request(reqwest::Method::OPTIONS, &url)
+            .header("origin", "https://swarm.tips")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://swarm.tips")
+        );
+
+        // 2. Untrusted Origin -> 403 forbidden_origin.
+        let bad_origin = http
+            .post(&url)
+            .header("origin", "https://evil.example")
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // 3. text/plain POST -> 415 unsupported_media_type.
+        let bad_ct = http
+            .post(&url)
+            .header("content-type", "text/plain")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // 4. Invalid Bearer -> fail-fast 401 (never silently downgraded to 200 Unproven!).
+        let bad_bearer = http
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer invalid.jwt.token")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_bearer.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Forged unsigned Mcp-Session-Id -> 404 invalid_mcp_session.
+        let bad_session = http
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("mcp-session-id", "fake-unsigned-session-123")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_session.status(), StatusCode::NOT_FOUND);
+
+        // 6. Valid stateless JSON POST succeeds with CORS and does NOT mint a throwaway Mcp-Session-Id.
+        let ok_resp = http
+            .post(&url)
+            .header("origin", "https://swarm.tips")
+            .header("content-type", "application/json")
+            .body(r#"{"query":"earn"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert!(ok_resp.headers().get("mcp-session-id").is_none());
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://swarm.tips")
+        );
+
+        server_task.abort();
     }
 }

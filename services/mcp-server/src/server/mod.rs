@@ -16,10 +16,14 @@ mod tests;
 #[cfg(test)]
 pub(crate) use args::NETWORK_ARG_DOC;
 #[cfg(test)]
+pub(crate) use auth::validate_signature_encoding;
+#[cfg(test)]
 pub(crate) use auth::validate_signature_encoding as validate_signature_encoding_for_test;
 #[cfg(test)]
 pub(crate) use dispatch::DISPATCHED_TOOL_NAMES;
 pub(crate) use resources::CLIENT_MANIFEST;
+#[cfg(test)]
+pub(crate) use tools_reputation::group_similar_earning_opportunities;
 
 use crate::errors::McpServiceError;
 use crate::game_proxy::GameApiProxy;
@@ -220,14 +224,15 @@ pub(super) fn passive_client_header(parts: Option<&http::request::Parts>) -> Opt
 
 impl ServerHandler for SwarmTipsMcp {
     fn get_info(&self) -> ServerInfo {
-        let capabilities = if self.surface == crate::surfaces::Surface::Swarm {
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .build()
-        } else {
-            ServerCapabilities::builder().enable_tools().build()
-        };
+        let capabilities =
+            if self.surface == crate::surfaces::Surface::Swarm || self.mode == McpMode::Code {
+                ServerCapabilities::builder()
+                    .enable_tools()
+                    .enable_resources()
+                    .build()
+            } else {
+                ServerCapabilities::builder().enable_tools().build()
+            };
         let instructions = match self.mode {
             McpMode::Standard => crate::instructions::for_surface(self.surface),
             McpMode::Code => crate::instructions::for_code_mode(self.surface),
@@ -396,19 +401,26 @@ impl ServerHandler for SwarmTipsMcp {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        if self.surface != crate::surfaces::Surface::Swarm {
-            return Ok(ListResourcesResult::default());
-        }
-        let mut resources = transaction_resources();
-        resources.push(
+        let code_types_resource =
             RawResource::new(crate::code_mode::CODE_MODE_TYPES_URI, "codemode-types")
                 .with_title("Swarm Tips Code Mode TypeScript bindings")
                 .with_description(
                     "Compact TypeScript declarations for tools available on this host",
                 )
                 .with_mime_type("text/typescript")
-                .no_annotation(),
-        );
+                .no_annotation();
+        if self.surface != crate::surfaces::Surface::Swarm {
+            if self.mode == McpMode::Code {
+                return Ok(ListResourcesResult {
+                    meta: None,
+                    next_cursor: None,
+                    resources: vec![code_types_resource],
+                });
+            }
+            return Ok(ListResourcesResult::default());
+        }
+        let mut resources = transaction_resources();
+        resources.push(code_types_resource);
         Ok(ListResourcesResult {
             meta: None,
             next_cursor: None,
@@ -421,13 +433,9 @@ impl ServerHandler for SwarmTipsMcp {
         request: ReadResourceRequestParams,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ReadResourceResult, McpError> {
-        if self.surface != crate::surfaces::Surface::Swarm {
-            return Err(crate::request_errors::decorate(McpError::invalid_params(
-                "Resources are available on https://mcp.swarm.tips/mcp. Initialize a session there and call resources/list.",
-                Some(serde_json::json!({"reason":"unknown_resource"})),
-            ), &crate::request_errors::ErrorContext::new("resources/read", "mcp", true)));
-        }
-        if request.uri.as_str() == crate::code_mode::CODE_MODE_TYPES_URI {
+        if request.uri.as_str() == crate::code_mode::CODE_MODE_TYPES_URI
+            && (self.surface == crate::surfaces::Surface::Swarm || self.mode == McpMode::Code)
+        {
             let dts =
                 crate::code_mode::render_surface_dts(self.surface, self.state.show_testnet_tools);
             return Ok(ReadResourceResult::new(vec![ResourceContents::text(
@@ -435,6 +443,12 @@ impl ServerHandler for SwarmTipsMcp {
                 request.uri,
             )
             .with_mime_type("text/typescript")]));
+        }
+        if self.surface != crate::surfaces::Surface::Swarm {
+            return Err(crate::request_errors::decorate(McpError::invalid_params(
+                "Resources are available on https://mcp.swarm.tips/mcp (or swarm://codemode/types.d.ts on /mcp/code). Initialize a session and call resources/list.",
+                Some(serde_json::json!({"reason":"unknown_resource"})),
+            ), &crate::request_errors::ErrorContext::new("resources/read", "mcp", true)));
         }
         let (text, mime) = resource_payload(request.uri.as_str()).ok_or_else(|| {
             crate::request_errors::decorate(

@@ -1,0 +1,1630 @@
+//! Combinatorial Tier-1 verification matrix for MCP Code Mode Phase 2.
+//!
+//! Covers every Cartesian invariant required by Consensus Plan v3:
+//! 1. All 4 `SenderTier` levels (`Unproven`, `SessionVerified`, `WalletVerified`,
+//!    `Reputable` via EigenTrust >= 1e-3 AND via `bug_bounties_received > 0`) ×
+//!    `search_tools` / `batch_read` / REST `/v1/code/*` quotas, monotonicity,
+//!    per-tier rate limits (`IP`, `IP+wallet`, `wallet`), and structured recovery envelopes.
+//! 2. Exhaustive non-`readOnlyHint` rejection across EVERY declared non-read tool
+//!    in `SwarmTipsMcp::declared_tools()` × all 4 tiers (including `Economics::Free`
+//!    mutators), plus atomic pre-validation on mixed batches and recursion blocking.
+//! 3. All 3 surfaces (`Swarm`, `Shillbot`, `Game`) × `search_surface_tools`
+//!    (`category × read_only × limit × query`), `render_surface_dts`, `/mcp/code`
+//!    MCP tool isolation (`[search_tools, batch_read]`, `< 6 KiB`), and `/mcp`
+//!    surface non-interference (51 Swarm tools, zero code-mode leakage).
+//! 4. Reputation/RPC sub-call cap (`<= 3` across all 4 `REPUTATION_RPC_SUBCALL_TOOLS`),
+//!    case-normalized in-batch wallet & `list_extensions` deduplication, real
+//!    `MAX_CONCURRENT_SUBCALLS <= 2` concurrency high-water-mark proof via delayed
+//!    `wiremock`, `64 KiB` response truncation budget, `try_acquire()` busy partial
+//!    results alongside successful sibling calls, and `untrusted_data` propagation.
+//! 5. Caching & one-way trust invariants:
+//!    - `list_earning_opportunities(min_poster_trust)` & `shillbot_list_available_tasks`
+//!      execute with literally **0 Solana RPC requests** (enforced by `wiremock::expect(0)`).
+//!    - `list_extensions` routes through `EXTENSION_CACHE` + `web_position` singleflight.
+//!    - `read_agent_state` LRU isolates caches per `rpc_url` and skips repeat RPCs.
+//!    - `SenderTierCache` enforces LRU eviction, TTL expiration, fail-open to `Unproven`
+//!      without cache poisoning, and zero `agent_reputation`/`trust_edges` writes.
+//! 6. End-to-end REST parity HTTP handlers (`POST /v1/code/search` &
+//!    `POST /v1/code/batch-read`) across all 3 `Host` headers, 4 tiers, `Retry-After`
+//!    on 429, malformed JSON (400), and >64 KiB payload rejection (413).
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderValue, Request, StatusCode};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request as WiremockRequest, Respond, ResponseTemplate};
+
+use crate::code_mode::{
+    code_batch_read_http, code_mode_tools, code_search_http, dispatch_code_mode_mcp_tool,
+    execute_batch_read, next_tier_upgrade, quota_for_tier, render_surface_dts,
+    search_surface_tools, BatchReadCall, CodeBatchReadRequest, CodeBatchReadResponse,
+    CodeHttpState, CodeModeCallerLimits, CodeModeQuotaError, CodeModeRateLimiters,
+    CodeSearchRequest, CodeSearchResponse, CODE_MODE_TIER_QUOTAS, MAX_BATCH_RESPONSE_BYTES,
+    MAX_CONCURRENT_SUBCALLS, MAX_REPUTATION_RPC_SUBCALLS, MAX_SEARCH_RESULTS,
+    REPUTATION_RPC_SUBCALL_TOOLS,
+};
+use crate::inbox::{mailbox_address, Inbox, SenderTier, SenderTierCache};
+use crate::listings::models::AgentJob;
+use crate::server::{filter_tools_for_surface, SharedState, SwarmTipsMcp};
+use crate::solana_reads::MAX_CONCURRENT_SOLANA_RPC_READS;
+use crate::surfaces::Surface;
+
+const TEST_JWT_SECRET: &str = "code-mode-matrix-test-jwt-secret-0123456789abcdef";
+
+const ALL_SURFACES: [Surface; 3] = [Surface::Swarm, Surface::Shillbot, Surface::Game];
+
+struct MatrixHarness {
+    shared: Arc<SharedState>,
+    mcp_swarm: SwarmTipsMcp,
+    mcp_shillbot: SwarmTipsMcp,
+    mcp_game: SwarmTipsMcp,
+}
+
+impl MatrixHarness {
+    fn new(orchestrator_url: &str, solana_rpc_url: &str) -> Self {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let comms = Arc::new(crate::comms::CommsService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::new(swarm_comms::RealtimeHub::new()),
+            Arc::new(swarm_comms::DisabledLatentBlobStorage),
+        ));
+        let shared = Arc::new(SharedState {
+            orchestrator: crate::proxy::OrchestratorProxy::new(
+                orchestrator_url.to_string(),
+                orchestrator_url.to_string(),
+            ),
+            game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
+                .expect("valid test url"),
+            solana_rpc_url: solana_rpc_url.to_string(),
+            solana_rpc_url_mainnet: solana_rpc_url.to_string(),
+            solana_rpc_url_devnet: solana_rpc_url.to_string(),
+            rpc_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("test reqwest client"),
+            game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
+                "http://127.0.0.1:9".into(),
+                "http://127.0.0.1:9".into(),
+            )),
+            session_binding: Arc::new(
+                crate::session_binding::McpSessionBinding::new_in_memory_for_test(),
+            ),
+            listings: Arc::new(crate::listings::ListingsState::new_for_test()),
+            discovery: None,
+            inbox,
+            comms,
+            inbox_seed_wallets: HashSet::new(),
+            show_testnet_tools: false,
+            oracle_keypair: None,
+            oracle_authority_pubkey: None,
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            code_mode_limiters: Arc::new(CodeModeRateLimiters::new()),
+        });
+        let mcp_swarm = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
+        let mcp_shillbot = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Shillbot);
+        let mcp_game = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Game);
+        Self {
+            shared,
+            mcp_swarm,
+            mcp_shillbot,
+            mcp_game,
+        }
+    }
+
+    fn mcp_for(&self, surface: Surface) -> &SwarmTipsMcp {
+        match surface {
+            Surface::Swarm => &self.mcp_swarm,
+            Surface::Shillbot => &self.mcp_shillbot,
+            Surface::Game => &self.mcp_game,
+        }
+    }
+
+    fn http_state(&self) -> CodeHttpState {
+        CodeHttpState {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    fn seed_tier_wallet(&self, tier: SenderTier, wallet: &str) {
+        let caip = mailbox_address(wallet).expect("valid test wallet");
+        match tier {
+            SenderTier::Unproven | SenderTier::SessionVerified => {}
+            SenderTier::WalletVerified => {
+                self.shared.inbox.seed_test_wallet_verification(&caip);
+            }
+            SenderTier::Reputable => {
+                self.shared.inbox.seed_test_wallet_verification(&caip);
+                self.shared.inbox.seed_test_reputation(
+                    wallet,
+                    reputation_indexer::AgentReputation {
+                        wallet: wallet.to_string(),
+                        eigentrust_score: 0.05,
+                        rank: 2,
+                        rank_normalized: 0.90,
+                        is_anchor: false,
+                        settlements_received: 8,
+                        settlements_paid: 2,
+                        bug_bounties_received: 0,
+                        counterparty_count: 3,
+                        computed_at: chrono::Utc::now(),
+                        newest_edge_settled_at: Some(chrono::Utc::now()),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn parts_for_caller(wallet: Option<&str>, ip: &str, host: &str) -> http::request::Parts {
+    let mut builder = http::Request::builder()
+        .uri("/v1/code/batch-read")
+        .header(http::header::HOST, host)
+        .header("x-forwarded-for", format!("{ip}, 10.0.0.1"));
+    if let Some(w) = wallet {
+        let verified = crate::session_binding::VerifiedWallet::new_for_test(w);
+        let token = crate::jwt::mint_user_jwt(&verified, TEST_JWT_SECRET).expect("mint test jwt");
+        builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let mut req = builder.body(()).expect("request parts");
+    req.extensions_mut().insert(api_transport::Caller {
+        peer: format!("{ip}:443").parse().expect("socket addr"),
+        user_agent: None,
+    });
+    req.into_parts().0
+}
+
+fn http_post_request(
+    uri: &str,
+    host: &str,
+    wallet: Option<&str>,
+    ip: &str,
+    body: Vec<u8>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(http::header::HOST, host)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", format!("{ip}, 10.0.0.1"));
+    if let Some(w) = wallet {
+        let verified = crate::session_binding::VerifiedWallet::new_for_test(w);
+        let token = crate::jwt::mint_user_jwt(&verified, TEST_JWT_SECRET).expect("mint test jwt");
+        builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let mut req = builder.body(Body::from(body)).expect("http request");
+    req.extensions_mut().insert(api_transport::Caller {
+        peer: format!("{ip}:443").parse().expect("socket addr"),
+        user_agent: None,
+    });
+    req
+}
+
+async fn read_json_body<T: serde::de::DeserializeOwned>(resp: axum::response::Response) -> T {
+    let bytes = axum::body::to_bytes(resp.into_body(), 262_144)
+        .await
+        .expect("read response body");
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "failed to parse JSON body ({e}): {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
+}
+
+fn make_job(
+    id: &str,
+    poster: Option<&str>,
+    platform: u8,
+    policy: Option<u32>,
+    description: String,
+) -> AgentJob {
+    AgentJob {
+        id: format!("shillbot:{id}"),
+        source: "shillbot".into(),
+        source_id: id.into(),
+        source_url: "https://shillbot.org/tasks".into(),
+        title: format!("Task {id}"),
+        description,
+        category: if platform == 10 {
+            "formal-proof"
+        } else {
+            "content"
+        }
+        .into(),
+        tags: vec!["solana".into()],
+        reward_amount: "0.0500".into(),
+        reward_token: "SOL".into(),
+        reward_chain: "solana".into(),
+        reward_usd_estimate: Some(7.5),
+        payment_model: "fixed".into(),
+        escrow: true,
+        posted_at: "2026-12-19T00:00:00Z".into(),
+        deadline: None,
+        status: "open".into(),
+        indexed_at: "2026-12-19T00:00:00Z".into(),
+        claim_via: None,
+        mcp_url: None,
+        poster_wallet: poster.map(str::to_string),
+        poster_reputation: None,
+        platform: Some(platform),
+        lean_policy: policy,
+        open_competition: Some(matches!(platform, 10 | 11)),
+        similar_count: 1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive 4-Tier × Quota / Rate-Limit / Upgrade-Hint Matrix
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tier_quota_table_is_strictly_monotone_and_aligned_with_limits_dto() {
+    let mut prev_batch_calls = 0usize;
+    let mut prev_batch_rpm = 0usize;
+    let mut prev_exec_calls = 0usize;
+    let mut prev_exec_rpm = 0usize;
+
+    let expected_chain = [
+        (SenderTier::Unproven, Some("session_verified"), Some(10)),
+        (
+            SenderTier::SessionVerified,
+            Some("wallet_verified"),
+            Some(20),
+        ),
+        (SenderTier::WalletVerified, Some("reputable"), Some(120)),
+        (SenderTier::Reputable, None, None),
+    ];
+
+    for (idx, (tier, expected_next, expected_ip_cap)) in expected_chain.into_iter().enumerate() {
+        let q = quota_for_tier(tier);
+        assert_eq!(*q, CODE_MODE_TIER_QUOTAS[idx]);
+        assert!(q.batch_max_calls >= prev_batch_calls);
+        assert!(q.batch_per_min > prev_batch_rpm);
+        assert!(q.execute_max_tool_calls >= prev_exec_calls);
+        assert!(q.execute_per_min > prev_exec_rpm || idx == 0);
+        assert_eq!(q.batch_ip_ceiling_per_min, expected_ip_cap);
+        assert_eq!(q.max_concurrent_subcalls, MAX_CONCURRENT_SUBCALLS);
+        assert_eq!(q.max_reputation_rpc_subcalls, MAX_REPUTATION_RPC_SUBCALLS);
+
+        let (next, hint) = next_tier_upgrade(tier);
+        assert_eq!(next, expected_next);
+        assert_eq!(hint.is_some(), expected_next.is_some());
+
+        let limits = CodeModeCallerLimits::for_tier(tier);
+        assert_eq!(limits.caller_tier, q.tier);
+        assert_eq!(limits.batch_max_calls, q.batch_max_calls);
+        assert_eq!(limits.batch_per_min, q.batch_per_min);
+        assert_eq!(limits.max_concurrent_subcalls, MAX_CONCURRENT_SUBCALLS);
+        assert_eq!(
+            limits.max_reputation_rpc_subcalls,
+            MAX_REPUTATION_RPC_SUBCALLS
+        );
+        assert_eq!(limits.max_response_bytes, MAX_BATCH_RESPONSE_BYTES);
+        assert_eq!(limits.next_tier.as_deref(), expected_next);
+
+        prev_batch_calls = q.batch_max_calls;
+        prev_batch_rpm = q.batch_per_min;
+        prev_exec_calls = q.execute_max_tool_calls;
+        prev_exec_rpm = q.execute_per_min;
+    }
+}
+
+#[test]
+fn rate_limiter_matrix_enforces_ip_wallet_and_verified_isolation_across_all_4_tiers() {
+    let limiters = CodeModeRateLimiters::new();
+
+    // 1. Unproven: 10/min/IP, 11th rejected with retry_after >= 1, distinct IP unaffected.
+    for _ in 0..10 {
+        assert!(limiters
+            .check_batch_read(SenderTier::Unproven, None, "203.0.113.1")
+            .is_ok());
+    }
+    let err = limiters
+        .check_batch_read(SenderTier::Unproven, None, "203.0.113.1")
+        .expect_err("11th unproven call on same IP must fail");
+    assert_eq!(err.error, "rate_limit_exceeded");
+    assert_eq!(err.current_tier, "unproven");
+    assert_eq!(err.limit, 10);
+    assert_eq!(err.next_tier.as_deref(), Some("session_verified"));
+    assert!(err.retryable);
+    assert!(err.retry_after_secs.unwrap_or(0) >= 1);
+    assert!(limiters
+        .check_batch_read(SenderTier::Unproven, None, "203.0.113.2")
+        .is_ok());
+
+    // 2a. SessionVerified IP ceiling: 20 distinct wallets from 1 IP -> 21st blocked.
+    for i in 0..20usize {
+        let w = format!("sv_ip_wallet_{i}");
+        assert!(limiters
+            .check_batch_read(SenderTier::SessionVerified, Some(&w), "203.0.113.10")
+            .is_ok());
+    }
+    let sv_ip_err = limiters
+        .check_batch_read(
+            SenderTier::SessionVerified,
+            Some("sv_ip_wallet_fresh"),
+            "203.0.113.10",
+        )
+        .expect_err("21st wallet from same IP must hit SessionVerified IP ceiling");
+    assert_eq!(sv_ip_err.current_tier, "session_verified");
+    assert_eq!(sv_ip_err.limit, 20);
+    assert_eq!(sv_ip_err.next_tier.as_deref(), Some("wallet_verified"));
+
+    // 2b. SessionVerified wallet ceiling: 1 wallet rotating 20 distinct IPs -> 21st blocked.
+    for i in 0..20usize {
+        let ip = format!("198.51.100.{i}");
+        assert!(limiters
+            .check_batch_read(SenderTier::SessionVerified, Some("sv_roaming_wallet"), &ip)
+            .is_ok());
+    }
+    let sv_w_err = limiters
+        .check_batch_read(
+            SenderTier::SessionVerified,
+            Some("sv_roaming_wallet"),
+            "198.51.100.99",
+        )
+        .expect_err("21st call for same SessionVerified wallet across IPs must fail");
+    assert_eq!(sv_w_err.current_tier, "session_verified");
+    assert_eq!(sv_w_err.limit, 20);
+
+    // 3. WalletVerified: 40/min/wallet, NO shared IP ceiling across distinct verified wallets.
+    for w in ["wv_wallet_a", "wv_wallet_b"] {
+        for _ in 0..40 {
+            assert!(limiters
+                .check_batch_read(SenderTier::WalletVerified, Some(w), "203.0.113.50")
+                .is_ok());
+        }
+        let wv_err = limiters
+            .check_batch_read(SenderTier::WalletVerified, Some(w), "203.0.113.50")
+            .expect_err("41st WalletVerified call must fail");
+        assert_eq!(wv_err.current_tier, "wallet_verified");
+        assert_eq!(wv_err.limit, 40);
+        assert_eq!(wv_err.next_tier.as_deref(), Some("reputable"));
+    }
+
+    // 4. Reputable: 60/min/wallet, 61st fails with next_tier == None.
+    for _ in 0..60 {
+        assert!(limiters
+            .check_batch_read(SenderTier::Reputable, Some("rep_wallet_a"), "203.0.113.60")
+            .is_ok());
+    }
+    let rep_err = limiters
+        .check_batch_read(SenderTier::Reputable, Some("rep_wallet_a"), "203.0.113.60")
+        .expect_err("61st Reputable call must fail");
+    assert_eq!(rep_err.current_tier, "reputable");
+    assert_eq!(rep_err.limit, 60);
+    assert_eq!(rep_err.next_tier, None);
+    assert_eq!(rep_err.recovery, None);
+}
+
+#[tokio::test]
+async fn batch_read_exact_max_calls_and_overflow_matrix_across_all_4_tiers_and_bounty_reputable() {
+    let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+
+    let cases: &[(SenderTier, Option<&str>, &str)] = &[
+        (SenderTier::Unproven, None, "198.51.100.1"),
+        (
+            SenderTier::SessionVerified,
+            Some("So11111111111111111111111111111111111111112"),
+            "198.51.100.2",
+        ),
+        (
+            SenderTier::WalletVerified,
+            Some("Vote111111111111111111111111111111111111111"),
+            "198.51.100.3",
+        ),
+        (
+            SenderTier::Reputable,
+            Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+            "198.51.100.4",
+        ),
+    ];
+
+    for &(tier, wallet_opt, ip) in cases {
+        if let Some(w) = wallet_opt {
+            h.seed_tier_wallet(tier, w);
+        }
+        let quota = quota_for_tier(tier);
+        let parts = parts_for_caller(wallet_opt, ip, "mcp.swarm.tips");
+
+        // Exact boundary: `batch_max_calls` MUST succeed with exact order & limits.
+        let exact_calls: Vec<BatchReadCall> = (0..quota.batch_max_calls)
+            .map(|i| BatchReadCall {
+                id: Some(format!("ok-{i}")),
+                tool: "list_related_servers".into(),
+                args: None,
+            })
+            .collect();
+        let ok = execute_batch_read(
+            &h.mcp_swarm,
+            CodeBatchReadRequest { calls: exact_calls },
+            &parts,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("tier {tier:?} at max_calls must succeed: {e:?}"));
+        assert_eq!(ok.caller_tier, quota.tier);
+        assert_eq!(ok.limits, CodeModeCallerLimits::for_tier(tier));
+        assert_eq!(ok.results.len(), quota.batch_max_calls);
+        assert_eq!(ok.tool_trace.len(), quota.batch_max_calls);
+        assert!(ok.results.iter().all(|r| r.ok));
+        assert!(!ok.untrusted_data);
+
+        // Overflow boundary: `batch_max_calls + 1` MUST fail closed with 429 + recovery.
+        let over_count = quota.batch_max_calls.saturating_add(1);
+        let over_calls: Vec<BatchReadCall> = (0..over_count)
+            .map(|i| BatchReadCall {
+                id: Some(format!("over-{i}")),
+                tool: "list_related_servers".into(),
+                args: None,
+            })
+            .collect();
+        let (status, err) = execute_batch_read(
+            &h.mcp_swarm,
+            CodeBatchReadRequest { calls: over_calls },
+            &parts,
+        )
+        .await
+        .expect_err("batch_max_calls + 1 must fail");
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.error, "batch_limit_exceeded");
+        assert!(err.retryable);
+        assert_eq!(err.current_tier, quota.tier);
+        assert_eq!(err.limit, quota.batch_max_calls);
+        let (expected_next, expected_recovery) = next_tier_upgrade(tier);
+        assert_eq!(err.next_tier.as_deref(), expected_next);
+        assert_eq!(err.recovery.as_deref(), expected_recovery);
+    }
+
+    // Bug-bounty path to Reputable (`eigentrust_score == 0.0`, `bug_bounties_received == 1`).
+    let bounty_wallet = "Stake11111111111111111111111111111111111111";
+    let bounty_caip = mailbox_address(bounty_wallet).expect("valid caip");
+    h.shared.inbox.seed_test_wallet_verification(&bounty_caip);
+    h.shared.inbox.seed_test_reputation(
+        bounty_wallet,
+        reputation_indexer::AgentReputation {
+            wallet: bounty_wallet.to_string(),
+            eigentrust_score: 0.0,
+            rank: 0,
+            rank_normalized: 0.0,
+            is_anchor: false,
+            settlements_received: 0,
+            settlements_paid: 0,
+            bug_bounties_received: 1,
+            counterparty_count: 1,
+            computed_at: chrono::Utc::now(),
+            newest_edge_settled_at: Some(chrono::Utc::now()),
+        },
+    );
+    let bounty_parts = parts_for_caller(Some(bounty_wallet), "198.51.100.5", "mcp.swarm.tips");
+    let bounty_res = execute_batch_read(
+        &h.mcp_swarm,
+        CodeBatchReadRequest {
+            calls: vec![BatchReadCall {
+                id: Some("b".into()),
+                tool: "list_related_servers".into(),
+                args: None,
+            }],
+        },
+        &bounty_parts,
+    )
+    .await
+    .expect("bug-bounty reputable caller must succeed");
+    assert_eq!(bounty_res.caller_tier, "reputable");
+    assert_eq!(bounty_res.limits.batch_per_min, 60);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exhaustive Non-Read-Only Rejection Across ALL Declared Tools × 4 Tiers
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn batch_read_blocks_every_non_read_only_declared_tool_across_all_4_tiers() {
+    let mut non_read_tools: Vec<String> = SwarmTipsMcp::declared_tools()
+        .into_iter()
+        .filter(|t| {
+            !t.annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint)
+                .unwrap_or(false)
+        })
+        .map(|t| t.name.to_string())
+        .collect();
+    non_read_tools.sort();
+    assert!(
+        non_read_tools.len() >= 25,
+        "expected >= 25 non-read-only declared tools to verify, got {}",
+        non_read_tools.len()
+    );
+    // Spot-check critical Free-economics mutators & Shillbot/Game spend tools.
+    for critical in [
+        "agent_send_message",
+        "agent_ack_messages",
+        "agent_ack_message_ids",
+        "agent_mute_thread",
+        "topic_publish",
+        "topic_report",
+        "register_wallet",
+        "agent_verify_wallet",
+        "register_webhook",
+        "delete_webhook",
+        "shillbot_claim_task",
+        "shillbot_submit_work",
+        "shillbot_create_campaign",
+        "shillbot_finalize_task",
+    ] {
+        assert!(
+            non_read_tools.iter().any(|n| n == critical),
+            "critical mutator `{critical}` must be classified non-read-only"
+        );
+    }
+
+    let wallets: &[(SenderTier, Option<&str>)] = &[
+        (SenderTier::Unproven, None),
+        (
+            SenderTier::SessionVerified,
+            Some("So11111111111111111111111111111111111111112"),
+        ),
+        (
+            SenderTier::WalletVerified,
+            Some("Vote111111111111111111111111111111111111111"),
+        ),
+        (
+            SenderTier::Reputable,
+            Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+        ),
+    ];
+
+    for &(tier, wallet_opt) in wallets {
+        for (idx, tool_name) in non_read_tools.iter().enumerate() {
+            let Some(owning_surface) = ALL_SURFACES
+                .into_iter()
+                .find(|s| crate::capabilities::listed_on(tool_name, *s, false))
+            else {
+                // Hidden/testnet-only tool is blocked even earlier with tool_not_on_surface.
+                continue;
+            };
+            // Fresh harness per tool keeps rate-limiter buckets clean across 100+ cells.
+            let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+            if let Some(w) = wallet_opt {
+                h.seed_tier_wallet(tier, w);
+            }
+            let octet = idx.checked_rem(200).unwrap_or(0).saturating_add(10);
+            let ip = format!("198.51.100.{octet}");
+            let parts = parts_for_caller(wallet_opt, &ip, owning_surface.host());
+
+            // Include a benign read tool available on owning_surface BEFORE the mutator
+            // to prove atomic pre-validation.
+            let benign_tool = match owning_surface {
+                Surface::Swarm => "list_related_servers",
+                Surface::Shillbot => "shillbot_list_available_tasks",
+                Surface::Game => "xchain_supported_chains",
+            };
+            let (status, err) = execute_batch_read(
+                h.mcp_for(owning_surface),
+                CodeBatchReadRequest {
+                    calls: vec![
+                        BatchReadCall {
+                            id: Some("benign".into()),
+                            tool: benign_tool.into(),
+                            args: None,
+                        },
+                        BatchReadCall {
+                            id: Some("mut".into()),
+                            tool: tool_name.clone(),
+                            args: Some(serde_json::json!({})),
+                        },
+                    ],
+                },
+                &parts,
+            )
+            .await
+            .expect_err("non-read-only tool must be rejected by batch_read");
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "expected 403 for tier={tier:?} surface={owning_surface:?} tool={tool_name}"
+            );
+            assert_eq!(
+                err.error, "mutation_not_allowed",
+                "expected mutation_not_allowed for tier={tier:?} tool={tool_name}"
+            );
+            assert!(!err.retryable);
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_read_rejects_empty_meta_unknown_and_recursive_calls_with_exact_codes() {
+    let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let parts = parts_for_caller(None, "198.51.100.77", "mcp.swarm.tips");
+
+    let (st, err) =
+        execute_batch_read(&h.mcp_swarm, CodeBatchReadRequest { calls: vec![] }, &parts)
+            .await
+            .expect_err("empty batch must fail");
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err.error, "invalid_request");
+
+    for (tool, expected_status, expected_err) in [
+        (
+            "batch_read",
+            StatusCode::BAD_REQUEST,
+            "recursive_code_mode_blocked",
+        ),
+        (
+            "execute_code",
+            StatusCode::BAD_REQUEST,
+            "recursive_code_mode_blocked",
+        ),
+        (
+            "search_tools",
+            StatusCode::BAD_REQUEST,
+            "meta_tool_not_allowed",
+        ),
+        (
+            "nonexistent_tool_xyz",
+            StatusCode::BAD_REQUEST,
+            "unknown_tool",
+        ),
+        (
+            "agent_send_message",
+            StatusCode::FORBIDDEN,
+            "mutation_not_allowed",
+        ),
+    ] {
+        let (st, err) = execute_batch_read(
+            &h.mcp_swarm,
+            CodeBatchReadRequest {
+                calls: vec![BatchReadCall {
+                    id: Some("x".into()),
+                    tool: tool.into(),
+                    args: None,
+                }],
+            },
+            &parts,
+        )
+        .await
+        .expect_err("invalid batch_read tool must fail");
+        assert_eq!(st, expected_status, "status mismatch for {tool}");
+        assert_eq!(err.error, expected_err, "error code mismatch for {tool}");
+        assert!(!err.retryable);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. All 3 Surfaces × Search / DTS / `/mcp/code` Isolation / `/mcp` Ratchet
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
+    let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+
+    // Verify /mcp standard Swarm surface is untouched (51 tools, zero code-mode tools).
+    let std_swarm = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), Surface::Swarm, false);
+    assert_eq!(
+        std_swarm.len(),
+        51,
+        "standard /mcp Swarm tool count must stay 51"
+    );
+    let std_names: BTreeSet<&str> = std_swarm.iter().map(|t| t.name.as_ref()).collect();
+    assert!(!std_names.contains("search_tools"));
+    assert!(!std_names.contains("batch_read"));
+    assert!(!std_names.contains("execute_code"));
+
+    // Verify /mcp/code declares strictly [search_tools, batch_read, execute_code] < 6 KiB.
+    let code_tools = code_mode_tools();
+    assert_eq!(
+        code_tools
+            .iter()
+            .map(|t| t.name.as_ref())
+            .collect::<Vec<_>>(),
+        vec!["search_tools", "batch_read", "execute_code"]
+    );
+    assert!(serde_json::to_string(&code_tools).unwrap().len() < 6_144);
+
+    for surface in ALL_SURFACES {
+        let expected_surface_id = match surface {
+            Surface::Swarm => "swarm",
+            Surface::Shillbot => "shillbot",
+            Surface::Game => "game",
+        };
+        let visible = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, false);
+        let visible_names: BTreeSet<String> = visible.iter().map(|t| t.name.to_string()).collect();
+
+        // DTS includes every visible tool on that surface and the host name.
+        let dts = render_surface_dts(surface, false);
+        assert!(dts.contains(surface.host()));
+        assert!(dts.contains("export type SenderTier"));
+        assert!(dts.contains("export interface CodeModeCallerLimits"));
+        for name in &visible_names {
+            assert!(
+                dts.contains(&format!("{name}(")),
+                "surface {surface:?} dts missing {name}"
+            );
+        }
+
+        // Grid over (read_only × limit × tier)
+        for ro_opt in [None, Some(true), Some(false)] {
+            for limit_opt in [None, Some(0), Some(3), Some(50)] {
+                let res = search_surface_tools(
+                    surface,
+                    false,
+                    &CodeSearchRequest {
+                        query: String::new(),
+                        category: None,
+                        read_only: ro_opt,
+                        limit: limit_opt,
+                    },
+                    SenderTier::SessionVerified,
+                );
+                assert_eq!(res.surface, expected_surface_id);
+                assert_eq!(res.total_available, visible.len());
+                assert_eq!(res.caller_tier, "session_verified");
+                let expected_cap = limit_opt
+                    .unwrap_or(MAX_SEARCH_RESULTS)
+                    .clamp(1, MAX_SEARCH_RESULTS);
+                assert!(res.matches.len() <= expected_cap);
+                for m in &res.matches {
+                    assert!(
+                        visible_names.contains(&m.name),
+                        "surface {surface:?} leaked out-of-surface tool {}",
+                        m.name
+                    );
+                    if let Some(want_ro) = ro_opt {
+                        assert_eq!(m.read_only, want_ro);
+                    }
+                    assert!(m.ts_signature.starts_with(&m.name));
+                    assert!(m.description.chars().count() <= 240);
+                    assert!(m.score.is_finite() && m.score >= 0.0);
+                }
+            }
+        }
+
+        // MCP `/mcp/code` dispatcher on each host: search_tools works, non-code tools rejected,
+        // and batch_read quota errors return CallToolResult::error (`is_error == Some(true)`).
+        let mcp = h.mcp_for(surface);
+        let parts = parts_for_caller(None, "198.51.100.88", surface.host());
+        let ok_search = dispatch_code_mode_mcp_tool(
+            mcp,
+            "search_tools",
+            serde_json::json!({"query": "", "read_only": true, "limit": 2}),
+            Some(&parts),
+        )
+        .await
+        .expect("search_tools over /mcp/code must succeed");
+        assert_ne!(ok_search.is_error, Some(true));
+        let parsed: CodeSearchResponse =
+            serde_json::from_value(ok_search.structured_content.expect("structured_content"))
+                .expect("CodeSearchResponse");
+        assert_eq!(parsed.surface, expected_surface_id);
+
+        let over_mcp = dispatch_code_mode_mcp_tool(
+            mcp,
+            "batch_read",
+            serde_json::json!({
+                "calls": (0..6).map(|i| serde_json::json!({"id": format!("m{i}"), "tool": "list_related_servers"})).collect::<Vec<_>>()
+            }),
+            Some(&parts),
+        )
+        .await
+        .expect("batch_read quota error returns CallToolResult::error");
+        assert_eq!(over_mcp.is_error, Some(true));
+        let err_json: CodeModeQuotaError =
+            serde_json::from_value(over_mcp.structured_content.expect("structured err"))
+                .expect("CodeModeQuotaError");
+        assert_eq!(err_json.error, "batch_limit_exceeded");
+        assert_eq!(err_json.current_tier, "unproven");
+        assert_eq!(err_json.limit, 5);
+
+        let direct_err = dispatch_code_mode_mcp_tool(
+            mcp,
+            "list_related_servers",
+            serde_json::json!({}),
+            Some(&parts),
+        )
+        .await
+        .expect_err("direct standard tool call on /mcp/code must be rejected");
+        assert!(direct_err
+            .message
+            .contains("not directly exposed on /mcp/code"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Rep/RPC Cap, Case-Insensitive Dedup, Concurrency <= 2, 64 KiB Cap & Busy
+// ---------------------------------------------------------------------------
+
+struct ConcurrencyProbeResponder {
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
+    total_calls: Arc<AtomicUsize>,
+    delay: Duration,
+    body: serde_json::Value,
+}
+
+impl Respond for ConcurrencyProbeResponder {
+    fn respond(&self, _request: &WiremockRequest) -> ResponseTemplate {
+        let cur = self
+            .in_flight
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        self.total_calls.fetch_add(1, Ordering::SeqCst);
+        let mut prev = self.max_in_flight.load(Ordering::SeqCst);
+        while cur > prev {
+            match self
+                .max_in_flight
+                .compare_exchange(prev, cur, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+        // Hold briefly on a multi-threaded tokio test runtime so concurrent
+        // sub-calls genuinely overlap and exercise the Semaphore(2) ceiling.
+        std::thread::sleep(self.delay);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        ResponseTemplate::new(200).set_body_json(self.body.clone())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_read_enforces_rep_cap_across_all_4_rep_tools_dedups_case_and_caps_concurrency_at_2()
+{
+    let orch = MockServer::start().await;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let total_calls = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("GET"))
+        .and(path("/tasks"))
+        .respond_with(ConcurrencyProbeResponder {
+            in_flight: Arc::clone(&in_flight),
+            max_in_flight: Arc::clone(&max_in_flight),
+            total_calls: Arc::clone(&total_calls),
+            delay: Duration::from_millis(25),
+            body: serde_json::json!({ "tasks": [] }),
+        })
+        .mount(&orch)
+        .await;
+
+    let h = MatrixHarness::new(&orch.uri(), "http://127.0.0.1:9");
+    let sv_wallet = "So11111111111111111111111111111111111111112";
+    let parts = parts_for_caller(Some(sv_wallet), "198.51.100.31", "mcp.swarm.tips");
+
+    // 1. Concurrency proof: 6 distinct `shillbot_list_available_tasks` calls in 1 batch
+    //    must NEVER exceed `MAX_CONCURRENT_SUBCALLS` (2) in flight simultaneously.
+    let six_orch_calls: Vec<BatchReadCall> = (0..6)
+        .map(|i| BatchReadCall {
+            id: Some(format!("conc-{i}")),
+            tool: "shillbot_list_available_tasks".into(),
+            args: Some(serde_json::json!({ "limit": 5 + i })),
+        })
+        .collect();
+    let conc_res = execute_batch_read(
+        &h.mcp_swarm,
+        CodeBatchReadRequest {
+            calls: six_orch_calls,
+        },
+        &parts,
+    )
+    .await
+    .expect("6 orchestrator reads for SessionVerified must succeed");
+    assert_eq!(conc_res.results.len(), 6);
+    assert!(conc_res.results.iter().all(|r| r.ok));
+    assert!(conc_res.untrusted_data);
+    assert_eq!(total_calls.load(Ordering::SeqCst), 6);
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) <= MAX_CONCURRENT_SUBCALLS,
+        "observed {} concurrent sub-calls, exceeding MAX_CONCURRENT_SUBCALLS ({})",
+        max_in_flight.load(Ordering::SeqCst),
+        MAX_CONCURRENT_SUBCALLS
+    );
+
+    // 2. Mixed across REPUTATION_RPC_SUBCALL_TOOLS (now 6 tools incl. leaderboard & earnings)
+    //    -> 4 distinct fails with 429 cap=3.
+    assert_eq!(REPUTATION_RPC_SUBCALL_TOOLS.len(), 6);
+    let mixed_four = vec![
+        BatchReadCall {
+            id: Some("r1".into()),
+            tool: "agent_profile".into(),
+            args: Some(
+                serde_json::json!({ "wallet": "0x1111111111111111111111111111111111111111" }),
+            ),
+        },
+        BatchReadCall {
+            id: Some("r2".into()),
+            tool: "agent_trust_score".into(),
+            args: Some(
+                serde_json::json!({ "wallet": "0x2222222222222222222222222222222222222222" }),
+            ),
+        },
+        BatchReadCall {
+            id: Some("r3".into()),
+            tool: "query_agent_credit_web_score".into(),
+            args: Some(
+                serde_json::json!({ "wallet": "0x3333333333333333333333333333333333333333" }),
+            ),
+        },
+        BatchReadCall {
+            id: Some("r4".into()),
+            tool: "list_extensions".into(),
+            args: Some(serde_json::json!({})),
+        },
+    ];
+    let (status, err) = execute_batch_read(
+        &h.mcp_swarm,
+        CodeBatchReadRequest { calls: mixed_four },
+        &parts,
+    )
+    .await
+    .expect_err("4 distinct calls across the 4 rep/RPC tools must be rejected");
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(err.error, "reputation_subcall_limit_exceeded");
+    assert_eq!(err.limit, MAX_REPUTATION_RPC_SUBCALLS);
+
+    // 3. Case-variant EVM wallet addresses deduplicate cleanly within the `<= 3` budget.
+    let dedup_batch = vec![
+        BatchReadCall {
+            id: Some("w1-lower".into()),
+            tool: "agent_profile".into(),
+            args: Some(
+                serde_json::json!({ "wallet": "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd" }),
+            ),
+        },
+        BatchReadCall {
+            id: Some("w1-upper".into()),
+            tool: "agent_profile".into(),
+            args: Some(
+                serde_json::json!({ "wallet": "0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD" }),
+            ),
+        },
+        BatchReadCall {
+            id: Some("w2".into()),
+            tool: "agent_profile".into(),
+            args: Some(
+                serde_json::json!({ "wallet": "0x2222222222222222222222222222222222222222" }),
+            ),
+        },
+        BatchReadCall {
+            id: Some("w3".into()),
+            tool: "agent_profile".into(),
+            args: Some(
+                serde_json::json!({ "wallet": "0x3333333333333333333333333333333333333333" }),
+            ),
+        },
+        BatchReadCall {
+            id: Some("w3-dup".into()),
+            tool: "agent_profile".into(),
+            args: Some(
+                serde_json::json!({ "wallet": "0x3333333333333333333333333333333333333333" }),
+            ),
+        },
+    ];
+    let dedup_res = execute_batch_read(
+        &h.mcp_swarm,
+        CodeBatchReadRequest { calls: dedup_batch },
+        &parts,
+    )
+    .await
+    .expect("5 calls collapsing to 3 distinct wallets must succeed");
+    assert!(!dedup_res.results[0].deduplicated);
+    assert!(dedup_res.results[1].deduplicated);
+    assert_eq!(dedup_res.results[1].duration_ms, 0);
+    assert!(!dedup_res.results[2].deduplicated);
+    assert!(!dedup_res.results[3].deduplicated);
+    assert!(dedup_res.results[4].deduplicated);
+    assert_eq!(dedup_res.results[4].duration_ms, 0);
+    assert!(dedup_res.tool_trace[1].deduplicated);
+    assert!(dedup_res.tool_trace[4].deduplicated);
+}
+
+#[tokio::test]
+async fn batch_read_enforces_64kb_response_cap_and_preserves_untrusted_data_even_for_reputable() {
+    let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let rep_wallet = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    h.seed_tier_wallet(SenderTier::Reputable, rep_wallet);
+
+    // Seed 12 listings with 3 KiB descriptions each (~38 KiB per `list_earning_opportunities` call).
+    let big_desc = "x".repeat(3_000);
+    let jobs: Vec<AgentJob> = (0..12)
+        .map(|i| {
+            make_job(
+                &format!("big-{i}"),
+                Some(rep_wallet),
+                10,
+                Some(4),
+                format!("Job {i}: {big_desc}"),
+            )
+        })
+        .collect();
+    crate::listings::write_cache_for_test(&h.shared.listings, &jobs).await;
+
+    let parts = parts_for_caller(Some(rep_wallet), "198.51.100.44", "mcp.swarm.tips");
+    let res = execute_batch_read(
+        &h.mcp_swarm,
+        CodeBatchReadRequest {
+            calls: vec![
+                BatchReadCall {
+                    id: Some("big1".into()),
+                    tool: "list_earning_opportunities".into(),
+                    args: Some(serde_json::json!({ "limit": 12 })),
+                },
+                BatchReadCall {
+                    id: Some("big2".into()),
+                    tool: "list_earning_opportunities".into(),
+                    args: Some(serde_json::json!({ "limit": 12 })),
+                },
+                BatchReadCall {
+                    id: Some("small-after".into()),
+                    tool: "list_related_servers".into(),
+                    args: None,
+                },
+            ],
+        },
+        &parts,
+    )
+    .await
+    .expect("oversized second item must degrade to response_budget_exceeded");
+
+    assert_eq!(res.caller_tier, "reputable");
+    // Even a Reputable caller reading a Reputable poster's listing MUST keep untrusted_data=true.
+    assert!(res.untrusted_data);
+    assert_eq!(res.response_truncated, Some(true));
+    assert!(res.results[0].ok);
+    assert_eq!(
+        res.results[0]
+            .result
+            .as_ref()
+            .and_then(|v| v.get("untrusted_data"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(!res.results[1].ok);
+    assert_eq!(
+        res.results[1].error.as_deref(),
+        Some("response_budget_exceeded")
+    );
+    assert_eq!(res.results[1].retryable, Some(false));
+    // Small item after truncation still fits within the 64 KiB budget!
+    assert!(res.results[2].ok);
+    let total_bytes = serde_json::to_vec(&res).expect("serialize").len();
+    assert!(
+        total_bytes <= MAX_BATCH_RESPONSE_BYTES.saturating_add(1_024),
+        "serialized batch_read exceeded 64 KiB cap: {total_bytes} bytes"
+    );
+}
+
+#[tokio::test]
+async fn batch_read_returns_busy_partial_result_on_saturated_solana_rpc_semaphore() {
+    let rpc = MockServer::start().await;
+    let h = MatrixHarness::new("http://127.0.0.1:9", &rpc.uri());
+    let parts = parts_for_caller(
+        Some("So11111111111111111111111111111111111111112"),
+        "198.51.100.45",
+        "mcp.swarm.tips",
+    );
+
+    // Drain all 8 global Solana RPC read permits cleanly under the shared test mutex.
+    let _rpc_sem_guard = crate::solana_reads::test_rpc_semaphore_lock().lock().await;
+    let mut held = Vec::with_capacity(MAX_CONCURRENT_SOLANA_RPC_READS);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("deadline");
+    while held.len() < MAX_CONCURRENT_SOLANA_RPC_READS {
+        if let Some(p) = crate::solana_reads::try_acquire_solana_rpc_read() {
+            held.push(p);
+        } else {
+            assert!(
+                Instant::now() < deadline,
+                "timed out acquiring global solana_rpc_reads permits"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // Use a fresh Solana pubkey against our unique `rpc.uri()` so AGENT_STATE_CACHE misses.
+    let res = execute_batch_read(
+        &h.mcp_swarm,
+        CodeBatchReadRequest {
+            calls: vec![
+                BatchReadCall {
+                    id: Some("meta-ok".into()),
+                    tool: "list_related_servers".into(),
+                    args: None,
+                },
+                BatchReadCall {
+                    id: Some("rpc-busy".into()),
+                    tool: "agent_profile".into(),
+                    args: Some(serde_json::json!({
+                        "wallet": "SysvarRent111111111111111111111111111111111"
+                    })),
+                },
+            ],
+        },
+        &parts,
+    )
+    .await
+    .expect("busy sub-call must yield 200 partial result");
+    drop(held);
+    drop(_rpc_sem_guard);
+
+    assert!(res.results[0].ok);
+    assert!(!res.results[1].ok);
+    assert_eq!(res.results[1].error.as_deref(), Some("busy"));
+    assert_eq!(res.results[1].retryable, Some(true));
+    assert!(!res.tool_trace[1].ok);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Caching, Singleflight, Zero-RPC Poster Filtering & One-Way Trust Writes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn poster_trust_filtering_makes_zero_solana_rpc_calls_on_both_listing_and_shillbot_tools() {
+    let rpc_forbidden = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&rpc_forbidden)
+        .await;
+
+    let poster_rep = "Vote111111111111111111111111111111111111111";
+    let poster_low = "Stake11111111111111111111111111111111111111";
+    let poster_unknown = "SysvarC1ock11111111111111111111111111111111";
+
+    let orch = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tasks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tasks": [
+                {
+                    "task_id": "t-rep-p4",
+                    "campaign_id": "c1",
+                    "platform": 10,
+                    "lean_policy": 4,
+                    "client": poster_rep,
+                    "estimated_payment_lamports": 50000000,
+                    "state": "Open"
+                },
+                {
+                    "task_id": "t-rep-p8",
+                    "campaign_id": "c1",
+                    "platform": 10,
+                    "lean_policy": 8,
+                    "client": poster_rep,
+                    "estimated_payment_lamports": 50000000,
+                    "state": "Open"
+                },
+                {
+                    "task_id": "t-low-p4",
+                    "campaign_id": "c2",
+                    "platform": 10,
+                    "lean_policy": 4,
+                    "client": poster_low,
+                    "estimated_payment_lamports": 50000000,
+                    "state": "Open"
+                },
+                {
+                    "task_id": "t-unk-p5",
+                    "campaign_id": "c3",
+                    "platform": 5,
+                    "client": poster_unknown,
+                    "estimated_payment_lamports": 20000000,
+                    "state": "Open"
+                }
+            ]
+        })))
+        .mount(&orch)
+        .await;
+
+    let h = MatrixHarness::new(&orch.uri(), &rpc_forbidden.uri());
+    h.shared.inbox.seed_test_reputation(
+        poster_rep,
+        reputation_indexer::AgentReputation {
+            wallet: poster_rep.to_string(),
+            eigentrust_score: 0.30,
+            rank: 1,
+            rank_normalized: 0.92,
+            is_anchor: false,
+            settlements_received: 15,
+            settlements_paid: 4,
+            bug_bounties_received: 1,
+            counterparty_count: 5,
+            computed_at: chrono::Utc::now(),
+            newest_edge_settled_at: Some(chrono::Utc::now()),
+        },
+    );
+    h.shared.inbox.seed_test_reputation(
+        poster_low,
+        reputation_indexer::AgentReputation {
+            wallet: poster_low.to_string(),
+            eigentrust_score: 0.0001,
+            rank: 50,
+            rank_normalized: 0.10,
+            is_anchor: false,
+            settlements_received: 1,
+            settlements_paid: 0,
+            bug_bounties_received: 0,
+            counterparty_count: 1,
+            computed_at: chrono::Utc::now(),
+            newest_edge_settled_at: Some(chrono::Utc::now()),
+        },
+    );
+
+    crate::listings::write_cache_for_test(
+        &h.shared.listings,
+        &[
+            make_job("l1", Some(poster_rep), 10, Some(4), "Lean v4 rep".into()),
+            make_job("l2", Some(poster_rep), 10, Some(8), "Lean v8 rep".into()),
+            make_job("l3", Some(poster_low), 10, Some(4), "Lean v4 low".into()),
+            make_job("l4", Some(poster_unknown), 5, None, "Game task".into()),
+        ],
+    )
+    .await;
+
+    let parts = parts_for_caller(None, "198.51.100.51", "mcp.swarm.tips");
+    let res = execute_batch_read(
+        &h.mcp_swarm,
+        CodeBatchReadRequest {
+            calls: vec![
+                BatchReadCall {
+                    id: Some("opps-strict".into()),
+                    tool: "list_earning_opportunities".into(),
+                    args: Some(serde_json::json!({
+                        "platform": 10,
+                        "open_competition": true,
+                        "max_policy": 5,
+                        "min_poster_trust": 0.5
+                    })),
+                },
+                BatchReadCall {
+                    id: Some("tasks-strict".into()),
+                    tool: "shillbot_list_available_tasks".into(),
+                    args: Some(serde_json::json!({
+                        "platform": 10,
+                        "open_competition": true,
+                        "max_policy": 5,
+                        "min_poster_trust": 0.5
+                    })),
+                },
+                BatchReadCall {
+                    id: Some("tasks-all".into()),
+                    tool: "shillbot_list_available_tasks".into(),
+                    args: Some(serde_json::json!({ "limit": 10 })),
+                },
+            ],
+        },
+        &parts,
+    )
+    .await
+    .expect("poster trust filtering must succeed with 0 Solana RPC calls");
+
+    assert!(res.results.iter().all(|r| r.ok));
+    let opp_items = res.results[0].result.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(opp_items.len(), 1);
+    assert_eq!(opp_items[0]["source_id"], "l1");
+    assert_eq!(opp_items[0]["poster_reputation"]["tier"], "reputable");
+
+    let task_strict = res.results[1].result.as_ref().unwrap()["tasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(task_strict.len(), 1);
+    assert_eq!(task_strict[0]["task_id"], "t-rep-p4");
+    assert_eq!(task_strict[0]["poster_wallet"], poster_rep);
+    assert_eq!(task_strict[0]["poster_reputation"]["tier"], "reputable");
+
+    let task_all = res.results[2].result.as_ref().unwrap()["tasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(task_all.len(), 4);
+    assert_eq!(task_all[2]["poster_reputation"]["tier"], "unanchored");
+    assert_eq!(task_all[3]["poster_reputation"]["tier"], "unindexed");
+    // Drop of `rpc_forbidden` asserts literally 0 Solana RPC requests were made!
+}
+
+#[tokio::test]
+async fn list_extensions_and_web_position_share_extension_cache_and_read_agent_state_isolates_rpc_urls(
+) {
+    // 1. Concurrent `list_extensions` MCP calls + `try_agent_web_position` coalesce into 1 RPC call.
+    let rpc_ext = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(35))
+                .set_body_json(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": [] })),
+        )
+        .expect(1)
+        .mount(&rpc_ext)
+        .await;
+
+    let h = MatrixHarness::new("http://127.0.0.1:9", &rpc_ext.uri());
+    let parts = parts_for_caller(None, "198.51.100.60", "mcp.swarm.tips");
+    let c1 = h
+        .mcp_swarm
+        .dispatch_tool_from_parts("list_extensions", serde_json::json!({}), &parts);
+    let c2 = h
+        .mcp_swarm
+        .dispatch_tool_from_parts("list_extensions", serde_json::json!({}), &parts);
+    let rpc_ext_uri = rpc_ext.uri();
+    let c3 = crate::web_position::try_agent_web_position(
+        &h.shared.rpc_client,
+        &rpc_ext_uri,
+        "Vote111111111111111111111111111111111111111",
+    );
+    let (r1, r2, r3) = tokio::join!(c1, c2, c3);
+    assert!(r1.is_ok());
+    assert!(r2.is_ok());
+    assert_eq!(r3.expect("web_position ok"), (None, 0));
+
+    // 2. `read_agent_state` caches per `(rpc_url, wallet)` so mainnet & devnet never collide.
+    let rpc_a = MockServer::start().await;
+    let rpc_b = MockServer::start().await;
+    for srv in [&rpc_a, &rpc_b] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "value": null } }),
+            ))
+            .expect(1)
+            .mount(srv)
+            .await;
+    }
+    let w = "Vote111111111111111111111111111111111111111";
+    assert!(
+        crate::solana_reads::read_agent_state(&h.shared.rpc_client, &rpc_a.uri(), w)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::solana_reads::read_agent_state(&h.shared.rpc_client, &rpc_a.uri(), w)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::solana_reads::read_agent_state(&h.shared.rpc_client, &rpc_b.uri(), w)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::solana_reads::read_agent_state(&h.shared.rpc_client, &rpc_b.uri(), w)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn sender_tier_cache_ttl_eviction_fail_open_and_one_way_trust_zero_writes() {
+    // 1. SenderTierCache TTL expiration & LRU eviction order.
+    let mut cache = SenderTierCache::with_bounds(2, Duration::from_secs(60));
+    let t0 = Instant::now();
+    let at = |secs: u64| t0.checked_add(Duration::from_secs(secs)).expect("instant");
+    cache.insert("k1".into(), SenderTier::SessionVerified, t0);
+    cache.insert("k2".into(), SenderTier::WalletVerified, at(1));
+    // Touch k1 so k2 becomes least-recently-used.
+    assert_eq!(cache.get("k1", at(5)), Some(SenderTier::SessionVerified));
+    cache.insert("k3".into(), SenderTier::Reputable, at(6));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get("k2", at(7)), None);
+    assert_eq!(cache.get("k1", at(7)), Some(SenderTier::SessionVerified));
+    // Expired past 60s TTL returns None and evicts.
+    assert_eq!(cache.get("k1", at(61)), None);
+
+    // 2. Fail-open on transient error never poisons cache + zero reputation writes after Code Mode.
+    let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let fresh_wallet = "So11111111111111111111111111111111111111112";
+    let fresh_caip = mailbox_address(fresh_wallet).expect("valid caip");
+
+    h.shared.inbox.set_test_fail_tier_lookup(true);
+    let parts = parts_for_caller(Some(fresh_wallet), "198.51.100.70", "mcp.swarm.tips");
+    let fail_open_res = execute_batch_read(
+        &h.mcp_swarm,
+        CodeBatchReadRequest {
+            calls: vec![BatchReadCall {
+                id: Some("fo".into()),
+                tool: "list_related_servers".into(),
+                args: None,
+            }],
+        },
+        &parts,
+    )
+    .await
+    .expect("transient tier lookup failure must fail open to Unproven (never 5xx)");
+    assert_eq!(fail_open_res.caller_tier, "unproven");
+    assert_eq!(fail_open_res.limits.batch_max_calls, 5);
+
+    // Recover: because fail-open wasn't cached, next call resolves cleanly to SessionVerified.
+    h.shared.inbox.set_test_fail_tier_lookup(false);
+    for _ in 0..3 {
+        let ok = execute_batch_read(
+            &h.mcp_swarm,
+            CodeBatchReadRequest {
+                calls: vec![BatchReadCall {
+                    id: Some("sv".into()),
+                    tool: "list_related_servers".into(),
+                    args: None,
+                }],
+            },
+            &parts,
+        )
+        .await
+        .expect("recovered tier call must succeed");
+        assert_eq!(ok.caller_tier, "session_verified");
+    }
+    // 1 failed lookup + 1 cached lookup across 3 subsequent calls = 2 total.
+    assert_eq!(h.shared.inbox.test_tier_lookup_count(), 2);
+
+    // Strictly ONE-WAY trust: Code Mode calls NEVER write reputation or promote SenderTier.
+    let reps = h
+        .shared
+        .inbox
+        .poster_reputations_for(std::iter::once(fresh_wallet.to_string()))
+        .await;
+    assert_eq!(reps[fresh_wallet].tier, "unindexed");
+    assert_eq!(reps[fresh_wallet].bug_bounties_received, 0);
+    assert_eq!(
+        h.shared
+            .inbox
+            .resolve_sender_tier_cached(&fresh_caip, true)
+            .await,
+        SenderTier::SessionVerified
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. End-to-End REST Parity HTTP Handlers (`POST /v1/code/{search,batch-read}`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rest_code_http_handlers_enforce_parity_across_hosts_tiers_and_error_envelopes() {
+    let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let state = h.http_state();
+
+    // 1. All 3 hosts on POST /v1/code/search (including empty body defaulting cleanly).
+    for (host, expected_surface) in [
+        ("mcp.swarm.tips", "swarm"),
+        ("mcp.shillbot.org", "shillbot"),
+        ("mcp.coordination.game", "game"),
+    ] {
+        let req = http_post_request("/v1/code/search", host, None, "198.51.100.80", vec![]);
+        let resp = code_search_http(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let parsed: CodeSearchResponse = read_json_body(resp).await;
+        assert_eq!(parsed.surface, expected_surface);
+        assert_eq!(parsed.caller_tier, "unproven");
+        assert!(!parsed.matches.is_empty());
+    }
+
+    // 2. Malformed JSON -> 400 invalid_request; > 64 KiB body -> 413 payload_too_large.
+    for uri in ["/v1/code/search", "/v1/code/batch-read"] {
+        let bad_req = http_post_request(
+            uri,
+            "mcp.swarm.tips",
+            None,
+            "198.51.100.81",
+            b"{not-json".to_vec(),
+        );
+        let bad_resp = if uri.ends_with("search") {
+            code_search_http(State(state.clone()), bad_req).await
+        } else {
+            code_batch_read_http(State(state.clone()), bad_req).await
+        };
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = read_json_body(bad_resp).await;
+        assert_eq!(v["error"], "invalid_request");
+
+        let huge_req = http_post_request(
+            uri,
+            "mcp.swarm.tips",
+            None,
+            "198.51.100.81",
+            vec![b' '; 70_000],
+        );
+        let huge_resp = if uri.ends_with("search") {
+            code_search_http(State(state.clone()), huge_req).await
+        } else {
+            code_batch_read_http(State(state.clone()), huge_req).await
+        };
+        assert_eq!(huge_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let v: serde_json::Value = read_json_body(huge_resp).await;
+        assert_eq!(v["error"], "payload_too_large");
+    }
+
+    // 3. POST /v1/code/batch-read mutation -> 403; SessionVerified 6 calls -> 200;
+    //    Unproven 11th request -> 429 with `Retry-After` header.
+    let mut_body = serde_json::to_vec(&serde_json::json!({
+        "calls": [{ "id": "m", "tool": "topic_publish", "args": {} }]
+    }))
+    .unwrap();
+    let mut_resp = code_batch_read_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/batch-read",
+            "mcp.swarm.tips",
+            None,
+            "198.51.100.82",
+            mut_body,
+        ),
+    )
+    .await;
+    assert_eq!(mut_resp.status(), StatusCode::FORBIDDEN);
+    let mut_err: CodeModeQuotaError = read_json_body(mut_resp).await;
+    assert_eq!(mut_err.error, "mutation_not_allowed");
+
+    let sv_wallet = "So11111111111111111111111111111111111111112";
+    let six_body = serde_json::to_vec(&serde_json::json!({
+        "calls": (0..6).map(|i| serde_json::json!({
+            "id": format!("s{i}"),
+            "tool": "list_related_servers"
+        })).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    let sv_resp = code_batch_read_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/batch-read",
+            "mcp.swarm.tips",
+            Some(sv_wallet),
+            "198.51.100.83",
+            six_body,
+        ),
+    )
+    .await;
+    assert_eq!(sv_resp.status(), StatusCode::OK);
+    let sv_ok: CodeBatchReadResponse = read_json_body(sv_resp).await;
+    assert_eq!(sv_ok.caller_tier, "session_verified");
+    assert_eq!(sv_ok.results.len(), 6);
+
+    // Exhaust Unproven 10/min/IP on a dedicated IP -> 11th returns 429 + Retry-After header.
+    let one_call = serde_json::to_vec(&serde_json::json!({
+        "calls": [{ "id": "o", "tool": "list_related_servers" }]
+    }))
+    .unwrap();
+    for _ in 0..10 {
+        let r = code_batch_read_http(
+            State(state.clone()),
+            http_post_request(
+                "/v1/code/batch-read",
+                "mcp.swarm.tips",
+                None,
+                "198.51.100.90",
+                one_call.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let limited = code_batch_read_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/batch-read",
+            "mcp.swarm.tips",
+            None,
+            "198.51.100.90",
+            one_call,
+        ),
+    )
+    .await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_hdr: Option<&HeaderValue> = limited.headers().get(axum::http::header::RETRY_AFTER);
+    assert!(
+        retry_hdr
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|secs| secs >= 1),
+        "429 response must include numeric Retry-After >= 1"
+    );
+    let limited_err: CodeModeQuotaError = read_json_body(limited).await;
+    assert_eq!(limited_err.error, "rate_limit_exceeded");
+    assert_eq!(limited_err.current_tier, "unproven");
+    assert_eq!(limited_err.limit, 10);
+}

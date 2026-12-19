@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.47",
+    "version": "0.4.48",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -42,7 +42,7 @@
     },
     {
       "name": "Code Mode",
-      "description": "Compact tool discovery and read-only batch execution (/mcp/code & /v1/code/*)"
+      "description": "Compact tool discovery, read-only batch execution, and isolated QuickJS execute_code (/mcp/code & /v1/code/*)"
     },
     {
       "name": "shillbot",
@@ -5760,6 +5760,93 @@
         }
       ]
     },
+    "/v1/code/execute": {
+      "post": {
+        "tags": [
+          "Code Mode"
+        ],
+        "operationId": "code_execute",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeExecuteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Isolated QuickJS execution result, fuel telemetry, slot lane, and tool trace",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeExecuteResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or oversized script",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Unproven caller or unauthorized allow_mutations=true",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "SenderTier execute_code rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sandbox busy (3+1 slots saturated) or unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_jwt": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://mcp.swarm.tips",
+            "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://mcp.swarm.tips",
+          "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+        }
+      ]
+    },
     "/v1/code/search": {
       "post": {
         "tags": [
@@ -5793,6 +5880,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Search rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
                 }
               }
             }
@@ -9228,6 +9325,144 @@
         ],
         "type": "object"
       },
+      "CodeExecuteRequest": {
+        "additionalProperties": false,
+        "description": "Request body for MCP `execute_code` and REST `POST /v1/code/execute`.",
+        "properties": {
+          "allow_mutations": {
+            "description": "Opt-in flag to allow non-read-only tool calls (requires `wallet_verified` or `reputable`;\nalways rejected for `session_verified`). Default `false` (read-only).",
+            "type": "boolean"
+          },
+          "max_tool_calls": {
+            "description": "Optional cap on tool sub-calls (`1..=limits.execute_max_tool_calls`).",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "script": {
+            "description": "JavaScript async body executed inside the isolated zero-WASI QuickJS sandbox (`<= 16 KiB`).\nInvoke tools on this surface with `await swarm.call(toolName, args)` and `return` JSON.",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Optional wall-clock limit in ms (`500..=15000`, default `15000`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "script"
+        ],
+        "type": "object"
+      },
+      "CodeExecuteResponse": {
+        "description": "Response returned by `execute_code` / `POST /v1/code/execute`.",
+        "properties": {
+          "caller_tier": {
+            "type": "string"
+          },
+          "elapsed_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fuel_consumed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/CodeModeCallerLimits"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "slot_lane": {
+            "type": "string"
+          },
+          "tool_calls_made": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tool_trace": {
+            "items": {
+              "$ref": "#/components/schemas/CodeExecuteTraceEntry"
+            },
+            "type": "array"
+          },
+          "untrusted_data": {
+            "type": "boolean"
+          },
+          "value": {}
+        },
+        "required": [
+          "ok",
+          "caller_tier",
+          "limits",
+          "slot_lane",
+          "fuel_consumed",
+          "elapsed_ms",
+          "tool_calls_made",
+          "tool_trace",
+          "untrusted_data"
+        ],
+        "type": "object"
+      },
+      "CodeExecuteTraceEntry": {
+        "description": "Per-tool trace entry returned by `execute_code` / `POST /v1/code/execute`.",
+        "properties": {
+          "deduplicated": {
+            "type": "boolean"
+          },
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "tool": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "tool",
+          "ok",
+          "deduplicated",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
       "CodeModeCallerLimits": {
         "properties": {
           "batch_max_calls": {
@@ -9240,6 +9475,23 @@
           },
           "caller_tier": {
             "type": "string"
+          },
+          "execute_allow_mutations": {
+            "type": "boolean"
+          },
+          "execute_allowed": {
+            "type": "boolean"
+          },
+          "execute_max_tool_calls": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "execute_per_min": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "execute_priority_slot": {
+            "type": "boolean"
           },
           "max_concurrent_subcalls": {
             "minimum": 0,
@@ -9270,6 +9522,11 @@
           "caller_tier",
           "batch_max_calls",
           "batch_per_min",
+          "execute_allowed",
+          "execute_allow_mutations",
+          "execute_max_tool_calls",
+          "execute_per_min",
+          "execute_priority_slot",
           "max_concurrent_subcalls",
           "max_reputation_rpc_subcalls",
           "max_response_bytes"

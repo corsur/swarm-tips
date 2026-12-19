@@ -148,11 +148,15 @@ impl SwarmTipsMcp {
         });
         let error_context =
             crate::request_errors::ErrorContext::new(operation, "code_mode", read_only);
-        if tool.is_none() {
+        if tool.is_none()
+            || !crate::capabilities::listed_on(name, self.surface, self.state.show_testnet_tools)
+        {
             return Err(crate::request_errors::decorate(
                 McpError::invalid_params(
-                    "Unknown tool. Call search_tools to discover valid tool names.",
-                    Some(serde_json::json!({"reason": "unknown_tool"})),
+                    "Tool is not available on this host surface. Call search_tools to discover valid tools for this endpoint.",
+                    Some(serde_json::json!({
+                        "reason": if tool.is_none() { "unknown_tool" } else { "tool_not_on_surface" }
+                    })),
                 ),
                 &error_context,
             ));

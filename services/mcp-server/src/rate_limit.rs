@@ -163,17 +163,21 @@ fn retry_after_secs(oldest: Instant, now: Instant, window: Duration) -> u64 {
 ///
 /// Never trusts leftmost `X-Forwarded-For` prefixes when 3+ hops are present (`CRIT-05`).
 pub fn extract_gcp_lb_client_ip(headers: &HeaderMap) -> Option<std::net::IpAddr> {
-    let raw = headers.get(X_FORWARDED_FOR_HEADER)?.to_str().ok()?;
-    extract_gcp_lb_client_ip_str(raw)
+    // RFC 9110 §5.3: multiple X-Forwarded-For header lines are semantically
+    // equivalent to a single comma-separated list in header order (`P2-H7`).
+    let mut hops: Vec<&str> = Vec::new();
+    for val in headers.get_all(X_FORWARDED_FOR_HEADER) {
+        if let Ok(raw) = val.to_str() {
+            for hop in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                hops.push(hop);
+            }
+        }
+    }
+    extract_gcp_lb_client_ip_hops(&hops)
 }
 
-pub fn extract_gcp_lb_client_ip_str(raw: &str) -> Option<std::net::IpAddr> {
-    let hops: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    match hops.as_slice() {
+fn extract_gcp_lb_client_ip_hops(hops: &[&str]) -> Option<std::net::IpAddr> {
+    match hops {
         [] => None,
         [single] => single.parse::<std::net::IpAddr>().ok(),
         many => {
@@ -283,7 +287,11 @@ pub fn too_many_requests_response(retry_after_secs: u64) -> Response {
 }
 
 fn uses_read_or_rpc_bucket(method: &Method, path: &str) -> bool {
-    *method == Method::GET || *method == Method::HEAD || path == "/mcp" || path.starts_with("/mcp/")
+    *method == Method::GET
+        || *method == Method::HEAD
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
+        || path.starts_with("/v1/code/")
 }
 
 /// Axum middleware enforcing C8 bounded rate limits across public HTTP routes.
