@@ -1570,4 +1570,82 @@ mod video_and_attestation_flow_tests {
             .expect("find_specialists ok");
         assert_eq!(specs["specialists"][0]["wallet"], "Prover111");
     }
+
+    #[tokio::test]
+    async fn bodyless_posts_send_explicit_content_length_zero_regression_0da6609d() {
+        let server = MockServer::start().await;
+
+        let tx_json = serde_json::json!({
+            "message": "ok",
+            "task_id": "c:t1",
+            "transaction": "AQ=="
+        });
+        for (route, resp) in [
+            ("/tasks/c:t1/claim", tx_json.clone()),
+            (
+                "/tasks/c:t1/build-verify",
+                serde_json::json!({
+                    "task_id": "c:t1",
+                    "task_pda": "PDA111",
+                    "composite_score": 750_000,
+                    "verification_hash": "deadbeef",
+                    "global_state": "GS",
+                    "switchboard_feed": "FEED",
+                }),
+            ),
+            ("/tasks/c:t1/build-finalize", tx_json.clone()),
+            ("/tasks/c:t1/approve", tx_json),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .and(header("content-length", "0"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(resp))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let proxy = OrchestratorProxy::new(server.uri(), server.uri());
+        proxy.claim_task("c:t1", "Wallet111", None).await.unwrap();
+        proxy
+            .get_verification_data("c:t1", "Wallet111", None)
+            .await
+            .unwrap();
+        proxy
+            .build_finalize("c:t1", "Wallet111", None)
+            .await
+            .unwrap();
+        proxy.approve_task("c:t1", "Wallet111", None).await.unwrap();
+    }
+
+    #[test]
+    fn task_summary_preserves_seven_wire_fields_on_round_trip_regression_111d2205() {
+        let source = serde_json::json!({
+            "task_id": "camp-1:task-1",
+            "state": "finalized",
+            "agent": "AgentWallet11111111111111111111111111111111",
+            "claimed_at": "2026-05-11T10:00:00Z",
+            "approved_at": "2026-05-11T10:05:00Z",
+            "content_id": "yt-video-123",
+            "composite_score": 1_000_000u64,
+            "payment_amount": 9_000_000u64,
+            "scoring_scales": { "views_scale": 5000, "likes_scale": 250 }
+        });
+        let parsed: TaskSummary = serde_json::from_value(source.clone()).unwrap();
+        let round_tripped = serde_json::to_value(parsed).unwrap();
+        for key in [
+            "agent",
+            "claimed_at",
+            "approved_at",
+            "content_id",
+            "composite_score",
+            "payment_amount",
+            "scoring_scales",
+        ] {
+            assert_eq!(
+                round_tripped[key], source[key],
+                "TaskSummary must preserve wire field `{key}`"
+            );
+        }
+    }
 }

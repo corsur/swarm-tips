@@ -326,4 +326,70 @@ mod tests {
             "conflict"
         );
     }
+
+    #[tokio::test]
+    async fn bodyless_post_put_patch_inject_content_length_zero_regression_893490e3() {
+        struct InspectHeaders {
+            seen: Arc<std::sync::Mutex<Vec<(reqwest::Method, Option<String>)>>>,
+        }
+        impl RequestTransport for InspectHeaders {
+            fn execute(&self, request: reqwest::Request) -> TransportFuture {
+                let cl = request
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((request.method().clone(), cl));
+                Box::pin(async {
+                    let response = http::Response::builder()
+                        .status(200)
+                        .body(Vec::<u8>::new())
+                        .unwrap();
+                    Ok(reqwest::Response::from(response))
+                })
+            }
+        }
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = Client::new(reqwest::Client::new(), Duration::from_secs(1)).with_transport(
+            Arc::new(InspectHeaders {
+                seen: Arc::clone(&seen),
+            }),
+        );
+
+        client
+            .post("https://unreachable.invalid/empty")
+            .send()
+            .await
+            .unwrap();
+        client
+            .wrap(client.http.put("https://unreachable.invalid/empty"))
+            .send()
+            .await
+            .unwrap();
+        client
+            .wrap(client.http.patch("https://unreachable.invalid/empty"))
+            .send()
+            .await
+            .unwrap();
+        client
+            .get("https://unreachable.invalid/empty")
+            .send()
+            .await
+            .unwrap();
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec![
+                (reqwest::Method::POST, Some("0".to_string())),
+                (reqwest::Method::PUT, Some("0".to_string())),
+                (reqwest::Method::PATCH, Some("0".to_string())),
+                (reqwest::Method::GET, None),
+            ]
+        );
+    }
 }

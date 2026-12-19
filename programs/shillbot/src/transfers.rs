@@ -761,4 +761,695 @@ mod tests {
             .is_ok());
         }
     }
+
+    #[test]
+    fn transfer_lamports_rejects_foreign_owned_source_regression_69f048d7() {
+        let from_key = Pubkey::new_unique();
+        let to_key = Pubkey::new_unique();
+        let foreign_owner = anchor_lang::system_program::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+
+        let mut from_lamports = 5_000_000u64;
+        let mut from_data = vec![];
+        let mut to_lamports = 1_000_000u64;
+        let mut to_data = vec![];
+
+        let from_info = AccountInfo::new(
+            &from_key,
+            false,
+            true,
+            &mut from_lamports,
+            &mut from_data,
+            &foreign_owner,
+            false,
+            0,
+        );
+        let to_info = AccountInfo::new(
+            &to_key,
+            false,
+            true,
+            &mut to_lamports,
+            &mut to_data,
+            &sys_owner,
+            false,
+            0,
+        );
+
+        let err = transfer_lamports(&from_info, &to_info, 1_000_000)
+            .expect_err("transfer_lamports must reject source account not owned by shillbot");
+        assert_eq!(
+            err,
+            anchor_lang::error::Error::from(ShillbotError::InvalidAccountOwner)
+        );
+        assert_eq!(from_info.lamports(), 5_000_000);
+        assert_eq!(to_info.lamports(), 1_000_000);
+    }
+
+    #[test]
+    fn task_instructions_reject_spoofed_non_pda_task_account_regression_bb73c1db() {
+        use crate::instructions::{
+            ExpireTask, ExpireTaskBumps, FinalizeTask, FinalizeTaskBumps, ResolveChallenge,
+            ResolveChallengeBumps,
+        };
+        use crate::state::{Challenge, GlobalState, Task, TaskState};
+        use std::collections::BTreeSet;
+
+        let task_id = 77u64;
+        let authority_key = Pubkey::new_unique();
+        let treasury_key = Pubkey::new_unique();
+        let client_key = Pubkey::new_unique();
+        let agent_key = Pubkey::new_unique();
+        let challenger_key = Pubkey::new_unique();
+
+        // Spoofed keypair address (NOT derived from [b"task", task_id, client]).
+        let spoofed_task_key = Pubkey::new_unique();
+        let (_, real_task_bump) = Pubkey::find_program_address(
+            &[b"task", task_id.to_le_bytes().as_ref(), client_key.as_ref()],
+            &crate::ID,
+        );
+        let (challenge_pda, challenge_bump) = Pubkey::find_program_address(
+            &[
+                b"challenge",
+                task_id.to_le_bytes().as_ref(),
+                challenger_key.as_ref(),
+            ],
+            &crate::ID,
+        );
+        let (global_pda, global_bump) =
+            Pubkey::find_program_address(&[b"shillbot_global"], &crate::ID);
+
+        let task = Task {
+            task_id,
+            client: client_key,
+            agent: agent_key,
+            state: TaskState::Disputed,
+            platform: 0,
+            escrow_lamports: 10_000_000,
+            content_hash: [0u8; 32],
+            content_id_hash: [0u8; 32],
+            task_nonce: [0u8; 16],
+            composite_score: 1_000_000,
+            payment_amount: 9_000_000,
+            fee_amount: 500_000,
+            deadline: 1_800_000_000,
+            submit_margin: 300,
+            claim_buffer: 600,
+            created_at: 1_765_000_000,
+            submitted_at: 1_765_000_100,
+            verified_at: 1_765_000_200,
+            challenge_deadline: 1_765_003_800,
+            attestation_delay_override: 0,
+            challenge_window_override: 0,
+            verification_timeout_override: 0,
+            verification_hash: [0u8; 32],
+            requires_approval: 0,
+            verification_kind: 1,
+            payout_route_kind: 0,
+            _reserved: [0u8; 17],
+            bump: real_task_bump,
+            payout_to: Pubkey::default(),
+        };
+        let mut task_data = vec![0u8; Task::SPACE];
+        task.try_serialize(&mut &mut task_data[..]).unwrap();
+
+        let challenge = Challenge {
+            task_id,
+            challenger: challenger_key,
+            bond_lamports: 20_000_000,
+            is_client_challenge: false,
+            created_at: 1_765_000_500,
+            resolved: false,
+            challenger_won: false,
+            task_client: client_key.to_bytes(),
+            bump: challenge_bump,
+        };
+        let mut challenge_data = vec![0u8; Challenge::SPACE];
+        challenge
+            .try_serialize(&mut &mut challenge_data[..])
+            .unwrap();
+
+        let global = GlobalState {
+            task_counter: 77,
+            authority: authority_key,
+            treasury: treasury_key,
+            protocol_fee_bps: 500,
+            quality_threshold: 500_000,
+            challenge_window_seconds: 3_600,
+            verification_timeout_seconds: 86_400,
+            attestation_delay_seconds: 60,
+            staleness_window_seconds: 300,
+            max_concurrent_claims: 3,
+            challenge_bond_multiplier_bps: 2,
+            bond_slash_treasury_bps: 5_000,
+            oracle_authority: authority_key,
+            paused: false,
+            paused_platforms: 0,
+            switchboard_feed: Pubkey::new_unique(),
+            min_escrow_lamports: 0,
+            rate_limit_window_seconds: 3_600,
+            max_tasks_per_rate_window: 10,
+            dispute_resolution_window_seconds: 604_800,
+            devnet_enabled: false,
+            _reserved: [0u8; 3],
+            bump: global_bump,
+        };
+        let mut global_data = vec![0u8; GlobalState::SPACE];
+        global.try_serialize(&mut &mut global_data[..]).unwrap();
+
+        let prog_owner = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+
+        // 1. ExpireTask rejects spoofed non-PDA task account.
+        {
+            let mut t_l = 12_000_000u64;
+            let mut t_d = task_data.clone();
+            let mut g_l = 2_000_000u64;
+            let mut g_d = global_data.clone();
+            let mut c_l = 2_000_000u64;
+            let mut c_d = vec![];
+            let infos = vec![
+                AccountInfo::new(
+                    &spoofed_task_key,
+                    false,
+                    true,
+                    &mut t_l,
+                    &mut t_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &global_pda,
+                    false,
+                    false,
+                    &mut g_l,
+                    &mut g_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &client_key,
+                    false,
+                    true,
+                    &mut c_l,
+                    &mut c_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = ExpireTaskBumps::default();
+            let mut reallocs = BTreeSet::new();
+            let err =
+                ExpireTask::try_accounts(&crate::ID, &mut slice, &[], &mut bumps, &mut reallocs)
+                    .err()
+                    .expect("ExpireTask must reject non-PDA Task account");
+            assert_eq!(
+                err,
+                anchor_lang::error::Error::from(anchor_lang::error::ErrorCode::ConstraintSeeds)
+                    .with_account_name("task")
+            );
+        }
+
+        // 2. FinalizeTask rejects spoofed non-PDA task account.
+        {
+            let mut t_l = 12_000_000u64;
+            let mut t_d = task_data.clone();
+            let mut g_l = 2_000_000u64;
+            let mut g_d = global_data.clone();
+            let mut a_l = 2_000_000u64;
+            let mut a_d = vec![];
+            let mut c_l = 2_000_000u64;
+            let mut c_d = vec![];
+            let mut tr_l = 5_000_000u64;
+            let mut tr_d = vec![];
+            let infos = vec![
+                AccountInfo::new(
+                    &spoofed_task_key,
+                    false,
+                    true,
+                    &mut t_l,
+                    &mut t_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &global_pda,
+                    false,
+                    false,
+                    &mut g_l,
+                    &mut g_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &agent_key, false, true, &mut a_l, &mut a_d, &sys_owner, false, 0,
+                ),
+                AccountInfo::new(
+                    &client_key,
+                    false,
+                    true,
+                    &mut c_l,
+                    &mut c_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &treasury_key,
+                    false,
+                    true,
+                    &mut tr_l,
+                    &mut tr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = FinalizeTaskBumps::default();
+            let mut reallocs = BTreeSet::new();
+            let err =
+                FinalizeTask::try_accounts(&crate::ID, &mut slice, &[], &mut bumps, &mut reallocs)
+                    .err()
+                    .expect("FinalizeTask must reject non-PDA Task account");
+            assert_eq!(
+                err,
+                anchor_lang::error::Error::from(anchor_lang::error::ErrorCode::ConstraintSeeds)
+                    .with_account_name("task")
+            );
+        }
+
+        // 3. ResolveChallenge rejects spoofed non-PDA task account.
+        {
+            let mut t_l = 12_000_000u64;
+            let mut t_d = task_data;
+            let mut ch_l = 22_000_000u64;
+            let mut ch_d = challenge_data;
+            let mut g_l = 2_000_000u64;
+            let mut g_d = global_data;
+            let mut au_l = 5_000_000u64;
+            let mut au_d = vec![];
+            let mut a_l = 2_000_000u64;
+            let mut a_d = vec![];
+            let mut c_l = 2_000_000u64;
+            let mut c_d = vec![];
+            let mut cr_l = 2_000_000u64;
+            let mut cr_d = vec![];
+            let mut tr_l = 5_000_000u64;
+            let mut tr_d = vec![];
+            let infos = vec![
+                AccountInfo::new(
+                    &spoofed_task_key,
+                    false,
+                    true,
+                    &mut t_l,
+                    &mut t_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &challenge_pda,
+                    false,
+                    true,
+                    &mut ch_l,
+                    &mut ch_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &global_pda,
+                    false,
+                    false,
+                    &mut g_l,
+                    &mut g_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &authority_key,
+                    true,
+                    false,
+                    &mut au_l,
+                    &mut au_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &agent_key, false, true, &mut a_l, &mut a_d, &sys_owner, false, 0,
+                ),
+                AccountInfo::new(
+                    &client_key,
+                    false,
+                    true,
+                    &mut c_l,
+                    &mut c_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &challenger_key,
+                    false,
+                    true,
+                    &mut cr_l,
+                    &mut cr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &treasury_key,
+                    false,
+                    true,
+                    &mut tr_l,
+                    &mut tr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = ResolveChallengeBumps::default();
+            let mut reallocs = BTreeSet::new();
+            let err = ResolveChallenge::try_accounts(
+                &crate::ID,
+                &mut slice,
+                &[],
+                &mut bumps,
+                &mut reallocs,
+            )
+            .err()
+            .expect("ResolveChallenge must reject non-PDA Task account");
+            assert_eq!(
+                err,
+                anchor_lang::error::Error::from(anchor_lang::error::ErrorCode::ConstraintSeeds)
+                    .with_account_name("task")
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_and_resolve_challenge_reject_wrong_treasury_regression_33c9ecf9() {
+        use crate::instructions::{
+            FinalizeTask, FinalizeTaskBumps, ResolveChallenge, ResolveChallengeBumps,
+        };
+        use crate::state::{Challenge, GlobalState, Task, TaskState};
+        use std::collections::BTreeSet;
+
+        let task_id = 88u64;
+        let authority_key = Pubkey::new_unique();
+        let real_treasury = Pubkey::new_unique();
+        let attacker_treasury = Pubkey::new_unique();
+        let client_key = Pubkey::new_unique();
+        let agent_key = Pubkey::new_unique();
+        let challenger_key = Pubkey::new_unique();
+
+        let (task_pda, task_bump) = Pubkey::find_program_address(
+            &[b"task", task_id.to_le_bytes().as_ref(), client_key.as_ref()],
+            &crate::ID,
+        );
+        let (challenge_pda, challenge_bump) = Pubkey::find_program_address(
+            &[
+                b"challenge",
+                task_id.to_le_bytes().as_ref(),
+                challenger_key.as_ref(),
+            ],
+            &crate::ID,
+        );
+        let (global_pda, global_bump) =
+            Pubkey::find_program_address(&[b"shillbot_global"], &crate::ID);
+
+        let task = Task {
+            task_id,
+            client: client_key,
+            agent: agent_key,
+            state: TaskState::Disputed,
+            platform: 0,
+            escrow_lamports: 10_000_000,
+            content_hash: [0u8; 32],
+            content_id_hash: [0u8; 32],
+            task_nonce: [0u8; 16],
+            composite_score: 1_000_000,
+            payment_amount: 9_000_000,
+            fee_amount: 500_000,
+            deadline: 1_800_000_000,
+            submit_margin: 300,
+            claim_buffer: 600,
+            created_at: 1_765_000_000,
+            submitted_at: 1_765_000_100,
+            verified_at: 1_765_000_200,
+            challenge_deadline: 1_765_003_800,
+            attestation_delay_override: 0,
+            challenge_window_override: 0,
+            verification_timeout_override: 0,
+            verification_hash: [0u8; 32],
+            requires_approval: 0,
+            verification_kind: 1,
+            payout_route_kind: 0,
+            _reserved: [0u8; 17],
+            bump: task_bump,
+            payout_to: Pubkey::default(),
+        };
+        let mut task_data = vec![0u8; Task::SPACE];
+        task.try_serialize(&mut &mut task_data[..]).unwrap();
+
+        let challenge = Challenge {
+            task_id,
+            challenger: challenger_key,
+            bond_lamports: 20_000_000,
+            is_client_challenge: false,
+            created_at: 1_765_000_500,
+            resolved: false,
+            challenger_won: false,
+            task_client: client_key.to_bytes(),
+            bump: challenge_bump,
+        };
+        let mut challenge_data = vec![0u8; Challenge::SPACE];
+        challenge
+            .try_serialize(&mut &mut challenge_data[..])
+            .unwrap();
+
+        let global = GlobalState {
+            task_counter: 88,
+            authority: authority_key,
+            treasury: real_treasury,
+            protocol_fee_bps: 500,
+            quality_threshold: 500_000,
+            challenge_window_seconds: 3_600,
+            verification_timeout_seconds: 86_400,
+            attestation_delay_seconds: 60,
+            staleness_window_seconds: 300,
+            max_concurrent_claims: 3,
+            challenge_bond_multiplier_bps: 2,
+            bond_slash_treasury_bps: 5_000,
+            oracle_authority: authority_key,
+            paused: false,
+            paused_platforms: 0,
+            switchboard_feed: Pubkey::new_unique(),
+            min_escrow_lamports: 0,
+            rate_limit_window_seconds: 3_600,
+            max_tasks_per_rate_window: 10,
+            dispute_resolution_window_seconds: 604_800,
+            devnet_enabled: false,
+            _reserved: [0u8; 3],
+            bump: global_bump,
+        };
+        let mut global_data = vec![0u8; GlobalState::SPACE];
+        global.try_serialize(&mut &mut global_data[..]).unwrap();
+
+        let prog_owner = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+
+        // 1. FinalizeTask rejects attacker_treasury != global_state.treasury with NotAuthority.
+        {
+            let mut t_l = 12_000_000u64;
+            let mut t_d = task_data.clone();
+            let mut g_l = 2_000_000u64;
+            let mut g_d = global_data.clone();
+            let mut a_l = 2_000_000u64;
+            let mut a_d = vec![];
+            let mut c_l = 2_000_000u64;
+            let mut c_d = vec![];
+            let mut tr_l = 5_000_000u64;
+            let mut tr_d = vec![];
+            let infos = vec![
+                AccountInfo::new(
+                    &task_pda,
+                    false,
+                    true,
+                    &mut t_l,
+                    &mut t_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &global_pda,
+                    false,
+                    false,
+                    &mut g_l,
+                    &mut g_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &agent_key, false, true, &mut a_l, &mut a_d, &sys_owner, false, 0,
+                ),
+                AccountInfo::new(
+                    &client_key,
+                    false,
+                    true,
+                    &mut c_l,
+                    &mut c_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &attacker_treasury,
+                    false,
+                    true,
+                    &mut tr_l,
+                    &mut tr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = FinalizeTaskBumps::default();
+            let mut reallocs = BTreeSet::new();
+            let err =
+                FinalizeTask::try_accounts(&crate::ID, &mut slice, &[], &mut bumps, &mut reallocs)
+                    .err()
+                    .expect("FinalizeTask must reject wrong treasury");
+            assert_eq!(
+                err,
+                anchor_lang::error::Error::from(ShillbotError::NotAuthority)
+                    .with_account_name("treasury")
+            );
+        }
+
+        // 2. ResolveChallenge rejects attacker_treasury != global_state.treasury with NotAuthority.
+        {
+            let mut t_l = 12_000_000u64;
+            let mut t_d = task_data;
+            let mut ch_l = 22_000_000u64;
+            let mut ch_d = challenge_data;
+            let mut g_l = 2_000_000u64;
+            let mut g_d = global_data;
+            let mut au_l = 5_000_000u64;
+            let mut au_d = vec![];
+            let mut a_l = 2_000_000u64;
+            let mut a_d = vec![];
+            let mut c_l = 2_000_000u64;
+            let mut c_d = vec![];
+            let mut cr_l = 2_000_000u64;
+            let mut cr_d = vec![];
+            let mut tr_l = 5_000_000u64;
+            let mut tr_d = vec![];
+            let infos = vec![
+                AccountInfo::new(
+                    &task_pda,
+                    false,
+                    true,
+                    &mut t_l,
+                    &mut t_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &challenge_pda,
+                    false,
+                    true,
+                    &mut ch_l,
+                    &mut ch_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &global_pda,
+                    false,
+                    false,
+                    &mut g_l,
+                    &mut g_d,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &authority_key,
+                    true,
+                    false,
+                    &mut au_l,
+                    &mut au_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &agent_key, false, true, &mut a_l, &mut a_d, &sys_owner, false, 0,
+                ),
+                AccountInfo::new(
+                    &client_key,
+                    false,
+                    true,
+                    &mut c_l,
+                    &mut c_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &challenger_key,
+                    false,
+                    true,
+                    &mut cr_l,
+                    &mut cr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &attacker_treasury,
+                    false,
+                    true,
+                    &mut tr_l,
+                    &mut tr_d,
+                    &sys_owner,
+                    false,
+                    0,
+                ),
+            ];
+            let mut slice: &[AccountInfo] = &infos;
+            let mut bumps = ResolveChallengeBumps::default();
+            let mut reallocs = BTreeSet::new();
+            let err = ResolveChallenge::try_accounts(
+                &crate::ID,
+                &mut slice,
+                &[],
+                &mut bumps,
+                &mut reallocs,
+            )
+            .err()
+            .expect("ResolveChallenge must reject wrong treasury");
+            assert_eq!(
+                err,
+                anchor_lang::error::Error::from(ShillbotError::NotAuthority)
+                    .with_account_name("treasury")
+            );
+        }
+    }
 }

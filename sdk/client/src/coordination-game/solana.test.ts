@@ -69,4 +69,56 @@ describe("CoordinationGameSolanaClient", () => {
     await client.waitForSignature("sig", { attempts: 2, intervalMs: 1, sleep });
     expect(sleep).toHaveBeenCalledTimes(2);
   });
+
+  it("throws TRANSACTION_FAILED (not CHAIN_ERROR) when waitForSignature observes an on-chain err (regression c168f181)", async () => {
+    const getSignatureStatus = vi.fn(async () => ({
+      value: { err: { InstructionError: [0, { Custom: 6001 }] } },
+    }));
+    const client = new CoordinationGameSolanaClient({
+      connection: { getSignatureStatus } as unknown as Connection,
+    });
+    const sleep = vi.fn(async () => undefined);
+    await expect(
+      client.waitForSignature("failed-sig", { attempts: 1, intervalMs: 1, sleep }),
+    ).rejects.toMatchObject({
+      code: "TRANSACTION_FAILED",
+      operation: "solana.waitForSignature",
+    });
+  });
+
+  it("throws TRANSACTION_FAILED (not CHAIN_ERROR) when signBroadcastAndConfirm receives a failed confirmation (regression c168f181)", async () => {
+    const wallet = Keypair.generate();
+    const connection = {
+      getAccountInfo: vi.fn(async () => ({ data: new Uint8Array() })),
+      getLatestBlockhash: vi.fn(async () => ({
+        blockhash: "11111111111111111111111111111111",
+        lastValidBlockHeight: 100,
+      })),
+      sendRawTransaction: vi.fn(async () => "failed-tx-sig"),
+      confirmTransaction: vi.fn(async () => ({
+        value: { err: { InstructionError: [0, "Custom"] } },
+      })),
+    } as unknown as Connection;
+    const client = new CoordinationGameSolanaClient({
+      connection,
+      wallet: {
+        publicKey: wallet.publicKey,
+        signTransaction: async (tx) => {
+          tx.sign(wallet);
+          return tx;
+        },
+      },
+    });
+    const tx = await client.buildSessionSetupTransaction({
+      sessionPublicKey: Keypair.generate().publicKey,
+      lamports: 20,
+      memoNonce: "a".repeat(64),
+    });
+    tx.recentBlockhash = "11111111111111111111111111111111";
+    tx.feePayer = wallet.publicKey;
+    await expect(client.signBroadcastAndConfirm(tx)).rejects.toMatchObject({
+      code: "TRANSACTION_FAILED",
+      operation: "solana.signBroadcastAndConfirm",
+    });
+  });
 });

@@ -960,4 +960,29 @@ mod tests {
             "fully-down registry must surface as a source failure"
         );
     }
+
+    #[tokio::test]
+    async fn registry_pull_passes_version_latest_query_param_regression_43f5cf80() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("limit", "100"))
+            .and(query_param("version", "latest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page_body(&["io.github.corsur/swarm"], None)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let got = pull_official_registry_from(&client, &format!("{}/v0/servers", server.uri()))
+            .await
+            .expect("registry pull must send version=latest");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "io.github.corsur/swarm");
+    }
 }
