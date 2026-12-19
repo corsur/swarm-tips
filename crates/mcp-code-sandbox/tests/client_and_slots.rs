@@ -176,7 +176,9 @@ async fn sandbox_client_drives_concurrent_promise_all_callbacks_and_records_erro
                 }
                 let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(cur, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                // Wide enough for slow debug-mode CI runners to dispatch the
+                // second concurrent Promise.all subcall before the first completes.
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 active.fetch_sub(1, Ordering::SeqCst);
                 Ok(json!(args["id"].as_i64().unwrap_or(0) * 100))
             }
@@ -195,7 +197,7 @@ async fn sandbox_client_drives_concurrent_promise_all_callbacks_and_records_erro
     assert_eq!(outcome.tool_trace.len(), 4);
     assert_eq!(peak.load(Ordering::SeqCst), 2);
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(5),
         "concurrent batch took too long: {elapsed:?}"
     );
     let err_entry = outcome
