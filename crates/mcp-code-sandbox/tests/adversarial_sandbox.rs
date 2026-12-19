@@ -642,7 +642,9 @@ async fn promise_all_enforces_max_concurrent_subcalls_le_2_and_max_tool_calls() 
                         let reply_tx = reply_tx.clone();
                         let in_flight = in_flight.clone();
                         tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            // Wide enough for slow debug-mode CI runners to dispatch the
+                            // second concurrent Promise.all subcall before the first finishes.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                             in_flight.fetch_sub(1, Ordering::SeqCst);
                             let n = args["n"].as_i64().unwrap_or(0);
                             let reply = json!({
