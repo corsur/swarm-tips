@@ -37,6 +37,9 @@ const FORBIDDEN_CALLER_HEADERS_EXACT: &[&str] = &[
     "te",
     "trailer",
     "upgrade",
+    "mcp-session-id",
+    "x-inbox-session",
+    "x-api-key",
 ];
 
 const FORBIDDEN_CALLER_HEADER_PREFIXES: &[&str] = &[

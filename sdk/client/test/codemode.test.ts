@@ -777,4 +777,208 @@ describe("CLI swarm code subcommands", () => {
     expect(failExit).toBe(1);
     expect(JSON.parse(failIo.stdout).error).toBe("fuel_exhausted");
   });
+
+  it("Phase 4: wires CodeModeClient.externalFetch, ShillbotApiClient prepaid credits, and CLI commands", async () => {
+    const calls: Array<{ url: string; method: string; auth: string | null; paymentSig: string | null; body: unknown }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.get("authorization"),
+        paymentSig: headers.get("payment-signature"),
+        body,
+      });
+
+      if (url.endsWith("/v1/code/external-fetch")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            provider_id: "arxiv_api",
+            status: 200,
+            body: { entries: 1 },
+            bytes_read: 512,
+            latency_ms: 42,
+            reservation_id: "res_p4_001",
+            reserved_micro_usdc: 10000,
+            actual_cost_micro_usdc: 500,
+            refunded_micro_usdc: 9500,
+            available_micro_usdc: 999500,
+            bucket: "prepaid_x402_usdc",
+            caller_tier: "wallet_verified",
+            untrusted_data: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/code/execute")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            value: { ext: true },
+            caller_tier: "wallet_verified",
+            limits: {
+              caller_tier: "wallet_verified",
+              batch_max_calls: 15,
+              batch_per_min: 40,
+              execute_allowed: true,
+              execute_allow_mutations: true,
+              execute_max_tool_calls: 15,
+              execute_per_min: 20,
+              execute_priority_slot: false,
+              max_concurrent_subcalls: 2,
+              max_reputation_rpc_subcalls: 3,
+              max_response_bytes: 65536,
+            },
+            slot_lane: "shared",
+            fuel_consumed: 25000,
+            elapsed_ms: 15,
+            tool_calls_made: 1,
+            tool_trace: [],
+            untrusted_data: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/credits/prepaid/balance")) {
+        return new Response(
+          JSON.stringify({
+            wallet: "SolWallet111111111111111111111111111111111",
+            available_micro_usdc: 1000000,
+            reserved_micro_usdc: 0,
+            total_deposited_micro_usdc: 1000000,
+            total_spent_micro_usdc: 0,
+            bucket: "prepaid_x402_usdc",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/credits/prepaid/deposit")) {
+        return new Response(
+          JSON.stringify({
+            deposit_id: "dep_p4_001",
+            wallet: "SolWallet111111111111111111111111111111111",
+            network: "eip155:8453",
+            tx_hash: "0xdeadbeef",
+            payment_nonce: "nonce-123",
+            amount_micro_usdc: 1000000,
+            idempotent_replay: false,
+            balance: {
+              wallet: "SolWallet111111111111111111111111111111111",
+              available_micro_usdc: 1000000,
+              reserved_micro_usdc: 0,
+              total_deposited_micro_usdc: 1000000,
+              total_spent_micro_usdc: 0,
+              bucket: "prepaid_x402_usdc",
+            },
+            created_at: "2026-12-19T00:00:00Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // 1. CodeModeClient.externalFetch rejects relative paths without leading '/'
+    const cm = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: mockFetch,
+      getToken: () => "jwt-p4",
+    });
+    await expect(
+      cm.externalFetch({ provider_id: "arxiv_api", method: "GET", path: "https://evil.test/" }),
+    ).rejects.toThrow(/starting with '\/'/);
+
+    // 2. Valid CodeModeClient.externalFetch posts canonical payload
+    const extRes = await cm.externalFetch({
+      provider_id: "arxiv_api",
+      method: "get",
+      path: "/api/query",
+      query: { search_query: "all:lean4" },
+      max_cost_micro_usdc: 10000,
+    });
+    expect(extRes.ok).toBe(true);
+    expect(extRes.bucket).toBe("prepaid_x402_usdc");
+    expect(extRes.untrusted_data).toBe(true);
+    expect(calls[0]?.body).toMatchObject({
+      provider_id: "arxiv_api",
+      method: "GET",
+      path: "/api/query",
+      query: { search_query: "all:lean4" },
+      max_cost_micro_usdc: 10000,
+    });
+
+    // 3. CLI: `swarm code exec --allow-external-egress --max-external-cost 25000`
+    const execIo = makeMemoryIo(mockFetch);
+    const execExit = await runSwarmCli(
+      [
+        "code",
+        "exec",
+        "--script",
+        "return await swarm.call('external_fetch', {});",
+        "--allow-external-egress",
+        "--max-external-cost",
+        "25000",
+        "--json",
+      ],
+      execIo.io,
+    );
+    expect(execExit).toBe(0);
+    expect(calls.at(-1)?.body).toMatchObject({
+      allow_external_egress: true,
+      max_external_cost_micro_usdc: 25000,
+    });
+
+    // 4. CLI: `swarm code external-fetch`
+    const extCliIo = makeMemoryIo(mockFetch);
+    const extCliExit = await runSwarmCli(
+      [
+        "code",
+        "external-fetch",
+        "--provider",
+        "arxiv_api",
+        "--path",
+        "/api/query",
+        "--query",
+        '{"search_query":"all:wasm"}',
+        "--max-cost",
+        "5000",
+        "--json",
+      ],
+      extCliIo.io,
+    );
+    expect(extCliExit).toBe(0);
+    expect(JSON.parse(extCliIo.stdout).reservation_id).toBe("res_p4_001");
+
+    // 5. CLI: `swarm credits prepaid-balance` & `swarm credits prepaid-deposit`
+    const balIo = makeMemoryIo(mockFetch);
+    const balExit = await runSwarmCli(["credits", "prepaid-balance", "--json"], balIo.io);
+    expect(balExit).toBe(0);
+    expect(JSON.parse(balIo.stdout).available_micro_usdc).toBe(1000000);
+
+    const depIo = makeMemoryIo(mockFetch);
+    const depExit = await runSwarmCli(
+      [
+        "credits",
+        "prepaid-deposit",
+        "--payment-signature",
+        "base64-x402-sig",
+        "--chain",
+        "eip155:8453",
+        "--amount-micro-usdc",
+        "1000000",
+        "--json",
+      ],
+      depIo.io,
+    );
+    expect(depExit).toBe(0);
+    expect(JSON.parse(depIo.stdout).deposit_id).toBe("dep_p4_001");
+    expect(calls.at(-1)?.paymentSig).toBe("base64-x402-sig");
+    expect(calls.at(-1)?.body).toMatchObject({
+      network: "eip155:8453",
+      amount_micro_usdc: 1000000,
+    });
+  });
 });

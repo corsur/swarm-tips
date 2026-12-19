@@ -16,6 +16,8 @@
 //!   body up to the provider limit (hard ceiling `<= 1 MiB`), re-validating every redirect hop
 //!   and DNS-pinning public IPs via `safe-http-fetch`.
 
+#[cfg(test)]
+mod egress_matrix_tests;
 pub mod registry;
 pub mod router;
 

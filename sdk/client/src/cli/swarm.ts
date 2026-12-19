@@ -83,6 +83,7 @@ const BOOLEAN_FLAGS = new Set([
   "--open-competition",
   "--remote",
   "--allow-mutations",
+  "--allow-external-egress",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -354,8 +355,10 @@ Commands:
   code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--limit N] [--remote]  (offline or server-side BM25 MCP tool search)
   code dts [--surface swarm|shillbot|game|all]                                                  (emit ambient TypeScript Code Mode bindings)
   code batch-read --calls '<json>' | --file <path> | -                                          (server-side batched [READ] tool calls via POST /v1/code/batch-read)
-  code exec --script '<js>' | --file <path> | - [--allow-mutations] [--max-calls N]             (isolated zero-WASI QuickJS execution via POST /v1/code/execute)
+  code exec --script '<js>' | --file <path> | - [--allow-mutations] [--allow-external-egress] [--max-external-cost N] [--max-calls N]
+  code external-fetch --provider <id> --path </...> [--method GET|POST] [--query '<json>'] [--body '<json>'] [--max-cost N]
   code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--limit N]  (zero-RPC trust-ranked opportunity triage)
+  credits balance | prepaid-balance | prepaid-deposit [--payment-signature <sig>] [--chain <caip2>] [--amount-micro-usdc N]
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
   vow-verify <file-or-url> [--rpc <url>]
@@ -381,7 +384,7 @@ Environment Variables:
   SWARM_AUTH_TOKEN           Pre-minted Bearer JWT
 `;
 
-const CODE_HELP_TEXT = `swarm code v${CLIENT_VERSION} — MCP Code Mode discovery, TypeScript bindings, batch reads, sandbox exec & trust triage
+const CODE_HELP_TEXT = `swarm code v${CLIENT_VERSION} — MCP Code Mode discovery, TypeScript bindings, batch reads, sandbox exec, external egress & trust triage
 
 Usage:
   swarm code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--category <cat>] [--limit N] [--remote] [--json]
@@ -393,8 +396,11 @@ Usage:
   swarm code batch-read (--calls '<json>' | --file <path> | -) [--json]
       Execute multiple [READ] tools in one hop via POST /v1/code/batch-read (respecting SenderTier caps, max_concurrent=2, <=3 rep/RPC sub-calls).
 
-  swarm code exec (--script '<js>' | --file <path> | -) [--allow-mutations] [--max-calls N] [--timeout-ms N] [--json]
-      Run an isolated zero-WASI QuickJS script via POST /v1/code/execute (requires session_verified+; allow-mutations requires wallet_verified+).
+  swarm code exec (--script '<js>' | --file <path> | -) [--allow-mutations] [--allow-external-egress] [--max-external-cost <micro_usdc>] [--max-calls N] [--timeout-ms N] [--json]
+      Run an isolated zero-WASI QuickJS script via POST /v1/code/execute (requires session_verified+; allow-mutations/allow-external-egress require wallet_verified+).
+
+  swarm code external-fetch --provider <id> --path </...> [--method GET|POST] [--query '<json>'] [--body '<json>'] [--headers '<json>'] [--max-cost <micro_usdc>] [--bucket <bucket>] [--json]
+      Execute a metered Bucket 2 (prepaid x402 USDC) external provider fetch via POST /v1/code/external-fetch (requires wallet_verified+).
 
   swarm code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--category <cat>] [--chain <c>] [--limit N] [--json]
       Zero-RPC opportunity & task triage joined against the live EigenTrust leaderboard.
@@ -2173,14 +2179,69 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           script = await readStdinText(io);
         } else {
           throw new CliUsageError(
-            "Usage: swarm code exec (--script '<js>' | --file <path> | -) [--allow-mutations] [--max-calls N] [--timeout-ms N] [--json]",
+            "Usage: swarm code exec (--script '<js>' | --file <path> | -) [--allow-mutations] [--allow-external-egress] [--max-external-cost N] [--max-calls N] [--timeout-ms N] [--json]",
           );
         }
         const res = await agent.codemode.execute({
           script,
           allow_mutations: getBooleanFlag(flags, "--allow-mutations") ?? false,
+          allow_external_egress: getBooleanFlag(flags, "--allow-external-egress") ?? false,
+          max_external_cost_micro_usdc: getIntFlag(flags, "--max-external-cost"),
           max_tool_calls: getIntFlag(flags, "--max-calls"),
           timeout_ms: getIntFlag(flags, "--timeout-ms"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return res.ok ? 0 : 1;
+      }
+      if (sub === "external-fetch") {
+        const providerId = getStringFlag(flags, "--provider")?.trim();
+        const reqPath = getStringFlag(flags, "--path");
+        if (!providerId || !reqPath) {
+          throw new CliUsageError(
+            "Usage: swarm code external-fetch --provider <id> --path </...> [--method GET|POST] [--query '<json>'] [--body '<json>'] [--headers '<json>'] [--max-cost N] [--bucket <bucket>] [--json]",
+          );
+        }
+        const method = (getStringFlag(flags, "--method")?.trim() || "GET").toUpperCase();
+        const parseJsonObjectFlag = (flagName: string): Record<string, string> | undefined => {
+          const raw = getStringFlag(flags, flagName);
+          if (raw === undefined) return undefined;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch (err) {
+            throw new CliUsageError(
+              `Invalid JSON for ${flagName}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new CliUsageError(`${flagName} must be a JSON object of string key/value pairs.`);
+          }
+          const out: Record<string, string> = {};
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            out[k] = typeof v === "string" ? v : String(v);
+          }
+          return out;
+        };
+        const rawBody = getStringFlag(flags, "--body");
+        let body: unknown = undefined;
+        if (rawBody !== undefined) {
+          try {
+            body = JSON.parse(rawBody);
+          } catch (err) {
+            throw new CliUsageError(
+              `Invalid JSON for --body: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        const res = await agent.codemode.externalFetch({
+          provider_id: providerId,
+          method,
+          path: reqPath,
+          query: parseJsonObjectFlag("--query"),
+          body,
+          headers: parseJsonObjectFlag("--headers"),
+          max_cost_micro_usdc: getIntFlag(flags, "--max-cost"),
+          bucket: getStringFlag(flags, "--bucket")?.trim(),
         });
         writeOutput(stdout, jsonMode, res);
         return res.ok ? 0 : 1;
@@ -2209,7 +2270,46 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm code <search|dts|batch-read|exec|triage> ...");
+      throw new CliUsageError(
+        "Usage: swarm code <search|dts|batch-read|exec|external-fetch|triage> ...",
+      );
+    }
+
+    if (cmd === "credits") {
+      if (sub === "balance") {
+        const res = await agent.credits.get();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "prepaid-balance") {
+        const res = await agent.credits.prepaidBalance();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "prepaid-deposit") {
+        const paymentSignature = getStringFlag(flags, "--payment-signature")?.trim();
+        const usdcChain = getStringFlag(flags, "--chain")?.trim();
+        const res = await agent.credits.prepaidDeposit(
+          {
+            ...(usdcChain ? { network: usdcChain } : {}),
+            ...(getIntFlag(flags, "--amount-micro-usdc") !== undefined
+              ? { amount_micro_usdc: getIntFlag(flags, "--amount-micro-usdc") }
+              : {}),
+            ...(getStringFlag(flags, "--payment-nonce")?.trim()
+              ? { payment_nonce: getStringFlag(flags, "--payment-nonce")?.trim() }
+              : {}),
+            ...(getStringFlag(flags, "--bucket")?.trim()
+              ? { bucket: getStringFlag(flags, "--bucket")?.trim() }
+              : {}),
+          },
+          paymentSignature,
+        );
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError(
+        "Usage: swarm credits <balance|prepaid-balance|prepaid-deposit> [--payment-signature <sig>] [--chain <caip2>] [--amount-micro-usdc N] [--json]",
+      );
     }
 
     if (cmd === "vow-verify") {

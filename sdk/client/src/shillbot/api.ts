@@ -947,6 +947,43 @@ function decodeJwtWallet(token: string | null | undefined): string | undefined {
 
 export const DEFAULT_SHILLBOT_BASE_URL = PLATFORM_CONSTANTS.hosts.shillbot_api;
 
+/** Bucket 2 cash-backed prepaid x402 USDC tool credit balance (`GET /v1/credits/prepaid/balance`). */
+export interface PrepaidBalance {
+  readonly wallet: string;
+  readonly available_micro_usdc: number;
+  readonly reserved_micro_usdc: number;
+  readonly total_deposited_micro_usdc: number;
+  readonly total_spent_micro_usdc: number;
+  readonly bucket: "prepaid_x402_usdc" | string;
+}
+
+/** Optional JSON request body for `POST /v1/credits/prepaid/deposit`. */
+export interface PrepaidDepositRequest {
+  /** Base64 or raw JSON x402 payment payload if not passed via `PAYMENT-SIGNATURE` header. */
+  payment_signature?: string;
+  /** Optional CAIP-2 or shorthand USDC network (`eip155:8453`, `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`). */
+  network?: string;
+  /** Optional expected deposit amount in micro-USDC (6 decimals: `1_000_000 == $1.00 USDC`). */
+  amount_micro_usdc?: number;
+  /** Optional explicit payment nonce for idempotency. */
+  payment_nonce?: string;
+  /** Optional bucket guard (must be omitted or `"prepaid_x402_usdc"`; Bucket 1 returns `403 bucket_mismatch`). */
+  bucket?: string;
+}
+
+/** Settled x402 deposit receipt returned by `POST /v1/credits/prepaid/deposit`. */
+export interface DepositReceipt {
+  readonly deposit_id: string;
+  readonly wallet: string;
+  readonly network: string;
+  readonly tx_hash: string;
+  readonly payment_nonce: string;
+  readonly amount_micro_usdc: number;
+  readonly idempotent_replay: boolean;
+  readonly balance: PrepaidBalance;
+  readonly created_at: string;
+}
+
 export class ShillbotApiClient {
   readonly http: HttpClient;
 
@@ -1027,6 +1064,34 @@ export class ShillbotApiClient {
   }
   delegateCredits<T = unknown>(body: Record<string, unknown>) {
     return this.post<T>("/credits/delegate", body);
+  }
+  /**
+   * Inspect the authenticated wallet's Bucket 2 cash-backed prepaid x402 USDC tool credit
+   * balance (`GET /v1/credits/prepaid/balance`, strictly isolated from Bucket 1 compute credits).
+   */
+  prepaidBalance(): Promise<PrepaidBalance> {
+    return this.get<PrepaidBalance>("/v1/credits/prepaid/balance");
+  }
+  /**
+   * Verify and settle an x402 Base/Solana USDC deposit to finality and credit Bucket 2
+   * (`POST /v1/credits/prepaid/deposit`). Passes `paymentSignature` via the `PAYMENT-SIGNATURE`
+   * header when provided; calling without payment proof returns HTTP 402 with a `PAYMENT-REQUIRED`
+   * x402 challenge header.
+   */
+  prepaidDeposit(
+    request: PrepaidDepositRequest = {},
+    paymentSignature?: string,
+  ): Promise<DepositReceipt> {
+    const headers: Record<string, string> = {};
+    const trimmedSig = paymentSignature?.trim();
+    if (trimmedSig) {
+      headers["PAYMENT-SIGNATURE"] = trimmedSig;
+    }
+    return this.http.request<DepositReceipt>("/v1/credits/prepaid/deposit", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(request),
+    });
   }
   listAgentTasks<TTask = unknown>() {
     return this.get<TaskListResponse<TTask> | TTask[]>("/agent/tasks");
