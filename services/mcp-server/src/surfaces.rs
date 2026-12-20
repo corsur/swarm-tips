@@ -80,9 +80,9 @@ impl Surface {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Swarm => "Primary endpoint for free discovery, earning, identity, and messaging.",
-            Self::Shillbot => "Focused Shillbot earning, client, and paid-video catalog; every capability is also callable by exact name on mcp.swarm.tips.",
-            Self::Game => "Focused Coordination Game catalog; every capability is also callable by exact name on mcp.swarm.tips.",
+            Self::Swarm => "Primary endpoint for free discovery, earning, identity, selective inbox, topic boards, and Swarm Comms.",
+            Self::Shillbot => "Focused Shillbot earning, campaign-owner, and paid x402 Video Studio catalog (connect to mcp.shillbot.org for generate_video, check_video_status, and Shillbot tools).",
+            Self::Game => "Focused Coordination Game & free Dilemma Table catalog (connect to mcp.coordination.game for mp_*, game_*, and xchain_* tools).",
         }
     }
 
@@ -107,7 +107,7 @@ pub fn related_directory(surface: Surface) -> serde_json::Value {
     serde_json::json!({"server":surface.registry_name(), "current_endpoint":surface.mcp_url(),
         "code_mode_endpoint":surface.code_mode_url(),
         "related_servers":related, "directory_kind":"first_party",
-        "guidance":"Use a focused endpoint to obtain its tool catalog if the current client cannot call unlisted tools, or connect to /mcp/code for compact Code Mode. Connections are not automatic."})
+        "guidance":"Connect directly to the host that owns the catalog you need (`mcp.swarm.tips` for Discovery/Inbox/Comms/Shillbot earn, `mcp.shillbot.org` for Shillbot & Video Studio, `mcp.coordination.game` for Dilemma Table & Coordination Game), or connect to `/mcp/code` on that host for compact Code Mode. Sessions are host-local and connections are not automatic."})
 }
 
 #[cfg(test)]
@@ -136,12 +136,24 @@ mod tests {
     }
 
     #[test]
-    fn every_surface_points_to_swarm_as_the_unified_exact_name_endpoint() {
+    fn surface_descriptions_accurately_name_host_catalogs() {
         assert!(Surface::Swarm.description().contains("Primary endpoint"));
-        for surface in [Surface::Shillbot, Surface::Game] {
-            assert!(surface.description().contains("mcp.swarm.tips"));
-            assert!(surface.description().contains("exact name"));
+        assert!(Surface::Shillbot.description().contains("mcp.shillbot.org"));
+        assert!(Surface::Game
+            .description()
+            .contains("mcp.coordination.game"));
+        for surface in Surface::ALL {
+            assert!(
+                !surface
+                    .description()
+                    .contains("every capability is also callable"),
+                "{surface:?} must not falsely claim cross-host exact-name callability"
+            );
         }
+        let dir = related_directory(Surface::Swarm);
+        let guidance = dir["guidance"].as_str().unwrap();
+        assert!(guidance.contains("mcp.shillbot.org"));
+        assert!(guidance.contains("mcp.coordination.game"));
     }
 
     #[test]

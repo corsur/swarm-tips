@@ -1,7 +1,10 @@
-import { Connection, PublicKey } from "@solana/web3.js";
 import { SwarmClientError } from "../errors.js";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import type { FetchLike } from "../http.js";
+import {
+  asSolanaPublicKey,
+  createSolanaJsonRpcClient,
+} from "../solana/primitives.js";
 import { shillbotProtocol } from "./decoders/shillbot.js";
 import { anchorDiscriminator, bytesEqual } from "./discriminator.js";
 import { asV1, checkSchema } from "./schema.js";
@@ -11,6 +14,18 @@ import type {
   ProtocolHandler,
   Verdict,
 } from "./types.js";
+
+/**
+ * Minimal RPC connection interface accepted by VOW verifiers.
+ * Satisfied both by `@solana/web3.js` `Connection` and the built-in zero-Web3 JSON-RPC client.
+ */
+export interface VowRpcConnection {
+  rpcEndpoint: string;
+  getAccountInfo(
+    publicKey: { toBase58(): string },
+  ): Promise<{ data: Uint8Array; owner: { toBase58(): string } | string } | null>;
+  getGenesisHash?: () => Promise<string>;
+}
 
 export const DEFAULT_SCORE_MAX = BigInt(PLATFORM_CONSTANTS.protocol.max_score);
 
@@ -50,7 +65,7 @@ export interface FetchVowOptions {
 
 export interface VerifyVowOptions extends FetchVowOptions {
   rpcUrl?: string;
-  connection?: Connection;
+  connection?: VowRpcConnection;
   network?: "mainnet" | "devnet";
   protocol?: ProtocolHandler;
   expectedScoreMax?: bigint | number | string;
@@ -480,9 +495,12 @@ export async function verifyVow(
   }
 
   const expectedNetwork: "mainnet" | "devnet" = opts?.network ?? "mainnet";
-  const conn =
+  const conn: VowRpcConnection =
     opts?.connection ??
-    new Connection(opts?.rpcUrl ?? DEFAULT_VOW_SOLANA_RPC[expectedNetwork], "confirmed");
+    createSolanaJsonRpcClient(
+      opts?.rpcUrl ?? DEFAULT_VOW_SOLANA_RPC[expectedNetwork],
+      { fetch: opts?.fetch },
+    );
   return verifyV1(
     attestation,
     opts?.protocol ?? shillbotProtocol,
@@ -519,7 +537,7 @@ export const SOLANA_GENESIS_HASHES: Readonly<
 export async function verifyV1(
   attestation: unknown,
   protocol: ProtocolHandler,
-  rpc: Connection,
+  rpc: VowRpcConnection,
   expectedScoreMax?: bigint | number | string,
   expectedNetwork: "mainnet" | "devnet" = "mainnet"
 ): Promise<Verdict> {
@@ -586,7 +604,7 @@ export function verifyV1Schema(attestation: unknown): FailureReason | null {
 export async function verifyV1OnChain(
   a: AasV1Attestation,
   protocol: ProtocolHandler,
-  rpc: Connection,
+  rpc: VowRpcConnection,
   expectedScoreMax?: bigint | number | string,
   expectedNetwork: "mainnet" | "devnet" = "mainnet"
 ): Promise<FailureReason | null> {
@@ -619,17 +637,21 @@ export async function verifyV1OnChain(
   }
 
   // Step 2 — fetch the on-chain account.
-  const accountInfo = await rpc.getAccountInfo(new PublicKey(a.account));
+  const accountInfo = await rpc.getAccountInfo(asSolanaPublicKey(a.account));
   if (accountInfo === null) {
     return "account_closed";
   }
   const data = new Uint8Array(accountInfo.data);
 
   // Step 3 — owner check.
-  if (accountInfo.owner.toBase58() !== a.program_id) {
+  const ownerB58 =
+    typeof accountInfo.owner === "string"
+      ? accountInfo.owner
+      : accountInfo.owner.toBase58();
+  if (ownerB58 !== a.program_id) {
     return "owner_mismatch";
   }
-  if (protocol.programId !== undefined && accountInfo.owner.toBase58() !== protocol.programId) {
+  if (protocol.programId !== undefined && ownerB58 !== protocol.programId) {
     return "owner_mismatch";
   }
 

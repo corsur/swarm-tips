@@ -63,6 +63,8 @@ describe("Zero-Web3 pure-HTTP subpath boundary guard", () => {
     "codemode/index.ts",
     "shillbot/api.ts",
     "coordination-game/api.ts",
+    "vow/index.ts",
+    "x402/parse.ts",
     "generated/codemode-dts.ts",
     "generated/platform-constants.ts",
     "generated/swarm-comms-contract.ts",

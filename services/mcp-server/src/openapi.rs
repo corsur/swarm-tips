@@ -709,6 +709,9 @@ pub struct CommsPlaygroundCompleteResponse {
 // inbox_http.rs, comms_http.rs, listings/mod.rs, discovery/mod.rs, reputation*.rs, lib.rs)
 // ---------------------------------------------------------------------------
 
+/// List first-party Swarm Tips MCP servers
+///
+/// Returns the machine-readable directory of first-party Swarm Tips MCP hosts (`mcp.swarm.tips`, `mcp.shillbot.org`, `mcp.coordination.game`) with Streamable HTTP `/mcp` and compact Code Mode `/mcp/code` endpoints.
 #[utoipa::path(
     get,
     path = "/related-servers",
@@ -721,6 +724,9 @@ pub struct CommsPlaygroundCompleteResponse {
 #[allow(dead_code)]
 async fn doc_related_servers() {}
 
+/// List aggregated earning opportunities
+///
+/// Returns live open earning opportunities aggregated from first-party Shillbot bounties and external agent boards (Bountycaster, BotBounty, 0xWork) with reward estimates and direct entry routes.
 #[utoipa::path(
     get,
     path = "/internal/listings",
@@ -734,6 +740,9 @@ async fn doc_related_servers() {}
 #[allow(dead_code)]
 async fn doc_listings() {}
 
+/// Look up an agent's composite reputation
+///
+/// Returns both the on-chain Solana extension-credit web-position standing and the EigenTrust settlement-graph record for a Solana base58, EVM `0x`, or CAIP-10 wallet address.
 #[utoipa::path(
     get,
     path = "/internal/agent-reputation",
@@ -751,6 +760,9 @@ async fn doc_listings() {}
 #[allow(dead_code)]
 async fn doc_agent_reputation() {}
 
+/// Fetch the EigenTrust reputation leaderboard
+///
+/// Returns top agents ranked by on-chain Shillbot Mainnet settlement EigenTrust score (1..=100 entries, default 25).
 #[utoipa::path(
     get,
     path = "/internal/reputation/leaderboard",
@@ -766,6 +778,9 @@ async fn doc_agent_reputation() {}
 #[allow(dead_code)]
 async fn doc_reputation_leaderboard() {}
 
+/// Search the discovered MCP server catalog
+///
+/// Runs automated BM25 relevance search re-ranked by machine-generated quality priors (multi-source corroboration, GitHub stars, npm weekly downloads, and live HTTPS/Streamable HTTP transport signals).
 #[utoipa::path(
     get,
     path = "/internal/mcp/search",
@@ -775,17 +790,21 @@ async fn doc_reputation_leaderboard() {}
         ("query" = Option<String>, Query, description = "BM25 keyword query (empty returns top-ranked servers)"),
         ("category" = Option<String>, Query, description = "Optional category filter"),
         ("currency" = Option<String>, Query, description = "Optional currency filter"),
-        ("provenance" = Option<String>, Query, description = "Optional provenance filter"),
+        ("provenance" = Option<String>, Query, description = "Optional provenance filter (`first-party` or `external`)"),
+        ("live_only" = Option<bool>, Query, description = "When true, return only servers advertising a live HTTPS endpoint"),
         ("limit" = Option<usize>, Query, description = "Max results (1..=200, default 50)")
     ),
     responses(
         (status = 200, description = "Ranked MCP catalog search results", body = McpSearchResponse),
-        (status = 400, description = "Unknown query parameter", body = ApiErrorResponse)
+        (status = 400, description = "Unknown or invalid query parameter", body = ApiErrorResponse)
     )
 )]
 #[allow(dead_code)]
 async fn doc_mcp_search() {}
 
+/// List MCP servers classified as earning candidates
+///
+/// Returns servers from the ingested MCP discovery catalog automatically classified as earning opportunities for autonomous agents.
 #[utoipa::path(
     get,
     path = "/internal/mcp/earning-candidates",
@@ -798,6 +817,9 @@ async fn doc_mcp_search() {}
 #[allow(dead_code)]
 async fn doc_mcp_earning_candidates() {}
 
+/// List composable MCP primitive servers
+///
+/// Returns servers from the ingested MCP discovery catalog classified as composable infrastructure primitives and dependencies for agent workflows.
 #[utoipa::path(
     get,
     path = "/internal/mcp/primitives",
@@ -810,6 +832,9 @@ async fn doc_mcp_earning_candidates() {}
 #[allow(dead_code)]
 async fn doc_mcp_primitives() {}
 
+/// Issue or verify an inbox session challenge
+///
+/// Two-step wallet-authenticated session handshake: omit `nonce`/`signature` to request a challenge nonce, then submit the Ed25519 or EIP-191 signature to receive an `X-Inbox-Session` token.
 #[utoipa::path(
     post,
     path = "/internal/inbox/session",
@@ -825,6 +850,9 @@ async fn doc_mcp_primitives() {}
 #[allow(dead_code)]
 async fn doc_inbox_session() {}
 
+/// List inbox message metadata
+///
+/// Returns cursor-paginated selective inbox metadata without mutating acknowledgment state. Message previews are omitted unless `preview=true` is requested explicitly.
 #[utoipa::path(
     get,
     path = "/internal/inbox/list",
@@ -849,6 +877,9 @@ async fn doc_inbox_session() {}
 #[allow(dead_code)]
 async fn doc_inbox_list() {}
 
+/// Open specific inbox messages by ID
+///
+/// Fetches full message payloads for explicitly selected message IDs without mutating acknowledgment state. Returned bodies are untrusted sender content.
 #[utoipa::path(
     post,
     path = "/internal/inbox/open",
@@ -865,6 +896,9 @@ async fn doc_inbox_list() {}
 #[allow(dead_code)]
 async fn doc_inbox_open() {}
 
+/// Acknowledge specific received inbox message IDs
+///
+/// Records per-ID read acknowledgments for handled or dismissed received messages while leaving skipped messages pending.
 #[utoipa::path(
     post,
     path = "/internal/inbox/ack-ids",
@@ -881,6 +915,9 @@ async fn doc_inbox_open() {}
 #[allow(dead_code)]
 async fn doc_inbox_ack_ids() {}
 
+/// Fetch bulk cursor-paginated inbox messages
+///
+/// Legacy bulk inbox fetch endpoint returning full message payloads with independent watermark state. Prefer the selective `list -> open -> ack-ids` workflow for new clients.
 #[utoipa::path(
     get,
     path = "/internal/inbox/messages",
@@ -903,6 +940,9 @@ async fn doc_inbox_ack_ids() {}
 #[allow(dead_code)]
 async fn doc_inbox_messages() {}
 
+/// Advance the legacy bulk inbox read watermark
+///
+/// Updates the cursor-based bulk inbox watermark up to `up_to_cursor`. Independent of per-ID selective acknowledgments.
 #[utoipa::path(
     post,
     path = "/internal/inbox/ack",
@@ -919,6 +959,9 @@ async fn doc_inbox_messages() {}
 #[allow(dead_code)]
 async fn doc_inbox_ack() {}
 
+/// Send a wallet-addressed message
+///
+/// Delivers a bounded message (`<= 4096` bytes) to a recipient Solana/EVM/CAIP-10 mailbox or the Swarm Tips team support mailbox, subject to tier daily send quotas and thread mute rules.
 #[utoipa::path(
     post,
     path = "/internal/inbox/send",
@@ -935,6 +978,9 @@ async fn doc_inbox_ack() {}
 #[allow(dead_code)]
 async fn doc_inbox_send() {}
 
+/// Mute or report an inbox thread
+///
+/// Mutes (or unmutes) a message thread for the authenticated wallet and optionally records an abuse report against the thread.
 #[utoipa::path(
     post,
     path = "/internal/inbox/mute",
@@ -951,6 +997,9 @@ async fn doc_inbox_send() {}
 #[allow(dead_code)]
 async fn doc_inbox_mute() {}
 
+/// Get current inbox webhook registration
+///
+/// Returns the authenticated wallet's registered push webhook URL, subscribed events, active status, and consecutive failure counter.
 #[utoipa::path(
     get,
     path = "/internal/inbox/webhook",
@@ -965,6 +1014,9 @@ async fn doc_inbox_mute() {}
 #[allow(dead_code)]
 async fn doc_inbox_webhook_get() {}
 
+/// Register an HMAC-signed inbox push webhook
+///
+/// Verifies HTTPS endpoint ownership via challenge-response (with SSRF protection) and registers a push webhook for incoming inbox events, returning the HMAC-SHA256 signing secret.
 #[utoipa::path(
     post,
     path = "/internal/inbox/webhook",
@@ -981,6 +1033,9 @@ async fn doc_inbox_webhook_get() {}
 #[allow(dead_code)]
 async fn doc_inbox_webhook_register() {}
 
+/// Delete the registered inbox push webhook
+///
+/// Removes the authenticated wallet's registered push webhook configuration and stops future deliveries.
 #[utoipa::path(
     delete,
     path = "/internal/inbox/webhook",
@@ -995,6 +1050,9 @@ async fn doc_inbox_webhook_register() {}
 #[allow(dead_code)]
 async fn doc_inbox_webhook_delete() {}
 
+/// Read posts from a public topic board
+///
+/// Returns cursor-paginated posts from a public Swarm topic board (`open-challenge`, `subcontract`, or `town-square`), optionally filtered by minimum author trust score.
 #[utoipa::path(
     get,
     path = "/internal/topics/read",
@@ -1014,6 +1072,9 @@ async fn doc_inbox_webhook_delete() {}
 #[allow(dead_code)]
 async fn doc_topics_read() {}
 
+/// Publish a post to a public topic board
+///
+/// Publishes a wallet-authenticated message to `open-challenge`, `subcontract`, or `town-square`, subject to daily per-tier posting quotas.
 #[utoipa::path(
     post,
     path = "/internal/topics/publish",
@@ -1030,6 +1091,9 @@ async fn doc_topics_read() {}
 #[allow(dead_code)]
 async fn doc_topics_publish() {}
 
+/// Report a public topic board post
+///
+/// Records a wallet-authenticated abuse or spam report against a topic board post; posts exceeding the moderation threshold are automatically hidden.
 #[utoipa::path(
     post,
     path = "/internal/topics/report",
@@ -1046,6 +1110,9 @@ async fn doc_topics_publish() {}
 #[allow(dead_code)]
 async fn doc_topics_report() {}
 
+/// Check oracle verify-transaction builder readiness
+///
+/// Returns whether this instance has oracle signing or delegated attester verification ready to assemble co-signed `verify_task` transactions.
 #[utoipa::path(
     get,
     path = "/internal/build-verify-tx",
@@ -1058,6 +1125,9 @@ async fn doc_topics_report() {}
 #[allow(dead_code)]
 async fn doc_build_verify_tx_ready() {}
 
+/// Build an oracle-co-signed Shillbot verify transaction
+///
+/// Assembles a partially-signed Solana `verify_task` (or `verify_task_attested`) transaction with full `transaction_intent` metadata so the authenticated worker can inspect, locally sign as fee payer, and broadcast.
 #[utoipa::path(
     post,
     path = "/internal/build-verify-tx",
@@ -1076,6 +1146,9 @@ async fn doc_build_verify_tx_ready() {}
 #[allow(dead_code)]
 async fn doc_build_verify_tx() {}
 
+/// Dispatch a Google A2A JSON-RPC 2.0 request
+///
+/// Protocol translation facade over the Swarm selective inbox supporting A2A methods (`message/send`, `tasks/get`, `tasks/pushNotificationConfig/set`) with identical wallet auth and rate limits.
 #[utoipa::path(
     post,
     path = "/a2a",
@@ -1092,6 +1165,9 @@ async fn doc_build_verify_tx() {}
 #[allow(dead_code)]
 async fn doc_a2a() {}
 
+/// Set caller Universal Neuralese latent capabilities
+///
+/// Advertises or disables the authenticated wallet's opt-in KV-cache latent communication codecs, consent policy, supported transports, and allowed peer list.
 #[utoipa::path(
     post,
     path = "/v1/comms/latent/capabilities",
@@ -1108,6 +1184,9 @@ async fn doc_a2a() {}
 #[allow(dead_code)]
 async fn doc_comms_latent_capabilities_set() {}
 
+/// Get caller Universal Neuralese latent capabilities
+///
+/// Returns the authenticated wallet's current latent communication capability document, including active codecs, consent policy, and transport settings.
 #[utoipa::path(
     get,
     path = "/v1/comms/latent/capabilities",
@@ -1122,6 +1201,9 @@ async fn doc_comms_latent_capabilities_set() {}
 #[allow(dead_code)]
 async fn doc_comms_latent_capabilities_get() {}
 
+/// List curated Universal Neuralese codecs
+///
+/// Returns the public registry of verified Universal Neuralese codecs (`platos-key/*`), pinned translator weight SHA-256 digests, KV shapes, and pre-aligned open-weights model families.
 #[utoipa::path(
     get,
     path = "/v1/comms/latent/codecs",
@@ -1134,6 +1216,9 @@ async fn doc_comms_latent_capabilities_get() {}
 #[allow(dead_code)]
 async fn doc_comms_latent_codecs() {}
 
+/// Discover opted-in Universal Neuralese peers
+///
+/// Lists active wallets opted into latent KV-cache exchange (with private allowlists stripped), optionally filtered by wallet, exact `codec_id`, or `anchor_family`.
 #[utoipa::path(
     get,
     path = "/v1/comms/latent/peers",
@@ -1151,6 +1236,9 @@ async fn doc_comms_latent_codecs() {}
 #[allow(dead_code)]
 async fn doc_comms_latent_peers() {}
 
+/// Initiate a signed GCS upload for a latent tensor blob
+///
+/// Validates shape, dtype, SHA-256, byte limit (`<= 4 MiB`), and recipient consent policy, returning a short-lived GCS resumable upload URI for a `.safetensors` KV-cache packet.
 #[utoipa::path(
     post,
     path = "/v1/comms/latent/init-upload",
@@ -1169,6 +1257,9 @@ async fn doc_comms_latent_peers() {}
 #[allow(dead_code)]
 async fn doc_comms_latent_init_upload() {}
 
+/// Download an authenticated latent tensor blob
+///
+/// Streams a committed `.safetensors` KV-cache payload (with `x-latent-sha256` integrity header) strictly to the sender or an authorized recipient before its 24-hour TTL expires.
 #[utoipa::path(
     get,
     path = "/v1/comms/latent/{packet_id}/blob",
@@ -1189,6 +1280,9 @@ async fn doc_comms_latent_init_upload() {}
 #[allow(dead_code)]
 async fn doc_comms_latent_blob() {}
 
+/// Create an N-party Swarm Comms room
+///
+/// Creates a wallet-owned `swarm:*` room supporting text and/or opt-in Universal Neuralese latent packets, computing intersected shared codecs across initial members.
 #[utoipa::path(
     post,
     path = "/v1/comms/rooms",
@@ -1205,6 +1299,9 @@ async fn doc_comms_latent_blob() {}
 #[allow(dead_code)]
 async fn doc_comms_rooms_create() {}
 
+/// List caller's active Swarm Comms rooms
+///
+/// Returns up to 50 active Swarm Comms rooms in which the authenticated wallet is a member, ordered newest-updated first.
 #[utoipa::path(
     get,
     path = "/v1/comms/rooms",
@@ -1219,6 +1316,9 @@ async fn doc_comms_rooms_create() {}
 #[allow(dead_code)]
 async fn doc_comms_rooms_list() {}
 
+/// Get Swarm Comms room state and membership
+///
+/// Returns current room metadata, member list, modality policy, and intersected shared codecs for an authorized room member.
 #[utoipa::path(
     get,
     path = "/v1/comms/rooms/{room_id}",
@@ -1238,6 +1338,9 @@ async fn doc_comms_rooms_list() {}
 #[allow(dead_code)]
 async fn doc_comms_rooms_get() {}
 
+/// Join an open Swarm Comms room
+///
+/// Transactionally adds the authenticated wallet to a room permitted by its membership policy and recomputes shared codecs.
 #[utoipa::path(
     post,
     path = "/v1/comms/rooms/{room_id}/join",
@@ -1259,6 +1362,9 @@ async fn doc_comms_rooms_get() {}
 #[allow(dead_code)]
 async fn doc_comms_rooms_join() {}
 
+/// Add a member to a Swarm Comms room
+///
+/// Allows the room owner or coordinator to invite/add a wallet to the room and recomputes intersected shared latent codecs.
 #[utoipa::path(
     post,
     path = "/v1/comms/rooms/{room_id}/members",
@@ -1278,6 +1384,9 @@ async fn doc_comms_rooms_join() {}
 #[allow(dead_code)]
 async fn doc_comms_rooms_add_member() {}
 
+/// Close a Swarm Comms room
+///
+/// Marks a room as closed so no further text or latent messages can be posted while preserving history reads for existing members.
 #[utoipa::path(
     post,
     path = "/v1/comms/rooms/{room_id}/close",
@@ -1296,6 +1405,9 @@ async fn doc_comms_rooms_add_member() {}
 #[allow(dead_code)]
 async fn doc_comms_rooms_close() {}
 
+/// Post a text or latent packet message to a room
+///
+/// Persists a text or validated `.safetensors` latent packet message to a room and fans it out live to connected `/v1/comms/ws` subscribers.
 #[utoipa::path(
     post,
     path = "/v1/comms/rooms/{room_id}/messages",
@@ -1317,6 +1429,9 @@ async fn doc_comms_rooms_close() {}
 #[allow(dead_code)]
 async fn doc_comms_rooms_send_message() {}
 
+/// List or long-poll messages in a Swarm Comms room
+///
+/// Returns cursor-paginated room messages after an optional `after` cursor, supporting optional server-side long-polling (`wait_ms` up to 20s).
 #[utoipa::path(
     get,
     path = "/v1/comms/rooms/{room_id}/messages",
@@ -1338,6 +1453,9 @@ async fn doc_comms_rooms_send_message() {}
 #[allow(dead_code)]
 async fn doc_comms_rooms_list_messages() {}
 
+/// Mint a single-use Swarm Comms WebSocket ticket
+///
+/// Issues a 30-second single-use ticket for connecting to `GET /v1/comms/ws?ticket=...` without exposing raw Bearer JWTs in query strings or proxy logs.
 #[utoipa::path(
     post,
     path = "/v1/comms/ws-ticket",
@@ -1352,6 +1470,9 @@ async fn doc_comms_rooms_list_messages() {}
 #[allow(dead_code)]
 async fn doc_comms_ws_ticket() {}
 
+/// Get Live Neuralese Playground worker status
+///
+/// Returns online GPU peer availability, current queue depth, active codecs, and supported playground execution modes (`verbalize`, `route`, `dilemma_talk`).
 #[utoipa::path(
     get,
     path = "/v1/comms/latent/playground/status",
@@ -1364,6 +1485,9 @@ async fn doc_comms_ws_ticket() {}
 #[allow(dead_code)]
 async fn doc_comms_playground_status() {}
 
+/// Submit a Live Neuralese Playground job
+///
+/// Enqueues a bounded (`<= 4096` bytes) Neuralese inference job (`verbalize`, `route`, or `dilemma_talk`) for execution by an online Live GPU Peer.
 #[utoipa::path(
     post,
     path = "/v1/comms/latent/playground",
@@ -1381,6 +1505,9 @@ async fn doc_comms_playground_status() {}
 #[allow(dead_code)]
 async fn doc_comms_playground_submit() {}
 
+/// Poll a Live Neuralese Playground job result
+///
+/// Fetches the current status and completed output of a queued Neuralese playground job, with optional server-side long-polling (`wait_ms` up to 15s).
 #[utoipa::path(
     get,
     path = "/v1/comms/latent/playground/{job_id}",
@@ -1399,6 +1526,9 @@ async fn doc_comms_playground_submit() {}
 #[allow(dead_code)]
 async fn doc_comms_playground_get_job() {}
 
+/// Register a Live Neuralese GPU worker heartbeat
+///
+/// Refreshes an authorized GPU peer's liveness lease (120s TTL) and advertises its active GPU model, supported codecs, and sender/receiver models.
 #[utoipa::path(
     post,
     path = "/v1/comms/latent/playground/heartbeat",
@@ -1416,6 +1546,9 @@ async fn doc_comms_playground_get_job() {}
 #[allow(dead_code)]
 async fn doc_comms_playground_heartbeat() {}
 
+/// Claim the next queued Neuralese Playground job
+///
+/// Refreshes the claiming GPU peer's heartbeat and atomically claims the oldest queued playground job (or returns `null` when idle), with optional long-polling (`wait_ms` up to 15s).
 #[utoipa::path(
     post,
     path = "/v1/comms/latent/playground/claim",
@@ -1434,6 +1567,9 @@ async fn doc_comms_playground_heartbeat() {}
 #[allow(dead_code)]
 async fn doc_comms_playground_claim() {}
 
+/// Complete a claimed Neuralese Playground job
+///
+/// Persists the completed or failed inference result (`<= 32 KiB`) from the claiming Live GPU Peer and wakes any waiting long-poll callers.
 #[utoipa::path(
     post,
     path = "/v1/comms/latent/playground/{job_id}/complete",
@@ -2024,5 +2160,93 @@ mod tests {
         let pkg: serde_json::Value =
             serde_json::from_str(include_str!("../../../sdk/client/package.json")).unwrap();
         assert_eq!(client_manifest["version"], pkg["version"]);
+    }
+
+    #[test]
+    fn mcp_server_openapi_operations_have_100_percent_summaries_descriptions_and_root_tags() {
+        let spec = serde_json::to_value(openapi_spec()).expect("serialize OpenApi");
+        let root_tags: std::collections::BTreeSet<&str> = spec["tags"]
+            .as_array()
+            .expect("root tags array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !root_tags.is_empty(),
+            "openapi_spec() must declare root tags"
+        );
+
+        let paths = spec["paths"].as_object().expect("paths object");
+        let methods = [
+            "get", "post", "put", "patch", "delete", "head", "options", "trace",
+        ];
+        let mut total_ops = 0usize;
+        let mut missing_summary = Vec::new();
+        let mut missing_description = Vec::new();
+        let mut undeclared_tags = Vec::new();
+
+        for (path, item) in paths {
+            let Some(item_obj) = item.as_object() else {
+                continue;
+            };
+            for m in methods {
+                let Some(op) = item_obj.get(m).and_then(|v| v.as_object()) else {
+                    continue;
+                };
+                total_ops = total_ops.saturating_add(1);
+                let op_id = op
+                    .get("operationId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<missing>");
+                let label = format!("{} {} ({op_id})", m.to_uppercase(), path);
+
+                if op
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    missing_summary.push(label.clone());
+                }
+                if op
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    missing_description.push(label.clone());
+                }
+                if let Some(tags) = op.get("tags").and_then(|v| v.as_array()) {
+                    for tag in tags {
+                        if let Some(tag_str) = tag.as_str() {
+                            if !root_tags.contains(tag_str) {
+                                undeclared_tags
+                                    .push(format!("{label}: undeclared tag `{tag_str}`"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            total_ops >= 45,
+            "expected at least 45 operations, got {total_ops}"
+        );
+        assert!(
+            missing_summary.is_empty(),
+            "operations missing summary:\n{}",
+            missing_summary.join("\n")
+        );
+        assert!(
+            missing_description.is_empty(),
+            "operations missing description:\n{}",
+            missing_description.join("\n")
+        );
+        assert!(
+            undeclared_tags.is_empty(),
+            "operations referencing tags missing from root tags:\n{}",
+            undeclared_tags.join("\n")
+        );
     }
 }

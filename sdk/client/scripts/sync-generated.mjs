@@ -764,7 +764,7 @@ function buildSurfaceDts(surfaceLabel, tools, specVersion) {
     "",
     "export interface CodeExternalFetchRequest {",
     '  provider_id: "brave_search" | "tavily_search" | "coingecko_simple" | "github_public_api" | "arxiv_api" | string;',
-    '  method: "GET" | "POST";',
+    '  method?: "GET" | "POST";',
     "  path: string;",
     "  query?: Record<string, string>;",
     "  body?: unknown;",
@@ -1011,6 +1011,53 @@ const swarmCommsContractAbsPath = resolve(
 const evmAbiRelPath = "src/coordination-game/evm/abi.ts";
 const evmAbiAbsPath = resolve(packageRoot, evmAbiRelPath);
 
+/**
+ * Recursively strip rustdoc `"docs"` arrays from Anchor IDL JSON and generated
+ * TypeScript IDL types so internal engineering notes (e.g. `CLAUDE.md` / `~/swarm`
+ * paths) and multi-hundred-KB comments are never bundled into published client code.
+ */
+function stripIdlDocs(value) {
+  if (Array.isArray(value)) {
+    return value.map(stripIdlDocs);
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === "docs" && Array.isArray(v)) {
+        continue;
+      }
+      out[k] = stripIdlDocs(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeAnchorBinding(destinationName, rawBuffer) {
+  const text = rawBuffer.toString("utf8");
+  if (destinationName.endsWith(".json")) {
+    const parsed = JSON.parse(text);
+    const stripped = stripIdlDocs(parsed);
+    return Buffer.from(`${JSON.stringify(stripped, null, 2)}\n`, "utf8");
+  }
+  if (destinationName.endsWith(".ts")) {
+    const firstBrace = text.indexOf("{");
+    const lastBrace = text.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const prefix = text.slice(0, firstBrace);
+      const jsonPart = text.slice(firstBrace, lastBrace + 1);
+      const suffix = text.slice(lastBrace + 1);
+      const parsed = JSON.parse(jsonPart);
+      const stripped = stripIdlDocs(parsed);
+      return Buffer.from(
+        `${prefix}${JSON.stringify(stripped, null, 2)}${suffix}`,
+        "utf8"
+      );
+    }
+  }
+  return rawBuffer;
+}
+
 const digest = (contents) =>
   createHash("sha256").update(contents).digest("hex");
 const expectedDigests =
@@ -1029,16 +1076,27 @@ for (const [sourceName, destinationName] of files) {
     } catch {
       // Report the same actionable stale message below.
     }
+    const sanitizedDestination =
+      destination.length > 0
+        ? sanitizeAnchorBinding(destinationName, destination)
+        : destination;
     const expected = expectedDigests[destinationName];
-    if (!expected || digest(destination) !== expected) {
+    if (
+      !expected ||
+      digest(destination) !== expected ||
+      !destination.equals(sanitizedDestination)
+    ) {
       console.error(
-        `${destinationName} does not match scripts/generated-bindings.json; ` +
+        `${destinationName} does not match scripts/generated-bindings.json (or still contains IDL docs); ` +
           "run pnpm sync:generated after building both programs"
       );
       stale = true;
     }
     if (existsSync(sourcePath)) {
-      const source = readFileSync(sourcePath);
+      const source = sanitizeAnchorBinding(
+        destinationName,
+        readFileSync(sourcePath)
+      );
       if (!source.equals(destination)) {
         console.error(
           `${destinationName} is stale against ${sourceName}; ` +
@@ -1048,9 +1106,10 @@ for (const [sourceName, destinationName] of files) {
       }
     }
   } else {
-    const source = existsSync(sourcePath)
+    const raw = existsSync(sourcePath)
       ? readFileSync(sourcePath)
       : readFileSync(destinationPath);
+    const source = sanitizeAnchorBinding(destinationName, raw);
     writeFileSync(destinationPath, source);
     generatedDigests[destinationName] = digest(source);
     console.log(`updated ${destinationName}`);

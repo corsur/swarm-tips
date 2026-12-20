@@ -1,113 +1,17 @@
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { keccak_256 } from "@noble/hashes/sha3.js";
 import { Buffer } from "buffer";
-import { Secp256k1Program } from "@solana/web3.js";
 import { SwarmClientError } from "../errors.js";
-import { redactSigner, type EvmCallRequest, type EvmSwarmSigner } from "./types.js";
-
-// Compact pure-TS Keccak-256 for EIP-55 address checksumming with zero optional peer dependency at load time.
-const KECCAK_ROUNDS = 24;
-const RC_LOW = [
-  0x00000001, 0x00008082, 0x0000808a, 0x80008000, 0x0000808b, 0x80000001,
-  0x80008081, 0x00008009, 0x0000008a, 0x00000088, 0x80008009, 0x8000000a,
-  0x8000808b, 0x0000008b, 0x00008089, 0x00008003, 0x00008002, 0x00000080,
-  0x0000800a, 0x8000000a, 0x80008081, 0x00008080, 0x80000001, 0x80008008,
-];
-const RC_HIGH = [
-  0x00000000, 0x00000000, 0x80000000, 0x80000000, 0x00000000, 0x00000000,
-  0x80000000, 0x80000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-  0x00000000, 0x80000000, 0x80000000, 0x80000000, 0x80000000, 0x80000000,
-  0x00000000, 0x80000000, 0x80000000, 0x80000000, 0x00000000, 0x80000000,
-];
-const ROTC = [
-  1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
-  27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
-];
-const PILN = [
-  10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
-  15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
-];
-
-function keccakF1600(s: Uint32Array): void {
-  const bc = new Uint32Array(10);
-  for (let round = 0; round < KECCAK_ROUNDS; round++) {
-    for (let i = 0; i < 10; i += 2) {
-      bc[i] = s[i] ^ s[i + 10] ^ s[i + 20] ^ s[i + 30] ^ s[i + 40];
-      bc[i + 1] = s[i + 1] ^ s[i + 11] ^ s[i + 21] ^ s[i + 31] ^ s[i + 41];
-    }
-    for (let i = 0; i < 10; i += 2) {
-      const prev = (i + 8) % 10;
-      const next = (i + 2) % 10;
-      const dLow = bc[prev] ^ ((bc[next] << 1) | (bc[next + 1] >>> 31));
-      const dHigh = bc[prev + 1] ^ ((bc[next + 1] << 1) | (bc[next] >>> 31));
-      for (let j = 0; j < 50; j += 10) {
-        s[j + i] ^= dLow;
-        s[j + i + 1] ^= dHigh;
-      }
-    }
-    let tLow = s[2];
-    let tHigh = s[3];
-    for (let i = 0; i < 24; i++) {
-      const j = PILN[i] * 2;
-      const r = ROTC[i];
-      const nLow = s[j];
-      const nHigh = s[j + 1];
-      if (r < 32) {
-        s[j] = (tLow << r) | (tHigh >>> (32 - r));
-        s[j + 1] = (tHigh << r) | (tLow >>> (32 - r));
-      } else {
-        const sShift = r - 32;
-        s[j] = (tHigh << sShift) | (tLow >>> (32 - sShift));
-        s[j + 1] = (tLow << sShift) | (tHigh >>> (32 - sShift));
-      }
-      tLow = nLow;
-      tHigh = nHigh;
-    }
-    for (let j = 0; j < 50; j += 10) {
-      for (let i = 0; i < 10; i++) bc[i] = s[j + i];
-      for (let i = 0; i < 10; i += 2) {
-        s[j + i] ^= ~bc[(i + 2) % 10] & bc[(i + 4) % 10];
-        s[j + i + 1] ^= ~bc[(i + 3) % 10] & bc[(i + 5) % 10];
-      }
-    }
-    s[0] ^= RC_LOW[round];
-    s[1] ^= RC_HIGH[round];
-  }
-}
+import {
+  redactSigner,
+  type EvmCallRequest,
+  type EvmSwarmSigner,
+  type EvmTypedData,
+  type EvmTypedDataField,
+} from "./types.js";
 
 function keccak256Bytes(input: Uint8Array): Uint8Array {
-  const rate = 136;
-  const state = new Uint32Array(50);
-  const block = new Uint8Array(rate);
-  let offset = 0;
-  while (offset + rate <= input.length) {
-    for (let i = 0; i < rate; i += 4) {
-      state[i >> 2] ^=
-        input[offset + i] |
-        (input[offset + i + 1] << 8) |
-        (input[offset + i + 2] << 16) |
-        (input[offset + i + 3] << 24);
-    }
-    keccakF1600(state);
-    offset += rate;
-  }
-  const rem = input.length - offset;
-  block.fill(0);
-  block.set(input.subarray(offset), 0);
-  block[rem] ^= 0x01;
-  block[rate - 1] ^= 0x80;
-  for (let i = 0; i < rate; i += 4) {
-    state[i >> 2] ^=
-      block[i] | (block[i + 1] << 8) | (block[i + 2] << 16) | (block[i + 3] << 24);
-  }
-  keccakF1600(state);
-  const out = new Uint8Array(32);
-  for (let i = 0; i < 8; i++) {
-    const w = state[i];
-    out[i * 4] = w & 0xff;
-    out[i * 4 + 1] = (w >>> 8) & 0xff;
-    out[i * 4 + 2] = (w >>> 16) & 0xff;
-    out[i * 4 + 3] = (w >>> 24) & 0xff;
-  }
-  return out;
+  return keccak_256(input);
 }
 
 function toEip55Address(lowerHexNoPrefix: string): `0x${string}` {
@@ -121,6 +25,260 @@ function toEip55Address(lowerHexNoPrefix: string): `0x${string}` {
   return out as `0x${string}`;
 }
 
+function signDigestHex(digest32: Uint8Array, secretBytes: Uint8Array): `0x${string}` {
+  // `@noble/curves/secp256k1` `format: "recovered"` returns 65 bytes: [recovery(1), r(32), s(32)].
+  const recSig = secp256k1.sign(digest32, secretBytes, {
+    prehash: false,
+    lowS: true,
+    format: "recovered",
+  });
+  const recovery = recSig[0];
+  const rsHex = Buffer.from(recSig.subarray(1, 65)).toString("hex");
+  const vHex = (recovery + 27).toString(16).padStart(2, "0");
+  return `0x${rsHex}${vHex}`;
+}
+
+function hexToBytes(hex: string, field: string): Uint8Array {
+  const clean = hex.startsWith("0x") || hex.startsWith("0X") ? hex.slice(2) : hex;
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "signer.signTypedData",
+      message: `Invalid hex string for EIP-712 field ${field}`,
+    });
+  }
+  return Uint8Array.from(Buffer.from(clean, "hex"));
+}
+
+function encodeUint256BE(value: unknown, signed: boolean, bits: number, field: string): Uint8Array {
+  let n: bigint;
+  if (typeof value === "bigint") n = value;
+  else if (typeof value === "number" && Number.isSafeInteger(value)) n = BigInt(value);
+  else if (typeof value === "string" && /^-?(0x[0-9a-fA-F]+|\d+)$/.test(value.trim())) {
+    n = BigInt(value.trim());
+  } else {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "signer.signTypedData",
+      message: `Invalid integer value for EIP-712 field ${field}`,
+    });
+  }
+  const bitWidth = BigInt(bits);
+  if (signed) {
+    const min = -(1n << (bitWidth - 1n));
+    const max = (1n << (bitWidth - 1n)) - 1n;
+    if (n < min || n > max) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `int${bits} out of range for EIP-712 field ${field}`,
+      });
+    }
+    if (n < 0n) n = (1n << 256n) + n;
+  } else {
+    const max = (1n << bitWidth) - 1n;
+    if (n < 0n || n > max) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `uint${bits} out of range for EIP-712 field ${field}`,
+      });
+    }
+  }
+  const out = new Uint8Array(32);
+  let cur = n;
+  for (let i = 31; i >= 0; i -= 1) {
+    out[i] = Number(cur & 0xffn);
+    cur >>= 8n;
+  }
+  return out;
+}
+
+function eip712EncodeType(
+  primaryType: string,
+  types: Record<string, readonly EvmTypedDataField[]>,
+): string {
+  const deps = new Set<string>();
+  const visit = (name: string) => {
+    const fields = types[name];
+    if (!fields) return;
+    for (const f of fields) {
+      const baseType = f.type.replace(/\[.*\]$/, "");
+      if (baseType !== primaryType && types[baseType] && !deps.has(baseType)) {
+        deps.add(baseType);
+        visit(baseType);
+      }
+    }
+  };
+  visit(primaryType);
+  const ordered = [primaryType, ...Array.from(deps).sort()];
+  return ordered
+    .map((name) => {
+      const fields = types[name] ?? [];
+      return `${name}(${fields.map((f) => `${f.type} ${f.name}`).join(",")})`;
+    })
+    .join("");
+}
+
+function eip712TypeHash(
+  primaryType: string,
+  types: Record<string, readonly EvmTypedDataField[]>,
+): Uint8Array {
+  return keccak256Bytes(new TextEncoder().encode(eip712EncodeType(primaryType, types)));
+}
+
+function eip712EncodeValue(
+  type: string,
+  value: unknown,
+  types: Record<string, readonly EvmTypedDataField[]>,
+  field: string,
+): Uint8Array {
+  if (types[type]) {
+    if (!value || typeof value !== "object") {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `Expected struct object for EIP-712 field ${field} (${type})`,
+      });
+    }
+    return eip712HashStruct(type, value as Record<string, unknown>, types);
+  }
+  if (type === "string") {
+    return keccak256Bytes(new TextEncoder().encode(String(value ?? "")));
+  }
+  if (type === "bytes") {
+    const raw =
+      value instanceof Uint8Array
+        ? value
+        : hexToBytes(String(value ?? "0x"), field);
+    return keccak256Bytes(raw);
+  }
+  if (type === "bool") {
+    const out = new Uint8Array(32);
+    out[31] = value ? 1 : 0;
+    return out;
+  }
+  if (type === "address") {
+    const addr = String(value ?? "");
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `Invalid EVM address for EIP-712 field ${field}: ${addr}`,
+      });
+    }
+    const out = new Uint8Array(32);
+    out.set(Buffer.from(addr.slice(2), "hex"), 12);
+    return out;
+  }
+  const fixedBytes = /^bytes(\d+)$/.exec(type);
+  if (fixedBytes) {
+    const width = Number(fixedBytes[1]);
+    if (width < 1 || width > 32) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `Unsupported EIP-712 fixed bytes type ${type}`,
+      });
+    }
+    const raw =
+      value instanceof Uint8Array
+        ? value
+        : hexToBytes(String(value ?? "0x"), field);
+    if (raw.length !== width) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `Expected ${width} bytes for EIP-712 field ${field} (${type}), got ${raw.length}`,
+      });
+    }
+    const out = new Uint8Array(32);
+    out.set(raw, 0);
+    return out;
+  }
+  const intMatch = /^(u)?int(\d*)$/.exec(type);
+  if (intMatch) {
+    const signed = !intMatch[1];
+    const bits = intMatch[2] ? Number(intMatch[2]) : 256;
+    return encodeUint256BE(value, signed, bits, field);
+  }
+  if (type.endsWith("]")) {
+    const baseType = type.slice(0, type.lastIndexOf("["));
+    if (!Array.isArray(value)) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `Expected array for EIP-712 field ${field} (${type})`,
+      });
+    }
+    const encodedItems = value.map((item, idx) =>
+      eip712EncodeValue(baseType, item, types, `${field}[${idx}]`),
+    );
+    return keccak256Bytes(Buffer.concat(encodedItems));
+  }
+  throw new SwarmClientError({
+    code: "INVALID_ARGUMENT",
+    operation: "signer.signTypedData",
+    message: `Unsupported EIP-712 type "${type}" for field ${field}`,
+  });
+}
+
+function eip712HashStruct(
+  primaryType: string,
+  data: Record<string, unknown>,
+  types: Record<string, readonly EvmTypedDataField[]>,
+): Uint8Array {
+  const fields = types[primaryType];
+  if (!fields) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "signer.signTypedData",
+      message: `Missing EIP-712 type definition for "${primaryType}"`,
+    });
+  }
+  const chunks: Uint8Array[] = [eip712TypeHash(primaryType, types)];
+  for (const f of fields) {
+    chunks.push(eip712EncodeValue(f.type, data[f.name], types, `${primaryType}.${f.name}`));
+  }
+  return keccak256Bytes(Buffer.concat(chunks));
+}
+
+/**
+ * Pure-TS EIP-712 typed-data digest (`keccak256("\x19\x01" || domainSeparator || hashStruct(message))`).
+ */
+export function hashEip712TypedData(typedData: EvmTypedData): Uint8Array {
+  const domainFields: EvmTypedDataField[] = [];
+  const d = typedData.domain;
+  if (d.name !== undefined) domainFields.push({ name: "name", type: "string" });
+  if (d.version !== undefined) domainFields.push({ name: "version", type: "string" });
+  if (d.chainId !== undefined) domainFields.push({ name: "chainId", type: "uint256" });
+  if (d.verifyingContract !== undefined) {
+    domainFields.push({ name: "verifyingContract", type: "address" });
+  }
+  if (d.salt !== undefined) domainFields.push({ name: "salt", type: "bytes32" });
+
+  const allTypes: Record<string, readonly EvmTypedDataField[]> = {
+    EIP712Domain: typedData.types.EIP712Domain ?? domainFields,
+    ...typedData.types,
+  };
+  const domainSep = eip712HashStruct(
+    "EIP712Domain",
+    d as Record<string, unknown>,
+    allTypes,
+  );
+  const messageHash = eip712HashStruct(
+    typedData.primaryType,
+    typedData.message,
+    allTypes,
+  );
+  const payload = new Uint8Array(2 + 32 + 32);
+  payload[0] = 0x19;
+  payload[1] = 0x01;
+  payload.set(domainSep, 2);
+  payload.set(messageHash, 34);
+  return keccak256Bytes(payload);
+}
+
 export interface EvmPrivateKeyOptions {
   chainId?: number | string;
   rpcUrl?: string;
@@ -131,6 +289,8 @@ export interface EvmWalletClientLike {
   chain?: { id: number };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   signMessage: (args: any) => Promise<`0x${string}`>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  signTypedData?: (args: any) => Promise<`0x${string}`>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   sendTransaction?: (args: any) => Promise<`0x${string}`>;
 }
@@ -170,8 +330,9 @@ function parseCaip2NumericChainId(caip2: string): number {
 
 /**
  * Create a browser-clean `EvmSwarmSigner` from a `0x`-prefixed 32-byte hex private key.
- * Derives the EIP-55 address and EIP-191 `personal_sign` signatures without requiring
- * optional peer `viem` at module load, and uses `viem` dynamically if `sendTransaction` is called.
+ * Derives the EIP-55 address, EIP-191 `personal_sign`, and EIP-712 `signTypedData`
+ * signatures via `@noble/curves/secp256k1` without requiring optional peer `viem` or
+ * `@solana/web3.js` at load time, and uses `viem` dynamically if `sendTransaction` is called.
  */
 export function fromEvmPrivateKey(
   privateKeyHex: `0x${string}`,
@@ -187,17 +348,14 @@ export function fromEvmPrivateKey(
   if (opts.chainId !== undefined) {
     normalizeSignerEvmChain(opts.chainId);
   }
-  const secretBytes = Buffer.from(privateKeyHex.slice(2), "hex");
+  const secretBytes = Uint8Array.from(Buffer.from(privateKeyHex.slice(2), "hex"));
   const normalizedKey = `0x${privateKeyHex.slice(2).toLowerCase()}` as `0x${string}`;
 
   let rawAddressHex: string;
   try {
-    const probe = Secp256k1Program.createInstructionWithPrivateKey({
-      privateKey: secretBytes,
-      message: new Uint8Array(0),
-    });
-    const addrOffset = probe.data.readUInt16LE(4);
-    rawAddressHex = Buffer.from(probe.data.subarray(addrOffset, addrOffset + 20)).toString("hex");
+    const uncompressed = secp256k1.getPublicKey(secretBytes, false);
+    const pubHash = keccak256Bytes(uncompressed.subarray(1));
+    rawAddressHex = Buffer.from(pubHash.subarray(12)).toString("hex");
   } catch {
     throw new SwarmClientError({
       code: "INVALID_ARGUMENT",
@@ -219,14 +377,12 @@ export function fromEvmPrivateKey(
       const payload = new Uint8Array(prefix.length + msgBytes.length);
       payload.set(prefix, 0);
       payload.set(msgBytes, prefix.length);
-      const ix = Secp256k1Program.createInstructionWithPrivateKey({
-        privateKey: secretBytes,
-        message: payload,
-      });
-      const sigOffset = ix.data.readUInt16LE(1);
-      const rsHex = Buffer.from(ix.data.subarray(sigOffset, sigOffset + 64)).toString("hex");
-      const vHex = (ix.data[sigOffset + 64] + 27).toString(16).padStart(2, "0");
-      return `0x${rsHex}${vHex}`;
+      const digest = keccak256Bytes(payload);
+      return signDigestHex(digest, secretBytes);
+    },
+    async signTypedData(typedData: EvmTypedData): Promise<`0x${string}`> {
+      const digest = hashEip712TypedData(typedData);
+      return signDigestHex(digest, secretBytes);
     },
     async sendTransaction(call: EvmCallRequest): Promise<`0x${string}`> {
       if (!opts.rpcUrl) {
@@ -318,6 +474,19 @@ export function fromEvmWalletClient(walletClient: EvmWalletClientLike): EvmSwarm
         message: typeof message === "string" ? message : { raw: message },
       });
     },
+    ...(walletClient.signTypedData
+      ? {
+          async signTypedData(typedData: EvmTypedData): Promise<`0x${string}`> {
+            return walletClient.signTypedData!({
+              account: rawAccount ?? address,
+              domain: typedData.domain,
+              types: typedData.types,
+              primaryType: typedData.primaryType,
+              message: typedData.message,
+            });
+          },
+        }
+      : {}),
     ...(walletClient.sendTransaction
       ? {
           async sendTransaction(call: EvmCallRequest): Promise<`0x${string}`> {

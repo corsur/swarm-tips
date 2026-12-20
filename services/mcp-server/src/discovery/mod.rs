@@ -1022,20 +1022,41 @@ pub fn search_handler(state: Arc<DiscoveryState>) -> axum::routing::MethodRouter
                 // a caller passing `q=` (the common shorthand) used to get the
                 // full quality-ordered browse list back — indistinguishable
                 // from a real search result, so the mistake was invisible.
-                const ACCEPTED: [&str; 5] =
-                    ["query", "category", "currency", "provenance", "limit"];
+                const ACCEPTED: [&str; 6] = [
+                    "query",
+                    "category",
+                    "currency",
+                    "provenance",
+                    "limit",
+                    "live_only",
+                ];
                 if let Some(bad) = q.keys().find(|k| !ACCEPTED.contains(&k.as_str())) {
                     return (
                         axum::http::StatusCode::BAD_REQUEST,
                         [("Access-Control-Allow-Origin", "*")],
                         axum::Json(serde_json::json!({
                             "error": format!(
-                                "unknown parameter '{bad}' — accepted: query, category, currency, provenance, limit"
+                                "unknown parameter '{bad}' — accepted: query, category, currency, provenance, limit, live_only"
                             ),
                         })),
                     )
                         .into_response();
                 }
+                let live_only = match q.get("live_only").map(|s| s.trim().to_ascii_lowercase()) {
+                    None => false,
+                    Some(ref v) if v.is_empty() || v == "false" || v == "0" => false,
+                    Some(ref v) if v == "true" || v == "1" => true,
+                    Some(bad) => {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            [("Access-Control-Allow-Origin", "*")],
+                            axum::Json(serde_json::json!({
+                                "error": format!("invalid live_only value '{bad}' — expected true or false"),
+                            })),
+                        )
+                            .into_response();
+                    }
+                };
                 let limit = q
                     .get("limit")
                     .and_then(|s| s.parse::<usize>().ok())
@@ -1046,6 +1067,7 @@ pub fn search_handler(state: Arc<DiscoveryState>) -> axum::routing::MethodRouter
                     category: get("category"),
                     currency: get("currency"),
                     provenance: get("provenance"),
+                    live_only,
                 };
                 let query = q.get("query").map(String::as_str).unwrap_or("");
                 let hits = index.search(query, &filters, limit);

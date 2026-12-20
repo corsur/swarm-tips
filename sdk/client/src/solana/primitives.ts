@@ -1,0 +1,1163 @@
+/**
+ * Zero-`@solana/web3.js` browser-clean Solana primitives, Legacy/v0 wire transaction
+ * parser/serializer/signer, PDA derivation, SPL Token TransferChecked builder, and
+ * lightweight `fetch`-based JSON-RPC client.
+ *
+ * Uses strictly audited `@noble/curves` + `@noble/hashes` + `bs58` + `buffer` so
+ * `@swarm-tips/client` root, `./shillbot`, `./vow`, `./coordination-game`, x402
+ * signing, and all CLI binaries work with ZERO optional peer dependencies installed
+ * while remaining 100% duck-type interoperable with `@solana/web3.js`.
+ */
+import { ed25519 } from "@noble/curves/ed25519.js";
+import bs58 from "bs58";
+import { Buffer } from "buffer";
+import { sha256 } from "js-sha256";
+import type { FetchLike } from "../http.js";
+import type { TransactionInspection, TransactionVersion } from "../shillbot/types.js";
+
+const PDA_MARKER = new TextEncoder().encode("ProgramDerivedAddress");
+const ZERO_PUBKEY_BYTES = new Uint8Array(32);
+
+export const DEFAULT_SOLANA_PUBKEY_STR = "11111111111111111111111111111111" as const;
+export const SYSTEM_PROGRAM_ID_STR = "11111111111111111111111111111111" as const;
+export const COMPUTE_BUDGET_PROGRAM_ID_STR =
+  "ComputeBudget111111111111111111111111111111" as const;
+export const SECP256K1_PROGRAM_ID_STR =
+  "KeccakSecp256k11111111111111111111111111111" as const;
+export const SYSVAR_INSTRUCTIONS_PUBKEY_STR =
+  "Sysvar1nstructions1111111111111111111111111" as const;
+export const SPL_TOKEN_PROGRAM_ID_STR =
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" as const;
+export const SPL_TOKEN_2022_PROGRAM_ID_STR =
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" as const;
+export const ASSOCIATED_TOKEN_PROGRAM_ID_STR =
+  "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" as const;
+export const SPL_MEMO_PROGRAM_ID_STR =
+  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr" as const;
+
+export interface SolanaAccountMeta {
+  pubkey: SolanaPublicKey;
+  isSigner: boolean;
+  isWritable: boolean;
+}
+
+export interface SolanaInstruction {
+  programId: SolanaPublicKey;
+  keys: SolanaAccountMeta[];
+  data: Buffer;
+}
+
+export interface SolanaInstructionInput {
+  programId: SolanaPublicKeyInput;
+  keys: ReadonlyArray<{
+    pubkey: SolanaPublicKeyInput;
+    isSigner: boolean;
+    isWritable: boolean;
+  }>;
+  data: Uint8Array | Buffer;
+}
+
+export interface SolanaBlockhashWithExpiry {
+  blockhash: string;
+  lastValidBlockHeight: number;
+}
+
+export type SolanaPublicKeyInput =
+  | string
+  | Uint8Array
+  | Buffer
+  | number[]
+  | SolanaPublicKey
+  | { toBytes(): Uint8Array }
+  | { toBuffer(): Uint8Array }
+  | { toBase58(): string };
+
+interface BnCompatShape {
+  readonly negative: 0;
+  readonly words: number[];
+  readonly length: number;
+  readonly red: null;
+  toArray(endian?: string, len?: number): number[];
+  toArrayLike<T>(
+    Ctor: { from?: (arr: Uint8Array) => T },
+    endian?: string,
+    len?: number,
+  ): T | Uint8Array;
+  eq(other: { negative?: number; words?: number[]; length?: number } | null | undefined): boolean;
+}
+
+class BnCompat implements BnCompatShape {
+  readonly negative = 0 as const;
+  readonly words: number[];
+  readonly length: number;
+  readonly red = null;
+  private readonly rawBytes: Uint8Array;
+
+  constructor(bytes32: Uint8Array) {
+    this.rawBytes = new Uint8Array(bytes32);
+    let v = 0n;
+    for (let i = 0; i < 32; i++) {
+      v = (v << 8n) | BigInt(bytes32[i]);
+    }
+    const words: number[] = [];
+    if (v === 0n) {
+      words.push(0);
+    } else {
+      while (v > 0n) {
+        words.push(Number(v & 0x3ff_ffffn));
+        v >>= 26n;
+      }
+    }
+    this.words = words;
+    this.length = words.length;
+  }
+
+  toArray(_endian?: string, len?: number): number[] {
+    const out = Array.from(this.rawBytes);
+    if (len && out.length < len) {
+      return [...new Array<number>(len - out.length).fill(0), ...out];
+    }
+    return out;
+  }
+
+  toArrayLike<T>(
+    Ctor: { from?: (arr: Uint8Array) => T },
+    _endian?: string,
+    len?: number,
+  ): T | Uint8Array {
+    const arr =
+      len && this.rawBytes.length < len
+        ? Uint8Array.from([
+            ...new Array<number>(len - this.rawBytes.length).fill(0),
+            ...this.rawBytes,
+          ])
+        : new Uint8Array(this.rawBytes);
+    return typeof Ctor?.from === "function" ? Ctor.from(arr) : arr;
+  }
+
+  eq(other: { negative: number; words: number[]; length: number }): boolean {
+    if (!other || !Array.isArray(other.words)) return false;
+    if (other.negative !== 0 || other.length !== this.words.length) return false;
+    for (let i = 0; i < this.words.length; i++) {
+      if (other.words[i] !== this.words[i]) return false;
+    }
+    return true;
+  }
+}
+
+function bytes32ToBnCompat(bytes32: Uint8Array): BnCompatShape {
+  return new BnCompat(bytes32);
+}
+
+function decodePubkeyBytes(input: SolanaPublicKeyInput): Uint8Array {
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) {
+      throw new Error("Invalid public key input: empty string");
+    }
+    const decoded = bs58.decode(trimmed);
+    if (decoded.length !== 32) {
+      throw new Error(`Invalid public key input: expected 32 bytes, got ${decoded.length}`);
+    }
+    return new Uint8Array(decoded);
+  }
+  if (input instanceof Uint8Array) {
+    if (input.length !== 32) {
+      throw new Error(`Invalid public key input: expected 32 bytes, got ${input.length}`);
+    }
+    return new Uint8Array(input);
+  }
+  if (Array.isArray(input)) {
+    if (input.length !== 32) {
+      throw new Error(`Invalid public key input: expected 32 bytes, got ${input.length}`);
+    }
+    return Uint8Array.from(input);
+  }
+  if (input && typeof input === "object") {
+    if ("toBytes" in input && typeof input.toBytes === "function") {
+      const bytes = input.toBytes();
+      if (bytes.length !== 32) {
+        throw new Error(`Invalid public key input: expected 32 bytes, got ${bytes.length}`);
+      }
+      return new Uint8Array(bytes);
+    }
+    if ("toBase58" in input && typeof input.toBase58 === "function") {
+      return decodePubkeyBytes(input.toBase58());
+    }
+  }
+  throw new Error("Invalid public key input");
+}
+
+export function isOnEd25519Curve(bytes32: Uint8Array): boolean {
+  if (bytes32.length !== 32) return false;
+  try {
+    ed25519.Point.fromBytes(bytes32);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Drop-in `@solana/web3.js`-interoperable `PublicKey` implementation with zero
+ * `@solana/web3.js` runtime dependency. Compatible with `PublicKey.equals()`,
+ * `new PublicKey(pk)`, `PublicKey.findProgramAddressSync(..., pk)`, and
+ * `new TransactionInstruction({ programId: pk, ... })`.
+ */
+export class SolanaPublicKey {
+  readonly _bn: BnCompatShape;
+  private readonly bytes: Uint8Array;
+  private readonly b58: string;
+
+  static readonly default: SolanaPublicKey = new SolanaPublicKey(ZERO_PUBKEY_BYTES);
+
+  constructor(value: SolanaPublicKeyInput) {
+    this.bytes = decodePubkeyBytes(value);
+    this.b58 = bs58.encode(this.bytes);
+    this._bn = bytes32ToBnCompat(this.bytes);
+  }
+
+  get [Symbol.toStringTag](): string {
+    return "PublicKey";
+  }
+
+  toBase58(): string {
+    return this.b58;
+  }
+
+  toString(): string {
+    return this.b58;
+  }
+
+  toJSON(): string {
+    return this.b58;
+  }
+
+  toBytes(): Uint8Array {
+    return new Uint8Array(this.bytes);
+  }
+
+  toBuffer(): Buffer {
+    return Buffer.from(this.bytes);
+  }
+
+  encode(): Buffer {
+    return this.toBuffer();
+  }
+
+  equals(other: SolanaPublicKeyInput): boolean {
+    try {
+      const otherBytes = decodePubkeyBytes(other);
+      for (let i = 0; i < 32; i++) {
+        if (this.bytes[i] !== otherBytes[i]) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  static isOnCurve(pubkey: SolanaPublicKeyInput): boolean {
+    try {
+      return isOnEd25519Curve(decodePubkeyBytes(pubkey));
+    } catch {
+      return false;
+    }
+  }
+
+  static createProgramAddressSync(
+    seeds: readonly (Uint8Array | Buffer)[],
+    programId: SolanaPublicKeyInput,
+  ): SolanaPublicKey {
+    let totalLen = 0;
+    for (const seed of seeds) {
+      if (seed.length > 32) {
+        throw new TypeError("Max seed length exceeded");
+      }
+      totalLen += seed.length;
+    }
+    const progBytes = decodePubkeyBytes(programId);
+    const buffer = new Uint8Array(totalLen + 32 + PDA_MARKER.length);
+    let offset = 0;
+    for (const seed of seeds) {
+      buffer.set(seed, offset);
+      offset += seed.length;
+    }
+    buffer.set(progBytes, offset);
+    offset += 32;
+    buffer.set(PDA_MARKER, offset);
+    const hash = new Uint8Array(sha256.arrayBuffer(buffer));
+    if (isOnEd25519Curve(hash)) {
+      throw new Error("Invalid seeds, address must fall off the curve");
+    }
+    return new SolanaPublicKey(hash);
+  }
+
+  static findProgramAddressSync(
+    seeds: readonly (Uint8Array | Buffer)[],
+    programId: SolanaPublicKeyInput,
+  ): [SolanaPublicKey, number] {
+    for (let bump = 255; bump >= 0; bump--) {
+      try {
+        const address = SolanaPublicKey.createProgramAddressSync(
+          [...seeds, Uint8Array.of(bump)],
+          programId,
+        );
+        return [address, bump];
+      } catch (err) {
+        if (err instanceof TypeError) {
+          throw err;
+        }
+      }
+    }
+    throw new Error("Unable to find a viable program address bump");
+  }
+}
+
+export function asSolanaPublicKey(input: SolanaPublicKeyInput): SolanaPublicKey {
+  return input instanceof SolanaPublicKey ? input : new SolanaPublicKey(input);
+}
+
+export function findProgramAddressSync(
+  seeds: readonly (Uint8Array | Buffer)[],
+  programId: SolanaPublicKeyInput,
+): [SolanaPublicKey, number] {
+  return SolanaPublicKey.findProgramAddressSync(seeds, programId);
+}
+
+export function isValidCanonicalSolanaPubkey(value: string): boolean {
+  if (typeof value !== "string" || value.length === 0) return false;
+  try {
+    const bytes = bs58.decode(value);
+    return bytes.length === 32 && bs58.encode(bytes) === value;
+  } catch {
+    return false;
+  }
+}
+
+export class SolanaTransactionInstruction implements SolanaInstruction {
+  readonly programId: SolanaPublicKey;
+  readonly keys: SolanaAccountMeta[];
+  readonly data: Buffer;
+
+  constructor(args: SolanaInstructionInput) {
+    this.programId = asSolanaPublicKey(args.programId);
+    this.keys = args.keys.map((k) => ({
+      pubkey: asSolanaPublicKey(k.pubkey),
+      isSigner: k.isSigner === true,
+      isWritable: k.isWritable === true,
+    }));
+    this.data = Buffer.from(args.data);
+  }
+
+  toJSON(): {
+    keys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+    programId: string;
+    data: number[];
+  } {
+    return {
+      keys: this.keys.map((k) => ({
+        pubkey: k.pubkey.toBase58(),
+        isSigner: k.isSigner,
+        isWritable: k.isWritable,
+      })),
+      programId: this.programId.toBase58(),
+      data: Array.from(this.data),
+    };
+  }
+}
+
+export function createTransactionInstruction(
+  args: SolanaInstructionInput,
+): SolanaInstruction {
+  return new SolanaTransactionInstruction(args);
+}
+
+// ---------------------------------------------------------------------------
+// Solana Compact-u16 & Binary Legacy/v0 Wire Codec (zero @solana/web3.js)
+// ---------------------------------------------------------------------------
+
+function encodeShortVecLen(len: number): number[] {
+  if (!Number.isInteger(len) || len < 0 || len > 0xffff) {
+    throw new RangeError(`shortvec length out of u16 range: ${len}`);
+  }
+  const out: number[] = [];
+  let rem = len;
+  for (;;) {
+    let elem = rem & 0x7f;
+    rem >>= 7;
+    if (rem === 0) {
+      out.push(elem);
+      break;
+    }
+    elem |= 0x80;
+    out.push(elem);
+  }
+  return out;
+}
+
+function decodeShortVecLen(
+  bytes: Uint8Array,
+  offset: number,
+): { value: number; nextOffset: number } {
+  let value = 0;
+  let shift = 0;
+  let pos = offset;
+  for (let i = 0; i < 3; i++) {
+    if (pos >= bytes.length) {
+      throw new Error("Truncated compact-u16 length in Solana wire transaction");
+    }
+    const byte = bytes[pos++];
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      if (value > 0xffff) {
+        throw new Error("compact-u16 length overflow in Solana wire transaction");
+      }
+      return { value, nextOffset: pos };
+    }
+    shift += 7;
+  }
+  throw new Error("Malformed compact-u16 length in Solana wire transaction");
+}
+
+export interface ParsedWireSolanaTx {
+  readonly version: TransactionVersion;
+  readonly signatures: Uint8Array[];
+  readonly messageBytes: Uint8Array;
+  readonly header: {
+    readonly numRequiredSignatures: number;
+    readonly numReadonlySignedAccounts: number;
+    readonly numReadonlyUnsignedAccounts: number;
+  };
+  readonly accountKeys: Uint8Array[];
+  readonly accountKeysBase58: string[];
+  readonly recentBlockhash: string;
+  readonly instructions: Array<{
+    readonly programIdIndex: number;
+    readonly program_id: string;
+    readonly accountKeyIndexes: number[];
+    readonly accounts: string[];
+    readonly data: Uint8Array;
+    readonly data_base64: string;
+  }>;
+  readonly addressTableLookupCount: number;
+}
+
+export function decodeWireSolanaTransaction(rawBytes: Uint8Array): ParsedWireSolanaTx {
+  if (rawBytes.length < 4) {
+    throw new Error("Malformed Solana transaction: payload too short");
+  }
+  let pos = 0;
+  const sigCount = decodeShortVecLen(rawBytes, pos);
+  pos = sigCount.nextOffset;
+  const sigBytesTotal = sigCount.value * 64;
+  if (pos + sigBytesTotal > rawBytes.length) {
+    throw new Error("Truncated signatures in Solana wire transaction");
+  }
+  const signatures: Uint8Array[] = [];
+  for (let i = 0; i < sigCount.value; i++) {
+    signatures.push(new Uint8Array(rawBytes.subarray(pos, pos + 64)));
+    pos += 64;
+  }
+
+  const messageStart = pos;
+  if (pos >= rawBytes.length) {
+    throw new Error("Missing message bytes in Solana wire transaction");
+  }
+
+  let version: TransactionVersion = "legacy";
+  const prefix = rawBytes[pos];
+  if ((prefix & 0x80) !== 0) {
+    const versionNum = prefix & 0x7f;
+    if (versionNum !== 0) {
+      throw new Error(`Unsupported Solana transaction version: ${versionNum}`);
+    }
+    version = "v0";
+    pos += 1;
+  }
+
+  if (pos + 3 > rawBytes.length) {
+    throw new Error("Truncated message header in Solana wire transaction");
+  }
+  const numRequiredSignatures = rawBytes[pos++];
+  const numReadonlySignedAccounts = rawBytes[pos++];
+  const numReadonlyUnsignedAccounts = rawBytes[pos++];
+
+  const keyCount = decodeShortVecLen(rawBytes, pos);
+  pos = keyCount.nextOffset;
+  if (pos + keyCount.value * 32 > rawBytes.length) {
+    throw new Error("Truncated account keys in Solana wire transaction");
+  }
+  const accountKeys: Uint8Array[] = [];
+  const accountKeysBase58: string[] = [];
+  for (let i = 0; i < keyCount.value; i++) {
+    const k = new Uint8Array(rawBytes.subarray(pos, pos + 32));
+    accountKeys.push(k);
+    accountKeysBase58.push(bs58.encode(k));
+    pos += 32;
+  }
+  if (accountKeys.length === 0) {
+    throw new Error("Solana wire transaction contains zero account keys");
+  }
+  if (numRequiredSignatures > accountKeys.length) {
+    throw new Error("numRequiredSignatures exceeds account key count");
+  }
+
+  if (pos + 32 > rawBytes.length) {
+    throw new Error("Truncated recentBlockhash in Solana wire transaction");
+  }
+  const recentBlockhash = bs58.encode(rawBytes.subarray(pos, pos + 32));
+  pos += 32;
+
+  const ixCount = decodeShortVecLen(rawBytes, pos);
+  pos = ixCount.nextOffset;
+  const instructions: ParsedWireSolanaTx["instructions"] = [];
+  for (let i = 0; i < ixCount.value; i++) {
+    if (pos >= rawBytes.length) {
+      throw new Error("Truncated instruction programIdIndex in Solana wire transaction");
+    }
+    const programIdIndex = rawBytes[pos++];
+    if (programIdIndex >= accountKeysBase58.length) {
+      throw new Error("Out-of-bounds instruction programIdIndex in Solana wire transaction");
+    }
+    const acctLen = decodeShortVecLen(rawBytes, pos);
+    pos = acctLen.nextOffset;
+    if (pos + acctLen.value > rawBytes.length) {
+      throw new Error("Truncated instruction account indexes in Solana wire transaction");
+    }
+    const accountKeyIndexes: number[] = [];
+    const accounts: string[] = [];
+    for (let j = 0; j < acctLen.value; j++) {
+      const idx = rawBytes[pos++];
+      if (idx >= accountKeysBase58.length) {
+        throw new Error("Out-of-bounds instruction account index in Solana wire transaction");
+      }
+      accountKeyIndexes.push(idx);
+      accounts.push(accountKeysBase58[idx]);
+    }
+    const dataLen = decodeShortVecLen(rawBytes, pos);
+    pos = dataLen.nextOffset;
+    if (pos + dataLen.value > rawBytes.length) {
+      throw new Error("Truncated instruction data in Solana wire transaction");
+    }
+    const data = new Uint8Array(rawBytes.subarray(pos, pos + dataLen.value));
+    pos += dataLen.value;
+    instructions.push({
+      programIdIndex,
+      program_id: accountKeysBase58[programIdIndex],
+      accountKeyIndexes,
+      accounts,
+      data,
+      data_base64: Buffer.from(data).toString("base64"),
+    });
+  }
+
+  let addressTableLookupCount = 0;
+  if (version === "v0") {
+    const altCount = decodeShortVecLen(rawBytes, pos);
+    pos = altCount.nextOffset;
+    addressTableLookupCount = altCount.value;
+    for (let i = 0; i < altCount.value; i++) {
+      if (pos + 32 > rawBytes.length) {
+        throw new Error("Truncated address table lookup key");
+      }
+      pos += 32;
+      const writableLen = decodeShortVecLen(rawBytes, pos);
+      pos = writableLen.nextOffset + writableLen.value;
+      const readonlyLen = decodeShortVecLen(rawBytes, pos);
+      pos = readonlyLen.nextOffset + readonlyLen.value;
+      if (pos > rawBytes.length) {
+        throw new Error("Truncated address table lookup indexes");
+      }
+    }
+  }
+
+  if (pos !== rawBytes.length) {
+    throw new Error(
+      `Trailing ${rawBytes.length - pos} unexpected byte(s) in Solana wire transaction`,
+    );
+  }
+
+  const messageBytes = new Uint8Array(rawBytes.subarray(messageStart));
+  return {
+    version,
+    signatures,
+    messageBytes,
+    header: {
+      numRequiredSignatures,
+      numReadonlySignedAccounts,
+      numReadonlyUnsignedAccounts,
+    },
+    accountKeys,
+    accountKeysBase58,
+    recentBlockhash,
+    instructions,
+    addressTableLookupCount,
+  };
+}
+
+export function inspectSolanaTransaction(
+  encoded: string,
+  opts?: { forbidAddressTableLookups?: boolean },
+): TransactionInspection {
+  const raw = Buffer.from(encoded, "base64");
+  const parsed = decodeWireSolanaTransaction(raw);
+  if ((opts?.forbidAddressTableLookups ?? true) && parsed.addressTableLookupCount > 0) {
+    throw new Error(
+      "address lookup tables are not allowed in Shillbot lifecycle transactions",
+    );
+  }
+  return {
+    version: parsed.version,
+    fee_payer: parsed.accountKeysBase58[0],
+    signers: parsed.accountKeysBase58.slice(0, parsed.header.numRequiredSignatures),
+    instructions: parsed.instructions.map((ix) => ({
+      program_id: ix.program_id,
+      accounts: ix.accounts,
+      data_base64: ix.data_base64,
+    })),
+  };
+}
+
+export function isSolanaFeePayerAlreadySigned(encodedOrBytes: string | Uint8Array): boolean {
+  const raw =
+    typeof encodedOrBytes === "string"
+      ? Buffer.from(encodedOrBytes, "base64")
+      : encodedOrBytes;
+  const parsed = decodeWireSolanaTransaction(raw);
+  return parsed.signatures.length > 0 && parsed.signatures[0].some((b) => b !== 0);
+}
+
+interface CompiledAccountMeta {
+  pubkey: SolanaPublicKey;
+  b58: string;
+  isSigner: boolean;
+  isWritable: boolean;
+}
+
+/**
+ * Compile and serialize an unsigned Legacy or v0 Solana transaction in pure TypeScript
+ * (exact byte-for-byte parity with `@solana/web3.js` `Transaction` & `TransactionMessage.compileToV0Message`).
+ */
+export function serializeUnsignedSolanaTransactionBytes(
+  payer: SolanaPublicKeyInput,
+  recentBlockhash: string,
+  instructions: readonly {
+    programId: SolanaPublicKeyInput;
+    keys: ReadonlyArray<{
+      pubkey: SolanaPublicKeyInput;
+      isSigner: boolean;
+      isWritable: boolean;
+    }>;
+    data: Uint8Array | Buffer;
+  }[],
+  version: TransactionVersion = "legacy",
+): Uint8Array {
+  const payerPk = new SolanaPublicKey(payer);
+  const blockhashBytes = bs58.decode(recentBlockhash);
+  if (blockhashBytes.length !== 32) {
+    throw new Error(`Invalid recentBlockhash: expected 32 bytes, got ${blockhashBytes.length}`);
+  }
+
+  const metaMap = new Map<string, CompiledAccountMeta>();
+  const addMeta = (pkInput: SolanaPublicKeyInput, isSigner: boolean, isWritable: boolean) => {
+    const pk = new SolanaPublicKey(pkInput);
+    const b58 = pk.toBase58();
+    const existing = metaMap.get(b58);
+    if (existing) {
+      existing.isSigner = existing.isSigner || isSigner;
+      existing.isWritable = existing.isWritable || isWritable;
+    } else {
+      metaMap.set(b58, { pubkey: pk, b58, isSigner, isWritable });
+    }
+  };
+
+  // Payer is always index 0, writable signer.
+  addMeta(payerPk, true, true);
+  for (const ix of instructions) {
+    addMeta(ix.programId, false, false);
+    for (const key of ix.keys) {
+      addMeta(key.pubkey, key.isSigner, key.isWritable);
+    }
+  }
+
+  const payerEntry = metaMap.get(payerPk.toBase58())!;
+  const others = Array.from(metaMap.values()).filter((e) => e.b58 !== payerEntry.b58);
+
+  const writableSigners: CompiledAccountMeta[] = [payerEntry];
+  const readonlySigners: CompiledAccountMeta[] = [];
+  const writableNonSigners: CompiledAccountMeta[] = [];
+  const readonlyNonSigners: CompiledAccountMeta[] = [];
+
+  for (const entry of others) {
+    if (entry.isSigner && entry.isWritable) writableSigners.push(entry);
+    else if (entry.isSigner && !entry.isWritable) readonlySigners.push(entry);
+    else if (!entry.isSigner && entry.isWritable) writableNonSigners.push(entry);
+    else readonlyNonSigners.push(entry);
+  }
+
+  // Deterministic ordering matching @solana/web3.js Transaction.compileMessage for legacy
+  // and insertion order within buckets for v0.
+  if (version === "legacy") {
+    const sortOptions: Intl.CollatorOptions = {
+      localeMatcher: "best fit",
+      usage: "sort",
+      sensitivity: "variant",
+      ignorePunctuation: false,
+      numeric: false,
+      caseFirst: "lower",
+    };
+    const cmp = (a: CompiledAccountMeta, b: CompiledAccountMeta) =>
+      a.b58.localeCompare(b.b58, "en", sortOptions);
+    writableSigners.splice(1, writableSigners.length - 1, ...writableSigners.slice(1).sort(cmp));
+    readonlySigners.sort(cmp);
+    writableNonSigners.sort(cmp);
+    readonlyNonSigners.sort(cmp);
+  }
+
+  const orderedKeys = [
+    ...writableSigners,
+    ...readonlySigners,
+    ...writableNonSigners,
+    ...readonlyNonSigners,
+  ];
+  const indexByKey = new Map<string, number>();
+  orderedKeys.forEach((entry, idx) => indexByKey.set(entry.b58, idx));
+
+  const numRequiredSignatures = writableSigners.length + readonlySigners.length;
+  const numReadonlySignedAccounts = readonlySigners.length;
+  const numReadonlyUnsignedAccounts = readonlyNonSigners.length;
+
+  const chunks: number[] = [];
+  // Signature slots (all zeros for unsigned tx)
+  chunks.push(...encodeShortVecLen(numRequiredSignatures));
+  for (let i = 0; i < numRequiredSignatures * 64; i++) chunks.push(0);
+
+  // Message prefix
+  if (version === "v0") {
+    chunks.push(0x80); // version 0 prefix
+  }
+  chunks.push(numRequiredSignatures, numReadonlySignedAccounts, numReadonlyUnsignedAccounts);
+
+  // Account keys
+  chunks.push(...encodeShortVecLen(orderedKeys.length));
+  for (const entry of orderedKeys) {
+    const bytes = entry.pubkey.toBytes();
+    for (let i = 0; i < 32; i++) chunks.push(bytes[i]);
+  }
+
+  // Recent blockhash
+  for (let i = 0; i < 32; i++) chunks.push(blockhashBytes[i]);
+
+  // Compiled instructions
+  chunks.push(...encodeShortVecLen(instructions.length));
+  for (const ix of instructions) {
+    const progIdx = indexByKey.get(new SolanaPublicKey(ix.programId).toBase58());
+    if (progIdx === undefined) {
+      throw new Error("Missing compiled programId index");
+    }
+    chunks.push(progIdx);
+    chunks.push(...encodeShortVecLen(ix.keys.length));
+    for (const k of ix.keys) {
+      const kIdx = indexByKey.get(new SolanaPublicKey(k.pubkey).toBase58());
+      if (kIdx === undefined) {
+        throw new Error("Missing compiled account key index");
+      }
+      chunks.push(kIdx);
+    }
+    chunks.push(...encodeShortVecLen(ix.data.length));
+    for (let i = 0; i < ix.data.length; i++) chunks.push(ix.data[i]);
+  }
+
+  // v0 Address Table Lookups (empty)
+  if (version === "v0") {
+    chunks.push(0);
+  }
+
+  return Uint8Array.from(chunks);
+}
+
+export function serializeUnsignedSolanaTransaction(
+  payerOrOpts:
+    | SolanaPublicKeyInput
+    | {
+        feePayer: SolanaPublicKeyInput;
+        recentBlockhash: string;
+        instructions: readonly SolanaInstructionInput[];
+        version?: TransactionVersion;
+      },
+  recentBlockhash?: string,
+  instructions?: readonly SolanaInstructionInput[],
+  version: TransactionVersion = "legacy",
+): string {
+  if (
+    typeof payerOrOpts === "object" &&
+    payerOrOpts !== null &&
+    "feePayer" in payerOrOpts &&
+    "recentBlockhash" in payerOrOpts &&
+    "instructions" in payerOrOpts
+  ) {
+    return Buffer.from(
+      serializeUnsignedSolanaTransactionBytes(
+        payerOrOpts.feePayer,
+        payerOrOpts.recentBlockhash,
+        payerOrOpts.instructions,
+        payerOrOpts.version ?? "legacy",
+      ),
+    ).toString("base64");
+  }
+  return Buffer.from(
+    serializeUnsignedSolanaTransactionBytes(
+      payerOrOpts,
+      recentBlockhash!,
+      instructions!,
+      version,
+    ),
+  ).toString("base64");
+}
+
+/**
+ * Lightweight zero-`@solana/web3.js` wire transaction wrapper used when signing
+ * and broadcasting transactions without optional `@solana/web3.js` installed.
+ */
+export class WireSolanaTransaction {
+  readonly version: TransactionVersion;
+  readonly signatures: Uint8Array[];
+  readonly message: { serialize(): Uint8Array };
+  readonly parsed: ParsedWireSolanaTx;
+
+  constructor(rawBytes: Uint8Array) {
+    const parsed = decodeWireSolanaTransaction(rawBytes);
+    this.parsed = parsed;
+    this.version = parsed.version;
+    this.signatures = parsed.signatures.map((s) => new Uint8Array(s));
+    const msgCopy = new Uint8Array(parsed.messageBytes);
+    this.message = {
+      serialize: () => new Uint8Array(msgCopy),
+    };
+  }
+
+  static deserialize(rawBytes: Uint8Array): WireSolanaTransaction {
+    return new WireSolanaTransaction(rawBytes);
+  }
+
+  static fromBytes(rawBytes: Uint8Array): WireSolanaTransaction {
+    return new WireSolanaTransaction(rawBytes);
+  }
+
+  get messageBytes(): Uint8Array {
+    return new Uint8Array(this.parsed.messageBytes);
+  }
+
+  serializeMessage(): Buffer {
+    return Buffer.from(this.parsed.messageBytes);
+  }
+
+  addSignature(pubkey: SolanaPublicKeyInput, signature: Uint8Array | Buffer): void {
+    if (signature.length !== 64) {
+      throw new Error(`Invalid Ed25519 signature length: expected 64, got ${signature.length}`);
+    }
+    const targetB58 = new SolanaPublicKey(pubkey).toBase58();
+    const signerCount = this.parsed.header.numRequiredSignatures;
+    const slot = this.parsed.accountKeysBase58.slice(0, signerCount).indexOf(targetB58);
+    if (slot < 0) {
+      throw new Error(`Cannot add signature: ${targetB58} is not a required signer`);
+    }
+    while (this.signatures.length < signerCount) {
+      this.signatures.push(new Uint8Array(64));
+    }
+    this.signatures[slot] = new Uint8Array(signature);
+  }
+
+  serialize(opts?: { requireAllSignatures?: boolean; verifySignatures?: boolean }): Uint8Array {
+    const signerCount = this.parsed.header.numRequiredSignatures;
+    if (opts?.requireAllSignatures) {
+      for (let i = 0; i < signerCount; i++) {
+        const sig = this.signatures[i];
+        if (!sig || !sig.some((b) => b !== 0)) {
+          throw new Error(`Missing required signature for ${this.parsed.accountKeysBase58[i]}`);
+        }
+      }
+    }
+    if (opts?.verifySignatures) {
+      for (let i = 0; i < signerCount; i++) {
+        const sig = this.signatures[i];
+        if (sig && sig.some((b) => b !== 0)) {
+          const ok = ed25519.verify(sig, this.parsed.messageBytes, this.parsed.accountKeys[i]);
+          if (!ok) {
+            throw new Error(`Invalid Ed25519 signature for ${this.parsed.accountKeysBase58[i]}`);
+          }
+        }
+      }
+    }
+    const lenPrefix = encodeShortVecLen(this.signatures.length);
+    const out = new Uint8Array(
+      lenPrefix.length + this.signatures.length * 64 + this.parsed.messageBytes.length,
+    );
+    let offset = 0;
+    out.set(lenPrefix, offset);
+    offset += lenPrefix.length;
+    for (const sig of this.signatures) {
+      out.set(sig, offset);
+      offset += 64;
+    }
+    out.set(this.parsed.messageBytes, offset);
+    return out;
+  }
+}
+
+export function signSolanaWireTransaction(
+  rawBytes: Uint8Array,
+  secretKey64: Uint8Array,
+): Uint8Array {
+  const tx = WireSolanaTransaction.deserialize(rawBytes);
+  const seed = secretKey64.subarray(0, 32);
+  const pubBytes = secretKey64.subarray(32, 64);
+  const sig = ed25519.sign(tx.parsed.messageBytes, seed);
+  tx.addSignature(pubBytes, sig);
+  return tx.serialize();
+}
+
+// ---------------------------------------------------------------------------
+// SPL Token, Compute Budget & Memo Instruction Builders (for x402 Solana v0)
+// ---------------------------------------------------------------------------
+
+export function associatedTokenAddress(
+  mint: SolanaPublicKeyInput,
+  owner: SolanaPublicKeyInput,
+  tokenProgramId: SolanaPublicKeyInput = SPL_TOKEN_PROGRAM_ID_STR,
+): SolanaPublicKey {
+  const ownerPk = new SolanaPublicKey(owner);
+  const tokenProgPk = new SolanaPublicKey(tokenProgramId);
+  const mintPk = new SolanaPublicKey(mint);
+  return findProgramAddressSync(
+    [ownerPk.toBytes(), tokenProgPk.toBytes(), mintPk.toBytes()],
+    ASSOCIATED_TOKEN_PROGRAM_ID_STR,
+  )[0];
+}
+
+export function buildComputeBudgetUnitLimitInstruction(units: number): SolanaInstruction {
+  if (!Number.isInteger(units) || units < 1 || units > 1_400_000) {
+    throw new RangeError(`Invalid compute unit limit: ${units}`);
+  }
+  const data = Buffer.alloc(5);
+  data[0] = 2; // SetComputeUnitLimit
+  data.writeUInt32LE(units, 1);
+  return createTransactionInstruction({
+    programId: COMPUTE_BUDGET_PROGRAM_ID_STR,
+    keys: [],
+    data,
+  });
+}
+
+export const buildComputeBudgetSetLimitInstruction = buildComputeBudgetUnitLimitInstruction;
+
+export function buildComputeBudgetUnitPriceInstruction(
+  microLamports: bigint | number,
+): SolanaInstruction {
+  const value = typeof microLamports === "bigint" ? microLamports : BigInt(microLamports);
+  if (value < 0n || value > 0xffff_ffff_ffff_ffffn) {
+    throw new RangeError(`Invalid compute unit price microLamports: ${value}`);
+  }
+  const data = Buffer.alloc(9);
+  data[0] = 3; // SetComputeUnitPrice
+  new DataView(data.buffer, data.byteOffset + 1, 8).setBigUint64(0, value, true);
+  return createTransactionInstruction({
+    programId: COMPUTE_BUDGET_PROGRAM_ID_STR,
+    keys: [],
+    data,
+  });
+}
+
+export const buildComputeBudgetSetPriceInstruction = buildComputeBudgetUnitPriceInstruction;
+
+/**
+ * Build SPL Token `TransferChecked` (instruction tag `12`: `[12, amount_u64_le, decimals_u8]`).
+ * Accounts: `[source (w), mint (r), destination (w), authority (s)]`.
+ */
+export function buildSplTransferCheckedInstruction(args: {
+  source?: SolanaPublicKeyInput;
+  sourceAta?: SolanaPublicKeyInput;
+  mint: SolanaPublicKeyInput;
+  destination?: SolanaPublicKeyInput;
+  destinationAta?: SolanaPublicKeyInput;
+  owner: SolanaPublicKeyInput;
+  amount: bigint;
+  decimals: number;
+  tokenProgramId?: SolanaPublicKeyInput;
+}): SolanaInstruction {
+  const source = args.source ?? args.sourceAta;
+  const destination = args.destination ?? args.destinationAta;
+  if (!source || !destination) {
+    throw new TypeError("source/sourceAta and destination/destinationAta are required");
+  }
+  if (args.amount < 0n || args.amount > 0xffff_ffff_ffff_ffffn) {
+    throw new RangeError(`TransferChecked amount out of u64 range: ${args.amount}`);
+  }
+  if (!Number.isInteger(args.decimals) || args.decimals < 0 || args.decimals > 255) {
+    throw new RangeError(`Invalid SPL Token decimals: ${args.decimals}`);
+  }
+  const data = Buffer.alloc(10);
+  data[0] = 12; // SPL Token TransferChecked
+  new DataView(data.buffer, data.byteOffset + 1, 8).setBigUint64(0, args.amount, true);
+  data[9] = args.decimals;
+  return createTransactionInstruction({
+    programId: args.tokenProgramId ?? SPL_TOKEN_PROGRAM_ID_STR,
+    keys: [
+      { pubkey: source, isSigner: false, isWritable: true },
+      { pubkey: args.mint, isSigner: false, isWritable: false },
+      { pubkey: destination, isSigner: false, isWritable: true },
+      { pubkey: args.owner, isSigner: true, isWritable: false },
+    ],
+    data,
+  });
+}
+
+export function buildSplMemoInstruction(
+  memo: string,
+  signers: readonly SolanaPublicKeyInput[] = [],
+): SolanaInstruction {
+  return createTransactionInstruction({
+    programId: SPL_MEMO_PROGRAM_ID_STR,
+    keys: signers.map((pk) => ({ pubkey: pk, isSigner: true, isWritable: false })),
+    data: Buffer.from(memo, "utf8"),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Dependency Pure-Fetch Solana JSON-RPC Client (duck-types Connection)
+// ---------------------------------------------------------------------------
+
+export interface LightweightSolanaRpcClient {
+  readonly rpcEndpoint: string;
+  getGenesisHash(): Promise<string>;
+  getBalance(pubkey: SolanaPublicKeyInput, commitment?: string): Promise<number>;
+  getAccountInfo(
+    pubkey: SolanaPublicKeyInput,
+    commitment?: string,
+  ): Promise<{
+    owner: SolanaPublicKey;
+    data: Buffer;
+    lamports: number;
+    executable: boolean;
+    rentEpoch: number;
+  } | null>;
+  getLatestBlockhash(commitment?: string): Promise<SolanaBlockhashWithExpiry>;
+  sendRawTransaction(rawTx: Uint8Array | Buffer): Promise<string>;
+  confirmTransaction(
+    strategy: string | ({ signature: string } & Partial<SolanaBlockhashWithExpiry>),
+    commitment?: string,
+  ): Promise<{ value: { err: unknown } }>;
+}
+
+/**
+ * Pure-`fetch` Solana JSON-RPC client implementing the exact `Connection` subset
+ * used by `SwarmAgent`, `signAndBroadcast`, `verifyVow`, `x402`, and CLI tools.
+ * Avoids pulling `@solana/web3.js` (51 packages) on cold `npx` and lightweight installs.
+ */
+export function createSolanaJsonRpcClient(
+  rpcUrl: string,
+  fetchOrOpts?: FetchLike | { fetch?: FetchLike },
+): LightweightSolanaRpcClient {
+  const endpoint = rpcUrl.trim();
+  const fetchImpl =
+    typeof fetchOrOpts === "function" ? fetchOrOpts : fetchOrOpts?.fetch;
+  const resolvedFetch: FetchLike = fetchImpl
+    ? (input, init) => fetchImpl(input, init)
+    : (input, init) => globalThis.fetch(input, init);
+  let nextId = 1;
+
+  async function rpcCall<T>(method: string, params: unknown[]): Promise<T> {
+    const res = await resolvedFetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`Solana RPC ${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    const body = (await res.json()) as {
+      result?: T;
+      error?: { code?: number; message?: string; data?: unknown };
+    };
+    if (body.error) {
+      throw new Error(
+        `Solana RPC ${method} error (${body.error.code ?? "unknown"}): ${body.error.message ?? JSON.stringify(body.error)}`,
+      );
+    }
+    return body.result as T;
+  }
+
+  return {
+    rpcEndpoint: endpoint,
+    async getGenesisHash(): Promise<string> {
+      return rpcCall<string>("getGenesisHash", []);
+    },
+    async getBalance(pubkey: SolanaPublicKeyInput, commitment = "confirmed"): Promise<number> {
+      const addr = new SolanaPublicKey(pubkey).toBase58();
+      const res = await rpcCall<{ value: number }>("getBalance", [addr, { commitment }]);
+      return res.value;
+    },
+    async getAccountInfo(pubkey: SolanaPublicKeyInput, commitment = "confirmed") {
+      const addr = new SolanaPublicKey(pubkey).toBase58();
+      const res = await rpcCall<{
+        value: {
+          owner: string;
+          data: [string, string] | string;
+          lamports: number;
+          executable: boolean;
+          rentEpoch?: number;
+        } | null;
+      }>("getAccountInfo", [addr, { encoding: "base64", commitment }]);
+      if (!res?.value) return null;
+      const rawData = Array.isArray(res.value.data) ? res.value.data[0] : res.value.data;
+      return {
+        owner: asSolanaPublicKey(res.value.owner),
+        data: Buffer.from(rawData, "base64"),
+        lamports: res.value.lamports,
+        executable: res.value.executable,
+        rentEpoch: res.value.rentEpoch ?? 0,
+      };
+    },
+    async getLatestBlockhash(commitment = "confirmed"): Promise<SolanaBlockhashWithExpiry> {
+      const res = await rpcCall<{
+        value: { blockhash: string; lastValidBlockHeight: number };
+      }>("getLatestBlockhash", [{ commitment }]);
+      return res.value;
+    },
+    async sendRawTransaction(rawTx: Uint8Array | Buffer): Promise<string> {
+      const b64 = Buffer.from(rawTx).toString("base64");
+      return rpcCall<string>("sendTransaction", [
+        b64,
+        { encoding: "base64", preflightCommitment: "confirmed" },
+      ]);
+    },
+    async confirmTransaction(
+      strategy: string | ({ signature: string } & Partial<SolanaBlockhashWithExpiry>),
+      commitment = "confirmed",
+    ): Promise<{ value: { err: unknown } }> {
+      const signature = typeof strategy === "string" ? strategy : strategy.signature;
+      const maxAttempts = 40;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const res = await rpcCall<{
+          value: Array<{ err: unknown; confirmationStatus?: string } | null>;
+        }>("getSignatureStatuses", [[signature], { searchTransactionHistory: true }]);
+        const status = res?.value?.[0];
+        if (status) {
+          if (status.err) {
+            return { value: { err: status.err } };
+          }
+          if (
+            status.confirmationStatus === "finalized" ||
+            (commitment !== "finalized" && status.confirmationStatus === "confirmed")
+          ) {
+            return { value: { err: null } };
+          }
+        }
+        await new Promise<void>((r) => globalThis.setTimeout(r, 1_000));
+      }
+      throw new Error(`Transaction ${signature} was not confirmed within ${maxAttempts}s`);
+    },
+  };
+}

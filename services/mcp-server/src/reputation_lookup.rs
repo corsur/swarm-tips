@@ -38,8 +38,30 @@ fn network(raw: Option<&String>) -> Result<&str, &'static str> {
     }
 }
 
+const CACHE_CONTROL_PUBLIC: &str = "public, max-age=30, stale-while-revalidate=120";
+
 fn response(status: StatusCode, body: serde_json::Value) -> axum::response::Response {
-    (status, [("Access-Control-Allow-Origin", "*")], Json(body)).into_response()
+    if status == StatusCode::OK {
+        (
+            status,
+            [
+                ("Access-Control-Allow-Origin", "*"),
+                ("Cache-Control", CACHE_CONTROL_PUBLIC),
+            ],
+            Json(body),
+        )
+            .into_response()
+    } else {
+        (status, [("Access-Control-Allow-Origin", "*")], Json(body)).into_response()
+    }
+}
+
+fn build_reputation_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 pub fn handler(
@@ -47,7 +69,7 @@ pub fn handler(
     mainnet: String,
     devnet: String,
 ) -> axum::routing::MethodRouter {
-    let client = reqwest::Client::new();
+    let client = build_reputation_http_client();
     axum::routing::get(
         move |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| {
             let db = Arc::clone(&db);
@@ -75,14 +97,26 @@ pub fn handler(
                         )
                     }
                 };
-                let result = async {
-                let (web_position, extensions_received) = if wallet.starts_with("0x") { (None,0) } else {
-                    crate::web_position::try_agent_web_position(&client,rpc,&wallet).await?
+                let web_fut = async {
+                    if wallet.starts_with("0x") {
+                        Ok((None, 0))
+                    } else {
+                        crate::web_position::try_agent_web_position(&client, rpc, &wallet).await
+                    }
                 };
-                let eigentrust = crate::reputation::try_get_agent_reputation(&db,&wallet).await?;
-                Ok::<_,anyhow::Error>(serde_json::json!({"wallet":wallet,"web_position":web_position,
-                    "extensions_received":extensions_received,"has_standing":web_position.is_some_and(|p| p.is_finite() && p > 1e-12) && extensions_received >= 1,"eigentrust":eigentrust}))
-            }.await;
+                let rep_fut = crate::reputation::try_get_agent_reputation(&db, &wallet);
+                let (web_res, rep_res) = tokio::join!(web_fut, rep_fut);
+                let result = (|| -> anyhow::Result<serde_json::Value> {
+                    let (web_position, extensions_received) = web_res?;
+                    let eigentrust = rep_res?;
+                    Ok(serde_json::json!({
+                        "wallet": wallet,
+                        "web_position": web_position,
+                        "extensions_received": extensions_received,
+                        "has_standing": web_position.is_some_and(|p| p.is_finite() && p > 1e-12) && extensions_received >= 1,
+                        "eigentrust": eigentrust,
+                    }))
+                })();
                 match result {
                     Ok(body) => response(StatusCode::OK, body),
                     Err(error) => {
@@ -127,5 +161,18 @@ mod tests {
             wallet_address(&format!("eip155:84532:{evm}")).unwrap(),
             evm.to_lowercase()
         );
+    }
+
+    #[test]
+    fn ok_responses_include_public_cache_control_and_errors_omit_it() {
+        let ok = response(StatusCode::OK, serde_json::json!({"ok": true}));
+        assert_eq!(
+            ok.headers()
+                .get("Cache-Control")
+                .and_then(|v| v.to_str().ok()),
+            Some(CACHE_CONTROL_PUBLIC)
+        );
+        let err = response(StatusCode::BAD_REQUEST, serde_json::json!({"error": "bad"}));
+        assert!(err.headers().get("Cache-Control").is_none());
     }
 }

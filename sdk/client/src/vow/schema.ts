@@ -1,4 +1,4 @@
-import { PublicKey } from "@solana/web3.js";
+import bs58 from "bs58";
 import type { AasV1Attestation, FailureReason } from "./types.js";
 
 /**
@@ -62,7 +62,7 @@ export function checkSchema(input: unknown): FailureReason | null {
 function isPubkey(v: unknown): boolean {
   if (typeof v !== "string" || v.length === 0) return false;
   try {
-    const bytes = new PublicKey(v).toBytes();
+    const bytes = bs58.decode(v);
     return bytes.length === 32;
   } catch {
     return false;

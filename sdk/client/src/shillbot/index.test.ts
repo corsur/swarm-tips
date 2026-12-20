@@ -9,7 +9,7 @@ import {
 import { readFileSync } from "node:fs";
 import { sha256 } from "js-sha256";
 import { describe, expect, it } from "vitest";
-import { BN } from "../contracts/index.js";
+import { BN } from "@coral-xyz/anchor";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
   SHILLBOT_PROGRAM_ID,

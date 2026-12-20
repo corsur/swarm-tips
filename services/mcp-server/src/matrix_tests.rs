@@ -322,6 +322,7 @@ mod search_matrix {
         category: None,
         currency: None,
         provenance: None,
+        live_only: false,
     };
 
     #[test]
@@ -336,6 +337,7 @@ mod search_matrix {
                         category: cat,
                         currency: cur,
                         provenance: prov,
+                        live_only: false,
                     };
                     let hits = index.search("protocol", &filters, 100);
                     let expected = 24
@@ -377,6 +379,7 @@ mod search_matrix {
             category: Some("payment"),
             currency: Some("sol"),
             provenance: Some("external"),
+            live_only: false,
         };
         let hits = index.search("protocol", &filters, 10);
         assert_eq!(hits.len(), 3);
@@ -399,6 +402,7 @@ mod search_matrix {
                 category: None,
                 currency: None,
                 provenance: prov,
+                live_only: false,
             };
             assert!(
                 index

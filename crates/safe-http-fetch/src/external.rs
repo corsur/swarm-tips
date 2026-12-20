@@ -465,18 +465,10 @@ impl ExternalProviderPolicy {
         }
         for scheme in &self.allowed_schemes {
             let s = scheme.to_ascii_lowercase();
-            let allowed = if s == "https" {
-                true
-            } else {
-                #[cfg(any(test, feature = "test-loopback"))]
-                {
-                    s == "http" && self.allow_loopback_for_tests
-                }
-                #[cfg(not(any(test, feature = "test-loopback")))]
-                {
-                    false
-                }
-            };
+            #[cfg(any(test, feature = "test-loopback"))]
+            let allowed = s == "https" || (s == "http" && self.allow_loopback_for_tests);
+            #[cfg(not(any(test, feature = "test-loopback")))]
+            let allowed = s == "https";
             if !allowed {
                 return Err(ExternalFetchError::InvalidPolicy(format!(
                     "scheme {scheme:?} is not permitted in ExternalProviderPolicy"

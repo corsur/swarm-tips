@@ -26,6 +26,7 @@ use crate::discovery::models::{
 use anyhow::{Context, Result};
 use chrono::Utc;
 use firestore::FirestoreDb;
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -34,11 +35,18 @@ use std::sync::Arc;
 /// cap is lower.
 pub const MAX_SERVERS_PER_CYCLE: usize = 50;
 
+/// Skip re-probing servers whose Layer 3 telemetry is fresher than 7 days so
+/// repeated daily cycles make forward progress across the whole catalog.
+const REPROBE_INTERVAL_DAYS: i64 = 7;
+
+/// Maximum concurrent server probes in one Layer 3 pass.
+const DEEP_ANALYSIS_CONCURRENCY: usize = 6;
+
 const USER_AGENT: &str = "SwarmTipsDiscovery/0.1 (+https://swarm.tips)";
 
-/// Run a Layer 3 pass over the top earning candidates, write results back
-/// to Firestore. Caller is responsible for picking which servers to analyze
-/// — see `select_top_candidates`.
+/// Run a Layer 3 pass over the selected candidates with bounded concurrency
+/// (`buffer_unordered(6)`) and write results back to Firestore. Caller is
+/// responsible for picking which servers to analyze — see `select_top_candidates`.
 async fn run_deep_analysis_opt(
     db: Option<&FirestoreDb>,
     http: &reqwest::Client,
@@ -47,40 +55,63 @@ async fn run_deep_analysis_opt(
 ) -> Result<DeepAnalysisSummary> {
     let started = std::time::Instant::now();
     let total = candidates.len();
+
+    let outcomes: Vec<(bool, usize, bool, bool)> = stream::iter(candidates.iter().cloned())
+        .map(|server| async move {
+            let analysis = analyze_one(http, &server, github_token).await;
+            let was_probed = analysis.probed;
+            let addrs = if was_probed {
+                analysis.extracted_addresses.len()
+            } else {
+                0
+            };
+
+            let mut wrote = false;
+            let mut write_err = false;
+            if let Some(db_ref) = db {
+                let mut updated = server;
+                updated.layer3_analysis = Some(analysis);
+                let slug = updated.slug();
+                match db_ref
+                    .fluent()
+                    .update()
+                    .in_col(MCP_SERVERS_COLLECTION)
+                    .document_id(&slug)
+                    .object(&updated)
+                    .execute::<()>()
+                    .await
+                {
+                    Ok(_) => wrote = true,
+                    Err(e) => {
+                        write_err = true;
+                        tracing::warn!(slug, error = %e, "layer3 write failed");
+                    }
+                }
+            }
+            (was_probed, addrs, wrote, write_err)
+        })
+        .buffer_unordered(DEEP_ANALYSIS_CONCURRENCY)
+        .collect()
+        .await;
+
     let mut probed = 0usize;
     let mut skipped = 0usize;
     let mut writes = 0usize;
     let mut write_errors = 0usize;
     let mut addresses_found = 0usize;
 
-    for server in candidates {
-        let analysis = analyze_one(http, server, github_token).await;
-        if !analysis.probed {
-            skipped = skipped.saturating_add(1);
-        } else {
+    for (was_probed, addrs, wrote, write_err) in outcomes {
+        if was_probed {
             probed = probed.saturating_add(1);
-            addresses_found = addresses_found.saturating_add(analysis.extracted_addresses.len());
+            addresses_found = addresses_found.saturating_add(addrs);
+        } else {
+            skipped = skipped.saturating_add(1);
         }
-
-        if let Some(db_ref) = db {
-            let mut updated = server.clone();
-            updated.layer3_analysis = Some(analysis);
-            let slug = updated.slug();
-            match db_ref
-                .fluent()
-                .update()
-                .in_col(MCP_SERVERS_COLLECTION)
-                .document_id(&slug)
-                .object(&updated)
-                .execute::<()>()
-                .await
-            {
-                Ok(_) => writes = writes.saturating_add(1),
-                Err(e) => {
-                    write_errors = write_errors.saturating_add(1);
-                    tracing::warn!(slug, error = %e, "layer3 write failed");
-                }
-            }
+        if wrote {
+            writes = writes.saturating_add(1);
+        }
+        if write_err {
+            write_errors = write_errors.saturating_add(1);
         }
     }
 
@@ -107,17 +138,31 @@ async fn run_deep_analysis_opt(
     })
 }
 
-/// Pick the top N earning candidates to deep-analyze. Sort key: source_count
-/// desc (multi-source agreement is the strongest priority signal we have
-/// without authenticated metrics), then by name for stable ordering.
+/// Pick the top N candidates to deep-analyze: earning candidates, multi-source
+/// servers (`source_count >= 2`), or servers with a live remote endpoint
+/// (`endpoint.is_some()`), skipping any server already probed within the last
+/// 7 days so cycles cover the catalog rather than re-probing the same head.
+/// Sort key: `source_count` desc, earning candidate desc, live endpoint desc,
+/// then `name` asc for stable ordering.
 pub fn select_top_candidates(servers: Vec<EnrichedServer>, n: usize) -> Vec<EnrichedServer> {
+    let cutoff = Utc::now()
+        .checked_sub_signed(chrono::Duration::days(REPROBE_INTERVAL_DAYS))
+        .unwrap_or_else(Utc::now);
     let mut candidates: Vec<EnrichedServer> = servers
         .into_iter()
-        .filter(|s| s.is_earning_candidate())
+        .filter(|s| {
+            (s.is_earning_candidate() || s.source_count >= 2 || s.endpoint.is_some())
+                && !s
+                    .layer3_analysis
+                    .as_ref()
+                    .is_some_and(|l3| l3.probed && l3.probed_at > cutoff)
+        })
         .collect();
     candidates.sort_by(|a, b| {
         b.source_count
             .cmp(&a.source_count)
+            .then_with(|| b.is_earning_candidate().cmp(&a.is_earning_candidate()))
+            .then_with(|| b.endpoint.is_some().cmp(&a.endpoint.is_some()))
             .then_with(|| a.name.cmp(&b.name))
     });
     candidates.truncate(n);
@@ -608,11 +653,14 @@ pub async fn run_layer3_pass(
     )
     .await?;
 
-    // Invalidate the cache so subsequent /earning-candidates and /primitives
-    // calls re-read from Firestore and pick up the new Layer 3 fields.
+    // Invalidate the cache and BM25 search index so subsequent /earning-candidates,
+    // /primitives, and /search calls pick up the new Layer 3 fields.
     {
         let mut cache = state.cache.lock().await;
         *cache = None;
+        drop(cache);
+        let mut idx = state.search_index.lock().await;
+        *idx = None;
     }
 
     Ok(summary)
@@ -791,6 +839,85 @@ mod tests {
         assert_eq!(top[0].name, "aaa"); // 3 sources, alphabetically first
         assert_eq!(top[1].name, "bbb"); // 3 sources, second alphabetically
         assert_eq!(top[2].name, "ccc"); // 2 sources
+    }
+
+    #[test]
+    fn select_top_candidates_broadens_to_multi_source_and_live_endpoints_and_skips_recently_probed()
+    {
+        use crate::discovery::models::{Layer1Classification, Layer3Analysis};
+
+        let base = |name: &str| EnrichedServer {
+            name: name.to_string(),
+            title: None,
+            description: None,
+            endpoint: None,
+            transport: None,
+            npm_package: None,
+            github_repo: None,
+            sources: vec!["x".into()],
+            source_count: 1,
+            upstream_quality_score: None,
+            upstream_visitors_estimate: None,
+            classification: Layer1Classification {
+                category: None,
+                cash_flow_direction: None,
+                currencies: vec![],
+                value_to_swarm: None,
+                confident: false,
+                matched_signals: vec![],
+            },
+            layer2_classification: None,
+            layer3_analysis: None,
+            first_seen_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+        };
+
+        let plain_single = base("plain-single");
+
+        let mut multi_source = base("multi-source");
+        multi_source.source_count = 2;
+
+        let mut live_endpoint = base("live-endpoint");
+        live_endpoint.endpoint = Some("https://live.example/mcp".into());
+
+        let mut fresh_probed = base("fresh-probed");
+        fresh_probed.source_count = 5;
+        fresh_probed.layer3_analysis = Some(Layer3Analysis {
+            probed: true,
+            probed_at: chrono::Utc::now()
+                .checked_sub_signed(chrono::Duration::days(2))
+                .expect("fresh timestamp"),
+            npm_weekly_downloads: Some(100),
+            github_stars: Some(50),
+            readme_excerpt: Some("excerpt".into()),
+            extracted_addresses: vec![],
+        });
+
+        let mut stale_probed = base("stale-probed");
+        stale_probed.source_count = 4;
+        stale_probed.layer3_analysis = Some(Layer3Analysis {
+            probed: true,
+            probed_at: chrono::Utc::now()
+                .checked_sub_signed(chrono::Duration::days(10))
+                .expect("stale timestamp"),
+            npm_weekly_downloads: Some(10),
+            github_stars: Some(5),
+            readme_excerpt: Some("excerpt".into()),
+            extracted_addresses: vec![],
+        });
+
+        let selected = select_top_candidates(
+            vec![
+                plain_single,
+                multi_source,
+                live_endpoint,
+                fresh_probed,
+                stale_probed,
+            ],
+            10,
+        );
+        let names: Vec<&str> = selected.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["stale-probed", "multi-source", "live-endpoint"]);
     }
 
     // -----------------------------------------------------------------------

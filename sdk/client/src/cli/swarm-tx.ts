@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises";
-import { Connection } from "@solana/web3.js";
 import {
   buildTransaction,
   inspectTransaction,
@@ -9,6 +8,7 @@ import {
   type BuildRequest,
   type TransactionIntent,
 } from "../shillbot/index.js";
+import { createSolanaJsonRpcClient } from "../solana/primitives.js";
 
 async function input(): Promise<Record<string, unknown>> {
   const path = process.argv[3];
@@ -51,7 +51,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "broadcast") {
-    const connection = new Connection(String(value.rpcUrl), "confirmed");
+    const connection = createSolanaJsonRpcClient(String(value.rpcUrl));
     // Broadcast accepts only an already-signed wire transaction. The callback
     // returns it unchanged; the SDK never reads private-key files.
     const signature = await signAndBroadcast(

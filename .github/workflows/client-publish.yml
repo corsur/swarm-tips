@@ -51,6 +51,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/swarm-client"
           pnpm --filter @swarm-tips/client pack --pack-destination "$RUNNER_TEMP/swarm-client"
+          node sdk/client/scripts/check-readme-snippets.mjs
           package_version="$(node --input-type=module -e "import pkg from './sdk/client/package.json' with { type: 'json' }; process.stdout.write(pkg.version)")"
           package_tarball="$RUNNER_TEMP/swarm-client/swarm-tips-client-${package_version}.tgz"
           pnpm --filter @swarm-tips/client verify:packed "$package_tarball"

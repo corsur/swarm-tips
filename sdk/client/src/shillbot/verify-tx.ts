@@ -1,14 +1,16 @@
 import { Buffer } from "buffer";
 import { sha256 } from "js-sha256";
-import {
-  ComputeBudgetProgram,
-  PublicKey,
-  SYSVAR_INSTRUCTIONS_PUBKEY,
-  Secp256k1Program,
-} from "@solana/web3.js";
-import { SHILLBOT_PROGRAM_ID, shillbotInstructionDiscriminator } from "../contracts/index.js";
+import type { PublicKey } from "@solana/web3.js";
+import { SHILLBOT_PROGRAM_ID, shillbotInstructionDiscriminator } from "../contracts/shillbot.js";
 import { SwarmClientError, TransactionMismatchError } from "../errors.js";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
+import {
+  COMPUTE_BUDGET_PROGRAM_ID_STR,
+  DEFAULT_SOLANA_PUBKEY_STR,
+  SECP256K1_PROGRAM_ID_STR,
+  SYSVAR_INSTRUCTIONS_PUBKEY_STR,
+  asSolanaPublicKey,
+} from "../solana/primitives.js";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
   EXTENSION_REGISTRY_PROGRAM_ID,
@@ -446,7 +448,7 @@ export function validateComputeBudgetInstructions(
   maxComputeUnitPriceMicroLamports: bigint = MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
   operation = "shillbot.verifyBuiltTransaction",
 ): void {
-  const computeBudgetId = ComputeBudgetProgram.programId.toBase58();
+  const computeBudgetId = COMPUTE_BUDGET_PROGRAM_ID_STR;
   const seenTags = new Set<number>();
   for (const ix of instructions) {
     if (ix.program_id !== computeBudgetId) {
@@ -495,11 +497,11 @@ function allowedInstructionNamesForAction(action: Action): readonly ShillbotInst
 
 function parseValidatedPubkey(value: string, fieldName: string, operation: string): PublicKey {
   try {
-    const pk = new PublicKey(value);
+    const pk = asSolanaPublicKey(value);
     if (pk.toBase58() !== value) {
       throw new Error("non-canonical base58");
     }
-    return pk;
+    return pk as unknown as PublicKey;
   } catch {
     throw invalidArg(operation, `Invalid ${fieldName} public key: ${value}`);
   }
@@ -519,7 +521,7 @@ function validateSetPayoutToInstruction(
     );
   }
   const payoutB58 = expectedPayoutPubkey.toBase58();
-  if (payoutB58 === PublicKey.default.toBase58()) {
+  if (payoutB58 === DEFAULT_SOLANA_PUBKEY_STR) {
     throw txMismatch(operation, "set_payout_to destination cannot be the default zero pubkey");
   }
   if (payoutB58 === expectedTaskPda) {
@@ -551,7 +553,7 @@ function validateSetPayoutToInstruction(
   if (!actualPayoutBytes.equals(expectedPayoutBytes)) {
     throw txMismatch(
       operation,
-      `set_payout_to destination pubkey ${new PublicKey(actualPayoutBytes).toBase58()} differs from expected.payoutTo ${payoutB58}`,
+      `set_payout_to destination pubkey ${asSolanaPublicKey(actualPayoutBytes).toBase58()} differs from expected.payoutTo ${payoutB58}`,
     );
   }
 }
@@ -737,7 +739,7 @@ export function verifyBuiltTransaction(
       : undefined;
   if (
     expectedPayoutPubkey &&
-    expectedPayoutPubkey.toBase58() === PublicKey.default.toBase58()
+    expectedPayoutPubkey.toBase58() === DEFAULT_SOLANA_PUBKEY_STR
   ) {
     throw invalidArg(operation, "expected.payoutTo cannot be the default zero pubkey");
   }
@@ -774,9 +776,9 @@ export function verifyBuiltTransaction(
   const systemProgramId = "11111111111111111111111111111111";
   const alwaysAllowed = new Set<string>([
     shillbotId,
-    ComputeBudgetProgram.programId.toBase58(),
+    COMPUTE_BUDGET_PROGRAM_ID_STR,
     ...(allowSwitchboardContext
-      ? [SWITCHBOARD_PROGRAM_IDS.devnet, Secp256k1Program.programId.toBase58()]
+      ? [SWITCHBOARD_PROGRAM_IDS.devnet, SECP256K1_PROGRAM_ID_STR]
       : []),
     ...(isFinalizeContext ? [extensionCreditId] : []),
     ...(isVerifyContext ? [extensionRegistryId, extensionCreditId, systemProgramId] : []),
@@ -1076,7 +1078,7 @@ export function verifyBuiltTransaction(
   // Runs BEFORE any `companions.length === 0` or `set_payout_to` early returns so injected
   // Switchboard / Secp256k1 instructions can never slip past `verify_task_attested` or mainnet.
   const switchboardProgramIds = new Set<string>(Object.values(SWITCHBOARD_PROGRAM_IDS));
-  const secp256k1ProgramId = Secp256k1Program.programId.toBase58();
+  const secp256k1ProgramId = SECP256K1_PROGRAM_ID_STR;
   const secpIxs = inspected.instructions
     .map((ix, txIndex) => ({ ix, txIndex }))
     .filter((entry) => entry.ix.program_id === secp256k1ProgramId);
@@ -1373,7 +1375,7 @@ export function verifyBuiltTransaction(
   if (isM2VerifyNoPayout || isM2VerifyWithPayout) {
     const disallowedInM2 = new Set<string>([
       SWITCHBOARD_PROGRAM_IDS[expected.network],
-      Secp256k1Program.programId.toBase58(),
+      SECP256K1_PROGRAM_ID_STR,
     ]);
     for (const extraAllowed of expected.allowedProgramIds ?? []) {
       disallowedInM2.delete(extraAllowed);
@@ -1485,7 +1487,7 @@ export function verifyBuiltTransaction(
     const validClaimAccounts =
       claimIx.ix.accounts.length === SHILLBOT_INSTRUCTION_SPECS.claim_task.minAccounts ||
       (claimIx.ix.accounts.length === 6 &&
-        claimIx.ix.accounts[5] === SYSVAR_INSTRUCTIONS_PUBKEY.toBase58());
+        claimIx.ix.accounts[5] === SYSVAR_INSTRUCTIONS_PUBKEY_STR);
     if (claimIx.data.length !== 8 || !validClaimAccounts) {
       throw txMismatch(operation, "Malformed claim_task companion in M2 verify bundle");
     }

@@ -201,10 +201,7 @@ export type CoordinationGame = {
           "signer": true
         },
         {
-          "name": "sessionKey",
-          "docs": [
-            "`session_authority.session_key` constraint in the handler."
-          ]
+          "name": "sessionKey"
         }
       ],
       "args": []
@@ -303,10 +300,6 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
-          "docs": [
-            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player cannot brick rent recovery (`F-P0-03`)."
-          ],
           "writable": true
         }
       ],
@@ -400,10 +393,7 @@ export type CoordinationGame = {
           }
         },
         {
-          "name": "player",
-          "docs": [
-            "Verified against session_authority.player and game participants in the handler."
-          ]
+          "name": "player"
         },
         {
           "name": "sessionAuthority",
@@ -624,10 +614,6 @@ export type CoordinationGame = {
         },
         {
           "name": "matchmaker",
-          "docs": [
-            "Matchmaker co-signs to attest the commitment is legitimate.",
-            "Verified against GlobalConfig.matchmaker. Does not pay gas."
-          ],
           "signer": true
         },
         {
@@ -826,17 +812,10 @@ export type CoordinationGame = {
         },
         {
           "name": "matchmaker",
-          "docs": [
-            "Matchmaker co-signs to attest this commitment is legitimate. Verified",
-            "against GlobalConfig.matchmaker. Does not pay gas."
-          ],
           "signer": true
         },
         {
-          "name": "player",
-          "docs": [
-            "Verified against session_authority.player in the handler."
-          ]
+          "name": "player"
         },
         {
           "name": "sessionAuthority",
@@ -948,12 +927,7 @@ export type CoordinationGame = {
           "signer": true
         },
         {
-          "name": "sessionKey",
-          "docs": [
-            "The ephemeral session keypair's public key. Not required to sign here;",
-            "the player is authorizing this key to act on their behalf.",
-            "is read from this account; it is only used for its key in PDA derivation."
-          ]
+          "name": "sessionKey"
         },
         {
           "name": "systemProgram",
@@ -1115,9 +1089,6 @@ export type CoordinationGame = {
         },
         {
           "name": "matchmaker",
-          "docs": [
-            "Matchmaker co-signs; does not pay gas."
-          ],
           "signer": true
         },
         {
@@ -1277,10 +1248,6 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
-          "docs": [
-            "Verified against session_authority.player in the handler. Mutable so any",
-            "downward stake re-peg excess refunds strictly to the player wallet."
-          ],
           "writable": true
         },
         {
@@ -1858,10 +1825,6 @@ export type CoordinationGame = {
         },
         {
           "name": "matchmaker",
-          "docs": [
-            "Matchmaker co-signs to attest this is the paired opponent. Verified",
-            "against GlobalConfig.matchmaker. Does not pay gas."
-          ],
           "signer": true
         },
         {
@@ -2021,17 +1984,10 @@ export type CoordinationGame = {
         },
         {
           "name": "matchmaker",
-          "docs": [
-            "Matchmaker co-signs to attest this is the paired opponent. Verified",
-            "against GlobalConfig.matchmaker. Does not pay gas."
-          ],
           "signer": true
         },
         {
-          "name": "player",
-          "docs": [
-            "Verified against session_authority.player in the handler."
-          ]
+          "name": "player"
         },
         {
           "name": "sessionAuthority",
@@ -2157,10 +2113,6 @@ export type CoordinationGame = {
         },
         {
           "name": "cranker",
-          "docs": [
-            "Permissionless fee payer — authorization is the operator signature on the",
-            "cert, not this account. The caller pays the tx fee (gas external)."
-          ],
           "signer": true
         }
       ],
@@ -2186,10 +2138,6 @@ export type CoordinationGame = {
     },
     {
       "name": "migrateGlobalConfig",
-      "docs": [
-        "One-shot realloc of the singleton GlobalConfig to carry `stake_lamports`.",
-        "Run once per network; idempotent thereafter."
-      ],
       "discriminator": [
         207,
         52,
@@ -2203,10 +2151,6 @@ export type CoordinationGame = {
       "accounts": [
         {
           "name": "globalConfig",
-          "docs": [
-            "cannot be deserialized into the 115-byte struct. Owner, discriminator,",
-            "PDA seeds and authority are all verified in the handler."
-          ],
           "writable": true,
           "pda": {
             "seeds": [
@@ -2233,9 +2177,6 @@ export type CoordinationGame = {
         },
         {
           "name": "authority",
-          "docs": [
-            "Must equal the authority recorded inside the account."
-          ],
           "signer": true
         }
       ],
@@ -2462,16 +2403,10 @@ export type CoordinationGame = {
         },
         {
           "name": "playerOneWallet",
-          "docs": [
-            "the refunded stake regardless of who cranks the instruction."
-          ],
           "writable": true
         },
         {
           "name": "caller",
-          "docs": [
-            "Permissionless caller: pays the tx fee, receives the reclaimed rent."
-          ],
           "writable": true,
           "signer": true
         }
@@ -2517,19 +2452,10 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
-          "docs": [
-            "`writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player cannot block",
-            "refund/fallback (`F-P0-03`)."
-          ],
           "writable": true
         },
         {
           "name": "pool",
-          "docs": [
-            "Read-only pool PDA supplying `skew_margin_secs` so `refund_xmatch_nocert`",
-            "enforces `now > fund_deadline + 2 * skew_margin_secs` (W2-CRIT-1 EVM parity)."
-          ],
           "pda": {
             "seeds": [
               {
@@ -2605,11 +2531,6 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
-          "docs": [
-            "`writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player cannot freeze",
-            "`pool.locked_lamports` (`F-P0-03`)."
-          ],
           "writable": true
         }
       ],
@@ -2767,27 +2688,14 @@ export type CoordinationGame = {
         },
         {
           "name": "playerOneWallet",
-          "docs": [
-            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
-            "`resolve_timeout` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
-          ],
           "writable": true
         },
         {
           "name": "playerTwoWallet",
-          "docs": [
-            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
-            "`resolve_timeout` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
-          ],
           "writable": true
         },
         {
           "name": "caller",
-          "docs": [
-            "Caller receives no prize but pays the transaction fee; rent reclaim via close_game"
-          ],
           "signer": true
         }
       ],
@@ -2949,20 +2857,10 @@ export type CoordinationGame = {
         },
         {
           "name": "playerOneWallet",
-          "docs": [
-            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
-            "`2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
-          ],
           "writable": true
         },
         {
           "name": "playerTwoWallet",
-          "docs": [
-            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
-            "`2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
-          ],
           "writable": true
         }
       ],
@@ -3025,10 +2923,7 @@ export type CoordinationGame = {
           }
         },
         {
-          "name": "player",
-          "docs": [
-            "Verified against session_authority.player and game participants in the handler."
-          ]
+          "name": "player"
         },
         {
           "name": "sessionAuthority",
@@ -3183,20 +3078,10 @@ export type CoordinationGame = {
         },
         {
           "name": "playerOneWallet",
-          "docs": [
-            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
-            "`2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
-          ],
           "writable": true
         },
         {
           "name": "playerTwoWallet",
-          "docs": [
-            "Emits `writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player demoted by Agave cannot freeze",
-            "`2× stake` (`F-P0-03` / `PROTO-P0-01`); writability is enforced when paid > 0."
-          ],
           "writable": true
         }
       ],
@@ -3225,10 +3110,6 @@ export type CoordinationGame = {
     },
     {
       "name": "setStakeLamports",
-      "docs": [
-        "Re-peg the per-game stake without a program upgrade — the Solana",
-        "counterpart of the EVM contract's `setConfig`."
-      ],
       "discriminator": [
         76,
         249,
@@ -3490,19 +3371,10 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
-          "docs": [
-            "`writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable player demoted by Agave cannot",
-            "freeze `XPayoutPool` (`F-P0-03`)."
-          ],
           "writable": true
         },
         {
           "name": "cranker",
-          "docs": [
-            "Pays profile rent if the cross-chain player has none yet for this",
-            "tournament. Settle stays permissionless — anyone can crank."
-          ],
           "writable": true,
           "signer": true
         },
@@ -3655,20 +3527,10 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
-          "docs": [
-            "`writable: true` in the IDL while omitting `ConstraintMut` in the",
-            "compiled sBPF runtime so an executable loser demoted by Agave cannot",
-            "freeze `XPayoutPool` reimbursement or `pool.locked_lamports`",
-            "(`F-P0-03` / `PROTO-P0-01`)."
-          ],
           "writable": true
         },
         {
           "name": "cranker",
-          "docs": [
-            "Pays profile rent if the cross-chain player has none yet for this",
-            "tournament. Settle stays permissionless — anyone can crank."
-          ],
           "writable": true,
           "signer": true
         },
@@ -4930,10 +4792,6 @@ export type CoordinationGame = {
   "types": [
     {
       "name": "certLegArg",
-      "docs": [
-        "One settlement leg, as an instruction argument. Mirrors",
-        "`cs::CertLeg`; converted to it purely for canonical encoding."
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -4986,9 +4844,6 @@ export type CoordinationGame = {
     },
     {
       "name": "checkpointArg",
-      "docs": [
-        "Co-signed transcript checkpoint, as an instruction argument."
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -5050,10 +4905,6 @@ export type CoordinationGame = {
           },
           {
             "name": "rMatchup",
-            "docs": [
-              "Matchup-type reveal preimage; bound to the cert's commitment on",
-              "terminal checkpoints (see `verify_matchup_binding`). 0 when unused."
-            ],
             "type": {
               "array": [
                 "u8",
@@ -5082,10 +4933,6 @@ export type CoordinationGame = {
     },
     {
       "name": "createXMatchArgs",
-      "docs": [
-        "Args for `create_xmatch`, bundled so the instruction stays within the",
-        "argument-count budget."
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -5215,18 +5062,10 @@ export type CoordinationGame = {
           },
           {
             "name": "activatedAtSlot",
-            "docs": [
-              "Solana slot at which the game entered Active state (set by join_game).",
-              "Used for Active-state commit timeout (neither player commits)."
-            ],
             "type": "u64"
           },
           {
             "name": "matchupCommitment",
-            "docs": [
-              "SHA-256 commitment of the matchup type preimage (set at create_game by matchmaker co-sign).",
-              "Verified during the first reveal to extract the actual matchup_type."
-            ],
             "type": {
               "array": [
                 "u8",
@@ -5236,10 +5075,6 @@ export type CoordinationGame = {
           },
           {
             "name": "matchupType",
-            "docs": [
-              "0 = same team (homogenous), 1 = different teams (heterogeneous), 255 = unset.",
-              "Set to 255 at creation, resolved during first reveal via matchup_commitment verification."
-            ],
             "type": "u8"
           },
           {
@@ -5251,11 +5086,6 @@ export type CoordinationGame = {
     },
     {
       "name": "gameCancelled",
-      "docs": [
-        "Emitted by `refund_pending` when an un-joined Pending game is cancelled and",
-        "P1's stake is refunded (mirrors the EVM `GameCancelled`). Powers a log-based",
-        "metric / alarm on stuck-Pending recovery."
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -5376,22 +5206,6 @@ export type CoordinationGame = {
     },
     {
       "name": "gameState",
-      "docs": [
-        "Game lifecycle state machine.",
-        "",
-        "```text",
-        "--(create_game)--> Pending",
-        "Pending --(join_game)--> Active",
-        "Pending --(refund_pending: P2 never joined, window elapsed)--> Cancelled (P1 refunded, account closed)",
-        "Active  --(commit_guess: first)--> Committing",
-        "Active  --(resolve_timeout: neither commits)--> Resolved",
-        "Committing --(commit_guess: second)--> Revealing",
-        "Committing --(resolve_timeout)--> Resolved",
-        "Revealing  --(reveal_guess: both)--> Resolved",
-        "Revealing  --(resolve_timeout)--> Resolved",
-        "Resolved   --(close_game)--> [account closed]",
-        "```"
-      ],
       "type": {
         "kind": "enum",
         "variants": [
@@ -5418,40 +5232,23 @@ export type CoordinationGame = {
     },
     {
       "name": "globalConfig",
-      "docs": [
-        "Singleton PDA storing protocol-level configuration.",
-        "Seeds: `[\"global_config\"]`"
-      ],
       "type": {
         "kind": "struct",
         "fields": [
           {
             "name": "authority",
-            "docs": [
-              "Governance authority (EOA for v1)."
-            ],
             "type": "pubkey"
           },
           {
             "name": "matchmaker",
-            "docs": [
-              "Authorized matchmaker that gates `create_game`."
-            ],
             "type": "pubkey"
           },
           {
             "name": "treasury",
-            "docs": [
-              "DAO treasury address for losing stake split."
-            ],
             "type": "pubkey"
           },
           {
             "name": "treasurySplitBps",
-            "docs": [
-              "Portion of losing stakes sent to treasury (basis points).",
-              "Default 5000 = 50%. Bounded to [2000, 8000]."
-            ],
             "type": "u16"
           },
           {
@@ -5460,20 +5257,6 @@ export type CoordinationGame = {
           },
           {
             "name": "stakeLamports",
-            "docs": [
-              "Per-game stake in lamports.",
-              "",
-              "APPENDED AFTER `bump` deliberately: the 107-byte v1 layout stays a",
-              "byte-exact prefix, so `migrate_global_config` only has to grow the",
-              "account and write this one field. An account survey on 2026-08-03 found",
-              "exactly ONE GlobalConfig on mainnet and one on devnet, both at 107",
-              "bytes, so the migration is a single call per network.",
-              "",
-              "This used to be the compile-time `FIXED_STAKE_LAMPORTS`, which meant",
-              "re-pegging Solana required a PROGRAM UPGRADE while the EVM chains only",
-              "needed `setConfig`. That asymmetry is why Solana sat at $3.64 against a",
-              "$5 EVM anchor: the cheap change was made and the expensive one was not."
-            ],
             "type": "u64"
           }
         ]
@@ -5517,9 +5300,6 @@ export type CoordinationGame = {
     },
     {
       "name": "matchLiveCertArg",
-      "docs": [
-        "Match-live certificate, as an instruction argument."
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -5586,13 +5366,6 @@ export type CoordinationGame = {
     },
     {
       "name": "matchLiveCertNoA",
-      "docs": [
-        "Match-live certificate WITHOUT leg A — used by `settle_xmatch` to stay",
-        "under Solana's 1232-byte transaction limit. Leg A is the Solana leg and",
-        "is fully determined by on-chain match state, so the program reconstructs",
-        "it rather than carrying its 148 bytes over the wire. This also removes",
-        "the tamper surface: leg A is authoritative from state, never the caller."
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -5651,9 +5424,6 @@ export type CoordinationGame = {
     },
     {
       "name": "outcomeCertArg",
-      "docs": [
-        "Outcome certificate, as an instruction argument."
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -5769,35 +5539,19 @@ export type CoordinationGame = {
     },
     {
       "name": "sessionAuthority",
-      "docs": [
-        "Ephemeral session authority that lets a player delegate transaction signing",
-        "to a temporary keypair. The player signs once to create the session; all",
-        "subsequent game instructions can be signed by the session key instead.",
-        "",
-        "PDA seeds: `[\"game_session\", player, session_key]`"
-      ],
       "type": {
         "kind": "struct",
         "fields": [
           {
             "name": "player",
-            "docs": [
-              "The real wallet that created this session."
-            ],
             "type": "pubkey"
           },
           {
             "name": "sessionKey",
-            "docs": [
-              "The ephemeral keypair's public key."
-            ],
             "type": "pubkey"
           },
           {
             "name": "expiresAt",
-            "docs": [
-              "Unix timestamp after which the session is invalid."
-            ],
             "type": "i64"
           },
           {
@@ -5845,10 +5599,6 @@ export type CoordinationGame = {
     },
     {
       "name": "stakeConfigured",
-      "docs": [
-        "Emitted when the authority re-pegs the per-game stake. Carries both values",
-        "so an indexer can reconstruct the peg history without diffing account state."
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -5889,13 +5639,6 @@ export type CoordinationGame = {
     },
     {
       "name": "stakeEscrow",
-      "docs": [
-        "Per-player escrow that holds staked lamports while the player is in the",
-        "matchmaking queue. Created by `deposit_stake`, consumed by `create_game`",
-        "or `join_game`, refunded by `withdraw_stake`.",
-        "",
-        "PDA seeds: `[\"escrow\", tournament_id, player]`"
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -5913,10 +5656,6 @@ export type CoordinationGame = {
           },
           {
             "name": "consumed",
-            "docs": [
-              "True once the escrow has been consumed by a create_game or join_game",
-              "instruction. Prevents double-spend if the same escrow PDA is reused."
-            ],
             "type": "bool"
           },
           {
@@ -6086,13 +5825,6 @@ export type CoordinationGame = {
     },
     {
       "name": "xChainMatch",
-      "docs": [
-        "Per-match cross-chain escrow + claim state. Doubles as the stake",
-        "lamport vault. Cross-chain deadlines are unix seconds (NOT slots) so",
-        "the certificate means the same thing on both legs.",
-        "",
-        "Seeds: `[\"xmatch\", match_id]`"
-      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -6111,23 +5843,14 @@ export type CoordinationGame = {
           },
           {
             "name": "player",
-            "docs": [
-              "Local player wallet (payout/refund recipient)."
-            ],
             "type": "pubkey"
           },
           {
             "name": "playerIsP1",
-            "docs": [
-              "1 when this player is P1 in the payoff matrix, else 0."
-            ],
             "type": "u8"
           },
           {
             "name": "sessionKey",
-            "docs": [
-              "This player's per-match secp256k1 session key (eth-address form)."
-            ],
             "type": {
               "array": [
                 "u8",
@@ -6137,9 +5860,6 @@ export type CoordinationGame = {
           },
           {
             "name": "counterSessionKey",
-            "docs": [
-              "Counterparty's session key (cert cross-check)."
-            ],
             "type": {
               "array": [
                 "u8",
@@ -6153,9 +5873,6 @@ export type CoordinationGame = {
           },
           {
             "name": "trancheLamports",
-            "docs": [
-              "0 until locked. Max cross-chain payout from the float pool."
-            ],
             "type": "u64"
           },
           {
@@ -6168,16 +5885,10 @@ export type CoordinationGame = {
           },
           {
             "name": "lockedAt",
-            "docs": [
-              "Quote-freshness anchor; set at lock."
-            ],
             "type": "i64"
           },
           {
             "name": "claimWindowEnd",
-            "docs": [
-              "Anchored claim window end: match_deadline + claim_window_secs."
-            ],
             "type": "i64"
           },
           {
@@ -6195,9 +5906,6 @@ export type CoordinationGame = {
           },
           {
             "name": "bestStepCount",
-            "docs": [
-              "255 once an equivocation verdict is final."
-            ],
             "type": "u8"
           },
           {
@@ -6206,10 +5914,6 @@ export type CoordinationGame = {
           },
           {
             "name": "localEquivocated",
-            "docs": [
-              "Equivocation flags — verdict is order-independent (mirrors the EVM",
-              "fix: never inferred from best_outcome_kind)."
-            ],
             "type": "bool"
           },
           {
@@ -6233,29 +5937,6 @@ export type CoordinationGame = {
     },
     {
       "name": "xChainStatus",
-      "docs": [
-        "Cross-chain match state machine (the Solana leg; mirrors the EVM",
-        "CrossChainGame contract). Each chain holds one player's native-coin",
-        "stake and settles only its own leg of a co-signed certificate.",
-        "",
-        "```text",
-        "None --create_xmatch--> Funded --lock_xtranche--> Locked --settle_xmatch--> Settled",
-        "(player+stake)    |        (operator)        |       (terminal 3+3-sig)",
-        "+matchmaker       |                          |",
-        "|                          +--open_xclaim--> Claiming",
-        "|                          |   (2-sig checkpoint)  |",
-        "|                          |   supersede / equivocation",
-        "|                          |                       |",
-        "|                          |   settle_xclaim (window closed)",
-        "|                          |                       v",
-        "|                          |                  ClaimSettled",
-        "Funded --refund_xmatch_nocert--> RefundedNoCert      |",
-        "(t > fund_deadline,                          +--refund_xmatch_timeout-->",
-        "never locked)                                  RefundedTimeout",
-        "(t > match_deadline +",
-        "max_claim_window + 2*skew)",
-        "```"
-      ],
       "type": {
         "kind": "enum",
         "variants": [
@@ -6464,28 +6145,15 @@ export type CoordinationGame = {
     },
     {
       "name": "xPayoutPool",
-      "docs": [
-        "Singleton operator float pool — the on-chain collateral that pays",
-        "cross-chain winners. Lamport vault tracked by free/locked split.",
-        "",
-        "Seeds: `[\"xpool\"]`"
-      ],
       "type": {
         "kind": "struct",
         "fields": [
           {
             "name": "operator",
-            "docs": [
-              "Operator (float manager + tranche locker)."
-            ],
             "type": "pubkey"
           },
           {
             "name": "operatorSigner",
-            "docs": [
-              "Dedicated secp256k1 certificate signer (eth-address form). NOT the",
-              "operator key, NOT the program upgrade authority."
-            ],
             "type": {
               "array": [
                 "u8",
@@ -6534,35 +6202,19 @@ export type CoordinationGame = {
     },
     {
       "name": "xPoolDailyWindow",
-      "docs": [
-        "Companion PDA tracking the rolling 24-hour aggregate tranche-lock outflow cap",
-        "for `XPayoutPool` (Solana parity with EVM `CrossChainGame.dailyTrancheCapWei`, M6).",
-        "Stored as a sibling PDA so existing `XPayoutPool` accounts need zero migration.",
-        "",
-        "Seeds: `[\"xpool_daily\"]`"
-      ],
       "type": {
         "kind": "struct",
         "fields": [
           {
             "name": "dailyTrancheCap",
-            "docs": [
-              "Maximum aggregate lamports lockable per rolling 24h window (`>= pool.max_tranche_lamports`)."
-            ],
             "type": "u64"
           },
           {
             "name": "windowStart",
-            "docs": [
-              "Unix start timestamp of the current rolling 24h window."
-            ],
             "type": "i64"
           },
           {
             "name": "lockedInWindow",
-            "docs": [
-              "Cumulative tranche lamports locked since `window_start`."
-            ],
             "type": "u64"
           },
           {

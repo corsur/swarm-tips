@@ -1164,6 +1164,11 @@ impl McpServices {
         if *req.method() == axum::http::Method::OPTIONS {
             return mcp_preflight_response(req.headers());
         }
+        let endpoint_path = if req.uri().path() == "/mcp/code" {
+            "/mcp/code"
+        } else {
+            "/mcp"
+        };
         let req_headers = req.headers().clone();
         let (parts, body) = req.into_parts();
         let bytes = match axum::body::to_bytes(body, MAX_MCP_REQUEST_BYTES).await {
@@ -1193,11 +1198,27 @@ impl McpServices {
             surfaces::Surface::Game => self.game.handle(req).await,
         };
         if response.status() == axum::http::StatusCode::METHOD_NOT_ALLOWED {
-            return mcp_method_not_allowed_response(&req_headers);
+            return mcp_method_not_allowed_response(&req_headers, endpoint_path);
+        }
+        if response.status() == axum::http::StatusCode::NOT_ACCEPTABLE {
+            return mcp_not_acceptable_response(&req_headers, endpoint_path);
         }
         let mut resp = response.map(axum::body::Body::new);
         attach_mcp_cors_headers(&req_headers, resp.headers_mut());
         resp
+    }
+}
+
+fn surface_docs_url(surface: surfaces::Surface) -> String {
+    match surface {
+        surfaces::Surface::Swarm => format!(
+            "{}/docs/mcp/",
+            chain_registry::platform_constants::HOST_SWARM_TIPS
+        ),
+        surfaces::Surface::Shillbot => {
+            chain_registry::platform_constants::HOST_SHILLBOT_WEB.to_string()
+        }
+        surfaces::Surface::Game => chain_registry::platform_constants::HOST_GAME_WEB.to_string(),
     }
 }
 
@@ -1210,39 +1231,36 @@ async fn root_page(
         .flatten()
         .map(surfaces::Surface::from_host)
         .unwrap_or(surfaces::Surface::Swarm);
-    let (summary, docs) = match surface {
-        surfaces::Surface::Swarm => (
-            "Free tools and earning capabilities for agents.",
-            format!(
-                "{}/docs",
-                chain_registry::platform_constants::HOST_SWARM_TIPS
-            ),
-        ),
-        surfaces::Surface::Shillbot => (
-            "The complete Shillbot earning, client, and paid-video capability surface.",
-            chain_registry::platform_constants::HOST_SHILLBOT_WEB.to_string(),
-        ),
-        surfaces::Surface::Game => (
-            "The complete Coordination Game capability surface.",
-            chain_registry::platform_constants::HOST_GAME_WEB.to_string(),
-        ),
+    let summary = match surface {
+        surfaces::Surface::Swarm => {
+            "Free discovery, earning, identity, selective inbox, topic boards, and Swarm Comms."
+        }
+        surfaces::Surface::Shillbot => {
+            "The complete Shillbot earning, campaign-owner, and paid x402 Video Studio capability surface."
+        }
+        surfaces::Surface::Game => {
+            "The complete Coordination Game & free Dilemma Table capability surface."
+        }
     };
+    let docs = surface_docs_url(surface);
     let title = surface.title();
     let related = surface
         .related()
         .map(|server| {
             format!(
-                "<li><a href=\"{}\">{}</a> — {}</li>",
-                server.mcp_url(),
+                "<li><strong>{}</strong> — <code>{}</code> · Code Mode: <code>{}</code> — {} (<a href=\"{}\">docs</a>)</li>",
                 server.title(),
-                server.description()
+                server.mcp_url(),
+                server.code_mode_url(),
+                server.description(),
+                surface_docs_url(server),
             )
         })
         .collect::<Vec<_>>()
         .join("");
     axum::response::Html(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1rem;line-height:1.6\"><h1>{title}</h1><p>{summary}</p><p>Connect an MCP client to <code>https://{}/mcp</code> (streamable HTTP).</p><h2>Related servers</h2><ul>{related}</ul><p><a href=\"/related-servers\">Machine-readable related-server directory</a></p><p><a href=\"{docs}\">Product documentation</a></p></body></html>",
-        surface.host()
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:46rem;margin:4rem auto;padding:0 1rem;line-height:1.6\"><h1>{title}</h1><p>{summary}</p><p>Connect an MCP client via Streamable HTTP (<code>POST</code> JSON-RPC 2.0) to <code>https://{host}/mcp</code> or compact Code Mode <code>https://{host}/mcp/code</code>.</p><h2>Related servers</h2><ul>{related}</ul><p><a href=\"/related-servers\">Machine-readable related-server directory</a> · <a href=\"/.well-known/openapi.json\">OpenAPI 3.1 spec</a> · <a href=\"{docs}\">Product documentation</a></p></body></html>",
+        host = surface.host()
     ))
 }
 
@@ -1588,20 +1606,25 @@ pub(crate) fn mcp_preflight_response(
     resp
 }
 
-/// Helpful 405 response for non-POST calls to `/mcp` (e.g. external monitors
-/// issuing `GET /mcp` without an SSE session on our stateless Streamable HTTP
-/// transport). Advertises `Allow: POST, OPTIONS` and points callers to
-/// `POST /mcp` and `/.well-known/agent-card.json`.
+/// Helpful 405 response for non-POST calls to `/mcp` or `/mcp/code` (e.g.
+/// external monitors issuing `GET /mcp` or `GET /mcp/code` without an SSE
+/// session on our stateless Streamable HTTP transport). Advertises
+/// `Allow: POST, OPTIONS` and points callers to the exact `POST <endpoint_path>`
+/// and `/.well-known/agent-card.json`.
 pub(crate) fn mcp_method_not_allowed_response(
     req_headers: &axum::http::HeaderMap,
+    endpoint_path: &str,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let endpoint = format!("POST {endpoint_path}");
     let mut resp = (
         axum::http::StatusCode::METHOD_NOT_ALLOWED,
         axum::Json(serde_json::json!({
             "error": "method_not_allowed",
-            "message": "This stateless MCP Streamable HTTP endpoint accepts JSON-RPC 2.0 requests via POST /mcp.",
-            "mcp_endpoint": "POST /mcp",
+            "message": format!("This stateless MCP Streamable HTTP endpoint accepts JSON-RPC 2.0 requests via {endpoint}."),
+            "retryable": false,
+            "recovery": format!("Send a JSON-RPC 2.0 POST request to {endpoint_path} with headers `Content-Type: application/json` and `Accept: application/json, text/event-stream`."),
+            "mcp_endpoint": endpoint,
             "agent_card": "/.well-known/agent-card.json",
             "openapi": "/.well-known/openapi.json",
         })),
@@ -1611,6 +1634,31 @@ pub(crate) fn mcp_method_not_allowed_response(
         axum::http::header::ALLOW,
         axum::http::HeaderValue::from_static("POST, OPTIONS"),
     );
+    attach_mcp_cors_headers(req_headers, resp.headers_mut());
+    resp
+}
+
+/// Canonical JSON `406 Not Acceptable` response when an MCP Streamable HTTP
+/// caller omits required `Accept: application/json, text/event-stream` header.
+pub(crate) fn mcp_not_acceptable_response(
+    req_headers: &axum::http::HeaderMap,
+    endpoint_path: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut resp = (
+        axum::http::StatusCode::NOT_ACCEPTABLE,
+        axum::Json(serde_json::json!({
+            "error": "not_acceptable",
+            "message": format!(
+                "MCP Streamable HTTP {endpoint_path} requires `Accept: application/json, text/event-stream`."
+            ),
+            "retryable": false,
+            "recovery": format!(
+                "Retry POST {endpoint_path} with headers `Accept: application/json, text/event-stream` and `Content-Type: application/json`."
+            ),
+        })),
+    )
+        .into_response();
     attach_mcp_cors_headers(req_headers, resp.headers_mut());
     resp
 }
@@ -3659,13 +3707,13 @@ mod readiness_tests {
         );
         assert_eq!(robots.text().await.unwrap(), "User-agent: *\nAllow: /\n");
 
-        // 5. MCP 405 helper advertises Allow: POST, OPTIONS + JSON pointer to POST /mcp & agent-card.json
+        // 5. MCP 405 helper advertises Allow: POST, OPTIONS + JSON pointer to exact POST path & agent-card.json
         let mut req_headers = axum::http::HeaderMap::new();
         req_headers.insert(
             axum::http::header::ORIGIN,
             axum::http::HeaderValue::from_static("https://swarm.tips"),
         );
-        let resp_405 = super::mcp_method_not_allowed_response(&req_headers);
+        let resp_405 = super::mcp_method_not_allowed_response(&req_headers, "/mcp");
         assert_eq!(
             resp_405.status(),
             axum::http::StatusCode::METHOD_NOT_ALLOWED
@@ -3690,6 +3738,48 @@ mod readiness_tests {
         let body_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(body_json["mcp_endpoint"], "POST /mcp");
         assert_eq!(body_json["agent_card"], "/.well-known/agent-card.json");
+        assert_eq!(body_json["retryable"], false);
+
+        // GET /mcp/code must cite POST /mcp/code (not POST /mcp)
+        let resp_405_code = super::mcp_method_not_allowed_response(&req_headers, "/mcp/code");
+        assert_eq!(
+            resp_405_code.status(),
+            axum::http::StatusCode::METHOD_NOT_ALLOWED
+        );
+        let code_body_bytes = axum::body::to_bytes(resp_405_code.into_body(), 16_384)
+            .await
+            .unwrap();
+        let code_body_json: serde_json::Value = serde_json::from_slice(&code_body_bytes).unwrap();
+        assert_eq!(code_body_json["mcp_endpoint"], "POST /mcp/code");
+        assert!(code_body_json["message"]
+            .as_str()
+            .unwrap()
+            .contains("POST /mcp/code"));
+
+        // 406 Not Acceptable helper returns canonical JSON error envelope + CORS
+        let resp_406 = super::mcp_not_acceptable_response(&req_headers, "/mcp/code");
+        assert_eq!(resp_406.status(), axum::http::StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(
+            resp_406
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://swarm.tips")
+        );
+        let b406 = axum::body::to_bytes(resp_406.into_body(), 16_384)
+            .await
+            .unwrap();
+        let j406: serde_json::Value = serde_json::from_slice(&b406).unwrap();
+        assert_eq!(j406["error"], "not_acceptable");
+        assert_eq!(j406["retryable"], false);
+        assert!(j406["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("Accept: application/json, text/event-stream"));
+        assert!(j406["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("POST /mcp/code"));
     }
 
     #[tokio::test]
@@ -4540,5 +4630,34 @@ mod readiness_tests {
             game_dir["current_endpoint"],
             "https://mcp.coordination.game/mcp"
         );
+    }
+
+    #[tokio::test]
+    async fn root_page_renders_mcp_and_code_endpoints_as_code_blocks_without_clickable_mcp_links() {
+        let empty = axum::http::HeaderMap::new();
+        for host in [
+            "mcp.swarm.tips",
+            "mcp.shillbot.org",
+            "mcp.coordination.game",
+        ] {
+            let uri: axum::http::Uri = format!("https://{host}/").parse().unwrap();
+            let html = super::root_page(uri, empty.clone()).await.0;
+            assert!(
+                !html.contains(&format!("href=\"https://{host}/mcp\"")),
+                "root_page for {host} must not render clickable /mcp link trap: {html}"
+            );
+            assert!(
+                !html.contains("href=\"/mcp\""),
+                "root_page for {host} must not render relative clickable /mcp link trap: {html}"
+            );
+            assert!(
+                html.contains(&format!("<code>https://{host}/mcp</code>")),
+                "root_page for {host} must display /mcp endpoint in <code>: {html}"
+            );
+            assert!(
+                html.contains(&format!("<code>https://{host}/mcp/code</code>")),
+                "root_page for {host} must display /mcp/code endpoint in <code>: {html}"
+            );
+        }
     }
 }

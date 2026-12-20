@@ -229,12 +229,35 @@ pub(crate) fn code_mode_telemetry_meta(name: &str) -> (&'static str, bool) {
     }
 }
 
+/// Supported MCP protocol versions negotiated during `initialize` (`<= ProtocolVersion::LATEST`).
+pub(crate) const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
+    ProtocolVersion::V_2024_11_05,
+    ProtocolVersion::V_2025_03_26,
+    ProtocolVersion::V_2025_06_18,
+    ProtocolVersion::V_2025_11_25,
+];
+
+/// Echo the client's requested `protocolVersion` when it is in our supported
+/// allowlist (`ProtocolVersion::KNOWN_VERSIONS` `<= ProtocolVersion::LATEST`),
+/// falling back to `ProtocolVersion::LATEST` otherwise.
+pub(crate) fn negotiate_protocol_version(requested: &ProtocolVersion) -> ProtocolVersion {
+    if SUPPORTED_PROTOCOL_VERSIONS.contains(requested)
+        && ProtocolVersion::KNOWN_VERSIONS
+            .iter()
+            .any(|v| v == requested && *v <= ProtocolVersion::LATEST)
+    {
+        requested.clone()
+    } else {
+        ProtocolVersion::LATEST
+    }
+}
+
 // -- ServerHandler impl --
 //
 // Hand-written (not `#[tool_handler]`-generated) so `list_tools` can filter
-// the testnet-gated tools while `call_tool` keeps dispatching to the full
-// router — list-hidden ≠ disabled. Mirrors rmcp 1.3's macro expansion
-// exactly except for the host-specific registry filter.
+// the list-hidden & testnet-gated tools while `call_tool` keeps dispatching to
+// the full router — list-hidden ≠ disabled. Mirrors rmcp 1.8's macro expansion
+// except for the host-specific registry filter and stateless protocol negotiation.
 
 impl ServerHandler for SwarmTipsMcp {
     fn get_info(&self) -> ServerInfo {
@@ -257,6 +280,16 @@ impl ServerHandler for SwarmTipsMcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(instructions)
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        let negotiated = negotiate_protocol_version(&request.protocol_version);
+        context.peer.set_peer_info(request);
+        Ok(self.get_info().with_protocol_version(negotiated))
     }
 
     async fn call_tool(
@@ -352,7 +385,7 @@ impl ServerHandler for SwarmTipsMcp {
                                     rmcp::ErrorData::internal_error(error.to_string(), None)
                                 })?;
                         }
-                        if !crate::capabilities::listed_on(
+                        if !crate::capabilities::callable_on_surface(
                             request.name.as_ref(),
                             self.surface,
                             self.state.show_testnet_tools,
@@ -508,6 +541,23 @@ pub(crate) fn filter_tools_for_surface(
     with_standard_tool_metadata(tools)
         .into_iter()
         .filter(|t| crate::capabilities::listed_on(t.name.as_ref(), surface, show_testnet))
+        .collect()
+}
+
+/// Filter tools to the full callable catalog for `surface` (including
+/// `DEFAULT_LIST_HIDDEN_TOOLS`) — used by `/mcp/code` (`search_tools`,
+/// `batch_read`, `execute_code`, `render_surface_dts`) so list-hidden tools
+/// stay discoverable and callable via Code Mode.
+pub(crate) fn filter_callable_tools_for_surface(
+    tools: Vec<Tool>,
+    surface: crate::surfaces::Surface,
+    show_testnet: bool,
+) -> Vec<Tool> {
+    with_standard_tool_metadata(tools)
+        .into_iter()
+        .filter(|t| {
+            crate::capabilities::callable_on_surface(t.name.as_ref(), surface, show_testnet)
+        })
         .collect()
 }
 

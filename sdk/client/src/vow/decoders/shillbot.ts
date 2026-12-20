@@ -1,4 +1,4 @@
-import { PublicKey } from "@solana/web3.js";
+import bs58 from "bs58";
 import { PLATFORM_CONSTANTS } from "../../generated/platform-constants.js";
 import type {
   AccountDecoder,
@@ -67,8 +67,8 @@ export const decodeShillbotTask: AccountDecoder = (data, accountKind) => {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
 
   const task_id = view.getBigUint64(0, /* littleEndian */ true);
-  const client = new PublicKey(data.slice(8, 40)).toBase58();
-  const agent = new PublicKey(data.slice(40, 72)).toBase58();
+  const client = bs58.encode(data.slice(8, 40));
+  const agent = bs58.encode(data.slice(40, 72));
   const state = data[72];
   const platform = data[73];
   const content_hash = bytesToHex(data.slice(82, 114));

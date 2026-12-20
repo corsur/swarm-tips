@@ -701,3 +701,69 @@ fn docs_client_manifest_and_bounty_scope_anti_drift() {
         }
     }
 }
+
+#[test]
+fn merged_openapi_has_100_percent_summaries_descriptions_and_root_tags() {
+    let root = repo_root();
+    let openapi_raw = std::fs::read_to_string(root.join("services/mcp-server/openapi.merged.json"))
+        .expect("read openapi.merged.json");
+    let openapi: serde_json::Value =
+        serde_json::from_str(&openapi_raw).expect("parse openapi.merged.json");
+    let root_tags: std::collections::BTreeSet<&str> = openapi["tags"]
+        .as_array()
+        .expect("root tags array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        !root_tags.is_empty(),
+        "openapi.merged.json must declare non-empty root tags"
+    );
+
+    let mut missing = Vec::new();
+    let mut op_count = 0usize;
+    for (path_key, item) in openapi["paths"].as_object().expect("paths object") {
+        for method in ["get", "post", "put", "patch", "delete", "options", "head"] {
+            let Some(op) = item.get(method) else {
+                continue;
+            };
+            op_count += 1;
+            let summary = op
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let description = op
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if summary.is_empty() {
+                missing.push(format!("{method} {path_key}: missing summary"));
+            }
+            if description.is_empty() {
+                missing.push(format!("{method} {path_key}: missing description"));
+            }
+            if let Some(tags) = op.get("tags").and_then(|v| v.as_array()) {
+                for tag in tags {
+                    if let Some(tag_name) = tag.as_str() {
+                        if !root_tags.contains(tag_name) {
+                            missing.push(format!(
+                                "{method} {path_key}: undeclared root tag `{tag_name}`"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        op_count >= 140,
+        "expected >= 140 operations in openapi.merged.json, found {op_count}"
+    );
+    assert!(
+        missing.is_empty(),
+        "openapi.merged.json failed 100% docs/tags invariant (re-run scripts/merge-openapi.mjs --strict-docs):\n{}",
+        missing.join("\n")
+    );
+}

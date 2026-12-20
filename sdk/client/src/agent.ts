@@ -1,7 +1,10 @@
 import { Buffer } from "buffer";
-import { Connection, PublicKey, Transaction, VersionedTransaction } from "@solana/web3.js";
+import type { Connection, PublicKey } from "@solana/web3.js";
 import { WalletTokenManager } from "./auth/token-manager.js";
-import { CoordinationGameApiClient } from "./coordination-game/api.js";
+import {
+  CoordinationGameApiClient,
+  type GameStatsResponse,
+} from "./coordination-game/api.js";
 import { SwarmClientError } from "./errors.js";
 import { PLATFORM_CONSTANTS } from "./generated/platform-constants.js";
 import { HttpClient, type FetchLike } from "./http.js";
@@ -24,7 +27,17 @@ import {
   type WebhookRegistrationResult,
 } from "./inbox/client.js";
 import { MultiplayerClient } from "./multiplayer/api.js";
-import { ShortsClient } from "./shorts/api.js";
+import {
+  ShortsClient,
+  type CampaignShortsResponse,
+  type CreateShortCryptoOptions,
+  type CreateShortCryptoRequest,
+  type CreateShortCryptoResponse,
+  type CreateShortRequest,
+  type CreateShortResponse,
+  type ShortStatusResponse,
+  type ShortsInfoResponse,
+} from "./shorts/api.js";
 import {
   SwarmCommsClient,
   type CommsWsTicket,
@@ -75,6 +88,7 @@ import {
   type PreflightTaskResponse,
   type PrepaidBalance,
   type PrepaidDepositRequest,
+  type PrepaidInfoResponse,
   type PreparedEvmCallExpectation,
   type PreparedTransactionResponse,
   type ProofsResponse,
@@ -102,6 +116,11 @@ import {
 } from "./shillbot/index.js";
 import type { EvmSwarmSigner, SolanaSwarmSigner, SwarmSigner } from "./signer/types.js";
 import {
+  asSolanaPublicKey,
+  createSolanaJsonRpcClient,
+  isSolanaFeePayerAlreadySigned,
+} from "./solana/primitives.js";
+import {
   SwarmClient,
   type AgentJob,
   type AgentReputation,
@@ -110,6 +129,13 @@ import {
 } from "./swarm/index.js";
 import type { Verdict } from "./vow/types.js";
 import { verifyVow } from "./vow/verify.js";
+import {
+  parsePaymentRequiredHeader,
+  selectX402Requirement,
+  signX402Payment,
+  type SignX402PaymentOptions,
+  type SignedX402Payment,
+} from "./x402/index.js";
 import {
   CodeModeClient,
   createCodeModeToolMap,
@@ -151,6 +177,28 @@ export const MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS = 2_550_000;
 /** Minimum SOL balance (`50_000` lamports) required for standalone post-claim `submit_work` fee payment. */
 const MIN_POST_CLAIM_SUBMIT_SOLANA_BALANCE_LAMPORTS = 50_000;
 
+export interface X402AutoPayOptions {
+  /**
+   * C9 Spend Cap in micro-USDC (`1 USDC = 1_000_000n`). Defaults to `agent.maxX402SpendMicroUsdc` (`0n`).
+   * Must be explicitly positive to authorize signing a non-zero x402 payment.
+   */
+  maxAmountMicroUsdc?: bigint;
+  /** Preferred x402 network (`"base"`, `"solana"`, `"base-sepolia"`, `"solana-devnet"`, or CAIP-2). */
+  network?: string;
+  /** Optional signer override (defaults to `agent`'s configured signer). */
+  signer?: SwarmSigner;
+  /** Optional Solana RPC URL override for `getLatestBlockhash`. */
+  solanaRpcUrl?: string;
+  /** Optional pre-fetched Solana recent blockhash. */
+  recentBlockhash?: string;
+  /** Optional deterministic 32-byte `0x`-hex nonce override for EVM EIP-3009. */
+  nonce?: `0x${string}`;
+  /** Optional deterministic unix seconds override for EVM EIP-3009. */
+  nowSecs?: number;
+  /** Optional explicit Bearer token override for Shorts requests. */
+  token?: string | null;
+}
+
 export interface SwarmAgentOptions {
   signer?: SwarmSigner;
   token?: string | (() => Promise<string | undefined>);
@@ -165,6 +213,8 @@ export interface SwarmAgentOptions {
   maxEscrowSpendLamports?: bigint;
   /** Maximum ETH/EVM escrow spend allowed per task creation; default `0n` (C9). */
   maxEscrowSpendWei?: bigint;
+  /** Maximum x402 USDC spend allowed per payment in micro-USDC (`1 USDC = 1_000_000n`); default `0n` (C9). */
+  maxX402SpendMicroUsdc?: bigint;
   /** Maximum Solana network fee (base + priority) allowed when wallet is fee payer; default `100_000n` = 0.0001 SOL (C9). */
   maxNetworkFeeLamports?: bigint;
   /** Maximum EVM gas price ceiling (`maxFeePerGas`) in wei; default `50_000_000_000n` = 50 gwei (C9). */
@@ -270,15 +320,7 @@ const ACTIVE_TOURNAMENT_ID: Record<SwarmNetwork, number> = {
 };
 
 function isFeePayerAlreadySigned(encodedTx: string): boolean {
-  const bytes = Buffer.from(encodedTx, "base64");
-  try {
-    const vtx = VersionedTransaction.deserialize(bytes);
-    return vtx.signatures.length > 0 && vtx.signatures[0].some((b) => b !== 0);
-  } catch {
-    const ltx = Transaction.from(bytes);
-    const sig = ltx.signatures[0]?.signature;
-    return Boolean(sig && sig.some((b) => b !== 0));
-  }
+  return isSolanaFeePayerAlreadySigned(Buffer.from(encodedTx, "base64"));
 }
 
 function parseTimestampMs(value: unknown): number | undefined {
@@ -508,6 +550,7 @@ export class SwarmAgent {
   readonly autoOnboard: boolean;
   readonly maxEscrowSpendLamports: bigint;
   readonly maxEscrowSpendWei: bigint;
+  readonly maxX402SpendMicroUsdc: bigint;
   readonly maxNetworkFeeLamports: bigint;
   readonly maxNetworkFeeWei: bigint;
   readonly strictTaskPda: boolean;
@@ -534,7 +577,7 @@ export class SwarmAgent {
     listings: (opts?: { limit?: number; category?: string; chain?: string }) => Promise<AgentJob[]>;
     searchMcp: (
       query: string,
-      opts?: { limit?: number },
+      opts?: { limit?: number; liveOnly?: boolean },
     ) => Promise<{ results: SearchHit[]; corpus_size: number }>;
     earningCandidates: <T = unknown>(opts?: { limit?: number }) => Promise<T>;
     reputation: (wallet: string, network?: SwarmNetwork) => Promise<AgentReputation>;
@@ -642,11 +685,16 @@ export class SwarmAgent {
   readonly credits: {
     get: <T = unknown>() => Promise<T>;
     delegate: <T = unknown>(body: Record<string, unknown>) => Promise<T>;
+    prepaidInfo: () => Promise<PrepaidInfoResponse>;
     prepaidBalance: () => Promise<PrepaidBalance>;
     prepaidDeposit: (
       req?: PrepaidDepositRequest,
       paymentSignature?: string,
     ) => Promise<DepositReceipt>;
+    prepaidDepositAndPay: (
+      req?: PrepaidDepositRequest,
+      opts?: X402AutoPayOptions,
+    ) => Promise<DepositReceipt & { payment_signed?: SignedX402Payment }>;
   };
 
   readonly campaigns: {
@@ -789,11 +837,38 @@ export class SwarmAgent {
       network?: SwarmNetwork,
       opts?: { tournamentId?: number; limit?: number },
     ) => Promise<T>;
+    stats: () => Promise<GameStatsResponse>;
   };
 
   readonly multiplayer: MultiplayerClient;
 
-  readonly shorts: ShortsClient;
+  readonly shorts: {
+    readonly client: ShortsClient;
+    readonly http: HttpClient;
+    info: () => Promise<ShortsInfoResponse>;
+    create: (body: CreateShortRequest) => Promise<CreateShortResponse>;
+    createCrypto: (
+      body: CreateShortCryptoRequest,
+      tokenOrOpts?: string | null | CreateShortCryptoOptions,
+    ) => Promise<CreateShortCryptoResponse>;
+    createCryptoAndPay: (
+      body: CreateShortCryptoRequest,
+      opts?: X402AutoPayOptions,
+    ) => Promise<CreateShortCryptoResponse & { payment_signed?: SignedX402Payment }>;
+    getStatus: (sessionId: string) => Promise<ShortStatusResponse>;
+    getCampaignShorts: (
+      campaignId: string,
+      token?: string | null,
+    ) => Promise<CampaignShortsResponse>;
+  };
+
+  readonly x402: {
+    parseChallenge: typeof parsePaymentRequiredHeader;
+    selectRequirement: typeof selectX402Requirement;
+    signPayment: (
+      opts: Omit<SignX402PaymentOptions, "signer"> & { signer?: SwarmSigner },
+    ) => Promise<SignedX402Payment>;
+  };
 
   readonly codemode: {
     readonly api: CodeModeClient;
@@ -821,6 +896,7 @@ export class SwarmAgent {
     this.autoOnboard = options.autoOnboard ?? true;
     this.maxEscrowSpendLamports = options.maxEscrowSpendLamports ?? 0n;
     this.maxEscrowSpendWei = options.maxEscrowSpendWei ?? 0n;
+    this.maxX402SpendMicroUsdc = options.maxX402SpendMicroUsdc ?? 0n;
     this.maxNetworkFeeLamports = options.maxNetworkFeeLamports ?? 100_000n;
     this.maxNetworkFeeWei = options.maxNetworkFeeWei ?? DEFAULT_MAX_NETWORK_FEE_WEI;
     this.strictTaskPda = options.strictTaskPda ?? false;
@@ -906,9 +982,77 @@ export class SwarmAgent {
       getToken,
       onUnauthorized,
     });
-    this.shorts = this.shortsClient;
 
     const self = this;
+
+    this.x402 = {
+      parseChallenge: parsePaymentRequiredHeader,
+      selectRequirement: selectX402Requirement,
+      signPayment: (opts) => {
+        const signer = opts.signer ?? self.signer;
+        if (!signer) {
+          return Promise.reject(
+            new SwarmClientError({
+              code: "AUTH_REQUIRED",
+              operation: opts.operation ?? "x402.signPayment",
+              message: "A Solana or EVM signer is required to sign x402 payments",
+            }),
+          );
+        }
+        return signX402Payment({
+          ...opts,
+          signer,
+          maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
+          solanaRpcUrl: opts.solanaRpcUrl ?? self.rpcUrl,
+          fetch: opts.fetch ?? self.fetchImpl,
+        });
+      },
+    };
+
+    this.shorts = {
+      client: this.shortsClient,
+      http: this.shortsClient.http,
+      info: () => self.shortsClient.info(),
+      create: (body) => self.shortsClient.create(body),
+      createCrypto: (body, tokenOrOpts) => self.shortsClient.createCrypto(body, tokenOrOpts),
+      async createCryptoAndPay(body, opts = {}) {
+        const initial = await self.shortsClient.createCrypto(body, {
+          ...(opts.token !== undefined ? { token: opts.token } : {}),
+        });
+        if (!initial.payment_required) {
+          return initial;
+        }
+        const challenge = initial.payment_required_parsed ?? initial.payment_required_header;
+        if (!challenge) {
+          throw new SwarmClientError({
+            code: "INVALID_RESPONSE",
+            operation: "shorts.createCryptoAndPay",
+            status: 402,
+            message: "HTTP 402 response from /shorts/create-crypto did not include a PAYMENT-REQUIRED header",
+          });
+        }
+        const signed = await self.x402.signPayment({
+          paymentRequired: challenge,
+          signer: opts.signer,
+          maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
+          network: opts.network,
+          solanaRpcUrl: opts.solanaRpcUrl,
+          recentBlockhash: opts.recentBlockhash,
+          nonce: opts.nonce,
+          nowSecs: opts.nowSecs,
+          operation: "shorts.createCryptoAndPay",
+        });
+        const settled = await self.shortsClient.createCrypto(body, {
+          paymentSignature: signed.paymentSignature,
+          ...(opts.token !== undefined ? { token: opts.token } : {}),
+        });
+        return { ...settled, payment_signed: signed };
+      },
+      getStatus: (sessionId) => self.shortsClient.getStatus(sessionId),
+      getCampaignShorts: (campaignId, token) =>
+        self.shortsClient.getCampaignShorts(campaignId, token),
+    };
+
     this.auth = {
       getToken: () => self.tokenManager.getToken(),
       authenticate: () => self.tokenManager.authenticate(),
@@ -931,7 +1075,11 @@ export class SwarmAgent {
         }
         return items;
       },
-      searchMcp: (query, opts) => self.swarmClient.search(query, opts?.limit ?? 30),
+      searchMcp: (query, opts) =>
+        self.swarmClient.search(query, {
+          limit: opts?.limit ?? 30,
+          liveOnly: opts?.liveOnly,
+        }),
       earningCandidates: (opts) => self.swarmClient.earningCandidates(opts?.limit),
       reputation: (wallet, net) => self.swarmClient.reputation(wallet, net ?? self.network),
       leaderboard: (limit) => self.swarmClient.leaderboard(limit),
@@ -1044,9 +1192,39 @@ export class SwarmAgent {
     this.credits = {
       get: () => self.shillbotClient.getCredits(),
       delegate: (body) => self.shillbotClient.delegateCredits(body),
+      prepaidInfo: () => self.shillbotClient.getPrepaidInfo(),
       prepaidBalance: () => self.shillbotClient.prepaidBalance(),
       prepaidDeposit: (req, paymentSignature) =>
         self.shillbotClient.prepaidDeposit(req, paymentSignature),
+      async prepaidDepositAndPay(req = {}, opts = {}) {
+        try {
+          return await self.shillbotClient.prepaidDeposit(req);
+        } catch (err) {
+          if (
+            !(err instanceof SwarmClientError) ||
+            err.status !== 402 ||
+            !err.paymentRequired
+          ) {
+            throw err;
+          }
+          const signed = await self.x402.signPayment({
+            paymentRequired: err.paymentRequired,
+            signer: opts.signer,
+            maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
+            network: opts.network ?? req.network,
+            solanaRpcUrl: opts.solanaRpcUrl,
+            recentBlockhash: opts.recentBlockhash,
+            nonce: opts.nonce,
+            nowSecs: opts.nowSecs,
+            operation: "credits.prepaidDepositAndPay",
+          });
+          const receipt = await self.shillbotClient.prepaidDeposit(
+            req,
+            signed.paymentSignature,
+          );
+          return { ...receipt, payment_signed: signed };
+        }
+      },
     };
 
     this.campaigns = {
@@ -1207,6 +1385,7 @@ export class SwarmAgent {
           `/leaderboard?tournament_id=${encodeURIComponent(String(tournamentId))}&limit=${encodeURIComponent(String(limit))}`,
         );
       },
+      stats: () => self.gameClient.stats(),
     };
 
     this.codemode = {
@@ -1344,7 +1523,7 @@ export class SwarmAgent {
       const clientB58 = opts.client ?? (action === "create" ? signerAddress : undefined);
       if (nonceBigInt !== undefined && clientB58 !== undefined) {
         try {
-          pinnedTaskPda = taskPda(nonceBigInt, new PublicKey(clientB58)).toBase58();
+          pinnedTaskPda = taskPda(nonceBigInt, asSolanaPublicKey(clientB58)).toBase58();
         } catch {
           throw new SwarmClientError({
             code: "INVALID_ARGUMENT",
@@ -1492,7 +1671,10 @@ export class SwarmAgent {
 
     const connection =
       this.signer?.chain === "solana"
-        ? (opts?.connection ?? new Connection(this.rpcUrl, "confirmed"))
+        ? (opts?.connection ??
+          (createSolanaJsonRpcClient(this.rpcUrl, {
+            fetch: this.fetchImpl,
+          }) as unknown as Connection))
         : opts?.connection;
 
     // When a Solana wallet holds less than MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS (2_550_000 lamports
@@ -1529,7 +1711,9 @@ export class SwarmAgent {
         // Malformed transaction will fail closed during validation below.
       }
       if (initialFeePayer === this.signer.address) {
-        const balanceLamports = await connection.getBalance(new PublicKey(this.signer.address));
+        const balanceLamports = await connection.getBalance(
+          asSolanaPublicKey(this.signer.address) as unknown as PublicKey,
+        );
         const minRequiredLamports = bundlesClaim
           ? MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS
           : MIN_POST_CLAIM_SUBMIT_SOLANA_BALANCE_LAMPORTS;
@@ -1683,18 +1867,18 @@ export class SwarmAgent {
     // Fail closed immediately if `transaction` and `co_signed_transaction` conflict (F5-1).
     const encodedTx = resolveEncodedTx(prepared, "agent.resolveVerifiedAdvancePayoutTo");
     try {
-      const expectedRecipient = new PublicKey(walletAddress);
+      const expectedRecipient = asSolanaPublicKey(walletAddress) as unknown as PublicKey;
       let expectedBacker: PublicKey | undefined;
       let candidatePk: PublicKey;
       if (prepared.advance_backer) {
-        expectedBacker = new PublicKey(prepared.advance_backer);
+        expectedBacker = asSolanaPublicKey(prepared.advance_backer) as unknown as PublicKey;
         const derived = advancePda(expectedBacker, expectedRecipient);
         if (derived.toBase58() !== candidatePayoutTo) {
           return undefined;
         }
         candidatePk = derived;
       } else {
-        candidatePk = new PublicKey(candidatePayoutTo);
+        candidatePk = asSolanaPublicKey(candidatePayoutTo) as unknown as PublicKey;
       }
 
       // Check whether this tx itself atomically opens the Advance PDA (`P0-02` / `S16-P1-05`).
@@ -1983,7 +2167,11 @@ export class SwarmAgent {
       });
     }
 
-    const connection = opts.connection ?? new Connection(this.rpcUrl, "confirmed");
+    const connection =
+      opts.connection ??
+      (createSolanaJsonRpcClient(this.rpcUrl, {
+        fetch: this.fetchImpl,
+      }) as unknown as Connection);
     // S16-P1-05: Reject unsolicited atomic onboarding bundles on wallets that already have an
     // initialized on-chain AgentState (prevents unsolicited open_advance / AdvanceDefaulted griefing).
     if (
@@ -1995,7 +2183,7 @@ export class SwarmAgent {
       typeof connection.getAccountInfo === "function"
     ) {
       const existingAgentState = await connection.getAccountInfo(
-        agentStatePda(new PublicKey(signer.address)),
+        agentStatePda(asSolanaPublicKey(signer.address)),
         "confirmed",
       );
       if (existingAgentState !== null && existingAgentState.lamports > 0) {

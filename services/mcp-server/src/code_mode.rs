@@ -47,7 +47,7 @@ use utoipa::ToSchema;
 use crate::capabilities::{capability, Category, Economics};
 use crate::inbox::SenderTier;
 use crate::rate_limit::RateLimiter;
-use crate::server::{filter_tools_for_surface, SharedState, SwarmTipsMcp};
+use crate::server::{filter_callable_tools_for_surface, SharedState, SwarmTipsMcp};
 use crate::surfaces::Surface;
 
 /// MCP resource URI serving compact TypeScript bindings for the active surface.
@@ -350,19 +350,19 @@ pub fn next_tier_upgrade(tier: SenderTier) -> (Option<&'static str>, Option<&'st
         SenderTier::Unproven => (
             Some("session_verified"),
             Some(
-                "Call register_wallet + agent_verify_wallet ($0 ed25519/EIP-191 signature) or pass Authorization: Bearer <jwt> to reach session_verified (10 calls/batch, 20/min).",
+                "Authenticate statelessly with `Authorization: Bearer <jwt>` minted via `POST /auth/challenge` + `/auth/verify` (or `/auth/evm/challenge` + `/auth/evm/verify`, or `npx -y @swarm-tips/client auth token`), or verify on `/mcp` (`register_wallet` / `agent_verify_wallet` live on `/mcp`, never `/mcp/code`) to reach `session_verified` (10 calls/batch, 20/min).",
             ),
         ),
         SenderTier::SessionVerified => (
             Some("wallet_verified"),
             Some(
-                "Land a Solana SPL-Memo verification tx (agent_verify_wallet {tx_signature}) or settle a Mainnet task/proof to reach wallet_verified (15 calls/batch, 40/min).",
+                "Pass `Authorization: Bearer <jwt>` for a wallet with on-chain proof — settle a Mainnet task/proof or land a Solana SPL-Memo verification tx (`agent_verify_wallet {tx_signature}` on `/mcp`, never `/mcp/code`, or `POST /internal/inbox/session`) to reach `wallet_verified` (15 calls/batch, 40/min, `execute_code` mutations & external egress).",
             ),
         ),
         SenderTier::WalletVerified => (
             Some("reputable"),
             Some(
-                "Build settled Mainnet EigenTrust reputation (>= 1e-3) or verified security disclosure bounties to reach reputable (15 calls/batch, 60/min).",
+                "Build settled Mainnet EigenTrust reputation (>= 1e-3) or verified security disclosure bounties to reach `reputable` (15 calls/batch, 60/min, 30/min `execute_code` + exclusive reserved priority slot).",
             ),
         ),
         SenderTier::Reputable => (None, None),
@@ -1796,7 +1796,8 @@ pub fn tool_ts_signature(tool: &Tool) -> String {
 
 /// Render compact TypeScript bindings (`swarm://codemode/types.d.ts`) for `surface`.
 pub fn render_surface_dts(surface: Surface, show_testnet: bool) -> String {
-    let mut tools = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, show_testnet);
+    let mut tools =
+        filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, show_testnet);
     tools.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut out = String::new();
@@ -1915,7 +1916,8 @@ fn surface_cache_id(surface: Surface) -> u8 {
 }
 
 fn build_indexed_catalog(surface: Surface, show_testnet: bool) -> Arc<Vec<IndexedTool>> {
-    let mut tools = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, show_testnet);
+    let mut tools =
+        filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, show_testnet);
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     let indexed = tools
         .into_iter()
@@ -2345,12 +2347,14 @@ pub(crate) async fn execute_batch_read(
     if req.calls.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            CodeModeQuotaError::from_tier(
+            CodeModeQuotaError::with_recovery(
                 tier,
                 "invalid_request",
                 "calls must contain at least 1 read-only tool call".to_string(),
                 false,
                 quota.batch_max_calls,
+                None,
+                "Pass a non-empty `calls` array of `[READ]` tools (call `search_tools({ read_only: true })` to list valid read-only tools).",
                 None,
             ),
         ));
@@ -2376,7 +2380,7 @@ pub(crate) async fn execute_batch_read(
 
     // 3. Strictly validate every requested call:
     //    - `call.id <= 64` printable ASCII bytes (`P2-H6`)
-    //    - non-recursive, listed on active host surface (`P2-M1`), read-only (`P2-M2`)
+    //    - non-recursive, callable on active host surface (`P2-M1`), read-only (`P2-M2`)
     //    - `mp_table_poll` with `wait_ms > 0` rejected (`P2-H5`)
     //    - `<= 3` distinct reputation/RPC sub-calls + listing dedup (`P2-H2`, `P2-H4`)
     let mut distinct_rep_keys: HashMap<String, usize> = HashMap::new();
@@ -2390,7 +2394,7 @@ pub(crate) async fn execute_batch_read(
             {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    CodeModeQuotaError::from_tier(
+                    CodeModeQuotaError::with_recovery(
                         tier,
                         "invalid_call_id",
                         format!(
@@ -2398,6 +2402,10 @@ pub(crate) async fn execute_batch_read(
                         ),
                         false,
                         MAX_BATCH_CALL_ID_BYTES,
+                        None,
+                        format!(
+                            "Shorten `call.id` to <= {MAX_BATCH_CALL_ID_BYTES} printable ASCII bytes (0x20..=0x7e) or omit `id`."
+                        ),
                         None,
                     ),
                 ));
@@ -2407,12 +2415,14 @@ pub(crate) async fn execute_batch_read(
         if matches!(tool_name, "batch_read" | "execute_code") {
             return Err((
                 StatusCode::BAD_REQUEST,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "recursive_code_mode_blocked",
                     format!("Tool `{tool_name}` cannot be invoked recursively inside batch_read."),
                     false,
                     quota.batch_max_calls,
+                    None,
+                    "Flatten your read-only leaf tool calls into a single top-level `batch_read` call, or invoke `execute_code` at the top level.",
                     None,
                 ),
             ));
@@ -2420,7 +2430,7 @@ pub(crate) async fn execute_batch_read(
         if tool_name == "search_tools" {
             return Err((
                 StatusCode::BAD_REQUEST,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "meta_tool_not_allowed",
                     "Call search_tools directly rather than nesting it inside batch_read."
@@ -2428,27 +2438,35 @@ pub(crate) async fn execute_batch_read(
                     false,
                     quota.batch_max_calls,
                     None,
+                    "Invoke `search_tools` directly on `/mcp/code` (or `POST /v1/code/search`) instead of nesting it in `batch_read`.",
+                    None,
                 ),
             ));
         }
         let Some(meta) = mcp.declared_tool_meta(tool_name) else {
             return Err((
                 StatusCode::BAD_REQUEST,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "unknown_tool",
                     format!("Unknown tool `{tool_name}` in batch_read."),
                     false,
                     quota.batch_max_calls,
                     None,
+                    "Call `search_tools({ read_only: true })` to discover valid tool names on this host.",
+                    None,
                 ),
             ));
         };
         // P2-M1: Enforce surface & testnet gate isolation on every Code Mode sub-call.
-        if !crate::capabilities::listed_on(tool_name, mcp.surface(), mcp.show_testnet_tools()) {
+        if !crate::capabilities::callable_on_surface(
+            tool_name,
+            mcp.surface(),
+            mcp.show_testnet_tools(),
+        ) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "tool_not_on_surface",
                     format!(
@@ -2457,6 +2475,8 @@ pub(crate) async fn execute_batch_read(
                     ),
                     false,
                     quota.batch_max_calls,
+                    None,
+                    "Connect to the host that owns this tool (`mcp.swarm.tips` for Discovery/Inbox/Comms, `mcp.shillbot.org` for Shillbot/Video, `mcp.coordination.game` for Game/Dilemma Table) or call `search_tools` on the current host.",
                     None,
                 ),
             ));
@@ -2469,7 +2489,7 @@ pub(crate) async fn execute_batch_read(
         if !is_read_only {
             return Err((
                 StatusCode::FORBIDDEN,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "mutation_not_allowed",
                     format!(
@@ -2477,6 +2497,8 @@ pub(crate) async fn execute_batch_read(
                     ),
                     false,
                     quota.batch_max_calls,
+                    None,
+                    "batch_read is strictly read-only. Use execute_code with allow_mutations=true (wallet_verified+) or call this tool directly on /mcp.",
                     None,
                 ),
             ));
@@ -2498,12 +2520,14 @@ pub(crate) async fn execute_batch_read(
         {
             return Err((
                 StatusCode::BAD_REQUEST,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "long_poll_not_allowed",
                     "mp_table_poll with wait_ms > 0 is not permitted inside batch_read; pass wait_ms: 0 or call mp_table_poll directly.".to_string(),
                     false,
                     0,
+                    None,
+                    "Set `wait_ms: 0` inside `batch_read` for an immediate snapshot, or call `mp_table_poll` directly on `/mcp` (`mcp.coordination.game`) for long-polling.",
                     None,
                 ),
             ));
@@ -2906,7 +2930,7 @@ pub(crate) async fn execute_code_script(
                     false,
                     quota.execute_max_tool_calls,
                     Some("wallet_verified"),
-                    "Land a Solana SPL-Memo verification tx (agent_verify_wallet {tx_signature}) or settle a Mainnet task/proof to reach wallet_verified, then deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
+                    "Authenticate statelessly with `Authorization: Bearer <jwt>` (`POST /auth/challenge` + `/auth/verify` or `/auth/evm/*`, or `npx -y @swarm-tips/client auth token`) for a wallet that has settled a Mainnet task/proof or landed a Solana SPL-Memo verification tx (`register_wallet` / `agent_verify_wallet` live on `/mcp`, never `/mcp/code`), then deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
                     None,
                 ),
             ));
@@ -3085,7 +3109,7 @@ pub(crate) async fn execute_code_script(
         })?;
 
     // 8. Compute surface tool allowlist (guest + host defense-in-depth, `P3-C1` allow_spend=false).
-    let surface_tools = filter_tools_for_surface(
+    let surface_tools = filter_callable_tools_for_surface(
         SwarmTipsMcp::declared_tools(),
         mcp.surface(),
         mcp.show_testnet_tools(),
@@ -3753,6 +3777,9 @@ fn surface_from_headers(headers: &HeaderMap, uri: &axum::http::Uri) -> Surface {
     host.map(Surface::from_host).unwrap_or(Surface::Swarm)
 }
 
+/// Search callable MCP tools for the active host surface
+///
+/// Runs BM25 keyword and metadata search across all callable tools on the active MCP host (including list-hidden tools), returning compact TypeScript signatures and caller `SenderTier` quota limits.
 #[utoipa::path(
     post,
     path = "/v1/code/search",
@@ -3814,6 +3841,9 @@ pub async fn code_search_http(
     (StatusCode::OK, Json(resp)).into_response()
 }
 
+/// Execute a declarative batch of read-only MCP tool calls
+///
+/// Fans out multiple `[READ]` tool calls in a single HTTP request with in-batch deduplication, bounded concurrency, untrusted-data tagging, and per-tier `SenderTier` quota enforcement. Rejects mutating or spending tools.
 #[utoipa::path(
     post,
     path = "/v1/code/batch-read",
@@ -3867,6 +3897,9 @@ pub async fn code_batch_read_http(
     }
 }
 
+/// Execute an isolated zero-WASI QuickJS Code Mode script
+///
+/// Runs a bounded async JavaScript body (`<= 16 KiB`) inside the isolated QuickJS-NG Wasmtime sandbox with `await swarm.call(tool, args)`. Requires `session_verified`+ (`wallet_verified`+ for opt-in `allow_mutations` or `allow_external_egress`).
 #[utoipa::path(
     post,
     path = "/v1/code/execute",
@@ -5056,6 +5089,9 @@ async fn run_detached_egress_and_settlement(
     Ok(response)
 }
 
+/// Perform a metered allowlisted external API call
+///
+/// Proxies a declarative allowlisted external API request (`brave_search`, `tavily_search`, `coingecko_simple`, `github_public_api`, `arxiv_api`) through the isolated egress proxy, billed strictly from Bucket 2 `prepaid_x402_usdc` credits (`wallet_verified`+ required).
 #[utoipa::path(
     post,
     path = "/v1/code/external-fetch",
