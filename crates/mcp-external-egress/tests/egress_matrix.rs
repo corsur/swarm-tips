@@ -24,9 +24,10 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use mcp_external_egress::{
-    build_router, default_provider_specs, validate_relative_path, EgressAuthConfig, EgressState,
-    ErrorEnvelope, ExternalToolSpec, ProviderRegistry, RegistryError, SecretStore,
-    MAX_CALLER_HEADERS, MAX_EGRESS_REQ_BYTES, MAX_QUERY_PARAMS,
+    build_router, default_provider_specs, validate_relative_path, validate_startup_config,
+    EgressAuthConfig, EgressState, ErrorEnvelope, ExternalToolSpec, OidcVerifierConfig,
+    ProviderRegistry, RegistryError, SecretStore, MAX_CALLER_HEADERS, MAX_EGRESS_REQ_BYTES,
+    MAX_QUERY_PARAMS,
 };
 use reqwest::Method;
 use safe_http_fetch::reqwest_client::safe_request_with_policy;
@@ -34,7 +35,8 @@ use safe_http_fetch::{
     ip_is_non_global, is_forbidden_caller_header, is_internal_domain_host, validate_external_url,
     ExternalFetchError, ExternalProviderPolicy, SafeFetchError, INTERNAL_DENYLIST_DOMAINS,
 };
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -914,4 +916,402 @@ async fn dual_origin_loopback_cross_origin_secret_stripping_body_caps_and_redire
             "unexpected error for route {route}: {err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn p4_audit_regression_vectors_integration_matrix() {
+    // --- P4-H1: Same-origin path-prefix redirect bypass & A -> B -> A secret bounce ---
+    let origin_a = MockServer::start().await;
+    let origin_b = MockServer::start().await;
+    let port_a = origin_a.address().port();
+    let port_b = origin_b.address().port();
+
+    Mock::given(method("GET"))
+        .and(path("/v1/start"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/admin/secret"))
+        .mount(&origin_a)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("LEAKED_ADMIN"))
+        .expect(0)
+        .mount(&origin_a)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/bounce-start"))
+        .and(header("authorization", "Bearer bounce-secret-xyz"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/v1/bounce-mid", origin_b.uri())),
+        )
+        .mount(&origin_a)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/bounce-mid"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/v1/bounce-end", origin_a.uri())),
+        )
+        .mount(&origin_b)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/bounce-end"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("back-on-a"))
+        .mount(&origin_a)
+        .await;
+
+    // P4-M3: Upstream inspection for zero gzip/br/deflate Accept-Encoding & upfront Content-Length > max.
+    Mock::given(method("GET"))
+        .and(path("/v1/encoding-check"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("plain-ok"))
+        .mount(&origin_a)
+        .await;
+
+    // Raw TCP server that sends ONLY headers with Content-Length: 1000000 and holds socket open
+    // (0 body bytes), proving `safe_request_with_policy` rejects upfront before streaming!
+    let cl_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw content-length listener");
+    let cl_port = cl_listener.local_addr().expect("cl addr").port();
+    let cl_handle = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = cl_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nContent-Type: text/plain\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let policy = ExternalProviderPolicy::new(vec!["127.0.0.1".to_string()])
+        .with_allowed_path_prefixes(vec!["/v1/".to_string()])
+        .with_allow_loopback_for_tests(port_a)
+        .with_allow_loopback_for_tests(port_b)
+        .with_allow_loopback_for_tests(cl_port)
+        .with_max_response_bytes(4096)
+        .with_max_redirects(3)
+        .with_timeout(Duration::from_secs(5))
+        .with_injected_header("Authorization", "Bearer bounce-secret-xyz");
+
+    let path_bypass = safe_request_with_policy(
+        Method::GET,
+        &format!("{}/v1/start", origin_a.uri()),
+        &policy,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect_err("P4-H1: same-origin redirect outside allowed_path_prefixes must fail");
+    assert!(
+        matches!(path_bypass, ExternalFetchError::PathNotAllowlisted(_)),
+        "expected PathNotAllowlisted, got {path_bypass:?}"
+    );
+
+    let bounce = safe_request_with_policy(
+        Method::GET,
+        &format!("{}/v1/bounce-start", origin_a.uri()),
+        &policy,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("A -> B -> A allowlisted redirect bounce succeeds without secret re-attachment");
+    assert_eq!(bounce.body, b"back-on-a");
+
+    let a_reqs = origin_a.received_requests().await.unwrap();
+    let b_reqs = origin_b.received_requests().await.unwrap();
+    assert!(
+        !a_reqs.iter().any(|r| r.url.path() == "/admin/secret"),
+        "P4-H1: /admin/secret must receive 0 hits"
+    );
+    assert!(
+        b_reqs
+            .iter()
+            .all(|r| !r.headers.contains_key("authorization")),
+        "P4-H1: origin B must never see injected Authorization"
+    );
+    let end_req = a_reqs
+        .iter()
+        .find(|r| r.url.path() == "/v1/bounce-end")
+        .expect("origin A received bounce-end");
+    assert!(
+        !end_req.headers.contains_key("authorization"),
+        "P4-H1: monotonic still_same_origin MUST NOT re-attach secret on A -> B -> A return hop"
+    );
+
+    // P4-H1: Auth-bearing / JSON REST providers disable redirects (`max_redirects == 0`);
+    // redirect-capable public providers (`github_public_api`, `arxiv_api`) enforce non-empty `allowed_path_prefixes`.
+    for spec in default_provider_specs() {
+        if matches!(
+            spec.provider_id.as_str(),
+            "brave_search" | "tavily_search" | "coingecko_simple"
+        ) {
+            assert_eq!(
+                spec.max_redirects, 0,
+                "REST provider {} must disable redirects",
+                spec.provider_id
+            );
+        } else {
+            assert!(
+                !spec.allowed_path_prefixes.is_empty(),
+                "redirect-capable provider {} must enforce non-empty allowed_path_prefixes",
+                spec.provider_id
+            );
+            assert!(spec.max_redirects <= 3);
+        }
+    }
+
+    // P4-M3: Zero gzip/br/deflate Accept-Encoding sent upstream + upfront Content-Length > max rejected.
+    let enc_resp = safe_request_with_policy(
+        Method::GET,
+        &format!("{}/v1/encoding-check", origin_a.uri()),
+        &policy,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("plain encoding-check succeeds");
+    assert_eq!(enc_resp.body, b"plain-ok");
+    let enc_req = origin_a
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/v1/encoding-check")
+        .expect("encoding-check request recorded");
+    if let Some(ae) = enc_req.headers.get("accept-encoding") {
+        let ae_str = ae.to_str().unwrap_or("").to_ascii_lowercase();
+        assert!(
+            !ae_str.contains("gzip") && !ae_str.contains("br") && !ae_str.contains("deflate"),
+            "P4-M3: outbound request must never advertise compressed Accept-Encoding, got {ae_str:?}"
+        );
+    }
+
+    let cl_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        safe_request_with_policy(
+            Method::GET,
+            &format!("http://127.0.0.1:{cl_port}/v1/huge-content-length"),
+            &policy,
+            &[],
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("P4-M3: upfront Content-Length rejection must return immediately without reading body")
+    .expect_err("P4-M3: upfront Content-Length > max_resp_bytes must fail closed");
+    assert_eq!(
+        cl_err,
+        ExternalFetchError::SafeFetch(SafeFetchError::ResponseTooLarge { max: 4096 })
+    );
+    cl_handle.abort();
+
+    // --- P4-H2: Empty env fails closed + non-loopback Disabled rejected + CloudRunIam rejects junk bearer ---
+    assert!(matches!(
+        EgressAuthConfig::from_env_lookup(|_| None),
+        EgressAuthConfig::FailClosed
+    ));
+    assert!(validate_startup_config(
+        &EgressAuthConfig::FailClosed,
+        "127.0.0.1:8088".parse().unwrap()
+    )
+    .is_err());
+    assert!(
+        validate_startup_config(&EgressAuthConfig::Disabled, "0.0.0.0:8088".parse().unwrap())
+            .is_err()
+    );
+
+    let iam_cfg = OidcVerifierConfig::with_jwks_url(
+        "https://mcp-external-egress.run.app",
+        "mcp-server@project.iam.gserviceaccount.com",
+        format!("{}/jwks", origin_a.uri()),
+    )
+    .expect("valid loopback jwks verifier");
+    let iam_state = EgressState::new(
+        ProviderRegistry::default_registry().expect("default registry"),
+        SecretStore::from_map(BTreeMap::new()),
+        EgressAuthConfig::CloudRunIam(iam_cfg),
+    );
+    let (iam_url, iam_handle) = spawn_egress_app(iam_state).await;
+    let client = reqwest::Client::new();
+    let bad_jwt_resp = client
+        .post(format!("{iam_url}/v1/egress/call"))
+        .header("Authorization", "Bearer invalid-non-jwt-string")
+        .json(&serde_json::json!({
+            "provider_id": "arxiv_api",
+            "method": "GET",
+            "path": "/api/query"
+        }))
+        .send()
+        .await
+        .expect("send invalid bearer");
+    assert_eq!(bad_jwt_resp.status(), 401);
+    let bad_jwt_env: ErrorEnvelope = bad_jwt_resp.json().await.expect("parse 401 envelope");
+    assert_eq!(bad_jwt_env.error, "unauthorized");
+    iam_handle.abort();
+
+    // --- P4-M1: Pre-auth slow-body rejection (<500ms 401) + bulkhead saturation (503 overloaded) ---
+    let slow_upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/slow"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(450))
+                .set_body_json(serde_json::json!({"ok": true})),
+        )
+        .mount(&slow_upstream)
+        .await;
+
+    let mut proxy_state = EgressState::new(
+        ProviderRegistry::default_registry().expect("default registry"),
+        SecretStore::from_map(BTreeMap::new()),
+        EgressAuthConfig::BearerOrHeaderToken("matrix-secret-token".to_string()),
+    )
+    .with_max_concurrent_calls(1);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow-body listener");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    // Hold the single concurrency permit directly before spawning the second call to test 503 overloaded
+    // deterministically, while first testing unauthenticated slow-body pre-auth 401 on a raw TCP stream.
+    let permit_pool = proxy_state.concurrency.clone();
+    proxy_state.concurrency = permit_pool.clone();
+    let proxy_app = build_router(proxy_state);
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_app).await;
+    });
+
+    // Raw TCP stream sends headers with Content-Length: 1000 and ZERO body bytes, no auth header.
+    let mut stream = TcpStream::connect(proxy_addr)
+        .await
+        .expect("connect raw tcp");
+    let raw_req = b"POST /v1/egress/call HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n";
+    let start = std::time::Instant::now();
+    stream.write_all(raw_req).await.expect("write raw headers");
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf))
+        .await
+        .expect("P4-M1: pre-auth slow-body MUST return 401 immediately without waiting for body")
+        .expect("read 401 response");
+    let elapsed = start.elapsed();
+    let resp_head = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        resp_head.starts_with("HTTP/1.1 401"),
+        "expected HTTP/1.1 401 before body read, got {resp_head:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "pre-auth rejection took too long: {elapsed:?}"
+    );
+
+    // Saturate bulkhead (max_concurrent_calls == 1) -> authenticated request gets 503 overloaded.
+    let held_permit = permit_pool
+        .try_acquire_owned()
+        .expect("acquire sole permit");
+    let overloaded = client
+        .post(format!("http://{proxy_addr}/v1/egress/call"))
+        .header("X-Egress-Token", "matrix-secret-token")
+        .json(&serde_json::json!({
+            "provider_id": "arxiv_api",
+            "method": "GET",
+            "path": "/api/query"
+        }))
+        .send()
+        .await
+        .expect("send saturated request");
+    assert_eq!(overloaded.status(), 503);
+    let overloaded_env: ErrorEnvelope = overloaded.json().await.expect("parse 503 envelope");
+    assert_eq!(overloaded_env.error, "overloaded");
+    assert!(overloaded_env.retryable);
+    drop(held_permit);
+
+    // --- P4-M2 & P4-M4: Segment boundaries, encoded/semicolon traversal, hostile & duplicate headers ---
+    let registry = ProviderRegistry::default_registry().expect("default registry");
+    let empty_secrets = SecretStore::from_map(BTreeMap::new());
+    let tavily = registry.get("tavily_search").expect("tavily_search");
+    let tavily_policy = tavily.build_policy(&empty_secrets);
+    assert!(tavily
+        .build_target_url("/search", &BTreeMap::new(), &tavily_policy)
+        .is_ok());
+    assert!(tavily
+        .build_target_url("/extract", &BTreeMap::new(), &tavily_policy)
+        .is_ok());
+    for bad_tavily in [
+        "/search_admin",
+        "/extract_keys",
+        "/search2",
+        "/extract;admin",
+    ] {
+        assert!(
+            tavily
+                .build_target_url(bad_tavily, &BTreeMap::new(), &tavily_policy)
+                .is_err(),
+            "P4-M2: tavily_search must reject {bad_tavily:?}"
+        );
+    }
+
+    let gh = registry
+        .get("github_public_api")
+        .expect("github_public_api");
+    let gh_policy = gh.build_policy(&empty_secrets);
+    for bad_gh in [
+        "/repos/..;/user",
+        "/repos/a/b%3fx=1",
+        "/repos/a/b%23frag",
+        "/repos/%252e%252e/user",
+    ] {
+        assert!(
+            gh.build_target_url(bad_gh, &BTreeMap::new(), &gh_policy)
+                .is_err(),
+            "P4-M2: github_public_api must reject {bad_gh:?}"
+        );
+    }
+
+    for (hdr_name, hdr_val) in [
+        ("X-HTTP-Method-Override", "DELETE"),
+        ("X-Original-URL", "/admin"),
+        ("Accept-Encoding", "gzip"),
+    ] {
+        let resp = client
+            .post(format!("http://{proxy_addr}/v1/egress/call"))
+            .header("X-Egress-Token", "matrix-secret-token")
+            .json(&serde_json::json!({
+                "provider_id": "arxiv_api",
+                "method": "GET",
+                "path": "/api/query",
+                "headers": { hdr_name: hdr_val }
+            }))
+            .send()
+            .await
+            .expect("send hostile header");
+        assert_eq!(
+            resp.status(),
+            400,
+            "P4-M4: hostile header {hdr_name} must reject 400 pre-flight"
+        );
+    }
+
+    // Raw JSON with duplicate case-variant header keys (`Content-Type` + `content-type`) -> 400!
+    let dup_hdr_json = r#"{"provider_id":"arxiv_api","method":"GET","path":"/api/query","headers":{"Content-Type":"text/plain","content-type":"application/json"}}"#;
+    let dup_resp = client
+        .post(format!("http://{proxy_addr}/v1/egress/call"))
+        .header("X-Egress-Token", "matrix-secret-token")
+        .header("Content-Type", "application/json")
+        .body(dup_hdr_json)
+        .send()
+        .await
+        .expect("send duplicate case-variant header JSON");
+    assert_eq!(
+        dup_resp.status(),
+        400,
+        "P4-M4: duplicate case-variant caller headers must reject 400 pre-flight"
+    );
+
+    proxy_handle.abort();
 }

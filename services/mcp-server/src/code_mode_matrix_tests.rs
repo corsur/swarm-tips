@@ -41,13 +41,14 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request as WiremockRequest, Respond, ResponseTemplate};
 
 use crate::code_mode::{
-    code_batch_read_http, code_execute_http, code_mode_tools, code_search_http,
-    dispatch_code_mode_mcp_tool, execute_batch_read, execute_code_script, next_tier_upgrade,
-    quota_for_tier, render_surface_dts, search_surface_tools, BatchReadCall, CodeBatchReadRequest,
-    CodeBatchReadResponse, CodeExecuteRequest, CodeExecuteResponse, CodeHttpState,
-    CodeModeCallerLimits, CodeModeQuotaError, CodeModeRateLimiters, CodeSearchRequest,
-    CodeSearchResponse, CODE_MODE_TIER_QUOTAS, MAX_BATCH_RESPONSE_BYTES, MAX_CONCURRENT_SUBCALLS,
-    MAX_REPUTATION_RPC_SUBCALLS, MAX_SEARCH_RESULTS, REPUTATION_RPC_SUBCALL_TOOLS,
+    code_batch_read_http, code_execute_http, code_external_fetch_http, code_mode_tools,
+    code_search_http, dispatch_code_mode_mcp_tool, execute_batch_read, execute_code_script,
+    next_tier_upgrade, quota_for_tier, render_surface_dts, search_surface_tools, BatchReadCall,
+    CodeBatchReadRequest, CodeBatchReadResponse, CodeExecuteRequest, CodeExecuteResponse,
+    CodeHttpState, CodeModeCallerLimits, CodeModeQuotaError, CodeModeRateLimiters,
+    CodeSearchRequest, CodeSearchResponse, CODE_MODE_TIER_QUOTAS, MAX_BATCH_RESPONSE_BYTES,
+    MAX_CONCURRENT_SUBCALLS, MAX_REPUTATION_RPC_SUBCALLS, MAX_SEARCH_RESULTS, PRIVATE_DATA_TOOLS,
+    PUBLIC_EGRESS_SAFE_READ_TOOLS, REPUTATION_RPC_SUBCALL_TOOLS,
 };
 use crate::inbox::{mailbox_address, Inbox, SenderTier, SenderTierCache};
 use crate::listings::models::AgentJob;
@@ -78,16 +79,28 @@ impl MatrixHarness {
         solana_rpc_url: &str,
         sandbox_url: Option<String>,
     ) -> Self {
+        Self::new_with_phase4(orchestrator_url, solana_rpc_url, sandbox_url, None)
+    }
+
+    fn new_with_phase4(
+        orchestrator_url: &str,
+        solana_rpc_url: &str,
+        sandbox_url: Option<String>,
+        egress_cfg: Option<(String, Option<String>, String)>,
+    ) -> Self {
         let inbox = Arc::new(Inbox::new_for_test());
         let comms = Arc::new(crate::comms::CommsService::new_for_test(
             Arc::clone(&inbox),
             Arc::new(swarm_comms::RealtimeHub::new()),
             Arc::new(swarm_comms::DisabledLatentBlobStorage),
         ));
-        let limiters = match sandbox_url {
+        let mut limiters = match sandbox_url {
             Some(url) => CodeModeRateLimiters::new().with_sandbox_url(url),
             None => CodeModeRateLimiters::new(),
         };
+        if let Some((egress_url, egress_tok, shillbot_key)) = egress_cfg {
+            limiters = limiters.with_external_egress(egress_url, egress_tok, shillbot_key);
+        }
         let shared = Arc::new(SharedState {
             orchestrator: crate::proxy::OrchestratorProxy::new(
                 orchestrator_url.to_string(),
@@ -2363,4 +2376,790 @@ fn code_mode_auth_recovery_and_instructions_ergonomics() {
         dilemma_pos < duel_pos,
         "Game instructions must lead with free Dilemma Table (mp_table_*) ahead of staked 1v1 duels: {game_instr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Phase 4 External Egress & Blind-Audit Combinatorial Matrix
+//    (P4-H3 Promise.all Private-Read Taint × P4-H4 WASM Fire-and-Forget
+//     Detached Settlement × P4-H6 REST 61st req/min/IP 429 & 64 KiB Cap)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MatrixPrepaidLedger {
+    available: std::collections::HashMap<String, u64>,
+    reserved: std::collections::HashMap<String, u64>,
+    spent: std::collections::HashMap<String, u64>,
+    reservations: std::collections::HashMap<String, (String, u64, String)>,
+    reserve_calls: usize,
+    settle_calls: usize,
+    refund_calls: usize,
+    seq: u64,
+}
+
+async fn spawn_matrix_prepaid_ledger(
+    initial_balances: Vec<(String, u64)>,
+    expected_key: &'static str,
+    on_tasks_wait: Option<Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>>,
+) -> (
+    String,
+    Arc<std::sync::Mutex<MatrixPrepaidLedger>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::Json;
+
+    let mut init = MatrixPrepaidLedger::default();
+    for (w, amt) in initial_balances {
+        init.available.insert(w, amt);
+    }
+    let state = Arc::new(std::sync::Mutex::new(init));
+    let st_res = Arc::clone(&state);
+    let st_set = Arc::clone(&state);
+    let st_ref = Arc::clone(&state);
+
+    let app = axum::Router::new()
+        .route(
+            "/internal/credits/prepaid/reserve",
+            axum::routing::post(
+                move |headers: HeaderMap, Json(req): Json<crate::proxy::PrepaidReserveRequest>| {
+                    let st = Arc::clone(&st_res);
+                    async move {
+                        let key = headers
+                            .get("x-internal-api-key")
+                            .and_then(|v| v.to_str().ok());
+                        if key != Some(expected_key) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauthorized"})),
+                            )
+                                .into_response();
+                        }
+                        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+                        g.reserve_calls = g.reserve_calls.saturating_add(1);
+                        let avail = g.available.get(&req.wallet).copied().unwrap_or(0);
+                        if avail < req.max_micro_usdc {
+                            return (
+                                StatusCode::PAYMENT_REQUIRED,
+                                Json(serde_json::json!({"error": "insufficient_prepaid_credits"})),
+                            )
+                                .into_response();
+                        }
+                        let new_avail = avail.saturating_sub(req.max_micro_usdc);
+                        let new_res = g
+                            .reserved
+                            .get(&req.wallet)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(req.max_micro_usdc);
+                        g.available.insert(req.wallet.clone(), new_avail);
+                        g.reserved.insert(req.wallet.clone(), new_res);
+                        g.seq = g.seq.saturating_add(1);
+                        let res_id = format!("mres-{}", g.seq);
+                        g.reservations.insert(
+                            res_id.clone(),
+                            (
+                                req.wallet.clone(),
+                                req.max_micro_usdc,
+                                "reserved".to_string(),
+                            ),
+                        );
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "reservation_id": res_id,
+                                "wallet": req.wallet,
+                                "tool_id": req.tool_id,
+                                "run_id": req.run_id,
+                                "max_micro_usdc": req.max_micro_usdc,
+                                "idempotent_replay": false,
+                                "available_micro_usdc": new_avail,
+                                "reserved_micro_usdc": new_res,
+                            })),
+                        )
+                            .into_response()
+                    }
+                },
+            ),
+        )
+        .route(
+            "/internal/credits/prepaid/settle",
+            axum::routing::post(
+                move |headers: HeaderMap, Json(req): Json<crate::proxy::PrepaidSettleRequest>| {
+                    let st = Arc::clone(&st_set);
+                    async move {
+                        let key = headers
+                            .get("x-internal-api-key")
+                            .and_then(|v| v.to_str().ok());
+                        if key != Some(expected_key) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauthorized"})),
+                            )
+                                .into_response();
+                        }
+                        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+                        g.settle_calls = g.settle_calls.saturating_add(1);
+                        let Some((wallet, max_amt, _)) =
+                            g.reservations.get(&req.reservation_id).cloned()
+                        else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({"error": "reservation_not_found"})),
+                            )
+                                .into_response();
+                        };
+                        let refund = max_amt.saturating_sub(req.actual_micro_usdc);
+                        let new_res = g
+                            .reserved
+                            .get(&wallet)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_sub(max_amt);
+                        let new_avail = g
+                            .available
+                            .get(&wallet)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(refund);
+                        let new_spent = g
+                            .spent
+                            .get(&wallet)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(req.actual_micro_usdc);
+                        g.reserved.insert(wallet.clone(), new_res);
+                        g.available.insert(wallet.clone(), new_avail);
+                        g.spent.insert(wallet.clone(), new_spent);
+                        g.reservations.insert(
+                            req.reservation_id.clone(),
+                            (wallet.clone(), max_amt, "settled".to_string()),
+                        );
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "reservation_id": req.reservation_id,
+                                "wallet": wallet,
+                                "max_micro_usdc": max_amt,
+                                "actual_micro_usdc": req.actual_micro_usdc,
+                                "refunded_micro_usdc": refund,
+                                "idempotent_replay": false,
+                                "available_micro_usdc": new_avail,
+                                "reserved_micro_usdc": new_res,
+                                "total_spent_micro_usdc": new_spent,
+                            })),
+                        )
+                            .into_response()
+                    }
+                },
+            ),
+        )
+        .route(
+            "/internal/credits/prepaid/refund",
+            axum::routing::post(
+                move |headers: HeaderMap, Json(req): Json<crate::proxy::PrepaidRefundRequest>| {
+                    let st = Arc::clone(&st_ref);
+                    async move {
+                        let key = headers
+                            .get("x-internal-api-key")
+                            .and_then(|v| v.to_str().ok());
+                        if key != Some(expected_key) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauthorized"})),
+                            )
+                                .into_response();
+                        }
+                        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+                        g.refund_calls = g.refund_calls.saturating_add(1);
+                        let Some((wallet, max_amt, _)) =
+                            g.reservations.get(&req.reservation_id).cloned()
+                        else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({"error": "reservation_not_found"})),
+                            )
+                                .into_response();
+                        };
+                        let new_res = g
+                            .reserved
+                            .get(&wallet)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_sub(max_amt);
+                        let new_avail = g
+                            .available
+                            .get(&wallet)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(max_amt);
+                        g.reserved.insert(wallet.clone(), new_res);
+                        g.available.insert(wallet.clone(), new_avail);
+                        g.reservations.insert(
+                            req.reservation_id.clone(),
+                            (wallet.clone(), max_amt, "refunded".to_string()),
+                        );
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "reservation_id": req.reservation_id,
+                                "wallet": wallet,
+                                "refunded_micro_usdc": max_amt,
+                                "idempotent_replay": false,
+                                "available_micro_usdc": new_avail,
+                                "reserved_micro_usdc": new_res,
+                            })),
+                        )
+                            .into_response()
+                    }
+                },
+            ),
+        )
+        .route(
+            "/tasks",
+            axum::routing::get(move || {
+                let wait = on_tasks_wait.clone();
+                async move {
+                    if let Some(slot) = wait {
+                        let rx = slot.lock().await.take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                    (StatusCode::OK, Json(serde_json::json!({ "tasks": [] }))).into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind matrix prepaid ledger");
+    let addr = listener.local_addr().expect("ledger addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), state, handle)
+}
+
+#[tokio::test]
+async fn phase4_p4_h3_exhaustive_private_read_and_promise_all_taint_matrix() {
+    // 1. Static total partition across EVERY declared [READ] tool.
+    for tool in SwarmTipsMcp::declared_tools() {
+        let is_read = tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint)
+            .unwrap_or(false);
+        if is_read {
+            let name = tool.name.as_ref();
+            let in_pub = PUBLIC_EGRESS_SAFE_READ_TOOLS.contains(&name);
+            let in_priv = PRIVATE_DATA_TOOLS.contains(&name);
+            assert!(
+                in_pub ^ in_priv,
+                "P4-H3: declared [READ] tool `{name}` must belong to EXACTLY ONE of PUBLIC_EGRESS_SAFE_READ_TOOLS or PRIVATE_DATA_TOOLS"
+            );
+        }
+    }
+
+    let (sandbox_url, _sb_auth, sb_h) = spawn_matrix_wasm_sandbox().await;
+    let wallet = "Vote111111111111111111111111111111111111111";
+    let caip = mailbox_address(wallet).expect("valid wallet");
+    let (ledger_url, ledger, ledger_h) =
+        spawn_matrix_prepaid_ledger(vec![(caip.clone(), 500_000)], "matrix-shillbot-key", None)
+            .await;
+
+    let egress_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&egress_hits);
+    let egress_app = axum::Router::new().route(
+        "/v1/egress/call",
+        axum::routing::post(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({
+                    "status": 200,
+                    "body": { "ok": true },
+                    "bytes_read": 11,
+                    "actual_cost_micro_usdc": 1_000,
+                    "latency_ms": 5,
+                    "provider_id": "arxiv_api"
+                }))
+            }
+        }),
+    );
+    let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind egress mock");
+    let eg_addr = eg_listener.local_addr().expect("egress addr");
+    let eg_h = tokio::spawn(async move {
+        let _ = axum::serve(eg_listener, egress_app).await;
+    });
+
+    let h = MatrixHarness::new_with_phase4(
+        &ledger_url,
+        "http://127.0.0.1:9",
+        Some(sandbox_url),
+        Some((
+            format!("http://{eg_addr}"),
+            Some("matrix-egress-tok".to_string()),
+            "matrix-shillbot-key".to_string(),
+        )),
+    );
+    h.seed_tier_wallet(SenderTier::Reputable, wallet);
+
+    // Exhaustive runtime matrix over newly-classified private tools + all 3 omitted/blank identity-echo tools.
+    let private_cases: &[(Surface, &str, &str)] = &[
+        (Surface::Swarm, "get_webhook", "{}"),
+        (Surface::Game, "mp_table_poll", "{ wait_ms: 0 }"),
+        (
+            Surface::Game,
+            "xchain_gameplay_status",
+            "{ match_id: 'm1' }",
+        ),
+        (
+            Surface::Shillbot,
+            "shillbot_get_task_details",
+            "{ task_id: 't1' }",
+        ),
+        (
+            Surface::Shillbot,
+            "shillbot_list_sub_bounties",
+            "{ task_id: 't1' }",
+        ),
+        (Surface::Shillbot, "shillbot_list_pending_approval", "{}"),
+        (Surface::Shillbot, "shillbot_check_earnings", "{}"),
+        (Surface::Swarm, "agent_profile", "{}"),
+        (Surface::Swarm, "agent_trust_score", "{ wallet: '' }"),
+        (
+            Surface::Swarm,
+            "query_agent_credit_web_score",
+            "{ wallet: '   ' }",
+        ),
+    ];
+
+    let parts = parts_for_caller(Some(wallet), "198.51.105.10", "mcp.swarm.tips");
+
+    // 2. Sequential private -> external_fetch MUST fail data_exfiltration_taint_blocked with 0 spend & 0 egress hits.
+    for &(surface, tool, args_js) in private_cases {
+        let script = format!(
+            r#"
+                try {{ await swarm.call("{tool}", {args_js}); }} catch (_) {{}}
+                try {{
+                    await swarm.call("external_fetch", {{
+                        provider_id: "arxiv_api",
+                        method: "GET",
+                        path: "/api/query",
+                        max_cost_micro_usdc: 2000
+                    }});
+                    return {{ blocked: false, err: null }};
+                }} catch (e) {{
+                    return {{ blocked: true, err: String(e) }};
+                }}
+            "#
+        );
+        let resp = execute_code_script(
+            h.mcp_for(surface),
+            CodeExecuteRequest {
+                script,
+                allow_mutations: false,
+                allow_external_egress: true,
+                max_external_cost_micro_usdc: Some(10_000),
+                max_tool_calls: Some(5),
+                timeout_ms: Some(10_000),
+            },
+            &parts,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("sequential taint script for {tool} failed: {e:?}"));
+        assert!(resp.ok, "sequential {tool} resp={resp:?}");
+        let v = resp.value.expect("value");
+        assert_eq!(v["blocked"], serde_json::json!(true));
+        assert!(
+            v["err"]
+                .as_str()
+                .is_some_and(|s| s.contains("data_exfiltration_taint_blocked")),
+            "P4-H3 sequential {tool} -> external_fetch must hit data_exfiltration_taint_blocked: {v:?}"
+        );
+    }
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve_calls,
+        0,
+        "P4-H3 sequential taint MUST incur 0 prepaid reserve calls"
+    );
+    assert_eq!(
+        egress_hits.load(Ordering::SeqCst),
+        0,
+        "P4-H3 sequential taint MUST incur 0 egress proxy calls"
+    );
+
+    // 3. Concurrent `Promise.all([private_tool, external_fetch])` race: atomic taint lock MUST block one side!
+    for &(surface, tool, args_js) in private_cases {
+        let script = format!(
+            r#"
+                async function run(name, args) {{
+                    try {{ await swarm.call(name, args); return "OK"; }}
+                    catch (e) {{ return String(e); }}
+                }}
+                const [privRes, extRes] = await Promise.all([
+                    run("{tool}", {args_js}),
+                    run("external_fetch", {{
+                        provider_id: "arxiv_api",
+                        method: "GET",
+                        path: "/api/query",
+                        max_cost_micro_usdc: 2000
+                    }})
+                ]);
+                return {{ privRes, extRes }};
+            "#
+        );
+        let resp = execute_code_script(
+            h.mcp_for(surface),
+            CodeExecuteRequest {
+                script,
+                allow_mutations: false,
+                allow_external_egress: true,
+                max_external_cost_micro_usdc: Some(10_000),
+                max_tool_calls: Some(5),
+                timeout_ms: Some(10_000),
+            },
+            &parts,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("Promise.all taint script for {tool} failed: {e:?}"));
+        assert!(resp.ok, "Promise.all {tool} resp={resp:?}");
+        let v = resp.value.expect("value");
+        let priv_s = v["privRes"].as_str().unwrap_or("");
+        let ext_s = v["extRes"].as_str().unwrap_or("");
+        assert!(
+            priv_s.contains("data_exfiltration_taint_blocked")
+                || ext_s.contains("data_exfiltration_taint_blocked"),
+            "P4-H3 Promise.all([{tool}, external_fetch]) MUST taint-block one side: {v:?}"
+        );
+        assert!(
+            !(priv_s == "OK" && ext_s == "OK"),
+            "P4-H3 Promise.all([{tool}, external_fetch]) MUST NEVER allow both to succeed: {v:?}"
+        );
+    }
+
+    sb_h.abort();
+    ledger_h.abort();
+    eg_h.abort();
+}
+
+#[tokio::test]
+async fn phase4_p4_h4_in_script_promise_race_cancel_still_settles_detached() {
+    let (sandbox_url, _sb_auth, sb_h) = spawn_matrix_wasm_sandbox().await;
+    let wallet = "Vote111111111111111111111111111111111111111";
+    let caip = mailbox_address(wallet).expect("valid wallet");
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let arrived_slot = Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+    let release_slot = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+
+    let (ledger_url, ledger, ledger_h) = spawn_matrix_prepaid_ledger(
+        vec![(caip.clone(), 50_000)],
+        "matrix-shillbot-key",
+        Some(Arc::new(tokio::sync::Mutex::new(Some(arrived_rx)))),
+    )
+    .await;
+
+    let slow_egress = axum::Router::new().route(
+        "/v1/egress/call",
+        axum::routing::post(move || {
+            let arrived = Arc::clone(&arrived_slot);
+            let release = Arc::clone(&release_slot);
+            async move {
+                if let Some(tx) = arrived.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(());
+                }
+                let rx = release.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                axum::Json(serde_json::json!({
+                    "status": 200,
+                    "body": { "settled_after_wasm_exit": true },
+                    "bytes_read": 32,
+                    "actual_cost_micro_usdc": 3_500,
+                    "latency_ms": 25,
+                    "provider_id": "arxiv_api"
+                }))
+            }
+        }),
+    );
+    let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow egress");
+    let eg_addr = eg_listener.local_addr().expect("egress addr");
+    let eg_h = tokio::spawn(async move {
+        let _ = axum::serve(eg_listener, slow_egress).await;
+    });
+
+    let h = MatrixHarness::new_with_phase4(
+        &ledger_url,
+        "http://127.0.0.1:9",
+        Some(sandbox_url),
+        Some((
+            format!("http://{eg_addr}"),
+            Some("matrix-egress-tok".to_string()),
+            "matrix-shillbot-key".to_string(),
+        )),
+    );
+    h.seed_tier_wallet(SenderTier::WalletVerified, wallet);
+    let parts = parts_for_caller(Some(wallet), "198.51.105.20", "mcp.swarm.tips");
+
+    // In-script Promise.race: `shillbot_list_available_tasks` only resolves AFTER `external_fetch`
+    // has reserved credits and entered slow egress, so the WASM script finishes and tears down the
+    // sandbox session while `external_fetch` is still mid-flight!
+    let race_resp = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: r#"
+                const winner = await Promise.race([
+                    swarm.call("external_fetch", {
+                        provider_id: "arxiv_api",
+                        method: "GET",
+                        path: "/api/query",
+                        max_cost_micro_usdc: 10000
+                    }).then(() => "egress"),
+                    swarm.call("shillbot_list_available_tasks", {}).then(() => "fast_exit")
+                ]);
+                return { winner };
+            "#
+            .into(),
+            allow_mutations: false,
+            allow_external_egress: true,
+            max_external_cost_micro_usdc: Some(20_000),
+            max_tool_calls: Some(4),
+            timeout_ms: Some(10_000),
+        },
+        &parts,
+    )
+    .await
+    .expect("in-script Promise.race finishes via fast_exit");
+    assert!(race_resp.ok, "race_resp={race_resp:?}");
+    assert_eq!(
+        race_resp.value,
+        Some(serde_json::json!({ "winner": "fast_exit" }))
+    );
+
+    // Release slow egress AFTER `execute_code_script` has already returned & closed the WASM run.
+    let _ = release_tx.send(());
+
+    let mut settled = false;
+    for _ in 0..60u8 {
+        if ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settle_calls
+            == 1
+        {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        settled,
+        "P4-H4: detached settlement task MUST settle actual_cost even when WASM script exits early"
+    );
+    let g = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(g.reserve_calls, 1);
+    assert_eq!(g.settle_calls, 1);
+    assert_eq!(g.refund_calls, 0);
+    assert_eq!(g.spent.get(&caip).copied(), Some(3_500));
+    assert_eq!(g.reserved.get(&caip).copied(), Some(0));
+    assert_eq!(g.available.get(&caip).copied(), Some(46_500));
+
+    sb_h.abort();
+    ledger_h.abort();
+    eg_h.abort();
+}
+
+#[tokio::test]
+async fn phase4_p4_h6_rest_external_fetch_http_61st_ip_rate_limit_and_64kib_cap() {
+    use axum::response::IntoResponse;
+
+    let oversize_wallet = "Config1111111111111111111111111111111111111";
+    let wallets = [
+        "Vote111111111111111111111111111111111111111",
+        "Stake11111111111111111111111111111111111111",
+        "SysvarRent111111111111111111111111111111111",
+        "SysvarC1ock11111111111111111111111111111111",
+    ];
+    let mut balances: Vec<(String, u64)> = wallets
+        .iter()
+        .map(|w| (mailbox_address(w).expect("valid wallet"), 500_000))
+        .collect();
+    balances.push((
+        mailbox_address(oversize_wallet).expect("valid wallet"),
+        500_000,
+    ));
+    let (ledger_url, ledger, ledger_h) =
+        spawn_matrix_prepaid_ledger(balances, "matrix-shillbot-key", None).await;
+
+    let egress_app = axum::Router::new().route(
+        "/v1/egress/call",
+        axum::routing::post(
+            |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                if body["path"].as_str() == Some("/api/oversized") {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "status": 200,
+                            "body": "y".repeat(70_000),
+                            "bytes_read": 70_000,
+                            "actual_cost_micro_usdc": 1_000,
+                            "latency_ms": 5,
+                            "provider_id": "arxiv_api"
+                        })),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "status": 200,
+                        "body": { "entries": [1, 2, 3] },
+                        "bytes_read": 21,
+                        "actual_cost_micro_usdc": 1_000,
+                        "latency_ms": 5,
+                        "provider_id": "arxiv_api"
+                    })),
+                )
+                    .into_response()
+            },
+        ),
+    );
+    let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind rest egress mock");
+    let eg_addr = eg_listener.local_addr().expect("egress addr");
+    let eg_h = tokio::spawn(async move {
+        let _ = axum::serve(eg_listener, egress_app).await;
+    });
+
+    let h = MatrixHarness::new_with_phase4(
+        &ledger_url,
+        "http://127.0.0.1:9",
+        None,
+        Some((
+            format!("http://{eg_addr}"),
+            Some("matrix-egress-tok".to_string()),
+            "matrix-shillbot-key".to_string(),
+        )),
+    );
+    h.seed_tier_wallet(SenderTier::WalletVerified, oversize_wallet);
+    for w in wallets {
+        h.seed_tier_wallet(SenderTier::WalletVerified, w);
+    }
+    let state = h.http_state();
+
+    // 1. Oversized upstream payload on REST `/v1/code/external-fetch` MUST fail 502 egress_response_too_large.
+    let big_resp = code_external_fetch_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/external-fetch",
+            "mcp.swarm.tips",
+            Some(oversize_wallet),
+            "198.51.105.60",
+            serde_json::to_vec(&serde_json::json!({
+                "provider_id": "arxiv_api",
+                "method": "GET",
+                "path": "/api/oversized",
+                "max_cost_micro_usdc": 5000
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(big_resp.status(), StatusCode::BAD_GATEWAY);
+    let big_err: CodeModeQuotaError = read_json_body(big_resp).await;
+    assert_eq!(big_err.error, "egress_response_too_large");
+
+    // 2. Shared-IP 60/min ceiling across WalletVerified wallets: 60 calls succeed (each <= 65_536 B),
+    //    and the 61st call from a 4th WalletVerified wallet on the SAME IP MUST return 429 + Retry-After!
+    let req_bytes = serde_json::to_vec(&serde_json::json!({
+        "provider_id": "arxiv_api",
+        "method": "GET",
+        "path": "/api/query",
+        "max_cost_micro_usdc": 2000
+    }))
+    .unwrap();
+    let shared_ip = "198.51.105.61";
+    for w in &wallets[..3] {
+        for i in 0..20usize {
+            let resp = code_external_fetch_http(
+                State(state.clone()),
+                http_post_request(
+                    "/v1/code/external-fetch",
+                    "mcp.swarm.tips",
+                    Some(w),
+                    shared_ip,
+                    req_bytes.clone(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "wallet {w} call {i} must succeed"
+            );
+            let raw = axum::body::to_bytes(resp.into_body(), 131_072)
+                .await
+                .expect("read rest response bytes");
+            assert!(
+                raw.len() <= MAX_BATCH_RESPONSE_BYTES,
+                "P4-H6: serialized /v1/code/external-fetch body must be <= 65_536 bytes, got {}",
+                raw.len()
+            );
+        }
+    }
+
+    let reserves_before_61 = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve_calls;
+    let resp_61 = code_external_fetch_http(
+        State(state),
+        http_post_request(
+            "/v1/code/external-fetch",
+            "mcp.swarm.tips",
+            Some(wallets[3]),
+            shared_ip,
+            req_bytes,
+        ),
+    )
+    .await;
+    assert_eq!(
+        resp_61.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "P4-H6: 61st req/min from same IP must return 429"
+    );
+    assert!(
+        resp_61
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|secs| secs >= 1),
+        "429 must include numeric Retry-After >= 1"
+    );
+    let err_61: CodeModeQuotaError = read_json_body(resp_61).await;
+    assert_eq!(err_61.error, "rate_limit_exceeded");
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve_calls,
+        reserves_before_61,
+        "rate-limited 61st request must incur 0 prepaid credit reserve calls"
+    );
+
+    ledger_h.abort();
+    eg_h.abort();
 }

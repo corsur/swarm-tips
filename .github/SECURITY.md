@@ -40,8 +40,8 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `swarm-comms-neuralese` | `crates/swarm-comms` | Experimental latent tensor wire protocol. Cash bounties OFF until blind internal audit + founder promotion. |
 | `vow-verifier-py` | `sdk/vow-verifier-py` | Reference verifier; cash bounties OFF unless promoted by founder. |
 | `aeneas-cert` | `crates/aeneas-cert` | Pre-audit pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4. |
-| `mcp-code-sandbox` | `crates/mcp-code-sandbox` | Phase 3 Zero-IAM Wasmtime + pinned Zero-WASI QuickJS-NG WebSocket sandbox, WS RPC client, and 3+1 priority slot pool. Cash SOL bounties OFF by default until blind internal adversarial audit completes and founder promotes to in_scope. |
-| `mcp-external-egress` | `crates/mcp-external-egress` | Isolated SSRF-hardened external API egress proxy for declarative MCP provider tools. Cash bounties OFF until pre-bounty blind internal audit completes and founder promotes to in_scope. |
+| `mcp-code-sandbox` | `crates/mcp-code-sandbox` | Phase 3 Zero-IAM Wasmtime + pinned Zero-WASI QuickJS-NG WebSocket sandbox, WS RPC client, and 3+1 priority slot pool. Blind internal pre-bounty audit completed (PASS, 0 open findings, live E2E verified); cash SOL bounties remain OFF (pre_audit) until explicit founder promotion to in_scope. |
+| `mcp-external-egress` | `crates/mcp-external-egress` | Isolated SSRF-hardened external API egress proxy for declarative MCP provider tools. Blind internal pre-bounty audit completed (PASS, 26/26 Wave C findings closed with cross-layer regression matrices, live E2E verified); cash SOL bounties remain OFF (pre_audit) until explicit founder promotion to in_scope. |
 
 ### Out of Scope (No Cash Bounties)
 

@@ -253,9 +253,10 @@
       "approved_at": null,
       "audit_commit": null,
       "required_checks": [
+        "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Phase 3 Zero-IAM Wasmtime + pinned Zero-WASI QuickJS-NG WebSocket sandbox, WS RPC client, and 3+1 priority slot pool. Cash SOL bounties OFF by default until blind internal adversarial audit completes and founder promotes to in_scope."
+      "notes": "Phase 3 Zero-IAM Wasmtime + pinned Zero-WASI QuickJS-NG WebSocket sandbox, WS RPC client, and 3+1 priority slot pool. Blind internal pre-bounty audit completed (PASS, 0 open findings, live E2E verified); cash SOL bounties remain OFF (pre_audit) until explicit founder promotion to in_scope."
     },
     {
       "id": "mcp-external-egress",
@@ -274,7 +275,7 @@
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Isolated SSRF-hardened external API egress proxy for declarative MCP provider tools. Cash bounties OFF until pre-bounty blind internal audit completes and founder promotes to in_scope."
+      "notes": "Isolated SSRF-hardened external API egress proxy for declarative MCP provider tools. Blind internal pre-bounty audit completed (PASS, 26/26 Wave C findings closed with cross-layer regression matrices, live E2E verified); cash SOL bounties remain OFF (pre_audit) until explicit founder promotion to in_scope."
     },
     {
       "id": "examples",
