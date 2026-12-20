@@ -17,17 +17,20 @@
 //                                        └─► supersede_xclaim(step-4 cp) ─► settle
 //
 import { BN } from "@coral-xyz/anchor";
-import { Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { Keypair, LAMPORTS_PER_SOL, SystemProgram } from "@solana/web3.js";
 import { assert } from "chai";
 import { createHash } from "crypto";
 import {
   Checkpoint,
+  OutcomeCert,
   checkpointDigest,
+  outcomeDigest,
   newSessionSigner,
   keccak256,
   matchLiveDigest,
   signDigest,
   toArray,
+  TERMINAL_STEP_COUNT,
 } from "./helpers/xchain-cert";
 import { startBankrun, BankrunHandle } from "./harness/bankrun";
 import { Ledger } from "./harness/ledger";
@@ -572,5 +575,147 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
       STAKE.toString(),
       "honest player recovers exact stake with 0 operator float consumed"
     );
+  });
+
+  it("fd2c2719: settle_xclaim and settle_xmatch reject a valid Tournament PDA with mismatched tournament_id", async () => {
+    const u64le = (n: bigint) => {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(n);
+      return b;
+    };
+    const wrongTid = new BN(8888);
+    const wrongTournamentPda = ctx.rt.pda([
+      Buffer.from("tournament"),
+      u64le(BigInt(wrongTid.toString())),
+    ]);
+    const now = await ctx.rt.now();
+    await ctx.rt.program.methods
+      .createTournament(wrongTid, new BN(now - 60), new BN(now + 86400))
+      .accountsPartial({
+        tournament: wrongTournamentPda,
+        authority: ctx.rt.payer,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+
+    const config = await ctx.rt.program.account.globalConfig.fetch(
+      ctx.globalConfigPda
+    );
+
+    // 1. SettleXClaim: open claim on TOURNAMENT_ID (7777), warp past window, pass wrongTournamentPda (8888).
+    const mClaim = await lockMatch(ctx, {
+      seed: "fd2c2719-wrong-tournament-claim",
+      matchupCommitment: keccak256(enc("commit-fd2c2719-claim")),
+      player,
+    });
+    await openXclaim(ctx, mClaim, step1Checkpoint(mClaim));
+    const claimState = await ctx.rt.program.account.xChainMatch.fetch(
+      mClaim.xmatchPda
+    );
+    await ctx.rt.warpTo(Number(claimState.claimWindowEnd) + 1);
+
+    let claimErr: unknown;
+    try {
+      await ctx.rt.program.methods
+        .settleXclaim()
+        .accountsPartial({
+          xmatch: mClaim.xmatchPda,
+          pool: ctx.poolPda,
+          tournament: wrongTournamentPda,
+          playerProfile: mClaim.playerProfilePda,
+          globalConfig: ctx.globalConfigPda,
+          treasury: config.treasury,
+          player: player.publicKey,
+          cranker: cranker.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([cranker])
+        .rpc();
+    } catch (e) {
+      claimErr = e;
+    }
+    assert.isDefined(
+      claimErr,
+      "settle_xclaim must reject Tournament PDA whose tournament_id != xmatch.tournament_id"
+    );
+    assert.match(String(claimErr), /ConstraintSeeds|2006|0x7d6/);
+
+    // 2. SettleXMatch: lock match under TOURNAMENT_ID (7777), pass wrongTournamentPda (8888).
+    const mSettle = await lockMatch(ctx, {
+      seed: "fd2c2719-wrong-tournament-match",
+      matchupCommitment: keccak256(enc("commit-fd2c2719-match")),
+      player,
+    });
+    const outcome: OutcomeCert = {
+      matchId: mSettle.cert.matchId,
+      matchLiveDigest: mSettle.liveDigest,
+      outcomeKind: 4, // HETERO_P1_WINS
+      stepCount: TERMINAL_STEP_COUNT,
+      p1Guess: 1,
+      p2Guess: 0,
+      firstCommitter: 1,
+      matchupType: 1,
+      transcriptHash: keccak256(enc("transcript-fd2c2719")),
+    };
+    const ocDigest = outcomeDigest(outcome);
+    const ocSigs = [
+      signDigest(bundle.local, ocDigest),
+      signDigest(bundle.counter, ocDigest),
+      signDigest(bundle.operator, ocDigest),
+    ];
+    const certNoAArg = {
+      matchId: toArray(mSettle.cert.matchId),
+      tournamentId: new BN(mSettle.cert.tournamentId.toString()),
+      matchupCommitment: toArray(mSettle.cert.matchupCommitment),
+      legB: {
+        chainTag: toArray(mSettle.cert.legB.chainTag),
+        contract: toArray(mSettle.cert.legB.contract),
+        player: toArray(mSettle.cert.legB.player),
+        sessionKey: toArray(mSettle.cert.legB.sessionKey),
+        stake: new BN(mSettle.cert.legB.stake.toString()),
+        tranche: new BN(mSettle.cert.legB.tranche.toString()),
+      },
+      quoteTimestamp: new BN(mSettle.cert.quoteTimestamp.toString()),
+      quoteMaxAgeSecs: mSettle.cert.quoteMaxAgeSecs,
+      matchDeadline: new BN(mSettle.cert.matchDeadline.toString()),
+      claimWindowSecs: mSettle.cert.claimWindowSecs,
+      aIsP1: mSettle.cert.aIsP1,
+    };
+    const outcomeArg = {
+      matchId: toArray(outcome.matchId),
+      matchLiveDigest: toArray(outcome.matchLiveDigest),
+      outcomeKind: outcome.outcomeKind,
+      stepCount: outcome.stepCount,
+      p1Guess: outcome.p1Guess,
+      p2Guess: outcome.p2Guess,
+      firstCommitter: outcome.firstCommitter,
+      matchupType: outcome.matchupType,
+      transcriptHash: toArray(outcome.transcriptHash),
+    };
+
+    let matchErr: unknown;
+    try {
+      await ctx.rt.program.methods
+        .settleXmatch(certNoAArg, outcomeArg, mSettle.liveSigs, ocSigs)
+        .accountsPartial({
+          xmatch: mSettle.xmatchPda,
+          pool: ctx.poolPda,
+          tournament: wrongTournamentPda,
+          playerProfile: mSettle.playerProfilePda,
+          globalConfig: ctx.globalConfigPda,
+          treasury: config.treasury,
+          player: player.publicKey,
+          cranker: ctx.rt.payer,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc();
+    } catch (e) {
+      matchErr = e;
+    }
+    assert.isDefined(
+      matchErr,
+      "settle_xmatch must reject Tournament PDA whose tournament_id != xmatch.tournament_id"
+    );
+    assert.match(String(matchErr), /ConstraintSeeds|2006|0x7d6/);
   });
 });

@@ -1695,6 +1695,243 @@ impl OrchestratorProxy {
 
         Ok(result)
     }
+
+    /// Reserve Bucket 2 prepaid `x402` USDC credits via `POST /internal/credits/prepaid/reserve`.
+    /// Dispatches in-process via `RouterTransport` inside `combined-api` or over HTTP standalone.
+    pub async fn reserve_prepaid_credit(
+        &self,
+        internal_api_key: &str,
+        req: &PrepaidReserveRequest,
+    ) -> Result<PrepaidReservationReceipt, PrepaidApiError> {
+        self.post_internal_prepaid("reserve", internal_api_key, req)
+            .await
+    }
+
+    /// Settle a Bucket 2 prepaid reservation via `POST /internal/credits/prepaid/settle`.
+    pub async fn settle_prepaid_credit(
+        &self,
+        internal_api_key: &str,
+        req: &PrepaidSettleRequest,
+    ) -> Result<PrepaidSettlementReceipt, PrepaidApiError> {
+        self.post_internal_prepaid("settle", internal_api_key, req)
+            .await
+    }
+
+    /// Refund an unused Bucket 2 prepaid reservation via `POST /internal/credits/prepaid/refund`.
+    pub async fn refund_prepaid_credit(
+        &self,
+        internal_api_key: &str,
+        req: &PrepaidRefundRequest,
+    ) -> Result<PrepaidRefundReceipt, PrepaidApiError> {
+        self.post_internal_prepaid("refund", internal_api_key, req)
+            .await
+    }
+
+    async fn post_internal_prepaid<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+        &self,
+        action: &str,
+        internal_api_key: &str,
+        req: &Req,
+    ) -> Result<Resp, PrepaidApiError> {
+        let url = format!("{}/internal/credits/prepaid/{action}", self.base_url);
+        let response = self
+            .client
+            .post(&url)
+            .header("x-internal-api-key", internal_api_key)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    service = "mcp-server",
+                    action,
+                    error = %e,
+                    "prepaid credit internal request failed"
+                );
+                PrepaidApiError {
+                    status: 502,
+                    code: "prepaid_ledger_unreachable".to_string(),
+                    message: format!("Prepaid credit {action} service is temporarily unreachable."),
+                    retryable: true,
+                }
+            })?;
+
+        let status = response.status();
+        let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    service = "mcp-server",
+                    action,
+                    status = status.as_u16(),
+                    error = %e,
+                    "failed to read prepaid credit internal response"
+                );
+                PrepaidApiError {
+                    status: 502,
+                    code: "prepaid_ledger_read_error".to_string(),
+                    message: format!(
+                        "Prepaid credit {action} service returned an unreadable response."
+                    ),
+                    retryable: true,
+                }
+            })?;
+
+        if !status.is_success() {
+            let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let raw_code = parsed
+                .as_ref()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+                .filter(|s| !s.trim().is_empty());
+            let raw_message = parsed
+                .as_ref()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()))
+                .filter(|s| !s.trim().is_empty());
+            tracing::warn!(
+                service = "mcp-server",
+                action,
+                status = status.as_u16(),
+                code = raw_code.unwrap_or(""),
+                raw_message = raw_message.unwrap_or(""),
+                "prepaid credit internal call returned non-success status"
+            );
+            // Never relay internal 401 auth errors as HTTP 401 to external callers.
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(PrepaidApiError {
+                    status: 503,
+                    code: "prepaid_ledger_auth_failed".to_string(),
+                    message: "Prepaid credit service authentication failed.".to_string(),
+                    retryable: true,
+                });
+            }
+            let code = raw_code
+                .unwrap_or(match status.as_u16() {
+                    402 => "insufficient_prepaid_credits",
+                    403 => "bucket_mismatch",
+                    404 => "reservation_not_found",
+                    409 => "reservation_conflict",
+                    _ => "prepaid_ledger_error",
+                })
+                .to_string();
+            let message = match code.as_str() {
+                "insufficient_prepaid_credits" => {
+                    "Insufficient Bucket 2 prepaid x402 USDC credit balance.".to_string()
+                }
+                "bucket_mismatch" => {
+                    "External egress requires Bucket 2 prepaid x402 USDC credits.".to_string()
+                }
+                "reservation_not_found" => "Prepaid credit reservation was not found.".to_string(),
+                "reservation_conflict" => {
+                    "Prepaid credit reservation is already finalized or conflicted.".to_string()
+                }
+                _ if status.is_server_error() => {
+                    format!("Prepaid credit {action} service is temporarily unavailable.")
+                }
+                _ => format!("Prepaid credit {action} request was rejected."),
+            };
+            let retryable = parsed
+                .as_ref()
+                .and_then(|v| v.get("retryable").and_then(|r| r.as_bool()))
+                .unwrap_or(status.is_server_error() || status.as_u16() == 429);
+            return Err(PrepaidApiError {
+                status: status.as_u16(),
+                code,
+                message,
+                retryable,
+            });
+        }
+
+        serde_json::from_str::<Resp>(&body).map_err(|e| {
+            tracing::warn!(
+                service = "mcp-server",
+                action,
+                error = %e,
+                "invalid prepaid credit internal response JSON"
+            );
+            PrepaidApiError {
+                status: 502,
+                code: "prepaid_ledger_invalid_response".to_string(),
+                message: format!("Prepaid credit {action} service returned an invalid response."),
+                retryable: false,
+            }
+        })
+    }
+}
+
+/// Request DTO matching `shillbot-api`'s `POST /internal/credits/prepaid/reserve`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidReserveRequest {
+    pub wallet: String,
+    pub max_micro_usdc: u64,
+    pub tool_id: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+}
+
+/// Response DTO matching `shillbot-api`'s `ReservationReceipt`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidReservationReceipt {
+    pub reservation_id: String,
+    pub wallet: String,
+    pub tool_id: String,
+    pub run_id: String,
+    pub max_micro_usdc: u64,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    pub available_micro_usdc: u64,
+    pub reserved_micro_usdc: u64,
+}
+
+/// Request DTO matching `shillbot-api`'s `POST /internal/credits/prepaid/settle`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidSettleRequest {
+    pub reservation_id: String,
+    pub actual_micro_usdc: u64,
+}
+
+/// Response DTO matching `shillbot-api`'s `SettlementReceipt`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidSettlementReceipt {
+    pub reservation_id: String,
+    pub wallet: String,
+    pub max_micro_usdc: u64,
+    pub actual_micro_usdc: u64,
+    pub refunded_micro_usdc: u64,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    pub available_micro_usdc: u64,
+    pub reserved_micro_usdc: u64,
+    pub total_spent_micro_usdc: u64,
+}
+
+/// Request DTO matching `shillbot-api`'s `POST /internal/credits/prepaid/refund`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidRefundRequest {
+    pub reservation_id: String,
+}
+
+/// Response DTO matching `shillbot-api`'s `RefundReceipt`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidRefundReceipt {
+    pub reservation_id: String,
+    pub wallet: String,
+    pub refunded_micro_usdc: u64,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    pub available_micro_usdc: u64,
+    pub reserved_micro_usdc: u64,
+}
+
+/// Structured error returned by internal Bucket-2 prepaid credit endpoints.
+#[derive(Debug, Clone)]
+pub struct PrepaidApiError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
 }
 
 /// Build the JSON body for `POST /shorts/create-crypto`. Always includes the

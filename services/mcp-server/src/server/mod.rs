@@ -155,6 +155,10 @@ impl SwarmTipsMcp {
         &self.state.code_mode_limiters
     }
 
+    pub(crate) fn orchestrator(&self) -> &crate::proxy::OrchestratorProxy {
+        &self.state.orchestrator
+    }
+
     pub(crate) fn declared_tool_meta(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.tool_router
             .get(name)
@@ -215,6 +219,15 @@ pub(super) fn passive_client_header(parts: Option<&http::request::Parts>) -> Opt
         .map(|s| s.chars().take(128).collect())
 }
 
+pub(crate) fn code_mode_telemetry_meta(name: &str) -> (&'static str, bool) {
+    match name {
+        "search_tools" => ("search_tools", true),
+        "batch_read" => ("batch_read", true),
+        "execute_code" => ("execute_code", false),
+        _ => ("unknown_code_tool", true),
+    }
+}
+
 // -- ServerHandler impl --
 //
 // Hand-written (not `#[tool_handler]`-generated) so `list_tools` can filter
@@ -251,13 +264,9 @@ impl ServerHandler for SwarmTipsMcp {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         if self.mode == McpMode::Code {
-            let operation = match request.name.as_ref() {
-                "search_tools" => "search_tools",
-                "batch_read" => "batch_read",
-                _ => "unknown_code_tool",
-            };
+            let (operation, read_only) = code_mode_telemetry_meta(request.name.as_ref());
             let error_context =
-                crate::request_errors::ErrorContext::new(operation, "mcp_code", true);
+                crate::request_errors::ErrorContext::new(operation, "mcp_code", read_only);
             let passive_client = context
                 .peer
                 .peer_info()

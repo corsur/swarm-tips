@@ -1800,8 +1800,7 @@ async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_t
             CodeExecuteRequest {
                 script: "return 1;".into(),
                 allow_mutations: allow_mut,
-                max_tool_calls: None,
-                timeout_ms: None,
+                ..Default::default()
             },
             &unproven_parts,
         )
@@ -1817,8 +1816,7 @@ async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_t
         CodeExecuteRequest {
             script: "return 1;".into(),
             allow_mutations: true,
-            max_tool_calls: None,
-            timeout_ms: None,
+            ..Default::default()
         },
         &sv_parts,
     )
@@ -1847,6 +1845,7 @@ async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_t
                 allow_mutations: false,
                 max_tool_calls: Some(2),
                 timeout_ms: Some(5_000),
+                ..Default::default()
             },
             &sv_parts,
         )
@@ -1881,6 +1880,7 @@ async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_t
             allow_mutations: false,
             max_tool_calls: Some(8),
             timeout_ms: Some(10_000),
+            ..Default::default()
         },
         &sv_parts,
     )
@@ -1926,6 +1926,7 @@ async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_t
             allow_mutations: false,
             max_tool_calls: Some(15),
             timeout_ms: Some(10_000),
+            ..Default::default()
         },
         &sv_parts,
     )
@@ -1972,9 +1973,7 @@ async fn execute_code_3_plus_1_priority_slots_5th_concurrent_fail_fast_and_uncon
         &h_unconf.mcp_swarm,
         CodeExecuteRequest {
             script: "return 1;".into(),
-            allow_mutations: false,
-            max_tool_calls: None,
-            timeout_ms: None,
+            ..Default::default()
         },
         &sv_parts,
     )
@@ -2023,9 +2022,7 @@ async fn execute_code_3_plus_1_priority_slots_5th_concurrent_fail_fast_and_uncon
         &h.mcp_swarm,
         CodeExecuteRequest {
             script: "return 1;".into(),
-            allow_mutations: false,
-            max_tool_calls: None,
-            timeout_ms: None,
+            ..Default::default()
         },
         &sv_parts,
     )
@@ -2040,8 +2037,7 @@ async fn execute_code_3_plus_1_priority_slots_5th_concurrent_fail_fast_and_uncon
         CodeExecuteRequest {
             script: "return 1;".into(),
             allow_mutations: true,
-            max_tool_calls: None,
-            timeout_ms: None,
+            ..Default::default()
         },
         &wv_parts,
     )
@@ -2066,6 +2062,7 @@ async fn execute_code_3_plus_1_priority_slots_5th_concurrent_fail_fast_and_uncon
             allow_mutations: true,
             max_tool_calls: Some(15),
             timeout_ms: Some(10_000),
+            ..Default::default()
         },
         &rep_parts,
     )
@@ -2088,8 +2085,7 @@ async fn execute_code_3_plus_1_priority_slots_5th_concurrent_fail_fast_and_uncon
         CodeExecuteRequest {
             script: "return 1;".into(),
             allow_mutations: true,
-            max_tool_calls: None,
-            timeout_ms: None,
+            ..Default::default()
         },
         &rep_parts,
     )

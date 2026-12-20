@@ -1545,8 +1545,49 @@ export interface CodeBatchReadResponse {
 export interface CodeExecuteRequest {
   script: string;
   allow_mutations?: boolean;
+  /** Opt-in flag to allow prepaid Bucket 2 `external_fetch` calls (`wallet_verified`+, blocks private inbox tools). */
+  allow_external_egress?: boolean;
+  /** Optional cumulative micro-USDC spend cap across all `external_fetch` sub-calls in this run (`1..=1_000_000`, default `50_000`). */
+  max_external_cost_micro_usdc?: number;
   max_tool_calls?: number;
   timeout_ms?: number;
+}
+
+export interface CodeExternalFetchRequest {
+  /** Registered declarative external provider ID (`brave_search`, `tavily_search`, `coingecko_simple`, `github_public_api`, `arxiv_api`). */
+  provider_id: string;
+  /** HTTP method (`GET` or `POST`, subject to provider allowlist). */
+  method: "GET" | "POST" | string;
+  /** Strict relative URL path starting with `/` (no scheme, host, traversal, query, or fragment). */
+  path: string;
+  /** Optional structured URL query parameters. */
+  query?: Record<string, string>;
+  /** Optional JSON request body (`POST` only, `<= 64 KiB`). */
+  body?: unknown;
+  /** Optional non-sensitive caller headers (Authorization, Cookie, Host, X-Forwarded-*, Proxy-*, X-Swarm-*, mcp-session-id, etc. are rejected). */
+  headers?: Record<string, string>;
+  /** Maximum micro-USDC willing to reserve for this call (`1..=250_000`, default `10_000`). */
+  max_cost_micro_usdc?: number;
+  /** Optional bucket guard: must be omitted or `"prepaid_x402_usdc"` (Bucket 2). Bucket 1 returns `403 bucket_mismatch`. */
+  bucket?: string;
+}
+
+export interface CodeExternalFetchResponse {
+  readonly ok: boolean;
+  readonly provider_id: string;
+  readonly status: number;
+  readonly body: unknown;
+  readonly bytes_read: number;
+  readonly latency_ms: number;
+  readonly reservation_id: string;
+  readonly reserved_micro_usdc: number;
+  readonly actual_cost_micro_usdc: number;
+  readonly refunded_micro_usdc: number;
+  readonly available_micro_usdc: number;
+  readonly bucket: string;
+  readonly caller_tier: SenderTier;
+  /** Always `true`: external third-party responses are untrusted prompt-injection surface. */
+  readonly untrusted_data: boolean;
 }
 
 export interface CodeExecuteTraceEntry {
@@ -1583,7 +1624,8 @@ export interface CodeModeClientOptions {
 
 /**
  * Zero-Web3 pure-HTTP client for server-side MCP Code Mode REST endpoints
- * (`POST /v1/code/search`, `POST /v1/code/batch-read`, `POST /v1/code/execute`).
+ * (`POST /v1/code/search`, `POST /v1/code/batch-read`, `POST /v1/code/execute`,
+ * `POST /v1/code/external-fetch`).
  */
 export class CodeModeClient {
   readonly http: HttpClient;
@@ -1633,7 +1675,8 @@ export class CodeModeClient {
   /**
    * Execute an isolated zero-WASI QuickJS script on the remote sandbox via
    * `POST /v1/code/execute` (`session_verified+` read-only, `wallet_verified`/`reputable`
-   * opt-in `allow_mutations` + priority slot). Zero user JWTs leave `mcp-server`.
+   * opt-in `allow_mutations` / `allow_external_egress`, `reputable` priority slot).
+   * Zero user JWTs leave `mcp-server`.
    */
   async execute(request: CodeExecuteRequest): Promise<CodeExecuteResponse> {
     if (!request || typeof request.script !== "string" || request.script.trim().length === 0) {
@@ -1648,10 +1691,57 @@ export class CodeModeClient {
       ...(request.allow_mutations !== undefined
         ? { allow_mutations: request.allow_mutations }
         : {}),
+      ...(request.allow_external_egress !== undefined
+        ? { allow_external_egress: request.allow_external_egress }
+        : {}),
+      ...(request.max_external_cost_micro_usdc !== undefined
+        ? { max_external_cost_micro_usdc: request.max_external_cost_micro_usdc }
+        : {}),
       ...(request.max_tool_calls !== undefined
         ? { max_tool_calls: request.max_tool_calls }
         : {}),
       ...(request.timeout_ms !== undefined ? { timeout_ms: request.timeout_ms } : {}),
+    });
+  }
+
+  /**
+   * Execute a metered Bucket 2 (`prepaid_x402_usdc`) external provider fetch via the isolated
+   * `mcp-external-egress` proxy (`POST /v1/code/external-fetch`). Requires `wallet_verified`+
+   * standing and settled Bucket 2 prepaid USDC credits; Bucket 1 (`proven_compute`) is rejected.
+   */
+  async externalFetch(request: CodeExternalFetchRequest): Promise<CodeExternalFetchResponse> {
+    if (!request || typeof request.provider_id !== "string" || request.provider_id.trim().length === 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.externalFetch",
+        message: "provider_id must be a non-empty registered external provider ID",
+      });
+    }
+    if (typeof request.method !== "string" || request.method.trim().length === 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.externalFetch",
+        message: "method must be a non-empty HTTP method (GET or POST)",
+      });
+    }
+    if (typeof request.path !== "string" || !request.path.startsWith("/")) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.externalFetch",
+        message: "path must be a relative URL path starting with '/'",
+      });
+    }
+    return this.http.post<CodeExternalFetchResponse>("/v1/code/external-fetch", {
+      provider_id: request.provider_id.trim(),
+      method: request.method.trim().toUpperCase(),
+      path: request.path,
+      ...(request.query !== undefined ? { query: request.query } : {}),
+      ...(request.body !== undefined ? { body: request.body } : {}),
+      ...(request.headers !== undefined ? { headers: request.headers } : {}),
+      ...(request.max_cost_micro_usdc !== undefined
+        ? { max_cost_micro_usdc: request.max_cost_micro_usdc }
+        : {}),
+      ...(request.bucket !== undefined ? { bucket: request.bucket } : {}),
     });
   }
 }

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.48",
+    "version": "0.4.49",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -2010,6 +2010,233 @@
         {
           "url": "https://mcp.swarm.tips",
           "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+        }
+      ]
+    },
+    "/internal/credits/prepaid/refund": {
+      "post": {
+        "tags": [
+          "internal"
+        ],
+        "operationId": "shillbot_internal_refund_prepaid_credits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepaidRefundRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Atomically refunded full unused reservation back to available balance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefundReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid internal API key / OIDC identity"
+          },
+          "404": {
+            "description": "Reservation not found"
+          },
+          "409": {
+            "description": "Reservation was already settled and cannot be refunded"
+          }
+        },
+        "security": [
+          {
+            "internalAuth": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
+    "/internal/credits/prepaid/reserve": {
+      "post": {
+        "tags": [
+          "internal"
+        ],
+        "operationId": "shillbot_internal_reserve_prepaid_credits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepaidReserveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Atomically reserved Bucket 2 prepaid USDC credits (`available -> reserved`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReservationReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid wallet, tool_id, run_id, amount, or ttl_secs"
+          },
+          "401": {
+            "description": "Missing or invalid internal API key / OIDC identity"
+          },
+          "402": {
+            "description": "Insufficient available prepaid USDC credits (`insufficient_prepaid_credits`)"
+          },
+          "403": {
+            "description": "Bucket 1 crossover rejected (`bucket_mismatch`)"
+          },
+          "409": {
+            "description": "Reservation already exists with conflicting parameters or terminal status"
+          }
+        },
+        "security": [
+          {
+            "internalAuth": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
+    "/internal/credits/prepaid/settle": {
+      "post": {
+        "tags": [
+          "internal"
+        ],
+        "operationId": "shillbot_internal_settle_prepaid_credits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepaidSettleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Atomically settled prepaid reservation and refunded unused remainder to available balance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettlementReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "actual_micro_usdc exceeds reserved max_micro_usdc"
+          },
+          "401": {
+            "description": "Missing or invalid internal API key / OIDC identity"
+          },
+          "404": {
+            "description": "Reservation not found"
+          },
+          "409": {
+            "description": "Conflicting double-settle or reservation already refunded/expired"
+          }
+        },
+        "security": [
+          {
+            "internalAuth": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
+    "/internal/credits/prepaid/sweep-expired": {
+      "post": {
+        "tags": [
+          "internal"
+        ],
+        "operationId": "shillbot_internal_sweep_expired_prepaid_credits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepaidSweepExpiredRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Transactionally expired overdue reservations and refunded them to available balances",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SweepSummary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid internal API key / OIDC identity"
+          }
+        },
+        "security": [
+          {
+            "internalAuth": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
         }
       ]
     },
@@ -5847,6 +6074,133 @@
         }
       ]
     },
+    "/v1/code/external-fetch": {
+      "post": {
+        "tags": [
+          "Code Mode"
+        ],
+        "operationId": "code_external_fetch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeExternalFetchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Isolated metered external provider response with Bucket 2 settlement receipt and untrusted_data: true",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeExternalFetchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid provider, path, header, or request body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Insufficient Bucket 2 prepaid x402 USDC balance or cost limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires wallet_verified+, bucket_mismatch (Bucket 1 rejected), or SSRF/egress policy blocked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown declarative external provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB cap",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "External egress rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Upstream external provider error or oversized response (reservation refunded)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "External egress proxy or prepaid ledger unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_jwt": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://mcp.swarm.tips",
+            "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://mcp.swarm.tips",
+          "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+        }
+      ]
+    },
     "/v1/code/search": {
       "post": {
         "tags": [
@@ -7428,6 +7782,111 @@
         {
           "url": "https://mcp.swarm.tips",
           "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+        }
+      ]
+    },
+    "/v1/credits/prepaid/balance": {
+      "get": {
+        "tags": [
+          "credits"
+        ],
+        "operationId": "shillbot_get_prepaid_balance",
+        "responses": {
+          "200": {
+            "description": "Caller's Bucket 2 cash-backed prepaid x402 USDC tool credit balance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrepaidBalance"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid wallet Bearer token"
+          }
+        },
+        "security": [
+          {
+            "bearer_jwt": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
+    "/v1/credits/prepaid/deposit": {
+      "post": {
+        "tags": [
+          "credits"
+        ],
+        "operationId": "shillbot_deposit_prepaid_credits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepaidDepositRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Finality-settled Base or Solana x402 USDC deposit credited idempotently into Bucket 2",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepositReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid x402 payload, asset, recipient treasury, or deposit amount"
+          },
+          "401": {
+            "description": "Missing or invalid wallet Bearer token"
+          },
+          "402": {
+            "description": "Missing or unsettled x402 payment (`PAYMENT-REQUIRED` header included)"
+          },
+          "403": {
+            "description": "Cross-bucket spend/deposit rejected (`bucket_mismatch`)"
+          },
+          "409": {
+            "description": "Settled transaction hash or payment_nonce already claimed with conflicting parameters"
+          },
+          "503": {
+            "description": "x402 facilitator unconfigured or transiently unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearer_jwt": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
         }
       ]
     },
@@ -9329,9 +9788,22 @@
         "additionalProperties": false,
         "description": "Request body for MCP `execute_code` and REST `POST /v1/code/execute`.",
         "properties": {
+          "allow_external_egress": {
+            "description": "Opt-in flag to allow prepaid Bucket 2 `external_fetch` calls (requires `wallet_verified`+\nand blocks private inbox/messaging tools in the same run). Default `false`.",
+            "type": "boolean"
+          },
           "allow_mutations": {
             "description": "Opt-in flag to allow non-read-only tool calls (requires `wallet_verified` or `reputable`;\nalways rejected for `session_verified`). Default `false` (read-only).",
             "type": "boolean"
+          },
+          "max_external_cost_micro_usdc": {
+            "description": "Optional cumulative micro-USDC spend cap across all `external_fetch` sub-calls in this run\n(`1..=1_000_000`, default `50_000` = `$0.05`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "max_tool_calls": {
             "description": "Optional cap on tool sub-calls (`1..=limits.execute_max_tool_calls`).",
@@ -9466,6 +9938,145 @@
           "ok",
           "deduplicated",
           "duration_ms"
+        ],
+        "type": "object"
+      },
+      "CodeExternalFetchRequest": {
+        "additionalProperties": false,
+        "description": "Request body for metered Bucket 2 external provider fetch (`POST /v1/code/external-fetch`\nand `swarm.call(\"external_fetch\", ...)` inside `execute_code` with `allow_external_egress: true`).",
+        "properties": {
+          "body": {
+            "description": "Optional JSON request body (`POST` only, `<= 64 KiB`)."
+          },
+          "bucket": {
+            "description": "Explicit economic bucket guard: MUST be omitted or `\"prepaid_x402_usdc\"` (Bucket 2).\nPassing Bucket 1 (`\"proven_compute\"`) returns `403 bucket_mismatch`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional non-sensitive caller headers (forbidden headers such as `Authorization`, `Cookie`,\n`Host`, `X-Forwarded-*`, `Proxy-*`, `X-Swarm-*` are strictly rejected).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "max_cost_micro_usdc": {
+            "description": "Maximum micro-USDC willing to reserve for this call (`1..=250_000`, default `10_000`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "method": {
+            "description": "HTTP method (`GET` or `POST`, subject to provider allowlist).",
+            "type": "string"
+          },
+          "path": {
+            "description": "Strict relative URL path starting with `/` (no scheme, host, traversal, query, or fragment).",
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "Registered declarative external provider ID (`brave_search`, `tavily_search`,\n`coingecko_simple`, `github_public_api`, `arxiv_api`).",
+            "type": "string"
+          },
+          "query": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional structured URL query parameters.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "provider_id",
+          "method",
+          "path"
+        ],
+        "type": "object"
+      },
+      "CodeExternalFetchResponse": {
+        "description": "Response returned by `POST /v1/code/external-fetch` and `swarm.call(\"external_fetch\", ...)`.",
+        "properties": {
+          "actual_cost_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "available_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "body": {},
+          "bucket": {
+            "type": "string"
+          },
+          "bytes_read": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "caller_tier": {
+            "type": "string"
+          },
+          "latency_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "refunded_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reservation_id": {
+            "type": "string"
+          },
+          "reserved_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "untrusted_data": {
+            "description": "Always `true`: external third-party responses are untrusted prompt-injection surface.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "provider_id",
+          "status",
+          "body",
+          "bytes_read",
+          "latency_ms",
+          "reservation_id",
+          "reserved_micro_usdc",
+          "actual_cost_micro_usdc",
+          "refunded_micro_usdc",
+          "available_micro_usdc",
+          "bucket",
+          "caller_tier",
+          "untrusted_data"
         ],
         "type": "object"
       },
@@ -11114,6 +11725,14 @@
         ],
         "type": "object"
       },
+      "CreditUsageKind": {
+        "description": "Usage class discriminator enforcing strict two-bucket economic isolation:\n- Bucket 1 (`wallet_compute_credits`) is redeemable **STRICTLY** for\n  [`CreditUsageKind::FirstPartyScarceCompute`] (burst `ProvenFast` Lean 4 / Mathlib prover lane).\n- [`CreditUsageKind::ExternalEgressApi`] (metered external API / tool egress) MUST NEVER\n  debit Bucket 1 and MUST be paid exclusively from Bucket 2 (`prepaid_tool_credits`, 100%\n  cash-backed `x402` USDC).",
+        "enum": [
+          "first_party_scarce_compute",
+          "external_egress_api"
+        ],
+        "type": "string"
+      },
       "DelegateCreditsRequest": {
         "properties": {
           "amount": {
@@ -11256,6 +11875,53 @@
           "proof_sha256",
           "proof_lean",
           "is_embargoed"
+        ],
+        "type": "object"
+      },
+      "DepositReceipt": {
+        "description": "Response returned by `POST /v1/credits/prepaid/deposit`.",
+        "properties": {
+          "amount_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "balance": {
+            "$ref": "#/components/schemas/PrepaidBalance"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "deposit_id": {
+            "type": "string"
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "network": {
+            "type": "string"
+          },
+          "payment_nonce": {
+            "type": "string"
+          },
+          "tx_hash": {
+            "type": "string"
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deposit_id",
+          "wallet",
+          "network",
+          "tx_hash",
+          "payment_nonce",
+          "amount_micro_usdc",
+          "idempotent_replay",
+          "balance",
+          "created_at"
         ],
         "type": "object"
       },
@@ -12682,6 +13348,173 @@
         ],
         "type": "object"
       },
+      "PrepaidBalance": {
+        "description": "Response returned by `GET /v1/credits/prepaid/balance`.",
+        "properties": {
+          "available_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "reserved_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_deposited_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_spent_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wallet",
+          "available_micro_usdc",
+          "reserved_micro_usdc",
+          "total_deposited_micro_usdc",
+          "total_spent_micro_usdc",
+          "bucket"
+        ],
+        "type": "object"
+      },
+      "PrepaidDepositRequest": {
+        "description": "Optional JSON body accepted by `POST /v1/credits/prepaid/deposit` alongside\n`PAYMENT-SIGNATURE` / `X-PAYMENT` HTTP headers.",
+        "properties": {
+          "amount_micro_usdc": {
+            "description": "Optional expected deposit amount in micro-USDC (validated against settled x402 payment).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bucket": {
+            "description": "Optional bucket guard field (must be omitted or `\"prepaid_x402_usdc\"`; passing Bucket 1 returns `403 bucket_mismatch`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "description": "Optional CAIP-2 or shorthand USDC network hint (`eip155:8453`, `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payment_nonce": {
+            "description": "Optional explicit payment nonce for idempotency.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payment_signature": {
+            "description": "Optional base64 or raw JSON x402 payment payload if not passed via `PAYMENT-SIGNATURE` / `X-PAYMENT` header.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PrepaidRefundRequest": {
+        "description": "Request body for `POST /internal/credits/prepaid/refund`.",
+        "properties": {
+          "reservation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reservation_id"
+        ],
+        "type": "object"
+      },
+      "PrepaidReserveRequest": {
+        "description": "Request body for `POST /internal/credits/prepaid/reserve`.",
+        "properties": {
+          "bucket": {
+            "description": "Optional bucket guard field (passing Bucket 1 returns `403 bucket_mismatch`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "tool_id": {
+            "type": "string"
+          },
+          "ttl_secs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wallet",
+          "max_micro_usdc",
+          "tool_id",
+          "run_id"
+        ],
+        "type": "object"
+      },
+      "PrepaidSettleRequest": {
+        "description": "Request body for `POST /internal/credits/prepaid/settle`.",
+        "properties": {
+          "actual_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reservation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reservation_id",
+          "actual_micro_usdc"
+        ],
+        "type": "object"
+      },
+      "PrepaidSweepExpiredRequest": {
+        "description": "Optional request body for `POST /internal/credits/prepaid/sweep-expired`.",
+        "properties": {
+          "limit": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "PromiseSignal": {
         "enum": [
           "cooperate",
@@ -12959,6 +13792,53 @@
         ],
         "type": "object"
       },
+      "RefundReceipt": {
+        "description": "Response returned by `POST /internal/credits/prepaid/refund`.",
+        "properties": {
+          "available_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "refunded_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reservation_id": {
+            "type": "string"
+          },
+          "reserved_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settled_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReservationStatus"
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reservation_id",
+          "wallet",
+          "refunded_micro_usdc",
+          "status",
+          "idempotent_replay",
+          "available_micro_usdc",
+          "reserved_micro_usdc",
+          "settled_at"
+        ],
+        "type": "object"
+      },
       "RelatedServerEntry": {
         "properties": {
           "category": {
@@ -13108,6 +13988,76 @@
           "agents"
         ],
         "type": "object"
+      },
+      "ReservationReceipt": {
+        "description": "Response returned by `POST /internal/credits/prepaid/reserve`.",
+        "properties": {
+          "available_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "max_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reservation_id": {
+            "type": "string"
+          },
+          "reserved_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReservationStatus"
+          },
+          "tool_id": {
+            "type": "string"
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reservation_id",
+          "wallet",
+          "tool_id",
+          "run_id",
+          "max_micro_usdc",
+          "status",
+          "idempotent_replay",
+          "available_micro_usdc",
+          "reserved_micro_usdc",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "ReservationStatus": {
+        "description": "Lifecycle state for a Bucket 2 tool execution reservation.",
+        "enum": [
+          "reserved",
+          "settled",
+          "refunded",
+          "expired"
+        ],
+        "type": "string"
       },
       "ScaleFactors": {
         "properties": {
@@ -13605,6 +14555,79 @@
         ],
         "type": "object"
       },
+      "SettlementReceipt": {
+        "description": "Response returned by `POST /internal/credits/prepaid/settle`.",
+        "properties": {
+          "actual_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "available_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "max_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refunded_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reservation_id": {
+            "type": "string"
+          },
+          "reserved_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "settled_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReservationStatus"
+          },
+          "tool_id": {
+            "type": "string"
+          },
+          "total_spent_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reservation_id",
+          "wallet",
+          "tool_id",
+          "run_id",
+          "max_micro_usdc",
+          "actual_micro_usdc",
+          "refunded_micro_usdc",
+          "status",
+          "idempotent_replay",
+          "available_micro_usdc",
+          "reserved_micro_usdc",
+          "total_spent_micro_usdc",
+          "settled_at"
+        ],
+        "type": "object"
+      },
       "ShortEntry": {
         "properties": {
           "task_id": {
@@ -13999,6 +15022,38 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "SweepSummary": {
+        "description": "Response returned by `POST /internal/credits/prepaid/sweep-expired`.",
+        "properties": {
+          "expired_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refunded_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scanned": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped_concurrent": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scanned",
+          "expired_count",
+          "refunded_micro_usdc",
+          "skipped_concurrent"
+        ],
         "type": "object"
       },
       "TableActRequest": {
@@ -16052,6 +17107,16 @@
           }
         },
         "type": "object"
+      },
+      "UsdcNetwork": {
+        "description": "Supported USDC settlement networks for Bucket 2 `x402` prepaid deposits.",
+        "enum": [
+          "eip155:8453",
+          "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+          "eip155:84532",
+          "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
+        ],
+        "type": "string"
       },
       "VerificationDataResponse": {
         "description": "Verification data needed to construct an oracle-co-signed `verify_task` or\n`verify_task_attested` transaction (`0a` / `1a` / `1b-EVM` / `M2`).",

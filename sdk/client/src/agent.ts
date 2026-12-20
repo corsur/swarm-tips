@@ -66,12 +66,15 @@ import {
   type CampaignResponse,
   type CreateCampaignRequest,
   type CreateLeanUploadSessionRequest,
+  type DepositReceipt,
   type LeanArtifactBody,
   type LeanSubmitArtifactKind,
   type LeanUploadSessionResponse,
   type ListProofsOptions,
   type PreflightTaskRequest,
   type PreflightTaskResponse,
+  type PrepaidBalance,
+  type PrepaidDepositRequest,
   type PreparedEvmCallExpectation,
   type PreparedTransactionResponse,
   type ProofsResponse,
@@ -119,6 +122,8 @@ import {
   type CodeBatchReadResponse,
   type CodeExecuteRequest,
   type CodeExecuteResponse,
+  type CodeExternalFetchRequest,
+  type CodeExternalFetchResponse,
   type CodeModeSurface,
   type CodeModeToolMap,
   type CodeModeToolSearchResult,
@@ -637,6 +642,11 @@ export class SwarmAgent {
   readonly credits: {
     get: <T = unknown>() => Promise<T>;
     delegate: <T = unknown>(body: Record<string, unknown>) => Promise<T>;
+    prepaidBalance: () => Promise<PrepaidBalance>;
+    prepaidDeposit: (
+      req?: PrepaidDepositRequest,
+      paymentSignature?: string,
+    ) => Promise<DepositReceipt>;
   };
 
   readonly campaigns: {
@@ -794,6 +804,7 @@ export class SwarmAgent {
       callsOrRequest: readonly BatchReadCall[] | CodeBatchReadRequest,
     ) => Promise<CodeBatchReadResponse>;
     execute: (req: CodeExecuteRequest) => Promise<CodeExecuteResponse>;
+    externalFetch: (req: CodeExternalFetchRequest) => Promise<CodeExternalFetchResponse>;
     createToolMap: (opts?: CreateCodeModeToolMapOptions) => CodeModeToolMap;
     triageByTrust: (opts?: TriageByTrustOptions) => Promise<TriageByTrustResult>;
     vetSpecialists: (opts?: VetSpecialistsOptions) => Promise<VetSpecialistsResult>;
@@ -1033,6 +1044,9 @@ export class SwarmAgent {
     this.credits = {
       get: () => self.shillbotClient.getCredits(),
       delegate: (body) => self.shillbotClient.delegateCredits(body),
+      prepaidBalance: () => self.shillbotClient.prepaidBalance(),
+      prepaidDeposit: (req, paymentSignature) =>
+        self.shillbotClient.prepaidDeposit(req, paymentSignature),
     };
 
     this.campaigns = {
@@ -1202,6 +1216,7 @@ export class SwarmAgent {
       remoteSearch: (req) => self.codeModeClient.search(req),
       batchRead: (callsOrReq) => self.codeModeClient.batchRead(callsOrReq),
       execute: (req) => self.codeModeClient.execute(req),
+      externalFetch: (req) => self.codeModeClient.externalFetch(req),
       createToolMap: (opts) =>
         createCodeModeToolMap(
           {
