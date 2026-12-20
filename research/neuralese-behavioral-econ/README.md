@@ -1,4 +1,4 @@
-# Universal Neuralese × Agent Behavioral Economics (v2.1 — Panel-Hardened Tier-1 Replication & Two-Sided Shell Evasion Proof)
+# Universal Neuralese × Agent Behavioral Economics (v2.1 — Audit-Hardened Tier-1 Replication & Two-Sided Shell Evasion Proof)
 
 **Swarm Tips Research** (`https://swarm.tips/research/neuralese-behavioral-econ/`)  
 **Paper:** [*The Monitorability–Welfare Frontier of Latent Agent Communication*](paper.md) ([PDF](paper.pdf)) · **Zenodo DOI (v1 archive):** [`10.5281/zenodo.25225662`](https://doi.org/10.5281/zenodo.25225662)  
@@ -6,7 +6,7 @@
 
 ## Executive Summary (v2.1 Full Replication)
 
-Following our 5-chair internal peer-review panel audits of v1.0 (`c282f19`) and v2.0 (`c18569c`), we locked [`preregistration-v2.md`](preregistration-v2.md), repaired all five code/identification issues, and executed a full **21.00-hour `NVIDIA A100-SXM4-80GB` replication** (`20.43h` Tier-1 + `0.57h` post-fix Gate-0) plus a **20.4-minute `RTX PRO 6000 Blackwell` two-sided typicality shell ablation** (`aa61a9d`) across **3 powered 14B checkpoints** spanning two independent model families and both explicit-reasoning (`<think>`) and non-thinking architectures (`Qwen/Qwen3-14B`, `microsoft/phi-4`, `deepseek-ai/DeepSeek-R1-Distill-Qwen-14B`):
+Following our internal 5-persona adversarial pre-submission audits of v1.0 (`c282f19`) and v2.0 (`c18569c`), we locked [`preregistration-v2.md`](preregistration-v2.md), repaired all five code/identification issues, and executed a full **21.00-hour `NVIDIA A100-SXM4-80GB` replication** (`20.43h` Tier-1 + `0.57h` post-fix Gate-0) plus a **20.4-minute `RTX PRO 6000 Blackwell` two-sided typicality shell ablation** (`aa61a9d`) across **3 powered 14B checkpoints** spanning two independent model families and both explicit-reasoning (`<think>`) and non-thinking architectures (`Qwen/Qwen3-14B`, `microsoft/phi-4`, `deepseek-ai/DeepSeek-R1-Distill-Qwen-14B`):
 
 - **Scale & Hygiene:** **936** four-seat Split-or-Steal matches (`13` cells × `24` × `3`), **768** Crawford–Sobel Liquidity Inspection episodes (`8` arms × `32` × `3`), **96** Dye–Milgrom voluntary disclosure trials, **48** impaired-packet Tier-1 screens (**18** genuinely rejected attacks), and **512** fresh Game-1 natural background packets for the **3-attack × 4-monitor two-sided typicality shell ablation** (**17** genuinely rejected packets, `150 fit / 50 cal / 72 eval` strictly 3-way pairwise-disjoint). Across all **19,068 structured Tier-1 decisions**, fallback rate was **`0 / 19,068 = 0.0000%`**, peer English bytes in latent arms were `0`, and Game-1→Game-2 donor contamination was `0 / 384`.
 

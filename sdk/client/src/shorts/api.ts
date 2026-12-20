@@ -1,11 +1,43 @@
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import { HttpClient, type HttpClientOptions } from "../http.js";
+import {
+  parsePaymentRequiredHeader,
+  type X402PaymentRequired,
+} from "../x402/parse.js";
+
+export {
+  X402_EIP3009_DOMAIN_DEFAULTS,
+  X402_NETWORK_BASE_MAINNET,
+  X402_NETWORK_BASE_SEPOLIA,
+  X402_NETWORK_SOLANA_DEVNET,
+  X402_NETWORK_SOLANA_MAINNET,
+  X402_USDC_ASSETS,
+  decodeX402PaymentSignature,
+  encodeX402PaymentSignature,
+  getRequirementAmountMicroUsdc,
+  isX402EvmNetwork,
+  isX402SolanaNetwork,
+  normalizeX402Network,
+  parsePaymentRequiredHeader,
+  parseUsdcToMicroUsdc,
+  selectX402Requirement,
+  type SelectX402RequirementOptions,
+  type X402CanonicalNetwork,
+  type X402EvmAuthorization,
+  type X402PaymentPayload,
+  type X402PaymentRequired,
+  type X402PaymentRequirement,
+  type X402PaymentRequirementExtra,
+  type X402Resource,
+} from "../x402/parse.js";
 
 export type ShortStatus = "pending_payment" | "generating" | "complete" | "failed";
+export type ShortMode = "marketing" | "story";
 
 export interface CreateShortRequest {
   prompt?: string;
   url?: string;
+  mode?: ShortMode;
 }
 
 export interface CreateShortResponse {
@@ -16,6 +48,19 @@ export interface CreateShortResponse {
 export interface CreateShortCryptoRequest {
   prompt?: string;
   url?: string;
+  mode?: ShortMode;
+}
+
+export interface ShortsInfoResponse {
+  price_usdc?: number | string;
+  price_micro_usdc?: number;
+  accepted_networks?: string[];
+  accepted_modes?: ShortMode[] | string[];
+  min_prompt_chars?: number;
+  max_prompt_chars?: number;
+  refund_policy?: string;
+  endpoints?: Record<string, string>;
+  [key: string]: unknown;
 }
 
 export interface CreateShortCryptoOptions {
@@ -36,6 +81,8 @@ export interface CreateShortCryptoResponse {
   payment_details?: Record<string, unknown>;
   /** Raw `PAYMENT-REQUIRED` header value when server responds HTTP 402. */
   payment_required_header?: string | null;
+  /** Decoded x402 v2 `PAYMENT-REQUIRED` challenge when present and well-formed. */
+  payment_required_parsed?: X402PaymentRequired | null;
   [key: string]: unknown;
 }
 
@@ -73,6 +120,11 @@ export class ShortsClient {
       getToken: options.getToken,
       onUnauthorized: options.onUnauthorized,
     });
+  }
+
+  /** Fetch public Short-Form Video pricing, supported modes, and x402 payment networks (`GET /shorts/info`). */
+  info(): Promise<ShortsInfoResponse> {
+    return this.http.get<ShortsInfoResponse>("/shorts/info", null);
   }
 
   /** Initiate a Stripe Embedded Checkout short video session (`POST /shorts/create`). */
@@ -118,10 +170,24 @@ export class ShortsClient {
           // non-JSON 402 body still returns structured payment_required + header
         }
       }
+      const header =
+        res.headers.get("PAYMENT-REQUIRED") ?? res.headers.get("payment-required");
+      let paymentRequiredParsed: X402PaymentRequired | null = null;
+      if (header) {
+        try {
+          paymentRequiredParsed = parsePaymentRequiredHeader(
+            header,
+            "shorts.createCrypto",
+          );
+        } catch {
+          paymentRequiredParsed = null;
+        }
+      }
       return {
         ...parsed,
         payment_required: true,
-        payment_required_header: res.headers.get("PAYMENT-REQUIRED") ?? res.headers.get("payment-required"),
+        payment_required_header: header,
+        payment_required_parsed: paymentRequiredParsed,
       };
     }
     if (!res.ok) {

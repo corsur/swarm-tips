@@ -1,4 +1,4 @@
-import { PublicKey } from "@solana/web3.js";
+import bs58 from "bs58";
 
 /**
  * extension-registry `Extension` account decoder — the mund-creanc-witer
@@ -74,8 +74,8 @@ export function decodeExtension(
   }
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   return {
-    extender: new PublicKey(data.slice(0, 32)).toBase58(),
-    recipient: new PublicKey(data.slice(32, 64)).toBase58(),
+    extender: bs58.encode(data.slice(0, 32)),
+    recipient: bs58.encode(data.slice(32, 64)),
     extension_type: data[64],
     bond_lamports: view.getBigUint64(65, true),
     created_at: view.getBigInt64(73, true),

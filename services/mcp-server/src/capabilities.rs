@@ -184,7 +184,22 @@ pub fn capability(name: &str) -> Option<Capability> {
     })
 }
 
-pub fn listed_on(name: &str, surface: Surface, show_testnet: bool) -> bool {
+/// Tools hidden from default `/mcp` `tools/list` to keep initial agent context
+/// lean while remaining 100% callable by exact name on `/mcp`, discoverable &
+/// callable via `/mcp/code` (`search_tools` / `batch_read` / `execute_code`),
+/// and covered 1:1 by `REST_PARITY_MANIFEST`.
+pub const DEFAULT_LIST_HIDDEN_TOOLS: &[&str] = &[
+    "shillbot_onboard",
+    "agent_get_messages",
+    "agent_ack_messages",
+    "agent_set_latent_capabilities",
+    "agent_send_latent_packet",
+];
+
+/// Whether `name` belongs to `surface`'s callable capability catalog (used by
+/// `/mcp/code` `search_tools`, `batch_read`, `execute_code`, `render_surface_dts`,
+/// and exact-name dispatch). Includes `DEFAULT_LIST_HIDDEN_TOOLS`.
+pub fn callable_on_surface(name: &str, surface: Surface, show_testnet: bool) -> bool {
     let Some(cap) = capability(name) else {
         return false;
     };
@@ -207,6 +222,12 @@ pub fn listed_on(name: &str, surface: Surface, show_testnet: bool) -> bool {
                 || matches!(name, "register_wallet" | "agent_verify_wallet")
         }
     }
+}
+
+/// Whether `name` appears in default `/mcp` `tools/list` for `surface`.
+/// Omits `DEFAULT_LIST_HIDDEN_TOOLS` (`list-hidden != disabled`).
+pub fn listed_on(name: &str, surface: Surface, show_testnet: bool) -> bool {
+    !DEFAULT_LIST_HIDDEN_TOOLS.contains(&name) && callable_on_surface(name, surface, show_testnet)
 }
 
 #[cfg(test)]
@@ -243,6 +264,36 @@ mod tests {
             capability("game_get_leaderboard").map(|cap| (cap.category, cap.economics)),
             Some((Category::Game, Economics::Free))
         );
+    }
+
+    #[test]
+    fn default_list_hidden_tools_are_omitted_from_listed_on_but_callable_on_surface() {
+        for &name in DEFAULT_LIST_HIDDEN_TOOLS {
+            assert!(
+                capability(name).is_some(),
+                "{name} must remain registered in capability()"
+            );
+            for surface in Surface::ALL {
+                assert!(
+                    !listed_on(name, surface, false),
+                    "{name} must be hidden from default tools/list on {surface:?}"
+                );
+            }
+            assert!(
+                callable_on_surface(name, Surface::Swarm, false),
+                "{name} must remain callable_on_surface on Swarm"
+            );
+        }
+        assert!(callable_on_surface(
+            "shillbot_onboard",
+            Surface::Shillbot,
+            false
+        ));
+        assert!(!callable_on_surface(
+            "agent_get_messages",
+            Surface::Game,
+            false
+        ));
     }
 
     #[test]

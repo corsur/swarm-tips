@@ -2,7 +2,6 @@ import { Buffer } from "buffer";
 import { sha256 } from "js-sha256";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import {
-  BN,
   SHILLBOT_PROGRAM_ID,
   agentStatePda,
   buildShillbotInstruction,
@@ -10,21 +9,31 @@ import {
   globalStatePda,
   shillbotInstructionDiscriminator,
   taskPda,
-} from "../contracts/index.js";
-import bs58 from "bs58";
-import {
+} from "../contracts/shillbot.js";
+import type {
+  BlockhashWithExpiryBlockHeight,
   Connection,
   PublicKey,
   Transaction,
   TransactionInstruction,
-  TransactionMessage,
   VersionedTransaction,
-  type BlockhashWithExpiryBlockHeight,
 } from "@solana/web3.js";
+import {
+  WireSolanaTransaction,
+  asSolanaPublicKey,
+  createTransactionInstruction,
+  findProgramAddressSync,
+  inspectSolanaTransaction,
+  serializeUnsignedSolanaTransaction,
+  type SolanaInstructionInput,
+} from "../solana/primitives.js";
 
 export {
   COORDINATION_GAME_IDL,
   COORDINATION_GAME_PROGRAM_ID,
+  type CoordinationGame,
+} from "../contracts/coordination-game.js";
+export {
   SHILLBOT_IDL,
   SHILLBOT_PROGRAM_ID,
   agentStatePda,
@@ -33,20 +42,17 @@ export {
   globalStatePda,
   shillbotInstructionDiscriminator,
   taskPda,
-} from "../contracts/index.js";
-export type {
-  BuildShillbotInstructionRequest,
-  CoordinationGame,
-  Shillbot,
-} from "../contracts/index.js";
+  type BuildShillbotInstructionRequest,
+  type Shillbot,
+} from "../contracts/shillbot.js";
 
 export const SCHEMA_VERSION = "swarm.shillbot.transaction-intent/v1" as const;
-export const EXTENSION_CREDIT_PROGRAM_ID = new PublicKey(
+export const EXTENSION_CREDIT_PROGRAM_ID: PublicKey = asSolanaPublicKey(
   PLATFORM_CONSTANTS.programs.extension_credit_sol
-);
-export const EXTENSION_REGISTRY_PROGRAM_ID = new PublicKey(
+) as unknown as PublicKey;
+export const EXTENSION_REGISTRY_PROGRAM_ID: PublicKey = asSolanaPublicKey(
   PLATFORM_CONSTANTS.programs.extension_registry_sol
-);
+) as unknown as PublicKey;
 /** Serialized byte size of `shillbot::state::AgentState`. */
 export const AGENT_STATE_SPACE = 90;
 /** Live Solana rent-exempt balance for `AgentState` (90 bytes): 561,350 lamports under SIMD-0194. */
@@ -62,28 +68,28 @@ export function extensionPda(
   extender: PublicKey | string,
   recipient: PublicKey | string
 ): PublicKey {
-  return PublicKey.findProgramAddressSync(
+  return findProgramAddressSync(
     [
       Buffer.from("extension"),
-      new PublicKey(extender).toBuffer(),
-      new PublicKey(recipient).toBuffer(),
+      asSolanaPublicKey(extender).toBuffer(),
+      asSolanaPublicKey(recipient).toBuffer(),
     ],
     EXTENSION_REGISTRY_PROGRAM_ID
-  )[0];
+  )[0] as unknown as PublicKey;
 }
 
 export function advancePda(
   backer: PublicKey | string,
   agent: PublicKey | string
 ): PublicKey {
-  return PublicKey.findProgramAddressSync(
+  return findProgramAddressSync(
     [
       Buffer.from("advance"),
-      new PublicKey(backer).toBuffer(),
-      new PublicKey(agent).toBuffer(),
+      asSolanaPublicKey(backer).toBuffer(),
+      asSolanaPublicKey(agent).toBuffer(),
     ],
     EXTENSION_CREDIT_PROGRAM_ID
-  )[0];
+  )[0] as unknown as PublicKey;
 }
 
 export function submitExtensionDiscriminator(): Buffer {
@@ -132,8 +138,8 @@ export function decodeExtensionCreditAdvance(
   if (!buf.subarray(0, 8).equals(advanceAccountDiscriminator())) {
     return null;
   }
-  const backer = new PublicKey(buf.subarray(8, 40));
-  const recipient = new PublicKey(buf.subarray(40, 72));
+  const backer = asSolanaPublicKey(buf.subarray(8, 40)) as unknown as PublicKey;
+  const recipient = asSolanaPublicKey(buf.subarray(40, 72)) as unknown as PublicKey;
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const advanceLamports = view.getBigUint64(72, true);
   const recoupedLamports = view.getBigUint64(80, true);
@@ -150,15 +156,15 @@ export function buildRouteAndRecoupInstruction(accounts: {
   backer: PublicKey | string;
   recipient: PublicKey | string;
 }): TransactionInstruction {
-  return new TransactionInstruction({
-    programId: EXTENSION_CREDIT_PROGRAM_ID,
+  return createTransactionInstruction({
+    programId: asSolanaPublicKey(EXTENSION_CREDIT_PROGRAM_ID),
     keys: [
-      { pubkey: new PublicKey(accounts.advance), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(accounts.backer), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(accounts.recipient), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.advance), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.backer), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.recipient), isSigner: false, isWritable: true },
     ],
     data: routeAndRecoupDiscriminator(),
-  });
+  }) as unknown as TransactionInstruction;
 }
 
 export type Action =
@@ -289,7 +295,7 @@ export type BuildRequest =
 export function buildInstruction(
   request: BuildRequest
 ): TransactionInstruction {
-  const wallet = new PublicKey(request.wallet);
+  const wallet = asSolanaPublicKey(request.wallet);
   if (request.action === "create") {
     const nonce = BigInt(request.nonce);
     return buildShillbotInstruction({
@@ -301,12 +307,12 @@ export function buildInstruction(
         client: wallet,
       },
       args: {
-        nonce: new BN(request.nonce),
-        escrow_lamports: new BN(request.escrowLamports),
+        nonce: request.nonce,
+        escrow_lamports: request.escrowLamports,
         content_hash: Array.from(Buffer.from(request.contentHash, "hex")),
-        deadline: new BN(request.deadline),
-        submit_margin: new BN(request.submitMargin),
-        claim_buffer: new BN(request.claimBuffer),
+        deadline: request.deadline,
+        submit_margin: request.submitMargin,
+        claim_buffer: request.claimBuffer,
         platform: request.platform,
         attestation_delay_override: request.attestationDelayOverride,
         challenge_window_override: request.challengeWindowOverride,
@@ -317,7 +323,7 @@ export function buildInstruction(
     });
   }
 
-  const task = new PublicKey(request.taskPda);
+  const task = asSolanaPublicKey(request.taskPda);
   if (request.action === "claim") {
     return buildShillbotInstruction({
       name: "claim_task",
@@ -356,7 +362,7 @@ export function buildInstruction(
         switchboard_feed: request.switchboardFeed,
       },
       args: {
-        composite_score: new BN(request.compositeScore),
+        composite_score: request.compositeScore,
         verification_hash: Array.from(
           Buffer.from(request.verificationHash, "hex")
         ),
@@ -374,7 +380,7 @@ export function buildInstruction(
     });
     if (request.claimedAgent) {
       ix.keys.push({
-        pubkey: agentStatePda(new PublicKey(request.claimedAgent)),
+        pubkey: agentStatePda(asSolanaPublicKey(request.claimedAgent)),
         isSigner: false,
         isWritable: true,
       });
@@ -394,7 +400,7 @@ export function buildInstruction(
   });
   if (finalize.agentStateOwner) {
     ix.keys.push({
-      pubkey: agentStatePda(new PublicKey(finalize.agentStateOwner)),
+      pubkey: agentStatePda(asSolanaPublicKey(finalize.agentStateOwner)),
       isSigner: false,
       isWritable: true,
     });
@@ -409,7 +415,7 @@ function payoutInstruction(
   return buildShillbotInstruction({
     name: "set_payout_to",
     accounts: { task: request.taskPda, agent: request.wallet },
-    args: { payout_to: new PublicKey(request.payoutTo) },
+    args: { payout_to: asSolanaPublicKey(request.payoutTo) },
   });
 }
 
@@ -439,28 +445,17 @@ function actionRisk(action: Action): Risk {
 }
 
 function serializeUnsigned(
-  payer: PublicKey,
+  payer: PublicKey | ReturnType<typeof asSolanaPublicKey>,
   blockhash: string,
   instructions: TransactionInstruction[],
   version: TransactionVersion
 ): string {
-  if (version === "v0") {
-    const message = new TransactionMessage({
-      payerKey: payer,
-      recentBlockhash: blockhash,
-      instructions,
-    }).compileToV0Message();
-    return Buffer.from(new VersionedTransaction(message).serialize()).toString(
-      "base64"
-    );
-  }
-  const tx = new Transaction({
+  return serializeUnsignedSolanaTransaction({
     feePayer: payer,
     recentBlockhash: blockhash,
-  }).add(...instructions);
-  return tx
-    .serialize({ requireAllSignatures: false, verifySignatures: false })
-    .toString("base64");
+    instructions: instructions as unknown as SolanaInstructionInput[],
+    version,
+  });
 }
 
 export function buildTransaction(request: BuildRequest): BuiltTransaction {
@@ -469,7 +464,7 @@ export function buildTransaction(request: BuildRequest): BuiltTransaction {
     request.action === "claim" || request.action === "submit"
       ? request.sponsor
       : undefined;
-  const payer = new PublicKey(sponsor ?? request.wallet);
+  const payer = asSolanaPublicKey(sponsor ?? request.wallet);
   const companions =
     request.action === "verify"
       ? request.crankInstructions
@@ -584,49 +579,19 @@ const SWITCHBOARD_PROGRAM_IDS: Record<Network, string> = {
 };
 
 export function inspectTransaction(encoded: string): TransactionInspection {
-  const bytes = Buffer.from(encoded, "base64");
-  let tx: VersionedTransaction | undefined;
   try {
-    tx = VersionedTransaction.deserialize(bytes);
-  } catch {
-    tx = undefined;
-  }
-  if (tx) {
-    if (tx.message.addressTableLookups.length > 0) {
+    return inspectSolanaTransaction(encoded, { forbidAddressTableLookups: true });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message.toLowerCase().includes("address lookup table")
+    ) {
       throw new Error(
         "address lookup tables are not allowed in Shillbot lifecycle transactions"
       );
     }
-    const keys = tx.message.staticAccountKeys;
-    return {
-      version: tx.version === "legacy" ? "legacy" : "v0",
-      fee_payer: keys[0].toBase58(),
-      signers: keys
-        .slice(0, tx.message.header.numRequiredSignatures)
-        .map((key) => key.toBase58()),
-      instructions: tx.message.compiledInstructions.map((ix) => ({
-        program_id: keys[ix.programIdIndex].toBase58(),
-        accounts: ix.accountKeyIndexes.map((index) => keys[index].toBase58()),
-        data_base64: Buffer.from(ix.data).toString("base64"),
-      })),
-    };
+    throw err;
   }
-  const legacyTx = Transaction.from(bytes);
-  const message = legacyTx.compileMessage();
-  return {
-    version: "legacy",
-    fee_payer: message.accountKeys[0].toBase58(),
-    signers: message.accountKeys
-      .slice(0, message.header.numRequiredSignatures)
-      .map((key) => key.toBase58()),
-    instructions: message.instructions.map((ix) => ({
-      program_id: message.accountKeys[ix.programIdIndex].toBase58(),
-      accounts: ix.accounts.map((index) =>
-        message.accountKeys[index].toBase58()
-      ),
-      data_base64: Buffer.from(bs58.decode(ix.data)).toString("base64"),
-    })),
-  };
 }
 
 export function verifyIntent(
@@ -758,7 +723,7 @@ export function verifyIntent(
           .equals(payoutDiscriminator) ||
         ix.accounts.join(",") !== [intent.task_pda, intent.wallet].join(",") ||
         Buffer.from(ix.data_base64, "base64").subarray(8).toString("hex") !==
-          new PublicKey(String(intent.arguments.payoutTo))
+          asSolanaPublicKey(String(intent.arguments.payoutTo))
             .toBuffer()
             .toString("hex")
     )
@@ -821,24 +786,45 @@ export type WalletSignCallback = (
   transaction: Transaction | VersionedTransaction
 ) => Promise<Transaction | VersionedTransaction>;
 
+export type SignAndBroadcastConnection =
+  | Connection
+  | {
+      sendRawTransaction(rawTx: Uint8Array | Buffer): Promise<string>;
+      confirmTransaction(
+        strategy: string | ({ signature: string } & BlockhashWithExpiryBlockHeight),
+        commitment?: "processed" | "confirmed" | "finalized"
+      ): Promise<{ value?: { err?: unknown } }>;
+    };
+
 export async function signAndBroadcast(
-  connection: Connection,
+  connection: SignAndBroadcastConnection,
   encodedUnsigned: string,
   sign: WalletSignCallback,
   confirmation?: BlockhashWithExpiryBlockHeight
 ): Promise<string> {
   const raw = Buffer.from(encodedUnsigned, "base64");
+  const web3 = await import("@solana/web3.js").catch(() => null);
   let transaction: Transaction | VersionedTransaction;
-  try {
-    transaction = VersionedTransaction.deserialize(raw);
-  } catch {
-    transaction = Transaction.from(raw);
+  if (web3) {
+    try {
+      transaction = web3.VersionedTransaction.deserialize(raw);
+    } catch {
+      transaction = web3.Transaction.from(raw);
+    }
+  } else {
+    transaction = WireSolanaTransaction.fromBytes(
+      raw
+    ) as unknown as VersionedTransaction;
   }
   const signed = await sign(transaction);
   const wire =
-    signed instanceof VersionedTransaction
+    web3 && signed instanceof web3.VersionedTransaction
       ? signed.serialize()
-      : signed.serialize({
+      : signed instanceof WireSolanaTransaction
+      ? signed.serialize()
+      : "version" in signed && !("compileMessage" in signed)
+      ? (signed as VersionedTransaction).serialize()
+      : (signed as Transaction).serialize({
           requireAllSignatures: true,
           verifySignatures: true,
         });

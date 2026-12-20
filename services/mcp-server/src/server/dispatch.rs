@@ -149,7 +149,11 @@ impl SwarmTipsMcp {
         let error_context =
             crate::request_errors::ErrorContext::new(operation, "code_mode", read_only);
         if tool.is_none()
-            || !crate::capabilities::listed_on(name, self.surface, self.state.show_testnet_tools)
+            || !crate::capabilities::callable_on_surface(
+                name,
+                self.surface,
+                self.state.show_testnet_tools,
+            )
         {
             return Err(crate::request_errors::decorate(
                 McpError::invalid_params(

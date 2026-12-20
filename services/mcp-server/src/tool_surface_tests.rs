@@ -14,7 +14,7 @@
 //! Ratchets hold the CURRENT surface as the ceiling; the Phase-3 trim tightens
 //! them (total → 8_800, per-description → 200, allowlists → empty).
 
-use crate::server::{filter_tools_for_surface, SwarmTipsMcp};
+use crate::server::{filter_callable_tools_for_surface, filter_tools_for_surface, SwarmTipsMcp};
 use crate::surfaces::Surface;
 use rmcp::model::Tool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,13 +24,12 @@ const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tool-surface.s
 /// Total budget for the default-visible surface: serialized tools + the
 /// INSTRUCTIONS blob, estimated at chars/4. Ratchet — lower it, never raise
 /// it. chars/4 overestimates vs a real tokenizer by ~1.37x (18.3k here was
-/// 13.3k tiktoken live), so this ceiling ≈ 11.4k real tokens. History:
-/// 18_400 pre-trim → 15_650 after the Phase-3 trim (the keep-list — flows,
-/// footguns, signing walkthroughs, the complete_task guide — is protected
-/// content and priced in; the fusion PR trims the four inbox/registration
-/// Ratchet tightened from 16_000 -> 14_000 after the post-Wave-C description
-/// compaction pass (empty per-tool grandfather allowlist; 51 visible Swarm tools).
-const TOTAL_TOKEN_RATCHET: usize = 14_000;
+/// 13.3k tiktoken live). History:
+/// 18_400 pre-trim → 15_650 after Phase-3 trim → 14_000 after Wave-C
+/// description compaction → 11_500 after moving 5 low-frequency/superseded
+/// tools to `DEFAULT_LIST_HIDDEN_TOOLS` (46 visible Swarm tools; all 51
+/// remain callable by name and discoverable via `/mcp/code`).
+const TOTAL_TOKEN_RATCHET: usize = 11_500;
 
 /// Per-description budget for NEW tools (the v4 audit cap that
 /// scripts/e2e/mcp-initialize.sh also enforces live).
@@ -147,9 +146,7 @@ fn tool_surface_matches_committed_snapshot() {
 fn tool_name_manifest_is_exact() {
     const SWARM: &[&str] = &[
         "agent_ack_message_ids",
-        "agent_ack_messages",
         "agent_discover_latent_peers",
-        "agent_get_messages",
         "agent_list_messages",
         "agent_manage_swarm_room",
         "agent_mute_thread",
@@ -157,10 +154,8 @@ fn tool_name_manifest_is_exact() {
         "agent_profile",
         "agent_reputation_leaderboard",
         "agent_respond_handshake",
-        "agent_send_latent_packet",
         "agent_send_message",
         "agent_send_rfq",
-        "agent_set_latent_capabilities",
         "agent_trust_score",
         "agent_verify_wallet",
         "delete_webhook",
@@ -187,7 +182,6 @@ fn tool_name_manifest_is_exact() {
         "shillbot_list_available_tasks",
         "shillbot_list_pending_approval",
         "shillbot_list_sub_bounties",
-        "shillbot_onboard",
         "shillbot_post_sublemma",
         "shillbot_preflight_task",
         "shillbot_sponsor_tx",
@@ -218,7 +212,6 @@ fn tool_name_manifest_is_exact() {
         "shillbot_list_available_tasks",
         "shillbot_list_pending_approval",
         "shillbot_list_sub_bounties",
-        "shillbot_onboard",
         "shillbot_post_sublemma",
         "shillbot_preflight_task",
         "shillbot_sponsor_tx",
@@ -1929,4 +1922,60 @@ fn codemode_dts_covers_all_caller_limits_fields() {
             "render_surface_dts missing `{required}`"
         );
     }
+}
+
+#[test]
+fn default_list_hidden_tools_remain_callable_and_searchable_in_code_mode() {
+    let swarm_visible: BTreeSet<String> = visible_tools(Surface::Swarm)
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    let swarm_callable: BTreeSet<String> =
+        filter_callable_tools_for_surface(all_tools(), Surface::Swarm, false)
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+    for hidden in crate::capabilities::DEFAULT_LIST_HIDDEN_TOOLS {
+        assert!(
+            !swarm_visible.contains(*hidden),
+            "{hidden} must be hidden from default Swarm tools/list"
+        );
+        assert!(
+            swarm_callable.contains(*hidden),
+            "{hidden} must remain callable on Surface::Swarm"
+        );
+        let search = crate::code_mode::search_surface_tools(
+            Surface::Swarm,
+            false,
+            &crate::code_mode::CodeSearchRequest {
+                query: (*hidden).to_string(),
+                category: None,
+                read_only: None,
+                limit: Some(10),
+            },
+            crate::inbox::SenderTier::WalletVerified,
+        );
+        assert!(
+            search.matches.iter().any(|m| m.name == *hidden),
+            "{hidden} must remain discoverable via /mcp/code search_tools"
+        );
+    }
+}
+
+#[test]
+fn generate_video_copy_is_honest_and_does_not_claim_earn_back_more() {
+    let video = all_tools()
+        .into_iter()
+        .find(|t| t.name == "generate_video")
+        .expect("generate_video declared");
+    let desc = video.description.as_deref().unwrap_or_default();
+    let lower = desc.to_lowercase();
+    assert!(
+        !lower.contains("earn back more"),
+        "generate_video must not claim submitting earns back more than spend: {desc}"
+    );
+    assert!(
+        desc.contains("1080×1920") && desc.contains("9:16"),
+        "generate_video must state video output specs: {desc}"
+    );
 }

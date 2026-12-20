@@ -23,8 +23,9 @@
       "lines": 1186,
       "bytes": 44348,
       "sanitized_sha256": "3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2",
+      "lake_module_sha256": "e8de49ddba01b987594c773f6e8fb03f494dd73ed8a9c2c42a55b2492fc35665",
       "raw_upload_sha256": "a4ff832abcd21f3c4b9fea21dc9d6f56c99f47adcb72ea0560a903ab39a0a6fe",
-      "hash_note": "raw_upload_sha256 is the SHA-256 of the contributor's original uploaded source (bound in SubmitWork calldata as lean4:sha256:a4ff832a...); sanitized_sha256 (3fda634e...) is the SHA-256 of the comment-stripped Proof.lean archived immutably and committed inside VerifyTaskAttested.verification_hash. Standalone Lake modules (anc/Kuznetsov/Proof.lean) prepend 1 line (`import Kuznetsov.Statement`) after the SPDX header.",
+      "hash_note": "raw_upload_sha256 is the SHA-256 of the contributor's original uploaded source (bound in SubmitWork calldata as lean4:sha256:a4ff832a...); sanitized_sha256 (3fda634e...) is the SHA-256 of the comment-stripped Proof.lean archived immutably and committed inside VerifyTaskAttested.verification_hash. Standalone Lake modules (anc/Kuznetsov/Proof.lean & corsur/kuznetsov-topological-completeness-lean) prepend 1 line (`import Kuznetsov.Statement`) after the SPDX header (lake_module_sha256 = e8de49dd...).",
       "url": "https://swarm.tips/lean-proofs/3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2.lean",
       "contributor_wallet": "5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK",
       "self_reported_harness": "Codex",
@@ -40,8 +41,10 @@
     "localic_extension": {
       "file": "LocalicExtension.lean",
       "sha256": "1a37a3f26facbb1e5870a5a09e659ce04818613529e235b27b4edc872479b583",
+      "lake_module_sha256": "a3ad61cc938ba58f67a0392668e2fbac20429e2218015c2d343f54a9618c6dc6",
+      "standalone_repo_dec12_sha256": "b8d504560ea7e2d649b99cbf782d1c830a0ed8f2cfd594412142cfbc491011fb",
       "license": "Apache-2.0",
-      "note": "Authored during post-settlement audit; docstring updated 2026-12-17 to credit Massas & Almeida (Nov 20, 2026); anchored in git (corsur/kuznetsov-topological-completeness-lean & corsur/swarm-tips) and Zenodo 10.5281/zenodo.25142563 (NOT part of the Solana AttestationCert digest). Standalone Lake modules (anc/Kuznetsov/LocalicExtension.lean) prepend 1 line (`import Kuznetsov.Proof`) after the SPDX header.",
+      "note": "Authored during post-settlement audit; docstring updated 2026-12-17 to credit Massas & Almeida (Nov 20, 2026); anchored in git (corsur/kuznetsov-topological-completeness-lean & corsur/swarm-tips) and Zenodo 10.5281/zenodo.25142563 (NOT part of the Solana AttestationCert digest). Flat monorepo file sha256 = 1a37a3f2...; Lake module anc/Kuznetsov/LocalicExtension.lean inside arxiv-submission.tar.gz prepends 1 line (`import Kuznetsov.Proof`) after the SPDX header (lake_module_sha256 = a3ad61cc...); Dec 12 standalone repo commit pre-priority-docstring snapshot has standalone_repo_dec12_sha256 = b8d50456.... All proof bodies from `namespace KuznetsovLocalic` onward are byte-for-byte identical.",
       "kernel_check": {
         "verifier": "Lean v4.33.0-rc2 kernel",
         "theorems": [

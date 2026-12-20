@@ -11,7 +11,7 @@
  */
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { Connection } from "@solana/web3.js";
+import { createSolanaJsonRpcClient } from "../solana/primitives.js";
 import { verifyV1, verifyVow } from "../vow/verify.js";
 import { shillbotProtocol } from "../vow/decoders/shillbot.js";
 
@@ -118,7 +118,7 @@ async function main(): Promise<number> {
 
   const rpcUrl = rpcUrlOverride ?? DEFAULT_RPC[expectedNetwork];
 
-  const rpc = new Connection(rpcUrl, "confirmed");
+  const rpc = createSolanaJsonRpcClient(rpcUrl);
   const verdict = await verifyV1(
     attestation,
     shillbotProtocol,

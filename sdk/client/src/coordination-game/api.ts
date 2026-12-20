@@ -6,6 +6,23 @@ export {
   type SwarmClientErrorCode,
   type SwarmClientErrorOptions,
 } from "../errors.js";
+export {
+  COORDINATION_GAME_DEPLOYMENTS,
+  coordinationGameDeployment,
+  type CoordinationGameChainId,
+  type CoordinationGameDeployment,
+} from "./chains.js";
+
+export interface GameStatsResponse {
+  games_played?: number;
+  game_count?: number;
+  prize_pool_lamports?: number | string;
+  prize_pool_sol?: number;
+  active_players?: number;
+  tournament_id?: number;
+  updated_at?: string;
+  [key: string]: unknown;
+}
 
 export interface ChallengeRequest { wallet: string }
 export interface ChallengeResponse { nonce: string }
@@ -297,6 +314,10 @@ export class CoordinationGameApiClient {
   }
   issueWsTicket(token?: string) {
     return this.http.post<GameWsTicketResponse>("/ws-ticket", undefined, token);
+  }
+  /** Cached public summary stats for the Coordination Game (`GET /stats`). */
+  stats() {
+    return this.http.get<GameStatsResponse>("/stats");
   }
 }
 

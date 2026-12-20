@@ -441,15 +441,31 @@ fn list_tools_filter_selects_each_product_surface() {
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false).len(),
-        51
+        46
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false).len(),
-        26
+        25
     );
     // Updated from 36 -> 37 because Surface::Game now exposes the 6 free mp_* multiplayer tools.
     assert_eq!(
-        filter_tools_for_surface(all, crate::surfaces::Surface::Game, false).len(),
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Game, false).len(),
+        37
+    );
+
+    // List-hidden tools stay callable by name and discoverable in Code Mode.
+    assert_eq!(
+        filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false)
+            .len(),
+        51
+    );
+    assert_eq!(
+        filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
+            .len(),
+        26
+    );
+    assert_eq!(
+        filter_callable_tools_for_surface(all, crate::surfaces::Surface::Game, false).len(),
         37
     );
 }
@@ -459,15 +475,49 @@ fn testnet_flag_only_restores_the_gated_game_inventory() {
     let all = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, true).len(),
-        51
+        46
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, true).len(),
-        26
+        25
     );
     assert_eq!(
         filter_tools_for_surface(all, crate::surfaces::Surface::Game, true).len(),
         37
+    );
+}
+
+#[test]
+fn negotiate_protocol_version_echoes_supported_versions_and_caps_at_latest() {
+    use rmcp::model::ProtocolVersion;
+
+    for supported in [
+        ProtocolVersion::V_2024_11_05,
+        ProtocolVersion::V_2025_03_26,
+        ProtocolVersion::V_2025_06_18,
+        ProtocolVersion::V_2025_11_25,
+    ] {
+        assert_eq!(
+            negotiate_protocol_version(&supported),
+            supported,
+            "supported client protocolVersion {supported:?} must be echoed"
+        );
+    }
+
+    // Newer/unsupported protocol versions fall back to ProtocolVersion::LATEST.
+    assert_eq!(
+        negotiate_protocol_version(&ProtocolVersion::V_2026_07_28),
+        ProtocolVersion::LATEST
+    );
+    let unknown: ProtocolVersion = serde_json::from_str("\"2099-01-01\"").unwrap();
+    assert_eq!(
+        negotiate_protocol_version(&unknown),
+        ProtocolVersion::LATEST
+    );
+    let ancient: ProtocolVersion = serde_json::from_str("\"2023-01-01\"").unwrap();
+    assert_eq!(
+        negotiate_protocol_version(&ancient),
+        ProtocolVersion::LATEST
     );
 }
 

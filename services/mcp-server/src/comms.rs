@@ -410,6 +410,12 @@ fn is_capability_active(doc: &LatentCapabilitiesDoc, now: DateTime<Utc>) -> bool
     doc.updated_at > cutoff
 }
 
+/// Returns `true` for synthetic live-E2E test codec IDs (`platos-key/e2e-*` or
+/// `e2e-*`) that must not pollute unfiltered public peer discovery.
+pub(crate) fn is_synthetic_e2e_codec(codec_id: &str) -> bool {
+    codec_id.contains("/e2e-") || codec_id.starts_with("e2e-")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetLatentCapabilitiesRequest {
     pub enabled: bool,
@@ -838,7 +844,8 @@ impl CommsService {
                 _ => Ok(Vec::new()),
             };
         }
-        if let Some(cid) = codec_id.filter(|s| !s.is_empty()) {
+        let explicit_codec = codec_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(cid) = explicit_codec {
             validate_codec_id(cid)?;
         }
         let mut all = self.list_enabled_capabilities().await?;
@@ -846,7 +853,19 @@ impl CommsService {
             if !is_capability_active(doc, now) {
                 return false;
             }
-            if let Some(cid) = codec_id.filter(|s| !s.is_empty()) {
+            // Isolate synthetic E2E test-harness peers (`platos-key/e2e-*` or
+            // `e2e-*`) from unfiltered public discovery while keeping exact
+            // `?codec_id=...` lookups functional for live E2E verification.
+            if explicit_codec.is_none()
+                && !doc.codecs.is_empty()
+                && doc
+                    .codecs
+                    .iter()
+                    .all(|c| is_synthetic_e2e_codec(&c.codec_id))
+            {
+                return false;
+            }
+            if let Some(cid) = explicit_codec {
                 if !doc.codecs.iter().any(|c| c.codec_id == cid) {
                     return false;
                 }
@@ -7496,5 +7515,65 @@ mod tests {
         let peers_after = svc.discover_latent_peers(None, None, None).await.unwrap();
         assert_eq!(peers_after.len(), 2);
         assert_eq!(svc.test_store.lock().unwrap().enabled_capabilities_scans, 2);
+    }
+
+    #[tokio::test]
+    async fn discover_latent_peers_hides_synthetic_e2e_codecs_unless_explicitly_requested() {
+        assert!(is_synthetic_e2e_codec("platos-key/e2e-kv64-v1"));
+        assert!(is_synthetic_e2e_codec("e2e-smoke-codec"));
+        assert!(!is_synthetic_e2e_codec("platos-key/v1"));
+        assert!(!is_synthetic_e2e_codec("swarm-kv/qwen3-14b-v1"));
+
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+        let real_peer = sol_caip(173);
+        let e2e_peer = sol_caip(174);
+
+        let mut e2e_codec = platos_codec();
+        e2e_codec.codec_id = "platos-key/e2e-kv64-smoke".into();
+
+        svc.set_latent_capabilities(
+            &real_peer,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::GcsEphemeral],
+                allowed_peers: vec![],
+                peer_direct_endpoint: None,
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        svc.set_latent_capabilities(
+            &e2e_peer,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                codecs: vec![e2e_codec.clone()],
+                transports: vec![LatentTransport::GcsEphemeral],
+                allowed_peers: vec![],
+                peer_direct_endpoint: None,
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Default unfiltered discovery hides synthetic E2E-only peer records.
+        let default_peers = svc.discover_latent_peers(None, None, None).await.unwrap();
+        assert_eq!(default_peers.len(), 1);
+        assert_eq!(default_peers[0].wallet, real_peer);
+
+        // Exact codec_id lookup still returns the synthetic E2E peer so CI harnesses pass.
+        let e2e_peers = svc
+            .discover_latent_peers(None, Some(&e2e_codec.codec_id), None)
+            .await
+            .unwrap();
+        assert_eq!(e2e_peers.len(), 1);
+        assert_eq!(e2e_peers[0].wallet, e2e_peer);
     }
 }

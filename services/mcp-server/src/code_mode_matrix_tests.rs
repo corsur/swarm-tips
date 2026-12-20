@@ -51,7 +51,9 @@ use crate::code_mode::{
 };
 use crate::inbox::{mailbox_address, Inbox, SenderTier, SenderTierCache};
 use crate::listings::models::AgentJob;
-use crate::server::{filter_tools_for_surface, SharedState, SwarmTipsMcp};
+use crate::server::{
+    filter_callable_tools_for_surface, filter_tools_for_surface, SharedState, SwarmTipsMcp,
+};
 use crate::solana_reads::MAX_CONCURRENT_SOLANA_RPC_READS;
 use crate::surfaces::Surface;
 
@@ -596,7 +598,7 @@ async fn batch_read_blocks_every_non_read_only_declared_tool_across_all_4_tiers(
         for (idx, tool_name) in non_read_tools.iter().enumerate() {
             let Some(owning_surface) = ALL_SURFACES
                 .into_iter()
-                .find(|s| crate::capabilities::listed_on(tool_name, *s, false))
+                .find(|s| crate::capabilities::callable_on_surface(tool_name, *s, false))
             else {
                 // Hidden/testnet-only tool is blocked even earlier with tool_not_on_surface.
                 continue;
@@ -647,6 +649,11 @@ async fn batch_read_blocks_every_non_read_only_declared_tool_across_all_4_tiers(
                 "expected mutation_not_allowed for tier={tier:?} tool={tool_name}"
             );
             assert!(!err.retryable);
+            assert_eq!(
+                err.recovery.as_deref(),
+                Some("batch_read is strictly read-only. Use execute_code with allow_mutations=true (wallet_verified+) or call this tool directly on /mcp."),
+                "mutation_not_allowed must provide a direct actionable recovery hint instead of a tier-upgrade prompt"
+            );
         }
     }
 }
@@ -706,6 +713,13 @@ async fn batch_read_rejects_empty_meta_unknown_and_recursive_calls_with_exact_co
         assert_eq!(st, expected_status, "status mismatch for {tool}");
         assert_eq!(err.error, expected_err, "error code mismatch for {tool}");
         assert!(!err.retryable);
+        assert!(
+            err.recovery
+                .as_deref()
+                .is_some_and(|r| !r.is_empty() && !r.contains("To raise Code Mode quotas")),
+            "validation error {expected_err} must return a tailored recovery hint, got {:?}",
+            err.recovery
+        );
     }
 }
 
@@ -717,12 +731,19 @@ async fn batch_read_rejects_empty_meta_unknown_and_recursive_calls_with_exact_co
 async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
     let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
 
-    // Verify /mcp standard Swarm surface is untouched (51 tools, zero code-mode tools).
+    // Verify /mcp standard Swarm surface is compact (46 visible tools, 51 callable, zero code-mode tools).
     let std_swarm = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), Surface::Swarm, false);
     assert_eq!(
         std_swarm.len(),
+        46,
+        "standard /mcp Swarm visible tool count must stay 46 (5 list-hidden)"
+    );
+    let callable_swarm =
+        filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), Surface::Swarm, false);
+    assert_eq!(
+        callable_swarm.len(),
         51,
-        "standard /mcp Swarm tool count must stay 51"
+        "Swarm callable tool count (including DEFAULT_LIST_HIDDEN_TOOLS) must stay 51"
     );
     let std_names: BTreeSet<&str> = std_swarm.iter().map(|t| t.name.as_ref()).collect();
     assert!(!std_names.contains("search_tools"));
@@ -746,15 +767,17 @@ async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
             Surface::Shillbot => "shillbot",
             Surface::Game => "game",
         };
-        let visible = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, false);
-        let visible_names: BTreeSet<String> = visible.iter().map(|t| t.name.to_string()).collect();
+        let callable =
+            filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, false);
+        let callable_names: BTreeSet<String> =
+            callable.iter().map(|t| t.name.to_string()).collect();
 
-        // DTS includes every visible tool on that surface and the host name.
+        // DTS includes every callable tool on that surface (including DEFAULT_LIST_HIDDEN_TOOLS) and the host name.
         let dts = render_surface_dts(surface, false);
         assert!(dts.contains(surface.host()));
         assert!(dts.contains("export type SenderTier"));
         assert!(dts.contains("export interface CodeModeCallerLimits"));
-        for name in &visible_names {
+        for name in &callable_names {
             assert!(
                 dts.contains(&format!("{name}(")),
                 "surface {surface:?} dts missing {name}"
@@ -776,7 +799,7 @@ async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
                     SenderTier::SessionVerified,
                 );
                 assert_eq!(res.surface, expected_surface_id);
-                assert_eq!(res.total_available, visible.len());
+                assert_eq!(res.total_available, callable.len());
                 assert_eq!(res.caller_tier, "session_verified");
                 let expected_cap = limit_opt
                     .unwrap_or(MAX_SEARCH_RESULTS)
@@ -784,7 +807,7 @@ async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
                 assert!(res.matches.len() <= expected_cap);
                 for m in &res.matches {
                     assert!(
-                        visible_names.contains(&m.name),
+                        callable_names.contains(&m.name),
                         "surface {surface:?} leaked out-of-surface tool {}",
                         m.name
                     );
@@ -1348,6 +1371,7 @@ async fn list_extensions_and_web_position_share_extension_cache_and_read_agent_s
     let _rpc_sem_guard = crate::solana_reads::test_rpc_semaphore_lock().lock().await;
     // 1. Concurrent `list_extensions` MCP calls + `try_agent_web_position` coalesce into 1 RPC call.
     let rpc_ext = MockServer::start().await;
+    crate::web_position::clear_extension_cache_for_url_for_test(&rpc_ext.uri());
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -2281,4 +2305,62 @@ async fn rest_code_execute_http_and_mcp_code_execute_parity_matrix() {
             .expect("CodeExecuteResponse");
     assert!(mcp_parsed.ok);
     assert_eq!(mcp_parsed.value, Some(serde_json::json!({ "answer": 42 })));
+}
+
+#[test]
+fn code_mode_auth_recovery_and_instructions_ergonomics() {
+    let (next, hint) = next_tier_upgrade(SenderTier::Unproven);
+    assert_eq!(next, Some("session_verified"));
+    let hint = hint.expect("Unproven upgrade hint");
+    assert!(
+        hint.contains("Authorization: Bearer <jwt>")
+            && hint.contains("/auth/challenge")
+            && hint.contains("live on `/mcp`, never `/mcp/code`"),
+        "Unproven upgrade hint must lead with stateless Bearer JWT and clarify /mcp vs /mcp/code: {hint}"
+    );
+
+    let (next_sv, hint_sv) = next_tier_upgrade(SenderTier::SessionVerified);
+    assert_eq!(next_sv, Some("wallet_verified"));
+    let hint_sv = hint_sv.expect("SessionVerified upgrade hint");
+    assert!(
+        hint_sv.contains("/mcp") && hint_sv.contains("Authorization: Bearer <jwt>"),
+        "SessionVerified upgrade hint must mention /mcp and Bearer JWT: {hint_sv}"
+    );
+
+    let (_msg, recovery) = crate::request_errors::recovery("code_mode_tool_not_listed", false);
+    for required in [
+        "search_tools",
+        "batch_read",
+        "execute_code",
+        "/mcp",
+        "Authorization: Bearer <jwt>",
+        "register_wallet",
+    ] {
+        assert!(
+            recovery.contains(required),
+            "code_mode_tool_not_listed recovery missing `{required}`: {recovery}"
+        );
+    }
+
+    let code_instr = crate::instructions::for_code_mode(Surface::Swarm);
+    assert!(
+        code_instr.contains("provider_id, method, path, query"),
+        "for_code_mode must document exact external_fetch parameters: {code_instr}"
+    );
+    assert!(
+        !code_instr.contains("path_and_query"),
+        "for_code_mode must not contain stale path_and_query parameter: {code_instr}"
+    );
+
+    let game_instr = crate::instructions::for_surface(Surface::Game);
+    let dilemma_pos = game_instr
+        .find("mp_table_info")
+        .expect("Game instructions must mention mp_table_info");
+    let duel_pos = game_instr
+        .find("game_find_match")
+        .expect("Game instructions must mention game_find_match");
+    assert!(
+        dilemma_pos < duel_pos,
+        "Game instructions must lead with free Dilemma Table (mp_table_*) ahead of staked 1v1 duels: {game_instr}"
+    );
 }

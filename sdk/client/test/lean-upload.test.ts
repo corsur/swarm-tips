@@ -442,7 +442,7 @@ describe("SDK & CLI Large/Multi-File/Export Lean Uploads (Phases 2 & 3)", () => 
       });
 
       // Without --skip-local-check, bogus non-zstd bytes must fail locally BEFORE calling POST /uploads.
-      let badErr = "";
+      let badOut = "";
       const badCode = await runSwarmCli(
         [
           "tasks",
@@ -455,14 +455,17 @@ describe("SDK & CLI Large/Multi-File/Export Lean Uploads (Phases 2 & 3)", () => 
           "--json",
         ],
         {
-          stdout: { write: () => true, isTTY: false },
-          stderr: { write: (s) => ((badErr += s), true) },
+          stdout: { write: (s) => ((badOut += s), true), isTTY: false },
+          stderr: { write: () => true },
           env: { SWARM_AUTH_TOKEN: jwt },
           fetch: fetchMock as unknown as typeof fetch,
         },
       );
       expect(badCode).toBe(2);
-      expect(badErr).toContain("Local export validation failed");
+      const parsedBad = JSON.parse(badOut) as { ok: boolean; code: string; error: string };
+      expect(parsedBad.ok).toBe(false);
+      expect(parsedBad.code).toBe("USAGE_ERROR");
+      expect(parsedBad.error).toContain("Local export validation failed");
       expect(uploadRequests).toHaveLength(0);
 
       let out = "";

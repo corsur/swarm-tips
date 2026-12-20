@@ -770,19 +770,22 @@ describe("CLI tasks init, tasks check --compile, tasks submit --proof-file, and 
       });
       expect(readFileSync(join(dir, "lakefile.toml"), "utf8")).toContain(DEFAULT_MATHLIB_REV_V2_V3);
 
-      // Re-run without --force -> exit code 2
+      // Re-run without --force -> exit code 2 with JSON error envelope when --json is set
       let errOut = "";
       const blockedCode = await runSwarmCli(
         ["tasks", "init", "camp:lean1", "--dir", dir, "--json"],
         {
-          stdout: { write: () => true, isTTY: false },
-          stderr: { write: (s) => ((errOut += s), true) },
+          stdout: { write: (s) => ((errOut += s), true), isTTY: false },
+          stderr: { write: () => true },
           env: {},
           fetch: fetchMock as unknown as typeof fetch,
         },
       );
       expect(blockedCode).toBe(2);
-      expect(errOut).toContain("--force");
+      const parsedBlocked = JSON.parse(errOut) as { ok: boolean; code: string; error: string };
+      expect(parsedBlocked.ok).toBe(false);
+      expect(parsedBlocked.code).toBe("USAGE_ERROR");
+      expect(parsedBlocked.error).toContain("--force");
 
       // Re-run with --force -> exit code 0
       let forceOut = "";

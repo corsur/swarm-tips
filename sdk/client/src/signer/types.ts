@@ -16,11 +16,32 @@ export interface EvmCallRequest {
   maxFeePerGas?: bigint;
 }
 
+export interface EvmTypedDataDomain {
+  name?: string;
+  version?: string;
+  chainId?: number | bigint;
+  verifyingContract?: `0x${string}`;
+  salt?: `0x${string}`;
+}
+
+export interface EvmTypedDataField {
+  name: string;
+  type: string;
+}
+
+export interface EvmTypedData {
+  domain: EvmTypedDataDomain;
+  types: Record<string, readonly EvmTypedDataField[]>;
+  primaryType: string;
+  message: Record<string, unknown>;
+}
+
 export interface EvmSwarmSigner {
   readonly chain: "evm";
   readonly address: `0x${string}`;
   readonly chainId?: string | number;
   signMessage(message: string | Uint8Array): Promise<`0x${string}`>;
+  signTypedData?(typedData: EvmTypedData): Promise<`0x${string}`>;
   sendTransaction?(call: EvmCallRequest): Promise<`0x${string}`>;
 }
 

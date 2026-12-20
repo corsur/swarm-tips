@@ -173,7 +173,11 @@ pub fn compute_web_positions_with_delegates(
 /// positions are computed relative to it.
 pub const WEB_POSITION_ROOT: &str = chain_registry::platform_constants::TREASURY_WALLET_SOL;
 
-const EXTENSION_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Fresh TTL for the in-memory extension graph cache (5 minutes).
+const EXTENSION_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Stale-while-revalidate window (30 minutes): callers receive stale cached
+/// positions immediately while a single background task refreshes Solana RPC.
+const EXTENSION_CACHE_STALE_TTL: Duration = Duration::from_secs(1_800);
 
 struct ExtensionCacheEntry {
     fetched_at: Instant,
@@ -228,9 +232,36 @@ fn extension_last_errors() -> &'static RwLock<HashMap<String, (Instant, String)>
     EXTENSION_LAST_ERRORS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-async fn read_cached_extensions_and_positions(
+#[cfg(test)]
+pub(crate) fn clear_extension_cache_for_url_for_test(rpc_url: &str) {
+    if let Some(cache) = EXTENSION_CACHE.get() {
+        cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(rpc_url);
+    }
+    if let Some(errs) = EXTENSION_LAST_ERRORS.get() {
+        errs.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(rpc_url);
+    }
+}
+
+fn positions_for_entry(
+    entry: &ExtensionCacheEntry,
+    delegates: &HashSet<String>,
+) -> Arc<HashMap<String, f64>> {
+    if entry.delegates_snapshot == *delegates {
+        Arc::clone(&entry.positions)
+    } else {
+        compute_positions_for_extensions(&entry.extensions, delegates)
+    }
+}
+
+async fn fetch_and_store_extensions(
     client: &reqwest::Client,
     rpc_url: &str,
+    delegates: HashSet<String>,
 ) -> Result<
     (
         Arc<Vec<crate::solana_reads::ExtensionData>>,
@@ -239,66 +270,6 @@ async fn read_cached_extensions_and_positions(
     crate::errors::McpServiceError,
 > {
     let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    let delegates = resolve_web_position_delegates();
-    let now = Instant::now();
-    {
-        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(rpc_url) {
-            if now.duration_since(entry.fetched_at) < EXTENSION_CACHE_TTL {
-                let positions = if entry.delegates_snapshot == delegates {
-                    Arc::clone(&entry.positions)
-                } else {
-                    compute_positions_for_extensions(&entry.extensions, &delegates)
-                };
-                return Ok((Arc::clone(&entry.extensions), positions));
-            }
-        }
-    }
-
-    // Singleflight coalescing per `rpc_url` so concurrent cold-cache callers
-    // share one `getProgramAccounts` RPC call and one EigenTrust solve.
-    // Under Code Mode non-blocking RPC reads (`P2-M3`), never block waiting on
-    // another caller's cold RPC fetch — fail fast with `Busy` instead.
-    let singleflight = inflight_lock_for(rpc_url);
-    let _inflight_guard = if crate::solana_reads::is_nonblocking_rpc_reads() {
-        singleflight.try_lock().map_err(|_| {
-            crate::errors::McpServiceError::Busy(
-                "extension graph refresh already in flight; retry this sub-call".to_string(),
-            )
-        })?
-    } else {
-        singleflight.lock().await
-    };
-
-    let now = Instant::now();
-    {
-        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(rpc_url) {
-            if now.duration_since(entry.fetched_at) < EXTENSION_CACHE_TTL {
-                let positions = if entry.delegates_snapshot == delegates {
-                    Arc::clone(&entry.positions)
-                } else {
-                    compute_positions_for_extensions(&entry.extensions, &delegates)
-                };
-                return Ok((Arc::clone(&entry.extensions), positions));
-            }
-        }
-    }
-    // P2-M3: Short failure cooldown prevents N serialized waiters from firing
-    // N consecutive 30s RPC timeouts back-to-back during an upstream outage.
-    {
-        let errs = extension_last_errors()
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((failed_at, msg)) = errs.get(rpc_url) {
-            if now.saturating_duration_since(*failed_at) < EXTENSION_ERROR_COOLDOWN {
-                return Err(crate::errors::McpServiceError::Busy(format!(
-                    "extension RPC recently failed; backoff active: {msg}"
-                )));
-            }
-        }
-    }
-
     let fresh = match crate::solana_reads::read_all_extensions(client, rpc_url).await {
         Ok(list) => {
             extension_last_errors()
@@ -336,10 +307,118 @@ async fn read_cached_extensions_and_positions(
     Ok((fresh, positions))
 }
 
+fn spawn_background_extension_refresh(
+    client: reqwest::Client,
+    rpc_url: String,
+    delegates: HashSet<String>,
+) {
+    let singleflight = inflight_lock_for(&rpc_url);
+    let Ok(permit) = singleflight.try_lock_owned() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let still_stale = {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(&rpc_url)
+                .is_none_or(|e| Instant::now().duration_since(e.fetched_at) >= EXTENSION_CACHE_TTL)
+        };
+        if !still_stale {
+            return;
+        }
+        if let Err(err) = fetch_and_store_extensions(&client, &rpc_url, delegates).await {
+            tracing::warn!(%err, "background extension graph SWR refresh failed");
+        }
+    });
+}
+
+async fn read_cached_extensions_and_positions(
+    client: &reqwest::Client,
+    rpc_url: &str,
+) -> Result<
+    (
+        Arc<Vec<crate::solana_reads::ExtensionData>>,
+        Arc<HashMap<String, f64>>,
+    ),
+    crate::errors::McpServiceError,
+> {
+    let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let delegates = resolve_web_position_delegates();
+    let now = Instant::now();
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(rpc_url) {
+            let age = now.saturating_duration_since(entry.fetched_at);
+            if age < EXTENSION_CACHE_TTL {
+                return Ok((
+                    Arc::clone(&entry.extensions),
+                    positions_for_entry(entry, &delegates),
+                ));
+            }
+            if age < EXTENSION_CACHE_STALE_TTL {
+                let stale = (
+                    Arc::clone(&entry.extensions),
+                    positions_for_entry(entry, &delegates),
+                );
+                drop(guard);
+                spawn_background_extension_refresh(client.clone(), rpc_url.to_string(), delegates);
+                return Ok(stale);
+            }
+        }
+    }
+
+    // Singleflight coalescing per `rpc_url` so concurrent cold-cache callers
+    // share one `getProgramAccounts` RPC call and one EigenTrust solve.
+    // Under Code Mode non-blocking RPC reads (`P2-M3`), never block waiting on
+    // another caller's cold RPC fetch — fail fast with `Busy` instead.
+    let singleflight = inflight_lock_for(rpc_url);
+    let _inflight_guard = if crate::solana_reads::is_nonblocking_rpc_reads() {
+        singleflight.try_lock().map_err(|_| {
+            crate::errors::McpServiceError::Busy(
+                "extension graph refresh already in flight; retry this sub-call".to_string(),
+            )
+        })?
+    } else {
+        singleflight.lock().await
+    };
+
+    let now = Instant::now();
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(rpc_url) {
+            if now.saturating_duration_since(entry.fetched_at) < EXTENSION_CACHE_TTL {
+                return Ok((
+                    Arc::clone(&entry.extensions),
+                    positions_for_entry(entry, &delegates),
+                ));
+            }
+        }
+    }
+    // P2-M3: Short failure cooldown prevents N serialized waiters from firing
+    // N consecutive 30s RPC timeouts back-to-back during an upstream outage.
+    {
+        let errs = extension_last_errors()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((failed_at, msg)) = errs.get(rpc_url) {
+            if now.saturating_duration_since(*failed_at) < EXTENSION_ERROR_COOLDOWN {
+                return Err(crate::errors::McpServiceError::Busy(format!(
+                    "extension RPC recently failed; backoff active: {msg}"
+                )));
+            }
+        }
+    }
+
+    fetch_and_store_extensions(client, rpc_url, delegates).await
+}
+
 /// Read all active extensions for `rpc_url`, caching successful RPC responses
-/// in-memory for 60 seconds per `rpc_url` with singleflight coalescing so
-/// repeated reputation & `list_extensions` lookups don't hammer Solana RPC
-/// `getProgramAccounts`. Errors are never cached.
+/// in-memory for 5 minutes fresh + 30 minutes stale-while-revalidate per
+/// `rpc_url` with singleflight coalescing so repeated reputation &
+/// `list_extensions` lookups never block on Solana RPC `getProgramAccounts`.
+/// Errors are never cached.
 pub async fn read_cached_extensions(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -700,6 +779,7 @@ mod tests {
             .build()
             .unwrap();
         let uri = server.uri();
+        clear_extension_cache_for_url_for_test(&uri);
         let futs = (0..8).map(|_| read_cached_extensions(&client, &uri));
         let results = futures_util::future::join_all(futs).await;
         for r in results {
@@ -710,5 +790,86 @@ mod tests {
             .await
             .expect("cached web position ok");
         assert_eq!((pos, count), (None, 0));
+        clear_extension_cache_for_url_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn extension_cache_serves_stale_immediately_and_refreshes_in_background() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(120))
+                    .set_body_json(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": [] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        clear_extension_cache_for_url_for_test(&uri);
+        let seeded = Arc::new(vec![crate::solana_reads::ExtensionData {
+            extender: WEB_POSITION_ROOT.to_string(),
+            recipient: "stale_agent".to_string(),
+            bond_lamports: 1_000_000,
+        }]);
+        let delegates = resolve_web_position_delegates();
+        let positions = compute_positions_for_extensions(&seeded, &delegates);
+        let stale_at = Instant::now()
+            .checked_sub(EXTENSION_CACHE_TTL.saturating_add(Duration::from_secs(5)))
+            .expect("stale instant");
+        {
+            let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                uri.clone(),
+                ExtensionCacheEntry {
+                    fetched_at: stale_at,
+                    extensions: Arc::clone(&seeded),
+                    delegates_snapshot: delegates,
+                    positions,
+                },
+            );
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // Caller gets stale data immediately (well under the 120ms mock delay).
+        let started = Instant::now();
+        let exts = read_cached_extensions(&client, &uri)
+            .await
+            .expect("stale hit succeeds immediately");
+        assert_eq!(exts.len(), 1);
+        assert_eq!(exts[0].recipient, "stale_agent");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "SWR hit should not block on upstream refresh (elapsed {:?})",
+            started.elapsed()
+        );
+
+        // Poll until background refresh replaces the stale entry with fresh empty list.
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(3))
+            .expect("deadline");
+        loop {
+            let current = read_cached_extensions(&client, &uri)
+                .await
+                .expect("post-refresh read ok");
+            if current.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background SWR refresh did not complete in time"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        clear_extension_cache_for_url_for_test(&uri);
     }
 }

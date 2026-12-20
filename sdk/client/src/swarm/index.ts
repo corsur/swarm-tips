@@ -133,10 +133,19 @@ export class SwarmClient {
   }
 
   async listings(): Promise<AgentJob[]> { return this.http.get<AgentJob[]>("/internal/listings"); }
-  async search(query: string, limit = 30): Promise<{ results: SearchHit[]; corpus_size: number }> {
+  async search(
+    query: string,
+    limitOrOpts: number | { limit?: number; liveOnly?: boolean } = 30,
+  ): Promise<{ results: SearchHit[]; corpus_size: number }> {
+    const opts =
+      typeof limitOrOpts === "number"
+        ? { limit: limitOrOpts, liveOnly: undefined }
+        : limitOrOpts;
+    const limit = opts.limit ?? 30;
     const params = new URLSearchParams();
     if (query) params.set("query", query);
     params.set("limit", String(limit));
+    if (opts.liveOnly) params.set("live_only", "true");
     return this.http.get(`/internal/mcp/search?${params.toString()}`);
   }
   async earningCandidates<T = unknown>(limit?: number): Promise<T> {

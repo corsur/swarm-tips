@@ -19,13 +19,20 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const swarmTipsRoot = resolve(__dirname, "..");
 const defaultCoordRoot = resolve(swarmTipsRoot, "../coordination-app");
 
+const BOOLEAN_FLAGS = new Set(["sanitize-existing", "strict-docs"]);
+
 function parseArgs(argv) {
   const args = {};
   for (let i = 2; i < argv.length; i += 1) {
     const key = argv[i];
     if (key.startsWith("--")) {
-      args[key.slice(2)] = argv[i + 1];
-      i += 1;
+      const name = key.slice(2);
+      if (BOOLEAN_FLAGS.has(name)) {
+        args[name] = true;
+      } else {
+        args[name] = argv[i + 1];
+        i += 1;
+      }
     }
   }
   return args;
@@ -120,6 +127,43 @@ function assertValidSecuritySchemes(doc) {
   }
 }
 
+function validateOpenApiDocs(doc, { strictDocs = false } = {}) {
+  const declaredTags = new Set(
+    (doc.tags ?? []).map((t) => (typeof t?.name === "string" ? t.name : "")).filter(Boolean)
+  );
+  const issues = [];
+  for (const [pathKey, item] of Object.entries(doc.paths ?? {})) {
+    for (const method of HTTP_METHODS) {
+      const op = item?.[method];
+      if (!op || typeof op !== "object") continue;
+      const opLabel = `${method.toUpperCase()} ${pathKey} (${op.operationId ?? "no-op-id"})`;
+      if (typeof op.summary !== "string" || op.summary.trim().length === 0) {
+        issues.push(`${opLabel}: missing non-empty summary`);
+      }
+      if (typeof op.description !== "string" || op.description.trim().length === 0) {
+        issues.push(`${opLabel}: missing non-empty description`);
+      }
+      const tags = Array.isArray(op.tags) ? op.tags : [];
+      if (tags.length === 0) {
+        issues.push(`${opLabel}: missing tags`);
+      } else {
+        for (const tag of tags) {
+          if (!declaredTags.has(tag)) {
+            issues.push(`${opLabel}: undeclared root tag '${tag}'`);
+          }
+        }
+      }
+    }
+  }
+  if (issues.length > 0) {
+    const msg = `OpenAPI documentation completeness check found ${issues.length} issue(s):\n  ${issues.join("\n  ")}`;
+    if (strictDocs) {
+      throw new Error(msg);
+    }
+    console.warn(`WARNING: ${msg}`);
+  }
+}
+
 function pruneInternalAuthRoutes(pathsObj) {
   const pruned = {};
   let removedOps = 0;
@@ -147,7 +191,8 @@ const args = parseArgs(process.argv);
 const mcpSpecPath = args.mcp;
 const shillbotSpecPath = args.shillbot;
 const gameSpecPath = args.game;
-const sanitizeExisting = process.argv.includes("--sanitize-existing");
+const sanitizeExisting = Boolean(args["sanitize-existing"]);
+const strictDocs = Boolean(args["strict-docs"]);
 const mcpOutPath = resolve(swarmTipsRoot, "services/mcp-server/openapi.merged.json");
 const sdkPkgPath = resolve(swarmTipsRoot, "sdk/client/package.json");
 const sdkVersion = JSON.parse(readFileSync(sdkPkgPath, "utf8")).version;
@@ -176,11 +221,12 @@ if (sanitizeExisting && !shillbotSpecPath && !gameSpecPath) {
     paths: sortedPaths,
   };
   assertValidSecuritySchemes(mergedDoc);
+  validateOpenApiDocs(mergedDoc, { strictDocs });
 } else {
   if (!mcpSpecPath || !shillbotSpecPath || !gameSpecPath) {
     console.error(
-      "Usage: node scripts/merge-openapi.mjs --mcp <mcp.json> --shillbot <shillbot.json> --game <game.json> [--coord-root <dir>]\n" +
-      "   or: node scripts/merge-openapi.mjs --sanitize-existing [--coord-root <dir>]"
+      "Usage: node scripts/merge-openapi.mjs --mcp <mcp.json> --shillbot <shillbot.json> --game <game.json> [--coord-root <dir>] [--strict-docs]\n" +
+      "   or: node scripts/merge-openapi.mjs --sanitize-existing [--coord-root <dir>] [--strict-docs]"
     );
     process.exit(1);
   }
@@ -386,6 +432,7 @@ if (sanitizeExisting && !shillbotSpecPath && !gameSpecPath) {
   };
 
   assertValidSecuritySchemes(mergedDoc);
+  validateOpenApiDocs(mergedDoc, { strictDocs });
 }
 
 const formatted = `${JSON.stringify(mergedDoc, null, 2)}\n`;

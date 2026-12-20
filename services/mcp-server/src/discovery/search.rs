@@ -83,6 +83,7 @@ pub struct RankingSignals {
     pub npm_weekly_downloads: Option<u64>,
     pub upstream_quality_score: Option<f32>,
     pub llm_confidence: Option<f32>,
+    pub has_live_endpoint: bool,
     pub quality_prior: f64,
     pub final_score: f64,
 }
@@ -94,6 +95,8 @@ pub struct SearchFilters<'a> {
     pub currency: Option<&'a str>,
     /// "first-party" | "external" (anything else returns zero hits).
     pub provenance: Option<&'a str>,
+    /// When true, restrict hits to servers advertising a live `https://` endpoint.
+    pub live_only: bool,
 }
 
 impl SearchIndex {
@@ -195,6 +198,25 @@ fn index_text(s: &EnrichedServer) -> String {
     parts.join("\n")
 }
 
+/// True when `s.endpoint` is a valid `https://` URL with a non-empty host.
+pub(crate) fn has_live_https_endpoint(s: &EnrichedServer) -> bool {
+    s.endpoint.as_deref().is_some_and(|raw| {
+        url::Url::parse(raw.trim()).is_ok_and(|u| {
+            u.scheme() == "https"
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+    })
+}
+
+fn is_streamable_http_transport(s: &EnrichedServer) -> bool {
+    s.transport
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("streamable-http"))
+}
+
 /// Quality prior from automated signals only. Neutral = 1.0, boosts to
 /// 2.0 max so relevance stays dominant (engine-panel F1: relevance gates,
 /// quality reorders — never overwhelms). Degenerate repetitive text
@@ -217,6 +239,13 @@ fn quality_prior(s: &EnrichedServer) -> f64 {
     }
     if let Some(l2) = &s.layer2_classification {
         q += 0.1 * f64::from(l2.confidence.clamp(0.0, 1.0));
+    }
+    // Machine-verifiable live remote endpoint & Streamable HTTP transport boost.
+    if has_live_https_endpoint(s) {
+        q += 0.18;
+    }
+    if is_streamable_http_transport(s) {
+        q += 0.25;
     }
     q *= diversity_factor(s);
     let q = q.clamp(0.1, 2.0);
@@ -363,6 +392,9 @@ fn effective_currencies(s: &EnrichedServer) -> Vec<String> {
 }
 
 fn matches_filters(s: &EnrichedServer, filters: &SearchFilters) -> bool {
+    if filters.live_only && !has_live_https_endpoint(s) {
+        return false;
+    }
     if let Some(cat) = filters.category {
         let cat = cat.to_lowercase();
         match effective_category(s) {
@@ -413,6 +445,7 @@ fn to_hit(s: &EnrichedServer, bm25_score: f64, prior: f64, final_score: f64) -> 
                 .and_then(|l| l.npm_weekly_downloads),
             upstream_quality_score: s.upstream_quality_score,
             llm_confidence: s.layer2_classification.as_ref().map(|c| c.confidence),
+            has_live_endpoint: has_live_https_endpoint(s),
             quality_prior: prior,
             final_score,
         },
@@ -706,5 +739,59 @@ mod tests {
             !is_first_party(&spoofed_combo),
             "third-party endpoint must disqualify first-party provenance"
         );
+    }
+
+    #[test]
+    fn live_https_and_streamable_http_boost_ranking_and_live_only_filters_non_live() {
+        let mut stdio_only = make_server("acme/stdio-only", "crypto wallet tool");
+        stdio_only.transport = Some("stdio".into());
+
+        let mut https_sse = make_server("acme/https-sse", "crypto wallet tool");
+        https_sse.endpoint = Some("https://sse.acme.example/mcp".into());
+        https_sse.transport = Some("sse".into());
+
+        let mut https_streamable = make_server("acme/https-streamable", "crypto wallet tool");
+        https_streamable.endpoint = Some("https://stream.acme.example/mcp".into());
+        https_streamable.transport = Some("streamable-http".into());
+
+        let mut http_only = make_server("acme/http-plain", "crypto wallet tool");
+        http_only.endpoint = Some("http://plain.acme.example/mcp".into());
+
+        let idx = SearchIndex::build(
+            vec![
+                stdio_only.clone(),
+                https_sse.clone(),
+                https_streamable.clone(),
+                http_only.clone(),
+            ],
+            chrono::Utc::now(),
+        );
+
+        // Streamable-HTTP + HTTPS outranks SSE + HTTPS which outranks stdio-only.
+        let all_res = idx.search("crypto wallet", &SearchFilters::default(), 10);
+        let names: Vec<&str> = all_res.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names[0], "acme/https-streamable");
+        assert_eq!(names[1], "acme/https-sse");
+        assert!(all_res[0].ranking_signals.has_live_endpoint);
+        assert!(all_res[1].ranking_signals.has_live_endpoint);
+        assert!(
+            all_res[0].ranking_signals.quality_prior > all_res[1].ranking_signals.quality_prior
+        );
+        assert!(
+            all_res[1].ranking_signals.quality_prior > all_res[2].ranking_signals.quality_prior
+        );
+
+        // live_only filters out stdio-only and non-HTTPS endpoints.
+        let live_res = idx.search(
+            "crypto wallet",
+            &SearchFilters {
+                live_only: true,
+                ..Default::default()
+            },
+            10,
+        );
+        let live_names: Vec<&str> = live_res.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(live_names, vec!["acme/https-streamable", "acme/https-sse"]);
+        assert!(live_res.iter().all(|r| r.ranking_signals.has_live_endpoint));
     }
 }

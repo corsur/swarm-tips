@@ -506,12 +506,18 @@ describe("CLI swarm code subcommands", () => {
     );
     expect(searchExit).toBe(0);
     const searchJson = JSON.parse(searchIo.stdout) as {
+      source: string;
       surface: string;
-      results: Array<{ name: string; readOnly: boolean }>;
+      count: number;
+      total_available: number;
+      matches: Array<{ name: string; read_only: boolean; ts_signature: string }>;
     };
+    expect(searchJson.source).toBe("local");
     expect(searchJson.surface).toBe("swarm");
-    expect(searchJson.results.some((r) => r.name === "agent_trust_score")).toBe(true);
-    expect(searchJson.results.every((r) => r.readOnly)).toBe(true);
+    expect(searchJson.count).toBe(searchJson.matches.length);
+    expect(searchJson.total_available).toBeGreaterThan(0);
+    expect(searchJson.matches.some((r) => r.name === "agent_trust_score")).toBe(true);
+    expect(searchJson.matches.every((r) => r.read_only)).toBe(true);
 
     const dtsIo = makeMemoryIo(failFetch);
     const dtsExit = await runSwarmCli(["code", "dts", "--surface", "shillbot", "--json"], dtsIo.io);
@@ -1038,24 +1044,32 @@ describe("CLI swarm code subcommands", () => {
       return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
     }) as unknown as typeof fetch;
 
-    // 1. Space-separated `--allow-external-egress false` leaves `"false"` as an unexpected positional -> exit 2 without hitting network.
+    // 1. Space-separated `--allow-external-egress false` leaves `"false"` as an unexpected positional -> exit 2 + JSON envelope.
     const footgunIo = makeMemoryIo(mockFetch);
     const footgunExit = await runSwarmCli(
       ["code", "exec", "--script", "return 1;", "--allow-external-egress", "false", "--json"],
       footgunIo.io,
     );
     expect(footgunExit).toBe(2);
-    expect(footgunIo.stderr).toMatch(/Unexpected positional/i);
+    expect(JSON.parse(footgunIo.stdout)).toMatchObject({
+      ok: false,
+      code: "USAGE_ERROR",
+    });
+    expect(JSON.parse(footgunIo.stdout).error).toMatch(/Unexpected positional/i);
     expect(bodies).toHaveLength(0);
 
-    // 2. Extra positional after stdin `-` also exits 2 without hitting network.
+    // 2. Extra positional after stdin `-` also exits 2 + JSON envelope without hitting network.
     const stdinFootgunIo = makeMemoryIo(mockFetch);
     const stdinFootgunExit = await runSwarmCli(
       ["code", "exec", "-", "--allow-external-egress", "false", "--json"],
       stdinFootgunIo.io,
     );
     expect(stdinFootgunExit).toBe(2);
-    expect(stdinFootgunIo.stderr).toMatch(/Unexpected positional/i);
+    expect(JSON.parse(stdinFootgunIo.stdout)).toMatchObject({
+      ok: false,
+      code: "USAGE_ERROR",
+    });
+    expect(JSON.parse(stdinFootgunIo.stdout).error).toMatch(/Unexpected positional/i);
     expect(bodies).toHaveLength(0);
 
     // 3. Explicit `--allow-external-egress=false` works and sends `allow_external_egress: false`.
@@ -1068,7 +1082,7 @@ describe("CLI swarm code subcommands", () => {
     expect(bodies).toHaveLength(1);
     expect(bodies[0]?.allow_external_egress).toBe(false);
 
-    // 4. Unsafe integer (`> Number.MAX_SAFE_INTEGER`) is rejected by `getIntFlag` with exit 2.
+    // 4. Unsafe integer (`> Number.MAX_SAFE_INTEGER`) is rejected by `getIntFlag` with exit 2 + JSON envelope.
     const unsafeIntIo = makeMemoryIo(mockFetch);
     const unsafeIntExit = await runSwarmCli(
       [
@@ -1083,7 +1097,11 @@ describe("CLI swarm code subcommands", () => {
       unsafeIntIo.io,
     );
     expect(unsafeIntExit).toBe(2);
-    expect(unsafeIntIo.stderr).toMatch(/integer/i);
+    expect(JSON.parse(unsafeIntIo.stdout)).toMatchObject({
+      ok: false,
+      code: "USAGE_ERROR",
+    });
+    expect(JSON.parse(unsafeIntIo.stdout).error).toMatch(/integer/i);
     expect(bodies).toHaveLength(1);
 
     // 5. ShillbotApiClient.prepaidDeposit preserves HTTP 402 PAYMENT-REQUIRED header on SwarmClientError.
@@ -1117,5 +1135,129 @@ describe("CLI swarm code subcommands", () => {
     expect(parsed402.ok).toBe(false);
     expect(parsed402.status).toBe(402);
     expect(parsed402.paymentRequired).toBe(challengeHeader);
+  });
+
+  it("supports readOnly alias, optional method defaulting to GET, normalized triageByTrust rewards, and remote human formatting", async () => {
+    // 1. `readOnly: true` alias equals `readOnlyOnly: true`
+    const viaAlias = searchSwarmTools("lean proof bounty", { readOnly: true });
+    const viaLegacy = searchSwarmTools("lean proof bounty", { readOnlyOnly: true });
+    expect(viaAlias.length).toBeGreaterThan(0);
+    expect(viaAlias.every((m) => m.readOnly)).toBe(true);
+    expect(viaAlias.map((m) => m.name)).toEqual(viaLegacy.map((m) => m.name));
+
+    // 2. `externalFetch` defaults optional `method` to `"GET"`
+    const extBodies: Array<Record<string, unknown>> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/code/external-fetch")) {
+        extBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            provider_id: "arxiv_api",
+            status: 200,
+            cost_micro_usdc: 500,
+            bucket: "prepaid_x402_usdc",
+            body: "<feed/>",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/code/search")) {
+        return new Response(
+          JSON.stringify({
+            surface: "swarm",
+            query: "trust",
+            total_available: 40,
+            caller_tier: "session_verified",
+            matches: [
+              {
+                name: "agent_trust_score",
+                description: "[READ] Trust score",
+                ts_signature: "agent_trust_score(args): Promise<unknown>",
+                category: "discovery",
+                economics: "read",
+                read_only: true,
+                destructive: false,
+                score: 4.5,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: mockFetch,
+      getToken: () => "jwt-ergonomics",
+    });
+    const ext = await client.externalFetch({
+      provider_id: "arxiv_api",
+      path: "/api/query",
+      query: { search_query: "cat:cs.LO" },
+    });
+    expect(ext.ok).toBe(true);
+    expect(extBodies[0]?.method).toBe("GET");
+
+    // 3. `triageByTrust` normalizes lamports and wei into decimal reward_amount + reward_token
+    const triaged = await triageByTrust({
+      shillbot: {
+        listTasks: async () => ({
+          tasks: [
+            {
+              id: "camp:sol-1",
+              title: "Solana Lean task",
+              client_wallet: "posterSol",
+              reward_lamports: 250_000_000,
+              platform: 10,
+              lean_policy: 5,
+            },
+            {
+              id: "camp:evm-1",
+              title: "Base EVM task",
+              client_wallet: "posterEvm",
+              reward_wei: "50000000000000000",
+              chain: "eip155:8453",
+              platform: 10,
+              lean_policy: 8,
+            },
+          ],
+        }),
+      } as unknown as Parameters<typeof triageByTrust>[0]["shillbot"],
+      swarm: {
+        leaderboard: async () => [
+          { wallet: "posterSol", trust_score: 0.9, tier: "reputable", is_anchor: true },
+          { wallet: "posterEvm", trust_score: 0.8, tier: "trusted", is_anchor: false },
+        ],
+        listings: async () => [],
+      } as unknown as Parameters<typeof triageByTrust>[0]["swarm"],
+    }, { includeShillbotTasks: true });
+    expect(triaged.opportunities).toHaveLength(2);
+    const solOpp = triaged.opportunities.find((o) => o.id === "camp:sol-1")!;
+    expect(solOpp.reward_amount).toBe("0.25");
+    expect(solOpp.reward_token).toBe("SOL");
+    expect(solOpp.reward_unit).toBe("SOL");
+    expect(solOpp.reward_raw_units).toBe("250000000");
+
+    const evmOpp = triaged.opportunities.find((o) => o.id === "camp:evm-1")!;
+    expect(evmOpp.reward_amount).toBe("0.05");
+    expect(evmOpp.reward_token).toBe("ETH");
+    expect(evmOpp.reward_unit).toBe("ETH");
+    expect(evmOpp.reward_raw_units).toBe("50000000000000000");
+
+    // 4. `swarm code search --remote` renders unified JSON and human TTY text
+    let remoteHuman = "";
+    const ttyCode = await runSwarmCli(["code", "search", "trust", "--remote"], {
+      stdout: { write: (s) => ((remoteHuman += s), true), isTTY: true },
+      stderr: { write: () => true },
+      env: { SWARM_AUTH_TOKEN: "jwt-ergonomics" },
+      fetch: mockFetch,
+    });
+    expect(ttyCode).toBe(0);
+    expect(remoteHuman).toContain("agent_trust_score [READ]");
+    expect(remoteHuman).toContain("agent_trust_score(args): Promise<unknown>");
   });
 });

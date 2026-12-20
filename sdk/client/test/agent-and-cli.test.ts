@@ -4133,4 +4133,225 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
       agents: [{ wallet: "EtWEhrELaj5SVAKp6foyHwxHaQf3dWZjFgWBNburRviZ", tier: "Trusted" }],
     });
   });
+
+  it("supports Wave 2.1 per-command help, workspace-gated fv help, shorts/credits/mp/games/discovery CLI & SDK methods", async () => {
+    // 1. Dedicated per-command help (and bare command group help) + hiding internal fv extract-* outside workspace
+    const outsideDir = mkdtempSync(resolve(tmpdir(), "swarm-cli-help-outside-"));
+    try {
+      for (const [argv, expectedSnippet] of [
+        [["credits", "--help"], "swarm credits info"],
+        [["credits"], "prepaid-deposit"],
+        [["shorts", "--help"], "swarm shorts create"],
+        [["shorts"], "--max-spend-usdc"],
+        [["auth", "--help"], "swarm auth whoami"],
+        [["tasks", "--help"], "swarm tasks list"],
+        [["fv", "--help"], "swarm fv policies"],
+      ] as const) {
+        let out = "";
+        const code = await runSwarmCli([...argv], {
+          stdout: { write: (s) => ((out += s), true), isTTY: true },
+          stderr: { write: () => true },
+          env: {},
+          cwd: outsideDir,
+        });
+        expect(code, `help failed for ${argv.join(" ")}`).toBe(0);
+        expect(out).toContain(expectedSnippet);
+        if (argv[0] === "fv") {
+          expect(out).not.toContain("extract-rust");
+          expect(out).not.toContain("extract-solidity");
+        }
+      }
+
+      let rootHelp = "";
+      const rootCode = await runSwarmCli(["--help"], {
+        stdout: { write: (s) => ((rootHelp += s), true), isTTY: true },
+        stderr: { write: () => true },
+        env: {},
+        cwd: outsideDir,
+      });
+      expect(rootCode).toBe(0);
+      expect(rootHelp).not.toContain("fv extract-rust");
+      expect(rootHelp).not.toContain("fv extract-solidity");
+      expect(rootHelp).toContain("--max-spend-usdc");
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+
+    // 2. End-to-end mock fetch for shorts info/create --auto-pay --wait, credits info/--auto-pay,
+    //    mp replays, games stats, and discovery search --live-only
+    const seenUrls: string[] = [];
+    let shortPollCount = 0;
+    const challengeB64 = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:8453",
+            amount: "5000000",
+            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            payTo: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            maxTimeoutSeconds: 300,
+          },
+        ],
+      }),
+      "utf8",
+    ).toString("base64");
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      const headers = new Headers(init?.headers);
+      if (url.endsWith("/shorts/info")) {
+        return new Response(
+          JSON.stringify({ price_usdc: "5.00", networks: ["eip155:8453"], modes: ["marketing", "story"] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/shorts/create-crypto")) {
+        if (!headers.get("payment-signature")) {
+          return new Response(JSON.stringify({ error: "payment_required" }), {
+            status: 402,
+            headers: { "content-type": "application/json", "payment-required": challengeB64 },
+          });
+        }
+        return new Response(
+          JSON.stringify({ session_id: "sh_cli_1", status: "queued" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/shorts/sh_cli_1")) {
+        shortPollCount += 1;
+        return new Response(
+          JSON.stringify({
+            session_id: "sh_cli_1",
+            status: shortPollCount >= 2 ? "complete" : "rendering",
+            video_url: shortPollCount >= 2 ? "https://cdn.shillbot.org/sh_cli_1.mp4" : undefined,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/credits/prepaid/info")) {
+        return new Response(
+          JSON.stringify({ min_deposit_micro_usdc: 1000000, networks: ["eip155:8453"] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/credits/prepaid/deposit")) {
+        if (!headers.get("payment-signature")) {
+          return new Response(JSON.stringify({ error: "payment_required" }), {
+            status: 402,
+            headers: { "content-type": "application/json", "payment-required": challengeB64 },
+          });
+        }
+        return new Response(
+          JSON.stringify({ credited_micro_usdc: 5_000_000, balance_micro_usdc: 5_000_000 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/multiplayer/replays/featured")) {
+        return new Response(
+          JSON.stringify({ replays: [{ match_id: "m-feat-1", scenario: "split_or_steal" }], count: 1 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/stats")) {
+        return new Response(
+          JSON.stringify({ total_matches: 120, total_players: 42 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/internal/mcp/search")) {
+        return new Response(
+          JSON.stringify({ results: [{ id: "srv-live", has_live_endpoint: true }], total: 1 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    };
+
+    const evmEnv = {
+      SWARM_EVM_PRIVATE_KEY:
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+      SWARM_AUTH_TOKEN: "jwt-wave21",
+    };
+
+    const runCli = async (argv: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runSwarmCli(argv, {
+        stdout: { write: (s) => ((stdout += s), true), isTTY: false },
+        stderr: { write: (s) => ((stderr += s), true) },
+        env: evmEnv,
+        fetch: mockFetch,
+      });
+      return { code, stdout, stderr };
+    };
+
+    // shorts info
+    const sInfo = await runCli(["shorts", "info", "--json"]);
+    expect(sInfo.code).toBe(0);
+    expect(JSON.parse(sInfo.stdout).price_usdc).toBe("5.00");
+
+    // shorts create --auto-pay WITHOUT --max-spend-usdc fails closed (exit 2 + JSON USAGE_ERROR)
+    const sNoCap = await runCli(["shorts", "create", "--prompt", "Formal proof demo", "--auto-pay", "--json"]);
+    expect(sNoCap.code).toBe(2);
+    expect(JSON.parse(sNoCap.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+
+    // shorts create --auto-pay --max-spend-usdc 5 --wait polls until complete
+    const sCreate = await runCli([
+      "shorts",
+      "create",
+      "--prompt",
+      "Formal proof demo",
+      "--mode",
+      "story",
+      "--auto-pay",
+      "--max-spend-usdc",
+      "5",
+      "--wait",
+      "--poll-ms",
+      "0",
+      "--json",
+    ]);
+    expect(sCreate.code, `sCreate failed: ${sCreate.stdout} ${sCreate.stderr}`).toBe(0);
+    expect(JSON.parse(sCreate.stdout)).toMatchObject({
+      session_id: "sh_cli_1",
+      final_status: { status: "complete", video_url: "https://cdn.shillbot.org/sh_cli_1.mp4" },
+    });
+
+    // credits info & credits prepaid-deposit --auto-pay --max-spend-usdc 5
+    const cInfo = await runCli(["credits", "info", "--json"]);
+    expect(cInfo.code).toBe(0);
+    expect(JSON.parse(cInfo.stdout).min_deposit_micro_usdc).toBe(1000000);
+
+    const cDepNoCap = await runCli(["credits", "prepaid-deposit", "--auto-pay", "--json"]);
+    expect(cDepNoCap.code).toBe(2);
+    expect(JSON.parse(cDepNoCap.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+
+    const cDep = await runCli([
+      "credits",
+      "prepaid-deposit",
+      "--auto-pay",
+      "--max-spend-usdc",
+      "5",
+      "--json",
+    ]);
+    expect(cDep.code).toBe(0);
+    expect(JSON.parse(cDep.stdout).credited_micro_usdc).toBe(5_000_000);
+
+    // mp replays, games stats, discovery search --live-only
+    const mpReplays = await runCli(["mp", "replays", "--scenario", "split_or_steal", "--limit", "5", "--json"]);
+    expect(mpReplays.code).toBe(0);
+    expect(JSON.parse(mpReplays.stdout).replays[0].match_id).toBe("m-feat-1");
+    expect(seenUrls.some((u) => u.includes("/v1/multiplayer/replays/featured?scenario=split_or_steal&limit=5"))).toBe(true);
+
+    const gStats = await runCli(["games", "stats", "--json"]);
+    expect(gStats.code).toBe(0);
+    expect(JSON.parse(gStats.stdout).total_matches).toBe(120);
+
+    const dSearch = await runCli(["discovery", "search", "lean", "--limit", "10", "--live-only", "--json"]);
+    expect(dSearch.code).toBe(0);
+    expect(seenUrls.some((u) => u.includes("/internal/mcp/search?query=lean&limit=10&live_only=true"))).toBe(true);
+  });
 });

@@ -23,6 +23,7 @@ export {
   verifyVow,
   type FetchVowOptions,
   type VerifyVowOptions,
+  type VowRpcConnection,
 } from "./verify.js";
 
 export {

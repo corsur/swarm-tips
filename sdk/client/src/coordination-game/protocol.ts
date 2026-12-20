@@ -1,6 +1,11 @@
-import { PublicKey } from "@solana/web3.js";
-import { COORDINATION_GAME_PROGRAM_ID } from "../contracts/index.js";
+import type { PublicKey } from "@solana/web3.js";
+import { COORDINATION_GAME_PROGRAM_ID } from "../contracts/coordination-game.js";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
+import {
+  asSolanaPublicKey,
+  findProgramAddressSync,
+  type SolanaPublicKeyInput,
+} from "../solana/primitives.js";
 
 const encoder = new TextEncoder();
 
@@ -30,60 +35,83 @@ export function u64LE(value: bigint): Uint8Array {
   return bytes;
 }
 
-function programId(programId?: PublicKey | string): PublicKey {
-  if (programId instanceof PublicKey) return programId;
-  return programId
-    ? new PublicKey(programId)
-    : COORDINATION_GAME_PROGRAM_ID;
+function programId(id?: PublicKey | SolanaPublicKeyInput | string): SolanaPublicKeyInput {
+  return id ?? COORDINATION_GAME_PROGRAM_ID;
 }
 
-export function globalConfigPda(id?: PublicKey | string): [PublicKey, number] {
-  return PublicKey.findProgramAddressSync([encoder.encode("global_config")], programId(id));
+export function globalConfigPda(
+  id?: PublicKey | SolanaPublicKeyInput | string,
+): [PublicKey, number] {
+  return findProgramAddressSync(
+    [encoder.encode("global_config")],
+    programId(id),
+  ) as unknown as [PublicKey, number];
 }
 
-export function gameCounterPda(id?: PublicKey | string): [PublicKey, number] {
-  return PublicKey.findProgramAddressSync([encoder.encode("game_counter")], programId(id));
+export function gameCounterPda(
+  id?: PublicKey | SolanaPublicKeyInput | string,
+): [PublicKey, number] {
+  return findProgramAddressSync(
+    [encoder.encode("game_counter")],
+    programId(id),
+  ) as unknown as [PublicKey, number];
 }
 
-export function gamePda(gameId: bigint, id?: PublicKey | string): [PublicKey, number] {
-  return PublicKey.findProgramAddressSync([encoder.encode("game"), u64LE(gameId)], programId(id));
+export function gamePda(
+  gameId: bigint,
+  id?: PublicKey | SolanaPublicKeyInput | string,
+): [PublicKey, number] {
+  return findProgramAddressSync(
+    [encoder.encode("game"), u64LE(gameId)],
+    programId(id),
+  ) as unknown as [PublicKey, number];
 }
 
-export function tournamentPda(tournamentId: bigint, id?: PublicKey | string): [PublicKey, number] {
-  return PublicKey.findProgramAddressSync([encoder.encode("tournament"), u64LE(tournamentId)], programId(id));
+export function tournamentPda(
+  tournamentId: bigint,
+  id?: PublicKey | SolanaPublicKeyInput | string,
+): [PublicKey, number] {
+  return findProgramAddressSync(
+    [encoder.encode("tournament"), u64LE(tournamentId)],
+    programId(id),
+  ) as unknown as [PublicKey, number];
 }
 
 export function playerProfilePda(
   tournamentId: bigint,
-  wallet: PublicKey,
-  id?: PublicKey | string,
+  wallet: PublicKey | SolanaPublicKeyInput | string,
+  id?: PublicKey | SolanaPublicKeyInput | string,
 ): [PublicKey, number] {
-  return PublicKey.findProgramAddressSync(
-    [encoder.encode("player"), u64LE(tournamentId), wallet.toBytes()],
+  return findProgramAddressSync(
+    [encoder.encode("player"), u64LE(tournamentId), asSolanaPublicKey(wallet).toBytes()],
     programId(id),
-  );
+  ) as unknown as [PublicKey, number];
 }
 
 export function escrowPda(
   tournamentId: bigint,
-  wallet: PublicKey,
-  id?: PublicKey | string,
+  wallet: PublicKey | SolanaPublicKeyInput | string,
+  id?: PublicKey | SolanaPublicKeyInput | string,
 ): [PublicKey, number] {
-  return PublicKey.findProgramAddressSync(
-    [encoder.encode("escrow"), u64LE(tournamentId), wallet.toBytes()],
+  return findProgramAddressSync(
+    [encoder.encode("escrow"), u64LE(tournamentId), asSolanaPublicKey(wallet).toBytes()],
     programId(id),
-  );
+  ) as unknown as [PublicKey, number];
 }
 
 export function playerSessionPda(
-  wallet: PublicKey,
-  session: PublicKey,
-  id?: PublicKey | string,
+  wallet: PublicKey | SolanaPublicKeyInput | string,
+  session: PublicKey | SolanaPublicKeyInput | string,
+  id?: PublicKey | SolanaPublicKeyInput | string,
 ): [PublicKey, number] {
-  return PublicKey.findProgramAddressSync(
-    [encoder.encode("game_session"), wallet.toBytes(), session.toBytes()],
+  return findProgramAddressSync(
+    [
+      encoder.encode("game_session"),
+      asSolanaPublicKey(wallet).toBytes(),
+      asSolanaPublicKey(session).toBytes(),
+    ],
     programId(id),
-  );
+  ) as unknown as [PublicKey, number];
 }
 
 export interface GlobalConfigData {
@@ -115,9 +143,9 @@ export function decodeGlobalConfig(data: Uint8Array): GlobalConfigData {
     );
   }
   return {
-    authority: new PublicKey(data.subarray(8, 40)),
-    matchmaker: new PublicKey(data.subarray(40, 72)),
-    treasury: new PublicKey(data.subarray(72, 104)),
+    authority: asSolanaPublicKey(data.subarray(8, 40)) as unknown as PublicKey,
+    matchmaker: asSolanaPublicKey(data.subarray(40, 72)) as unknown as PublicKey,
+    treasury: asSolanaPublicKey(data.subarray(72, 104)) as unknown as PublicKey,
     treasurySplitBps: data[104] | (data[105] << 8),
     stakeLamports: new DataView(data.buffer, data.byteOffset + stakeOffset, 8).getBigUint64(0, true),
   };

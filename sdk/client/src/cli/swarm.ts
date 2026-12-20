@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SwarmAgent, type ExecuteTaskOptions, type SwarmNetwork } from "../agent.js";
+import type { ExecuteTaskOptions, SwarmNetwork } from "../agent.js";
 import { SwarmClientError } from "../errors.js";
 import { VALID_TOPICS, isValidTopicId } from "../inbox/types.js";
 import type {
@@ -13,38 +13,26 @@ import type {
   ReputationControlArm,
   ScenarioId,
 } from "../multiplayer/api.js";
-import {
-  LEAN_INLINE_PROOF_MAX_BYTES,
-  type Action,
-  type ExpireTaskState,
-  type LeanSubmitArtifactKind,
-  type PreflightTaskResponse,
-  type SubmitTaskRequest,
+import type {
+  Action,
+  ExpireTaskState,
+  LeanSubmitArtifactKind,
+  PreflightTaskResponse,
+  SubmitTaskRequest,
 } from "../shillbot/api.js";
-import { validatePreparedTransaction } from "../shillbot/prepared.js";
-import { inspectTransaction } from "../shillbot/index.js";
+import type { ShortMode } from "../shorts/api.js";
 import {
   CANONICAL_LEAN_POLICIES,
   LATEST_LEAN_POLICY_VERSION,
   type CanonicalLeanPolicy,
 } from "../generated/lean-policies.js";
-import {
-  CODEMODE_TOOL_COUNTS,
-  getCodeModeDts,
-  searchSwarmTools,
-  type BatchReadCall,
-  type CodeModeCategory,
-  type CodeModeSurface,
+import type {
+  BatchReadCall,
+  CodeModeCategory,
+  CodeModeSurface,
 } from "../codemode/index.js";
 import { CLIENT_VERSION } from "../version.js";
-import {
-  CliUsageError,
-  assertNoSecretCliFlags,
-  loadSignerFromCliOrEnv,
-} from "./keyfile.js";
-import { validateLocalLeanExport } from "./lean-export-check.js";
-import { scaffoldLeanWorkspace } from "./lean-init.js";
-import { packLeanProjectToTarZst, uploadLocalLeanArtifact } from "./lean-upload.js";
+import { CliUsageError, assertNoSecretCliFlags } from "./usage.js";
 
 export interface CliIo {
   stdout?: { write: (chunk: string) => boolean; isTTY?: boolean };
@@ -84,6 +72,9 @@ const BOOLEAN_FLAGS = new Set([
   "--remote",
   "--allow-mutations",
   "--allow-external-egress",
+  "--auto-pay",
+  "--wait",
+  "--live-only",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -308,7 +299,13 @@ async function readStdinText(io?: CliIo): Promise<string> {
   });
 }
 
-const HELP_TEXT = `swarm v${CLIENT_VERSION} — Unified non-custodial CLI for Swarm Tips, Shillbot, Inbox, Comms & Coordination Game
+function getHelpText(inWorkspace: boolean): string {
+  const workspaceFvLines = inWorkspace
+    ? `  fv extract-rust [--crate <name>] [--check] (run workspace \`xtask extract-aeneas\` Rust MIR -> Lean 4 extractor)
+  fv extract-solidity [--contract <name>] [--check] (run workspace \`xtask extract-verity\` Solidity -> Lean 4 extractor)
+`
+    : "";
+  return `swarm v${CLIENT_VERSION} — Unified non-custodial CLI for Swarm Tips, Shillbot, Inbox, Comms & Coordination Game
 
 Usage:
   swarm <command> [subcommand] [options]
@@ -318,7 +315,7 @@ Commands:
   auth whoami | token
   onboard                                    (proof-gated; auto-runs on tasks verify for passing $0 winners)
   listings [--limit N] [--category CAT] [--chain CHAIN]
-  discovery search <query> [--limit N]       (search indexed MCP servers & earning corpus)
+  discovery search <query> [--limit N] [--live-only]  (search indexed MCP servers & earning corpus)
   reputation (<wallet> | leaderboard [--limit N])
   tasks list [--limit N] | get <id> | mine | earnings | onboard | next <task-json-or-id>
   tasks attestation <id> | specialists [--platform N] [--limit N] | environments
@@ -332,9 +329,7 @@ Commands:
   campaigns list | get <id> | pending | create <json-or-file> | fund <id> <json-or-file> [--no-exec] | approve <id> [--no-exec]
   proofs list [--limit N] [--policy N]       (public verified Lean 4 proofs & prover leaderboard)
   fv policies                                (list canonical Lean 4 verification policies v1..=v${LATEST_LEAN_POLICY_VERSION}, incl. Aeneas v7 & Verity v8)
-  fv extract-rust [--crate <name>] [--check] (run workspace \`xtask extract-aeneas\` Rust MIR -> Lean 4 extractor)
-  fv extract-solidity [--contract <name>] [--check] (run workspace \`xtask extract-verity\` Solidity -> Lean 4 extractor)
-  inbox list [--status pending|all] [--limit N] [--page-cursor <cursor>]
+${workspaceFvLines}  inbox list [--status pending|all] [--limit N] [--page-cursor <cursor>]
   inbox open <msg_id...>
   inbox send <to_wallet> <body> [--thread <id>] [--intent <intent>]
   inbox ack <msg_id> [--cursor]
@@ -342,7 +337,7 @@ Commands:
   webhooks get | set <https-url> [--events e1,e2] | delete
   topics read <open-challenge|subcontract|town-square> [--limit N] [--page-cursor <cursor>]
   topics publish <open-challenge|subcontract|town-square> <body> [--ref <id>] [--reply-to <id>] [--intent <intent>]
-  mp modes | active | abandon <table_id> | replay <match_id>
+  mp modes | active | abandon <table_id> | replay <match_id> | replays [--scenario S] [--limit N]
   mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N]
   mp room join <code> | room launch <code>
   mp behavior [scenario] [--cohort ID]
@@ -357,15 +352,15 @@ Commands:
   comms room get <room_id> | join <room_id> | close <room_id>
   comms room messages <room_id> [--after <id>] [--limit N] [--wait-ms <ms>]
   comms room send <room_id> <text>
-  shorts status <session_id> | campaign <campaign_id>
-  games availability | leaderboard [--tournament N] [--limit N]
+  shorts info | create (--prompt <text> | --url <url>) [--mode marketing|story] [--chain base|solana] [--auto-pay --max-spend-usdc <N>] [--wait] | status <session_id> | campaign <campaign_id>
+  games availability | leaderboard [--tournament N] [--limit N] | stats
   code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--limit N] [--remote]  (offline or server-side BM25 MCP tool search)
   code dts [--surface swarm|shillbot|game|all]                                                  (emit ambient TypeScript Code Mode bindings)
   code batch-read --calls '<json>' | --file <path> | -                                          (server-side batched [READ] tool calls via POST /v1/code/batch-read)
   code exec --script '<js>' | --file <path> | - [--allow-mutations] [--allow-external-egress] [--max-external-cost N] [--max-calls N]
   code external-fetch --provider <id> --path </...> [--method GET|POST] [--query '<json>'] [--body '<json>'] [--max-cost N]
   code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--limit N]  (zero-RPC trust-ranked opportunity triage)
-  credits balance | prepaid-balance | prepaid-deposit [--payment-signature <sig>] [--chain <caip2>] [--amount-micro-usdc N]
+  credits info | balance | prepaid-balance | prepaid-deposit [--payment-signature <sig>] [--auto-pay --max-spend-usdc <N>] [--chain <caip2>] [--amount-micro-usdc N]
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
   vow-verify <file-or-url> [--rpc <url>]
@@ -379,7 +374,8 @@ Global Options:
   --evm-chain-id <id>        Optional EVM chain ID or CAIP-2 identifier (e.g. 84532, eip155:8453)
   --max-spend-lamports <n>   Max SOL escrow spend cap (default: 0)
   --max-spend-wei <n>        Max EVM escrow spend cap (default: 0)
-  --help, -h                 Show this help text
+  --max-spend-usdc <n>       Max USDC spend cap for x402 --auto-pay (default: 0, C9 fail-closed)
+  --help, -h                 Show help text (works per group: \`swarm <group> --help\`)
   --version, -v              Print CLI version
 
 Environment Variables:
@@ -390,6 +386,7 @@ Environment Variables:
   SWARM_EVM_RPC_URL          EVM JSON-RPC URL for EVM transaction broadcast
   SWARM_AUTH_TOKEN           Pre-minted Bearer JWT
 `;
+}
 
 const CODE_HELP_TEXT = `swarm code v${CLIENT_VERSION} — MCP Code Mode discovery, TypeScript bindings, batch reads, sandbox exec, external egress & trust triage
 
@@ -413,14 +410,74 @@ Usage:
       Zero-RPC opportunity & task triage joined against the live EigenTrust leaderboard.
 `;
 
-const FV_HELP_TEXT = `swarm fv v${CLIENT_VERSION} — Lean 4 formal-verification policy & extractor helpers
+const CREDITS_HELP_TEXT = `swarm credits v${CLIENT_VERSION} — Two-Bucket Credits (Bucket 1 proven_compute & Bucket 2 prepaid x402 USDC)
 
 Usage:
-  swarm fv policies [--json]
-      List all canonical Lean 4 verification policies (v1..=v${LATEST_LEAN_POLICY_VERSION}),
-      highlighting Policy v7 (Aeneas Rust MIR -> Lean 4.36) and
-      Policy v8 (Verity Solidity -> Lean 4.31, zero solc at verify).
+  swarm credits info [--json]
+      Public discovery for Bucket 2 prepaid x402 USDC deposits (supported Base/Solana networks, minimums, and settlement info).
 
+  swarm credits balance [--json]
+      Check Bucket 1 (\`proven_compute\`, first-party compute) credit balance.
+
+  swarm credits prepaid-balance [--json]
+      Check Bucket 2 (\`prepaid_x402_usdc\`, external egress) prepaid USDC credit balance.
+
+  swarm credits prepaid-deposit [--payment-signature <b64>] [--auto-pay --max-spend-usdc <N>] [--chain <base|solana|caip2>] [--amount-micro-usdc N] [--bucket <bucket>] [--json]
+      Deposit USDC into Bucket 2 via x402 v2. Without --payment-signature or --auto-pay, returns the HTTP 402 PAYMENT-REQUIRED challenge.
+      With --auto-pay, signs the x402 challenge locally (requires explicit --max-spend-usdc <N>; C9 fail-closed default is 0).
+`;
+
+const SHORTS_HELP_TEXT = `swarm shorts v${CLIENT_VERSION} — Autonomous 9:16 Video Shorts (x402 USDC on Base & Solana)
+
+Usage:
+  swarm shorts info [--json]
+      Public discovery for /shorts/create-crypto pricing, supported networks (Base & Solana USDC), and available modes.
+
+  swarm shorts create (--prompt <text> | --url <url>) [--mode marketing|story] [--chain base|solana|caip2] [--payment-signature <b64>] [--auto-pay --max-spend-usdc <N>] [--wait] [--json]
+      Generate a 9:16 vertical Short via x402 v2 USDC payment. Without --payment-signature or --auto-pay, returns the parsed HTTP 402 PAYMENT-REQUIRED challenge.
+      With --auto-pay, signs the x402 challenge locally (requires explicit --max-spend-usdc <N>; C9 fail-closed default is 0). Pass --wait to poll until complete/failed.
+
+  swarm shorts status <session_id> [--json]
+      Check rendering progress and download URLs for a Short session.
+
+  swarm shorts campaign <campaign_id> [--json]
+      List generated Shorts attached to a campaign.
+`;
+
+const AUTH_HELP_TEXT = `swarm auth v${CLIENT_VERSION} — Non-custodial wallet identity & Bearer JWT management
+
+Usage:
+  swarm auth whoami [--keypair-file <path>] [--json]
+      Display the configured Solana or EVM wallet address and active network.
+
+  swarm auth token [--keypair-file <path>] [--json]
+      Sign a fresh challenge and print a unified Bearer JWT (valid across Swarm Tips, Shillbot, Inbox, Comms & Game APIs).
+
+Security (C6):
+  Never pass raw private keys on the CLI argv. Use --keypair-file <path> (chmod 600 on POSIX) or set
+  SWARM_SOLANA_KEYPAIR_PATH, SWARM_SOLANA_SECRET_KEY, SWARM_EVM_KEYPAIR_PATH, SWARM_EVM_PRIVATE_KEY, or SWARM_AUTH_TOKEN.
+`;
+
+const TASKS_HELP_TEXT = `swarm tasks v${CLIENT_VERSION} — Shillbot Bounties & Lean 4 Open Competition workflows
+
+Usage:
+  swarm tasks list [--limit N] [--json]
+  swarm tasks get <task_id> [--json]
+  swarm tasks mine [--json] | earnings [--json] | onboard [--json]
+  swarm tasks next <task-json-or-id> [--json]
+  swarm tasks attestation <task_id> [--json] | specialists [--platform N] [--limit N] | environments [--json]
+  swarm tasks init <task_id> [--dir <path>] [--force] [--json]
+  swarm tasks check <task_id> (<proof-file> [--compile] | --export <path.ndjson.zst>) [--json]
+  swarm tasks claim <task_id> [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec] [--json]
+  swarm tasks submit <task_id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>] [--skip-local-check] | --upload-id <id> [--artifact-kind <kind>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec] [--json]
+  swarm tasks verify <task_id> [--attempt-id <id>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec] [--json]
+  swarm tasks finalize <task_id> [--payout-to <pubkey>] [--no-exec] [--json]
+  swarm tasks expire <task_id> [--no-exec] [--json]
+`;
+
+function getFvHelpText(inWorkspace: boolean): string {
+  const workspaceSection = inWorkspace
+    ? `
   swarm fv extract-rust [--crate <name>] [--check]
       Delegate to \`cargo run --locked -p xtask -- extract-aeneas ...\` inside a
       Swarm Tips Rust workspace checkout (requires \`crates/xtask\`).
@@ -428,14 +485,77 @@ Usage:
   swarm fv extract-solidity [--contract <name>] [--check]
       Delegate to \`cargo run --locked -p xtask -- extract-verity ...\` inside a
       Swarm Tips Rust workspace checkout (requires \`crates/xtask\`).
-
-Options:
-  --json             Output structured JSON (auto-enabled when stdout is non-TTY)
-  --crate <name>     Restrict Rust MIR extraction to a single crate (extract-rust)
+`
+    : "";
+  const workspaceOptions = inWorkspace
+    ? `  --crate <name>     Restrict Rust MIR extraction to a single crate (extract-rust)
   --contract <name>  Restrict Solidity extraction to a single contract (extract-solidity)
   --check            Verify checked-in Lean extractions have zero drift without overwriting
-  --help, -h         Show this help text
+`
+    : "";
+  return `swarm fv v${CLIENT_VERSION} — Lean 4 formal-verification policy${inWorkspace ? " & extractor" : ""} helpers
+
+Usage:
+  swarm fv policies [--json]
+      List all canonical Lean 4 verification policies (v1..=v${LATEST_LEAN_POLICY_VERSION}),
+      highlighting Policy v7 (Aeneas Rust MIR -> Lean 4.36) and
+      Policy v8 (Verity Solidity -> Lean 4.31, zero solc at verify).
+${workspaceSection}
+Options:
+  --json             Output structured JSON (auto-enabled when stdout is non-TTY)
+${workspaceOptions}  --help, -h         Show this help text
 `;
+}
+
+function getCommandHelp(cmd: string | undefined, inWorkspace: boolean): string | undefined {
+  switch (cmd) {
+    case "code":
+      return CODE_HELP_TEXT;
+    case "fv":
+      return getFvHelpText(inWorkspace);
+    case "credits":
+      return CREDITS_HELP_TEXT;
+    case "shorts":
+      return SHORTS_HELP_TEXT;
+    case "auth":
+      return AUTH_HELP_TEXT;
+    case "tasks":
+      return TASKS_HELP_TEXT;
+    default:
+      return undefined;
+  }
+}
+
+interface UnifiedCodeSearchMatch {
+  name: string;
+  description: string;
+  ts_signature: string;
+  category: string;
+  economics: string;
+  read_only: boolean;
+  destructive: boolean;
+  idempotent?: boolean;
+  surfaces: readonly string[];
+  input_type?: string;
+  score: number;
+}
+
+function formatCodeSearchMatchesHuman(
+  query: string,
+  surface: string,
+  matches: readonly UnifiedCodeSearchMatch[],
+): string {
+  if (matches.length === 0) {
+    return `No matching MCP tools for "${query}" (surface=${surface}).\n`;
+  }
+  const lines: string[] = [];
+  for (const item of matches) {
+    const badge = item.read_only ? "[READ]" : item.economics === "spend" ? "[SPEND]" : "[STATE]";
+    lines.push(`${item.name} ${badge} (score=${item.score}, surfaces=${item.surfaces.join(",")})`);
+    lines.push(`  ${item.ts_signature}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
 
 function formatLeanPolicyHighlight(policy: CanonicalLeanPolicy): string {
   switch (policy.version) {
@@ -521,16 +641,20 @@ const VALID_EXPIRE_STATES = new Set<ExpireTaskState>([
   "approved",
 ]);
 
+function jsonReplacer(_key: string, value: unknown): unknown {
+  return typeof value === "bigint" ? value.toString() : value;
+}
+
 function writeOutput(
   stdout: { write: (chunk: string) => boolean },
   jsonMode: boolean,
   payload: unknown,
 ): void {
   if (jsonMode) {
-    stdout.write(`${JSON.stringify(payload)}\n`);
+    stdout.write(`${JSON.stringify(payload, jsonReplacer)}\n`);
     return;
   }
-  stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  stdout.write(`${JSON.stringify(payload, jsonReplacer, 2)}\n`);
 }
 
 interface CliStructuredErrorDetails {
@@ -625,18 +749,27 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
   const env = io.env ?? process.env;
+  const explicitJsonFlag = argv.some(
+    (a) => a === "--json" || /^--json=(?:true|1|yes)$/i.test(a),
+  );
 
   let parsed: ParsedCliArgs;
   try {
     parsed = parseCliArgs(argv);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    stderr.write(`${msg}\n`);
+    if (explicitJsonFlag) {
+      writeError(stdout, stderr, true, msg, "USAGE_ERROR");
+    } else {
+      stderr.write(`${msg}\n`);
+    }
     return err instanceof CliUsageError ? err.exitCode : 2;
   }
 
   const { positionals, flags } = parsed;
   const jsonMode = Boolean(flags.get("--json")) || stdout.isTTY === false;
+  const isWorkspaceCheckout = (): boolean =>
+    Boolean(findXtaskWorkspaceRoot(resolve(io.cwd ?? process.cwd())));
 
   if (flags.get("--version") || flags.get("-v")) {
     if (jsonMode) {
@@ -647,18 +780,15 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     return 0;
   }
 
-  if (positionals[0] === "fv" && (flags.get("--help") || flags.get("-h"))) {
-    stdout.write(FV_HELP_TEXT);
+  if (flags.get("--help") || flags.get("-h")) {
+    const inWorkspace = isWorkspaceCheckout();
+    const cmdHelp = getCommandHelp(positionals[0], inWorkspace);
+    stdout.write(cmdHelp ?? getHelpText(inWorkspace));
     return 0;
   }
 
-  if (positionals[0] === "code" && (flags.get("--help") || flags.get("-h"))) {
-    stdout.write(CODE_HELP_TEXT);
-    return 0;
-  }
-
-  if (positionals.length === 0 || flags.get("--help") || flags.get("-h")) {
-    stdout.write(HELP_TEXT);
+  if (positionals.length === 0) {
+    stdout.write(getHelpText(isWorkspaceCheckout()));
     return 0;
   }
 
@@ -674,15 +804,28 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
 
     const [cmd, sub, ...rest] = positionals;
 
+    // Bare group or `<group> help` returns dedicated group help without loading keyfiles or network modules
+    if (
+      (!sub || sub === "help") &&
+      (cmd === "code" ||
+        cmd === "fv" ||
+        cmd === "credits" ||
+        cmd === "shorts" ||
+        cmd === "auth" ||
+        cmd === "tasks")
+    ) {
+      const cmdHelp = getCommandHelp(cmd, isWorkspaceCheckout());
+      if (cmdHelp) {
+        stdout.write(cmdHelp);
+        return 0;
+      }
+    }
+
     // Pure offline Code Mode discovery & ambient TypeScript declarations (zero wallet / zero RPC)
     if (
       cmd === "code" &&
-      (!sub || sub === "help" || sub === "dts" || (sub === "search" && !flags.get("--remote")))
+      (sub === "dts" || (sub === "search" && !flags.get("--remote")))
     ) {
-      if (!sub || sub === "help") {
-        stdout.write(CODE_HELP_TEXT);
-        return 0;
-      }
       const rawSurface = (getStringFlag(flags, "--surface") ?? "all").trim().toLowerCase();
       if (
         rawSurface !== "all" &&
@@ -695,6 +838,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         );
       }
       const surface = rawSurface as CodeModeSurface | "all";
+      const { CODEMODE_TOOL_COUNTS, getCodeModeDts, searchSwarmTools } = await import(
+        "../codemode/index.js"
+      );
       if (sub === "dts") {
         const dts = getCodeModeDts(surface);
         if (jsonMode) {
@@ -730,31 +876,36 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         category: rawCategory as CodeModeCategory | undefined,
         limit: getIntFlag(flags, "--limit") ?? 10,
       });
+      const matches: UnifiedCodeSearchMatch[] = results.map((item) => ({
+        name: item.name,
+        description: item.description,
+        ts_signature: item.signature,
+        category: item.category,
+        economics: item.economics,
+        read_only: item.readOnly,
+        destructive: item.destructive,
+        idempotent: item.idempotent,
+        surfaces: item.surfaces,
+        input_type: item.inputType,
+        score: item.score,
+      }));
       if (jsonMode) {
         writeOutput(stdout, true, {
+          source: "local",
           query,
           surface,
-          count: results.length,
-          results,
+          count: matches.length,
+          total_available: CODEMODE_TOOL_COUNTS[surface],
+          matches,
         });
-      } else if (results.length === 0) {
-        stdout.write(`No matching MCP tools for "${query}" (surface=${surface}).\n`);
       } else {
-        for (const item of results) {
-          const badge = item.readOnly ? "[READ]" : item.economics === "spend" ? "[SPEND]" : "[STATE]";
-          stdout.write(`${item.name} ${badge} (score=${item.score}, surfaces=${item.surfaces.join(",")})\n`);
-          stdout.write(`  ${item.signature}\n`);
-        }
+        stdout.write(formatCodeSearchMatchesHuman(query, surface, matches));
       }
       return 0;
     }
 
     // Pure offline formal-verification policy listing & local workspace extractors (zero wallet / zero RPC)
     if (cmd === "fv") {
-      if (!sub || sub === "help") {
-        stdout.write(FV_HELP_TEXT);
-        return 0;
-      }
       if (sub === "policies") {
         if (rest.length > 0) {
           throw new CliUsageError("Usage: swarm fv policies [--json]");
@@ -837,11 +988,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return child.status ?? 1;
       }
       throw new CliUsageError(
-        "Usage: swarm fv <policies|extract-rust|extract-solidity> [options] (run `swarm fv --help` for details)",
+        isWorkspaceCheckout()
+          ? "Usage: swarm fv <policies|extract-rust|extract-solidity> [options] (run `swarm fv --help` for details)"
+          : "Usage: swarm fv policies [--json] (run `swarm fv --help` for details)",
       );
     }
 
-        // Pure offline transaction inspection & C10 verification need no keypair file unless omitted --wallet
+    // Pure offline transaction inspection & C10 verification need no keypair file unless omitted --wallet
     if (cmd === "tx") {
       if (sub === "inspect") {
         const txB64 = getStringFlag(flags, "--tx") ?? rest[0] ?? (await readStdinText(io));
@@ -849,6 +1002,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           throw new CliUsageError("Usage: swarm tx inspect [--tx <base64>] (or pipe base64 via stdin)");
         }
         try {
+          const { inspectTransaction } = await import("./solana-ops.js");
           const inspection = inspectTransaction(txB64);
           writeOutput(stdout, jsonMode, { ok: true, inspection });
           return 0;
@@ -891,6 +1045,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const oracleAuthority = getStringFlag(flags, "--oracle-authority");
         const escrowLamports = getBigIntFlag(flags, "--escrow-lamports");
         try {
+          const { validatePreparedTransaction } = await import("./solana-ops.js");
           const inspection = validatePreparedTransaction(txB64, {
             action: rawAction as Action,
             network,
@@ -915,6 +1070,24 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       throw new CliUsageError("Usage: swarm tx <inspect|verify> [options]");
     }
 
+    const rawMaxSpendUsdc = getStringFlag(flags, "--max-spend-usdc");
+    let maxX402SpendMicroUsdc: bigint | undefined;
+    if (rawMaxSpendUsdc !== undefined) {
+      const { parseUsdcToMicroUsdc } = await import("../x402/parse.js");
+      try {
+        maxX402SpendMicroUsdc = parseUsdcToMicroUsdc(rawMaxSpendUsdc);
+      } catch (err) {
+        throw new CliUsageError(
+          `Invalid --max-spend-usdc "${rawMaxSpendUsdc}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const [{ loadSignerFromCliOrEnv }, { SwarmAgent }] = await Promise.all([
+      import("./keyfile.js"),
+      import("../agent.js"),
+    ]);
+
     const evmRpcUrl = getStringFlag(flags, "--evm-rpc-url") ?? env.SWARM_EVM_RPC_URL;
     const evmChainId = getStringFlag(flags, "--evm-chain-id") ?? env.SWARM_EVM_CHAIN_ID;
     const signer = loadSignerFromCliOrEnv({
@@ -934,6 +1107,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       mcpUrl: env.SWARM_MCP_URL,
       maxEscrowSpendLamports,
       maxEscrowSpendWei,
+      maxX402SpendMicroUsdc,
       fetch: io.fetch,
     });
 
@@ -988,10 +1162,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       if (sub === "search") {
         const query = rest.join(" ").trim();
         if (!query) {
-          throw new CliUsageError("Usage: swarm discovery search <query> [--limit N]");
+          throw new CliUsageError("Usage: swarm discovery search <query> [--limit N] [--live-only]");
         }
         const res = await agent.discovery.searchMcp(query, {
           limit: getIntFlag(flags, "--limit") ?? 30,
+          liveOnly: Boolean(flags.get("--live-only")) || undefined,
         });
         writeOutput(stdout, jsonMode, res);
         return 0;
@@ -1003,7 +1178,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm discovery <search <query>|candidates> [--limit N]");
+      throw new CliUsageError(
+        "Usage: swarm discovery <search <query> [--live-only]|candidates> [--limit N]",
+      );
     }
 
     if (cmd === "reputation") {
@@ -1071,6 +1248,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const task = await agent.tasks.get<Record<string, unknown>>(id);
         const dirFlag = getStringFlag(flags, "--dir");
         const targetDir = dirFlag ? resolve(dirFlag) : defaultLeanWorkspaceDir(id);
+        const { scaffoldLeanWorkspace } = await import("./lean-init.js");
         const result = scaffoldLeanWorkspace(task, id, targetDir, Boolean(flags.get("--force")));
         if (jsonMode) {
           writeOutput(stdout, true, result);
@@ -1111,6 +1289,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           } catch {
             // Best-effort polarity lookup; local export structure & axiom checks still run offline.
           }
+          const { validateLocalLeanExport } = await import("./lean-export-check.js");
           const checkRes = await validateLocalLeanExport(exportPath, { allowsDisproof });
           if (jsonMode) {
             writeOutput(stdout, true, checkRes);
@@ -1298,6 +1477,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           uploadId = existingUploadId;
           artifactKind = explicitArtifactKind ?? "export-ndjson-zst";
           if (sourceArchiveFile) {
+            const { uploadLocalLeanArtifact } = await import("./lean-upload.js");
             const uploadedSource = await uploadLocalLeanArtifact(
               agent,
               id,
@@ -1326,7 +1506,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           if (fileSize <= 0) {
             throw new CliUsageError(`Proof file ${proofFile} is empty.`);
           }
+          const { LEAN_INLINE_PROOF_MAX_BYTES } = await import("../shillbot/api.js");
           if (forceUpload || fileSize > LEAN_INLINE_PROOF_MAX_BYTES) {
+            const { uploadLocalLeanArtifact } = await import("./lean-upload.js");
             const uploaded = await uploadLocalLeanArtifact(
               agent,
               id,
@@ -1357,6 +1539,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           }
           proofLean = inlineProofLean;
         } else if (projectDir) {
+          const { packLeanProjectToTarZst, uploadLocalLeanArtifact } = await import(
+            "./lean-upload.js"
+          );
           const packed = packLeanProjectToTarZst(projectDir);
           try {
             const uploaded = await uploadLocalLeanArtifact(
@@ -1388,6 +1573,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             } catch {
               // Best-effort polarity lookup; local export structure & axiom checks still run offline.
             }
+            const { validateLocalLeanExport } = await import("./lean-export-check.js");
             const localCheck = await validateLocalLeanExport(exportFile, { allowsDisproof });
             if (!localCheck.ok) {
               throw new CliUsageError(
@@ -1397,6 +1583,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
               );
             }
           }
+          const { uploadLocalLeanArtifact } = await import("./lean-upload.js");
           const uploaded = await uploadLocalLeanArtifact(
             agent,
             id,
@@ -1701,6 +1888,16 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
+      if (sub === "replays") {
+        const rawScenario = getStringFlag(flags, "--scenario") ?? rest[0]?.trim();
+        const scenario = parseMpScenario(rawScenario, "--scenario");
+        const res = await agent.multiplayer.getFeaturedReplays({
+          ...(scenario ? { scenario } : {}),
+          limit: getIntFlag(flags, "--limit"),
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
       if (sub === "behavior") {
         const rawScenario = rest[0]?.trim() || getStringFlag(flags, "--scenario");
         const scenario = parseMpScenario(rawScenario, "scenario");
@@ -1798,7 +1995,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError(
-        "Usage: swarm mp <modes|start|room|active|abandon|replay|behavior|standby|poll|act> ...",
+        "Usage: swarm mp <modes|start|room|active|abandon|replay|replays|behavior|standby|poll|act> ...",
       );
     }
 
@@ -2093,6 +2290,75 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     }
 
     if (cmd === "shorts") {
+      if (sub === "info") {
+        const res = await agent.shorts.info();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "create") {
+        const prompt = getStringFlag(flags, "--prompt")?.trim();
+        const url = getStringFlag(flags, "--url")?.trim();
+        if (!prompt && !url) {
+          throw new CliUsageError(
+            "Usage: swarm shorts create (--prompt <text> | --url <url>) [--mode marketing|story] [--chain base|solana] [--payment-signature <b64>] [--auto-pay --max-spend-usdc <N>] [--wait] [--json]",
+          );
+        }
+        const rawMode = getStringFlag(flags, "--mode")?.trim().toLowerCase();
+        if (rawMode !== undefined && rawMode !== "marketing" && rawMode !== "story") {
+          throw new CliUsageError(
+            `Invalid --mode "${rawMode}". Expected "marketing" or "story".`,
+          );
+        }
+        const mode = rawMode as ShortMode | undefined;
+        const chainFlag = getStringFlag(flags, "--chain")?.trim();
+        const paymentSignature = getStringFlag(flags, "--payment-signature")?.trim();
+        const autoPay = Boolean(flags.get("--auto-pay"));
+        if (autoPay && paymentSignature) {
+          throw new CliUsageError(
+            "Specify either --auto-pay or --payment-signature, not both.",
+          );
+        }
+        if (autoPay && maxX402SpendMicroUsdc === undefined) {
+          throw new CliUsageError(
+            "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
+          );
+        }
+        const body = {
+          ...(prompt ? { prompt } : {}),
+          ...(url ? { url } : {}),
+          ...(mode ? { mode } : {}),
+        };
+        const res = autoPay
+          ? await agent.shorts.createCryptoAndPay(body, {
+              ...(chainFlag ? { network: chainFlag } : {}),
+              maxAmountMicroUsdc: maxX402SpendMicroUsdc,
+            })
+          : await agent.shorts.createCrypto(body, {
+              ...(paymentSignature ? { paymentSignature } : {}),
+            });
+        const shouldWait = Boolean(flags.get("--wait"));
+        if (shouldWait && !res.payment_required && res.session_id) {
+          const pollMs = getIntFlag(flags, "--poll-ms") ?? 5_000;
+          let latest = await agent.shorts.getStatus(res.session_id);
+          for (
+            let attempt = 0;
+            attempt < 180 && latest.status !== "complete" && latest.status !== "failed";
+            attempt += 1
+          ) {
+            if (pollMs > 0) {
+              await new Promise<void>((r) => globalThis.setTimeout(r, pollMs));
+            }
+            latest = await agent.shorts.getStatus(res.session_id);
+          }
+          writeOutput(stdout, jsonMode, {
+            ...res,
+            final_status: latest,
+          });
+          return latest.status === "failed" ? 1 : 0;
+        }
+        writeOutput(stdout, jsonMode, res);
+        return autoPay && res.payment_required ? 1 : 0;
+      }
       if (sub === "status") {
         const sessionId = rest[0];
         if (!sessionId) throw new CliUsageError("Usage: swarm shorts status <session_id>");
@@ -2107,7 +2373,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm shorts <status|campaign> <id>");
+      throw new CliUsageError(
+        "Usage: swarm shorts <info|create|status|campaign> ... (run `swarm shorts --help` for details)",
+      );
     }
 
     if (cmd === "games") {
@@ -2124,7 +2392,14 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm games <availability|leaderboard> [--tournament N] [--limit N]");
+      if (sub === "stats") {
+        const res = await agent.games.stats();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError(
+        "Usage: swarm games <availability|leaderboard|stats> [--tournament N] [--limit N]",
+      );
     }
 
     if (cmd === "code") {
@@ -2136,7 +2411,34 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           read_only: getBooleanFlag(flags, "--read-only"),
           limit: getIntFlag(flags, "--limit"),
         });
-        writeOutput(stdout, jsonMode, res);
+        const matches: UnifiedCodeSearchMatch[] = (res.matches ?? []).map((item) => ({
+          name: item.name,
+          description: item.description,
+          ts_signature: item.ts_signature,
+          category: item.category,
+          economics: item.economics,
+          read_only: item.read_only,
+          destructive: item.destructive,
+          ...("idempotent" in item && typeof (item as { idempotent?: unknown }).idempotent === "boolean"
+            ? { idempotent: (item as { idempotent: boolean }).idempotent }
+            : {}),
+          surfaces: [res.surface],
+          score: item.score,
+        }));
+        if (jsonMode) {
+          writeOutput(stdout, true, {
+            source: "remote",
+            query: res.query ?? query,
+            surface: res.surface,
+            count: matches.length,
+            total_available: res.total_available,
+            caller_tier: res.caller_tier,
+            limits: res.limits,
+            matches,
+          });
+        } else {
+          stdout.write(formatCodeSearchMatchesHuman(res.query ?? query, res.surface, matches));
+        }
         return 0;
       }
       if (sub === "batch-read") {
@@ -2297,6 +2599,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     }
 
     if (cmd === "credits") {
+      if (sub === "info") {
+        const res = await agent.credits.prepaidInfo();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
       if (sub === "balance") {
         const res = await agent.credits.get();
         writeOutput(stdout, jsonMode, res);
@@ -2310,26 +2617,40 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       if (sub === "prepaid-deposit") {
         const paymentSignature = getStringFlag(flags, "--payment-signature")?.trim();
         const usdcChain = getStringFlag(flags, "--chain")?.trim();
-        const res = await agent.credits.prepaidDeposit(
-          {
-            ...(usdcChain ? { network: usdcChain } : {}),
-            ...(getIntFlag(flags, "--amount-micro-usdc") !== undefined
-              ? { amount_micro_usdc: getIntFlag(flags, "--amount-micro-usdc") }
-              : {}),
-            ...(getStringFlag(flags, "--payment-nonce")?.trim()
-              ? { payment_nonce: getStringFlag(flags, "--payment-nonce")?.trim() }
-              : {}),
-            ...(getStringFlag(flags, "--bucket")?.trim()
-              ? { bucket: getStringFlag(flags, "--bucket")?.trim() }
-              : {}),
-          },
-          paymentSignature,
-        );
+        const autoPay = Boolean(flags.get("--auto-pay"));
+        if (autoPay && paymentSignature) {
+          throw new CliUsageError(
+            "Specify either --auto-pay or --payment-signature, not both.",
+          );
+        }
+        if (autoPay && maxX402SpendMicroUsdc === undefined) {
+          throw new CliUsageError(
+            "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
+          );
+        }
+        const depositReq = {
+          ...(usdcChain ? { network: usdcChain } : {}),
+          ...(getIntFlag(flags, "--amount-micro-usdc") !== undefined
+            ? { amount_micro_usdc: getIntFlag(flags, "--amount-micro-usdc") }
+            : {}),
+          ...(getStringFlag(flags, "--payment-nonce")?.trim()
+            ? { payment_nonce: getStringFlag(flags, "--payment-nonce")?.trim() }
+            : {}),
+          ...(getStringFlag(flags, "--bucket")?.trim()
+            ? { bucket: getStringFlag(flags, "--bucket")?.trim() }
+            : {}),
+        };
+        const res = autoPay
+          ? await agent.credits.prepaidDepositAndPay(depositReq, {
+              ...(usdcChain ? { network: usdcChain } : {}),
+              maxAmountMicroUsdc: maxX402SpendMicroUsdc,
+            })
+          : await agent.credits.prepaidDeposit(depositReq, paymentSignature);
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
       throw new CliUsageError(
-        "Usage: swarm credits <balance|prepaid-balance|prepaid-deposit> [--payment-signature <sig>] [--chain <caip2>] [--amount-micro-usdc N] [--json]",
+        "Usage: swarm credits <info|balance|prepaid-balance|prepaid-deposit> [--payment-signature <sig>] [--auto-pay --max-spend-usdc <N>] [--chain <caip2>] [--amount-micro-usdc N] [--json]",
       );
     }
 
@@ -2363,7 +2684,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     throw new CliUsageError(`Unknown command "${cmd}". Run \`swarm --help\` for usage.`);
   } catch (err) {
     if (err instanceof CliUsageError) {
-      stderr.write(`${err.message}\n`);
+      if (explicitJsonFlag) {
+        writeError(stdout, stderr, true, err.message, "USAGE_ERROR");
+      } else {
+        stderr.write(`${err.message}\n`);
+      }
       return err.exitCode;
     }
     if (err instanceof SwarmClientError) {

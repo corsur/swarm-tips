@@ -27,6 +27,32 @@ export type {
   TransactionIntent,
 } from "./types.js";
 
+export {
+  X402_EIP3009_DOMAIN_DEFAULTS,
+  X402_NETWORK_BASE_MAINNET,
+  X402_NETWORK_BASE_SEPOLIA,
+  X402_NETWORK_SOLANA_DEVNET,
+  X402_NETWORK_SOLANA_MAINNET,
+  X402_USDC_ASSETS,
+  decodeX402PaymentSignature,
+  encodeX402PaymentSignature,
+  getRequirementAmountMicroUsdc,
+  isX402EvmNetwork,
+  isX402SolanaNetwork,
+  normalizeX402Network,
+  parsePaymentRequiredHeader,
+  parseUsdcToMicroUsdc,
+  selectX402Requirement,
+  type SelectX402RequirementOptions,
+  type X402CanonicalNetwork,
+  type X402EvmAuthorization,
+  type X402PaymentPayload,
+  type X402PaymentRequired,
+  type X402PaymentRequirement,
+  type X402PaymentRequirementExtra,
+  type X402Resource,
+} from "../x402/parse.js";
+
 export interface PreparedTransactionResponse {
   message?: string;
   task_id?: string;
@@ -984,6 +1010,18 @@ export interface DepositReceipt {
   readonly created_at: string;
 }
 
+/** Public discovery metadata for Bucket 2 prepaid x402 USDC deposits (`GET /v1/credits/prepaid/info`). */
+export interface PrepaidInfoResponse {
+  readonly bucket?: "prepaid_x402_usdc" | string;
+  readonly min_deposit_micro_usdc?: number;
+  readonly max_deposit_micro_usdc?: number;
+  readonly accepted_networks?: string[];
+  readonly deposit_endpoint?: string;
+  readonly balance_endpoint?: string;
+  readonly providers?: unknown[];
+  [key: string]: unknown;
+}
+
 export class ShillbotApiClient {
   readonly http: HttpClient;
 
@@ -1064,6 +1102,13 @@ export class ShillbotApiClient {
   }
   delegateCredits<T = unknown>(body: Record<string, unknown>) {
     return this.post<T>("/credits/delegate", body);
+  }
+  /**
+   * Public discovery metadata for Bucket 2 prepaid x402 USDC deposits
+   * (`GET /v1/credits/prepaid/info`, unauthenticated).
+   */
+  getPrepaidInfo(): Promise<PrepaidInfoResponse> {
+    return this.http.get<PrepaidInfoResponse>("/v1/credits/prepaid/info", null);
   }
   /**
    * Inspect the authenticated wallet's Bucket 2 cash-backed prepaid x402 USDC tool credit

@@ -1,6 +1,6 @@
 {
   "name": "@swarm-tips/client",
-  "version": "0.4.50",
+  "version": "0.4.51",
   "mcpName": "io.github.corsur/swarm-tips",
   "description": "Typed browser and Node.js clients for Swarm Tips, Shillbot, and Coordination Game",
   "type": "module",
@@ -88,6 +88,11 @@
       "import": "./dist/codemode/index.js",
       "require": "./dist/codemode/index.js"
     },
+    "./x402": {
+      "types": "./dist/x402/index.d.ts",
+      "import": "./dist/x402/index.js",
+      "require": "./dist/x402/index.js"
+    },
     "./idl/shillbot": "./dist/contracts/idl/shillbot.json",
     "./idl/coordination-game": "./dist/contracts/idl/coordination_game.json",
     "./package.json": "./package.json"
@@ -104,9 +109,9 @@
     "SBOM.spdx.json"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/build-cli.mjs",
     "test": "vitest run",
-    "lint": "tsc --noEmit -p tsconfig.json",
+    "lint": "tsc --noEmit -p tsconfig.json && node scripts/check-readme-snippets.mjs",
     "check:generated": "node scripts/sync-generated.mjs --check",
     "sync:generated": "node scripts/sync-generated.mjs",
     "sbom": "node scripts/generate-sbom.mjs",
@@ -126,19 +131,33 @@
     "provenance": true
   },
   "dependencies": {
-    "@coral-xyz/anchor": "^0.32.1",
-    "@solana/web3.js": "^1.99.0",
-    "@switchboard-xyz/common": "^5.8.5",
-    "bn.js": "^5.2.5",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
     "bs58": "^6.0.0",
     "buffer": "^6.0.3",
     "js-sha256": "^0.11.0"
   },
   "peerDependencies": {
+    "@coral-xyz/anchor": "^0.32.1",
+    "@solana/web3.js": "^1.99.0",
+    "@switchboard-xyz/common": "^5.8.5",
+    "bn.js": "^5.2.5",
     "viem": "^2.52.2",
     "wagmi": "^2.19.5"
   },
   "peerDependenciesMeta": {
+    "@coral-xyz/anchor": {
+      "optional": true
+    },
+    "@solana/web3.js": {
+      "optional": true
+    },
+    "@switchboard-xyz/common": {
+      "optional": true
+    },
+    "bn.js": {
+      "optional": true
+    },
     "viem": {
       "optional": true
     },
@@ -147,7 +166,11 @@
     }
   },
   "devDependencies": {
+    "@coral-xyz/anchor": "^0.32.1",
+    "@solana/web3.js": "^1.99.0",
+    "@switchboard-xyz/common": "^5.8.5",
     "@types/node": "^22.19.15",
+    "bn.js": "^5.2.5",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2",
     "viem": "^2.57.2",

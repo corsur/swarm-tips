@@ -145,6 +145,8 @@ export interface CodeModeCallerLimits {
 export interface SearchSwarmToolsOptions {
   /** Filter by MCP host surface; defaults to `"all"`. */
   surface?: CodeModeSurface | "all";
+  /** When `true`, return only `readOnly: true` tools (ergonomic alias for `readOnlyOnly`). */
+  readOnly?: boolean;
   /** When `true`, return only `readOnly: true` tools. */
   readOnlyOnly?: boolean;
   /** Optional capability category filter. */
@@ -235,9 +237,10 @@ export function searchSwarmTools(
   const surface = opts.surface ?? "all";
   const rawLimit = opts.limit ?? 10;
   const limit = Math.max(1, Math.min(Math.trunc(rawLimit), CODEMODE_TOOLS.length));
+  const filterReadOnly = opts.readOnly ?? opts.readOnlyOnly ?? false;
   const candidates = INDEXED_TOOLS.filter(({ tool }) => {
     if (surface !== "all" && !tool.surfaces.includes(surface)) return false;
-    if (opts.readOnlyOnly && !tool.readOnly) return false;
+    if (filterReadOnly && !tool.readOnly) return false;
     if (opts.category && tool.category !== opts.category) return false;
     if (opts.economics && tool.economics !== opts.economics) return false;
     return true;
@@ -1089,8 +1092,14 @@ export interface TrustTriageOpportunity {
   readonly title: string;
   readonly category: string;
   readonly chain: string;
+  /** Human-readable decimal reward amount (e.g. `"0.1"` SOL, never raw lamports/wei). */
   readonly reward_amount?: string;
+  /** Reward token ticker (e.g. `"SOL"`, `"ETH"`, `"USDC"`). */
   readonly reward_token?: string;
+  /** Canonical display unit matching `reward_amount` (e.g. `"SOL"`, `"ETH"`, `"USDC"`). */
+  readonly reward_unit?: string;
+  /** Raw integer base units (lamports or wei) when normalized from on-chain integer fields. */
+  readonly reward_raw_units?: string;
   readonly reward_usd_estimate?: number;
   readonly platform?: number;
   readonly lean_policy?: number;
@@ -1174,6 +1183,77 @@ function extractTaskFieldNumber(obj: Record<string, unknown>, keys: readonly str
   return undefined;
 }
 
+function extractTaskFieldBigInt(obj: Record<string, unknown>, keys: readonly string[]): bigint | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "bigint" && val >= 0n) return val;
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0 && Number.isInteger(val)) {
+      return BigInt(val);
+    }
+    if (typeof val === "string" && /^\d+$/.test(val.trim())) {
+      return BigInt(val.trim());
+    }
+  }
+  return undefined;
+}
+
+function formatBaseUnitsDecimal(rawUnits: bigint, decimals: number): string {
+  const scale = 10n ** BigInt(decimals);
+  const whole = rawUnits / scale;
+  const frac = rawUnits % scale;
+  if (frac === 0n) return whole.toString();
+  const fracStr = frac.toString().padStart(decimals, "0").replace(/0+$/, "");
+  return `${whole.toString()}.${fracStr}`;
+}
+
+function normalizeShillbotTaskReward(
+  task: Record<string, unknown>,
+  chain: string,
+): {
+  reward_amount?: string;
+  reward_token?: string;
+  reward_unit?: string;
+  reward_raw_units?: string;
+} {
+  const isEvm = chain.toLowerCase().startsWith("eip155:") || chain.toLowerCase().includes("base") || chain.toLowerCase().includes("eth");
+  const weiUnits = extractTaskFieldBigInt(task, [
+    "escrow_wei",
+    "estimated_payment_wei",
+    "reward_wei",
+  ]);
+  if (weiUnits !== undefined) {
+    return {
+      reward_amount: formatBaseUnitsDecimal(weiUnits, 18),
+      reward_token: "ETH",
+      reward_unit: "ETH",
+      reward_raw_units: weiUnits.toString(),
+    };
+  }
+  const lamportsUnits = extractTaskFieldBigInt(task, [
+    "escrow_lamports",
+    "estimated_payment_lamports",
+    "reward_lamports",
+    "payment_amount",
+  ]);
+  if (lamportsUnits !== undefined) {
+    const decimals = isEvm ? 18 : 9;
+    const token = isEvm ? "ETH" : "SOL";
+    return {
+      reward_amount: formatBaseUnitsDecimal(lamportsUnits, decimals),
+      reward_token: token,
+      reward_unit: token,
+      reward_raw_units: lamportsUnits.toString(),
+    };
+  }
+  const rewardAmount = extractTaskFieldString(task, ["reward_amount"]);
+  const rewardToken =
+    extractTaskFieldString(task, ["reward_token"]) ?? (rewardAmount ? (isEvm ? "ETH" : "SOL") : null);
+  return {
+    ...(rewardAmount ? { reward_amount: rewardAmount } : {}),
+    ...(rewardToken ? { reward_token: rewardToken, reward_unit: rewardToken } : {}),
+  };
+}
+
 /**
  * Pure-HTTP bounty & opportunity triage by poster EigenTrust standing.
  * Uses ONE `swarm.leaderboard()` call (zero Solana RPC calls) and preserves `untrusted_data: true`.
@@ -1234,6 +1314,7 @@ export async function triageByTrust(
       chain: job.reward_chain,
       reward_amount: job.reward_amount,
       reward_token: job.reward_token,
+      reward_unit: job.reward_token,
       reward_usd_estimate: job.reward_usd_estimate,
       poster_wallet: posterWallet,
       poster_reputation: summary,
@@ -1279,13 +1360,14 @@ export async function triageByTrust(
       (brief ? extractTaskFieldString(brief, ["topic", "cta"]) : null) ??
       extractTaskFieldString(task, ["task_id", "id"]) ??
       "Untitled task";
+    const normalizedReward = normalizeShillbotTaskReward(task, chain);
     evaluated.push({
       source: "shillbot_tasks",
       id: extractTaskFieldString(task, ["task_id", "id"]) ?? "",
       title,
       category: platform === 10 ? "lean_proof" : "shillbot_task",
       chain,
-      reward_amount: extractTaskFieldString(task, ["escrow_lamports", "reward_amount"]) ?? undefined,
+      ...normalizedReward,
       platform,
       lean_policy: leanPolicy,
       open_competition: openComp,
@@ -1556,8 +1638,8 @@ export interface CodeExecuteRequest {
 export interface CodeExternalFetchRequest {
   /** Registered declarative external provider ID (`brave_search`, `tavily_search`, `coingecko_simple`, `github_public_api`, `arxiv_api`). */
   provider_id: string;
-  /** HTTP method (`GET` or `POST`, subject to provider allowlist). */
-  method: "GET" | "POST" | string;
+  /** HTTP method (`GET` or `POST`, subject to provider allowlist; defaults to `"GET"`). */
+  method?: "GET" | "POST" | string;
   /** Strict relative URL path starting with `/` (no scheme, host, traversal, query, or fragment). */
   path: string;
   /** Optional structured URL query parameters. */
@@ -1717,7 +1799,8 @@ export class CodeModeClient {
         message: "provider_id must be a non-empty registered external provider ID",
       });
     }
-    if (typeof request.method !== "string" || request.method.trim().length === 0) {
+    const rawMethod = request.method ?? "GET";
+    if (typeof rawMethod !== "string" || rawMethod.trim().length === 0) {
       throw new SwarmClientError({
         code: "INVALID_ARGUMENT",
         operation: "codemode.externalFetch",
@@ -1733,7 +1816,7 @@ export class CodeModeClient {
     }
     return this.http.post<CodeExternalFetchResponse>("/v1/code/external-fetch", {
       provider_id: request.provider_id.trim(),
-      method: request.method.trim().toUpperCase(),
+      method: rawMethod.trim().toUpperCase(),
       path: request.path,
       ...(request.query !== undefined ? { query: request.query } : {}),
       ...(request.body !== undefined ? { body: request.body } : {}),

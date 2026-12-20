@@ -20,30 +20,44 @@ use std::sync::Arc;
 
 use axum::response::IntoResponse;
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use gcloud_sdk::google::monitoring::v3::{
     aggregation::Aligner, list_time_series_request::TimeSeriesView,
     metric_service_client::MetricServiceClient, typed_value, Aggregation, ListTimeSeriesRequest,
     TimeInterval,
 };
-use gcloud_sdk::GoogleApi;
+use gcloud_sdk::{GoogleApi, GoogleAuthMiddleware};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell, RwLock};
 
 const FUNNEL_METRIC_PREFIX: &str = "logging.googleapis.com/user/swarm_funnel_";
 const REGISTRATIONS_METRIC: &str = "logging.googleapis.com/user/mcp_agent_registrations";
 /// (label, seconds) for the two always-shown windows.
 const WINDOWS: [(&str, i64); 2] = [("24h", 86_400), ("7d", 604_800)];
+/// Fresh cache window (5 minutes).
 const CACHE_TTL_SECS: i64 = 300;
+/// Stale-while-revalidate cache window (30 minutes).
+const CACHE_STALE_TTL_SECS: i64 = 1_800;
+/// Maximum concurrent Cloud Monitoring `list_time_series` RPCs.
+const MONITORING_CONCURRENCY: usize = 8;
 /// Umami metrics lists (referrers, events) are capped server-side; the page
 /// shows at most this many rows per list.
 const UMAMI_METRICS_LIMIT: u32 = 10;
 
-const CORS_HEADERS: [(&str, &str); 1] = [("Access-Control-Allow-Origin", "*")];
+const RESPONSE_HEADERS: [(&str, &str); 2] = [
+    ("Access-Control-Allow-Origin", "*"),
+    (
+        "Cache-Control",
+        "public, max-age=60, stale-while-revalidate=300",
+    ),
+];
 
 struct CachedStats {
     fetched_at: chrono::DateTime<Utc>,
     body: Value,
 }
+
+type MonitoringApi = GoogleApi<MetricServiceClient<GoogleAuthMiddleware>>;
 
 pub struct TrafficStatsState {
     http: reqwest::Client,
@@ -54,7 +68,9 @@ pub struct TrafficStatsState {
     /// domain -> Umami share id, from the `umami-share-tokens` secret.
     /// `None` when the secret is absent — web section degrades.
     share_tokens: Option<HashMap<String, String>>,
-    cache: Mutex<Option<CachedStats>>,
+    monitoring_client: OnceCell<MonitoringApi>,
+    cache: RwLock<Option<CachedStats>>,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl TrafficStatsState {
@@ -79,7 +95,9 @@ impl TrafficStatsState {
             gcp_project_id,
             umami_base_url,
             share_tokens,
-            cache: Mutex::new(None),
+            monitoring_client: OnceCell::new(),
+            cache: RwLock::new(None),
+            refresh_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -102,10 +120,10 @@ fn parse_share_tokens(raw: &str) -> Option<HashMap<String, String>> {
 
 pub fn traffic_stats_handler(state: Arc<TrafficStatsState>) -> axum::routing::MethodRouter {
     axum::routing::get(move || {
-        let state = state.clone();
+        let state = Arc::clone(&state);
         async move {
             let body = get_traffic_stats(&state).await;
-            (CORS_HEADERS, axum::Json(body)).into_response()
+            (RESPONSE_HEADERS, axum::Json(body)).into_response()
         }
     })
     .options(|| async {
@@ -119,19 +137,7 @@ pub fn traffic_stats_handler(state: Arc<TrafficStatsState>) -> axum::routing::Me
     })
 }
 
-async fn get_traffic_stats(state: &TrafficStatsState) -> Value {
-    {
-        let cache = state.cache.lock().await;
-        if let Some(cached) = cache.as_ref() {
-            let age = Utc::now()
-                .signed_duration_since(cached.fetched_at)
-                .num_seconds();
-            if age < CACHE_TTL_SECS {
-                return cached.body.clone();
-            }
-        }
-    }
-
+async fn refresh_traffic_stats(state: &TrafficStatsState) -> Value {
     let (web, funnel) = tokio::join!(fetch_web_section(state), fetch_funnel_section(state));
 
     let body = json!({
@@ -141,12 +147,71 @@ async fn get_traffic_stats(state: &TrafficStatsState) -> Value {
         "funnel": funnel,
     });
 
-    let mut cache = state.cache.lock().await;
+    let mut cache = state.cache.write().await;
     *cache = Some(CachedStats {
         fetched_at: Utc::now(),
         body: body.clone(),
     });
     body
+}
+
+async fn get_traffic_stats_with<F, Fut>(state: &Arc<TrafficStatsState>, refresh_fn: F) -> Value
+where
+    F: Fn(Arc<TrafficStatsState>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Value> + Send + 'static,
+{
+    {
+        let cache = state.cache.read().await;
+        if let Some(cached) = cache.as_ref() {
+            let age = Utc::now()
+                .signed_duration_since(cached.fetched_at)
+                .num_seconds();
+            if age < CACHE_TTL_SECS {
+                return cached.body.clone();
+            }
+            if age < CACHE_STALE_TTL_SECS {
+                let stale = cached.body.clone();
+                drop(cache);
+                if let Ok(permit) = Arc::clone(&state.refresh_lock).try_lock_owned() {
+                    let bg_state = Arc::clone(state);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let body = refresh_fn(Arc::clone(&bg_state)).await;
+                        let mut guard = bg_state.cache.write().await;
+                        *guard = Some(CachedStats {
+                            fetched_at: Utc::now(),
+                            body,
+                        });
+                    });
+                }
+                return stale;
+            }
+        }
+    }
+
+    let _guard = state.refresh_lock.lock().await;
+    {
+        let cache = state.cache.read().await;
+        if let Some(cached) = cache.as_ref() {
+            let age = Utc::now()
+                .signed_duration_since(cached.fetched_at)
+                .num_seconds();
+            if age < CACHE_TTL_SECS {
+                return cached.body.clone();
+            }
+        }
+    }
+    let body = refresh_fn(Arc::clone(state)).await;
+    let mut cache = state.cache.write().await;
+    *cache = Some(CachedStats {
+        fetched_at: Utc::now(),
+        body: body.clone(),
+    });
+    body
+}
+
+async fn get_traffic_stats(state: &Arc<TrafficStatsState>) -> Value {
+    get_traffic_stats_with(state, |s| async move { refresh_traffic_stats(&s).await }).await
 }
 
 // ---------------------------------------------------------------------------
@@ -342,16 +407,22 @@ async fn fetch_funnel_section(state: &TrafficStatsState) -> Value {
 }
 
 async fn fetch_funnel_inner(state: &TrafficStatsState) -> Result<Value, anyhow::Error> {
-    let client: GoogleApi<MetricServiceClient<_>> = GoogleApi::from_function(
-        MetricServiceClient::new,
-        "https://monitoring.googleapis.com",
-        None,
-    )
-    .await?;
+    let client = state
+        .monitoring_client
+        .get_or_try_init(|| async {
+            GoogleApi::from_function(
+                MetricServiceClient::new,
+                "https://monitoring.googleapis.com",
+                None,
+            )
+            .await
+        })
+        .await?;
 
     // ListTimeSeries only accepts ONE metric.type per request (prefix
     // filters are rejected there) — discover the swarm_funnel_* names via
-    // the descriptors API, then query each metric individually.
+    // the descriptors API, then query all (window, metric_type) pairs
+    // concurrently with bounded parallelism alongside the 7d registrations query.
     let descriptors = client
         .get()
         .list_metric_descriptors(
@@ -369,24 +440,63 @@ async fn fetch_funnel_inner(state: &TrafficStatsState) -> Result<Value, anyhow::
         .map(|d| d.r#type)
         .collect();
 
-    let mut windows = serde_json::Map::new();
-    for (label, secs) in WINDOWS {
-        let mut series = Vec::new();
-        for metric_type in &metric_types {
-            let filter = format!("metric.type = \"{metric_type}\"");
-            let request = build_list_request(&state.gcp_project_id, &filter, secs);
-            let response = client.get().list_time_series(request).await?.into_inner();
-            series.extend(sum_series(response.time_series));
-        }
-        windows.insert(label.to_string(), Value::Object(summarize_funnel(series)));
+    let jobs: Vec<(usize, String, i64)> = WINDOWS
+        .iter()
+        .enumerate()
+        .flat_map(|(win_idx, &(_, secs))| {
+            metric_types
+                .iter()
+                .map(move |metric_type| (win_idx, metric_type.clone(), secs))
+        })
+        .collect();
+
+    async fn fetch_one_series(
+        mut rpc_client: MetricServiceClient<GoogleAuthMiddleware>,
+        project_id: String,
+        win_idx: usize,
+        metric_type: String,
+        secs: i64,
+    ) -> anyhow::Result<(usize, Vec<SummedSeries>)> {
+        let filter = format!("metric.type = \"{metric_type}\"");
+        let request = build_list_request(&project_id, &filter, secs);
+        let response = rpc_client.list_time_series(request).await?.into_inner();
+        Ok((win_idx, sum_series(response.time_series)))
     }
+
+    let project_id = state.gcp_project_id.clone();
+    let funnel_fut = stream::iter(jobs)
+        .map(|(win_idx, metric_type, secs)| {
+            fetch_one_series(client.get(), project_id.clone(), win_idx, metric_type, secs)
+        })
+        .buffer_unordered(MONITORING_CONCURRENCY)
+        .try_collect::<Vec<_>>();
 
     // Unique agents over 7d: count distinct wallet labels on the
     // registrations metric (the one accepted high-cardinality label).
-    let reg_filter = format!("metric.type = \"{REGISTRATIONS_METRIC}\"");
-    let request = build_list_request(&state.gcp_project_id, &reg_filter, 604_800);
-    let response = client.get().list_time_series(request).await?.into_inner();
-    let unique_agents: std::collections::HashSet<String> = sum_series(response.time_series)
+    let reg_fut = async {
+        let reg_filter = format!("metric.type = \"{REGISTRATIONS_METRIC}\"");
+        let request = build_list_request(&state.gcp_project_id, &reg_filter, 604_800);
+        let response = client.get().list_time_series(request).await?.into_inner();
+        Ok::<Vec<SummedSeries>, anyhow::Error>(sum_series(response.time_series))
+    };
+
+    let (window_batches, reg_series) = tokio::try_join!(funnel_fut, reg_fut)?;
+
+    let mut per_window: HashMap<usize, Vec<SummedSeries>> = HashMap::new();
+    for (win_idx, series) in window_batches {
+        per_window.entry(win_idx).or_default().extend(series);
+    }
+
+    let mut windows = serde_json::Map::new();
+    for (win_idx, (label, _)) in WINDOWS.iter().enumerate() {
+        let series = per_window.remove(&win_idx).unwrap_or_default();
+        windows.insert(
+            (*label).to_string(),
+            Value::Object(summarize_funnel(series)),
+        );
+    }
+
+    let unique_agents: std::collections::HashSet<String> = reg_series
         .into_iter()
         .filter(|(_, _, total)| *total > 0)
         .filter_map(|(_, labels, _)| labels.get("wallet").cloned())
@@ -725,5 +835,87 @@ mod tests {
             err.to_string().contains("exceeds"),
             "expected size-cap error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn traffic_stats_singleflight_and_stale_while_revalidate_coalesce_refreshes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let state = Arc::new(TrafficStatsState::new(
+            reqwest::Client::new(),
+            "test-project".to_string(),
+            None,
+            None,
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Cold start: 6 concurrent callers coalesce into exactly 1 refresh.
+        let futs = (0..6).map(|_| {
+            let state = Arc::clone(&state);
+            let calls = Arc::clone(&calls);
+            async move {
+                get_traffic_stats_with(&state, move |_s| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        json!({"seq": n})
+                    }
+                })
+                .await
+            }
+        });
+        let results = futures_util::future::join_all(futs).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for r in results {
+            assert_eq!(r["seq"], 1);
+        }
+
+        // 2. Stale entry (> 5m, < 30m) returns stale body immediately and triggers 1 bg refresh.
+        {
+            let mut guard = state.cache.write().await;
+            *guard = Some(CachedStats {
+                fetched_at: Utc::now()
+                    .checked_sub_signed(chrono::Duration::seconds(
+                        CACHE_TTL_SECS.saturating_add(10),
+                    ))
+                    .expect("stale timestamp"),
+                body: json!({"seq": 100}),
+            });
+        }
+        let started = std::time::Instant::now();
+        let bg_calls = Arc::clone(&calls);
+        let stale = get_traffic_stats_with(&state, move |_s| {
+            let bg_calls = Arc::clone(&bg_calls);
+            async move {
+                bg_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                json!({"seq": 200})
+            }
+        })
+        .await;
+        assert_eq!(stale["seq"], 100);
+        assert!(
+            started.elapsed() < Duration::from_millis(60),
+            "SWR hit must return immediately without blocking on refresh"
+        );
+
+        // Wait for background refresh to swap in seq=200.
+        let deadline = std::time::Instant::now()
+            .checked_add(Duration::from_secs(2))
+            .expect("deadline");
+        loop {
+            let cur = state.cache.read().await.as_ref().unwrap().body.clone();
+            if cur["seq"] == 200 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(RESPONSE_HEADERS
+            .iter()
+            .any(|(k, v)| *k == "Cache-Control" && v.contains("stale-while-revalidate=300")));
     }
 }

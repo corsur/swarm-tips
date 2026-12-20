@@ -3,6 +3,9 @@ export {
   type EvmCallRequest,
   type EvmSwarmSigner,
   type EvmTransactionSigner,
+  type EvmTypedData,
+  type EvmTypedDataDomain,
+  type EvmTypedDataField,
   type SolanaSwarmSigner,
   type SwarmSigner,
 } from "./types.js";
@@ -15,6 +18,7 @@ export {
 export {
   fromEvmPrivateKey,
   fromEvmWalletClient,
+  hashEip712TypedData,
   type EvmPrivateKeyOptions,
   type EvmWalletClientLike,
 } from "./evm.js";

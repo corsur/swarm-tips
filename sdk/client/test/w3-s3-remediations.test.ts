@@ -72,7 +72,7 @@ describe("Wave-3 W3-S3 Remediations", () => {
       const shortsApiSrc = readRepoFile("sdk/client/src/shorts/api.ts");
       const rootIndexSrc = readRepoFile("sdk/client/src/index.ts");
       expect(shortsApiSrc).not.toContain("ShortGenMode");
-      expect(shortsApiSrc).not.toMatch(/\bmode\?\s*:/);
+      expect(shortsApiSrc).toMatch(/\bmode\?\s*:\s*ShortMode/);
       expect(shortsApiSrc).not.toMatch(/\btx_signature\?\s*:/);
       expect(rootIndexSrc).not.toContain("ShortGenMode");
       expect(shortsApiSrc).toContain("eip155:8453");

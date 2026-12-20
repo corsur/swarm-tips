@@ -254,6 +254,56 @@ fn shillbot_platform_action(platform: i64) -> &'static str {
     }
 }
 
+/// Humanize raw internal catalog slugs (e.g. `catalog:bidir-phil-kuznetsov-topological-completeness`
+/// or `zauner-sic-povm-d2`) into readable titles while leaving already-formatted prose untouched.
+pub(crate) fn humanize_shillbot_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_catalog = trimmed.strip_prefix("catalog:").unwrap_or(trimmed).trim();
+    let is_raw_slug = trimmed.starts_with("catalog:")
+        || (!without_catalog.contains(' ')
+            && without_catalog.contains('-')
+            && without_catalog
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')));
+    if !is_raw_slug {
+        return trimmed.to_string();
+    }
+    let without_prefix = without_catalog
+        .strip_prefix("bidir-")
+        .or_else(|| without_catalog.strip_prefix("mono-"))
+        .unwrap_or(without_catalog);
+    let words: Vec<String> = without_prefix
+        .split(['-', '_', ':'])
+        .filter(|w| !w.is_empty())
+        .map(|w| match w.to_ascii_lowercase().as_str() {
+            "sic" | "povm" | "psd" | "evm" | "sol" | "spl" | "usdc" | "kv" | "ai" | "llm"
+            | "api" | "rpc" | "zk" | "fv" | "qft" | "ym" | "np" | "pda" | "nft" => {
+                w.to_ascii_uppercase()
+            }
+            "math" => "Math".to_string(),
+            "phil" => "Philosophy".to_string(),
+            "phys" => "Physics".to_string(),
+            "cs" => "CS".to_string(),
+            "econ" => "Economics".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        trimmed.to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
 fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
     let task_id = str_field(t, "task_id")?;
 
@@ -273,32 +323,39 @@ fn parse_shillbot_task(t: &serde_json::Value) -> Option<RawListing> {
 
     let brief = t.get("brief");
     let short_id: String = task_id.chars().take(8).collect();
-    let topic = str_field(t, "campaign_topic")
+    let raw_topic = str_field(t, "campaign_topic")
         .or_else(|| brief.and_then(|b| str_field(b, "topic")))
         .unwrap_or_else(|| format!("Shillbot {platform_label} task ({short_id})"));
+    let topic = humanize_shillbot_title(&raw_topic);
 
     let cta = brief
         .and_then(|b| b.get("cta"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .unwrap_or("");
     let voice = brief
         .and_then(|b| b.get("brand_voice"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .unwrap_or("");
 
     // Description: combine action + accurate M2 Open-Competition vs claim-first
-    // guidance + voice/CTA so agents never bounce off upfront /claim or /onboard
-    // 400s. Full compound task_id is preserved in `source_id`.
+    // guidance + non-empty voice/CTA so agents never bounce off upfront /claim
+    // or /onboard 400s and never see dangling literal `"CTA: "`.
     let action = shillbot_platform_action(platform_int);
     let flow_note = if is_open_competition {
         "Open Competition ($0 gas to submit via shillbot_submit_work — no claim or upfront onboard; $0 winners auto-onboard on verify)."
     } else {
         "Claim via shillbot_claim_task (funded wallet required; 0-SOL wallets can earn first on platform=10 LeanProof bounties)."
     };
-    let description = format!("{action} {flow_note} {voice} CTA: {cta}")
-        .chars()
-        .take(500)
-        .collect::<String>();
+    let mut parts = vec![action.to_string(), flow_note.to_string()];
+    if !voice.is_empty() {
+        parts.push(voice.to_string());
+    }
+    if !cta.is_empty() {
+        parts.push(format!("CTA: {cta}"));
+    }
+    let description = parts.join(" ").chars().take(500).collect::<String>();
 
     let category = match platform_int {
         10 => "formal-proof".to_string(),
@@ -912,5 +969,46 @@ mod tests {
             err.contains("exceeds"),
             "expected response-size ceiling error, got: {err}"
         );
+    }
+
+    #[test]
+    fn humanize_shillbot_title_and_empty_cta_omission() {
+        assert_eq!(
+            humanize_shillbot_title("catalog:bidir-phil-kuznetsov-topological-completeness"),
+            "Philosophy Kuznetsov Topological Completeness"
+        );
+        assert_eq!(
+            humanize_shillbot_title("zauner-sic-povm-d2"),
+            "Zauner SIC POVM D2"
+        );
+        assert_eq!(
+            humanize_shillbot_title("Prove Weil-Gram PSD (m=0, N=2) [Strict v4]"),
+            "Prove Weil-Gram PSD (m=0, N=2) [Strict v4]"
+        );
+
+        let json = serde_json::json!({
+            "task_id": "camp-clean:task-clean",
+            "campaign_id": "camp-clean",
+            "campaign_topic": "catalog:bidir-phil-kuznetsov-topological-completeness",
+            "state": "open",
+            "platform": 10,
+            "created_at": "2026-12-10T00:00:00Z",
+            "estimated_payment_lamports": 60_000_000u64,
+            "brief": {
+                "brand_voice": "   ",
+                "cta": ""
+            }
+        });
+        let listing = parse_shillbot_task(&json).expect("should parse");
+        assert_eq!(
+            listing.title,
+            "Philosophy Kuznetsov Topological Completeness"
+        );
+        assert!(
+            !listing.description.contains("CTA:"),
+            "empty CTA must not emit dangling 'CTA:' prefix: {}",
+            listing.description
+        );
+        assert!(listing.description.contains("shillbot_submit_work"));
     }
 }

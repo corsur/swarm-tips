@@ -1,39 +1,30 @@
-import { AnchorProvider, Program } from "@coral-xyz/anchor";
-import BN from "bn.js";
 import { Buffer } from "buffer";
-import { OracleJob } from "@switchboard-xyz/common/protos";
-import {
-  ComputeBudgetProgram,
+import type {
   Connection,
-  Keypair,
   PublicKey,
-  Secp256k1Program,
-  SystemProgram,
-  type Transaction,
+  Transaction,
   TransactionInstruction,
-  TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
+import {
+  SECP256K1_PROGRAM_ID_STR,
+  asSolanaPublicKey,
+  createTransactionInstruction,
+} from "../solana/primitives.js";
 import { buildInstruction, type Network, type VerifyBuild } from "./index.js";
 
-const ASSOCIATED_TOKEN_PROGRAM_ID = new PublicKey(
-  "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
-);
-const SPL_TOKEN_PROGRAM_ID = new PublicKey(
-  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-);
-const SOL_NATIVE_MINT = new PublicKey(
-  "So11111111111111111111111111111111111111112"
-);
-const SYSVAR_SLOT_HASHES = new PublicKey(
-  "SysvarS1otHashes111111111111111111111111111"
-);
-const SYSVAR_INSTRUCTIONS = new PublicKey(
-  "Sysvar1nstructions1111111111111111111111111"
-);
-const SWITCHBOARD_PROGRAMS: Record<Network, PublicKey> = {
-  mainnet: new PublicKey("SBondMDrcV3K4kxZR1HNVT7osZxAHVHgYXL5Ze1oMUv"),
-  devnet: new PublicKey("Aio4gaXjXzJNVLtzwtNVmSqGKpANtXhybbkhtAC94ji2"),
+const ASSOCIATED_TOKEN_PROGRAM_ID_STR =
+  "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const SPL_TOKEN_PROGRAM_ID_STR =
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const SOL_NATIVE_MINT_STR = "So11111111111111111111111111111111111111112";
+const SYSVAR_SLOT_HASHES_STR =
+  "SysvarS1otHashes111111111111111111111111111";
+const SYSVAR_INSTRUCTIONS_STR =
+  "Sysvar1nstructions1111111111111111111111111";
+const SWITCHBOARD_PROGRAM_STRS: Record<Network, string> = {
+  mainnet: "SBondMDrcV3K4kxZR1HNVT7osZxAHVHgYXL5Ze1oMUv",
+  devnet: "Aio4gaXjXzJNVLtzwtNVmSqGKpANtXhybbkhtAC94ji2",
 };
 
 const CROSSBAR_URL = "https://crossbar.switchboard.xyz";
@@ -71,20 +62,49 @@ async function jsonResponse<T>(response: Response, description: string): Promise
   return (await response.json()) as T;
 }
 
-function encodeOracleJob(job: unknown): string {
-  const encoded = OracleJob.encodeDelimited(
-    OracleJob.fromObject(job as Record<string, unknown>)
-  ).finish();
-  return Buffer.from(encoded).toString("base64");
+async function loadSwitchboardPeerDeps() {
+  try {
+    const [anchorMod, bnMod, protosMod, web3Mod] = await Promise.all([
+      import("@coral-xyz/anchor"),
+      import("bn.js"),
+      import("@switchboard-xyz/common/protos"),
+      import("@solana/web3.js"),
+    ]);
+    const BN = ((bnMod as unknown as { default?: unknown }).default ??
+      bnMod) as new (value: string | number) => unknown;
+    return {
+      AnchorProvider: anchorMod.AnchorProvider,
+      Program: anchorMod.Program,
+      BN,
+      OracleJob: protosMod.OracleJob,
+      web3: web3Mod,
+    };
+  } catch (err) {
+    throw new Error(
+      `buildSwitchboardCrankAndVerify requires optional peer dependencies (@solana/web3.js, @coral-xyz/anchor, bn.js, @switchboard-xyz/common): ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
 }
 
 async function fetchConsensus(
+  OracleJob: {
+    encodeDelimited(msg: unknown): { finish(): Uint8Array };
+    fromObject(obj: Record<string, unknown>): unknown;
+  },
   network: Network,
   jobs: unknown[],
   maxVariance: number,
   minResponses: number,
   taskId: string
 ): Promise<SwitchboardConsensusResponse> {
+  const encodeOracleJob = (job: unknown): string => {
+    const encoded = OracleJob.encodeDelimited(
+      OracleJob.fromObject(job as Record<string, unknown>)
+    ).finish();
+    return Buffer.from(encoded).toString("base64");
+  };
   const gateways = await jsonResponse<string[]>(
     await fetch(`${CROSSBAR_URL}/gateways?network=${network}`),
     "Switchboard gateway discovery"
@@ -179,18 +199,11 @@ export function buildSecp256k1Instruction(
     blockOffset += signatureBlockSize;
   });
   data.set(message, messageOffset);
-  return new TransactionInstruction({
-    programId: Secp256k1Program.programId,
+  return createTransactionInstruction({
+    programId: asSolanaPublicKey(SECP256K1_PROGRAM_ID_STR),
     keys: [],
     data: Buffer.from(data),
-  });
-}
-
-function associatedTokenAddress(mint: PublicKey, owner: PublicKey): PublicKey {
-  return PublicKey.findProgramAddressSync(
-    [owner.toBuffer(), SPL_TOKEN_PROGRAM_ID.toBuffer(), mint.toBuffer()],
-    ASSOCIATED_TOKEN_PROGRAM_ID
-  )[0];
+  }) as unknown as TransactionInstruction;
 }
 
 export interface SwitchboardVerifyRequest {
@@ -212,7 +225,31 @@ export interface SwitchboardVerifyRequest {
 export async function buildSwitchboardCrankAndVerify(
   request: SwitchboardVerifyRequest
 ): Promise<VersionedTransaction> {
-  const switchboardProgramId = SWITCHBOARD_PROGRAMS[request.network];
+  const { AnchorProvider, Program, BN, OracleJob, web3 } =
+    await loadSwitchboardPeerDeps();
+  const {
+    ComputeBudgetProgram,
+    Keypair,
+    PublicKey: Web3PublicKey,
+    SystemProgram,
+    TransactionMessage,
+    VersionedTransaction: Web3VersionedTransaction,
+  } = web3;
+  const ASSOCIATED_TOKEN_PROGRAM_ID = new Web3PublicKey(ASSOCIATED_TOKEN_PROGRAM_ID_STR);
+  const SPL_TOKEN_PROGRAM_ID = new Web3PublicKey(SPL_TOKEN_PROGRAM_ID_STR);
+  const SOL_NATIVE_MINT = new Web3PublicKey(SOL_NATIVE_MINT_STR);
+  const SYSVAR_SLOT_HASHES = new Web3PublicKey(SYSVAR_SLOT_HASHES_STR);
+  const SYSVAR_INSTRUCTIONS = new Web3PublicKey(SYSVAR_INSTRUCTIONS_STR);
+  const switchboardProgramId = new Web3PublicKey(
+    SWITCHBOARD_PROGRAM_STRS[request.network]
+  );
+
+  const associatedTokenAddress = (mint: PublicKey, owner: PublicKey): PublicKey =>
+    Web3PublicKey.findProgramAddressSync(
+      [owner.toBuffer(), SPL_TOKEN_PROGRAM_ID.toBuffer(), mint.toBuffer()],
+      ASSOCIATED_TOKEN_PROGRAM_ID
+    )[0];
+
   const dummy = Keypair.generate();
   const signDummy = async <T extends Transaction | VersionedTransaction>(transaction: T): Promise<T> => {
     if ("partialSign" in transaction) transaction.partialSign(dummy);
@@ -247,6 +284,7 @@ export async function buildSwitchboardCrankAndVerify(
     throw new Error(`no Switchboard jobs for feed ${feedHashHex}`);
 
   const response = await fetchConsensus(
+    OracleJob,
     request.network,
     jobs,
     feedData.maxVariance.toNumber() / 1e9,
@@ -272,17 +310,17 @@ export async function buildSwitchboardCrankAndVerify(
   );
   const queuePubkey = feedData.queue;
   const oraclePubkeys = response.oracle_responses.map(
-    (oracle) => new PublicKey(Buffer.from(oracle.oracle_pubkey, "hex"))
+    (oracle) => new Web3PublicKey(Buffer.from(oracle.oracle_pubkey, "hex"))
   );
   const oracleStats = oraclePubkeys.map(
     (oracle: PublicKey) =>
-      PublicKey.findProgramAddressSync(
+      Web3PublicKey.findProgramAddressSync(
         [Buffer.from("OracleStats"), oracle.toBuffer()],
         switchboardProgramId
       )[0]
   );
   const feeds = response.median_responses.map((median) =>
-    median.feed_hash === feedHashHex ? request.feed : PublicKey.default
+    median.feed_hash === feedHashHex ? request.feed : Web3PublicKey.default
   );
   const submit = program.instruction.pullFeedSubmitResponseConsensus(
     {
@@ -294,7 +332,7 @@ export async function buildSwitchboardCrankAndVerify(
     {
       accounts: {
         queue: queuePubkey,
-        programState: PublicKey.findProgramAddressSync(
+        programState: Web3PublicKey.findProgramAddressSync(
           [Buffer.from("STATE")],
           switchboardProgramId
         )[0],
@@ -329,7 +367,7 @@ export async function buildSwitchboardCrankAndVerify(
     action: "verify",
     wallet: request.payer.toBase58(),
     network: request.network,
-    recentBlockhash: PublicKey.default.toBase58(),
+    recentBlockhash: Web3PublicKey.default.toBase58(),
     taskPda: request.taskPda.toBase58(),
     switchboardFeed: request.feed.toBase58(),
     compositeScore: request.compositeScore.toString(),
@@ -344,5 +382,5 @@ export async function buildSwitchboardCrankAndVerify(
     recentBlockhash: blockhash,
     instructions: [...compute, secp, submit, verify],
   }).compileToV0Message();
-  return new VersionedTransaction(message);
+  return new Web3VersionedTransaction(message);
 }

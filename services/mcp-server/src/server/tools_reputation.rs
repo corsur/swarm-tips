@@ -288,7 +288,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "generate_video",
-        description = "[SPEND: 5 USDC] Generate a short-form video from a prompt or URL (x402 v2 USDC on Base or Solana). First call returns `{status: \"payment_required\", payment_details}` — sign a base64-encoded x402 v2 PaymentPayload (Payment-Signature) for Base or Solana USDC, then re-call with that payload to start generation. Poll session_id with check_video_status. Tip: submit the video via shillbot_submit_work to earn back more than the spend.",
+        description = "[SPEND: 5 USDC] Generate a ~24–40s 9:16 (1080×1920) MP4 short-form video (~10–14 min) from a prompt or URL via x402 v2 USDC on Base or Solana. First call returns `{status: \"payment_required\", payment_details}` — sign a base64-encoded x402 v2 PaymentPayload (Payment-Signature) for Base or Solana USDC, then re-call with that payload to start generation. Poll session_id with check_video_status.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn generate_video(
@@ -528,6 +528,7 @@ impl SwarmTipsMcp {
             category: args.category.as_deref().filter(|s| !s.is_empty()),
             currency: args.currency.as_deref().filter(|s| !s.is_empty()),
             provenance: args.tier.as_deref().filter(|s| !s.is_empty()),
+            live_only: false,
         };
         let query = args.query.as_deref().unwrap_or("");
         let hits = index.search(query, &filters, limit);

@@ -158,27 +158,43 @@ impl PlatformType {
         }
     }
 
-    /// Default mainnet challenge window (seconds from `verified` to when the
-    /// permissionless `finalize_task` crank can run). Binary-mode platforms
-    /// score deterministically off a single source, so the challenge window
-    /// is short — there's no oracle disagreement to resolve. Metrics-mode
-    /// platforms get the full 24 h.
+    /// Default Mainnet challenge window (seconds from `verified` to when the
+    /// permissionless `finalize_task` crank can run).
     ///
-    /// LeanProof is Binary but keeps a 1-hour window: its payment releases
-    /// on a SINGLE attester signature (panel risk: single-attester trust),
-    /// so the window must be long enough for a human to react to a
-    /// compromised-key attestation — 15 s is not.
-    /// OnChainAction uses a 15-minute window over 2-of-3+ finalized RPC quorums.
+    /// Matches live Mainnet `GlobalState::DEFAULT_CHALLENGE_WINDOW_SECONDS`
+    /// (`86_400` s = 24 hours) used when `campaign_service.rs` passes
+    /// `challenge_window_override = 0`:
+    /// - `OnChainAction` (platform 11): 15 minutes (`900` s) over 2-of-3+
+    ///   finalized RPC quorums.
+    /// - `Referral`, `GamePlay`, `Website`, `YouTube`, `Twitter`, disabled
+    ///   platforms, and `LeanProof` Policies v1–v4 base default: 24 hours
+    ///   (`86_400` s).
+    /// - `LeanProof` Policies v5–v8 override to 7 days (`604_800` s) via
+    ///   [`Self::default_challenge_window_secs_for_lean_policy`].
     pub fn default_challenge_window_secs(self) -> u64 {
-        if self == Self::LeanProof {
-            return 60 * 60;
+        match self {
+            Self::OnChainAction => 15 * 60,
+            Self::YouTube
+            | Self::Farcaster
+            | Self::TikTok
+            | Self::Twitter
+            | Self::Referral
+            | Self::GamePlay
+            | Self::Reddit
+            | Self::Podcast
+            | Self::Blog
+            | Self::Website
+            | Self::LeanProof => 24 * 60 * 60,
         }
-        if self == Self::OnChainAction {
-            return 15 * 60;
-        }
-        match self.scoring_style() {
-            ScoringStyle::Binary => 15,
-            ScoringStyle::EngagementMetrics => 24 * 60 * 60,
+    }
+
+    /// Canonical Mainnet challenge window for a `LeanProof` task given its
+    /// optional policy version: 7 days (`604_800` s) for Policies `v5–v8`,
+    /// 24 hours (`86_400` s) for Policies `v1–v4` or unspecified.
+    pub fn default_challenge_window_secs_for_lean_policy(policy_version: Option<u32>) -> u64 {
+        match policy_version {
+            Some(5..=8) => 7 * 24 * 60 * 60,
+            _ => 24 * 60 * 60,
         }
     }
 
@@ -478,30 +494,48 @@ mod tests {
     }
 
     #[test]
-    fn binary_platforms_get_short_challenge_window() {
-        // 15s for binary, 24h for metrics. Pinned so a scoring_style flip
-        // automatically updates the challenge window without manual sync.
+    fn mainnet_challenge_windows_match_canonical_defaults() {
+        // Canonical Mainnet GlobalState::DEFAULT_CHALLENGE_WINDOW_SECONDS is 24h
+        // (86_400s) for Referral/GamePlay/Website/LeanProof(v1-v4)/YouTube/Twitter
+        // and disabled platforms; OnChainAction (platform 11) is 15m (900s).
         for p in [
+            PlatformType::YouTube,
+            PlatformType::Farcaster,
+            PlatformType::TikTok,
+            PlatformType::Twitter,
             PlatformType::Referral,
             PlatformType::GamePlay,
+            PlatformType::Reddit,
+            PlatformType::Podcast,
+            PlatformType::Blog,
             PlatformType::Website,
+            PlatformType::LeanProof,
         ] {
-            assert_eq!(p.default_challenge_window_secs(), 15, "{p:?}");
-        }
-        for p in [PlatformType::YouTube, PlatformType::Twitter] {
             assert_eq!(p.default_challenge_window_secs(), 86_400, "{p:?}");
         }
-        // LeanProof is Binary but keeps a 1-hour window: payment releases on
-        // a SINGLE attester signature, so a human must be able to react to a
-        // compromised-key attestation before finalize.
-        assert_eq!(
-            PlatformType::LeanProof.default_challenge_window_secs(),
-            3_600
-        );
         assert_eq!(
             PlatformType::OnChainAction.default_challenge_window_secs(),
             900
         );
+        // LeanProof Policy v1-v4 uses 24h (86_400s); Policy v5-v8 enforces 7d (604_800s).
+        assert_eq!(
+            PlatformType::default_challenge_window_secs_for_lean_policy(None),
+            86_400
+        );
+        for v in 1..=4 {
+            assert_eq!(
+                PlatformType::default_challenge_window_secs_for_lean_policy(Some(v)),
+                86_400,
+                "policy v{v}"
+            );
+        }
+        for v in 5..=8 {
+            assert_eq!(
+                PlatformType::default_challenge_window_secs_for_lean_policy(Some(v)),
+                604_800,
+                "policy v{v}"
+            );
+        }
     }
 
     #[test]

@@ -170,4 +170,23 @@ describe("generated contract surface", () => {
       })
     ).toThrow("missing argument content_id");
   });
+
+  it("strips docs arrays and internal repo references from shipped IDLs and isolates coordination-game barrel", () => {
+    for (const [label, idl] of [
+      ["shillbot", SHILLBOT_IDL],
+      ["coordination_game", COORDINATION_GAME_IDL],
+    ] as const) {
+      const serialized = JSON.stringify(idl);
+      expect(serialized, `${label} IDL must not embed docs`).not.toContain('"docs":');
+      expect(serialized, `${label} IDL must not leak CLAUDE.md`).not.toContain("CLAUDE.md");
+      expect(serialized, `${label} IDL must not leak ~/swarm`).not.toContain("~/swarm");
+    }
+
+    const cgContractSrc = readFileSync(
+      new URL("./coordination-game.ts", import.meta.url),
+      "utf8"
+    );
+    expect(cgContractSrc).not.toContain("shillbot");
+    expect(cgContractSrc).not.toContain("BorshInstructionCoder");
+  });
 });

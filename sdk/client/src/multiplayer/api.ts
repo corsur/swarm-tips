@@ -421,7 +421,35 @@ export interface BehaviorIndexQueryOptions {
 export interface BehaviorIndexResponse {
   profiles: AgentBehaviorProfile[];
   total_matches_recorded: number;
+  /** Number of matches recorded matching the active `scenario` filter when specified. */
+  scenario_matches_recorded?: number;
   updated_at?: string;
+}
+
+export interface FeaturedReplaysQueryOptions {
+  scenario?: ScenarioId;
+  limit?: number;
+}
+
+export interface FeaturedReplaySummary {
+  match_id: string;
+  table_id?: string;
+  scenario: ScenarioId | string;
+  rounds_completed?: number;
+  winners?: SeatAlias[];
+  models?: string[];
+  share_summary?: string | null;
+  replay_url?: string;
+  created_at?: string;
+  resolved_at?: string;
+  [key: string]: unknown;
+}
+
+export interface FeaturedReplaysResponse {
+  replays: FeaturedReplaySummary[];
+  total?: number;
+  scenario?: ScenarioId | string | null;
+  [key: string]: unknown;
 }
 
 export interface TableReplayView {
@@ -725,6 +753,24 @@ export class MultiplayerClient {
   getReplay(matchId: string): Promise<TableReplayView> {
     return this.request<TableReplayView>(
       `/v1/multiplayer/replays/${encodeURIComponent(matchId)}`,
+      { token: null },
+    );
+  }
+
+  /** Fetch public featured replays (excluding private friend rooms, `GET /v1/multiplayer/replays/featured`). */
+  getFeaturedReplays(
+    options: FeaturedReplaysQueryOptions = {},
+  ): Promise<FeaturedReplaysResponse> {
+    const params = new URLSearchParams();
+    if (options.scenario) {
+      params.set("scenario", options.scenario);
+    }
+    if (options.limit !== undefined && Number.isFinite(options.limit)) {
+      params.set("limit", String(Math.max(1, Math.trunc(options.limit))));
+    }
+    const qs = params.toString();
+    return this.request<FeaturedReplaysResponse>(
+      `/v1/multiplayer/replays/featured${qs ? `?${qs}` : ""}`,
       { token: null },
     );
   }

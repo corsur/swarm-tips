@@ -11,7 +11,10 @@ import {
   type Commitment,
   type VersionedTransaction,
 } from "@solana/web3.js";
-import { COORDINATION_GAME_IDL, type CoordinationGame } from "../contracts/index.js";
+import {
+  COORDINATION_GAME_IDL,
+  type CoordinationGame,
+} from "../contracts/coordination-game.js";
 import { SwarmClientError } from "../errors.js";
 import {
   COORDINATION_GAME_TOURNAMENT_ID,
