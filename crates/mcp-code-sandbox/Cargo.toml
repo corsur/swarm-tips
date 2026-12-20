@@ -16,7 +16,9 @@ default = ["runtime"]
 # `client`, and `slots` without pulling Wasmtime/Cranelift into `combined-api`.
 runtime = [
     "dep:axum",
+    "dep:base64",
     "dep:hex",
+    "dep:jsonwebtoken",
     "dep:sha2",
     "dep:tracing-subscriber",
     "dep:wasmtime",
@@ -31,9 +33,11 @@ all = "deny"
 [dependencies]
 anyhow = { workspace = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
+base64 = { version = "0.22", optional = true }
 futures-util = "0.3"
 hex = { version = "0.4", optional = true }
 http = "1"
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { version = "0.10", optional = true }
@@ -50,4 +54,5 @@ wasmtime = { version = "36.0.24", default-features = false, optional = true, fea
 ] }
 
 [dev-dependencies]
+aws-lc-rs = "1"
 tokio = { workspace = true, features = ["test-util", "macros"] }

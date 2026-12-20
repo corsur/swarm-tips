@@ -416,7 +416,78 @@ pub fn replace_marked_block(existing: &str, rendered_block: &str) -> Result<Stri
     Ok(updated)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditStalenessEntry {
+    pub id: String,
+    pub audit_commit: String,
+    pub modified_files: Vec<String>,
+}
+
+/// Inspect every `in_scope` component against its recorded `audit_commit` via
+/// `git diff --name-only <audit_commit>..HEAD -- <paths>` and return any
+/// components whose audited paths have changed since `audit_commit`.
+pub fn check_audit_staleness(
+    repo_root: &Path,
+    policy: &BountyScopePolicy,
+) -> Result<Vec<AuditStalenessEntry>> {
+    let mut stale = Vec::new();
+    for comp in &policy.components {
+        if comp.status != ScopeStatus::InScope {
+            continue;
+        }
+        let Some(audit_commit) = comp.audit_commit.as_deref() else {
+            continue;
+        };
+        let range = format!("{audit_commit}..HEAD");
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(repo_root)
+            .arg("diff")
+            .arg("--name-only")
+            .arg(&range)
+            .arg("--");
+        for rel in &comp.paths {
+            cmd.arg(rel);
+        }
+        let output = cmd.output().with_context(|| {
+            format!(
+                "failed to run git diff for audit staleness check on component {:?}",
+                comp.id
+            )
+        })?;
+        ensure!(
+            output.status.success(),
+            "git diff {range} failed for component {:?}: {}",
+            comp.id,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let modified_files: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !modified_files.is_empty() {
+            stale.push(AuditStalenessEntry {
+                id: comp.id.clone(),
+                audit_commit: audit_commit.to_string(),
+                modified_files,
+            });
+        }
+    }
+    Ok(stale)
+}
+
+#[cfg(test)]
 pub fn run_sync_bounty_scope(repo_root: &Path, check_only: bool) -> Result<()> {
+    run_sync_bounty_scope_with_options(repo_root, check_only, false)
+}
+
+pub fn run_sync_bounty_scope_with_options(
+    repo_root: &Path,
+    check_only: bool,
+    fail_on_stale_audit: bool,
+) -> Result<()> {
     let policy = load_bounty_scope(repo_root)?;
     validate_bounty_scope(repo_root, &policy)?;
 
@@ -431,6 +502,27 @@ pub fn run_sync_bounty_scope(repo_root: &Path, check_only: bool) -> Result<()> {
             existing == expected,
             "{SECURITY_MD_REL_PATH} is out of sync with {BOUNTY_SCOPE_REL_PATH}; run `cargo run --locked -p xtask -- sync-bounty-scope`"
         );
+        if let Ok(stale) = check_audit_staleness(repo_root, &policy) {
+            if !stale.is_empty() {
+                for entry in &stale {
+                    eprintln!(
+                        "WARN: in_scope component `{}` has {} file(s) modified since audit_commit `{}` (e.g. {})",
+                        entry.id,
+                        entry.modified_files.len(),
+                        &entry.audit_commit[..12.min(entry.audit_commit.len())],
+                        entry.modified_files.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
+                if fail_on_stale_audit {
+                    bail!(
+                        "{} in_scope component(s) have files modified since audit_commit; re-audit and promote audit_commit or demote to pre_audit",
+                        stale.len()
+                    );
+                }
+            }
+        } else if fail_on_stale_audit {
+            bail!("unable to evaluate git diff audit staleness (shallow clone or missing commit)");
+        }
         println!(
             "OK: {} ({} components) and {} are valid and in sync.",
             BOUNTY_SCOPE_REL_PATH,
@@ -545,6 +637,29 @@ mod tests {
         assert!(
             err.contains("evm/src/ShillbotEscrow.sol"),
             "expected missing component error for ShillbotEscrow.sol, got: {err}"
+        );
+    }
+
+    #[test]
+    fn audit_staleness_check_detects_post_audit_modifications_and_passes_at_head() {
+        let root = repo_root();
+        let head_out = std::process::Command::new("git")
+            .args(["-C", &root.to_string_lossy(), "rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse HEAD");
+        assert!(head_out.status.success());
+        let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+        let mut policy = load_bounty_scope(&root).expect("load policy");
+        for comp in &mut policy.components {
+            if comp.status == ScopeStatus::InScope {
+                comp.audit_commit = Some(head_sha.clone());
+            }
+        }
+        let stale_at_head = check_audit_staleness(&root, &policy).expect("staleness check at HEAD");
+        assert!(
+            stale_at_head.is_empty(),
+            "components audited at HEAD must report zero stale files, got: {stale_at_head:?}"
         );
     }
 }

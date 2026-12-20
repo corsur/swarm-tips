@@ -3490,10 +3490,13 @@ name = "mcp-code-sandbox"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "hex",
  "http",
+ "jsonwebtoken",
  "serde",
  "serde_json",
  "sha2 0.10.9",

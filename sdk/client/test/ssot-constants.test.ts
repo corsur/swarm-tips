@@ -171,5 +171,21 @@ describe("SSOT generated constants parity", () => {
     }
     expect(SWARM_CODEMODE_DTS).not.toContain("batch_rpm");
     expect(SWARM_CODEMODE_DTS).not.toContain("max_reputation_subcalls");
+
+    const codemodeSrc = readFileSync(
+      resolve(REPO_ROOT, "sdk/client/src/codemode/index.ts"),
+      "utf8",
+    );
+    expect(codemodeSrc).not.toContain("batch_rpm");
+    expect(codemodeSrc).toContain('from "../generated/openapi.js"');
+
+    const { CODE_MODE_TIER_QUOTAS } = await import("../src/codemode/index.js");
+    const rustCodeMode = readFileSync(
+      resolve(REPO_ROOT, "services/mcp-server/src/code_mode.rs"),
+      "utf8",
+    );
+    expect(rustCodeMode).toContain("batch_ip_ceiling_per_min: Some(120)");
+    expect(CODE_MODE_TIER_QUOTAS.wallet_verified.batchIpBound).toBe(true);
+    expect(CODE_MODE_TIER_QUOTAS.wallet_verified.batchIpCeilingRpm).toBe(120);
   });
 });

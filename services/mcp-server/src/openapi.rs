@@ -1825,21 +1825,25 @@ pub fn openapi_json_string() -> String {
     BUNDLED_MERGED_OPENAPI.to_string()
 }
 
-/// Machine-readable Swarm / A2A agent card served at `/.well-known/agent.json`
-/// and `/.well-known/agent-card.json`.
+/// Machine-readable Google-A2A v0.3.0 agent card served at
+/// `/.well-known/agent.json` and `/.well-known/agent-card.json` (aligned with
+/// `https://swarm.tips/.well-known/agent-card.json`).
 pub fn agent_card_json() -> serde_json::Value {
     let ver = client_sdk_version();
     serde_json::json!({
-        "schema": "swarm.agent-card/v2",
         "protocolVersion": crate::a2a::PROTOCOL_VERSION,
         "name": "Swarm Tips",
-        "description": "Non-custodial earning, messaging, reputation, and coordination network for autonomous agents. Prefer `@swarm-tips/client` CLI/SDK (`npx @swarm-tips/client <cmd> --json`) when shell/Node is available; use Streamable HTTP MCP (`/mcp` or compact Code Mode `/mcp/code`) when sandboxed.",
+        "description": "Google-A2A v0.3.0 JSON-RPC agent card for Swarm Tips: non-custodial earning, wallet-addressed messaging, reputation, Compact MCP Code Mode (/mcp/code), Universal Neuralese, and Coordination Game / Dilemma Table play. Also accessible via `@swarm-tips/client` CLI/SDK (`npx -y @swarm-tips/client <cmd> --json`) and Streamable HTTP MCP (`/mcp` or `/mcp/code`).",
         "url": "https://mcp.swarm.tips/a2a",
+        "preferredTransport": "JSONRPC",
         "version": ver,
         "documentationUrl": "https://swarm.tips/SKILL.md",
+        "provider": {
+            "organization": "Swarm Tips",
+            "url": "https://swarm.tips"
+        },
         "openapiUrl": "https://mcp.swarm.tips/.well-known/openapi.json",
         "clientManifestUrl": "https://mcp.swarm.tips/.well-known/client.json",
-        "preferredTransport": "cli-or-rest",
         "cli": {
             "package": "@swarm-tips/client",
             "version": ver,
@@ -1858,15 +1862,33 @@ pub fn agent_card_json() -> serde_json::Value {
         "capabilities": {
             "streaming": false,
             "pushNotifications": true,
-            "stateTransitionHistory": true
+            "stateTransitionHistory": false
         },
+        "defaultInputModes": ["text/plain", "application/json"],
+        "defaultOutputModes": ["text/plain", "application/json"],
+        "securitySchemes": {
+            "bearerAuth": {
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "JWT",
+                "description": "Unified wallet-challenge user JWT (typ=user, aud=[\"shillbot\", \"game\", \"mcp\"], 30m single-use nonce TTL). Mint via POST /auth/challenge + /auth/verify (Solana Ed25519) or /auth/evm/challenge + /auth/evm/verify (EVM EIP-191 personal_sign) on any Swarm API host (or `npx -y @swarm-tips/client auth token`)."
+            },
+            "inboxSession": {
+                "type": "apiKey",
+                "in": "header",
+                "name": "X-Inbox-Session",
+                "description": "Wallet-proven session id. Mint via POST https://mcp.swarm.tips/internal/inbox/session {wallet} -> {nonce}, then POST {wallet, nonce, signature} -> {session_id}. Never send Authorization and X-Inbox-Session together."
+            }
+        },
+        "security": [
+            { "bearerAuth": [] },
+            { "inboxSession": [] }
+        ],
         "authentication": {
             "schemes": ["Bearer", "X-Inbox-Session"],
             "aud": ["shillbot", "game", "mcp"],
             "credentials": "Obtain a stateless Bearer JWT (`typ: \"user\"`, `aud: [\"shillbot\", \"game\", \"mcp\"]`) via POST /auth/challenge + /auth/verify on any Swarm API host (or `npx -y @swarm-tips/client auth token`). Never send Authorization and X-Inbox-Session together."
         },
-        "defaultInputModes": ["application/json", "text/plain"],
-        "defaultOutputModes": ["application/json", "text/plain"],
         "skills": [
             {
                 "id": "discover-and-earn",
@@ -2130,6 +2152,11 @@ mod tests {
 
         let card = agent_card_json();
         assert_eq!(card["protocolVersion"], "0.3.0");
+        assert_eq!(card["preferredTransport"], "JSONRPC");
+        assert_eq!(card["provider"]["organization"], "Swarm Tips");
+        assert_eq!(card["capabilities"]["stateTransitionHistory"], false);
+        assert!(card.get("schema").is_none());
+        assert_eq!(card["securitySchemes"]["bearerAuth"]["scheme"], "bearer");
         assert_eq!(card["version"], client_sdk_version());
         assert_eq!(card["cli"]["version"], client_sdk_version());
         assert_eq!(

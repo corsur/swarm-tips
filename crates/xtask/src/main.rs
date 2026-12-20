@@ -89,12 +89,18 @@ fn dispatch(args: &[String]) -> Result<()> {
         }
         "sync-bounty-scope" => {
             let root = workspace_root()?;
-            let check_only = match rest {
-                [] => false,
-                [flag] if flag == "--check" => true,
+            let (check_only, fail_on_stale) = match rest {
+                [] => (false, false),
+                [flag] if flag == "--check" => (true, false),
+                [a, b]
+                    if (a == "--check" && b == "--fail-on-stale")
+                        || (a == "--fail-on-stale" && b == "--check") =>
+                {
+                    (true, true)
+                }
                 _ => bail!("{USAGE}"),
             };
-            bounty_scope::run_sync_bounty_scope(&root, check_only)
+            bounty_scope::run_sync_bounty_scope_with_options(&root, check_only, fail_on_stale)
         }
         "check-constants" => {
             ensure!(rest.is_empty(), "{USAGE}");
