@@ -131,11 +131,11 @@
     "provenance": true
   },
   "dependencies": {
-    "@noble/curves": "^2.4.0",
-    "@noble/hashes": "^2.4.0",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
     "bs58": "^6.0.0",
     "buffer": "^6.0.3",
-    "js-sha256": "^0.11.0"
+    "js-sha256": "^0.12.0"
   },
   "peerDependencies": {
     "@coral-xyz/anchor": "^0.32.1",
@@ -169,13 +169,13 @@
     "@coral-xyz/anchor": "^0.32.1",
     "@solana/web3.js": "^1.99.0",
     "@switchboard-xyz/common": "^5.8.5",
-    "@types/node": "^22.19.15",
+    "@types/node": "^22.20.8",
     "bn.js": "^5.2.5",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2",
-    "viem": "^2.57.2",
-    "vite": "^8.3.2",
-    "vitest": "^5.0.3",
+    "viem": "^2.58.13",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2",
     "wagmi": "^2.19.5"
   },
   "engines": {
