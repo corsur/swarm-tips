@@ -1,17 +1,18 @@
-//! Combinatorial Tier-1 verification matrix for MCP Code Mode Phase 2.
+//! Combinatorial Tier-1 verification matrix for MCP Code Mode (Phases 2–4).
 //!
 //! Covers every Cartesian invariant required by Consensus Plan v3:
 //! 1. All 4 `SenderTier` levels (`Unproven`, `SessionVerified`, `WalletVerified`,
 //!    `Reputable` via EigenTrust >= 1e-3 AND via `bug_bounties_received > 0`) ×
-//!    `search_tools` / `batch_read` / REST `/v1/code/*` quotas, monotonicity,
-//!    per-tier rate limits (`IP`, `IP+wallet`, `wallet`), and structured recovery envelopes.
+//!    `search_tools` / `batch_read` / `execute_code` / REST `/v1/code/*` quotas,
+//!    monotonicity, per-tier rate limits (`IP`, `IP+wallet`, `wallet`), and structured
+//!    recovery envelopes.
 //! 2. Exhaustive non-`readOnlyHint` rejection across EVERY declared non-read tool
 //!    in `SwarmTipsMcp::declared_tools()` × all 4 tiers (including `Economics::Free`
 //!    mutators), plus atomic pre-validation on mixed batches and recursion blocking.
 //! 3. All 3 surfaces (`Swarm`, `Shillbot`, `Game`) × `search_surface_tools`
 //!    (`category × read_only × limit × query`), `render_surface_dts`, `/mcp/code`
-//!    MCP tool isolation (`[search_tools, batch_read]`, `< 6 KiB`), and `/mcp`
-//!    surface non-interference (51 Swarm tools, zero code-mode leakage).
+//!    MCP tool isolation (`[search_tools, batch_read, execute_code]`, `< 6 KiB`), and
+//!    `/mcp` surface non-interference (51 Swarm tools, zero code-mode leakage).
 //! 4. Reputation/RPC sub-call cap (`<= 3` across all 4 `REPUTATION_RPC_SUBCALL_TOOLS`),
 //!    case-normalized in-batch wallet & `list_extensions` deduplication, real
 //!    `MAX_CONCURRENT_SUBCALLS <= 2` concurrency high-water-mark proof via delayed
@@ -24,9 +25,9 @@
 //!    - `read_agent_state` LRU isolates caches per `rpc_url` and skips repeat RPCs.
 //!    - `SenderTierCache` enforces LRU eviction, TTL expiration, fail-open to `Unproven`
 //!      without cache poisoning, and zero `agent_reputation`/`trust_edges` writes.
-//! 6. End-to-end REST parity HTTP handlers (`POST /v1/code/search` &
-//!    `POST /v1/code/batch-read`) across all 3 `Host` headers, 4 tiers, `Retry-After`
-//!    on 429, malformed JSON (400), and >64 KiB payload rejection (413).
+//! 6. End-to-end REST parity HTTP handlers (`POST /v1/code/{search,batch-read,execute,external-fetch}`)
+//!    across all 3 `Host` headers, 4 tiers, `Retry-After` on 429, malformed JSON (400),
+//!    and >64 KiB payload rejection (413).
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -200,7 +200,7 @@
         "xtask-guards.yml",
         "neuralese-parity.yml"
       ],
-      "notes": "Experimental latent tensor wire protocol (<5 organic external peers). Cash bounties OFF until internal audit + organic usage + founder promotion."
+      "notes": "Experimental latent tensor wire protocol. Cash bounties OFF until blind internal audit + founder promotion."
     },
     {
       "id": "vow-verifier-py",

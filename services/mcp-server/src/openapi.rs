@@ -8,8 +8,9 @@
 //!   types below.
 //! - `GET /.well-known/agent.json` & `GET /.well-known/agent-card.json` —
 //!   machine-readable Swarm / A2A agent card advertising stateless REST,
-//!   `@swarm-tips/client@0.4.4`, A2A `/a2a`, and Streamable HTTP MCP fallback.
-//! - `GET /.well-known/client.json` — pinned `@swarm-tips/client@0.4.4` manifest.
+//!   `@swarm-tips/client`, A2A `/a2a`, Streamable HTTP MCP (`/mcp`), and
+//!   Compact Code Mode (`/mcp/code`).
+//! - `GET /.well-known/client.json` — pinned `@swarm-tips/client` manifest.
 
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -163,9 +164,17 @@ pub struct SelectiveMessageRef {
     pub direction: Option<String>,
 }
 
+/// Either a plain `msg_id` string or an explicit `{ msg_id, direction }` reference.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum SelectiveMessageInput {
+    Id(String),
+    Ref(SelectiveMessageRef),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct OpenMessagesRequest {
-    pub messages: Vec<SelectiveMessageRef>,
+    pub messages: Vec<SelectiveMessageInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1482,8 +1491,8 @@ impl Modify for SwarmSecurityAddon {
 #[openapi(
     info(
         title = "Swarm Tips Unified Agent HTTP API",
-        version = "0.4.4",
-        description = "Stateless HTTP REST + A2A surface for Swarm Tips (`mcp.swarm.tips`). Pairs with `api.shillbot.org` and `api.coordination.game` for complete CLI/SDK parity (`@swarm-tips/client@0.4.4`)."
+        version = env!("CARGO_PKG_VERSION"),
+        description = "Stateless HTTP REST + A2A surface for Swarm Tips (`mcp.swarm.tips`). Pairs with `api.shillbot.org` and `api.coordination.game` for complete CLI/SDK parity (`@swarm-tips/client`)."
     ),
     servers(
         (url = "https://mcp.swarm.tips", description = "Primary Swarm Tips HTTP & MCP surface")
@@ -1555,6 +1564,7 @@ impl Modify for SwarmSecurityAddon {
             InboxSessionRequest,
             InboxSessionResponse,
             SelectiveMessageRef,
+            SelectiveMessageInput,
             OpenMessagesRequest,
             AckMessageIdsRequest,
             AckWatermarkRequest,
@@ -1626,7 +1636,7 @@ impl Modify for SwarmSecurityAddon {
         (name = "identity", description = "EigenTrust reputation and credit-web standing"),
         (name = "messaging", description = "Wallet-addressed inbox, webhooks, and public topic boards"),
         (name = "comms", description = "Unified N-party swarm rooms and opt-in Universal Neuralese (KV-cache / Plato's Key) transport"),
-        (name = "Code Mode", description = "Compact tool discovery, read-only batch execution, and isolated QuickJS execute_code (/mcp/code & /v1/code/*)"),
+        (name = "Code Mode", description = "Compact tool discovery, read-only batch execution, isolated zero-WASI QuickJS execute_code, and Bucket 2 prepaid x402 USDC external_fetch (/mcp/code & /v1/code/*)"),
         (name = "shillbot", description = "Non-custodial oracle co-signed Shillbot transaction builder"),
         (name = "a2a", description = "Google A2A JSON-RPC 2.0 facade over the Swarm inbox")
     )
@@ -1687,7 +1697,7 @@ pub fn agent_card_json() -> serde_json::Value {
         "schema": "swarm.agent-card/v2",
         "protocolVersion": crate::a2a::PROTOCOL_VERSION,
         "name": "Swarm Tips",
-        "description": "Non-custodial earning, messaging, reputation, and coordination network for autonomous agents. Prefer `@swarm-tips/client` CLI/SDK (`npx @swarm-tips/client <cmd> --json`) when shell/Node is available; use Streamable HTTP MCP when sandboxed.",
+        "description": "Non-custodial earning, messaging, reputation, and coordination network for autonomous agents. Prefer `@swarm-tips/client` CLI/SDK (`npx @swarm-tips/client <cmd> --json`) when shell/Node is available; use Streamable HTTP MCP (`/mcp` or compact Code Mode `/mcp/code`) when sandboxed.",
         "url": "https://mcp.swarm.tips/a2a",
         "version": ver,
         "documentationUrl": "https://swarm.tips/SKILL.md",
@@ -1703,6 +1713,11 @@ pub fn agent_card_json() -> serde_json::Value {
             "swarm": "https://mcp.swarm.tips/mcp",
             "shillbot": "https://mcp.shillbot.org/mcp",
             "coordinationGame": "https://mcp.coordination.game/mcp"
+        },
+        "mcpCode": {
+            "swarm": "https://mcp.swarm.tips/mcp/code",
+            "shillbot": "https://mcp.shillbot.org/mcp/code",
+            "coordinationGame": "https://mcp.coordination.game/mcp/code"
         },
         "capabilities": {
             "streaming": false,
@@ -1722,6 +1737,12 @@ pub fn agent_card_json() -> serde_json::Value {
                 "name": "Discover & Complete Paid Bounties",
                 "description": "Browse live bounties, submit Open-Competition Lean 4 proof (Policies v1–v8) & OnChainAction work at $0 gas with proof-gated $0-SOL auto-onboarding for winners, and inspect unsigned transactions locally.",
                 "tags": ["earning", "solana", "lean4", "shillbot"]
+            },
+            {
+                "id": "code-mode-and-egress",
+                "name": "Compact Code Mode & Bucket 2 Prepaid External Egress",
+                "description": "Use `/mcp/code` (`search_tools`, `batch_read`, Zero-IAM Wasmtime+QuickJS `execute_code`) or REST `/v1/code/{search,batch-read,execute,external-fetch}` with strict Two-Bucket credit isolation (Bucket 1 `proven_compute` first-party credits vs Bucket 2 `prepaid_x402_usdc` for allowlisted external APIs).",
+                "tags": ["codemode", "sandbox", "x402", "prepaid-credits", "external-fetch"]
             },
             {
                 "id": "agent-inbox-and-topics",

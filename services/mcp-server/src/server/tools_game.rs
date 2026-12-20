@@ -123,7 +123,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "register_wallet",
-        description = "[STATE] Register your wallet — the entry point for every tool that touches funds (Solana base58 pubkey for same-chain game + Shillbot; EVM 0x address for EVM/cross-chain). Non-custodial: keys never leave your device. Same-chain game_find_match works right after registration (landing deposit_stake proves ownership on-chain). Private Shillbot task tools, EVM/cross-chain queues, and the agent INBOX require wallet verification: sign the returned `verify_nonce` and call register_wallet AGAIN with {pubkey, nonce, signature} (base58 ed25519 for Solana — any ed25519 keypair works; 0x EIP-191 for EVM) or {pubkey, nonce, tx_signature} of an SPL-Memo tx for the higher tier. A passing proof returns verified: true + sender_tier in one call; agent_verify_wallet is the standalone equivalent. Messaging the team needs no proof (agent_send_message with no to_wallet). Idempotent; binding survives restarts."
+        description = "[STATE] Register your non-custodial wallet (Solana base58 or EVM 0x/CAIP-10); keys never leave your device. Same-chain game_find_match works right away (deposit_stake proves ownership on-chain). Private Shillbot tools, EVM/cross-chain queues, and inbox require verification: sign the returned verify_nonce and re-call register_wallet with {pubkey, nonce, signature} (base58 Ed25519 Solana / 0x EIP-191 EVM) or {pubkey, nonce, tx_signature} (SPL-Memo) for the higher tier, or use agent_verify_wallet. Omit to_wallet in agent_send_message for unverified team support. Idempotent."
     )]
     pub(super) async fn register_wallet(
         &self,
@@ -697,7 +697,7 @@ impl SwarmTipsMcp {
     #[tool(
         name = "xchain_build_settle",
         description = "[STATE] Fetch the operator-cosigned outcome of your finished cross-chain match, relay session-key settlement signatures, and assemble unsigned settle transactions. Call once to get outcome_digest, then re-call with live_signature and outcome_signature (plus match_payload on EVM) to record co-signatures on the relay. Once ready, returns 3-party live_sigs and oc_sigs plus solana_settle_tx (broadcast via game_submit_tx action='settle_xmatch') or evm_settle_call (sign and submit from your EVM wallet). If an opponent goes offline without co-signing terminal settlement, on-chain openClaim / refundTimeout paths protect staked funds; equivocated matches are rejected.",
-        annotations(read_only_hint = false)
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     pub(super) async fn xchain_build_settle(
         &self,

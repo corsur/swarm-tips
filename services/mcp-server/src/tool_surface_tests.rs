@@ -28,10 +28,9 @@ const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tool-surface.s
 /// 18_400 pre-trim → 15_650 after the Phase-3 trim (the keep-list — flows,
 /// footguns, signing walkthroughs, the complete_task guide — is protected
 /// content and priced in; the fusion PR trims the four inbox/registration
-/// Ratchet updated for Consensus Accord v2 (+7 Lean sub-bounty & cold RFQ tools:
-/// 40 -> 47 visible Swarm tools) and Universal Neuralese / unified swarm rooms
-/// (+4 comms tools: 47 -> 51 visible Swarm tools). Tighten further as schemas shrink.
-const TOTAL_TOKEN_RATCHET: usize = 16_000;
+/// Ratchet tightened from 16_000 -> 14_000 after the post-Wave-C description
+/// compaction pass (empty per-tool grandfather allowlist; 51 visible Swarm tools).
+const TOTAL_TOKEN_RATCHET: usize = 14_000;
 
 /// Per-description budget for NEW tools (the v4 audit cap that
 /// scripts/e2e/mcp-initialize.sh also enforces live).
@@ -82,6 +81,19 @@ fn tool_surface_matches_committed_snapshot() {
                 serde_json::to_string_pretty(&reference).unwrap() + "\n",
             )
             .expect("export staged reference");
+        }
+        if let Ok(code_path) = std::env::var("MCP_CODE_REFERENCE_EXPORT_PATH") {
+            let code_reference = serde_json::json!({
+                "fetchedAt": chrono::Utc::now().to_rfc3339(),
+                "endpoint": "/mcp/code",
+                "instructions": crate::instructions::for_code_mode(Surface::Swarm),
+                "tools": crate::code_mode::code_mode_tools().iter().map(tool_json).collect::<Vec<_>>()
+            });
+            std::fs::write(
+                code_path,
+                serde_json::to_string_pretty(&code_reference).unwrap() + "\n",
+            )
+            .expect("export staged code-mode reference");
         }
         return;
     }
@@ -304,18 +316,8 @@ fn visible_surface_fits_the_token_ratchet() {
 /// their current size — they may shrink, never grow; new tools get 200.
 #[test]
 fn descriptions_fit_their_caps() {
-    // name -> grandfathered cap (current measured size; may shrink, never
-    // grow). Post-fusion residue: these three deliberately spend a little
-    // over 200 on the register/verify one-tool loop + support-path carve-out
-    // — the exact copy the usage data showed agents bouncing off when it was
-    // missing.
-    let grandfathered: BTreeMap<&str, usize> = [
-        ("agent_send_message", 225),
-        ("agent_verify_wallet", 205),
-        ("register_wallet", 232),
-    ]
-    .into_iter()
-    .collect();
+    // All declared tool descriptions now fit under DESCRIPTION_TOKEN_CAP (200).
+    let grandfathered: BTreeMap<&str, usize> = BTreeMap::new();
 
     let mut violations = Vec::new();
     for tool in all_tools() {
@@ -1750,6 +1752,11 @@ fn code_mode_tools_have_rest_parity_in_live_openapi() {
         ("search_tools", "/v1/code/search", "code_search_tools"),
         ("batch_read", "/v1/code/batch-read", "code_batch_read"),
         ("execute_code", "/v1/code/execute", "code_execute"),
+        (
+            "external_fetch",
+            "/v1/code/external-fetch",
+            "code_external_fetch",
+        ),
     ] {
         let post = paths
             .get(path)
@@ -1764,12 +1771,162 @@ fn code_mode_tools_have_rest_parity_in_live_openapi() {
     let schemas = doc["components"]["schemas"]
         .as_object()
         .expect("schemas object");
-    assert!(
-        schemas.contains_key("CodeModeCallerLimits"),
-        "CodeModeCallerLimits schema must be exported in OpenAPI"
+    for schema_name in [
+        "CodeModeCallerLimits",
+        "CodeModeTierQuota",
+        "CodeExternalFetchRequest",
+        "CodeExternalFetchResponse",
+    ] {
+        assert!(
+            schemas.contains_key(schema_name),
+            "{schema_name} schema must be exported in OpenAPI"
+        );
+    }
+}
+
+#[test]
+fn code_mode_surface_and_instructions_contract() {
+    let tools = crate::code_mode::code_mode_tools();
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(
+        names,
+        vec!["search_tools", "batch_read", "execute_code"],
+        "/mcp/code must expose exactly 3 compact top-level tools"
     );
+
+    for tool in &tools {
+        let ann = tool
+            .annotations
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing annotations on /mcp/code tool {}", tool.name));
+        let expected_open_world = tool.name.as_ref() != "search_tools";
+        assert_eq!(
+            ann.open_world_hint,
+            Some(expected_open_world),
+            "open_world_hint mismatch on /mcp/code tool {}",
+            tool.name
+        );
+    }
+
+    let tools_json = serde_json::to_string(&tools).expect("serialize code_mode_tools");
     assert!(
-        schemas.contains_key("CodeModeTierQuota"),
-        "CodeModeTierQuota schema must be exported in OpenAPI"
+        tools_json.len() < 6_144,
+        "/mcp/code tools/list payload grew to {} bytes (ceiling 6144 bytes)",
+        tools_json.len()
     );
+
+    let instr = crate::instructions::for_code_mode(Surface::Swarm);
+    let combined_tokens = approx_tokens(&tools_json) + approx_tokens(&instr);
+    assert!(
+        combined_tokens <= 1_600,
+        "/mcp/code tools/list + instructions grew to ~{combined_tokens} tokens (ceiling 1600)"
+    );
+
+    for required in [
+        "Bearer",
+        "external_fetch",
+        "prepaid_x402_usdc",
+        "proven_compute",
+        "403 bucket_mismatch",
+        "exclusive reserved priority slot",
+    ] {
+        assert!(
+            instr.contains(required),
+            "instructions::for_code_mode missing required phrase `{required}`"
+        );
+    }
+    assert!(
+        !instr.contains("wallet_verified+ gets") && !instr.contains("wallet_verified gets priority"),
+        "instructions::for_code_mode must not claim wallet_verified receives the reserved priority slot"
+    );
+}
+
+#[test]
+fn mcp_descriptions_and_errors_have_no_stale_policy_or_ttl_copy() {
+    const FORBIDDEN: &[&str] = &[
+        "5m TTL",
+        "5-minute TTL",
+        "5 minute TTL",
+        "v5–v6",
+        "v5-v6",
+        "v1–v6",
+        "v1-v6",
+        "upcoming Policy 4",
+        "19 testnet-only",
+    ];
+
+    let mut checked: Vec<(String, String)> = Vec::new();
+    for tool in all_tools() {
+        let serialized = serde_json::to_string(&tool_json(&tool)).expect("serialize tool");
+        checked.push((format!("tool:{}", tool.name), serialized));
+    }
+    for tool in crate::code_mode::code_mode_tools() {
+        let serialized = serde_json::to_string(&tool_json(&tool)).expect("serialize code tool");
+        checked.push((format!("code_tool:{}", tool.name), serialized));
+    }
+    for surface in [Surface::Swarm, Surface::Shillbot, Surface::Game] {
+        checked.push((
+            format!("instructions:{}", surface.host()),
+            crate::instructions::for_surface(surface),
+        ));
+        checked.push((
+            format!("code_instructions:{}", surface.host()),
+            crate::instructions::for_code_mode(surface),
+        ));
+    }
+
+    // Also scan non-test production sections of auth.rs and tools_shillbot.rs.
+    for rel in ["src/server/auth.rs", "src/server/tools_shillbot.rs"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        checked.push((rel.to_string(), prod.to_string()));
+    }
+
+    let mut violations = Vec::new();
+    for (origin, text) in &checked {
+        for bad in FORBIDDEN {
+            if text.contains(bad) {
+                violations.push(format!("{origin} contains stale copy `{bad}`"));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "stale MCP policy/TTL copy detected:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn codemode_dts_covers_all_caller_limits_fields() {
+    let dts = crate::code_mode::render_surface_dts(Surface::Swarm, false);
+    let sample = serde_json::to_value(crate::code_mode::CodeModeCallerLimits::for_tier(
+        crate::inbox::SenderTier::WalletVerified,
+    ))
+    .expect("serialize CodeModeCallerLimits");
+    let obj = sample
+        .as_object()
+        .expect("CodeModeCallerLimits serializes as object");
+    for key in obj.keys() {
+        assert!(
+            dts.contains(&format!("{key}:")) || dts.contains(&format!("{key}?:")),
+            "render_surface_dts missing CodeModeCallerLimits field `{key}`"
+        );
+    }
+    for required in [
+        "declare const swarm:",
+        "type CreditBucket",
+        "\"proven_compute\"",
+        "\"prepaid_x402_usdc\"",
+        "interface CodeExternalFetchRequest",
+        "interface CodeExternalFetchResponse",
+        "interface SwarmToolMap",
+        "external_fetch",
+    ] {
+        assert!(
+            dts.contains(required),
+            "render_surface_dts missing `{required}`"
+        );
+    }
 }

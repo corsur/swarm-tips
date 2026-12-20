@@ -37,7 +37,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 |---|---|---|
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | Testnet-only (Base Sepolia; None on Mainnets). Cash bounties OFF until pre-mainnet blind internal audit completes and founder promotes to in_scope. |
 | `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | Deployed on Solana Mainnet and Devnet per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh), but frozen in pre_audit with cash SOL bounties OFF pending remediation of open P0 audit fixes, CI Rust/Bankrun coverage, and explicit founder promotion to in_scope. |
-| `swarm-comms-neuralese` | `crates/swarm-comms` | Experimental latent tensor wire protocol (<5 organic external peers). Cash bounties OFF until internal audit + organic usage + founder promotion. |
+| `swarm-comms-neuralese` | `crates/swarm-comms` | Experimental latent tensor wire protocol. Cash bounties OFF until blind internal audit + founder promotion. |
 | `vow-verifier-py` | `sdk/vow-verifier-py` | Reference verifier; cash bounties OFF unless promoted by founder. |
 | `aeneas-cert` | `crates/aeneas-cert` | Pre-audit pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4. |
 | `mcp-code-sandbox` | `crates/mcp-code-sandbox` | Phase 3 Zero-IAM Wasmtime + pinned Zero-WASI QuickJS-NG WebSocket sandbox, WS RPC client, and 3+1 priority slot pool. Cash SOL bounties OFF by default until blind internal adversarial audit completes and founder promotes to in_scope. |

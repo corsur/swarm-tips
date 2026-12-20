@@ -88,9 +88,10 @@ pub struct SharedState {
     /// `seed: true` and are excluded from the day-30 organic kill-gate
     /// numerator (decision.md §3.2.4).
     pub inbox_seed_wallets: std::collections::HashSet<String>,
-    /// `SHOW_TESTNET_TOOLS` env (default false): when false, the 19
-    /// testnet-only tools in `HIDDEN_UNTIL_MAINNET` are omitted from
-    /// `tools/list` while remaining callable by name.
+    /// `SHOW_TESTNET_TOOLS` env (default false): when false, any tools marked
+    /// `Gate::Testnet` in `capabilities::TESTNET_GAME_TOOLS` are omitted from
+    /// `tools/list` while remaining callable by name (currently empty; all
+    /// EVM/XChain game tools are live on Mainnet).
     pub show_testnet_tools: bool,
     /// First-party oracle authority keypair (`GlobalState.oracle_authority`)
     /// used to co-sign `verify_task` transactions when running with local signing.
@@ -485,9 +486,6 @@ impl ServerHandler for SwarmTipsMcp {
     }
 }
 
-/// The 19 testnet-only tools hidden from `tools/list` until cross-chain /
-/// EVM-game mainnet un-gates (`SHOW_TESTNET_TOOLS=true` restores them, e.g.
-/// for local dev). Calls by name are NEVER blocked by this list.
 impl SwarmTipsMcp {
     /// The full declared surface for Code Mode BM25 indexing, `.d.ts` rendering,
     /// and the cross-module guards in `tool_surface_tests`.
@@ -496,6 +494,9 @@ impl SwarmTipsMcp {
     }
 }
 
+/// Optional testnet-gated tools omitted from `tools/list` unless
+/// `SHOW_TESTNET_TOOLS=true` (currently empty; all EVM/XChain game tools are
+/// live on Mainnet). Calls by name are NEVER blocked by this list.
 #[cfg(test)]
 pub(crate) const HIDDEN_UNTIL_MAINNET: &[&str] = crate::capabilities::TESTNET_GAME_TOOLS;
 
@@ -511,9 +512,10 @@ pub(crate) fn filter_tools_for_surface(
 }
 
 /// Complete the standard MCP risk vocabulary for every tool in one place.
-/// Macro declarations retain their hand-authored read/destructive decisions;
-/// this fills every omitted field with an explicit, conservative value so a
-/// client never has to infer safety from prose or MCP's pessimistic defaults.
+/// Macro declarations retain their hand-authored read/destructive/idempotent
+/// decisions; this fills every omitted field with an explicit, conservative
+/// value so a client never has to infer safety from prose or MCP's pessimistic
+/// defaults.
 fn with_standard_tool_metadata(tools: Vec<Tool>) -> Vec<Tool> {
     tools.into_iter().map(with_standard_metadata).collect()
 }
@@ -539,14 +541,17 @@ fn with_standard_metadata(mut tool: Tool) -> Tool {
     } else if name.starts_with("mp_") {
         annotations.idempotent_hint.unwrap_or(true)
     } else {
-        matches!(
+        annotations.idempotent_hint.unwrap_or(matches!(
             name,
             "agent_ack_messages"
+                | "agent_ack_message_ids"
                 | "agent_mute_thread"
+                | "agent_set_latent_capabilities"
                 | "delete_webhook"
+                | "register_wallet"
                 | "register_webhook"
                 | "topic_report"
-        )
+        ))
     };
     annotations.read_only_hint = Some(read_only);
     annotations.destructive_hint = Some(destructive);

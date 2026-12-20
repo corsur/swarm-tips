@@ -877,13 +877,15 @@ impl SwarmTipsMcp {
             // concept, per the final cold-agent review). Translate it.
             let detail = e.to_string();
             if detail.contains("JWT") || detail.contains("401") {
-                invalid_input(
+                let ttl_mins =
+                    chain_registry::platform_constants::AUTH_NONCE_EXPIRY_SECS / 60;
+                invalid_input(&format!(
                     "wallet ownership proof failed: this verify_nonce was already \
-                     used or has expired (5-minute TTL, consumed on success). \
-                     Re-call register_wallet with only {pubkey} for a fresh \
+                     used or has expired ({ttl_mins}-minute TTL, consumed on success). \
+                     Re-call register_wallet with only {{pubkey}} for a fresh \
                      verify_nonce, sign THAT, and retry. Registration/binding was \
-                     NOT performed.",
-                )
+                     NOT performed."
+                ))
             } else {
                 invalid_input(&format!(
                     "wallet ownership proof failed: {detail}. A failed attempt does \

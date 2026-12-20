@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.49",
+    "version": "0.4.50",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -42,7 +42,7 @@
     },
     {
       "name": "Code Mode",
-      "description": "Compact tool discovery, read-only batch execution, and isolated QuickJS execute_code (/mcp/code & /v1/code/*)"
+      "description": "Compact tool discovery, read-only batch execution, isolated zero-WASI QuickJS execute_code, and Bucket 2 prepaid x402 USDC external_fetch (/mcp/code & /v1/code/*)"
     },
     {
       "name": "shillbot",
@@ -2010,233 +2010,6 @@
         {
           "url": "https://mcp.swarm.tips",
           "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
-        }
-      ]
-    },
-    "/internal/credits/prepaid/refund": {
-      "post": {
-        "tags": [
-          "internal"
-        ],
-        "operationId": "shillbot_internal_refund_prepaid_credits",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PrepaidRefundRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Atomically refunded full unused reservation back to available balance",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RefundReceipt"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid internal API key / OIDC identity"
-          },
-          "404": {
-            "description": "Reservation not found"
-          },
-          "409": {
-            "description": "Reservation was already settled and cannot be refunded"
-          }
-        },
-        "security": [
-          {
-            "internalAuth": []
-          }
-        ],
-        "servers": [
-          {
-            "url": "https://api.shillbot.org",
-            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
-          }
-        ]
-      },
-      "servers": [
-        {
-          "url": "https://api.shillbot.org",
-          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
-        }
-      ]
-    },
-    "/internal/credits/prepaid/reserve": {
-      "post": {
-        "tags": [
-          "internal"
-        ],
-        "operationId": "shillbot_internal_reserve_prepaid_credits",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PrepaidReserveRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Atomically reserved Bucket 2 prepaid USDC credits (`available -> reserved`)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReservationReceipt"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid wallet, tool_id, run_id, amount, or ttl_secs"
-          },
-          "401": {
-            "description": "Missing or invalid internal API key / OIDC identity"
-          },
-          "402": {
-            "description": "Insufficient available prepaid USDC credits (`insufficient_prepaid_credits`)"
-          },
-          "403": {
-            "description": "Bucket 1 crossover rejected (`bucket_mismatch`)"
-          },
-          "409": {
-            "description": "Reservation already exists with conflicting parameters or terminal status"
-          }
-        },
-        "security": [
-          {
-            "internalAuth": []
-          }
-        ],
-        "servers": [
-          {
-            "url": "https://api.shillbot.org",
-            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
-          }
-        ]
-      },
-      "servers": [
-        {
-          "url": "https://api.shillbot.org",
-          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
-        }
-      ]
-    },
-    "/internal/credits/prepaid/settle": {
-      "post": {
-        "tags": [
-          "internal"
-        ],
-        "operationId": "shillbot_internal_settle_prepaid_credits",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PrepaidSettleRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Atomically settled prepaid reservation and refunded unused remainder to available balance",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SettlementReceipt"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "actual_micro_usdc exceeds reserved max_micro_usdc"
-          },
-          "401": {
-            "description": "Missing or invalid internal API key / OIDC identity"
-          },
-          "404": {
-            "description": "Reservation not found"
-          },
-          "409": {
-            "description": "Conflicting double-settle or reservation already refunded/expired"
-          }
-        },
-        "security": [
-          {
-            "internalAuth": []
-          }
-        ],
-        "servers": [
-          {
-            "url": "https://api.shillbot.org",
-            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
-          }
-        ]
-      },
-      "servers": [
-        {
-          "url": "https://api.shillbot.org",
-          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
-        }
-      ]
-    },
-    "/internal/credits/prepaid/sweep-expired": {
-      "post": {
-        "tags": [
-          "internal"
-        ],
-        "operationId": "shillbot_internal_sweep_expired_prepaid_credits",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PrepaidSweepExpiredRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Transactionally expired overdue reservations and refunded them to available balances",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SweepSummary"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid internal API key / OIDC identity"
-          }
-        },
-        "security": [
-          {
-            "internalAuth": []
-          }
-        ],
-        "servers": [
-          {
-            "url": "https://api.shillbot.org",
-            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
-          }
-        ]
-      },
-      "servers": [
-        {
-          "url": "https://api.shillbot.org",
-          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
         }
       ]
     },
@@ -13157,7 +12930,7 @@
         "properties": {
           "messages": {
             "items": {
-              "$ref": "#/components/schemas/SelectiveMessageRef"
+              "$ref": "#/components/schemas/SelectiveMessageInput"
             },
             "type": "array"
           }
@@ -14377,6 +14150,17 @@
           "source"
         ],
         "type": "object"
+      },
+      "SelectiveMessageInput": {
+        "description": "Either a plain `msg_id` string or an explicit `{ msg_id, direction }` reference.",
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/components/schemas/SelectiveMessageRef"
+          }
+        ]
       },
       "SelectiveMessageRef": {
         "properties": {

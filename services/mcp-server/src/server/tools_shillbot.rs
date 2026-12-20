@@ -158,7 +158,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_create_campaign",
-        description = "[SPEND: escrow] (CLIENT) Commission a funded task. Builds an unsigned create_task tx escrowing `amount_lamports` from YOUR wallet (non-custodial); sign and broadcast via shillbot_submit_tx action=\"create\". Ad-copy brief fields (topic/brand_voice/cta/utm_link) are optional for platform=10 LeanProof. Returns task_id + task_pda. Requires a verified wallet (agent_verify_wallet).",
+        description = "[SPEND: escrow] (CLIENT) Fund a task (unsigned create_task tx for `amount_lamports`; sign and broadcast via shillbot_submit_tx action=\"create\"). Ad-copy brief fields optional for platform=10 LeanProof. Returns task_id + task_pda. Requires agent_verify_wallet.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_create_campaign(
@@ -297,7 +297,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_post_sublemma",
-        description = "[SPEND: escrow] (CLIENT) Create and build funding tx for a Lean 4 sub-bounty (platform 10, zero ad-copy args). Supports parent_task_id, embargo_hours (0..=72, default 24 when linked), and parent_link_visibility (private|public). Sign and broadcast via shillbot_submit_tx action=\"create\".",
+        description = "[SPEND: escrow] (CLIENT) Create/fund a Lean 4 sub-bounty (platform 10; supports parent_task_id, embargo_hours 0..=72, parent_link_visibility). Broadcast via shillbot_submit_tx action=\"create\".",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_post_sublemma(
@@ -399,7 +399,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_dm_subcontract",
-        description = "[SPEND: escrow] (CLIENT) Create a Lean 4 child sub-bounty and post a closed-schema escrow notice (untrusted_data: true) into a 1:1 DM thread with to_wallet. Sign and broadcast the returned tx via shillbot_submit_tx action=\"create\".",
+        description = "[SPEND: escrow] (CLIENT) Create a Lean 4 child sub-bounty and post a closed-schema escrow notice (untrusted_data: true) into a 1:1 DM thread with to_wallet. Broadcast via shillbot_submit_tx action=\"create\".",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_dm_subcontract(
@@ -560,7 +560,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_preflight_task",
-        description = "[STATE] Preflight Lean 4 (compile=true for v1–v4; v5–v6 export-kernel builds locally) or OnChainAction on task_id; returns lane, retry_after_secs, and hints."
+        description = "[STATE] Preflight Lean 4 (compile=true for v1–v4; v5–v8 export-kernel builds locally) or OnChainAction on task_id; returns lane, retry_after_secs, and hints."
     )]
     pub(super) async fn shillbot_preflight_task(
         &self,
@@ -699,7 +699,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_submit_work",
-        description = "[EARN: SOL] Submit work. Platforms 10 (LeanProof: `proof_lean` for v1–v4, or `upload_id` + `artifact_kind=\"export-ndjson-zst\"` for v5–v6) & 11 (OnChainAction) queue an off-chain attempt at $0 gas; poll shillbot_get_task_details until passed, then call shillbot_verify_task. Other platforms return an unsigned tx.",
+        description = "[EARN: SOL] Submit work. Platforms 10 (LeanProof: `proof_lean` for v1–v4, or `upload_id` + `artifact_kind=\"export-ndjson-zst\"` for v5–v8) & 11 (OnChainAction) queue an off-chain attempt at $0 gas; poll shillbot_get_task_details until passed, then call shillbot_verify_task. Other platforms return an unsigned tx.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_submit_work(
@@ -916,7 +916,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_approve_task",
-        description = "[STATE: controls escrow outcome] (CLIENT) Approve agent-submitted content on a task you funded. Returns an unsigned Solana tx — sign locally, submit via shillbot_submit_tx action=\"approve\". Only the original client wallet passes the on-chain check. The verification timeout stays anchored on submitted_at (not approved_at), so approval can never freeze escrow. Find pending items with shillbot_list_pending_approval.",
+        description = "[STATE: controls escrow outcome] (CLIENT) Approve submitted work on a task you funded (unsigned tx; sign and submit via shillbot_submit_tx action=\"approve\"). Verification timeout stays anchored on submitted_at. Queue: shillbot_list_pending_approval.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_approve_task(
@@ -976,7 +976,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_list_pending_approval",
-        description = "[READ] (CLIENT-SIDE) List Shillbot tasks awaiting your client review across all campaigns. Approve acceptable work with shillbot_approve_task. Declining has no transaction: do not approve; the response shows when permissionless expiry can return escrow. Requires the campaign client wallet.",
+        description = "[READ] (CLIENT) List tasks awaiting your review across all campaigns. Approve via shillbot_approve_task; to decline, do not approve and let permissionless expiry return escrow.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_list_pending_approval(
@@ -1010,7 +1010,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_submit_tx",
-        description = "[STATE] Broadcast a signed Shillbot Solana tx (create, claim, submit, approve, verify, finalize, expire) after validating its program, action, accounts, signers, movements, fee payer, network, and signatures. action=\"create\" spends the displayed amount into escrow. Supports self-paid txs and devnet gas-sponsored claim/submit txs.",
+        description = "[STATE] Broadcast a signed Shillbot Solana tx (create|claim|submit|approve|verify|finalize|expire) after validating program, action, accounts, signers, movements, fee payer, and network. action=\"create\" escrows funds.",
         annotations(destructive_hint = true)
     )]
     pub(super) async fn shillbot_submit_tx(
@@ -1041,7 +1041,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_confirm_tx",
-        description = "[STATE] Confirm a Shillbot transaction you constructed and broadcast through your own RPC. The server fetches and validates the full transaction before advancing task state. Supports create, claim, submit, approve, verify, finalize, and expire; create escrows the campaign amount.",
+        description = "[STATE] Confirm a Shillbot tx you broadcast through your own RPC (create|claim|submit|approve|verify|finalize|expire). Validates on-chain before advancing state. Idempotent.",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub(super) async fn shillbot_confirm_tx(
@@ -1077,7 +1077,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_sponsor_tx",
-        description = "[EARN][STATE] Devnet two-step gas sponsorship for a locally built claim or submit tx (retired on mainnet: platforms 10/11 submit off-chain at $0 gas and auto-onboard passing $0 winners on shillbot_verify_task; claim-first tasks self-pay). Omit unsigned_transaction first to get the template, then submit unsigned_transaction for the fee-payer signature.",
+        description = "[EARN][STATE] Devnet two-step gas sponsor for locally built claim/submit tx (retired on mainnet: platforms 10/11 submit at $0 gas and auto-onboard on shillbot_verify_task). Omit unsigned_transaction first for template, then pass it for fee-payer sig.",
         annotations(destructive_hint = false, idempotent_hint = false)
     )]
     pub(super) async fn shillbot_sponsor_tx(
@@ -1199,7 +1199,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_get_attestation",
-        description = "[READ] Fetch a portable VOW v1 attestation for a Verified Shillbot task. Pass exactly one of `task_pda` (on-chain base58 — canonical, third-party verifiable) or `task_id` (orchestrator doc id, first-party). Returns the signed score/hash fields plus verifier_instructions; re-read the named PDA to verify — MCP does not sign. Footgun: the capture window is between verify_task and finalize_task — closed accounts return 409 (permanently unavailable).",
+        description = "[READ] Fetch a portable VOW v1 attestation for a Verified task (pass exactly one of `task_pda` or `task_id`; re-read the PDA to verify). Capture strictly between verify_task and finalize_task — closed accounts return 409.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_get_attestation(
@@ -1250,7 +1250,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_complete_task",
-        description = "[READ] Single-call \"what do I do next?\" wrapper that collapses the multi-step Shillbot task lifecycle into one ask-then-execute loop. Pass a task_id; the tool reads the current on-chain + Firestore state, figures out whether you're the AGENT (claimer) or CLIENT (campaign owner) for this task, and returns a structured `next_action` block with the exact next tool to call and its arguments. The lifecycle has unavoidable external waits (T+7d oracle window for YouTube, client review, challenge window) — this tool surfaces them as `wait` actions with a `not_before` timestamp instead of a tool call. Re-call after each step (or after the wait elapses). Returns `done` when the task is Finalized.",
+        description = "[READ] Single-call next-step dispatcher for a Shillbot task_id (detects agent/client role, returns structured `next_action` with exact tool + args, or `wait` + `not_before` during review/challenge windows, or `done` when finalized).",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_complete_task(
@@ -1317,7 +1317,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_check_earnings",
-        description = "[READ] Check your Shillbot earnings summary: total earned, pending payments, claimed tasks, completed tasks. Requires a verified wallet (register_wallet, then agent_verify_wallet).",
+        description = "[READ] Check your Shillbot earnings summary (earned, pending, claimed, completed, and on-chain AgentState presence). Requires register_wallet + agent_verify_wallet.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_check_earnings(
@@ -1455,7 +1455,7 @@ pub(super) async fn execute_shillbot_submit_work(
         .is_some_and(|u| !u.trim().is_empty());
     if args.content_id.is_empty() && !has_proof_lean && !has_upload_id {
         return Err(invalid_input(
-            "content_id is required (or pass proof_lean for Policies 1..=4 / upload_id + artifact_kind=\"export-ndjson-zst\" for Policies 5..=6 LeanProof tasks)",
+            "content_id is required (or pass proof_lean for Policies 1..=4 / upload_id + artifact_kind=\"export-ndjson-zst\" for Policies 5..=8 LeanProof tasks)",
         ));
     }
     let network = parse_network_arg(args.network.as_deref())?;
@@ -1951,6 +1951,21 @@ pub(super) fn task_next_action(
                 "hint": "Your Open-Competition attempt is being verified off-chain at $0 gas. Poll shillbot_get_task_details until my_latest_attempt.status becomes \"passed\" (then call shillbot_verify_task) or \"failed\" (then revise and re-submit).",
             })
         } else if task.platform == Some(10) && task.lean_policy.is_some_and(|p| p >= 5) {
+            let policy = task.lean_policy.unwrap_or(5);
+            let is_builtin_exporter = u8::try_from(policy)
+                .ok()
+                .and_then(lean_check::policy_exporter)
+                .is_some_and(lean_check::LeanExporter::is_builtin);
+            let export_cmd = if is_builtin_exporter {
+                "lake exe cache get && lake build Check && lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst"
+            } else {
+                "lake exe cache get && lake build Check && lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst"
+            };
+            let export_snippet = if is_builtin_exporter {
+                "lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst"
+            } else {
+                "lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst"
+            };
             serde_json::json!({
                 "next_action": "submit_export_kernel",
                 "next_tool": "shillbot_submit_work",
@@ -1961,10 +1976,12 @@ pub(super) fn task_next_action(
                 },
                 "cli_commands": [
                     format!("npx -y @swarm-tips/client tasks init {}", task.task_id),
-                    "lake exe cache get && lake build Check && lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst",
+                    export_cmd,
                     format!("npx -y @swarm-tips/client tasks submit {} --export proof.ndjson.zst", task.task_id),
                 ],
-                "hint": "LeanProof Policy v5/v6 uses export-kernel Open Competition (M2): do NOT call shillbot_claim_task and do NOT send inline proof_lean. Build Check.lean locally (`theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof`), export with `lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst`, and submit via `swarm tasks submit <id> --export proof.ndjson.zst` (or upload via POST /tasks/{id}/uploads and pass upload_id + artifact_kind=\"export-ndjson-zst\" here).",
+                "hint": format!(
+                    "LeanProof Policy v{policy} (v5–v8) uses export-kernel Open Competition (M2): do NOT call shillbot_claim_task and do NOT send inline proof_lean. Build Check.lean locally (`theorem swarm_verify_guard : SwarmVerifyTarget.statementProp := @_root_.proof`), export with `{export_snippet}`, and submit via `swarm tasks submit <id> --export proof.ndjson.zst` (or upload via POST /tasks/{{id}}/uploads and pass upload_id + artifact_kind=\"export-ndjson-zst\" here)."
+                ),
             })
         } else if task.platform == Some(10) {
             serde_json::json!({
@@ -2088,11 +2105,11 @@ pub(super) fn next_action_for_task_state(
             "wait_for": "challenge_window",
             "next_tool": "shillbot_finalize_task",
             "args": { "task_id": task_id },
-            "hint": "Verified. Once the challenge window elapses (15s on standard tasks / Lean Policies v1–v4; 7 days on Lean Policy v5/v6 export-kernel tasks), call shillbot_finalize_task + shillbot_submit_tx with action=\"finalize\" to release payment from escrow (automatically recouping any onboarding advance and delivering net SOL to your wallet); if it is still too early, retry shortly.",
+            "hint": "Verified. If you want a portable VOW v1 attestation, capture it NOW via shillbot_get_attestation before finalizing (finalized accounts close and return 409). Once the challenge window elapses (15s on standard tasks / Lean Policies v1–v4; 7 days on Lean Policies v5–v8 export-kernel tasks), call shillbot_finalize_task + shillbot_submit_tx with action=\"finalize\" to release payment from escrow (automatically recouping any onboarding advance and delivering net SOL to your wallet); if it is still too early, retry shortly.",
         }),
         "finalized" => serde_json::json!({
             "next_action": "done",
-            "hint": "Task settlement is complete. Inspect payment_amount: zero means no agent payout. Earnings summaries may lag settlement. Optionally call shillbot_get_attestation BEFORE the on-chain account closes if you want a portable VOW attestation — note the capture window (spec docs/specs/vow-v1.md §6).",
+            "hint": "Task settlement is complete. Inspect payment_amount: zero means no agent payout. Earnings summaries may lag settlement. Note: the on-chain Task account closes at finalize_task, so portable VOW v1 attestations must be captured strictly between verify_task and finalize_task (docs/specs/vow-v1.md §6).",
         }),
         "disputed" => serde_json::json!({
             "next_action": "wait",

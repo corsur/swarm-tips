@@ -70,6 +70,14 @@ impl Surface {
         }
     }
 
+    pub const fn code_mode_url(self) -> &'static str {
+        match self {
+            Self::Swarm => "https://mcp.swarm.tips/mcp/code",
+            Self::Shillbot => "https://mcp.shillbot.org/mcp/code",
+            Self::Game => "https://mcp.coordination.game/mcp/code",
+        }
+    }
+
     pub const fn description(self) -> &'static str {
         match self {
             Self::Swarm => "Primary endpoint for free discovery, earning, identity, and messaging.",
@@ -90,12 +98,16 @@ pub fn related_directory(surface: Surface) -> serde_json::Value {
     let related: Vec<_> = surface.related().map(|server| serde_json::json!({
         "name":server.registry_name(), "title":server.title(), "description":server.description(),
         "category":server.server_name(),
-        "remotes":[{"type":"streamable-http","url":server.mcp_url()}],
+        "remotes":[
+            {"type":"streamable-http","url":server.mcp_url()},
+            {"type":"streamable-http","url":server.code_mode_url(),"mode":"code"}
+        ],
         "session_setup":"Independent host session; register_wallet on each host used."
     })).collect();
     serde_json::json!({"server":surface.registry_name(), "current_endpoint":surface.mcp_url(),
+        "code_mode_endpoint":surface.code_mode_url(),
         "related_servers":related, "directory_kind":"first_party",
-        "guidance":"Use a focused endpoint to obtain its tool catalog if the current client cannot call unlisted tools. Connections are not automatic."})
+        "guidance":"Use a focused endpoint to obtain its tool catalog if the current client cannot call unlisted tools, or connect to /mcp/code for compact Code Mode. Connections are not automatic."})
 }
 
 #[cfg(test)]

@@ -102,6 +102,40 @@ pub fn canonical_policy_json(version: u32) -> Option<&'static [u8]> {
     }
 }
 
+/// Derive the canonical Lean runner `environment_id` for policy version `1..=8`
+/// directly from the embedded policy JSON in [`ALL_CANONICAL_POLICIES`].
+pub fn canonical_environment_id_for_policy(version: u32) -> Option<String> {
+    let bytes = canonical_policy_json(version)?;
+    let parsed: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if let Some(lock_sha) = parsed
+        .get("environment_lock_sha256")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(lock_sha.to_string());
+    }
+    let toolchain = parsed
+        .get("toolchain")
+        .and_then(serde_json::Value::as_str)?;
+    let tc_ver = toolchain.rsplit(':').next().unwrap_or(toolchain);
+    let prefix12 = |key: &str| -> Option<&str> {
+        parsed
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| &s[..s.len().min(12)])
+    };
+    if let Some(rev) = prefix12("aeneas_rev") {
+        Some(format!("aeneas-{tc_ver}-{rev}"))
+    } else if let Some(rev) = prefix12("verity_rev") {
+        Some(format!("verity-{tc_ver}-{rev}"))
+    } else if let Some(rev) = prefix12("mathlib_rev") {
+        Some(format!("mathlib-{tc_ver}-{rev}"))
+    } else {
+        Some(format!("lean4-{tc_ver}-core"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +219,31 @@ mod tests {
         assert_eq!(policy_exporter(0), None);
         assert_eq!(policy_exporter(9), None);
         assert_eq!(policy_exporter(u8::MAX), None);
+    }
+
+    #[test]
+    fn canonical_environment_id_for_policy_covers_v1_through_v8() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (v, expected_prefix) in [
+            (1u32, "lean4-"),
+            (2, "mathlib-"),
+            (3, "mathlib-"),
+            (4, "sha256:"),
+            (5, "sha256:"),
+            (6, "mathlib-"),
+            (7, "aeneas-"),
+            (8, "verity-"),
+        ] {
+            let env_id = canonical_environment_id_for_policy(v)
+                .unwrap_or_else(|| panic!("expected canonical environment_id for policy v{v}"));
+            assert!(
+                env_id.starts_with(expected_prefix),
+                "policy v{v} env_id should start with {expected_prefix}, got {env_id}"
+            );
+            seen.insert(env_id);
+        }
+        assert!(seen.len() >= 4, "expected distinct environment families");
+        assert_eq!(canonical_environment_id_for_policy(0), None);
+        assert_eq!(canonical_environment_id_for_policy(9), None);
     }
 }

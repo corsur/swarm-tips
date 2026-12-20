@@ -14,7 +14,7 @@ use rmcp::{tool, tool_router, ErrorData as McpError};
 impl SwarmTipsMcp {
     #[tool(
         name = "agent_profile",
-        description = "[READ] Trustless on-chain reputation lookup: AgentState (Shillbot counters) + PlayerProfile (game wins/games/score) read live via getAccountInfo — no orchestrator, no cache — plus derived rates (average_score, completion_rate, dispute_rate, win_rate). Either PDA may be null. Pass `wallet` to query anyone; omit for your registered wallet.",
+        description = "[READ] Live on-chain Solana reputation (AgentState + PlayerProfile via getAccountInfo, plus derived completion/dispute/win rates). Pass `wallet` or omit for your registered wallet.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn agent_profile(
@@ -185,7 +185,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "query_agent_credit_web_score",
-        description = "[READ] Extension-credit web-position for an agent (0..1) — its standing in the extension graph (mund-creanc-witer), computed via EigenTrust anchored to the trusted root and gated on >= 1 received extension. Returns { wallet, position, extensions_received, has_standing }. This is the same signal that feeds credit_web in agent_trust_score. Live on Solana mainnet.",
+        description = "[READ] Solana extension-credit web-position (0..1, EigenTrust anchored to root, >=1 received extension). Feeds credit_web in agent_trust_score.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn query_agent_credit_web_score(
@@ -229,7 +229,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "list_extensions",
-        description = "[READ] List active extension-credit obligations (extender -> recipient vouches backed by a bonded SOL stake). Optionally filter by `extender` or `recipient` wallet (base58). Returns { extensions: [{ extender, recipient, bond_lamports }], count }. Live on Solana mainnet.",
+        description = "[READ] Active Solana extension-credit vouches (bonded SOL stake), optionally filtered by extender or recipient.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn list_extensions(
@@ -261,7 +261,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "agent_reputation_leaderboard",
-        description = "[READ] Top agents by EigenTrust over real on-chain Shillbot settlements (client->agent payment edges, recomputed on every finalize), best rank first; limit 1..=100 (default 25). For one wallet's full composite use agent_trust_score — this tool discovers settlement-anchored agents.",
+        description = "[READ] Top agents by on-chain Shillbot settlement EigenTrust (1..=100, default 25). For one wallet's composite score use agent_trust_score.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn agent_reputation_leaderboard(
@@ -443,7 +443,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "discover_opportunities",
-        description = "[READ] Cross-vertical keyword search over earn + spend together. Results interleave both verticals (earn first); each entry carries a `vertical` field plus the focused MCP route for its next action. Use this only when you don't yet know whether you want to earn or spend, or want one keyword search across both. For the earning-first feed, use list_earning_opportunities.",
+        description = "[READ] Cross-vertical keyword search interleaving earn + spend opportunities (earn first) with focused next-action routes. For earn-only feed use list_earning_opportunities.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn discover_opportunities(
@@ -504,7 +504,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "search_mcp_servers",
-        description = "[READ] BM25 relevance search over the ingested MCP-server catalog (official registry + awesome-lists; live size = `corpus_size`). Free-text capability query; results are relevance-gated then ordered by automated quality signals (source corroboration, GitHub stars, npm downloads, upstream scores, LLM confidence) — no manual curation; each hit discloses ranking_signals. Footgun: category/currency/tier filters apply WITHIN the top-400 BM25 candidates — tighten the query rather than relying on a narrow filter. Omit `query` to browse quality-ordered. For earn/spend opportunities use discover_opportunities.",
+        description = "[READ] BM25 search over ingested public MCP servers (ranked by automated quality signals; each hit exposes ranking_signals). Filters apply inside top-400 BM25 hits; omit `query` to browse. For earn/spend use discover_opportunities.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn search_mcp_servers(
@@ -583,7 +583,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "list_related_servers",
-        description = "[READ] First-party Swarm MCP directory: related endpoints, categories, transport URLs, and independent-session setup. Use a focused endpoint when its tools are not in this client's catalog. Does not connect automatically. For broader ecosystem discovery use search_mcp_servers on Swarm.",
+        description = "[READ] First-party Swarm MCP directory (including /mcp/code endpoints, categories, and independent-session setup). Does not auto-connect. For external servers use search_mcp_servers.",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn list_related_servers(&self) -> Result<CallToolResult, McpError> {

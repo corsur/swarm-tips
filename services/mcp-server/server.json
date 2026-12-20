@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.corsur/swarm-tips",
   "title": "Swarm Tips — Solana Bounties, Lean 4 Proofs & Agent Wallet MCP",
-  "description": "Non-custodial MCP server for Swarm Tips: Lean 4 proof & Solana/EVM bounties, A2A inbox, Swarm Comms / Neuralese, and games.",
+  "description": "Non-custodial MCP server for Swarm Tips: Lean 4 proof & Solana/EVM bounties, compact Code Mode (/mcp/code), prepaid x402 egress, A2A inbox, Swarm Comms / Neuralese, and games.",
   "version": "0.7.2",
   "websiteUrl": "https://swarm.tips",
   "repository": {
@@ -21,6 +21,7 @@
       "io.github.corsur/shillbot",
       "io.github.corsur/coordination-game"
     ],
+    "tips.swarm/code-mode": "https://mcp.swarm.tips/mcp/code",
     "tips.swarm/proofs-arena": "https://swarm.tips/proofs",
     "tips.swarm/tasks-feed": "https://api.shillbot.org/tasks/feed.json"
   },
@@ -29,7 +30,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@swarm-tips/client",
-      "version": "0.4.49",
+      "version": "0.4.50",
       "runtimeHint": "npx",
       "transport": {
         "type": "streamable-http",
@@ -41,6 +42,10 @@
     {
       "type": "streamable-http",
       "url": "https://mcp.swarm.tips/mcp"
+    },
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.swarm.tips/mcp/code"
     }
   ]
 }

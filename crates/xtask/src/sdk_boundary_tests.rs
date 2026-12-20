@@ -587,3 +587,112 @@ fn ci_security_and_hygiene_audit_invariants() {
         "extension-programs-solana notes must document Anchor.toml Mainnet deployment vs pre_audit freeze"
     );
 }
+
+#[test]
+fn docs_client_manifest_and_bounty_scope_anti_drift() {
+    let root = repo_root();
+
+    // 1. Every pure-HTTP / code subpath in `sdk/client/package.json` must be mirrored in `skill/client-manifest.json` `exports`.
+    let pkg_raw =
+        std::fs::read_to_string(root.join("sdk/client/package.json")).expect("read package.json");
+    let pkg: serde_json::Value = serde_json::from_str(&pkg_raw).expect("parse package.json");
+    let manifest_raw = std::fs::read_to_string(root.join("skill/client-manifest.json"))
+        .expect("read client-manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_raw).expect("parse client-manifest.json");
+    let manifest_exports = manifest["exports"]
+        .as_object()
+        .expect("client-manifest.json exports object");
+    for (subpath, _) in pkg["exports"].as_object().expect("package.json exports") {
+        if subpath.starts_with("./idl/") || subpath == "./package.json" {
+            continue;
+        }
+        assert!(
+            manifest_exports.contains_key(subpath),
+            "skill/client-manifest.json exports missing subpath `{subpath}` from sdk/client/package.json"
+        );
+    }
+    assert_eq!(
+        manifest["endpoints"]["mcp_code"].as_str(),
+        Some("https://mcp.swarm.tips/mcp/code"),
+        "skill/client-manifest.json endpoints must advertise mcp_code"
+    );
+
+    // 2. `policies/bounty-scope.json` must never contain user-count gating phrases.
+    let scope_lower = std::fs::read_to_string(root.join("policies/bounty-scope.json"))
+        .expect("read policies/bounty-scope.json")
+        .to_ascii_lowercase();
+    for forbidden in ["<5 organic", "< 5 organic", "organic usage", "organic external peers"] {
+        assert!(
+            !scope_lower.contains(forbidden),
+            "policies/bounty-scope.json leaked forbidden user-count gate `{forbidden}`"
+        );
+    }
+
+    // 3. Top-level docs & skill/server manifests must not regress to stale policy ranges, 5m TTL,
+    // or un-retired legacy multiplayer modes.
+    for rel in [
+        "README.md",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "skill/SKILL.md",
+        "services/mcp-server/server.json",
+    ] {
+        let content = std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let lower = content.to_ascii_lowercase();
+        for stale in [
+            "v1–v6",
+            "v1-v6",
+            "v5–v6",
+            "v5-v6",
+            "5m ttl",
+            "5-minute ttl",
+        ] {
+            assert!(
+                !lower.contains(stale),
+                "{rel} leaked stale policy/TTL literal `{stale}`"
+            );
+        }
+        for legacy in ["swarm court", "daily lineup", "swarm station"] {
+            if let Some(pos) = lower.find(legacy) {
+                let window_start = pos.saturating_sub(64);
+                let window_end = (pos + legacy.len() + 64).min(lower.len());
+                let slice = &lower[window_start..window_end];
+                assert!(
+                    slice.contains("retir") || slice.contains("tombston") || slice.contains("remov"),
+                    "{rel} mentions legacy mode `{legacy}` without retirement context: {slice:?}"
+                );
+            }
+        }
+    }
+
+    // 4. Public `services/mcp-server/openapi.merged.json` must never reference undefined securitySchemes.
+    let openapi_raw = std::fs::read_to_string(root.join("services/mcp-server/openapi.merged.json"))
+        .expect("read openapi.merged.json");
+    let openapi: serde_json::Value =
+        serde_json::from_str(&openapi_raw).expect("parse openapi.merged.json");
+    let defined_schemes: std::collections::BTreeSet<&str> = openapi["components"]["securitySchemes"]
+        .as_object()
+        .expect("securitySchemes object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for (path_key, item) in openapi["paths"].as_object().expect("paths object") {
+        for method in ["get", "post", "put", "patch", "delete", "options", "head"] {
+            let Some(sec_arr) = item.get(method).and_then(|op| op.get("security")).and_then(|s| s.as_array()) else {
+                continue;
+            };
+            for sec_obj in sec_arr {
+                if let Some(map) = sec_obj.as_object() {
+                    for scheme in map.keys() {
+                        assert!(
+                            defined_schemes.contains(scheme.as_str()),
+                            "openapi.merged.json {method} {path_key} references undefined securityScheme `{scheme}`"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

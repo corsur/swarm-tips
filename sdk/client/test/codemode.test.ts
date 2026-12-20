@@ -60,15 +60,19 @@ describe("Generated Code Mode bindings & single-source tier quotas", () => {
     });
     expect(CODEMODE_TOOLS.length).toBe(87);
     expect(SWARM_CODEMODE_DTS).toContain("declare const swarm:");
+    expect(SWARM_CODEMODE_DTS).toContain("readonly tools: readonly string[];");
+    expect(SWARM_CODEMODE_DTS).toContain("call<K extends keyof SwarmToolMap>");
     expect(SWARM_CODEMODE_DTS).toContain("SenderTier");
     expect(SWARM_CODEMODE_DTS).toContain("CodeModeCallerLimits");
+    expect(SWARM_CODEMODE_DTS).toContain("CodeExternalFetchRequest");
+    expect(SWARM_CODEMODE_DTS).toContain("external_fetch");
     expect(SWARM_CODEMODE_DTS).toContain("CreditDelegationRequest");
     expect(SWARM_CODEMODE_DTS).toContain("agent_trust_score");
-    expect(SWARM_CODEMODE_DTS).toContain("shillbot_delegate_credits");
+    expect(SWARM_CODEMODE_DTS).not.toContain("shillbot_delegate_credits(");
+    expect(SWARM_CODEMODE_DTS).not.toContain("shillbot_get_credits(");
     expect(SWARM_CODEMODE_DTS_BY_SURFACE.shillbot).toContain("shillbot_list_available_tasks");
     expect(SWARM_CODEMODE_DTS_BY_SURFACE.shillbot).not.toContain("mp_table_join(");
     expect(SWARM_CODEMODE_DTS_BY_SURFACE.game).toContain("mp_table_join(");
-    expect(SWARM_CODEMODE_DTS_BY_SURFACE.game).not.toContain("shillbot_delegate_credits(");
     expect(getCodeModeDts("swarm")).toBe(SWARM_CODEMODE_DTS_BY_SURFACE.swarm);
   });
 

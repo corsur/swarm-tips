@@ -541,11 +541,22 @@ const CODEMODE_FREE_GAME_TOOLS = new Set([
   "game_get_leaderboard",
   "game_check_match",
   "game_get_messages",
+  "game_send_message",
   "game_get_result",
   "game_evm_match_status",
   "xchain_supported_chains",
   "xchain_match_status",
   "xchain_gameplay_status",
+]);
+
+const CODEMODE_FREE_SHILLBOT_EARN_TOOLS = new Set([
+  "shillbot_list_available_tasks",
+  "shillbot_get_task_details",
+  "shillbot_list_sub_bounties",
+  "shillbot_find_specialists",
+  "shillbot_get_attestation",
+  "shillbot_complete_task",
+  "shillbot_check_earnings",
 ]);
 
 function classifyCodeModeTool(name) {
@@ -585,7 +596,11 @@ function classifyCodeModeTool(name) {
           : "free";
     } else {
       category = "shillbot_earn";
-      economics = name === "shillbot_submit_tx" ? "mixed" : "earn";
+      economics = CODEMODE_FREE_SHILLBOT_EARN_TOOLS.has(name)
+        ? "free"
+        : name === "shillbot_submit_tx"
+          ? "mixed"
+          : "earn";
     }
   } else {
     category = "discovery";
@@ -729,13 +744,59 @@ function buildSurfaceDts(surfaceLabel, tools, specVersion) {
     "// Auto-generated from services/mcp-server/tool-surface.snapshot.json & openapi.merged.json.",
     "",
     'export type SenderTier = "unproven" | "session_verified" | "wallet_verified" | "reputable";',
+    'export type CreditBucket = "proven_compute" | "prepaid_x402_usdc";',
     "",
     "export interface CodeModeCallerLimits {",
     "  caller_tier: SenderTier;",
     "  batch_max_calls: number;",
-    "  batch_rpm: number;",
+    "  batch_per_min: number;",
+    "  execute_allowed: boolean;",
+    "  execute_allow_mutations: boolean;",
+    "  execute_max_tool_calls: number;",
+    "  execute_per_min: number;",
+    "  execute_priority_slot: boolean;",
     "  max_concurrent_subcalls: number;",
-    "  max_reputation_subcalls: number;",
+    "  max_reputation_rpc_subcalls: number;",
+    "  max_response_bytes: number;",
+    "  next_tier?: SenderTier;",
+    "  upgrade_hint?: string;",
+    "}",
+    "",
+    "export interface CodeExternalFetchRequest {",
+    '  provider_id: "brave_search" | "tavily_search" | "coingecko_simple" | "github_public_api" | "arxiv_api" | string;',
+    '  method: "GET" | "POST";',
+    "  path: string;",
+    "  query?: Record<string, string>;",
+    "  body?: unknown;",
+    "  headers?: Record<string, string>;",
+    "  max_cost_micro_usdc?: number;",
+    '  bucket?: "prepaid_x402_usdc";',
+    "}",
+    "",
+    "export interface CodeExternalFetchResponse {",
+    "  ok: boolean;",
+    "  provider_id: string;",
+    "  status: number;",
+    "  body: unknown;",
+    "  bytes_read: number;",
+    "  latency_ms: number;",
+    "  reservation_id: string;",
+    "  reserved_micro_usdc: number;",
+    "  actual_cost_micro_usdc: number;",
+    "  refunded_micro_usdc: number;",
+    "  available_micro_usdc: number;",
+    '  bucket: "prepaid_x402_usdc";',
+    "  caller_tier: SenderTier;",
+    "  untrusted_data: true;",
+    "}",
+    "",
+    "export interface PrepaidCreditsBalanceResponse {",
+    "  wallet: string;",
+    '  bucket: "prepaid_x402_usdc";',
+    "  available_micro_usdc: number;",
+    "  reserved_micro_usdc: number;",
+    "  total_deposited_micro_usdc: number;",
+    "  total_spent_micro_usdc: number;",
     "}",
     "",
     "export interface CreditDelegationRequest {",
@@ -763,32 +824,37 @@ function buildSurfaceDts(surfaceLabel, tools, specVersion) {
     "  tier: SenderTier;",
     "}",
     "",
-    "declare const swarm: {",
+    "export interface SwarmCodeModeSurface {",
   ];
 
   for (const tool of tools) {
     header.push(`  /** ${compactDocComment(tool.description)} */`);
     header.push(`  ${tool.signature}`);
   }
+  header.push(
+    "  /** [STATE] Metered Bucket 2 prepaid x402 USDC external API call (requires allow_external_egress: true & wallet_verified+). */"
+  );
+  header.push(
+    "  external_fetch(args: CodeExternalFetchRequest): Promise<CodeExternalFetchResponse>;"
+  );
+  header.push("}", "", "export interface SwarmToolMap {");
 
-  if (
-    surfaceLabel === "all" ||
-    surfaceLabel === "swarm" ||
-    surfaceLabel === "shillbot"
-  ) {
-    header.push(
-      "  /** [READ] Fetch the authenticated wallet's proof-earned compute credits & lane (GET /credits). */"
-    );
-    header.push("  shillbot_get_credits(): Promise<WalletCreditsResponse>;");
-    header.push(
-      "  /** [STATE] Delegate 1:1 conservation-bounded compute credits to another wallet (POST /credits/delegate; requires allowMutations: true). */"
-    );
-    header.push(
-      "  shillbot_delegate_credits(args: CreditDelegationRequest): Promise<WalletCreditsResponse>;"
-    );
+  for (const tool of tools) {
+    header.push(`  ${tool.name}: ${tool.inputType};`);
   }
-
-  header.push("};", "");
+  header.push("  external_fetch: CodeExternalFetchRequest;");
+  header.push(
+    "}",
+    "",
+    "declare const swarm: {",
+    "  readonly tools: readonly string[];",
+    "  call<K extends keyof SwarmToolMap>(",
+    "    tool: K,",
+    "    args?: SwarmToolMap[K]",
+    '  ): Promise<K extends "external_fetch" ? CodeExternalFetchResponse : unknown>;',
+    "};",
+    ""
+  );
   return header.join("\n");
 }
 

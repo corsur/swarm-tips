@@ -5,6 +5,8 @@ on:
     paths:
       - 'AGENTS.md'
       - 'CLAUDE.md'
+      - 'README.md'
+      - 'docs/**'
       - '.github/SECURITY.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -18,6 +20,7 @@ on:
       - 'crates/**'
       - 'policies/**'
       - 'skill/**'
+      - 'skills/**'
       - 'examples/**'
       - '.github/workflows/**'
   push:
@@ -25,6 +28,8 @@ on:
     paths:
       - 'AGENTS.md'
       - 'CLAUDE.md'
+      - 'README.md'
+      - 'docs/**'
       - '.github/SECURITY.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -38,6 +43,7 @@ on:
       - 'crates/**'
       - 'policies/**'
       - 'skill/**'
+      - 'skills/**'
       - 'examples/**'
       - '.github/workflows/**'
 
@@ -67,6 +73,10 @@ jobs:
           cargo run --locked -p xtask -- check-constants
           cargo run --locked -p xtask -- bump-client --check
           cargo run --locked -p xtask -- sync-bounty-scope --check
+      - name: Verify @swarm-tips/client generated artifacts are in sync
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm --filter @swarm-tips/client run check:generated
       - name: Cache cargo-machete binary
         id: cache-machete
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

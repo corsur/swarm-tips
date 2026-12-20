@@ -153,4 +153,23 @@ describe("SSOT generated constants parity", () => {
     expect(SHILLBOT_SCORE_MAX).toBe(BigInt(PLATFORM_CONSTANTS.protocol.max_score));
     expect(DEFAULT_SCORE_MAX).toBe(BigInt(PLATFORM_CONSTANTS.protocol.max_score));
   });
+
+  it("keeps SWARM_CODEMODE_DTS CodeModeCallerLimits properties in sync with OpenAPI CodeModeCallerLimits", async () => {
+    const { SWARM_CODEMODE_DTS } = await import("../src/generated/codemode-dts.js");
+    const openapi = JSON.parse(
+      readFileSync(resolve(REPO_ROOT, "services/mcp-server/openapi.merged.json"), "utf8"),
+    );
+    const props = Object.keys(
+      openapi.components?.schemas?.CodeModeCallerLimits?.properties ?? {},
+    );
+    expect(props.length).toBeGreaterThanOrEqual(13);
+    for (const key of props) {
+      expect(
+        SWARM_CODEMODE_DTS,
+        `SWARM_CODEMODE_DTS missing CodeModeCallerLimits property '${key}'`,
+      ).toContain(key);
+    }
+    expect(SWARM_CODEMODE_DTS).not.toContain("batch_rpm");
+    expect(SWARM_CODEMODE_DTS).not.toContain("max_reputation_subcalls");
+  });
 });

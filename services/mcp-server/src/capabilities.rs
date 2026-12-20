@@ -94,11 +94,24 @@ const FREE_GAME_TOOLS: &[&str] = &[
     "game_get_leaderboard",
     "game_check_match",
     "game_get_messages",
+    "game_send_message",
     "game_get_result",
     "game_evm_match_status",
     "xchain_supported_chains",
     "xchain_match_status",
     "xchain_gameplay_status",
+];
+
+/// Pure `[READ]` Shillbot tools never spend or mint funds on their own even
+/// though they support the earning workflow.
+const FREE_SHILLBOT_EARN_TOOLS: &[&str] = &[
+    "shillbot_list_available_tasks",
+    "shillbot_get_task_details",
+    "shillbot_list_sub_bounties",
+    "shillbot_find_specialists",
+    "shillbot_get_attestation",
+    "shillbot_complete_task",
+    "shillbot_check_earnings",
 ];
 
 pub fn capability(name: &str) -> Option<Capability> {
@@ -148,7 +161,9 @@ pub fn capability(name: &str) -> Option<Capability> {
         } else {
             (
                 Category::ShillbotEarn,
-                if name == "shillbot_submit_tx" {
+                if FREE_SHILLBOT_EARN_TOOLS.contains(&name) {
+                    Economics::Free
+                } else if name == "shillbot_submit_tx" {
                     Economics::Mixed
                 } else {
                     Economics::Earn

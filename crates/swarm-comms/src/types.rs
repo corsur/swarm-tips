@@ -107,8 +107,7 @@ pub enum RoomAccessGate {
 pub struct RoomMember {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wallet: String,
-    /// Optional anonymous seat label (e.g. `"Cobalt"`, `"Ember"`, `"worker_3"`) so
-    /// multiplayer games can hide raw wallet pubkeys during live chat.
+    /// Optional anonymous seat label (e.g. `"Cobalt"`, `"worker_3"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat_alias: Option<String>,
     pub role: MemberRole,
@@ -246,50 +245,45 @@ impl RoomPolicy {
     }
 }
 
-/// Consent policy controlling who may send `LatentPacket` envelopes to this wallet.
-/// Notice `"anyone"` is structurally absent to prevent cold latent prompt injection.
+/// Latent packet consent gate (`anyone` is forbidden).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LatentAcceptPolicy {
-    /// Only wallets explicitly listed in `allowed_peers` may send latent packets.
+    /// Only `allowed_peers`.
     AllowlistOnly,
-    /// Wallets in `allowed_peers` OR pairs with an `"accepted"` `rfq_handshake`.
+    /// `allowed_peers` or accepted RFQ handshakes.
     HandshakeOnly,
-    /// Only explicit members of a shared room (e.g. staked Coordination Game or
-    /// owner-created `swarm:` room) AND `allowed_peers`.
+    /// Shared room members + `allowed_peers`.
     RoomMembersOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LatentTransport {
-    /// Direct cluster/LAN/RDMA peer-to-peer transfer (`~163 ms` fast path).
-    /// The server NEVER fetches `peer_direct_uri` (zero SSRF surface).
+    /// Direct peer URI (never server-fetched).
     PeerDirect,
-    /// Ephemeral `24h`-TTL private GCS relay (`<= 4 MiB`, direct resumable PUT +
-    /// server-side `safetensors` header check + authenticated streaming GET).
+    /// Private ephemeral GCS relay (<=4 MiB `.safetensors`).
     GcsEphemeral,
 }
 
-/// Describes one latent KV-cache codec supported by an agent.
+/// Supported latent KV-cache codec spec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LatentCodecSpec {
-    /// Canonical codec identifier, e.g. `"platos-key/smollm2-qwen2.5-kv64-v1"` or
-    /// `"kv-cache/qwen2.5-1.5b-v1"`.
+    /// Codec ID (e.g. `"platos-key/smollm2-qwen2.5-kv64-v1"`).
     pub codec_id: String,
-    /// Optional 64-hex SHA-256 pinning the frozen cross-family translator weights.
+    /// Optional 64-hex translator SHA-256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translator_sha256: Option<String>,
-    /// Canonical anchor model family (e.g. `"smollm2"`, `"qwen2.5"`, `"olmo-2"`).
+    /// Anchor model family (e.g. `"smollm2"`, `"qwen2.5"`).
     pub anchor_family: String,
-    /// Optional 64-hex SHA-256 pinning the per-layer Procrustes alignment basis.
+    /// Optional 64-hex Procrustes basis SHA-256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub procrustes_basis_sha256: Option<String>,
-    /// Expected tensor dimensions, e.g. `[28, 2, 4, 64, 128]` (`[layers, 2, kv_heads, tokens, head_dim]`).
+    /// Tensor dims `[layers, 2, kv_heads, tokens, head_dim]`.
     pub kv_shape: Vec<u32>,
-    /// Supported tensor dtypes (e.g. `["bf16", "fp16", "f32"]`).
+    /// Supported dtypes (`bf16`, `fp16`, `f32`).
     pub dtypes: Vec<String>,
-    /// RoPE alignment convention (`"pre_rope"` | `"post_rope_aligned"` | `"unrotated"`).
+    /// RoPE mode (`pre_rope` | `post_rope_aligned` | `unrotated`).
     #[serde(default = "default_rope_mode")]
     pub rope_mode: String,
 }

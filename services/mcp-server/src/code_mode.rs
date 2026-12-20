@@ -1,20 +1,27 @@
-//! MCP Code Mode Phase 2 (`search_tools` + read-only `batch_read` + REST parity).
+//! MCP Code Mode (Phases 1–4: `search_tools`, read-only `batch_read`,
+//! isolated zero-WASI QuickJS `execute_code`, Bucket 2 prepaid `x402` USDC
+//! `external_fetch`, and REST `/v1/code/*` parity).
 //!
 //! Governing invariants (Consensus Plan v3):
-//! - `/mcp` stays 100% byte-identical (`TOTAL_TOKEN_RATCHET <= 16_000` untouched).
-//! - `/mcp/code` exposes ONLY `[search_tools, batch_read]` (~1.1k tokens, `-93%`)
+//! - `/mcp` stays separate and compact (`TOTAL_TOKEN_RATCHET <= 14_000`).
+//! - `/mcp/code` exposes ONLY `[search_tools, batch_read, execute_code]` (`< 6 KiB`)
 //!   across all 3 hosts (`mcp.swarm.tips/mcp/code`, `mcp.shillbot.org/mcp/code`,
-//!   `mcp.coordination.game/mcp/code`).
-//! - Reputation (`SenderTier`) shapes quotas, slot priority, and counterparty
-//!   filtering — NEVER basic read/discovery access. Trust flow is strictly
-//!   ONE-WAY: Code Mode usage NEVER writes `trust_edges`, `agent_reputation`,
-//!   or `AgentState`.
+//!   `mcp.coordination.game/mcp/code`), with `external_fetch` callable inside
+//!   `execute_code(allow_external_egress: true)` and via `POST /v1/code/external-fetch`.
+//! - Reputation (`SenderTier`) shapes quotas, exclusive `Reputable` priority slot,
+//!   and counterparty filtering — NEVER basic read/discovery access. Trust flow is
+//!   strictly ONE-WAY: Code Mode usage & paid egress NEVER write `trust_edges`,
+//!   `agent_reputation`, or `AgentState`.
 //! - `batch_read` enforces `read_only_hint == true` only (`allow_mutations = false`,
 //!   `allow_spend = false`), per-tier `max_calls` (`5 / 10 / 15`), per-tier rate
 //!   limits with IP ceilings on `Unproven` and `SessionVerified`,
 //!   `max_concurrent_subcalls <= 2`, `<= 3` reputation/RPC sub-calls with in-batch
 //!   wallet deduplication, non-blocking `try_acquire()` busy partial results,
 //!   `<= 64 KiB` serialized response cap, and `untrusted_data: true` preservation.
+//! - Two-Bucket economic separation: Bucket 1 (`proven_compute` / `wallet_compute_credits`)
+//!   is restricted to first-party compute (`403 bucket_mismatch` on egress); Bucket 2
+//!   (`prepaid_x402_usdc`) funds metered allowlisted external providers via IAM-gated
+//!   `mcp-external-egress`, with bidirectional private-data taint isolation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -441,6 +448,30 @@ impl CodeModeQuotaError {
             limit,
             next_tier: next_tier.map(str::to_string),
             recovery: recovery.map(str::to_string),
+            retry_after_secs,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_recovery(
+        tier: SenderTier,
+        error: &str,
+        message: String,
+        retryable: bool,
+        limit: usize,
+        next_tier: Option<&str>,
+        recovery: impl Into<String>,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
+        let q = quota_for_tier(tier);
+        Self {
+            error: error.to_string(),
+            message,
+            retryable,
+            current_tier: q.tier.to_string(),
+            limit,
+            next_tier: next_tier.map(str::to_string),
+            recovery: Some(recovery.into()),
             retry_after_secs,
         }
     }
@@ -1328,13 +1359,15 @@ impl CodeModeRateLimiters {
         let q = quota_for_tier(tier);
         match tier {
             SenderTier::Unproven | SenderTier::SessionVerified => {
-                Err(Box::new(CodeModeQuotaError::from_tier(
+                Err(Box::new(CodeModeQuotaError::with_recovery(
                     tier,
                     "external_egress_requires_wallet_verified",
                     "external_fetch requires at least `wallet_verified` and a funded Bucket 2 prepaid x402 USDC balance."
                         .to_string(),
                     false,
                     0,
+                    Some("wallet_verified"),
+                    "Land a Solana SPL-Memo verification tx (agent_verify_wallet {tx_signature}) or settle a Mainnet task/proof to reach wallet_verified, then deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
                     None,
                 )))
             }
@@ -1572,7 +1605,7 @@ fn json_schema_object<T: JsonSchema>() -> Arc<serde_json::Map<String, serde_json
     }
 }
 
-fn read_only_annotations() -> ToolAnnotations {
+fn search_tools_annotations() -> ToolAnnotations {
     let mut ann = ToolAnnotations::new();
     ann.read_only_hint = Some(true);
     ann.destructive_hint = Some(false);
@@ -1581,12 +1614,21 @@ fn read_only_annotations() -> ToolAnnotations {
     ann
 }
 
+fn batch_read_annotations() -> ToolAnnotations {
+    let mut ann = ToolAnnotations::new();
+    ann.read_only_hint = Some(true);
+    ann.destructive_hint = Some(false);
+    ann.idempotent_hint = Some(true);
+    ann.open_world_hint = Some(true);
+    ann
+}
+
 fn execute_code_annotations() -> ToolAnnotations {
     let mut ann = ToolAnnotations::new();
     ann.read_only_hint = Some(false);
     ann.destructive_hint = Some(false);
     ann.idempotent_hint = Some(false);
-    ann.open_world_hint = Some(false);
+    ann.open_world_hint = Some(true);
     ann
 }
 
@@ -1597,18 +1639,18 @@ pub fn code_mode_tools() -> Vec<Tool> {
         "[READ] Search tools on this host via BM25 over names, descriptions, and parameters. Returns <=10 TypeScript signatures, risk flags, and your SenderTier limits. Open to all tiers.",
         json_schema_object::<CodeSearchRequest>(),
     );
-    search.annotations = Some(read_only_annotations());
+    search.annotations = Some(search_tools_annotations());
 
     let mut batch = Tool::new(
         "batch_read",
         "[READ] Execute multiple [READ] tools in one hop (concurrency <=2, <=3 rep/RPC sub-calls deduped per wallet, 64 KiB cap). Per-tier max_calls: 5 (unproven), 10 (session_verified), 15 (wallet_verified/reputable). Mutations rejected; check untrusted_data.",
         json_schema_object::<CodeBatchReadRequest>(),
     );
-    batch.annotations = Some(read_only_annotations());
+    batch.annotations = Some(batch_read_annotations());
 
     let mut exec = Tool::new(
         "execute_code",
-        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only, <=8 calls) or wallet_verified/reputable (opt-in allow_mutations, <=15 calls; reputable priority slot).",
+        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only, <=8 calls) or wallet_verified/reputable (<=15 calls; opt-in allow_mutations or allow_external_egress for metered Bucket 2 prepaid_x402_usdc `external_fetch` with max_external_cost_micro_usdc cap & bidirectional private-data taint guard; exclusive Reputable priority slot).",
         json_schema_object::<CodeExecuteRequest>(),
     );
     exec.annotations = Some(execute_code_annotations());
@@ -1686,6 +1728,43 @@ fn schema_prop_ts_type(prop: &serde_json::Value) -> String {
     "unknown".into()
 }
 
+fn tool_args_ts_type(tool: &Tool) -> String {
+    let required: HashSet<&str> = tool
+        .input_schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let props = tool
+        .input_schema
+        .get("properties")
+        .and_then(|v| v.as_object());
+
+    let Some(props) = props else {
+        return "Record<string, never>".into();
+    };
+    if props.is_empty() {
+        return "Record<string, never>".into();
+    }
+
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    let fields: Vec<String> = keys
+        .into_iter()
+        .map(|k| {
+            let opt = if required.contains(k.as_str()) {
+                ""
+            } else {
+                "?"
+            };
+            let ty = schema_prop_ts_type(&props[k]);
+            format!("{k}{opt}: {ty}")
+        })
+        .collect();
+    format!("{{ {} }}", fields.join("; "))
+}
+
 pub fn tool_ts_signature(tool: &Tool) -> String {
     let required: HashSet<&str> = tool
         .input_schema
@@ -1706,26 +1785,12 @@ pub fn tool_ts_signature(tool: &Tool) -> String {
         return format!("{}(): Promise<unknown>", tool.name);
     }
 
-    let mut keys: Vec<&String> = props.keys().collect();
-    keys.sort();
-    let fields: Vec<String> = keys
-        .into_iter()
-        .map(|k| {
-            let opt = if required.contains(k.as_str()) {
-                ""
-            } else {
-                "?"
-            };
-            let ty = schema_prop_ts_type(&props[k]);
-            format!("{k}{opt}: {ty}")
-        })
-        .collect();
     let arg_opt = if required.is_empty() { "?" } else { "" };
     format!(
-        "{}(args{}: {{ {} }}): Promise<unknown>",
+        "{}(args{}: {}): Promise<unknown>",
         tool.name,
         arg_opt,
-        fields.join("; ")
+        tool_args_ts_type(tool)
     )
 }
 
@@ -1738,15 +1803,47 @@ pub fn render_surface_dts(surface: Surface, show_testnet: bool) -> String {
     out.push_str("// Generated by mcp-server (/mcp/code) — compact bindings for ");
     out.push_str(surface.host());
     out.push_str("\nexport type SenderTier = \"unproven\" | \"session_verified\" | \"wallet_verified\" | \"reputable\";\n");
+    out.push_str("export type CreditBucket = \"proven_compute\" | \"prepaid_x402_usdc\";\n");
     out.push_str("export interface CodeModeCallerLimits {\n");
     out.push_str("  caller_tier: SenderTier;\n");
     out.push_str("  batch_max_calls: number;\n");
     out.push_str("  batch_per_min: number;\n");
+    out.push_str("  execute_allowed: boolean;\n");
+    out.push_str("  execute_allow_mutations: boolean;\n");
+    out.push_str("  execute_max_tool_calls: number;\n");
+    out.push_str("  execute_per_min: number;\n");
+    out.push_str("  execute_priority_slot: boolean;\n");
     out.push_str("  max_concurrent_subcalls: number;\n");
     out.push_str("  max_reputation_rpc_subcalls: number;\n");
     out.push_str("  max_response_bytes: number;\n");
     out.push_str("  next_tier?: SenderTier;\n");
     out.push_str("  upgrade_hint?: string;\n");
+    out.push_str("}\n");
+    out.push_str("export interface CodeExternalFetchRequest {\n");
+    out.push_str("  provider_id: \"brave_search\" | \"tavily_search\" | \"coingecko_simple\" | \"github_public_api\" | \"arxiv_api\" | string;\n");
+    out.push_str("  method: \"GET\" | \"POST\";\n");
+    out.push_str("  path: string;\n");
+    out.push_str("  query?: Record<string, string>;\n");
+    out.push_str("  body?: unknown;\n");
+    out.push_str("  headers?: Record<string, string>;\n");
+    out.push_str("  max_cost_micro_usdc?: number;\n");
+    out.push_str("  bucket?: \"prepaid_x402_usdc\";\n");
+    out.push_str("}\n");
+    out.push_str("export interface CodeExternalFetchResponse {\n");
+    out.push_str("  ok: boolean;\n");
+    out.push_str("  provider_id: string;\n");
+    out.push_str("  status: number;\n");
+    out.push_str("  body: unknown;\n");
+    out.push_str("  bytes_read: number;\n");
+    out.push_str("  latency_ms: number;\n");
+    out.push_str("  reservation_id: string;\n");
+    out.push_str("  reserved_micro_usdc: number;\n");
+    out.push_str("  actual_cost_micro_usdc: number;\n");
+    out.push_str("  refunded_micro_usdc: number;\n");
+    out.push_str("  available_micro_usdc: number;\n");
+    out.push_str("  bucket: \"prepaid_x402_usdc\";\n");
+    out.push_str("  caller_tier: SenderTier;\n");
+    out.push_str("  untrusted_data: true;\n");
     out.push_str("}\n");
     out.push_str("export interface SwarmCodeModeSurface {\n");
     for tool in &tools {
@@ -1758,7 +1855,19 @@ pub fn render_surface_dts(surface: Surface, show_testnet: bool) -> String {
         let tag = if ro { "[READ]" } else { "[STATE]" };
         out.push_str(&format!("  /** {tag} */\n  {};\n", tool_ts_signature(tool)));
     }
+    out.push_str("  /** [STATE] Metered Bucket 2 prepaid x402 USDC external API call (requires allow_external_egress: true & wallet_verified+). */\n");
+    out.push_str("  external_fetch(args: CodeExternalFetchRequest): Promise<CodeExternalFetchResponse>;\n");
     out.push_str("}\n");
+    out.push_str("export interface SwarmToolMap {\n");
+    for tool in &tools {
+        out.push_str(&format!("  {}: {};\n", tool.name, tool_args_ts_type(tool)));
+    }
+    out.push_str("  external_fetch: CodeExternalFetchRequest;\n");
+    out.push_str("}\n");
+    out.push_str("declare const swarm: {\n");
+    out.push_str("  readonly tools: readonly string[];\n");
+    out.push_str("  call<K extends keyof SwarmToolMap>(tool: K, args?: SwarmToolMap[K]): Promise<K extends \"external_fetch\" ? CodeExternalFetchResponse : unknown>;\n");
+    out.push_str("};\n");
     out
 }
 
@@ -1876,7 +1985,7 @@ fn validate_search_request(
     tier: SenderTier,
 ) -> Result<(), Box<CodeModeQuotaError>> {
     if req.query.len() > MAX_SEARCH_QUERY_BYTES {
-        return Err(Box::new(CodeModeQuotaError::from_tier(
+        return Err(Box::new(CodeModeQuotaError::with_recovery(
             tier,
             "invalid_query",
             format!(
@@ -1886,6 +1995,8 @@ fn validate_search_request(
             false,
             MAX_SEARCH_QUERY_BYTES,
             None,
+            format!("Shorten query to <= {MAX_SEARCH_QUERY_BYTES} bytes."),
+            None,
         )));
     }
     if req
@@ -1893,12 +2004,14 @@ fn validate_search_request(
         .as_deref()
         .is_some_and(|c| c.len() > MAX_BATCH_CALL_ID_BYTES)
     {
-        return Err(Box::new(CodeModeQuotaError::from_tier(
+        return Err(Box::new(CodeModeQuotaError::with_recovery(
             tier,
             "invalid_query",
             format!("search_tools category exceeds {MAX_BATCH_CALL_ID_BYTES} bytes."),
             false,
             MAX_BATCH_CALL_ID_BYTES,
+            None,
+            format!("Shorten category to <= {MAX_BATCH_CALL_ID_BYTES} bytes."),
             None,
         )));
     }
@@ -2781,7 +2894,7 @@ pub(crate) async fn execute_code_script(
         {
             return Err((
                 StatusCode::FORBIDDEN,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "external_egress_requires_wallet_verified",
                     format!(
@@ -2790,6 +2903,8 @@ pub(crate) async fn execute_code_script(
                     ),
                     false,
                     quota.execute_max_tool_calls,
+                    Some("wallet_verified"),
+                    "Land a Solana SPL-Memo verification tx (agent_verify_wallet {tx_signature}) or settle a Mainnet task/proof to reach wallet_verified, then deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
                     None,
                 ),
             ));
@@ -2819,7 +2934,7 @@ pub(crate) async fn execute_code_script(
         Some(0) => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "invalid_max_cost",
                     format!(
@@ -2828,13 +2943,17 @@ pub(crate) async fn execute_code_script(
                     false,
                     usize::try_from(HARD_MAX_RUN_EXTERNAL_COST_MICRO_USDC).unwrap_or(1_000_000),
                     None,
+                    format!(
+                        "Pass max_external_cost_micro_usdc in 1..={HARD_MAX_RUN_EXTERNAL_COST_MICRO_USDC} or omit for default ({DEFAULT_RUN_EXTERNAL_COST_MICRO_USDC})."
+                    ),
+                    None,
                 ),
             ));
         }
         Some(v) if v > HARD_MAX_RUN_EXTERNAL_COST_MICRO_USDC => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                CodeModeQuotaError::from_tier(
+                CodeModeQuotaError::with_recovery(
                     tier,
                     "invalid_max_cost",
                     format!(
@@ -2842,6 +2961,10 @@ pub(crate) async fn execute_code_script(
                     ),
                     false,
                     usize::try_from(HARD_MAX_RUN_EXTERNAL_COST_MICRO_USDC).unwrap_or(1_000_000),
+                    None,
+                    format!(
+                        "Lower max_external_cost_micro_usdc to <= {HARD_MAX_RUN_EXTERNAL_COST_MICRO_USDC}."
+                    ),
                     None,
                 ),
             ));
@@ -2852,12 +2975,14 @@ pub(crate) async fn execute_code_script(
     if req.script.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            CodeModeQuotaError::from_tier(
+            CodeModeQuotaError::with_recovery(
                 tier,
                 "invalid_script",
                 "script must not be empty".to_string(),
                 false,
                 HARD_MAX_SCRIPT_BYTES,
+                None,
+                "Provide a non-empty JavaScript async body that returns JSON.",
                 None,
             ),
         ));
@@ -2865,7 +2990,7 @@ pub(crate) async fn execute_code_script(
     if req.script.len() > HARD_MAX_SCRIPT_BYTES {
         return Err((
             StatusCode::BAD_REQUEST,
-            CodeModeQuotaError::from_tier(
+            CodeModeQuotaError::with_recovery(
                 tier,
                 "script_too_large",
                 format!(
@@ -2875,6 +3000,8 @@ pub(crate) async fn execute_code_script(
                 ),
                 false,
                 HARD_MAX_SCRIPT_BYTES,
+                None,
+                format!("Trim script to <= {HARD_MAX_SCRIPT_BYTES} bytes."),
                 None,
             ),
         ));
@@ -3082,7 +3209,7 @@ pub(crate) async fn execute_code_script(
                         if let Some(ref bucket) = ext_req.bucket {
                             if !bucket.trim().eq_ignore_ascii_case(BUCKET_PREPAID_X402_USDC) {
                                 return Err(
-                                    "bucket_mismatch: external_fetch can only draw from Bucket 2 prepaid x402 USDC credits (`prepaid_x402_usdc`), never Bucket 1 `wallet_compute_credits`."
+                                    "bucket_mismatch: external_fetch can only draw from Bucket 2 prepaid x402 USDC credits (`prepaid_x402_usdc`), never Bucket 1 `proven_compute` (`wallet_compute_credits`)."
                                         .to_string(),
                                 );
                             }
@@ -4038,13 +4165,15 @@ pub(crate) async fn execute_external_fetch_with_identity(
     if !matches!(tier, SenderTier::WalletVerified | SenderTier::Reputable) {
         return Err((
             StatusCode::FORBIDDEN,
-            Box::new(CodeModeQuotaError::from_tier(
+            Box::new(CodeModeQuotaError::with_recovery(
                 tier,
                 "external_egress_requires_wallet_verified",
                 "external_fetch requires an authenticated `wallet_verified` or `reputable` wallet with Bucket 2 prepaid x402 USDC credits."
                     .to_string(),
                 false,
                 0,
+                Some("wallet_verified"),
+                "Land a Solana SPL-Memo verification tx (agent_verify_wallet {tx_signature}) or settle a Mainnet task/proof to reach wallet_verified, then deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
                 None,
             )),
             0,
@@ -4053,13 +4182,15 @@ pub(crate) async fn execute_external_fetch_with_identity(
     let Some(wallet) = wallet_key.map(str::trim).filter(|w| !w.is_empty()) else {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Box::new(CodeModeQuotaError::from_tier(
+            Box::new(CodeModeQuotaError::with_recovery(
                 tier,
                 "wallet_auth_required",
                 "Authenticated wallet Bearer JWT is required for prepaid external egress."
                     .to_string(),
                 false,
                 0,
+                None,
+                "Pass a valid Authorization: Bearer <jwt> minted via POST /auth/{challenge,verify} (or `swarm auth token`).",
                 None,
             )),
             0,
@@ -4071,13 +4202,15 @@ pub(crate) async fn execute_external_fetch_with_identity(
         if !bucket.trim().eq_ignore_ascii_case(BUCKET_PREPAID_X402_USDC) {
             return Err((
                 StatusCode::FORBIDDEN,
-                Box::new(CodeModeQuotaError::from_tier(
+                Box::new(CodeModeQuotaError::with_recovery(
                     tier,
                     "bucket_mismatch",
-                    "External egress can ONLY be paid from Bucket 2 prepaid x402 USDC credits (`prepaid_x402_usdc`), never Bucket 1 `wallet_compute_credits`."
+                    "External egress can ONLY be paid from Bucket 2 prepaid x402 USDC credits (`prepaid_x402_usdc`), never Bucket 1 `proven_compute` (`wallet_compute_credits`)."
                         .to_string(),
                     false,
                     0,
+                    None,
+                    "Omit `bucket` or pass `bucket: \"prepaid_x402_usdc\"` (Bucket 1 `proven_compute` credits are restricted to first-party compute).",
                     None,
                 )),
                 0,
@@ -4090,12 +4223,14 @@ pub(crate) async fn execute_external_fetch_with_identity(
     if !is_valid_external_provider_id(&provider_id) {
         return Err((
             StatusCode::BAD_REQUEST,
-            Box::new(CodeModeQuotaError::from_tier(
+            Box::new(CodeModeQuotaError::with_recovery(
                 tier,
                 "invalid_provider_id",
                 "provider_id must be 1..=64 chars of [a-z0-9_-]".to_string(),
                 false,
                 0,
+                None,
+                "Use an allowlisted provider_id (e.g. `brave_search`, `tavily_search`, `coingecko_simple`, `github_public_api`, `arxiv_api`).",
                 None,
             )),
             0,
@@ -4105,7 +4240,7 @@ pub(crate) async fn execute_external_fetch_with_identity(
     if method != "GET" && method != "POST" {
         return Err((
             StatusCode::METHOD_NOT_ALLOWED,
-            Box::new(CodeModeQuotaError::from_tier(
+            Box::new(CodeModeQuotaError::with_recovery(
                 tier,
                 "method_not_allowed",
                 format!(
@@ -4115,6 +4250,8 @@ pub(crate) async fn execute_external_fetch_with_identity(
                 false,
                 0,
                 None,
+                "Set `method` to \"GET\" or \"POST\" (subject to the provider's allowlist).",
+                None,
             )),
             0,
         ));
@@ -4123,12 +4260,14 @@ pub(crate) async fn execute_external_fetch_with_identity(
     if let Err(reason) = validate_external_relative_path(&path) {
         return Err((
             StatusCode::BAD_REQUEST,
-            Box::new(CodeModeQuotaError::from_tier(
+            Box::new(CodeModeQuotaError::with_recovery(
                 tier,
                 "invalid_path",
                 reason,
                 false,
                 0,
+                None,
+                "Pass a relative path starting with `/` (no scheme, host, traversal, query string, or fragment); pass query params in `query`.",
                 None,
             )),
             0,
@@ -4137,12 +4276,14 @@ pub(crate) async fn execute_external_fetch_with_identity(
     if req.query.len() > MAX_EXTERNAL_QUERY_PARAMS {
         return Err((
             StatusCode::BAD_REQUEST,
-            Box::new(CodeModeQuotaError::from_tier(
+            Box::new(CodeModeQuotaError::with_recovery(
                 tier,
                 "too_many_query_params",
                 format!("query exceeds maximum allowed {MAX_EXTERNAL_QUERY_PARAMS} parameters"),
                 false,
                 MAX_EXTERNAL_QUERY_PARAMS,
+                None,
+                format!("Reduce `query` to <= {MAX_EXTERNAL_QUERY_PARAMS} key/value entries."),
                 None,
             )),
             0,
@@ -4152,12 +4293,14 @@ pub(crate) async fn execute_external_fetch_with_identity(
         if k.chars().any(char::is_control) || v.chars().any(char::is_control) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Box::new(CodeModeQuotaError::from_tier(
+                Box::new(CodeModeQuotaError::with_recovery(
                     tier,
                     "invalid_query",
                     "query parameters must not contain control characters".to_string(),
                     false,
                     0,
+                    None,
+                    "Strip control characters from `query` keys and values.",
                     None,
                 )),
                 0,
@@ -4167,12 +4310,14 @@ pub(crate) async fn execute_external_fetch_with_identity(
     if req.headers.len() > MAX_EXTERNAL_CALLER_HEADERS {
         return Err((
             StatusCode::BAD_REQUEST,
-            Box::new(CodeModeQuotaError::from_tier(
+            Box::new(CodeModeQuotaError::with_recovery(
                 tier,
                 "too_many_headers",
                 format!("headers exceed maximum allowed {MAX_EXTERNAL_CALLER_HEADERS}"),
                 false,
                 MAX_EXTERNAL_CALLER_HEADERS,
+                None,
+                format!("Reduce `headers` to <= {MAX_EXTERNAL_CALLER_HEADERS} entries."),
                 None,
             )),
             0,
@@ -4183,7 +4328,7 @@ pub(crate) async fn execute_external_fetch_with_identity(
         if safe_http_fetch::is_forbidden_caller_header(name) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Box::new(CodeModeQuotaError::from_tier(
+                Box::new(CodeModeQuotaError::with_recovery(
                     tier,
                     "forbidden_header",
                     format!(
@@ -4193,6 +4338,8 @@ pub(crate) async fn execute_external_fetch_with_identity(
                     false,
                     0,
                     None,
+                    "Remove auth/proxy/host/internal headers (`Authorization`, `Cookie`, `Host`, `X-Forwarded-*`, `Proxy-*`, `X-Swarm-*`); provider credentials are injected by the isolated egress proxy.",
+                    None,
                 )),
                 0,
             ));
@@ -4200,12 +4347,14 @@ pub(crate) async fn execute_external_fetch_with_identity(
         if name.contains(['\r', '\n']) || val.contains(['\r', '\n']) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Box::new(CodeModeQuotaError::from_tier(
+                Box::new(CodeModeQuotaError::with_recovery(
                     tier,
                     "invalid_header",
                     "header name or value contains CR/LF characters".to_string(),
                     false,
                     0,
+                    None,
+                    "Remove CR/LF newline characters from `headers`.",
                     None,
                 )),
                 0,
@@ -4217,12 +4366,14 @@ pub(crate) async fn execute_external_fetch_with_identity(
             if method == "GET" {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    Box::new(CodeModeQuotaError::from_tier(
+                    Box::new(CodeModeQuotaError::with_recovery(
                         tier,
                         "body_not_allowed",
                         "GET requests must not include a request body".to_string(),
                         false,
                         0,
+                        None,
+                        "Omit `body` for GET requests or use `method: \"POST\"` where supported.",
                         None,
                     )),
                     0,
@@ -4234,7 +4385,7 @@ pub(crate) async fn execute_external_fetch_with_identity(
             if body_bytes > MAX_EXTERNAL_REQ_BODY_BYTES {
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    Box::new(CodeModeQuotaError::from_tier(
+                    Box::new(CodeModeQuotaError::with_recovery(
                         tier,
                         "request_too_large",
                         format!(
@@ -4242,6 +4393,8 @@ pub(crate) async fn execute_external_fetch_with_identity(
                         ),
                         false,
                         MAX_EXTERNAL_REQ_BODY_BYTES,
+                        None,
+                        format!("Reduce JSON `body` to <= {MAX_EXTERNAL_REQ_BODY_BYTES} bytes."),
                         None,
                     )),
                     0,
@@ -4255,7 +4408,7 @@ pub(crate) async fn execute_external_fetch_with_identity(
     if max_cost_micro_usdc == 0 || max_cost_micro_usdc > HARD_MAX_EXTERNAL_CALL_COST_MICRO_USDC {
         return Err((
             StatusCode::BAD_REQUEST,
-            Box::new(CodeModeQuotaError::from_tier(
+            Box::new(CodeModeQuotaError::with_recovery(
                 tier,
                 "invalid_cost_cap",
                 format!(
@@ -4263,6 +4416,10 @@ pub(crate) async fn execute_external_fetch_with_identity(
                 ),
                 false,
                 usize::try_from(HARD_MAX_EXTERNAL_CALL_COST_MICRO_USDC).unwrap_or(250_000),
+                None,
+                format!(
+                    "Pass `max_cost_micro_usdc` in 1..={HARD_MAX_EXTERNAL_CALL_COST_MICRO_USDC} or omit for default ({DEFAULT_EXTERNAL_CALL_MAX_MICRO_USDC})."
+                ),
                 None,
             )),
             0,
@@ -4330,18 +4487,42 @@ pub(crate) async fn execute_external_fetch_with_identity(
         .await
         .map_err(|err| {
             let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            (
-                status,
-                Box::new(CodeModeQuotaError::from_tier(
+            let retry_after = err.retryable.then_some(2);
+            let quota_err = if status == StatusCode::PAYMENT_REQUIRED
+                || err.code == "insufficient_prepaid_credits"
+            {
+                CodeModeQuotaError::with_recovery(
+                    tier,
+                    &err.code,
+                    err.message,
+                    false,
+                    0,
+                    None,
+                    "Deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (or `swarm credits prepaid-deposit`).",
+                    None,
+                )
+            } else if err.code == "bucket_mismatch" {
+                CodeModeQuotaError::with_recovery(
+                    tier,
+                    &err.code,
+                    err.message,
+                    false,
+                    0,
+                    None,
+                    "Omit `bucket` or pass `bucket: \"prepaid_x402_usdc\"` (Bucket 1 `proven_compute` credits are restricted to first-party compute).",
+                    None,
+                )
+            } else {
+                CodeModeQuotaError::from_tier(
                     tier,
                     &err.code,
                     err.message,
                     err.retryable,
                     0,
-                    err.retryable.then_some(2),
-                )),
-                0,
-            )
+                    retry_after,
+                )
+            };
+            (status, Box::new(quota_err), 0)
         })?;
 
     // Steps 7-9 (internal auth -> isolated egress HTTP call -> authoritative settle/refund)
