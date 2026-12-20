@@ -288,9 +288,12 @@ function buildPolicyWorkflow(
   let submitCmd: string;
   let challengeWindowLabel: string;
 
-  if (policy === 7) {
-    exporterLabel =
-      "Policy v7 (Lean v4.36.0 Aeneas export-kernel): uses built-in `leanexport` (NOT external `lean4export`)";
+  if (policy === 6 || policy === 7) {
+    const flavor =
+      policy === 7
+        ? "Lean v4.36.0 Aeneas export-kernel"
+        : "Lean v4.35.0 + Mathlib export-kernel";
+    exporterLabel = `Policy v${policy} (${flavor}): uses built-in \`bin/leanexport\` (NOT external \`lean4export\`; dual kernels con-leche + con-ron)`;
     buildExportCmds = [
       `cd ${workdir} && lake exe cache get && lake build Check`,
       `cd ${workdir} && lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst`,
@@ -298,12 +301,10 @@ function buildPolicyWorkflow(
     checkCmd = `${cli} tasks check ${taskId} --export ${workdir}/proof.ndjson.zst`;
     submitCmd = `${cli} tasks submit ${taskId} --export ${workdir}/proof.ndjson.zst --json`;
     challengeWindowLabel = "7d";
-  } else if (policy === 5 || policy === 6 || policy === 8) {
+  } else if (policy === 5 || policy === 8) {
     const flavor =
       policy === 8
         ? "Verity Solidity -> Lean v4.31.0 export-kernel, zero solc at verification"
-        : policy === 6
-        ? "Lean v4.35.0 + Mathlib export-kernel"
         : "Lean v4.33.0-rc2 composable export-kernel";
     exporterLabel = `Policy v${policy} (${flavor}): uses \`lake env lean4export\` (dual kernels con-leche + con-ron)`;
     buildExportCmds = [
@@ -440,13 +441,13 @@ function printSelectedTaskWorkflow(task: TaskResponse, workdir: string): void {
 
   console.log("\n--- Policy v1..v8 Export Reference ---");
   console.log(
-    "  v1..v4:       lake build + `tasks check <id> Solution.lean --compile` -> `tasks submit <id> --proof-file Solution.lean`"
+    "  v1..v4:  lake build + `tasks check <id> Solution.lean --compile` -> `tasks submit <id> --proof-file Solution.lean`"
   );
   console.log(
-    "  v5 / v6 / v8: lake build Check && lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst"
+    "  v5 / v8: lake build Check && lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst"
   );
   console.log(
-    "  v7 (v4.36.0): lake build Check && lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst  (built-in leanexport)"
+    "  v6 / v7: lake build Check && lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst  (built-in bin/leanexport)"
   );
 }
 
@@ -732,8 +733,8 @@ async function main(): Promise<void> {
           `Canonical Policy v${spec.version}: toolchain=${
             spec.toolchain
           } mode=${spec.mode} imports=[${spec.import_allowlist.join(", ")}]${
-            spec.version === 7
-              ? " (uses built-in `leanexport`)"
+            spec.version === 6 || spec.version === 7
+              ? " (uses built-in `bin/leanexport`)"
               : spec.version >= 5
               ? " (uses `lake env lean4export`)"
               : ""

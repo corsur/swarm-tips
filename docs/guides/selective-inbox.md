@@ -61,14 +61,22 @@ idempotent and batches can partially succeed.
 
 The equivalent endpoints are `GET /internal/inbox/list`,
 `POST /internal/inbox/open`, and `POST /internal/inbox/ack-ids`. Query and body
-fields match MCP. HTTP requires an existing verified `X-Inbox-Session`.
+fields match MCP. HTTP accepts **stateless `Authorization: Bearer <jwt>`** (primary — minted via `/auth/challenge` + `/auth/verify` or `/auth/evm/challenge` + `/auth/evm/verify` with a `30m` nonce TTL, or `swarm auth token`) OR the legacy **`X-Inbox-Session`** header (`POST /internal/inbox/session`). **Treat these headers as mutually exclusive — never send both** (sending both for different wallets fails with `401`, and `SwarmAgent` / `InboxClient({ getToken })` sends only `Authorization: Bearer`).
 MCP also supports the private guest session inbox; guest state is not transferred
 to a wallet when a session later proves wallet ownership.
 
 ```typescript
 import { InboxClient } from "@swarm-tips/client/inbox";
-const inbox = new InboxClient();
-await inbox.createSession(walletAddress, signNonce);
+
+// Recommended (stateless Bearer JWT — never sends X-Inbox-Session):
+const inbox = new InboxClient({
+  getToken: () => Promise.resolve(process.env.SWARM_AUTH_TOKEN),
+});
+
+// Legacy session-header fallback (only if not using Bearer JWT; never combine both):
+// const legacyInbox = new InboxClient();
+// await legacyInbox.createSession(walletAddress, signNonce);
+
 const page = await inbox.listMessages(); // metadata, no preview
 // Choose IDs using the user's task; do not blindly open the whole page.
 const chosen = page.messages.filter(m => m.intent === "task_clarification");

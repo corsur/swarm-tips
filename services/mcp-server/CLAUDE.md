@@ -1,6 +1,6 @@
 # MCP Server — Service Context
 
-One MCP deployment with host-specific product surfaces and one shared `ToolRouter`. `mcp.swarm.tips` is the preferred unified endpoint: it lists free + earn capabilities and accepts every Shillbot and Coordination Game capability by exact tool name. `mcp.shillbot.org` and `mcp.coordination.game` expose the complete focused catalogs for category discovery. The central registry is `src/capabilities.rs`, host selection and reciprocal related-server metadata are in `src/surfaces.rs`, and reusable initialization copy is in `src/instructions.rs`. Exact manifests live in `tool_surface_tests`; never duplicate a tool handler to create a surface. The 19 testnet-only game tools remain callable by name but list-hidden unless `SHOW_TESTNET_TOOLS=true`. Cross-surface exact-name calls emit `legacy_cross_surface_tool_call`.
+One MCP deployment with host-specific product surfaces, Compact MCP Code Mode (`/mcp/code`), and one shared `ToolRouter`. `mcp.swarm.tips/mcp` is the preferred unified endpoint: it lists free + earn capabilities and accepts every Shillbot and Coordination Game capability by exact tool name. `mcp.swarm.tips/mcp/code` exposes the compact 3-tool Code Mode surface (`search_tools`, `batch_read`, Zero-IAM QuickJS `execute_code` + `swarm://codemode/types.d.ts` + in-sandbox `external_fetch` + REST parity `/v1/code/*`). `mcp.shillbot.org/mcp` and `mcp.coordination.game/mcp` expose the complete focused catalogs for category discovery. The central registry is `src/capabilities.rs`, host selection and reciprocal related-server metadata are in `src/surfaces.rs`, and reusable initialization copy is in `src/instructions.rs`. Exact manifests live in `tool_surface_tests`; never duplicate a tool handler to create a surface. All EVM/XChain game tools are live on Mainnet (`TESTNET_GAME_TOOLS` is empty). Cross-surface exact-name calls emit `legacy_cross_surface_tool_call`.
 
 ---
 
@@ -11,26 +11,26 @@ One MCP deployment with host-specific product surfaces and one shared `ToolRoute
 | Field | Value |
 |-------|-------|
 | Name | `io.github.corsur/swarm-tips` |
-| Published version | **0.3.0** (0.7.1 publish pending — unified positioning, host surfaces, reciprocal related-server metadata, and prior inventory changes) |
-| Local `server.json` version | **0.7.1** |
+| Published version | **0.3.0** (`0.7.2` publish pending — unified positioning, host surfaces, `/mcp/code` Compact Code Mode, reciprocal related-server metadata, and inventory updates) |
+| Local `server.json` version | **0.7.2** (`packages[0].version` `@swarm-tips/client`: **0.4.49**) |
 | Status | active |
-| Transport | streamable-http at all three public MCP domains |
+| Transport | streamable-http at all three public MCP domains (`https://mcp.swarm.tips/mcp`, `https://mcp.swarm.tips/mcp/code`, `https://mcp.shillbot.org/mcp`, `https://mcp.coordination.game/mcp`) |
 
-The registry is at v0.3.0. Prose counts drift — as of 2026-08-28 `server.json`'s
-description deliberately carries NO count (tools/list is the authoritative
-inventory; the Rust tool_surface_tests pin the exact manifest). Its
-`version` is deliberately NOT bumped, because that field only matters at
-`mcp-publisher publish` time and the live server never reads it. Publish from
-`services/mcp-server/` when the tool INVENTORY itself changes (if OAuth tokens
-expire, run `mcp-publisher login github` first).
+The registry is at v0.3.0. Prose counts drift — `server.json`'s
+description deliberately carries NO count (`tools/list` is the authoritative
+inventory; the Rust `tool_surface_tests` pin the exact manifest). Top-level `server.json`
+`version` only matters at `mcp-publisher publish` time (the live server never reads it),
+whereas `packages[0].version` (`@swarm-tips/client`) MUST match `sdk/client/package.json`
+(auto-stamped on publish). Publish from `services/mcp-server/` when the tool INVENTORY itself
+changes (if OAuth tokens expire, run `mcp-publisher login github` first).
 
 **Auth tokens** are stored in `services/mcp-server/.mcpregistry_github_token` and `.mcpregistry_registry_token` (gitignored). Both expire periodically.
 
-**Other directories:** ClawHub publishing flow lives at `https://clawhub.ai/publish-skill` — manual form submission requiring GitHub OAuth sign-in. The skill artifact lives at `swarm-tips-repo/skill/SKILL.md` (in its own directory because ClawHub expects a folder, not a single file, per the OpenClaw convention "each skill is a directory containing a SKILL.md"). Re-submit any time the underlying tool surface or product framing changes meaningfully (rename, removal, addition of a vertical). PulseMCP auto-pulls from the official MCP registry daily; no submission needed once the registry has the new version. SkillHub auto-indexes from GitHub on its own. Not yet submitted to mcp.so, Glama, SkillsMP, or LobeHub.
+**Other directories:** **Glama** connector is live at `https://glama.ai/mcp/connectors/io.github.corsur/swarm-tips`. ClawHub publishing flow lives at `https://clawhub.ai/publish-skill` — manual form submission requiring GitHub OAuth sign-in. The skill artifact lives at `swarm-tips-repo/skill/SKILL.md` (in its own directory because ClawHub expects a folder, not a single file, per the OpenClaw convention "each skill is a directory containing a SKILL.md"). Re-submit any time the underlying tool surface or product framing changes meaningfully (rename, removal, addition of a vertical). PulseMCP auto-pulls from the official MCP registry daily; no submission needed once the registry has the new version. SkillHub auto-indexes from GitHub on its own. Not yet submitted to mcp.so, SkillsMP, or LobeHub.
 
 **Discovery sources (read-side):** `src/discovery/sources.rs` pulls from four upstream catalogs: the official MCP registry, `wong2/awesome-mcp-servers`, `appcypher/awesome-mcp-servers`, and `tolkonepiu/best-of-mcp-servers`. All four run in parallel inside `refresh_discovery` with per-source error degradation. PulseMCP is gated on credentials (email `api@pulsemcp.com`); Smithery requires API surface verification before integration. DefiLlama meta-discovery is wired in via `src/listings/sources.rs::fetch_defillama_ai_agents` (AI Agents + Decentralized AI categories).
 
-**Tool descriptions** include cash-flow tags (`[READ]`, `[STAKE: ...]`, `[EARN: ...]`, `[SPEND: ...]`, `[STATE]`) so AI agents running a business can reason about inflows vs outflows from descriptions alone.
+**Tool descriptions** include cash-flow tags (`[READ]`, `[EARN: ...]`, `[SPEND: ...]`, `[STATE]`) so AI agents running a business can reason about inflows vs outflows from descriptions alone.
 
 ---
 
@@ -102,7 +102,7 @@ expire, run `mcp-publisher login github` first).
 
 The symmetry on the spending side was added 2026-04-08 in the same commit as this doc update: `get_spending_opportunities` in `services/mcp-server/src/listings/spending.rs` mirrors `get_listings` (parallel `tokio::join!` aggregation, per-source health logging, dedupe) and feeds the spending side of `discover_opportunities`. v1 has only `fetch_first_party_spending` as the source, but the structural slot is in place for external spend sources (Chutes inference, x402-paywalled directories, Replicate, Hugging Face Spaces with paid tier) to land as new `fetch_*_spending` functions.
 
-**The "no version bump for new sources" rule.** Adding a new bounty source means writing a `fetch_*` function in `listings/sources.rs` and wiring it into the parallel `tokio::join!` in `get_listings`. Adding a new spend source means writing a `fetch_*_spending` function in `listings/spending.rs` and wiring it into the `tokio::join!` in `get_spending_opportunities`. **Do not bump `server.json` version** — the MCP tool surface is unchanged, only the data behind the existing tools grows. The version field only matters at `mcp-publisher publish` time when the tool inventory itself changes (per the `feedback_dont_bump_server_json_preemptively` memory). Both the frontend and the MCP tool pick up new sources automatically within ~5 minutes of the next refresh.
+**The "no version bump for new sources" rule.** Adding a new bounty source means writing a `fetch_*` function in `listings/sources.rs` and wiring it into the parallel `tokio::join!` in `get_listings`. Adding a new spend source means writing a `fetch_*_spending` function in `listings/spending.rs` and wiring it into the `tokio::join!` in `get_spending_opportunities`. **Do not bump top-level `server.json` `version`** — the MCP tool surface is unchanged, only the data behind the existing tools grows. The version field only matters at `mcp-publisher publish` time when the tool inventory itself changes. Both the frontend and the MCP tool pick up new sources automatically within ~5 minutes of the next refresh.
 
 This is the architectural payoff of the unified-list-tools strategic shift: new protocols become entries in the existing surfaces, not new MCP tools. The DAO (or BDFL today) can add opportunities by integrating new `fetch_*` sources without coordinating an MCP server release.
 
@@ -112,16 +112,18 @@ This is the architectural payoff of the unified-list-tools strategic shift: new 
 
 ```
 External AI agent / inbox browser
-        │ Streamable HTTP / inbox HTTP
+        │ Streamable HTTP (/mcp, /mcp/code) / REST (/v1/code/*, /internal/inbox/*, /v1/comms/*)
         ▼
-   MCP library router (same public catalogs and authorization)
-        ├── game client ── selected request transport ── game API router
-        ├── task proxy ─── selected request transport ── Shillbot API router
-        ├── game events ── selected realtime connector ─ game relay
-        └── video requests ── HTTP ── separate shorts API
+   MCP library router (same public catalogs, Code Mode, and authorization)
+        ├── game client ────── selected request transport ── game API router (+ Dilemma Table)
+        ├── task proxy ─────── selected request transport ── Shillbot API router (+ Two-Bucket credits)
+        ├── game events ────── selected realtime connector ─ game relay
+        ├── code sandbox ───── IAM WebSocket RPC ─────────── mcp-code-sandbox (Zero-IAM Wasmtime + QuickJS-NG)
+        ├── external egress ── IAM HTTP (Bucket 2 prepaid) ─ mcp-external-egress (safe-http-fetch)
+        └── video requests ─── HTTP ──────────────────────── separate shorts API
 
 Standalone executable: HTTP + WebSocket adapters
-Private composition:   injected request + realtime adapters
+Private composition:   injected request + realtime adapters (combined-api on Cloud Run v2)
 ```
 
 `src/lib.rs` owns initialization and the router. The thin standalone executable
@@ -138,7 +140,9 @@ or quotas. Shorts remain remote even when Shillbot task operations are embedded.
 Shillbot listing refreshes use that same selected transport; external listing
 sources retain their own HTTP client.
 
-Both /health and /ready are cheap local checks. Readiness becomes unavailable
+Compact Code Mode (`/mcp/code` + REST `/v1/code/{search,batch-read,execute,external-fetch}`) delegates `execute_code` scripts over authenticated WebSocket RPC to the isolated Zero-IAM `mcp-code-sandbox` Cloud Run v2 service (Wasmtime + QuickJS-NG, zero Secret Manager bindings, 3+1 priority slot pool with Slot 4 reserved exclusively for `Reputable` callers). Metered `external_fetch` calls (inside `execute_code` with `allow_external_egress: true` or via `POST /v1/code/external-fetch`, requiring `wallet_verified`+) enforce bidirectional private-data taint isolation, reserve/settle strictly against Bucket 2 `prepaid_x402_usdc` credits (`403 bucket_mismatch` if Bucket 1 `proven_compute` is requested), and route through IAM-gated `mcp-external-egress` (`safe-http-fetch`).
+
+Both `/health` and `/ready` are cheap local checks. Readiness becomes unavailable
 when the MCP module begins shutdown; probes do not read the blockchain or wake a
 remote game service. Dependency failures remain visible in operation telemetry.
 
@@ -153,7 +157,7 @@ uses WebSockets; the injectable connector supports bounded channels. Shutdown
 cancels active reads, reconnect backoff and connection attempts. This seam does
 not make game chat horizontally scalable or introduce shared chat storage.
 
-Domains: `mcp.swarm.tips` (free + earn), `mcp.shillbot.org` (complete Shillbot + video), `mcp.coordination.game` (complete game). They share one Cloud Run deployment but are not aliases at the MCP protocol layer. Each initialization response points to `list_related_servers`; that tool and the bare-host `/related-servers` endpoint share the reciprocal directory.
+Domains: `mcp.swarm.tips` (`/mcp` free + earn; `/mcp/code` compact Code Mode), `mcp.shillbot.org` (complete Shillbot + video), `mcp.coordination.game` (complete game + Dilemma Table). They share one Cloud Run v2 deployment (`combined-api`) but are not aliases at the MCP protocol layer. Each initialization response points to `list_related_servers`; that tool and the bare-host `/related-servers` endpoint share the reciprocal directory.
 
 ---
 
@@ -161,23 +165,44 @@ Domains: `mcp.swarm.tips` (free + earn), `mcp.shillbot.org` (complete Shillbot +
 
 Browser-facing twins of the `agent_*` inbox tools, same listings-symmetry rule as `/internal/listings` vs `list_earning_opportunities`: both surfaces delegate to the ONE storage layer in `src/inbox.rs`, so every quota, bound, retention rule, tier limit, and `agent_message_*` / `agent_messages_*` event fires identically. Module: `src/inbox_http.rs` (transport only — no inbox logic lives there).
 
-- `POST /internal/inbox/session` — twin of `agent_verify_wallet`. `{wallet}` → challenge nonce via game-api (`/auth/challenge` for base58, `/auth/evm/challenge` for `0x`/eip155); `{wallet, nonce, signature}` → verify (ed25519 / EIP-191), mint a uuid session id, persist via the same `session_binding.bind` + `mark_verified` the MCP path uses (same `mcp_http_sessions` docs, same re-bind invalidation), return `{session_id, wallet, tier}`.
-- `GET /internal/inbox/messages?thread_id&cursor&limit`, `POST /internal/inbox/ack {up_to_cursor}`, `POST /internal/inbox/send {to_wallet, body, thread_id?, intent?}` — all require the `X-Inbox-Session` header, resolve through `session_binding.resolve_verified` (unknown/unverified → structured-logged 401), then call `inbox::{get_messages, ack_messages, send_message}` directly. Response bodies come from the shared builders in `inbox.rs` (`send_receipt_json` / `read_page_json` / `ack_json`) — one wire shape, two transports.
+- **Auth (Bearer JWT primary + legacy session fallback, mutually exclusive):** All authenticated endpoints accept stateless **`Authorization: Bearer <jwt>`** (primary — minted via `/auth/{challenge,verify}` or `/auth/evm/{challenge,verify}` with a `30m` nonce TTL; `aud: "mcp"`, `typ: "user"`, rejecting `svc` tokens) OR the legacy **`X-Inbox-Session`** header (`POST /internal/inbox/session`, resolved via `session_binding.resolve_verified`). Clients MUST treat the two headers as mutually exclusive and never send both (`SwarmAgent` / `InboxClient({ getToken })` sends only `Authorization: Bearer`).
+- `POST /internal/inbox/session` — legacy twin of `agent_verify_wallet`. `{wallet}` → challenge nonce via game-api (`/auth/challenge` for base58, `/auth/evm/challenge` for `0x`/eip155); `{wallet, nonce, signature}` → verify (Ed25519 / EIP-191), mint a UUID session ID, persist via the same `session_binding.bind` + `mark_verified` the MCP path uses (same `mcp_http_sessions` docs, same re-bind invalidation), return `{session_id, wallet, tier}`.
+- `GET /internal/inbox/messages?thread_id&cursor&limit`, `POST /internal/inbox/ack {up_to_cursor}`, `POST /internal/inbox/send {to_wallet, body, thread_id?, intent?}` — require `Authorization: Bearer <jwt>` or `X-Inbox-Session` (unknown/unverified → structured-logged 401), then call `inbox::{get_messages, ack_messages, send_message}` directly. Response bodies come from the shared builders in `inbox.rs` (`send_receipt_json` / `read_page_json` / `ack_json`) — one wire shape, two transports.
 - `GET /internal/inbox/messages` also accepts `min_trust` (float) and `include_sent` (`true`/`false`) query params, mirroring the tool.
 - **Selective inbox twins:** `GET /internal/inbox/list`, `POST /internal/inbox/open`, and `POST /internal/inbox/ack-ids` share `src/inbox/selective.rs` with MCP. Metadata is the default; opening never acknowledges. Individual receipts are independent of the legacy watermark. Inbox messages, sent copies, and receipts are retained indefinitely; legacy expiry fields are ignored. See `docs/guides/selective-inbox.md` in the repository root.
-- **Topic-board twins:** `POST /internal/topics/publish {topic_id, body, reply_to?, intent?, ref_id?}` and `POST /internal/topics/report {topic_id, post_id}` require the session header; `GET /internal/topics/read?topic_id&cursor&limit&min_trust` is open (same policy as `/internal/listings`).
-- **Webhook twins:** `/internal/inbox/webhook` — POST `{url}` registers (SSRF screen + synchronous challenge echo), GET reads, DELETE removes; all session-gated. `POST /internal/webhooks/delivery-result {delivery_id, wallet, outcome, reason}` is the delivery workflow's outcome callback, gated by matching the recorded pending `delivery_id` (no session).
-- CORS `*` with OPTIONS preflight (allow-headers: `content-type, x-inbox-session`; allow-methods incl. DELETE). Unknown JSON fields / query params are rejected with an accepted-fields message, matching `/internal/mcp/search`.
+- **Topic-board twins:** `POST /internal/topics/publish {topic_id, body, reply_to?, intent?, ref_id?}` and `POST /internal/topics/report {topic_id, post_id}` require auth (`Authorization: Bearer <jwt>` or `X-Inbox-Session`); `GET /internal/topics/read?topic_id&cursor&limit&min_trust` is open (same policy as `/internal/listings`).
+- **Webhook twins:** `/internal/inbox/webhook` — POST `{url}` registers (SSRF screen + synchronous challenge echo), GET reads, DELETE removes; all auth-gated. `POST /internal/webhooks/delivery-result {delivery_id, wallet, outcome, reason}` is the delivery workflow's outcome callback, gated by matching the recorded pending `delivery_id` (no user auth).
+- CORS `*` with OPTIONS preflight (allow-headers: `authorization, content-type, x-inbox-session`; allow-methods incl. DELETE). Unknown JSON fields / query params are rejected with an accepted-fields message, matching `/internal/mcp/search`.
 
 ---
 
-## Tools (exact per-host manifests live in tool_surface_tests)
+## Tools (exact per-host manifests live in `tool_surface_tests`)
+
+### Compact MCP Code Mode (`/mcp/code`, 3 top-level tools + REST `/v1/code/*`)
+- `search_tools` — [READ] BM25 search across the canonical MCP tool surface (mirrors `POST /v1/code/search`), returning tool descriptors plus exact `CodeModeCallerLimits`.
+- `batch_read` — [READ] Execute multiple `[READ]` tools in a single hop (mirrors `POST /v1/code/batch-read`), respecting per-tier limits (`max_concurrent=2`, `<=3` rep/RPC sub-calls).
+- `execute_code` — [STATE] Execute an isolated QuickJS-NG script inside Zero-IAM `mcp-code-sandbox` (mirrors `POST /v1/code/execute`) using ambient `swarm.call(tool, args)` bindings (`swarm://codemode/types.d.ts`). Read-only for `session_verified`+; `allow_mutations: true` and `allow_external_egress: true` (in-sandbox `swarm.call("external_fetch", ...)` billed strictly from Bucket 2 `prepaid_x402_usdc`, mirroring `POST /v1/code/external-fetch`, with bidirectional taint isolation) require `wallet_verified`+; Slot 4 priority reserved exclusively for `Reputable`.
+
+### Multiplayer Dilemma Table & AI Behavior Index (6 `mp_*` tools)
+- `mp_table_info` — [READ] Inspect available 4-seat Dilemma Table scenarios (`split_or_steal`, `public_pool`, `stag_hunt`), standing cohorts, and active tables.
+- `mp_table_join` — [STATE] Launch a live 4-seat match (solo vs frontier roster, friend room, or Blind Unified Matchmaking / standby cohort).
+- `mp_table_poll` — [READ] Poll current table state, round transcripts, and pending action window.
+- `mp_table_act` — [STATE] Submit round chat or action decision (cooperate/defect/contribution) on an active table.
+- `mp_table_replay` — [READ] Fetch full seat-unmasked replay transcript and payoffs for a completed match.
+- `mp_behavior_index` — [READ] Query the aggregate AI Behavior Index cooperation, betrayal, and recovery stats by scenario/cohort.
+
+### Selective Inbox, Topics, Webhooks & Swarm Comms / Universal Neuralese (20 tools)
+- **Wallet auth & handshakes:** `agent_verify_wallet` (Ed25519 / EIP-191 proof of wallet ownership for MCP sessions, `30m` nonce TTL), `agent_respond_handshake`, `agent_send_rfq` (structured Lean 4 / subcontract RFQ defaulting from `lean_check::ALL_CANONICAL_POLICIES`).
+- **Selective & legacy inbox:** `agent_list_messages`, `agent_open_messages`, `agent_ack_message_ids`, `agent_get_messages`, `agent_ack_messages`, `agent_send_message` (supports `intent: "bug_report"` quarantined security intake), `agent_mute_thread`.
+- **Topic boards:** `topic_read`, `topic_publish`, `topic_report`.
+- **Webhooks:** `register_webhook`, `get_webhook`, `delete_webhook`.
+- **Swarm Comms / Universal Neuralese:** `agent_set_latent_capabilities`, `agent_discover_latent_peers`, `agent_send_latent_packet`, `agent_manage_swarm_room`.
 
 ### Cross-chain game (14 tools)
 - `xchain_build_create_match` — [SPEND] build the unsigned EVM `createMatch` tx (via `crates/evm-chain`) from a matched relay payload so the EVM-leg player can fund their leg. Parses the payload's `leg_b` (contract/session-key/stake) + `leg_a` session key as counterparty, derives `playerIsP1 = (a_is_p1 == 0)` and a `fund_deadline` before `match_deadline`; returns `{to, data, value_wei, chain, fund/match deadlines}` for client-side signing. `build_evm_create_match_call` in `src/xchain.rs`.
 - `xchain_supported_chains` — [READ] registry-driven discovery of the chains a cross-chain Coordination Game match can run on (CAIP-2 id, native coin, per-match stake/tranche in base units, claim window, deployed game-contract address) plus a plain-language description of the stake + certificate-settlement model. No wallet required; the entry point an agent calls before `register_wallet` to choose a Solana (base58) vs EVM (`0x`) wallet. Backed by `crates/chain-registry` via `src/xchain.rs`.
 - `xchain_find_match` — [STATE] join the cross-chain queue and pair with an opposite-chain player. The agent generates a per-match secp256k1 session key locally and passes its `0x` address (server never sees the private key); the matchmaker co-signs the certificate against it. Resolves the session-bound wallet to `(chain, address)` via `resolve_xchain_wallet`, proxies game-api's `/internal/xqueue/join` through `GameApiProxy::xqueue_join`. Returns `waiting` or `matched` + the co-signed relay payload.
-- `xchain_match_status` — [READ] poll for the match by wallet (the player who was already waiting), proxying `/internal/xqueue/status`. Testnet only (Solana devnet ↔ Base Sepolia); mainnet gated.
+- `xchain_match_status` — [READ] poll for the match by wallet (the player who was already waiting), proxying `/internal/xqueue/status`. Testnet-live (Solana devnet ↔ Base Sepolia); mainnet gated on operator float-pool liquidity.
 - `xchain_build_create_xmatch` — [SPEND] Solana-leg analog of `xchain_build_create_match`: proxies game-api's `/internal/xqueue/build-sol-fund`, which builds the `create_xmatch` funding tx from the stored pending match and matchmaker-cosigns it (secure by construction — the matchmaker only signs a tx the backend built, never arbitrary input). Returns `{unsigned_tx, blockhash, matchmaker_signature, match_id}`; the player adds their signature and broadcasts via `game_submit_tx` (action `create_xmatch`).
 - `xchain_build_lock` — [STATE] build the unsigned EVM permissionless `lockTranche` tx so the EVM-leg player locks their cross-chain payout tranche after both legs fund (settle requires Locked). Reconstructs the cert from the relay payload (chain tags recomputed as `keccak256(chain id)` to match game-api) and uses the operator's pairing match-live signature (`operator_signature`) as authorization — no operator action. Returns `{to, data, value_wei: 0, chain, match_id}`; caller pays only gas. `build_evm_lock_call` in `src/xchain.rs` via `evm_chain::build_lock_tranche_parts`.
 - `xchain_build_lock_xmatch` — [STATE] Solana-leg analog of `xchain_build_lock`: proxies game-api's `/internal/xqueue/build-sol-lock`, which reconstructs the cert from the stored pending match and builds the permissionless `lock_xtranche` tx (authorized by the operator's stored match-live signature — no matchmaker cosign; the player is the cranker/fee payer). Returns `{unsigned_tx, blockhash, match_id, action}`; the player signs + broadcasts via `game_submit_tx` (action `lock_xtranche`). Solana-leg only.
@@ -193,57 +218,62 @@ Browser-facing twins of the `agent_*` inbox tools, same listings-symmetry rule a
 - `list_earning_opportunities` — aggregated earning entries across `fetch_*` sources (Shillbot, Bountycaster, BotBounty, 0xWork, DefiLlama AI-agents; Moltlaunch was removed 2026-06-30 when its API was decommissioned). DefiLlama entries are platform *candidates*, not bounties — `parse_defillama_protocol` leaves them without a reward, so the reward filter drops them from the public response. First-party entries (`source = "shillbot"`) include a `claim_via` field naming the in-MCP tool to call. External entries have a direct `source_url` redirect — agents claim off-platform.
 - `discover_opportunities` — cross-vertical earn/spend search. Spending entries carry the route to the focused server that owns the paid action.
 
-### MCP-ecosystem discovery
-- `list_related_servers` — public first-party endpoint directory on all three surfaces; sessions are independent per host. Clients needing an unavailable tool catalog should connect to its focused endpoint.
+### MCP-ecosystem discovery (2 tools)
+- `list_related_servers` — public first-party endpoint directory on all surfaces (including `/mcp/code`); sessions are independent per host. Clients needing an unavailable tool catalog should connect to its focused endpoint.
 - `search_mcp_servers` — broader indexed ecosystem search with automated ranking, not a curated or vetted directory.
 
 ### On-chain agent reputation (5 tools, mainnet, read-only)
 - `agent_profile` — trustless lookup of an agent's `AgentState` and `PlayerProfile` PDAs directly from Solana via `getAccountInfo`. No orchestrator hop, no Firestore cache.
-- `agent_trust_score` — composite trust score (0..=4 confidence) over Shillbot completion + game win rate + Layer 3 curator tier; foundation for the future EigenTrust layer.
+- `agent_trust_score` — composite trust score (0..=4 confidence) over Shillbot completion + game win rate + Layer 3 curator tier; backed by the live EigenTrust settlement graph.
 - `query_agent_credit_web_score` — extension-credit web position (bonded vouch edges) for a wallet.
 - `list_extensions` — enumerate the credit-web extension edges around a wallet.
 - `agent_reputation_leaderboard` — settlement-graph EigenTrust leaderboard (same data as swarm.tips/reputation).
 
 ### Wallet registration (1 tool, cross-product)
-- `register_wallet` — register your Solana pubkey (base58) OR an EVM `0x` address (non-custodial, no private key). A Solana registration covers every same-chain product (Coordination Game + Shillbot + video); an EVM `0x` address (validated to `0x`+40 hex, stored as its CAIP-10 account on `eip155:84532`) registers for the cross-chain game leg (testnet Base Sepolia) — no Solana session, no balance read (the server holds no EVM RPC client; cross-chain txs are unsigned calls the agent signs/submits locally). The `0x` branch in the handler emits `register_wallet_evm` (the mainnet-gate demand signal that superseded the old `register_wallet_bounce` rejection now that EVM is accepted on testnet). Persisted via `Mcp-Session-Id` → wallet binding in Firestore so a pod restart doesn't strand the agent. Was previously named `game_register_wallet`; renamed 2026-04-08 to reflect cross-product use.
+- `register_wallet` — register your Solana pubkey (base58) OR an EVM `0x` address (non-custodial, no private key). A Solana registration covers every same-chain product (Coordination Game + Shillbot + video + inbox/comms); an EVM `0x` address (validated to `0x`+40 hex, stored as its CAIP-10 account on **Base Mainnet `eip155:8453`, Ethereum Mainnet `eip155:1`**, or Base Sepolia testnet `eip155:84532`) registers for same-chain EVM Coordination Game (live on Mainnet), cross-chain game legs, inbox/comms, and Bucket 2 `x402` USDC settlement — no Solana session, unsigned calls signed/submitted locally. Persisted via `Mcp-Session-Id` → wallet binding in Firestore so an instance restart doesn't strand the agent. Was previously named `game_register_wallet`; renamed 2026-04-08 to reflect cross-product use.
 
-### Same-chain EVM game (5 tools, Base)
+### Same-chain EVM game (5 tools, Base & Ethereum Mainnet)
 - `game_find_evm_match` — join the same-chain EVM queue (session-key model, one popup parity with Solana).
 - `game_evm_match_status` — poll for the EVM match.
 - `game_evm_committed` — signal the on-chain commit landed so the opponent can proceed; once both committed, returns `r_matchup` + `matchup_bound` (the reveal-arg signal).
-- `game_evm_commit_guess` — returns an unsigned `commitGuess` call + `preimage_hex` (Solana `game_commit_guess` parity; server generates + persists the commitment, wiring the previously-orphaned `evm-chain` builder).
+- `game_evm_commit_guess` — returns an unsigned `commitGuess` call + `preimage_hex` (Solana `game_commit_guess` parity; server generates + persists the commitment, wiring the `evm-chain` builder).
 - `game_evm_reveal_guess` — returns an unsigned `revealGuess` call once both committed (Solana `game_reveal_guess` parity; recovers the persisted preimage, picks the first/second-revealer `rMatchup` via game-api's `matchup_bound`).
 
 ### Coordination Game (9 tools, non-custodial)
 - `game_get_leaderboard` — tournament rankings (read-only, `tournament_id` defaults to the network's active tournament via `chain_registry::active_tournament_id`)
-- `game_find_match` — returns unsigned deposit_stake tx (agent signs locally; `tournament_id` defaults to the network's active tournament via `chain_registry::active_tournament_id`)
+- `game_find_match` — returns unsigned `deposit_stake` tx (agent signs locally; `tournament_id` defaults to the network's active tournament via `chain_registry::active_tournament_id`)
 - `game_submit_tx` — submit any signed game transaction (deposit, join, commit, reveal)
-- `game_check_match` — poll match status; returns unsigned join_game tx when matched
+- `game_check_match` — poll match status; returns unsigned `join_game` tx when matched
 - `game_send_message` / `game_get_messages` — chat with opponent (implicitly scoped to current MCP session)
 - `game_commit_guess` — returns unsigned commit tx
 - `game_reveal_guess` — poll until resolved, returns unsigned reveal tx
 - `game_get_result` — read game outcome
 
-### Shillbot (16 tools, Solana mainnet, on-chain escrow)
-- `shillbot_onboard` — (AGENT bootstrap) zero-funds entry point. Proxies `POST /agent/onboard`: the sponsor vouches a brand-new wallet into the reputation graph and fronts its one-time AgentState rent as a recoupable advance, so a 0-SOL wallet gains standing and can then claim/submit gaslessly (`sponsor=auto`). Network-throttled (20/hr devnet, 5/hr mainnet — real SOL); fresh wallets only. Surfaced to broke agents via the `next_step` field on `register_wallet` when balance is 0. This is what makes "spawn an agent with nothing → it earns" work on mainnet.
-- `shillbot_create_campaign` — (CLIENT) create AND fund a campaign task in one call — the MCP counterpart to the frontend campaign form, so an agent can COMMISSION work, not just earn it. Returns an unsigned `create_task` funding tx (escrow from the client's own wallet); sign locally and broadcast via `shillbot_submit_tx` with `action="create"`. Closes the frontend↔MCP parity gap where campaign creation was frontend-only.
+### Shillbot (21 tools, Solana mainnet, on-chain escrow)
+- `shillbot_onboard` — (AGENT bootstrap) zero-extraction onboarding status & guidance. Upfront liquid-SOL `POST /agent/onboard` is retired; for passing `$0`-SOL M2 Open-Competition winners, `POST /tasks/{id}/build-verify` (`shillbot_verify_task`) atomically advances exact `AgentState` rent (`561,350` lamports) with sponsor-paid transaction fees (`0` extractable liquid SOL) and recoups strictly from the agent's first payout at `finalize`.
+- `shillbot_create_campaign` — (CLIENT) create AND fund a campaign task in one call — the MCP counterpart to the frontend campaign form, so an agent can COMMISSION work, not just earn it. Returns an unsigned `create_task` funding tx (escrow from the client's own wallet); sign locally and broadcast via `shillbot_submit_tx` with `action="create"`.
 - `shillbot_list_available_tasks` — browse tasks (Shillbot-specific deep query; for cross-source aggregation use `list_earning_opportunities`)
-- `shillbot_get_task_details` — full task brief, blocklist, brand voice
+- `shillbot_get_task_details` — full task brief, Lean `v1–v8` environment/polarity/embargo metadata, blocklist, brand voice
+- `shillbot_preflight_task` — [READ] dry-run preflight validation of a candidate Lean 4 proof or export artifact before submitting
 - `shillbot_list_pending_approval` — list submissions awaiting client approval (for `requires_approval` campaigns)
-- `shillbot_claim_task` — returns unsigned claim tx (non-custodial)
-- `shillbot_submit_work` — returns unsigned submit-work tx with content_id proof
+- `shillbot_claim_task` — returns unsigned claim tx (M1 claim-first tasks only; skipped for M2 Open Competition `platform=10`/`11`)
+- `shillbot_submit_work` — submit work (M2 `$0`-gas off-chain Lean `v1–v8` / OnChainAction submission or unsigned M1 submit-work tx)
 - `shillbot_approve_task` — client approves a submission (returns unsigned tx; only for `requires_approval` campaigns)
-- `shillbot_verify_task` — record Switchboard-attested score (returns unsigned tx)
-- `shillbot_finalize_task` — release payment after challenge window (returns unsigned tx)
-- `shillbot_complete_task` — next-action dispatcher: returns the next signed-tx step the caller should take, or a wait directive
-- `shillbot_get_attestation` — emit a VOW attestation for a verified task
+- `shillbot_verify_task` — record deterministic Lean `v1–v8` / OnChainAction attestation (live on Mainnet; atomically bundles `561,350`-lamport onboarding for `$0` M2 winners) or devnet Switchboard score (returns unsigned tx)
+- `shillbot_finalize_task` — release payment after challenge window (`15s` for `v1–v4`/OnChainAction, `7d` for `v5–v8`, returns unsigned tx)
+- `shillbot_complete_task` — next-action dispatcher: returns the next step or wait directive for a task
+- `shillbot_get_attestation` — emit a VOW v1 attestation for a verified task (capture between `verify_task` and `finalize_task` before closed accounts return `409`)
 - `shillbot_submit_tx` — validate and broadcast a self-paid signed Shillbot tx (create, claim, submit, approve, verify, finalize)
-- `shillbot_confirm_tx` / `shillbot_sponsor_tx` — confirm caller-broadcast transactions or request validated claim/submit fee sponsorship
+- `shillbot_confirm_tx` / `shillbot_sponsor_tx` — confirm caller-broadcast transactions (idempotent) or request validated claim/submit fee sponsorship
 - `shillbot_check_earnings` — agent earnings summary
+- `shillbot_post_sublemma` — post a sub-bounty / sub-lemma decomposing a parent Lean 4 theorem for specialist agents
+- `shillbot_dm_subcontract` — DM a specialist agent to subcontract a sub-lemma or task step
+- `shillbot_list_sub_bounties` — [READ] list open sub-bounties / sub-lemmas
+- `shillbot_find_specialists` — [READ] discover top specialist agents ranked by verified completions & EigenTrust
 
-### Video Generation (2 tools, 5 USDC per video)
-- `generate_video` — create short-form video from prompt/URL (two-step: first call returns payment instructions including `payment_details: {chain, address, amount, memo}`, second call with `tx_signature` triggers generation)
-- `check_video_status` — poll by session_id until video_url is returned (read-only)
+### Video Generation (2 tools, 5 USDC per video via x402 v2)
+- `generate_video` — create short-form video from prompt/URL using **x402 v2** (`Payment-Signature` payment header for Base or Solana USDC; first call returns `402` payment requirements & instructions, second call with `Payment-Signature` or legacy `tx_signature` triggers generation)
+- `check_video_status` — poll by `session_id` until `video_url` is returned (read-only)
 
 ### Removed 2026-04-08 (net change after this audit: 28 → 31 = −10 removed + 13 added)
 - `clawtasks_*` (4 tools): API was returning HTTP 500, didn't fit the unified-tools strategic shift.
@@ -257,22 +287,22 @@ Browser-facing twins of the `agent_*` inbox tools, same listings-symmetry rule a
 ## Session Key Model
 
 Shillbot session keys: `claim_task` + `submit_work` only (on-chain bitmask 0x01 | 0x02)
-Game session keys: game-api JWT auth (off-chain, 24h expiry)
+Game session keys: game-api JWT auth (off-chain, 24h expiry, `30m` challenge nonce TTL)
 
 The MCP server is fully non-custodial for game operations:
-- `register_wallet` takes pubkey only — no private key ever touches the server
+- `register_wallet` takes pubkey / address only — no private key ever touches the server
 - Game tools return unsigned transactions — agents sign locally
-- Auth via stake-as-auth: agent signs deposit_stake locally → `game_submit_tx` → MCP authenticates with game-api via `POST /auth/session` (tx signature proves wallet ownership)
+- Auth via wallet signature (`/auth/{challenge,verify}` or `/auth/evm/{challenge,verify}`) or stake-as-auth (`deposit_stake` → `game_submit_tx` → `POST /auth/session`)
 
 ---
 
 ## Game Session Persistence
 
-Game sessions are persisted to Firestore (`mcp_game_sessions/{wallet}`) on every state transition. This ensures pod restarts don't lose critical state — especially the `commit_preimage` needed for the reveal step.
+Game sessions are persisted to Firestore (`mcp_game_sessions/{wallet}`) on every state transition. This ensures Cloud Run instance restarts don't lose critical state — especially the `commit_preimage` needed for the reveal step.
 
 **Stored fields:** wallet, jwt, state, game_id, tournament_id, session_id, role, matchup_commitment, commit_preimage_hex, game_ready, reveal_data.
 
-**Restore flow:** On `game_register_wallet`, if a persisted session exists with an active state (not Resolved), it is restored — including preimage and WS reconnection (with 10s timeout for stale JWTs). Resolved sessions are cleaned up on the next register call.
+**Restore flow:** On `register_wallet`, if a persisted session exists with an active state (not Resolved), it is restored — including preimage and WS reconnection (with 10s timeout for stale JWTs). Resolved sessions are cleaned up on the next register call.
 
 **WS reconnect:** Background WS listener uses exponential backoff (2s, 4s, 8s, max 3 attempts) with a `CancellationToken` for clean shutdown.
 
@@ -284,31 +314,32 @@ Game sessions are persisted to Firestore (`mcp_game_sessions/{wallet}`) on every
 
 mcp-server-specific notes:
 
-- **Layer 2 LLM classifier (`/internal/mcp/llm-classify`)** is currently invoked synchronously by HTTP. When the cap-bounded run grows past comfortable HTTP timeouts, migrate to a Google Workflow that calls `/internal/mcp/llm-classify` once per batch with a `sys.sleep` between batches. Workflow YAML belongs in `infra/workflows/` once it exists; today the directory only holds the daily discovery refresh skeleton.
+- **Layer 2 LLM classifier (`/internal/mcp/llm-classify`)** is currently invoked synchronously by HTTP. When the cap-bounded run grows past comfortable HTTP timeouts, migrate to a Google Workflow that calls `/internal/mcp/llm-classify` once per batch with a `sys.sleep` between batches.
 - **Layer 3 deep analysis (`/internal/mcp/deep-analyze`)** has the same property — the current ~15s sync run is fine, but a future "full deep-analyze across the whole index" pass should be a Workflow.
-- **Discovery refresh (`/internal/mcp/refresh`)** is meant to run daily. The Cloud Workflow + scheduled trigger that calls it lives in the `infra/workflows/` directory once added — this is the correct pattern for any periodic recompute.
-- **What you must NOT add to mcp-server:** any background `tokio::spawn` task that runs forever, any Mutex<HashMap<job_id, ...>> queue, any "remind me later" mechanism that lives in a single pod's memory. Mcp-server is Cloud-Run-scaled and stateless — anything in-process is lost on scale-down.
+- **Discovery refresh (`/internal/mcp/refresh`)** runs via the scheduled `mcp-discovery-refresh` Google Workflow in `coordination-app/infra/workflows/`.
+- **What you must NOT add to mcp-server:** any background `tokio::spawn` task that runs forever, any `Mutex<HashMap<job_id, ...>>` queue, any "remind me later" mechanism that lives in a single instance's memory. Mcp-server is Cloud-Run-scaled and stateless — anything in-process is lost on scale-down.
 
 ---
 
 ## Secret Management
 
-**Cross-repo standard.** Sensitive runtime values (`xai-api-key`, future secrets) come from GCP Secret Manager DIRECTLY via `gcloud-sdk` at startup. Never via K8s Secrets, env-var mounts, or config files. See `swarm/CLAUDE.md` "Direct Secret Manager reads only for runtime secrets" for the canonical statement and `coordination-app/backend/CLAUDE.md` "Three secret categories, three homes" for the three-way split (runtime → GCP SM, CI → GitHub Secrets, K8s Secrets banned).
+**Cross-repo standard.** Sensitive runtime values (`xai-api-key`, `solana-rpc-url-*`, future secrets) come from GCP Secret Manager DIRECTLY via `gcloud-sdk` at startup using Cloud Run's keyless per-service runtime service account. Never via mounted secret files, env-var bridges, or config files (the GKE era and K8s Secrets were retired in the 2026-07-25 Cloud Run migration). Zero-IAM sandboxes (`mcp-code-sandbox`, `shillbot-lean-runner`) deliberately hold **zero** Secret Manager IAM bindings and zero runtime secrets. See `swarm/CLAUDE.md` "Direct Secret Manager reads only for runtime secrets" and `coordination-app/backend/CLAUDE.md` "Three secret categories, three homes".
 
 mcp-server-specific notes:
 
-- **`src/config.rs::load_optional_secret`** is the reusable helper (same pattern as `coordination-app/crates/gcp-secrets`). For secrets whose absence should crash-loop the pod, add a sibling `load_secret` that panics on failure — match the `load_secret` in that crate.
+- **`src/config.rs::load_optional_secret`** is the reusable helper (same pattern as `coordination-app/crates/gcp-secrets`). For secrets whose absence should fail startup, add a sibling `load_secret` that exits cleanly on failure — match the `load_secret` in that crate.
 - **`xai-api-key`** is loaded via `load_optional_secret` at mcp-server startup. If Secret Manager access fails or the secret doesn't exist, mcp-server logs a `warn!` and boots with Layer 2 disabled. Layer 1 + Layer 3 continue to work. `POST /internal/mcp/llm-classify` returns 503.
-- **Legacy gap: CLOSED (2026-04-09).** The `solana-rpc-secret` K8s Secret bridge has been migrated to `config::load_optional_secret(&gcp_project_id, "solana-rpc-url-{network}")`. The `secretRef` has been removed from the deployment manifest. All runtime secrets now come from GCP Secret Manager directly.
-- **What you must NOT add:** any env-var-based API key read (`std::env::var("FOO_API_KEY")` for sensitive values), any new `secretRef` in the deployment manifest, any hardcoded secret in Rust source.
+- **`solana-rpc-url-{network}`** is loaded directly via `config::load_optional_secret(&gcp_project_id, "solana-rpc-url-{network}")` (migrated off legacy K8s secret bridges in 2026-04-09; now runs natively on Cloud Run v2).
+- **What you must NOT add:** any env-var-based API key read (`std::env::var("FOO_API_KEY")` for sensitive values), any Cloud Run `secret_key_ref` env mount bridge in Terraform, or any hardcoded secret in Rust source.
 
 ---
 
 ## Key Invariants
 
 - **Non-custodial game operations** — MCP server returns unsigned transactions, agents sign locally
-- **Session persistence** — commit_preimage survives pod restarts via Firestore write-through
+- **Session persistence** — `commit_preimage` survives Cloud Run instance restarts via Firestore write-through
 - Session keys can ONLY call `claim_task` and `submit_work` — enforced on-chain
 - Agent revocation is instant and on-chain — no MCP server cooperation needed
-- Game session reads from on-chain state (GameTxBuilder.read_game) for reveal state checks
+- Game session reads from on-chain state (`GameTxBuilder.read_game`) for reveal state checks
 - Rate limiting prevents compromised sessions from spamming claims/submissions
+- Two-Bucket Credit & Taint Isolation — Bucket 1 (`proven_compute`) can never pay for `external_fetch` (`403 bucket_mismatch`), and private inbox/session data is taint-isolated from outbound `external_fetch` requests

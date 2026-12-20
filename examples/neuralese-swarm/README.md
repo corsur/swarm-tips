@@ -96,6 +96,10 @@ uv run --directory examples/neuralese-swarm --extra bench neuralese coop-suite \
   --translator-path path/to/translator_universal_qwen2.5_3b_kv64_v2.safetensors \
   --procrustes-manifest path/to/procrustes_v2_manifest.json \
   --out-dir /tmp/coop_latent_suite
+
+# Behavioral-economics & v2.1 two-sided typicality shell-evasion replication (`--mode gate0-screen` / `--mode tier1-econ`):
+# Reproduces the published v2.0/v2.1 study (Zenodo 10.5281/zenodo.25225662; study docs in coordination-app `research/neuralese-behavioral-econ/`):
+uv run --directory examples/neuralese-swarm --extra bench python3 neuralese_econ_suite.py --help
 ```
 
 ## Cooperative & Byzantine Latent Swarm (`coop-bench` & `coop-worker`)

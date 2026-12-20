@@ -18,21 +18,30 @@ programs/
 evm/                         # Foundry workspace: Solidity contracts (CoordinationGame v3/V4, CrossChainGame, ShillbotEscrow, SeasonPot, CertLib/VerifyLib) — own CI job
 
 crates/
-├── shared/                  # Platform-agnostic types (PlatformProof, EngagementMetrics, CompositeScore, ScoringWeights)
-├── chain-core/              # Chain-agnostic seam: cert schema, cosign types (types-only, zero default deps)
+├── aeneas-cert/             # Pure no_std Aeneas-verified dyadic-rational interval & IVT/Krawczyk root-enclosure checker
+├── api-transport/           # Shared HTTP + injected in-process request/realtime transport traits for embedded vs standalone MCP
+├── chain-core/              # Chain-agnostic seam: cert schema, cosign types, Lean verify schema (types-only, zero default deps)
 ├── chain-registry/          # CAIP-2 registry: per-chain config single source of truth
 ├── evm-chain/               # EVM tx building via alloy (unsigned calls)
-├── game-chain/              # Tx builder helpers: PDA derivation, instruction building, RPC client for coordination game
+├── extension-credit-core/   # Pure no_std Aeneas-clean state-machine & accounting core for `extension-credit`
 ├── game-api-client/         # HTTP/WS client for off-chain game-api backend
-├── lean-check/              # Pure Lean 4 precheck/kernel verification logic, canonical policies v1–v6, and `lean-verify-local` CLI
+├── game-chain/              # Tx builder helpers: PDA derivation, instruction building, RPC client for coordination game
+├── lean-check/              # Pure Lean 4 precheck/kernel verification logic, canonical policies v1–v8 (Aeneas v7, Verity v8), and `lean-verify-local` CLI
+├── mcp-code-sandbox/        # Zero-IAM Wasmtime + QuickJS-NG WebSocket sandbox, RPC client & 3+1 priority slot pool (`/mcp/code`)
+├── mcp-external-egress/     # Isolated SSRF-hardened declarative external API egress proxy (Bucket 2 prepaid x402 USDC)
 ├── proof-registry/          # Canonical schemas, hashes, and validator for Lean proof catalog
+├── protocol-math/           # Pure no_std checked settlement & accounting core mechanically extracted to Lean 4
 ├── reputation-indexer/      # Pure assembly layer: settlement edges → reputation records
-├── shillbot-scorer/         # Composite-score computation: normalization, screening, anti-gaming
+├── safe-http-fetch/         # SSRF-hardened outbound URL validation, DNS-pinned resolution, and bounded HTTP fetching
+├── shared/                  # Platform-agnostic types (PlatformProof, EngagementMetrics, CompositeScore, ScoringWeights)
+├── shillbot-chain/          # Canonical Shillbot transaction construction, inspection, and validation
+├── shillbot-core/           # Pure no_std Aeneas-clean state-machine & economic accounting core for `shillbot`
 ├── swarm-comms/             # Unified N-party rooms, realtime hub, codec registry & safetensors validator
+├── xchain-core/             # Pure no_std Aeneas-clean cross-chain match state-machine & settlement core for `coordination-game`
 └── xtask/                   # Internal CLI tooling, CI proof-audit & SDK-boundary gates (`cargo xtask`)
 
 services/
-├── mcp-server/              # Unified MCP server exposing tools for AI agents (see its own CLAUDE.md)
+├── mcp-server/              # Unified MCP server (`/mcp` + `/mcp/code`) exposing tools for AI agents (see its own CLAUDE.md)
 └── eigentrust/              # Reputation library crate (Phase 2 future-defense)
 
 sdk/
@@ -169,7 +178,7 @@ Use `init` exclusively (prevents PDA account resurrection attacks), with these e
 
 ### Internal Tooling (`crates/xtask`)
 
-All internal tooling, CI checks, release gates, proof-audit/mirror scripts, verification fixtures, and ops utilities MUST be written in Rust inside `crates/xtask` (run via `cargo xtask <subcommand>`), never Python. Python is permitted ONLY for external user-facing SDKs and examples (`sdk/vow-verifier-py/`, `examples/python-safe-recipe/`) and offline research paper scripts (`research/wide-but-shallow/scripts/`). Enforced by `cargo test --locked -p xtask` (`no_internal_python_scripts_or_invocations`).
+All internal tooling, CI checks, release gates, proof-audit/mirror scripts, verification fixtures, and ops utilities MUST be written in Rust inside `crates/xtask` (run via `cargo xtask <subcommand>`), never Python. Python is permitted ONLY for external user-facing SDKs, examples, and ML tensor workers (`sdk/vow-verifier-py/`, `examples/python-safe-recipe/`, `examples/neuralese-swarm/`) and offline research paper scripts (`research/wide-but-shallow/scripts/`). Enforced by `cargo test --locked -p xtask` (`no_internal_python_scripts_or_invocations`).
 
 ---
 

@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@solana/web3.js": "^1.99.0",
-    "@swarm-tips/client": "^0.4.40"
+    "@swarm-tips/client": "^0.4.49"
   },
   "devDependencies": {
     "@types/node": "^22.19.15",
