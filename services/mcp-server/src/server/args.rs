@@ -26,10 +26,7 @@ macro_rules! task_ref_args {
     };
 }
 
-task_ref_args!(
-    ClaimTaskArgs,
-    "Task ID (`<campaign_id>:<task_uuid>`)."
-);
+task_ref_args!(ClaimTaskArgs, "Task ID (`<campaign_id>:<task_uuid>`).");
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 pub struct VerifyTaskArgs {
     /// Task ID (`<campaign_id>:<task_uuid>`).

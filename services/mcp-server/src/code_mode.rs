@@ -1856,7 +1856,9 @@ pub fn render_surface_dts(surface: Surface, show_testnet: bool) -> String {
         out.push_str(&format!("  /** {tag} */\n  {};\n", tool_ts_signature(tool)));
     }
     out.push_str("  /** [STATE] Metered Bucket 2 prepaid x402 USDC external API call (requires allow_external_egress: true & wallet_verified+). */\n");
-    out.push_str("  external_fetch(args: CodeExternalFetchRequest): Promise<CodeExternalFetchResponse>;\n");
+    out.push_str(
+        "  external_fetch(args: CodeExternalFetchRequest): Promise<CodeExternalFetchResponse>;\n",
+    );
     out.push_str("}\n");
     out.push_str("export interface SwarmToolMap {\n");
     for tool in &tools {

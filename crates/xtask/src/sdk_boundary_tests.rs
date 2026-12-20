@@ -622,7 +622,12 @@ fn docs_client_manifest_and_bounty_scope_anti_drift() {
     let scope_lower = std::fs::read_to_string(root.join("policies/bounty-scope.json"))
         .expect("read policies/bounty-scope.json")
         .to_ascii_lowercase();
-    for forbidden in ["<5 organic", "< 5 organic", "organic usage", "organic external peers"] {
+    for forbidden in [
+        "<5 organic",
+        "< 5 organic",
+        "organic usage",
+        "organic external peers",
+    ] {
         assert!(
             !scope_lower.contains(forbidden),
             "policies/bounty-scope.json leaked forbidden user-count gate `{forbidden}`"
@@ -638,17 +643,10 @@ fn docs_client_manifest_and_bounty_scope_anti_drift() {
         "skill/SKILL.md",
         "services/mcp-server/server.json",
     ] {
-        let content = std::fs::read_to_string(root.join(rel))
-            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let content =
+            std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
         let lower = content.to_ascii_lowercase();
-        for stale in [
-            "v1–v6",
-            "v1-v6",
-            "v5–v6",
-            "v5-v6",
-            "5m ttl",
-            "5-minute ttl",
-        ] {
+        for stale in ["v1–v6", "v1-v6", "v5–v6", "v5-v6", "5m ttl", "5-minute ttl"] {
             assert!(
                 !lower.contains(stale),
                 "{rel} leaked stale policy/TTL literal `{stale}`"
@@ -660,7 +658,9 @@ fn docs_client_manifest_and_bounty_scope_anti_drift() {
                 let window_end = (pos + legacy.len() + 64).min(lower.len());
                 let slice = &lower[window_start..window_end];
                 assert!(
-                    slice.contains("retir") || slice.contains("tombston") || slice.contains("remov"),
+                    slice.contains("retir")
+                        || slice.contains("tombston")
+                        || slice.contains("remov"),
                     "{rel} mentions legacy mode `{legacy}` without retirement context: {slice:?}"
                 );
             }
@@ -672,7 +672,8 @@ fn docs_client_manifest_and_bounty_scope_anti_drift() {
         .expect("read openapi.merged.json");
     let openapi: serde_json::Value =
         serde_json::from_str(&openapi_raw).expect("parse openapi.merged.json");
-    let defined_schemes: std::collections::BTreeSet<&str> = openapi["components"]["securitySchemes"]
+    let defined_schemes: std::collections::BTreeSet<&str> = openapi["components"]
+        ["securitySchemes"]
         .as_object()
         .expect("securitySchemes object")
         .keys()
@@ -680,7 +681,11 @@ fn docs_client_manifest_and_bounty_scope_anti_drift() {
         .collect();
     for (path_key, item) in openapi["paths"].as_object().expect("paths object") {
         for method in ["get", "post", "put", "patch", "delete", "options", "head"] {
-            let Some(sec_arr) = item.get(method).and_then(|op| op.get("security")).and_then(|s| s.as_array()) else {
+            let Some(sec_arr) = item
+                .get(method)
+                .and_then(|op| op.get("security"))
+                .and_then(|s| s.as_array())
+            else {
                 continue;
             };
             for sec_obj in sec_arr {
