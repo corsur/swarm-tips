@@ -135,7 +135,7 @@
     "@noble/hashes": "^2.4.0",
     "bs58": "^6.0.0",
     "buffer": "^6.0.3",
-    "js-sha256": "^0.11.0"
+    "js-sha256": "^0.12.0"
   },
   "peerDependencies": {
     "@coral-xyz/anchor": "^0.32.1",
