@@ -102,7 +102,8 @@ describe("Generated Code Mode bindings & single-source tier quotas", () => {
     expect(CODE_MODE_TIER_QUOTAS.wallet_verified).toMatchObject({
       batchMaxCalls: 15,
       batchRpm: 40,
-      batchIpBound: false,
+      batchIpBound: true,
+      batchIpCeilingRpm: 120,
       executeAllowed: true,
       executeMaxCalls: 15,
       executeRpm: 20,
@@ -113,6 +114,7 @@ describe("Generated Code Mode bindings & single-source tier quotas", () => {
       batchMaxCalls: 15,
       batchRpm: 60,
       batchIpBound: false,
+      batchIpCeilingRpm: null,
       executeAllowed: true,
       executeMaxCalls: 15,
       executeRpm: 30,

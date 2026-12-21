@@ -1953,8 +1953,17 @@ const HEALTH_CORS: [(&str, &str); 3] = [
 /// `https://swarm.tips/health` can probe `mcp.swarm.tips`,
 /// `mcp.coordination.game`, and `mcp.shillbot.org` directly from browser JS.
 fn health_handler() -> axum::routing::MethodRouter {
-    axum::routing::get(|| async { (axum::http::StatusCode::OK, HEALTH_CORS, "ok") })
-        .options(|| async { (axum::http::StatusCode::NO_CONTENT, HEALTH_CORS) })
+    axum::routing::get(|| async {
+        (
+            axum::http::StatusCode::OK,
+            HEALTH_CORS,
+            axum::Json(serde_json::json!({
+                "status": "ok",
+                "service": "mcp-server"
+            })),
+        )
+    })
+    .options(|| async { (axum::http::StatusCode::NO_CONTENT, HEALTH_CORS) })
 }
 
 const PUBLIC_SHILLBOT_API_URL: &str = chain_registry::platform_constants::HOST_SHILLBOT_API;
@@ -3497,7 +3506,9 @@ mod readiness_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("GET, OPTIONS")
         );
-        assert_eq!(health_get.text().await.unwrap(), "ok");
+        let health_json: serde_json::Value = health_get.json().await.unwrap();
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["service"], "mcp-server");
 
         // 2. OPTIONS /health -> 204 No Content + Access-Control-Allow-Origin: *
         let health_opt = client

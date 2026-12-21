@@ -4,8 +4,9 @@
 //! - `GET /health` -> `200 OK { "status": "ok", "engine": "wasmtime-quickjs" }`
 //! - `GET /v1/run`  -> WebSocket upgrade running one isolated script execution
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -13,7 +14,11 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, PublicKeyUse};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use serde::Deserialize;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, warn};
 
@@ -34,14 +39,243 @@ const START_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Per-frame outbound WebSocket write timeout preventing slow-reader slot exhaustion (`P3-H4`).
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+const GOOGLE_OIDC_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.google.com"];
+const MAX_OIDC_TOKEN_BYTES: usize = 16 * 1024;
+const OIDC_CLOCK_SKEW_SECS: i64 = 60;
+
+#[derive(Debug, Deserialize)]
+struct GoogleOidcClaims {
+    iss: String,
+    aud: String,
+    exp: i64,
+    #[serde(default)]
+    nbf: Option<i64>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
+}
+
+/// Authentication policy for `GET /v1/run` on `mcp-code-sandbox`.
+///
+/// Architectural boundary: in production `mcp-code-sandbox` runs inside the
+/// deny-all-egress `lean-sandbox-vpc` (`egress = ALL_TRAFFIC`, no NAT, Private
+/// Google Access off), so it MUST NEVER make outbound HTTPS requests (including
+/// live JWKS fetches). Cloud Run GFE cryptographically verifies the Google
+/// RS256 OIDC signature + authoritative `roles/run.invoker` IAM before ingress,
+/// and `CloudRunIam` enforces defense-in-depth in-process verification of the
+/// forwarded JWT (`alg == RS256`, non-empty `kid`, Google `iss`, `exp`/`nbf`,
+/// `email_verified == true`, plus pinned `aud` and caller `email` when
+/// configured, and full cryptographic RS256 signature verification whenever
+/// offline static JWKS keys are supplied).
+#[derive(Clone, Default)]
+pub enum SandboxAuthPolicy {
+    /// Local / unit-test mode only (no Bearer validation).
+    #[default]
+    Disabled,
+    /// Cloud Run IAM OIDC verification (zero outbound network calls).
+    CloudRunIam {
+        expected_audience: Option<String>,
+        allowed_caller_sa: Option<String>,
+        static_keys: Option<Arc<BTreeMap<String, DecodingKey>>>,
+    },
+}
+
+impl SandboxAuthPolicy {
+    /// Parse static RS256 JWKS JSON into a `kid -> DecodingKey` map (zero network I/O).
+    pub fn parse_jwks_json(raw: &str) -> anyhow::Result<BTreeMap<String, DecodingKey>> {
+        let jwks: JwkSet = serde_json::from_str(raw)
+            .map_err(|e| anyhow::anyhow!("invalid SANDBOX_OIDC_JWKS_JSON: {e}"))?;
+        let mut keys = BTreeMap::new();
+        for jwk in jwks.keys {
+            if let Some(use_kind) = &jwk.common.public_key_use {
+                if *use_kind != PublicKeyUse::Signature {
+                    continue;
+                }
+            }
+            if let Some(alg) = jwk.common.key_algorithm {
+                if alg != KeyAlgorithm::RS256 {
+                    continue;
+                }
+            }
+            if !matches!(jwk.algorithm, AlgorithmParameters::RSA(_)) {
+                continue;
+            }
+            let Some(kid) = jwk
+                .common
+                .key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Ok(key) = DecodingKey::from_jwk(&jwk) {
+                keys.insert(kid.to_string(), key);
+            }
+        }
+        anyhow::ensure!(
+            !keys.is_empty(),
+            "SANDBOX_OIDC_JWKS_JSON contained zero usable RS256 signing keys"
+        );
+        Ok(keys)
+    }
+
+    /// Build `SandboxAuthPolicy` from standard Cloud Run env vars (`SANDBOX_AUTH_MODE`,
+    /// `SANDBOX_OIDC_AUDIENCE`, `SANDBOX_ALLOWED_CALLER_SA`, optional `SANDBOX_OIDC_JWKS_JSON`).
+    pub fn from_env() -> anyhow::Result<Self> {
+        let mode = std::env::var("SANDBOX_AUTH_MODE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if mode != "cloud_run_iam" {
+            return Ok(Self::Disabled);
+        }
+        let expected_audience = std::env::var("SANDBOX_OIDC_AUDIENCE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let allowed_caller_sa = std::env::var("SANDBOX_ALLOWED_CALLER_SA")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let static_keys = match std::env::var("SANDBOX_OIDC_JWKS_JSON") {
+            Ok(raw) if !raw.trim().is_empty() => Some(Arc::new(Self::parse_jwks_json(&raw)?)),
+            _ => None,
+        };
+        Ok(Self::CloudRunIam {
+            expected_audience,
+            allowed_caller_sa,
+            static_keys,
+        })
+    }
+
+    pub fn is_enforced(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub fn verify_headers(&self, headers: &axum::http::HeaderMap) -> Result<(), &'static str> {
+        let Self::CloudRunIam {
+            expected_audience,
+            allowed_caller_sa,
+            static_keys,
+        } = self
+        else {
+            return Ok(());
+        };
+
+        let raw_auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .ok_or("missing Cloud Run IAM OIDC Bearer token")?;
+        let token = raw_auth
+            .strip_prefix("Bearer ")
+            .or_else(|| raw_auth.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or("missing Cloud Run IAM OIDC Bearer token")?;
+        if token.len() > MAX_OIDC_TOKEN_BYTES {
+            return Err("OIDC Bearer token exceeds maximum allowed size");
+        }
+
+        let header = jsonwebtoken::decode_header(token)
+            .map_err(|_| "malformed Cloud Run IAM OIDC JWT header")?;
+        if header.alg != Algorithm::RS256 {
+            return Err("OIDC JWT must use RS256 algorithm");
+        }
+        let kid = header
+            .kid
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .ok_or("OIDC JWT missing key id (kid)")?;
+
+        let claims: GoogleOidcClaims = if let Some(keys) = static_keys {
+            let key = keys
+                .get(kid)
+                .ok_or("OIDC JWT signed by unknown key id (kid)")?;
+            let mut validation = Validation::new(Algorithm::RS256);
+            validation.set_issuer(GOOGLE_OIDC_ISSUERS);
+            validation.validate_exp = true;
+            validation.validate_nbf = true;
+            validation.leeway = OIDC_CLOCK_SKEW_SECS as u64;
+            if let Some(aud) = expected_audience {
+                validation.set_audience(&[aud.as_str()]);
+            } else {
+                validation.validate_aud = false;
+            }
+            jsonwebtoken::decode::<GoogleOidcClaims>(token, key, &validation)
+                .map_err(|_| "OIDC JWT signature or claims verification failed")?
+                .claims
+        } else {
+            // Air-gapped deny-all VPC mode: Cloud Run GFE has already verified the
+            // Google RS256 signature + `roles/run.invoker` IAM; validate JWT
+            // structure, issuer, expiry, audience, and caller SA in-process.
+            let mut parts = token.split('.');
+            let (_h, payload_b64, sig_b64) =
+                match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some(h), Some(p), Some(s), None)
+                        if !h.is_empty() && !p.is_empty() && !s.is_empty() =>
+                    {
+                        (h, p, s)
+                    }
+                    _ => return Err("malformed Cloud Run IAM OIDC JWT"),
+                };
+            if base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(sig_b64)
+                .is_err()
+            {
+                return Err("malformed Cloud Run IAM OIDC JWT signature encoding");
+            }
+            let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload_b64)
+                .map_err(|_| "malformed Cloud Run IAM OIDC JWT payload")?;
+            let parsed: GoogleOidcClaims = serde_json::from_slice(&payload_bytes)
+                .map_err(|_| "malformed Cloud Run IAM OIDC JWT claims")?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if !GOOGLE_OIDC_ISSUERS.contains(&parsed.iss.as_str()) {
+                return Err("OIDC JWT issuer is not Google");
+            }
+            if parsed.exp.saturating_add(OIDC_CLOCK_SKEW_SECS) < now {
+                return Err("OIDC JWT is expired");
+            }
+            if let Some(nbf) = parsed.nbf {
+                if nbf.saturating_sub(OIDC_CLOCK_SKEW_SECS) > now {
+                    return Err("OIDC JWT is not yet valid");
+                }
+            }
+            if let Some(aud) = expected_audience {
+                if parsed.aud != *aud {
+                    return Err("OIDC JWT audience mismatch");
+                }
+            }
+            parsed
+        };
+
+        if claims.email_verified != Some(true) {
+            return Err("OIDC JWT caller email is not verified");
+        }
+        if let Some(expected_sa) = allowed_caller_sa {
+            match claims.email.as_deref() {
+                Some(email) if email.eq_ignore_ascii_case(expected_sa) => {}
+                _ => return Err("OIDC JWT caller service account is not allowed"),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<SandboxEngine>,
     pub run_slots: Arc<Semaphore>,
     pub server_ceilings: crate::protocol::SandboxRunLimits,
-    /// When `true` (enabled when `SANDBOX_AUTH_MODE=cloud_run_iam` on Cloud Run),
-    /// require a non-empty `Authorization: Bearer <oidc-jwt>` header forwarded by GFE (`P3-L2`).
-    pub require_bearer: bool,
+    /// Authentication policy enforced on `GET /v1/run` (`P3-L2` / OIDC claim + optional static-JWKS RS256).
+    pub auth_policy: SandboxAuthPolicy,
 }
 
 impl AppState {
@@ -64,12 +298,25 @@ impl AppState {
                 max_concurrent_runs.clamp(1, MAX_CONCURRENT_RUNS_CEILING),
             )),
             server_ceilings: ceilings.clamp_to_hard_limits(),
-            require_bearer: false,
+            auth_policy: SandboxAuthPolicy::Disabled,
         }
     }
 
     pub fn with_require_bearer(mut self, require_bearer: bool) -> Self {
-        self.require_bearer = require_bearer;
+        self.auth_policy = if require_bearer {
+            SandboxAuthPolicy::CloudRunIam {
+                expected_audience: None,
+                allowed_caller_sa: None,
+                static_keys: None,
+            }
+        } else {
+            SandboxAuthPolicy::Disabled
+        };
+        self
+    }
+
+    pub fn with_auth_policy(mut self, auth_policy: SandboxAuthPolicy) -> Self {
+        self.auth_policy = auth_policy;
         self
     }
 }
@@ -87,29 +334,18 @@ async fn health_handler() -> Json<HealthResponse> {
     Json(HealthResponse::ok())
 }
 
-fn has_non_empty_bearer(headers: &axum::http::HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        })
-        .is_some_and(|tok| !tok.trim().is_empty())
-}
-
 async fn ws_run_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    if state.require_bearer && !has_non_empty_bearer(&headers) {
+    if let Err(reason) = state.auth_policy.verify_headers(&headers) {
+        warn!(reason, "rejected mcp-code-sandbox /v1/run caller");
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
                 "error": "unauthorized",
-                "message": "missing Cloud Run IAM OIDC Bearer token",
+                "message": reason,
                 "retryable": false
             })),
         )
@@ -356,14 +592,13 @@ pub async fn run_server_from_env() -> anyhow::Result<()> {
         _ => DEFAULT_MAX_CONCURRENT_RUNS,
     };
 
-    let require_bearer = std::env::var("SANDBOX_AUTH_MODE")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cloud_run_iam"));
+    let auth_policy = SandboxAuthPolicy::from_env()?;
+    let require_bearer = auth_policy.is_enforced();
 
     let engine = SandboxEngine::new().context("failed to initialize SandboxEngine")?;
     let ceilings = crate::protocol::SandboxRunLimits::from_env();
     let state = AppState::with_ceilings(engine, max_concurrent_runs, ceilings.clone())
-        .with_require_bearer(require_bearer);
+        .with_auth_policy(auth_policy);
     let app = build_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -410,5 +645,178 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+    use aws_lc_rs::rsa::{KeyPair, KeySize};
+    use axum::http::header::AUTHORIZATION;
+    use axum::http::{HeaderMap, HeaderValue};
+    use jsonwebtoken::{EncodingKey, Header};
+
+    fn generate_rs256_pair(kid: &str) -> (EncodingKey, String) {
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        let kp = KeyPair::generate(KeySize::Rsa2048).expect("generate ephemeral rsa-2048");
+        let pkcs8 = AsDer::<Pkcs8V1Der<'static>>::as_der(&kp).expect("pkcs8 der");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref());
+        let mut pem = String::from(concat!("-----BEGIN ", "PRIVATE KEY-----\n"));
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("ascii b64"));
+            pem.push('\n');
+        }
+        pem.push_str(concat!("-----END ", "PRIVATE KEY-----\n"));
+        let enc = EncodingKey::from_rsa_pem(pem.as_bytes()).expect("rsa encoding key");
+        let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&enc, Algorithm::RS256)
+            .expect("extract rsa jwk");
+        jwk.common.key_id = Some(kid.to_string());
+        jwk.common.public_key_use = Some(PublicKeyUse::Signature);
+        jwk.common.key_algorithm = Some(KeyAlgorithm::RS256);
+        let jwks_json = serde_json::json!({ "keys": [jwk] }).to_string();
+        (enc, jwks_json)
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
+        );
+        h
+    }
+
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_secs() as i64
+    }
+
+    fn sign_claims(enc: &EncodingKey, kid: &str, claims: &serde_json::Value) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(kid.to_string());
+        jsonwebtoken::encode(&header, claims, enc).expect("sign rs256 jwt")
+    }
+
+    #[test]
+    fn cloud_run_iam_policy_enforces_rs256_jwt_claims_and_static_jwks_signature() {
+        let (enc, jwks_json) = generate_rs256_pair("sandbox-kid-1");
+        let keys = SandboxAuthPolicy::parse_jwks_json(&jwks_json).expect("parse jwks");
+        let aud = "https://mcp-code-sandbox-example.a.run.app";
+        let sa = "backend@coordination-game-prod.iam.gserviceaccount.com";
+
+        let crypto_policy = SandboxAuthPolicy::CloudRunIam {
+            expected_audience: Some(aud.to_string()),
+            allowed_caller_sa: Some(sa.to_string()),
+            static_keys: Some(Arc::new(keys)),
+        };
+        let gfe_policy = SandboxAuthPolicy::CloudRunIam {
+            expected_audience: Some(aud.to_string()),
+            allowed_caller_sa: Some(sa.to_string()),
+            static_keys: None,
+        };
+
+        let valid_token = sign_claims(
+            &enc,
+            "sandbox-kid-1",
+            &serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": aud,
+                "exp": now_secs() + 300,
+                "email": sa,
+                "email_verified": true,
+            }),
+        );
+        assert!(crypto_policy
+            .verify_headers(&bearer_headers(&valid_token))
+            .is_ok());
+        assert!(gfe_policy
+            .verify_headers(&bearer_headers(&valid_token))
+            .is_ok());
+
+        // Garbage / non-JWT bearer must be rejected (closing has_non_empty_bearer gap).
+        assert!(gfe_policy
+            .verify_headers(&bearer_headers("not-a-jwt"))
+            .is_err());
+
+        // Tampered signature must be rejected by static-JWKS RS256 verification.
+        let mut parts: Vec<&str> = valid_token.split('.').collect();
+        parts[2] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let tampered = parts.join(".");
+        assert!(crypto_policy
+            .verify_headers(&bearer_headers(&tampered))
+            .is_err());
+
+        // Expired token rejected.
+        let expired = sign_claims(
+            &enc,
+            "sandbox-kid-1",
+            &serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": aud,
+                "exp": now_secs() - 600,
+                "email": sa,
+                "email_verified": true,
+            }),
+        );
+        assert!(crypto_policy
+            .verify_headers(&bearer_headers(&expired))
+            .is_err());
+        assert!(gfe_policy
+            .verify_headers(&bearer_headers(&expired))
+            .is_err());
+
+        // Wrong audience & wrong service account rejected.
+        let wrong_aud = sign_claims(
+            &enc,
+            "sandbox-kid-1",
+            &serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": "https://wrong.a.run.app",
+                "exp": now_secs() + 300,
+                "email": sa,
+                "email_verified": true,
+            }),
+        );
+        assert!(gfe_policy
+            .verify_headers(&bearer_headers(&wrong_aud))
+            .is_err());
+
+        let wrong_sa = sign_claims(
+            &enc,
+            "sandbox-kid-1",
+            &serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": aud,
+                "exp": now_secs() + 300,
+                "email": "attacker@coordination-game-prod.iam.gserviceaccount.com",
+                "email_verified": true,
+            }),
+        );
+        assert!(crypto_policy
+            .verify_headers(&bearer_headers(&wrong_sa))
+            .is_err());
+        assert!(gfe_policy
+            .verify_headers(&bearer_headers(&wrong_sa))
+            .is_err());
+
+        // HS256 / non-RS256 token rejected.
+        let hs_token = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": aud,
+                "exp": now_secs() + 300,
+                "email": sa,
+                "email_verified": true,
+            }),
+            &EncodingKey::from_secret(b"secret"),
+        )
+        .expect("hs256");
+        assert!(gfe_policy
+            .verify_headers(&bearer_headers(&hs_token))
+            .is_err());
     }
 }

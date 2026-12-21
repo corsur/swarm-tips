@@ -56,6 +56,8 @@ export {
   type SenderTier,
 };
 
+import type { OpenApiSchemas } from "../generated/openapi.js";
+
 /** Minimum anchored EigenTrust standing for `SenderTier::Reputable` (`inbox.rs:1151`). */
 export const REPUTABLE_MIN_EIGENTRUST_SCORE = 1e-3;
 
@@ -66,6 +68,7 @@ export interface CodeModeTierQuota {
   readonly batchMaxCalls: number;
   readonly batchRpm: number;
   readonly batchIpBound: boolean;
+  readonly batchIpCeilingRpm: number | null;
   readonly executeAllowed: boolean;
   readonly executeMaxCalls: number;
   readonly executeRpm: number;
@@ -82,6 +85,7 @@ export const CODE_MODE_TIER_QUOTAS: Readonly<Record<SenderTier, CodeModeTierQuot
     batchMaxCalls: 5,
     batchRpm: 10,
     batchIpBound: true,
+    batchIpCeilingRpm: 10,
     executeAllowed: false,
     executeMaxCalls: 0,
     executeRpm: 0,
@@ -96,6 +100,7 @@ export const CODE_MODE_TIER_QUOTAS: Readonly<Record<SenderTier, CodeModeTierQuot
     batchMaxCalls: 10,
     batchRpm: 20,
     batchIpBound: true,
+    batchIpCeilingRpm: 20,
     executeAllowed: true,
     executeMaxCalls: 8,
     executeRpm: 10,
@@ -109,7 +114,8 @@ export const CODE_MODE_TIER_QUOTAS: Readonly<Record<SenderTier, CodeModeTierQuot
     searchToolsOpen: true,
     batchMaxCalls: 15,
     batchRpm: 40,
-    batchIpBound: false,
+    batchIpBound: true,
+    batchIpCeilingRpm: 120,
     executeAllowed: true,
     executeMaxCalls: 15,
     executeRpm: 20,
@@ -124,6 +130,7 @@ export const CODE_MODE_TIER_QUOTAS: Readonly<Record<SenderTier, CodeModeTierQuot
     batchMaxCalls: 15,
     batchRpm: 60,
     batchIpBound: false,
+    batchIpCeilingRpm: null,
     executeAllowed: true,
     executeMaxCalls: 15,
     executeRpm: 30,
@@ -134,13 +141,14 @@ export const CODE_MODE_TIER_QUOTAS: Readonly<Record<SenderTier, CodeModeTierQuot
   },
 } as const;
 
-export interface CodeModeCallerLimits {
+/** Canonical Code Mode caller limits directly bound to the merged OpenAPI 3.1 schema. */
+export type CodeModeCallerLimits = Omit<
+  OpenApiSchemas["CodeModeCallerLimits"],
+  "caller_tier" | "next_tier"
+> & {
   readonly caller_tier: SenderTier;
-  readonly batch_max_calls: number;
-  readonly batch_rpm: number;
-  readonly max_concurrent_subcalls: number;
-  readonly max_reputation_subcalls: number;
-}
+  readonly next_tier?: SenderTier | null;
+};
 
 export interface SearchSwarmToolsOptions {
   /** Filter by MCP host surface; defaults to `"all"`. */
@@ -1542,21 +1550,8 @@ export async function vetSpecialists(
 /** Canonical default host for server-side MCP Code Mode REST endpoints (`/v1/code/*`). */
 export const DEFAULT_CODEMODE_BASE_URL = "https://mcp.swarm.tips";
 
-export interface RemoteCodeModeCallerLimits {
-  readonly caller_tier: SenderTier;
-  readonly batch_max_calls: number;
-  readonly batch_per_min: number;
-  readonly execute_allowed?: boolean;
-  readonly execute_allow_mutations?: boolean;
-  readonly execute_max_tool_calls?: number;
-  readonly execute_per_min?: number;
-  readonly execute_priority_slot?: boolean;
-  readonly max_concurrent_subcalls: number;
-  readonly max_reputation_rpc_subcalls: number;
-  readonly max_response_bytes: number;
-  readonly next_tier?: SenderTier | null;
-  readonly upgrade_hint?: string | null;
-}
+/** Alias for the canonical OpenAPI-bound `CodeModeCallerLimits`. */
+export type RemoteCodeModeCallerLimits = CodeModeCallerLimits;
 
 export interface CodeSearchRequest {
   query?: string;
