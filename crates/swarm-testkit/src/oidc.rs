@@ -185,7 +185,11 @@ impl TestOidcIdp {
     }
 
     /// Mint a complete set of fail-closed negative token cases for security matrix tests.
-    pub fn negative_cases(&self, expected_aud: &str, allowed_sa: &str) -> Vec<(&'static str, String)> {
+    pub fn negative_cases(
+        &self,
+        expected_aud: &str,
+        allowed_sa: &str,
+    ) -> Vec<(&'static str, String)> {
         let valid = self.mint_valid(expected_aud, allowed_sa);
         let mut parts: Vec<&str> = valid.split('.').collect();
         parts[2] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -280,7 +284,10 @@ mod tests {
             .await;
         let jwks: Value = serde_json::from_str(&idp.jwks_json()).unwrap();
         assert_eq!(jwks["keys"].as_array().unwrap().len(), 2);
-        let tok1 = idp.mint_valid("https://svc.a.run.app", "caller@proj.iam.gserviceaccount.com");
+        let tok1 = idp.mint_valid(
+            "https://svc.a.run.app",
+            "caller@proj.iam.gserviceaccount.com",
+        );
         let tok2 = idp.mint_with_secondary_key(
             "https://svc.a.run.app",
             "caller@proj.iam.gserviceaccount.com",
@@ -294,8 +301,11 @@ mod tests {
             Some("swarm-testkit-kid-2")
         );
         assert_eq!(
-            idp.negative_cases("https://svc.a.run.app", "caller@proj.iam.gserviceaccount.com")
-                .len(),
+            idp.negative_cases(
+                "https://svc.a.run.app",
+                "caller@proj.iam.gserviceaccount.com"
+            )
+            .len(),
             9
         );
     }

@@ -163,10 +163,19 @@ mod tests {
         let sol = TestSolanaWallet::random();
         let msg = "Sign in to swarm.tips\nNonce: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let sig_b58 = sol.sign_message_b58(msg);
-        let pk_bytes: [u8; 32] = bs58::decode(sol.address()).into_vec().unwrap().try_into().unwrap();
-        let sig_bytes: [u8; 64] = bs58::decode(&sig_b58).into_vec().unwrap().try_into().unwrap();
+        let pk_bytes: [u8; 32] = bs58::decode(sol.address())
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sig_bytes: [u8; 64] = bs58::decode(&sig_b58)
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap();
         let vk = VerifyingKey::from_bytes(&pk_bytes).unwrap();
-        vk.verify(msg.as_bytes(), &Signature::from_bytes(&sig_bytes)).unwrap();
+        vk.verify(msg.as_bytes(), &Signature::from_bytes(&sig_bytes))
+            .unwrap();
 
         let evm = TestEvmWallet::random();
         assert!(evm.address().starts_with("0x") && evm.address().len() == 42);

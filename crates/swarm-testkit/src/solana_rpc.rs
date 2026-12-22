@@ -421,7 +421,11 @@ mod tests {
         let pda = "TaskPda111111111111111111111111111111111111";
         rpc.upsert_account(
             pda,
-            StoredAccount::new("2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi", 2_000_000, vec![1, 2, 3]),
+            StoredAccount::new(
+                "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+                2_000_000,
+                vec![1, 2, 3],
+            ),
         );
         assert!(rpc.get_account(pda).is_some());
 
