@@ -1,5 +1,11 @@
 export type {
   VowV1Attestation,
+  VowV2Attestation,
+  VowV2Settlement,
+  VowV2SettlementState,
+  VowAttestation,
+  VowVerificationMode,
+  VowVerificationChecks,
   // Deprecated alias — see types.ts.
   AasV1Attestation,
   AccountDecoder,
@@ -10,26 +16,88 @@ export type {
   Verdict,
 } from "./types.js";
 
-export { anchorDiscriminator, bytesEqual } from "./discriminator.js";
-export { checkSchema, asV1 } from "./schema.js";
+export {
+  anchorDiscriminator,
+  anchorInstructionDiscriminator,
+  anchorEventDiscriminator,
+  bytesEqual,
+} from "./discriminator.js";
+export {
+  SOLANA_CAIP2_BY_NETWORK,
+  checkSchema,
+  checkSchemaV1,
+  checkSchemaV2,
+  asV1,
+  asV2,
+  isSolanaSignature,
+} from "./schema.js";
+export {
+  ATTEST_MAGIC,
+  VERIFY_SCHEMA_VERSION,
+  ATTESTATION_CERT_BYTES,
+  chainTagFromCaip2,
+  encodeAttestationCert,
+  computeAttestationCertDigest,
+  computeAttestationCertDigestBytes,
+  type AttestationCertInput,
+} from "./attestation-cert.js";
+export {
+  SHILLBOT_EVENT_DISCRIMINATORS,
+  SHILLBOT_INSTRUCTION_DISCRIMINATORS,
+  parseProgramLogEvents,
+  decodeTaskVerifiedEvent,
+  decodeWorkSubmittedEvent,
+  decodeTaskFinalizedEvent,
+  decodeChallengeResolvedEvent,
+  decodeChallengeDefaultResolvedEvent,
+  decodeTaskCreatedEvent,
+  decodeTaskExpiredEvent,
+  decodeEmergencyReturnEvent,
+  decodeVerifyTaskInstruction,
+  decodeResolveChallengeInstruction,
+  classifyLifecycleBreakingInstruction,
+  type ParsedProgramDataEvent,
+  type ProgramLogParseResult,
+  type TaskVerifiedEvent,
+  type WorkSubmittedEvent,
+  type TaskFinalizedEvent,
+  type ChallengeResolvedEvent,
+  type ChallengeDefaultResolvedEvent,
+  type TaskCreatedEvent,
+  type TaskExpiredEvent,
+  type EmergencyReturnEvent,
+  type DecodedVerifyInstruction,
+  type LifecycleBreakingInstructionKind,
+} from "./events.js";
 export {
   DEFAULT_MAX_VOW_BYTES,
   DEFAULT_SCORE_MAX,
+  SOLANA_GENESIS_HASHES,
   fetchVowAttestationJson,
+  formatVowVerdictHuman,
   validateVowUrl,
   verifyV1,
   verifyV1OnChain,
   verifyV1Schema,
+  verifyV2,
+  verifyV2Offline,
   verifyVow,
   type FetchVowOptions,
+  type VerifyV2Options,
   type VerifyVowOptions,
   type VowRpcConnection,
+  type VowSignatureInfo,
 } from "./verify.js";
 
 export {
+  SHILLBOT_SCORE_MAX,
+  SHILLBOT_VOW_PROGRAM_ID,
   decodeShillbotTask,
+  deriveShillbotGlobalStatePda,
+  deriveShillbotTaskPda,
   resolveShillbotState,
   shillbotProtocol,
+  shillbotValidStates,
 } from "./decoders/shillbot.js";
 
 export type { ExtensionRecord } from "./decoders/extension.js";

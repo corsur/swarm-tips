@@ -192,12 +192,31 @@ export {
 export {
   DEFAULT_MAX_VOW_BYTES,
   fetchVowAttestationJson,
+  formatVowVerdictHuman,
   validateVowUrl,
+  verifyV2,
+  verifyV2Offline,
   verifyVow,
   type FetchVowOptions,
+  type VerifyV2Options,
   type VerifyVowOptions,
   type VowRpcConnection,
+  type VowSignatureInfo,
 } from "./vow/verify.js";
+export {
+  computeAttestationCertDigest,
+  encodeAttestationCert,
+  type AttestationCertInput,
+} from "./vow/attestation-cert.js";
+export type {
+  VowAttestation,
+  VowV1Attestation,
+  VowV2Attestation,
+  VowV2Settlement,
+  VowV2SettlementState,
+  VowVerificationChecks,
+  VowVerificationMode,
+} from "./vow/types.js";
 
 export {
   OPENAPI_SERVERS,

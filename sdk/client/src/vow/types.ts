@@ -27,10 +27,86 @@ export interface VowV1Attestation {
 }
 
 /**
- * Closed taxonomy of failure reasons, matching `docs/specs/vow-v1.md`
- * §4 step-to-reason table. The string is the entire taxonomy — a
- * verifier MUST return one of these strings (with the named field
- * substituted into `field_mismatch:<field>` and `schema_invalid:<field>`).
+ * Valid settlement states for VOW v2 attestations (`docs/specs/vow-v2.md` §2.2).
+ */
+export type VowV2SettlementState =
+  | "verified"
+  | "finalized"
+  | "resolved_agent_won";
+
+/**
+ * Settlement proof anchor embedded in every VOW v2 attestation.
+ */
+export interface VowV2Settlement {
+  state: VowV2SettlementState;
+  /** Base58 64-byte Solana signature of `verify_task_attested` / `verify_task`.
+   *  Required for `"finalized"` and `"resolved_agent_won"`; optional for `"verified"`. */
+  verify_tx_signature?: string | null;
+  /** Base58 64-byte Solana signature of `finalize_task`, `resolve_challenge(challenger_won=false)`,
+   *  or `resolve_challenge_default`. Required for `"finalized"` and `"resolved_agent_won"`. */
+  finalize_tx_signature?: string | null;
+  /** Optional base58 signature of `create_task`. */
+  create_tx_signature?: string | null;
+  /** Optional base58 signature of `submit_work` / `submit_work_session`. */
+  submit_tx_signature?: string | null;
+  /** Optional decimal u64 string of lamports paid to the agent. */
+  payment_amount?: string | null;
+  /** Optional decimal u64 string of protocol fee lamports. */
+  fee_amount?: string | null;
+  /** Optional RFC 3339 UTC timestamp (no fractional seconds) of finalization. */
+  finalized_at?: string | null;
+}
+
+/**
+ * VOW v2 Hybrid Two-Tier wire format (`docs/specs/vow-v2.md` §2).
+ * Supports both live-PDA (`verified`) and permanently closed post-finalize
+ * (`finalized` / `resolved_agent_won`) verification with offline `AttestationCert`
+ * `keccak256` preimage binding.
+ */
+export interface VowV2Attestation {
+  version: "vow/v2";
+  /** CAIP-2 chain ID: `"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"` (mainnet)
+   *  or `"solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"` (devnet). */
+  chain: string;
+  network: "mainnet" | "devnet";
+  program_id: string;
+  account: string;
+  account_kind: string;
+  task_id: string;
+  client: string;
+  agent: string;
+  state: VowV2SettlementState;
+  platform: number;
+  /** `0` = OracleMetrics (`verify_task`), `1` = DeterministicAttested (`verify_task_attested`). */
+  verification_kind: 0 | 1;
+  /** Lowercase 64-char hex keccak256 policy manifest ID (required when `verification_kind === 1`). */
+  policy_id: string | null;
+  /** Lowercase 64-char hex SHA-256 of canonical statement/spec (required when `verification_kind === 1`). */
+  statement_commitment: string | null;
+  /** Lowercase 64-char hex SHA-256 of submitted artifact bytes (required when `verification_kind === 1`). */
+  artifact_hash: string | null;
+  composite_score: string;
+  score_max: string;
+  verified_at: string;
+  verification_hash: string;
+  content_hash: string | null;
+  content_id_hash: string | null;
+  oracle_feed: string | null;
+  /** Optional base58 pubkey of the `oracle_authority` signer on `verify_tx`. */
+  attester?: string | null;
+  settlement: VowV2Settlement;
+  verifier_instructions?: string;
+  extensions?: Record<string, unknown>;
+}
+
+export type VowAttestation = VowV1Attestation | VowV2Attestation;
+
+/** Verification tier executed by the verifier. */
+export type VowVerificationMode = "live_pda" | "tx_finalized";
+
+/**
+ * Closed taxonomy of failure reasons across VOW v1 (`docs/specs/vow-v1.md` §4)
+ * and VOW v2 (`docs/specs/vow-v2.md` §6).
  */
 export type FailureReason =
   | `schema_invalid:${string}`
@@ -40,7 +116,20 @@ export type FailureReason =
   | "discriminator_mismatch"
   | `field_mismatch:${string}`
   | "score_above_max"
-  | "state_invalid";
+  | "state_invalid"
+  | "pda_mismatch"
+  | "cert_digest_mismatch"
+  | "statement_hash_mismatch"
+  | "artifact_hash_mismatch"
+  | "rpc_history_pruned"
+  | "tx_not_found"
+  | "tx_failed"
+  | "tx_order_invalid"
+  | "logs_truncated"
+  | "instruction_not_found"
+  | "event_not_found"
+  | "pda_lifecycle_discontinuous"
+  | "rpc_method_unsupported";
 
 /**
  * @deprecated Renamed to {@link VowV1Attestation} when the standard became VOW
@@ -49,25 +138,39 @@ export type FailureReason =
  */
 export type AasV1Attestation = VowV1Attestation;
 
+export interface VowVerificationChecks {
+  pda_derived?: boolean;
+  cert_digest_verified?: boolean;
+  statement_hash_verified?: boolean;
+  artifact_hash_verified?: boolean;
+  continuity_verified?: boolean;
+  verify_slot?: number;
+  finalize_slot?: number;
+}
+
 export type Verdict =
   | {
       valid: true;
-      attestation: AasV1Attestation;
+      attestation: VowAttestation;
       checked_at: string;
       rpc_endpoint: string;
+      mode?: VowVerificationMode;
+      checks?: VowVerificationChecks;
     }
   | {
       valid: false;
-      attestation: AasV1Attestation;
+      attestation: VowAttestation;
       checked_at: string;
       rpc_endpoint: string;
       failure_reason: FailureReason;
+      mode?: VowVerificationMode;
+      hint?: string;
     };
 
 /**
  * Decoded representation of the on-chain account body (sans the 8-byte
  * Anchor discriminator). The reference shillbot decoder lives in
- * `decoders/shillbot.ts`; protocols emit their own decoder for VOW v1
+ * `decoders/shillbot.ts`; protocols emit their own decoder for VOW
  * conformance. The verifier compares each field below to the
  * attestation's wire-format claim.
  */
@@ -82,6 +185,9 @@ export interface DecodedAccount {
   content_hash: string;
   content_id_hash: string;
   platform?: number;
+  payment_amount?: bigint;
+  fee_amount?: bigint;
+  verification_kind?: number;
 }
 
 /**
@@ -113,9 +219,8 @@ export type StateResolver = (
  * 7, protocols publish which on-chain states are attestable. The
  * verifier rejects an attestation whose `state` isn't in this list.
  *
- * Shillbot exports `["verified"]` (only Verified is attestable; finalize
- * closes the on-chain account, see spec §6 capture window). Other
- * protocols MAY allow multiple states.
+ * Shillbot exports `["verified"]` for live-PDA mode. Other protocols
+ * MAY allow multiple states.
  */
 export type ValidStates = (accountKind: string) => readonly string[];
 
@@ -123,7 +228,7 @@ export type ValidStates = (accountKind: string) => readonly string[];
  * The three pluggable hooks a non-Shillbot protocol passes when calling
  * the verifier. For Shillbot, `sdk/client/src/vow/decoders/shillbot.ts`
  * exports all three with the canonical Task layout, TaskState enum,
- * and the `["verified"]`-only attestation policy.
+ * and the `["verified"]`-only live-PDA attestation policy.
  */
 export interface ProtocolHandler {
   decode: AccountDecoder;

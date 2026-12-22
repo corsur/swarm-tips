@@ -674,6 +674,8 @@ export class SwarmAgent {
         connection?: Connection;
         maxBytes?: number;
         allowLocalhostHttp?: boolean;
+        statementBytes?: Uint8Array;
+        artifactBytes?: Uint8Array;
       },
     ) => Promise<Verdict>;
   };
@@ -1180,6 +1182,8 @@ export class SwarmAgent {
           connection: opts?.connection,
           maxBytes: opts?.maxBytes,
           allowLocalhostHttp: opts?.allowLocalhostHttp,
+          statementBytes: opts?.statementBytes,
+          artifactBytes: opts?.artifactBytes,
           operation: "tasks.verifyVow",
         });
       },

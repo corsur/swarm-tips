@@ -6,18 +6,46 @@
  * (domain bound). Steps 2–5 + 7 are exercised by `verifyV1OnChain` and
  * are unit-tested here against a mocked Connection.
  */
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import bs58 from "bs58";
+import { sha256 } from "js-sha256";
+import { describe, expect, it, vi } from "vitest";
 import {
+  SHILLBOT_EVENT_DISCRIMINATORS,
+  SHILLBOT_INSTRUCTION_DISCRIMINATORS,
+  SOLANA_CAIP2_BY_NETWORK,
   anchorDiscriminator,
+  anchorInstructionDiscriminator,
   asV1,
   checkSchema,
-  verifyV1,
-  verifyV1Schema,
-  verifyV1OnChain,
-  verifyVow,
+  checkSchemaV2,
+  computeAttestationCertDigest,
+  deriveShillbotGlobalStatePda,
+  deriveShillbotTaskPda,
+  encodeAttestationCert,
+  formatVowVerdictHuman,
+  parseProgramLogEvents,
   shillbotProtocol,
+  verifyV1,
+  verifyV1OnChain,
+  verifyV1Schema,
+  verifyV2,
+  verifyV2Offline,
+  verifyVow,
 } from "./index.js";
-import type { AasV1Attestation, ProtocolHandler } from "./index.js";
+import type {
+  AasV1Attestation,
+  ProtocolHandler,
+  VowRpcConnection,
+  VowV2Attestation,
+} from "./index.js";
+import { parseVowVerifyArgs } from "../cli/vow-verify.js";
+import {
+  createSolanaJsonRpcClient,
+  decodeWireSolanaTransaction,
+  serializeUnsignedSolanaTransactionBytes,
+} from "../solana/primitives.js";
 import { Connection, PublicKey } from "@solana/web3.js";
 
 /** A minimal valid v1 attestation. Uses real-shaped pubkeys / hashes. */
@@ -675,5 +703,1109 @@ describe("P2-26 network pinning and cluster genesis hash verification", () => {
 
     const legit = await verifyV1(mainnetAtt, shillbotProtocol, mainnetRpc);
     expect(legit.valid).toBe(true);
+  });
+});
+
+// ----------------------------------------------------------------------
+// VOW v2 — Hybrid Two-Tier Verification Suite
+// ----------------------------------------------------------------------
+
+const LEAN_POLICY_V1_ID =
+  "d52a2aa68bdbc5f34d3acb0bc4dcdfd4936ea8ab930e6d0cd37174df19db1eab";
+const LEAN_POLICY_V8_ID =
+  "8758cb2d03124b3254c52fe8c1bcb9e87c321d175d86c99653853ad2e83ee32c";
+const V2_MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+const V2_RECENT_BLOCKHASH = bs58.encode(new Uint8Array(32).fill(7));
+
+function makeSig(seed: number): string {
+  return bs58.encode(new Uint8Array(64).fill(seed));
+}
+
+function makePubkey(seed: number): string {
+  return bs58.encode(new Uint8Array(32).fill(seed));
+}
+
+function encodeVerifyIxData(
+  kind: "verify_task_attested" | "verify_task",
+  score: bigint,
+  verificationHashHex: string,
+): Uint8Array {
+  const disc = SHILLBOT_INSTRUCTION_DISCRIMINATORS[kind];
+  const out = new Uint8Array(48);
+  out.set(disc, 0);
+  new DataView(out.buffer).setBigUint64(8, score, true);
+  out.set(hexToBytes(verificationHashHex), 16);
+  return out;
+}
+
+function encodeResolveChallengeIxData(challengerWon: boolean): Uint8Array {
+  const out = new Uint8Array(9);
+  out.set(SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge, 0);
+  out[8] = challengerWon ? 1 : 0;
+  return out;
+}
+
+function encodeTaskVerifiedEventLog(args: {
+  task_id: bigint;
+  composite_score: bigint;
+  payment_amount: bigint;
+  fee_amount: bigint;
+  verification_hash: string;
+}): string {
+  const buf = new Uint8Array(72);
+  buf.set(SHILLBOT_EVENT_DISCRIMINATORS.TaskVerified, 0);
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(8, args.task_id, true);
+  view.setBigUint64(16, args.composite_score, true);
+  view.setBigUint64(24, args.payment_amount, true);
+  view.setBigUint64(32, args.fee_amount, true);
+  buf.set(hexToBytes(args.verification_hash), 40);
+  return `Program data: ${Buffer.from(buf).toString("base64")}`;
+}
+
+function encodeWorkSubmittedEventLog(args: {
+  task_id: bigint;
+  agent: string;
+  content_id_hash: string;
+}): string {
+  const buf = new Uint8Array(80);
+  buf.set(SHILLBOT_EVENT_DISCRIMINATORS.WorkSubmitted, 0);
+  new DataView(buf.buffer).setBigUint64(8, args.task_id, true);
+  buf.set(bs58.decode(args.agent), 16);
+  buf.set(hexToBytes(args.content_id_hash), 48);
+  return `Program data: ${Buffer.from(buf).toString("base64")}`;
+}
+
+function encodeTaskFinalizedEventLog(args: {
+  task_id: bigint;
+  agent: string;
+  payment_amount: bigint;
+  fee_amount: bigint;
+}): string {
+  const buf = new Uint8Array(64);
+  buf.set(SHILLBOT_EVENT_DISCRIMINATORS.TaskFinalized, 0);
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(8, args.task_id, true);
+  buf.set(bs58.decode(args.agent), 16);
+  view.setBigUint64(48, args.payment_amount, true);
+  view.setBigUint64(56, args.fee_amount, true);
+  return `Program data: ${Buffer.from(buf).toString("base64")}`;
+}
+
+function encodeChallengeResolvedEventLog(args: {
+  task_id: bigint;
+  challenger_won: boolean;
+  bond_slashed: bigint;
+}): string {
+  const buf = new Uint8Array(25);
+  buf.set(SHILLBOT_EVENT_DISCRIMINATORS.ChallengeResolved, 0);
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(8, args.task_id, true);
+  buf[16] = args.challenger_won ? 1 : 0;
+  view.setBigUint64(17, args.bond_slashed, true);
+  return `Program data: ${Buffer.from(buf).toString("base64")}`;
+}
+
+function encodeChallengeDefaultResolvedEventLog(args: {
+  task_id: bigint;
+  payment_amount: bigint;
+  fee_amount: bigint;
+  bond_returned: bigint;
+}): string {
+  const buf = new Uint8Array(40);
+  buf.set(SHILLBOT_EVENT_DISCRIMINATORS.ChallengeDefaultResolved, 0);
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(8, args.task_id, true);
+  view.setBigUint64(16, args.payment_amount, true);
+  view.setBigUint64(24, args.fee_amount, true);
+  view.setBigUint64(32, args.bond_returned, true);
+  return `Program data: ${Buffer.from(buf).toString("base64")}`;
+}
+
+function encodeProgramFrame(programId: string, dataLogs: string[]): string[] {
+  return [
+    `Program ${programId} invoke [1]`,
+    ...dataLogs,
+    `Program ${programId} success`,
+  ];
+}
+
+function buildV2TaskAccountBytes(a: VowV2Attestation): Uint8Array {
+  const disc = anchorDiscriminator("Task");
+  const body = new Uint8Array(339);
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  view.setBigUint64(0, BigInt(a.task_id), true);
+  body.set(bs58.decode(a.client), 8);
+  body.set(bs58.decode(a.agent), 40);
+  body[72] = 3; // Verified
+  body[73] = a.platform;
+  body.set(hexToBytes(a.content_hash!), 82);
+  body.set(hexToBytes(a.content_id_hash!), 114);
+  view.setBigUint64(162, BigInt(a.composite_score), true);
+  view.setBigUint64(170, BigInt(a.settlement.payment_amount ?? "9500000"), true);
+  view.setBigUint64(178, BigInt(a.settlement.fee_amount ?? "500000"), true);
+  view.setBigInt64(226, BigInt(Math.floor(Date.parse(a.verified_at) / 1000)), true);
+  body.set(hexToBytes(a.verification_hash), 254);
+  body[287] = a.verification_kind;
+  body[306] = 254;
+  const out = new Uint8Array(8 + body.length);
+  out.set(disc, 0);
+  out.set(body, 8);
+  return out;
+}
+
+const V2_CLIENT = makePubkey(0x21);
+const V2_AGENT = makePubkey(0x22);
+const V2_PAYOUT_TO = makePubkey(0x23);
+const V2_ATTESTER = makePubkey(0x24);
+const V2_TREASURY = makePubkey(0x25);
+const V2_CHALLENGER = makePubkey(0x26);
+const V2_CHALLENGE_PDA = makePubkey(0x27);
+const V2_AUTHORITY = makePubkey(0x28);
+const V2_TASK_ID = 42n;
+const V2_TASK_PDA = deriveShillbotTaskPda(V2_TASK_ID, V2_CLIENT, SHILLBOT_PROGRAM_ID);
+const V2_GLOBAL_STATE_PDA = deriveShillbotGlobalStatePda(SHILLBOT_PROGRAM_ID);
+const V2_STATEMENT_BYTES = new TextEncoder().encode("theorem demo : True := trivial\n");
+const V2_ARTIFACT_BYTES = new TextEncoder().encode("{\"export\":\"lean4-ndjson-v8\"}\n");
+const V2_STATEMENT_SHA = sha256(V2_STATEMENT_BYTES);
+const V2_ARTIFACT_SHA = sha256(V2_ARTIFACT_BYTES);
+const V2_CONTENT_ID_SHA = sha256("gs://shillbot-artifacts/demo-proof.ndjson.zst");
+const V2_VERIFIED_AT_SECS = 1_765_000_000;
+const V2_VERIFIED_AT_ISO = new Date(V2_VERIFIED_AT_SECS * 1000)
+  .toISOString()
+  .replace(/\.\d+Z$/, "Z");
+const V2_FINALIZED_AT_SECS = V2_VERIFIED_AT_SECS + 600;
+const V2_FINALIZED_AT_ISO = new Date(V2_FINALIZED_AT_SECS * 1000)
+  .toISOString()
+  .replace(/\.\d+Z$/, "Z");
+const V2_VERIFY_SIG = makeSig(0x31);
+const V2_FINALIZE_SIG = makeSig(0x32);
+const V2_INTERVENING_SIG = makeSig(0x33);
+
+const V2_CERT_DIGEST = computeAttestationCertDigest({
+  chain: SOLANA_CAIP2_BY_NETWORK.mainnet,
+  programId: SHILLBOT_PROGRAM_ID,
+  subjectId: V2_TASK_ID,
+  verificationKind: 1,
+  statementCommitment: V2_STATEMENT_SHA,
+  policyId: LEAN_POLICY_V8_ID,
+  artifactHash: V2_ARTIFACT_SHA,
+  score: 1_000_000n,
+});
+
+function makeV2Attestation(
+  overrides: Partial<VowV2Attestation> = {},
+): VowV2Attestation {
+  return {
+    version: "vow/v2",
+    chain: SOLANA_CAIP2_BY_NETWORK.mainnet,
+    network: "mainnet",
+    program_id: SHILLBOT_PROGRAM_ID,
+    account: V2_TASK_PDA,
+    account_kind: "Task",
+    task_id: V2_TASK_ID.toString(),
+    client: V2_CLIENT,
+    agent: V2_AGENT,
+    state: "finalized",
+    platform: 10,
+    verification_kind: 1,
+    policy_id: LEAN_POLICY_V8_ID,
+    statement_commitment: V2_STATEMENT_SHA,
+    artifact_hash: V2_ARTIFACT_SHA,
+    composite_score: "1000000",
+    score_max: "1000000",
+    verified_at: V2_VERIFIED_AT_ISO,
+    verification_hash: V2_CERT_DIGEST,
+    content_hash: V2_STATEMENT_SHA,
+    content_id_hash: V2_CONTENT_ID_SHA,
+    oracle_feed: null,
+    attester: V2_ATTESTER,
+    settlement: {
+      state: "finalized",
+      verify_tx_signature: V2_VERIFY_SIG,
+      finalize_tx_signature: V2_FINALIZE_SIG,
+      payment_amount: "9500000",
+      fee_amount: "500000",
+      finalized_at: V2_FINALIZED_AT_ISO,
+    },
+    ...overrides,
+  };
+}
+
+function makeWireTxResponse(args: {
+  slot: number;
+  blockTime: number;
+  payer: string;
+  instructions: Array<{
+    programId: string;
+    keys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+    data: Uint8Array;
+  }>;
+  logMessages: string[];
+  err?: unknown;
+  version?: "legacy" | "v0";
+}) {
+  const wire = serializeUnsignedSolanaTransactionBytes(
+    args.payer,
+    V2_RECENT_BLOCKHASH,
+    args.instructions,
+    args.version ?? "legacy",
+  );
+  return {
+    slot: args.slot,
+    blockTime: args.blockTime,
+    version: args.version === "v0" ? 0 : "legacy",
+    transaction: [Buffer.from(wire).toString("base64"), "base64"] as [string, "base64"],
+    meta: {
+      err: args.err ?? null,
+      logMessages: args.logMessages,
+      loadedAddresses: { writable: [], readonly: [] },
+    },
+  };
+}
+
+function makeStandardVerifyTx(opts?: {
+  m2WorkSubmitted?: boolean;
+  kind?: "verify_task_attested" | "verify_task";
+  score?: bigint;
+  verificationHash?: string;
+  attesterSigner?: boolean;
+  blockTime?: number;
+  slot?: number;
+  err?: unknown;
+  logMessages?: string[];
+  txVersion?: "legacy" | "v0";
+}) {
+  const kind = opts?.kind ?? "verify_task_attested";
+  const score = opts?.score ?? 1_000_000n;
+  const verificationHash = opts?.verificationHash ?? V2_CERT_DIGEST;
+  const attesterIsSigner = opts?.attesterSigner ?? true;
+
+  const logs: string[] = [];
+  if (opts?.m2WorkSubmitted) {
+    logs.push(
+      ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+        encodeWorkSubmittedEventLog({
+          task_id: V2_TASK_ID,
+          agent: V2_AGENT,
+          content_id_hash: V2_CONTENT_ID_SHA,
+        }),
+      ]),
+    );
+  }
+  logs.push(
+    ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+      encodeTaskVerifiedEventLog({
+        task_id: V2_TASK_ID,
+        composite_score: score,
+        payment_amount: 9_500_000n,
+        fee_amount: 500_000n,
+        verification_hash: verificationHash,
+      }),
+    ]),
+  );
+
+  return makeWireTxResponse({
+    slot: opts?.slot ?? 300_000_100,
+    blockTime: opts?.blockTime ?? V2_VERIFIED_AT_SECS,
+    payer: V2_AGENT,
+    version: opts?.txVersion ?? "legacy",
+    instructions: [
+      {
+        programId: SHILLBOT_PROGRAM_ID,
+        keys: [
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: V2_ATTESTER, isSigner: attesterIsSigner, isWritable: false },
+        ],
+        data: encodeVerifyIxData(kind, score, verificationHash),
+      },
+    ],
+    logMessages: opts?.logMessages ?? logs,
+    err: opts?.err ?? null,
+  });
+}
+
+function makeStandardFinalizeTx(opts?: {
+  slot?: number;
+  blockTime?: number;
+  client?: string;
+  payoutAccount?: string;
+  eventAgent?: string;
+  err?: unknown;
+  logMessages?: string[];
+}) {
+  const logs =
+    opts?.logMessages ??
+    encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+      encodeTaskFinalizedEventLog({
+        task_id: V2_TASK_ID,
+        agent: opts?.eventAgent ?? V2_AGENT,
+        payment_amount: 9_500_000n,
+        fee_amount: 500_000n,
+      }),
+    ]);
+
+  return makeWireTxResponse({
+    slot: opts?.slot ?? 300_000_250,
+    blockTime: opts?.blockTime ?? V2_FINALIZED_AT_SECS,
+    payer: V2_AGENT,
+    instructions: [
+      {
+        programId: SHILLBOT_PROGRAM_ID,
+        keys: [
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: opts?.payoutAccount ?? V2_PAYOUT_TO, isSigner: false, isWritable: true },
+          { pubkey: opts?.client ?? V2_CLIENT, isSigner: false, isWritable: true },
+          { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+        ],
+        data: SHILLBOT_INSTRUCTION_DISCRIMINATORS.finalize_task,
+      },
+    ],
+    logMessages: logs,
+    err: opts?.err ?? null,
+  });
+}
+
+function makeV2MockRpc(args: {
+  genesisHash?: string;
+  accountInfo?: { owner: string; data: Uint8Array } | null;
+  txs?: Record<string, unknown | null>;
+  signatures?: Array<{ signature: string; slot: number; err: unknown; blockTime?: number | null }>;
+  firstAvailableBlock?: number;
+}): VowRpcConnection {
+  return {
+    rpcEndpoint: "mock://vow-v2",
+    async getGenesisHash() {
+      return args.genesisHash ?? V2_MAINNET_GENESIS;
+    },
+    async getAccountInfo() {
+      if (!args.accountInfo) return null;
+      return {
+        owner: args.accountInfo.owner,
+        data: args.accountInfo.data,
+      };
+    },
+    async getTransaction(sig: string) {
+      if (args.txs && sig in args.txs) {
+        return args.txs[sig];
+      }
+      return null;
+    },
+    async getSignaturesForAddress() {
+      return args.signatures ?? [];
+    },
+    async getFirstAvailableBlock() {
+      return args.firstAvailableBlock ?? 0;
+    },
+  };
+}
+
+describe("VOW v2 AttestationCert Rust↔TS golden vector parity", () => {
+  it("matches all 3 committed Rust chain-core golden vectors in tests/fixtures/verify-vectors.json byte-for-byte", () => {
+    const fixturePath = resolve(
+      import.meta.dirname,
+      "../../../../tests/fixtures/verify-vectors.json",
+    );
+    const vectors = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      attestations: Record<"pass" | "fail" | "oracle", { payload: string; digest: string }>;
+    };
+
+    const passPayload = encodeAttestationCert({
+      chainTag: "61".repeat(32),
+      contract: "62".repeat(32),
+      subjectId: 42n,
+      verificationKind: 1,
+      statementCommitment: "51".repeat(32),
+      policyId: LEAN_POLICY_V1_ID,
+      artifactHash: "53".repeat(32),
+      score: 1_000_000n,
+    });
+    expect(passPayload.length).toBe(320);
+    expect(`0x${Buffer.from(passPayload).toString("hex")}`).toBe(
+      vectors.attestations.pass.payload,
+    );
+    expect(
+      `0x${computeAttestationCertDigest({
+        chainTag: "61".repeat(32),
+        contract: "62".repeat(32),
+        subjectId: 42n,
+        verificationKind: 1,
+        statementCommitment: "51".repeat(32),
+        policyId: LEAN_POLICY_V1_ID,
+        artifactHash: "53".repeat(32),
+        score: 1_000_000n,
+      })}`,
+    ).toBe(vectors.attestations.pass.digest);
+
+    expect(
+      `0x${computeAttestationCertDigest({
+        chainTag: "61".repeat(32),
+        contract: "62".repeat(32),
+        subjectId: 42n,
+        verificationKind: 1,
+        statementCommitment: "51".repeat(32),
+        policyId: LEAN_POLICY_V1_ID,
+        artifactHash: "53".repeat(32),
+        score: 0n,
+      })}`,
+    ).toBe(vectors.attestations.fail.digest);
+
+    expect(
+      `0x${computeAttestationCertDigest({
+        chainTag: "61".repeat(32),
+        contract: "62".repeat(32),
+        subjectId: 42n,
+        verificationKind: 0,
+        statementCommitment: "a1".repeat(32),
+        policyId: "a2".repeat(32),
+        artifactHash: "a3".repeat(32),
+        score: 734_210n,
+      })}`,
+    ).toBe(vectors.attestations.oracle.digest);
+  });
+
+  it("matches the pinned Rust Solana Mainnet Policy v8 test vector from chain-core::verify_schema", () => {
+    const digest = computeAttestationCertDigest({
+      chain: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+      programId: "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+      subjectId: "42",
+      verificationKind: 1,
+      statementCommitment: "11".repeat(32),
+      policyId: LEAN_POLICY_V8_ID,
+      artifactHash: "22".repeat(32),
+      score: "1000000",
+    });
+    expect(digest).toBe(
+      "0081121300c65aad1900b7a73401105da39f6ee92ae9b9cea2c1abebc75275e3",
+    );
+  });
+});
+
+describe("VOW v2 pure-fetch Solana RPC primitives & v0 ALT decoding", () => {
+  it("supports getTransaction, getSignaturesForAddress, and getFirstAvailableBlock via pure fetch", async () => {
+    const calls: Array<{ method: string; params: unknown[] }> = [];
+    const mockFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params: unknown[];
+      };
+      calls.push({ method: body.method, params: body.params });
+      if (body.method === "getTransaction") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: makeStandardVerifyTx(),
+          }),
+          { status: 200 },
+        );
+      }
+      if (body.method === "getSignaturesForAddress") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: [{ signature: V2_INTERVENING_SIG, slot: 300_000_150, err: null, memo: null, blockTime: V2_VERIFIED_AT_SECS + 10 }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (body.method === "getFirstAvailableBlock") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: 290_000_000 }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected method ${body.method}`);
+    });
+
+    const client = createSolanaJsonRpcClient("https://rpc.example", {
+      fetch: mockFetch as unknown as typeof fetch,
+    });
+    const tx = await client.getTransaction(V2_VERIFY_SIG, { commitment: "finalized" });
+    expect(tx?.slot).toBe(300_000_100);
+    expect(tx?.transaction[1]).toBe("base64");
+    const sigs = await client.getSignaturesForAddress(V2_TASK_PDA, {
+      before: V2_FINALIZE_SIG,
+      until: V2_VERIFY_SIG,
+      limit: 20,
+      commitment: "finalized",
+    });
+    expect(sigs).toHaveLength(1);
+    const firstBlock = await client.getFirstAvailableBlock();
+    expect(firstBlock).toBe(290_000_000);
+    expect(calls[0]).toEqual({
+      method: "getTransaction",
+      params: [
+        V2_VERIFY_SIG,
+        { encoding: "base64", commitment: "finalized", maxSupportedTransactionVersion: 0 },
+      ],
+    });
+  });
+
+  it("decodes v0 wire transactions with addressTableLookups + meta.loadedAddresses and rejects mismatched counts", () => {
+    // Construct a minimal valid v0 tx with 2 static keys (payer + program) and 1 ALT lookup (1 writable, 1 readonly).
+    const payerBytes = bs58.decode(V2_ATTESTER);
+    const progBytes = bs58.decode(SHILLBOT_PROGRAM_ID);
+    const altTableBytes = bs58.decode(makePubkey(0x55));
+    const blockhashBytes = bs58.decode(V2_RECENT_BLOCKHASH);
+    const ixData = Uint8Array.from([1, 2, 3, 4]);
+
+    const chunks: number[] = [
+      1, // 1 signature
+      ...new Array<number>(64).fill(0xaa),
+      0x80, // v0 message prefix
+      1, // numRequiredSignatures
+      0, // numReadonlySignedAccounts
+      1, // numReadonlyUnsignedAccounts
+      2, // 2 static account keys: [0]=payer, [1]=program
+      ...payerBytes,
+      ...progBytes,
+      ...blockhashBytes,
+      1, // 1 instruction
+      1, // programIdIndex = 1 (program)
+      3, // 3 account indexes: static 0, ALT writable 2, ALT readonly 3
+      0,
+      2,
+      3,
+      ixData.length,
+      ...ixData,
+      1, // 1 address table lookup
+      ...altTableBytes,
+      1, // 1 writable index
+      0,
+      1, // 1 readonly index
+      1,
+    ];
+    const wire = Uint8Array.from(chunks);
+
+    const parsed = decodeWireSolanaTransaction(wire, {
+      loadedAddresses: {
+        writable: [V2_TASK_PDA],
+        readonly: [V2_GLOBAL_STATE_PDA],
+      },
+    });
+    expect(parsed.version).toBe("v0");
+    expect(parsed.addressTableLookupCount).toBe(1);
+    expect(parsed.resolvedAccountKeys).toEqual([
+      V2_ATTESTER,
+      SHILLBOT_PROGRAM_ID,
+      V2_TASK_PDA,
+      V2_GLOBAL_STATE_PDA,
+    ]);
+    expect(parsed.instructions[0].accounts).toEqual([
+      V2_ATTESTER,
+      V2_TASK_PDA,
+      V2_GLOBAL_STATE_PDA,
+    ]);
+
+    // Missing loadedAddresses when ALT lookups exist must fail closed when loadedAddresses is supplied empty.
+    expect(() =>
+      decodeWireSolanaTransaction(wire, {
+        loadedAddresses: { writable: [], readonly: [] },
+      }),
+    ).toThrow(/Mismatched loadedAddresses/);
+  });
+});
+
+describe("VOW v2 SVM invoke-stack event parser", () => {
+  it("rejects Log truncated and ignores spoofed Program data from another program", () => {
+    const truncated = parseProgramLogEvents(
+      [
+        `Program ${SHILLBOT_PROGRAM_ID} invoke [1]`,
+        encodeTaskVerifiedEventLog({
+          task_id: V2_TASK_ID,
+          composite_score: 1_000_000n,
+          payment_amount: 9_500_000n,
+          fee_amount: 500_000n,
+          verification_hash: V2_CERT_DIGEST,
+        }),
+        "Log truncated",
+        `Program ${SHILLBOT_PROGRAM_ID} success`,
+      ],
+      SHILLBOT_PROGRAM_ID,
+    );
+    expect(truncated.ok).toBe(false);
+    if (!truncated.ok) {
+      expect(truncated.reason).toBe("logs_truncated");
+    }
+
+    const evilProg = makePubkey(0x99);
+    const spoofed = parseProgramLogEvents(
+      [
+        `Program ${evilProg} invoke [1]`,
+        encodeTaskVerifiedEventLog({
+          task_id: V2_TASK_ID,
+          composite_score: 1_000_000n,
+          payment_amount: 9_500_000n,
+          fee_amount: 500_000n,
+          verification_hash: V2_CERT_DIGEST,
+        }),
+        `Program ${evilProg} success`,
+      ],
+      SHILLBOT_PROGRAM_ID,
+    );
+    expect(spoofed.ok).toBe(true);
+    if (spoofed.ok) {
+      expect(spoofed.events).toHaveLength(0);
+    }
+  });
+});
+
+describe("VOW v2 full hybrid two-tier verifier", () => {
+  it("verifies a valid live-PDA vow/v2 attestation (mode: live_pda)", async () => {
+    const att = makeV2Attestation({
+      state: "verified",
+      settlement: {
+        state: "verified",
+        verify_tx_signature: V2_VERIFY_SIG,
+        payment_amount: "9500000",
+        fee_amount: "500000",
+      },
+    });
+    expect(checkSchema(att)).toBeNull();
+    expect(checkSchemaV2(att)).toBeNull();
+
+    const rpc = makeV2MockRpc({
+      accountInfo: {
+        owner: SHILLBOT_PROGRAM_ID,
+        data: buildV2TaskAccountBytes(att),
+      },
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+      },
+    });
+
+    const verdict = await verifyVow(att as unknown as Record<string, unknown>, {
+      connection: rpc,
+      statementBytes: V2_STATEMENT_BYTES,
+      artifactBytes: V2_ARTIFACT_BYTES,
+    });
+    expect(verdict.valid).toBe(true);
+    expect(verdict.mode).toBe("live_pda");
+    if (verdict.valid) {
+      expect(verdict.checks?.pda_derived).toBe(true);
+      expect(verdict.checks?.cert_digest_verified).toBe(true);
+      expect(verdict.checks?.statement_hash_verified).toBe(true);
+      expect(verdict.checks?.artifact_hash_verified).toBe(true);
+    }
+  });
+
+  it("verifies a valid finalized vow/v2 M2 single-tx bundle (even when C2 payout_to != agent)", async () => {
+    const att = makeV2Attestation();
+    const rpc = makeV2MockRpc({
+      accountInfo: null, // PDA closed after finalize_task!
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true, txVersion: "v0" }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx({
+          payoutAccount: V2_PAYOUT_TO, // C2 extension-credit routing
+          eventAgent: V2_AGENT,
+        }),
+      },
+      signatures: [],
+    });
+
+    const verdict = await verifyVow(att as unknown as Record<string, unknown>, {
+      connection: rpc,
+      statementBytes: V2_STATEMENT_BYTES,
+      artifactBytes: V2_ARTIFACT_BYTES,
+    });
+    expect(verdict.valid).toBe(true);
+    expect(verdict.mode).toBe("tx_finalized");
+    if (verdict.valid) {
+      expect(verdict.checks?.pda_derived).toBe(true);
+      expect(verdict.checks?.cert_digest_verified).toBe(true);
+      expect(verdict.checks?.continuity_verified).toBe(true);
+      expect(verdict.checks?.verify_slot).toBe(300_000_100);
+      expect(verdict.checks?.finalize_slot).toBe(300_000_250);
+    }
+  });
+
+  it("verifies a valid finalized vow/v2 legacy vk=0 attestation (verify_task without M2 WorkSubmitted)", async () => {
+    const legacyHash = "e".repeat(64);
+    const att = makeV2Attestation({
+      platform: 3,
+      verification_kind: 0,
+      policy_id: null,
+      statement_commitment: null,
+      artifact_hash: null,
+      composite_score: "850000",
+      verification_hash: legacyHash,
+      content_id_hash: null,
+      oracle_feed: V2_ATTESTER,
+    });
+    const rpc = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({
+          kind: "verify_task",
+          score: 850_000n,
+          verificationHash: legacyHash,
+          m2WorkSubmitted: false,
+        }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+      signatures: [],
+    });
+
+    const verdict = await verifyV2(att, shillbotProtocol, rpc);
+    expect(verdict.valid).toBe(true);
+    expect(verdict.mode).toBe("tx_finalized");
+  });
+
+  it("verifies resolved_agent_won via resolve_challenge(false) and resolve_challenge_default (allowing intervening challenge_task)", async () => {
+    const att = makeV2Attestation({
+      state: "resolved_agent_won",
+      settlement: {
+        state: "resolved_agent_won",
+        verify_tx_signature: V2_VERIFY_SIG,
+        finalize_tx_signature: V2_FINALIZE_SIG,
+        payment_amount: "9500000",
+        fee_amount: "500000",
+        finalized_at: V2_FINALIZED_AT_ISO,
+      },
+    });
+    const challengeTaskTx = makeWireTxResponse({
+      slot: 300_000_150,
+      blockTime: V2_VERIFIED_AT_SECS + 120,
+      payer: V2_CHALLENGER,
+      instructions: [
+        {
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGE_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+            { pubkey: V2_CHALLENGER, isSigner: true, isWritable: true },
+          ],
+          data: anchorInstructionDiscriminator("challenge_task"),
+        },
+      ],
+      logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, []),
+    });
+
+    // 1. resolve_challenge(challenger_won = false)
+    const rcTx = makeWireTxResponse({
+      slot: 300_000_250,
+      blockTime: V2_FINALIZED_AT_SECS,
+      payer: V2_AUTHORITY,
+      instructions: [
+        {
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGE_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+            { pubkey: V2_AUTHORITY, isSigner: true, isWritable: false },
+            { pubkey: V2_PAYOUT_TO, isSigner: false, isWritable: true },
+            { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGER, isSigner: false, isWritable: true },
+            { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+          ],
+          data: encodeResolveChallengeIxData(false),
+        },
+      ],
+      logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+        encodeChallengeResolvedEventLog({
+          task_id: V2_TASK_ID,
+          challenger_won: false,
+          bond_slashed: 20_000_000n,
+        }),
+      ]),
+    });
+
+    const rpc1 = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_INTERVENING_SIG]: challengeTaskTx,
+        [V2_FINALIZE_SIG]: rcTx,
+      },
+      signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_150, err: null }],
+    });
+    expect((await verifyV2(att, shillbotProtocol, rpc1)).valid).toBe(true);
+
+    // 2. resolve_challenge(challenger_won = true) -> MUST reject as state_invalid!
+    const overturnedTx = makeWireTxResponse({
+      slot: 300_000_250,
+      blockTime: V2_FINALIZED_AT_SECS,
+      payer: V2_AUTHORITY,
+      instructions: [
+        {
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGE_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+            { pubkey: V2_AUTHORITY, isSigner: true, isWritable: false },
+            { pubkey: V2_AGENT, isSigner: false, isWritable: true },
+            { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGER, isSigner: false, isWritable: true },
+            { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+          ],
+          data: encodeResolveChallengeIxData(true),
+        },
+      ],
+      logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+        encodeChallengeResolvedEventLog({
+          task_id: V2_TASK_ID,
+          challenger_won: true,
+          bond_slashed: 0n,
+        }),
+      ]),
+    });
+    const rpcOverturned = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: overturnedTx,
+      },
+    });
+    const overturnedVerdict = await verifyV2(att, shillbotProtocol, rpcOverturned);
+    expect(overturnedVerdict.valid).toBe(false);
+    if (!overturnedVerdict.valid) {
+      expect(overturnedVerdict.failure_reason).toBe("state_invalid");
+    }
+
+    // 3. resolve_challenge_default
+    const rcdTx = makeWireTxResponse({
+      slot: 300_000_250,
+      blockTime: V2_FINALIZED_AT_SECS,
+      payer: V2_AGENT,
+      instructions: [
+        {
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGE_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+            { pubkey: V2_AGENT, isSigner: false, isWritable: true },
+            { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGER, isSigner: false, isWritable: true },
+            { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+          ],
+          data: SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge_default,
+        },
+      ],
+      logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+        encodeChallengeDefaultResolvedEventLog({
+          task_id: V2_TASK_ID,
+          payment_amount: 9_500_000n,
+          fee_amount: 500_000n,
+          bond_returned: 20_000_000n,
+        }),
+      ]),
+    });
+    const rpcDefault = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: rcdTx,
+      },
+    });
+    expect((await verifyV2(att, shillbotProtocol, rpcDefault)).valid).toBe(true);
+  });
+
+  it("rejects PDA-reuse splice attacks with pda_lifecycle_discontinuous (intervening create_task/resolve_challenge/expire_task/emergency_return or truncation)", async () => {
+    const att = makeV2Attestation();
+
+    // 1. Intervening successful create_task on same PDA
+    const recreateTx = makeWireTxResponse({
+      slot: 300_000_180,
+      blockTime: V2_VERIFIED_AT_SECS + 300,
+      payer: V2_CLIENT,
+      instructions: [
+        {
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+            { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+            { pubkey: makePubkey(0x70), isSigner: false, isWritable: true },
+            { pubkey: V2_CLIENT, isSigner: true, isWritable: true },
+          ],
+          data: SHILLBOT_INSTRUCTION_DISCRIMINATORS.create_task,
+        },
+      ],
+      logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, []),
+    });
+    const rpcSplice = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_INTERVENING_SIG]: recreateTx,
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+      signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_180, err: null }],
+    });
+    const spliceVerdict = await verifyV2(att, shillbotProtocol, rpcSplice);
+    expect(spliceVerdict.valid).toBe(false);
+    if (!spliceVerdict.valid) {
+      expect(spliceVerdict.failure_reason).toBe("pda_lifecycle_discontinuous");
+    }
+
+    // 2. Truncated getSignaturesForAddress (len === 20) -> fail closed
+    const rpcTruncated = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+      signatures: Array.from({ length: 20 }, (_, i) => ({
+        signature: makeSig(0x40 + i),
+        slot: 300_000_110 + i,
+        err: { InstructionError: [0, "Custom"] },
+      })),
+    });
+    const truncVerdict = await verifyV2(att, shillbotProtocol, rpcTruncated);
+    expect(truncVerdict.valid).toBe(false);
+    if (!truncVerdict.valid) {
+      expect(truncVerdict.failure_reason).toBe("pda_lifecycle_discontinuous");
+    }
+
+    // 3. Failed intermediate tx (err !== null) does NOT falsely trip continuity check
+    const rpcFailedMid = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+      signatures: [
+        { signature: V2_INTERVENING_SIG, slot: 300_000_180, err: { InstructionError: [0, 6001] } },
+      ],
+    });
+    expect((await verifyV2(att, shillbotProtocol, rpcFailedMid)).valid).toBe(true);
+  });
+
+  it("distinguishes rpc_history_pruned (with hint) from tx_not_found via getFirstAvailableBlock", async () => {
+    const att = makeV2Attestation();
+
+    const prunedRpc = makeV2MockRpc({
+      txs: { [V2_VERIFY_SIG]: null },
+      firstAvailableBlock: 310_000_000,
+    });
+    const prunedVerdict = await verifyV2(att, shillbotProtocol, prunedRpc);
+    expect(prunedVerdict.valid).toBe(false);
+    if (!prunedVerdict.valid) {
+      expect(prunedVerdict.failure_reason).toBe("rpc_history_pruned");
+      expect(prunedVerdict.hint).toContain("SOLANA_RPC_URL");
+      const human = formatVowVerdictHuman(prunedVerdict);
+      expect(human).toContain("mode=tx_finalized");
+      expect(human).toContain("rpc_history_pruned");
+      expect(human).toContain("Hint:");
+    }
+
+    const archivalMissingRpc = makeV2MockRpc({
+      txs: { [V2_VERIFY_SIG]: null },
+      firstAvailableBlock: 0,
+    });
+    const missingVerdict = await verifyV2(att, shillbotProtocol, archivalMissingRpc);
+    expect(missingVerdict.valid).toBe(false);
+    if (!missingVerdict.valid) {
+      expect(missingVerdict.failure_reason).toBe("tx_not_found");
+    }
+  });
+
+  it("rejects cert_digest_mismatch, pda_mismatch, statement/artifact mismatch, tx_failed, logs_truncated, and tx_order_invalid", async () => {
+    // 1. cert_digest_mismatch (offline, zero RPC)
+    const badCert = makeV2Attestation({ verification_hash: "f".repeat(64) });
+    expect(verifyV2Offline(badCert)).toMatchObject({
+      ok: false,
+      reason: "cert_digest_mismatch",
+    });
+
+    // 2. pda_mismatch (offline, zero RPC)
+    const badPda = makeV2Attestation({ account: makePubkey(0x99) });
+    expect(verifyV2Offline(badPda)).toMatchObject({
+      ok: false,
+      reason: "pda_mismatch",
+    });
+
+    // 3. --statement / --artifact mismatch (offline)
+    const goodAtt = makeV2Attestation();
+    expect(
+      verifyV2Offline(goodAtt, shillbotProtocol, {
+        statementBytes: new TextEncoder().encode("tampered statement"),
+      }),
+    ).toMatchObject({ ok: false, reason: "statement_hash_mismatch" });
+    expect(
+      verifyV2Offline(goodAtt, shillbotProtocol, {
+        artifactBytes: new TextEncoder().encode("tampered artifact"),
+      }),
+    ).toMatchObject({ ok: false, reason: "artifact_hash_mismatch" });
+
+    // 4. tx_failed when meta.err !== null
+    const failedTxRpc = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ err: { InstructionError: [0, "Custom"] } }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+    });
+    const failedVerdict = await verifyV2(goodAtt, shillbotProtocol, failedTxRpc);
+    expect(failedVerdict.valid).toBe(false);
+    if (!failedVerdict.valid) {
+      expect(failedVerdict.failure_reason).toBe("tx_failed");
+    }
+
+    // 5. logs_truncated when SVM emits "Log truncated"
+    const truncLogRpc = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({
+          logMessages: [
+            `Program ${SHILLBOT_PROGRAM_ID} invoke [1]`,
+            "Log truncated",
+            `Program ${SHILLBOT_PROGRAM_ID} success`,
+          ],
+        }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+    });
+    const truncLogVerdict = await verifyV2(goodAtt, shillbotProtocol, truncLogRpc);
+    expect(truncLogVerdict.valid).toBe(false);
+    if (!truncLogVerdict.valid) {
+      expect(truncLogVerdict.failure_reason).toBe("logs_truncated");
+    }
+
+    // 6. tx_order_invalid when verify_tx.slot >= finalize_tx.slot
+    const badOrderRpc = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ slot: 300_000_500 }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx({ slot: 300_000_500 }),
+      },
+    });
+    const badOrderVerdict = await verifyV2(goodAtt, shillbotProtocol, badOrderRpc);
+    expect(badOrderVerdict.valid).toBe(false);
+    if (!badOrderVerdict.valid) {
+      expect(badOrderVerdict.failure_reason).toBe("tx_order_invalid");
+    }
+
+    // 7. Unsigned attester (accounts[2] not a required signer) -> instruction_not_found
+    const unsignedAttesterRpc = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ attesterSigner: false }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+    });
+    const unsignedVerdict = await verifyV2(goodAtt, shillbotProtocol, unsignedAttesterRpc);
+    expect(unsignedVerdict.valid).toBe(false);
+    if (!unsignedVerdict.valid) {
+      expect(unsignedVerdict.failure_reason).toBe("instruction_not_found");
+    }
+  });
+
+  it("parses --statement and --artifact in vow-verify CLI args without breaking v1 arg shape", () => {
+    expect(
+      parseVowVerifyArgs([
+        "receipt.json",
+        "--statement",
+        "Statement.lean",
+        "--artifact=proof.ndjson.zst",
+        "--json",
+      ]),
+    ).toEqual({
+      ok: true,
+      path: "receipt.json",
+      expectedNetwork: "mainnet",
+      rpcUrlOverride: undefined,
+      statementPath: "Statement.lean",
+      artifactPath: "proof.ndjson.zst",
+    });
+    expect(parseVowVerifyArgs(["receipt.json", "--statement"])).toMatchObject({ ok: false });
+    expect(parseVowVerifyArgs(["receipt.json", "--artifact"])).toMatchObject({ ok: false });
   });
 });

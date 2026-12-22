@@ -420,6 +420,43 @@ function decodeShortVecLen(
   throw new Error("Malformed compact-u16 length in Solana wire transaction");
 }
 
+export interface SolanaLoadedAddresses {
+  readonly writable: readonly string[];
+  readonly readonly: readonly string[];
+}
+
+export interface ParsedAddressTableLookup {
+  readonly accountKey: string;
+  readonly writableIndexes: number[];
+  readonly readonlyIndexes: number[];
+}
+
+export interface SolanaTransactionMeta {
+  readonly err: unknown;
+  readonly logMessages: string[] | null;
+  readonly loadedAddresses?: SolanaLoadedAddresses;
+  readonly fee?: number;
+  readonly preBalances?: number[];
+  readonly postBalances?: number[];
+}
+
+export interface SolanaTransactionResponse {
+  readonly slot: number;
+  readonly blockTime: number | null;
+  readonly version?: "legacy" | number;
+  readonly transaction: [string, "base64"];
+  readonly meta: SolanaTransactionMeta | null;
+}
+
+export interface SolanaSignatureInfo {
+  readonly signature: string;
+  readonly slot: number;
+  readonly err: unknown;
+  readonly memo: string | null;
+  readonly blockTime: number | null;
+  readonly confirmationStatus?: "processed" | "confirmed" | "finalized" | null;
+}
+
 export interface ParsedWireSolanaTx {
   readonly version: TransactionVersion;
   readonly signatures: Uint8Array[];
@@ -431,6 +468,8 @@ export interface ParsedWireSolanaTx {
   };
   readonly accountKeys: Uint8Array[];
   readonly accountKeysBase58: string[];
+  /** Static `accountKeysBase58` concatenated with `loadedAddresses.writable` and `loadedAddresses.readonly` when provided. */
+  readonly resolvedAccountKeys: string[];
   readonly recentBlockhash: string;
   readonly instructions: Array<{
     readonly programIdIndex: number;
@@ -440,10 +479,14 @@ export interface ParsedWireSolanaTx {
     readonly data: Uint8Array;
     readonly data_base64: string;
   }>;
+  readonly addressTableLookups: ParsedAddressTableLookup[];
   readonly addressTableLookupCount: number;
 }
 
-export function decodeWireSolanaTransaction(rawBytes: Uint8Array): ParsedWireSolanaTx {
+export function decodeWireSolanaTransaction(
+  rawBytes: Uint8Array,
+  opts?: { loadedAddresses?: SolanaLoadedAddresses },
+): ParsedWireSolanaTx {
   if (rawBytes.length < 4) {
     throw new Error("Malformed Solana transaction: payload too short");
   }
@@ -511,7 +554,11 @@ export function decodeWireSolanaTransaction(rawBytes: Uint8Array): ParsedWireSol
 
   const ixCount = decodeShortVecLen(rawBytes, pos);
   pos = ixCount.nextOffset;
-  const instructions: ParsedWireSolanaTx["instructions"] = [];
+  const rawInstructions: Array<{
+    programIdIndex: number;
+    accountKeyIndexes: number[];
+    data: Uint8Array;
+  }> = [];
   for (let i = 0; i < ixCount.value; i++) {
     if (pos >= rawBytes.length) {
       throw new Error("Truncated instruction programIdIndex in Solana wire transaction");
@@ -526,14 +573,8 @@ export function decodeWireSolanaTransaction(rawBytes: Uint8Array): ParsedWireSol
       throw new Error("Truncated instruction account indexes in Solana wire transaction");
     }
     const accountKeyIndexes: number[] = [];
-    const accounts: string[] = [];
     for (let j = 0; j < acctLen.value; j++) {
-      const idx = rawBytes[pos++];
-      if (idx >= accountKeysBase58.length) {
-        throw new Error("Out-of-bounds instruction account index in Solana wire transaction");
-      }
-      accountKeyIndexes.push(idx);
-      accounts.push(accountKeysBase58[idx]);
+      accountKeyIndexes.push(rawBytes[pos++]);
     }
     const dataLen = decodeShortVecLen(rawBytes, pos);
     pos = dataLen.nextOffset;
@@ -542,17 +583,13 @@ export function decodeWireSolanaTransaction(rawBytes: Uint8Array): ParsedWireSol
     }
     const data = new Uint8Array(rawBytes.subarray(pos, pos + dataLen.value));
     pos += dataLen.value;
-    instructions.push({
-      programIdIndex,
-      program_id: accountKeysBase58[programIdIndex],
-      accountKeyIndexes,
-      accounts,
-      data,
-      data_base64: Buffer.from(data).toString("base64"),
-    });
+    rawInstructions.push({ programIdIndex, accountKeyIndexes, data });
   }
 
+  const addressTableLookups: ParsedAddressTableLookup[] = [];
   let addressTableLookupCount = 0;
+  let totalLookupWritable = 0;
+  let totalLookupReadonly = 0;
   if (version === "v0") {
     const altCount = decodeShortVecLen(rawBytes, pos);
     pos = altCount.nextOffset;
@@ -561,14 +598,25 @@ export function decodeWireSolanaTransaction(rawBytes: Uint8Array): ParsedWireSol
       if (pos + 32 > rawBytes.length) {
         throw new Error("Truncated address table lookup key");
       }
+      const accountKey = bs58.encode(rawBytes.subarray(pos, pos + 32));
       pos += 32;
       const writableLen = decodeShortVecLen(rawBytes, pos);
-      pos = writableLen.nextOffset + writableLen.value;
-      const readonlyLen = decodeShortVecLen(rawBytes, pos);
-      pos = readonlyLen.nextOffset + readonlyLen.value;
-      if (pos > rawBytes.length) {
+      pos = writableLen.nextOffset;
+      if (pos + writableLen.value > rawBytes.length) {
         throw new Error("Truncated address table lookup indexes");
       }
+      const writableIndexes = Array.from(rawBytes.subarray(pos, pos + writableLen.value));
+      pos += writableLen.value;
+      const readonlyLen = decodeShortVecLen(rawBytes, pos);
+      pos = readonlyLen.nextOffset;
+      if (pos + readonlyLen.value > rawBytes.length) {
+        throw new Error("Truncated address table lookup indexes");
+      }
+      const readonlyIndexes = Array.from(rawBytes.subarray(pos, pos + readonlyLen.value));
+      pos += readonlyLen.value;
+      totalLookupWritable += writableIndexes.length;
+      totalLookupReadonly += readonlyIndexes.length;
+      addressTableLookups.push({ accountKey, writableIndexes, readonlyIndexes });
     }
   }
 
@@ -577,6 +625,57 @@ export function decodeWireSolanaTransaction(rawBytes: Uint8Array): ParsedWireSol
       `Trailing ${rawBytes.length - pos} unexpected byte(s) in Solana wire transaction`,
     );
   }
+
+  const totalDynamicKeys = totalLookupWritable + totalLookupReadonly;
+  let resolvedAccountKeys: string[];
+  if (opts?.loadedAddresses !== undefined) {
+    const loadedWritable = opts.loadedAddresses.writable ?? [];
+    const loadedReadonly = opts.loadedAddresses.readonly ?? [];
+    if (
+      loadedWritable.length !== totalLookupWritable ||
+      loadedReadonly.length !== totalLookupReadonly
+    ) {
+      throw new Error(
+        `Mismatched loadedAddresses count for v0 address table lookups (expected ${totalLookupWritable} writable / ${totalLookupReadonly} readonly, got ${loadedWritable.length} / ${loadedReadonly.length})`,
+      );
+    }
+    for (const key of loadedWritable) {
+      if (!isValidCanonicalSolanaPubkey(key)) {
+        throw new Error(`Invalid loadedAddresses.writable pubkey: ${key}`);
+      }
+    }
+    for (const key of loadedReadonly) {
+      if (!isValidCanonicalSolanaPubkey(key)) {
+        throw new Error(`Invalid loadedAddresses.readonly pubkey: ${key}`);
+      }
+    }
+    resolvedAccountKeys = [...accountKeysBase58, ...loadedWritable, ...loadedReadonly];
+  } else {
+    resolvedAccountKeys = [...accountKeysBase58];
+  }
+
+  const maxValidKeyIndex =
+    opts?.loadedAddresses !== undefined
+      ? resolvedAccountKeys.length
+      : accountKeysBase58.length + totalDynamicKeys;
+
+  const instructions: ParsedWireSolanaTx["instructions"] = rawInstructions.map((ix) => {
+    const accounts: string[] = [];
+    for (const idx of ix.accountKeyIndexes) {
+      if (idx >= maxValidKeyIndex) {
+        throw new Error("Out-of-bounds instruction account index in Solana wire transaction");
+      }
+      accounts.push(idx < resolvedAccountKeys.length ? resolvedAccountKeys[idx] : "");
+    }
+    return {
+      programIdIndex: ix.programIdIndex,
+      program_id: accountKeysBase58[ix.programIdIndex],
+      accountKeyIndexes: ix.accountKeyIndexes,
+      accounts,
+      data: ix.data,
+      data_base64: Buffer.from(ix.data).toString("base64"),
+    };
+  });
 
   const messageBytes = new Uint8Array(rawBytes.subarray(messageStart));
   return {
@@ -590,8 +689,10 @@ export function decodeWireSolanaTransaction(rawBytes: Uint8Array): ParsedWireSol
     },
     accountKeys,
     accountKeysBase58,
+    resolvedAccountKeys,
     recentBlockhash,
     instructions,
+    addressTableLookups,
     addressTableLookupCount,
   };
 }
@@ -1042,6 +1143,24 @@ export interface LightweightSolanaRpcClient {
     executable: boolean;
     rentEpoch: number;
   } | null>;
+  getTransaction(
+    signature: string,
+    opts?: {
+      commitment?: "finalized" | "confirmed";
+      maxSupportedTransactionVersion?: number;
+    },
+  ): Promise<SolanaTransactionResponse | null>;
+  getSignaturesForAddress(
+    address: SolanaPublicKeyInput,
+    opts?: {
+      before?: string;
+      until?: string;
+      limit?: number;
+      commitment?: "finalized" | "confirmed";
+    },
+    commitment?: "finalized" | "confirmed",
+  ): Promise<SolanaSignatureInfo[]>;
+  getFirstAvailableBlock(): Promise<number>;
   getLatestBlockhash(commitment?: string): Promise<SolanaBlockhashWithExpiry>;
   sendRawTransaction(rawTx: Uint8Array | Buffer): Promise<string>;
   confirmTransaction(
@@ -1119,6 +1238,90 @@ export function createSolanaJsonRpcClient(
         executable: res.value.executable,
         rentEpoch: res.value.rentEpoch ?? 0,
       };
+    },
+    async getTransaction(
+      signature: string,
+      opts?: {
+        commitment?: "finalized" | "confirmed";
+        maxSupportedTransactionVersion?: number;
+      },
+    ): Promise<SolanaTransactionResponse | null> {
+      const commitment = opts?.commitment ?? "finalized";
+      const maxSupportedTransactionVersion = opts?.maxSupportedTransactionVersion ?? 0;
+      const res = await rpcCall<{
+        slot: number;
+        blockTime?: number | null;
+        version?: "legacy" | number;
+        transaction: [string, string] | string;
+        meta: {
+          err: unknown;
+          logMessages?: string[] | null;
+          loadedAddresses?: { writable?: string[]; readonly?: string[] };
+          fee?: number;
+          preBalances?: number[];
+          postBalances?: number[];
+        } | null;
+      } | null>("getTransaction", [
+        signature,
+        {
+          encoding: "base64",
+          commitment,
+          maxSupportedTransactionVersion,
+        },
+      ]);
+      if (!res) return null;
+      const b64 = Array.isArray(res.transaction)
+        ? res.transaction[0]
+        : res.transaction;
+      return {
+        slot: res.slot,
+        blockTime: res.blockTime ?? null,
+        version: res.version,
+        transaction: [b64, "base64"],
+        meta: res.meta
+          ? {
+              err: res.meta.err ?? null,
+              logMessages: res.meta.logMessages ?? null,
+              ...(res.meta.loadedAddresses
+                ? {
+                    loadedAddresses: {
+                      writable: res.meta.loadedAddresses.writable ?? [],
+                      readonly: res.meta.loadedAddresses.readonly ?? [],
+                    },
+                  }
+                : {}),
+              ...(res.meta.fee !== undefined ? { fee: res.meta.fee } : {}),
+              ...(res.meta.preBalances ? { preBalances: res.meta.preBalances } : {}),
+              ...(res.meta.postBalances ? { postBalances: res.meta.postBalances } : {}),
+            }
+          : null,
+      };
+    },
+    async getSignaturesForAddress(
+      address: SolanaPublicKeyInput,
+      opts?: {
+        before?: string;
+        until?: string;
+        limit?: number;
+        commitment?: "finalized" | "confirmed";
+      },
+      commitment?: "finalized" | "confirmed",
+    ): Promise<SolanaSignatureInfo[]> {
+      const addr = new SolanaPublicKey(address).toBase58();
+      const cfg: Record<string, unknown> = {
+        commitment: commitment ?? opts?.commitment ?? "finalized",
+      };
+      if (opts?.before !== undefined) cfg.before = opts.before;
+      if (opts?.until !== undefined) cfg.until = opts.until;
+      if (opts?.limit !== undefined) cfg.limit = opts.limit;
+      const res = await rpcCall<SolanaSignatureInfo[]>("getSignaturesForAddress", [
+        addr,
+        cfg,
+      ]);
+      return Array.isArray(res) ? res : [];
+    },
+    async getFirstAvailableBlock(): Promise<number> {
+      return rpcCall<number>("getFirstAvailableBlock", []);
     },
     async getLatestBlockhash(commitment = "confirmed"): Promise<SolanaBlockhashWithExpiry> {
       const res = await rpcCall<{
