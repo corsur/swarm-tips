@@ -27,7 +27,7 @@ def main():
     rule = {r["surface_family"]: r["scheme"]
             for r in csv.DictReader(open(_find("family_scheme_rule.csv")))}
     df = build_long("count")
-    df = df.assign(macro=df["family"].map(lambda f: rule.get(f, "tail")))
+    df = df.assign(macro=df["scheme"] if "scheme" in df.columns else df["family"].map(lambda f: rule.get(f, "tail")))
     tab = contingency(df[df.window == "all"])
     cols = [c for c in SCHEME_ORDER if c in tab.columns]
     rows = [r for r in tab.index if r != "uber"] + (["uber"] if "uber" in tab.index else [])

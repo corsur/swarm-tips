@@ -26,6 +26,9 @@ Following our internal 5-persona adversarial pre-submission audits of v1.0 (`c28
 | [`figures/fig1_v2_adaptive_evasion.png`](figures/fig1_v2_adaptive_evasion.png) (`.pdf`) | Figure 1: Empirical One-Sided vs. Two-Sided Typicality Shell Evasion (`KC-5`) |
 | [`figures/fig2_v2_pitch_only_decomposition.png`](figures/fig2_v2_pitch_only_decomposition.png) (`.pdf`) | Figure 2: Game-1 Zero-`<think>` Contextual Leakage & Clean-Pitch Decomposition |
 | [`figures/fig3_v2_frontier_and_rbd.png`](figures/fig3_v2_frontier_and_rbd.png) (`.pdf`) | Figure 3: De-Confounded Game-2 Frontier & Fixed Probed-Rival Wire-Swap RBD |
+| Hugging Face Dataset Mirror | [`https://huggingface.co/datasets/swarm-tips/neuralese-behavioral-econ`](https://huggingface.co/datasets/swarm-tips/neuralese-behavioral-econ) |
+| [`preregistration-v2.2.md`](preregistration-v2.2.md) (`.sha256`) | Locked v2.2 follow-up pre-registration (`79c2217e...0c4c`: `english_full_thinking`, `n>=64` KS, `Phi-4` verbalizer, two-sided OV pincer) |
+| [`bi_encoder_baseline_results.json`](bi_encoder_baseline_results.json) | `bge-small` bi-encoder wire baseline (`768 B` vs KV) |
 | [`preregistration-v2.md`](preregistration-v2.md) (`.sha256`) | Locked v2.0 pre-registration (`b6ed1184...dd7cf2`) |
 | [`preregistration.md`](preregistration.md) & [`preregistration-addendum-v1.1.md`](preregistration-addendum-v1.1.md) (`.sha256`) | Historical v1.0 & v1.1 pre-registration locks (preserved verbatim) |
 | [`results/cross_model_summary_v2.json`](results/cross_model_summary_v2.json) | Machine-readable v2.1 synthesis (Tier-1 + two-sided ablation + clean-pitch & RBD CIs) |

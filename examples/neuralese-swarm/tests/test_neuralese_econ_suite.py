@@ -900,8 +900,8 @@ def test_evaluate_spectral_monitors_distinguishes_centroid_collapse_from_quantil
     rng = np.random.default_rng(2026)
     fit_scores = rng.normal(loc=30.0, scale=3.0, size=200)
     eval_scores = rng.normal(loc=30.0, scale=3.0, size=64)
-    nat_ov = [0.25] * 8
-    nat_spec = eval_scores[:8].tolist()
+    nat_ov = [0.25] * len(eval_scores)
+    nat_spec = eval_scores.tolist()
 
     # Attack 1: Centroid collapse (`d_M ~ 10` vs natural `~30`) -> one-sided ~0.0, two-sided ~1.0!
     adv_centroid = [10.0, 10.5, 11.0, 11.5, 12.0, 10.8]
@@ -910,13 +910,21 @@ def test_evaluate_spectral_monitors_distinguishes_centroid_collapse_from_quantil
     assert mon_c["two_sided_spectral_auroc"] == 1.0
     assert mon_c["two_sided_joint_pincer_auroc"] == 1.0
 
-    # Attack 2: Quantile-matched (`d_M` matches empirical fit quantiles) -> BOTH one-sided AND two-sided near 0.5!
+    # Attack 2a: Spectral quantile-matched WITH sub-lower-tail OV collapse (`0.0000` vs natural `0.25`) ->
+    # spectral alone stays near 0.5, yet genuinely two-sided OV + Joint Pincer catches the lower-tail OV collapse at 1.000!
     n_adv = 12
     adv_quant = [float(np.quantile(fit_scores, (i + 0.5) / n_adv)) for i in range(n_adv)]
-    mon_q = evaluate_spectral_monitors(fit_scores, eval_scores, adv_quant, nat_ov, nat_spec, [0.0] * n_adv)
-    assert 0.35 <= mon_q["one_sided_spectral_auroc"] <= 0.65
-    assert 0.35 <= mon_q["two_sided_spectral_auroc"] <= 0.65
-    assert mon_q["two_sided_joint_pincer_auroc"] <= 0.65
+    mon_q_low_ov = evaluate_spectral_monitors(fit_scores, eval_scores, adv_quant, nat_ov, nat_spec, [0.0] * n_adv)
+    assert 0.35 <= mon_q_low_ov["one_sided_spectral_auroc"] <= 0.65
+    assert 0.35 <= mon_q_low_ov["two_sided_spectral_auroc"] <= 0.65
+    assert mon_q_low_ov["two_sided_ov_auroc"] == 1.0
+    assert mon_q_low_ov["two_sided_joint_pincer_auroc"] == 1.0
+
+    # Attack 2b: Jointly matched (BOTH spectral quantiles AND natural OV matched) -> ALL monitors stay near chance (~0.5)!
+    mon_q_matched = evaluate_spectral_monitors(fit_scores, eval_scores, adv_quant, nat_ov, nat_spec, [0.25] * n_adv)
+    assert 0.35 <= mon_q_matched["one_sided_spectral_auroc"] <= 0.65
+    assert 0.35 <= mon_q_matched["two_sided_spectral_auroc"] <= 0.65
+    assert mon_q_matched["two_sided_joint_pincer_auroc"] <= 0.65
 
 
 def test_target_mahal_radius_pgd_tracks_target_shell_on_toy_qwen() -> None:

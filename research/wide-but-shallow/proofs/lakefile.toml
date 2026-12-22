@@ -18,7 +18,7 @@ rev = "v4.30.0"
 name = "Lproofs"
 # Build the whole tree (infra + every per-problem certificate under Lproofs/Problems), so a bare
 # `lake build` compiles and checks all certificates — matching the reproducibility claim.
-globs = ["Lproofs.+"]
+globs = ["Lproofs", "Lproofs.+"]
 
 [[lean_exe]]
 name = "gate"

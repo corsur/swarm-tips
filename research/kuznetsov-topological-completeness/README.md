@@ -56,6 +56,8 @@ for f in ["Statement.lean", "Proof.lean", "LocalicExtension.lean"]:
 Path("CheckKuznetsov.lean").write_text(
     "\n".join(imports) + "\n\n" + "\n\n".join(bodies)
     + "\n#print axioms disproof"
+    + "\n#print axioms KuznetsovLocalic.evalOpens_eq_evalFrame"
+    + "\n#print axioms KuznetsovLocalic.validOnTopSpace_iff_validOnTopSpaceU"
     + "\n#print axioms KuznetsovLocalic.consistent"
     + "\n#print axioms KuznetsovLocalic.localic_incompleteness_witness"
     + "\n#print axioms KuznetsovLocalic.localic_incompleteness"
