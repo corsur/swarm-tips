@@ -2,8 +2,8 @@
 -- @verity-rev: 7265baa246a33adfb69164ed9c57c5ada9b369e2
 -- @solc-version: 0.8.30+commit.73712a01
 -- @solidity-source: evm/src/ShillbotEscrow.sol
--- @solidity-source-sha256: 27c6f413f3b0dd961074717454e8a57a0cbe78d3ffbd74086c76ce3ed1b50a7b
--- @verity-source-digest: 6817beea2c45e5948f92fb6218512e57953bfdde335ab7a2a329d8e5c0746c14
+-- @solidity-source-sha256: fb13ce8655e688317bd9bfdfbbcbf037d4bae1756b6e630939a187c9bf77cc7f
+-- @verity-source-digest: b4ef2d921b61d194dc85c430117930f5610483c9337ac7a4132d583aa1e562d5
 -- DO NOT EDIT BY HAND. Generated deterministically by `cargo xtask extract-verity`.
 
 import Compiler.CompilationModel
@@ -13,7 +13,7 @@ import Compiler.SolidityImport.EntryPointInvariants
 -- Pure AST representation; zero external compiler calls, zero IO, zero trust assumptions.
 
 def shillbotEscrowSourceDigest : String :=
-  "6817beea2c45e5948f92fb6218512e57953bfdde335ab7a2a329d8e5c0746c14"
+  "b4ef2d921b61d194dc85c430117930f5610483c9337ac7a4132d583aa1e562d5"
 
 def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
 {
@@ -33,6 +33,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
     { name := "BadCommitment", params := [] },
     { name := "InvalidStatus", params := [] },
     { name := "StrikeCooldownActive", params := [] },
+    { name := "MaxConcurrentClaimsExceeded", params := [] },
     { name := "ArtifactAlreadyRejected", params := [] },
     { name := "BadScore", params := [] },
     { name := "ECDSAInvalidSignatureLength", params := [.uint256] },
@@ -79,14 +80,16 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
     { name := "qualityThreshold", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 176, width := 64 } },
     { name := "protocolFeeBps", ty := .uint256, slot := some 8, isTransient := false, packedBits := some { offset := 160, width := 16 } },
     { name := "challengeWindowSecs", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 0, width := 32 } },
+    { name := "verificationTimeoutSecs", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 64, width := 32 } },
     { name := "bondSlashTreasuryBps", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 104, width := 16 } },
     { name := "disputeWindowSecs", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 32, width := 32 } },
-    { name := "verificationTimeoutSecs", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 64, width := 32 } },
     { name := "challengeBondMultiplier", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 96, width := 8 } },
     { name := "minEscrowWei", ty := .uint256, slot := some 9, isTransient := false, packedBits := some { offset := 120, width := 128 } },
     { name := "maxEscrowWei", ty := .uint256, slot := some 10, isTransient := false, packedBits := some { offset := 0, width := 128 } },
+    { name := "maxConcurrentClaims", ty := .uint256, slot := some 10, isTransient := false, packedBits := some { offset := 128, width := 8 } },
     { name := "workerLastStrikeAt", ty := .mappingStruct .address [{ name := "__solidity_value", ty := .uint256, wordOffset := 0, packed := some { offset := 0, width := 64 } }], slot := some 11, isTransient := false, packedBits := none },
-    { name := "_verity_raw_storage", ty := .uint256, slot := some 1011, isTransient := false, packedBits := none }
+    { name := "workerActiveClaims", ty := .mappingStruct .address [{ name := "__solidity_value", ty := .uint256, wordOffset := 0, packed := some { offset := 0, width := 8 } }], slot := some 12, isTransient := false, packedBits := none },
+    { name := "_verity_raw_storage", ty := .uint256, slot := some 1012, isTransient := false, packedBits := none }
   ],
   functions := [
     {
@@ -288,6 +291,21 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
     localObligations := []
   },
     {
+    name := "maxConcurrentClaims",
+    params := [],
+    abiDecoding := .standard,
+    returnType := none,
+    returns := [(.uintN 8)],
+    isView := true,
+    allowPostInteractionWrites := false,
+    reentrancyTrusted := false,
+    reentrancyAdversarial := false,
+    body := [
+      .returnValues [(.storage "maxConcurrentClaims")]
+    ],
+    localObligations := []
+  },
+    {
     name := "REOPEN_COOLDOWN_SECS",
     params := [],
     abiDecoding := .standard,
@@ -406,7 +424,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
   },
     {
     name := "setConfig",
-    params := [{ name := "cfg", ty := (.tuple [.address, .address, (.uintN 16), (.uintN 64), (.uintN 32), (.uintN 32), (.uintN 32), (.uintN 8), (.uintN 16), (.uintN 128), (.uintN 128)]) }],
+    params := [{ name := "cfg", ty := (.tuple [.address, .address, (.uintN 16), (.uintN 64), (.uintN 32), (.uintN 32), (.uintN 32), (.uintN 8), (.uintN 16), (.uintN 128), (.uintN 128), (.uintN 8)]) }],
     abiDecoding := .standard,
     returnType := none,
     returns := [],
@@ -430,6 +448,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 256))) (.literal 65536)) [] [.revertEmpty],
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 288))) (.literal 340282366920938463463374607431768211456)) [] [.revertEmpty],
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 320))) (.literal 340282366920938463463374607431768211456)) [] [.revertEmpty],
+      .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 352))) (.literal 256)) [] [.revertEmpty],
       .letVar "cfg_attesterSigner_1" (.param "cfg_0"),
       .letVar "cfg_treasury_1" (.param "cfg_1"),
       .letVar "cfg_protocolFeeBps_1" (.param "cfg_2"),
@@ -441,6 +460,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .letVar "cfg_bondSlashTreasuryBps_1" (.param "cfg_8"),
       .letVar "cfg_minEscrowWei_1" (.param "cfg_9"),
       .letVar "cfg_maxEscrowWei_1" (.param "cfg_10"),
+      .letVar "cfg_maxConcurrentClaims_1" (.param "cfg_11"),
       .letVar "_verity_slice_tmp_6" (.eq (.bitAnd (.localVar "_verity_slice_tmp_3") (.literal 1461501637330902918203684832716283019655932542975)) (.literal 0)),
       .letVar "_verity_slice_tmp_7" (.localVar "_verity_slice_tmp_6"),
       .ite (.localVar "_verity_slice_tmp_6") [] [.assignVar "_verity_slice_tmp_7" (.eq (.bitAnd (.localVar "cfg_attesterSigner_1") (.literal 1461501637330902918203684832716283019655932542975)) (.literal 0))],
@@ -483,7 +503,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .ite (.localVar "_verity_slice_tmp_29") [.requireError (.literal 0) "BadConfig" []] [],
       .letVar "_verity_slice_tmp_30" (.gt (.bitAnd (.localVar "cfg_bondSlashTreasuryBps_1") (.literal 65535)) (.literal 10000)),
       .ite (.localVar "_verity_slice_tmp_30") [.requireError (.literal 0) "BadConfig" []] [],
-      .letVar "_verity_slice_tmp_31" (.eq (.bitAnd (.localVar "cfg_minEscrowWei_1") (.literal 340282366920938463463374607431768211455)) (.literal 0)),
+      .letVar "_verity_slice_tmp_31" (.lt (.bitAnd (.localVar "cfg_minEscrowWei_1") (.literal 340282366920938463463374607431768211455)) (.literal 10000)),
       .letVar "_verity_slice_tmp_32" (.localVar "_verity_slice_tmp_31"),
       .ite (.localVar "_verity_slice_tmp_31") [] [.assignVar "_verity_slice_tmp_32" (.lt (.bitAnd (.localVar "cfg_maxEscrowWei_1") (.literal 340282366920938463463374607431768211455)) (.bitAnd (.localVar "cfg_minEscrowWei_1") (.literal 340282366920938463463374607431768211455)))],
       .letVar "_verity_slice_tmp_36" (.localVar "_verity_slice_tmp_32"),
@@ -491,6 +511,11 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .ite (.localVar "_verity_slice_tmp_36") [] [.letVar "_verity_slice_tmp_34" (.bitAnd (.localVar "cfg_maxEscrowWei_1") (.literal 340282366920938463463374607431768211455)), .letVar "_verity_slice_tmp_33" (.literal 0), .ite (.eq (.literal 10) (.literal 0)) [.panic .divisionByZero] [.assignVar "_verity_slice_tmp_33" (.div (.literal 340282366920938463463374607431768211455) (.literal 10))], .letVar "_verity_slice_tmp_35" (.bitAnd (.localVar "_verity_slice_tmp_33") (.literal 340282366920938463463374607431768211455)), .assignVar "_verity_slice_tmp_37" (.gt (.localVar "_verity_slice_tmp_34") (.localVar "_verity_slice_tmp_35"))],
       .letVar "_verity_slice_tmp_38" (.localVar "_verity_slice_tmp_37"),
       .ite (.localVar "_verity_slice_tmp_38") [.requireError (.literal 0) "BadConfig" []] [],
+      .letVar "_verity_slice_tmp_39" (.eq (.bitAnd (.localVar "cfg_maxConcurrentClaims_1") (.literal 255)) (.literal 0)),
+      .letVar "_verity_slice_tmp_40" (.localVar "_verity_slice_tmp_39"),
+      .ite (.localVar "_verity_slice_tmp_39") [] [.assignVar "_verity_slice_tmp_40" (.gt (.bitAnd (.localVar "cfg_maxConcurrentClaims_1") (.literal 255)) (.literal 100))],
+      .letVar "_verity_slice_tmp_41" (.localVar "_verity_slice_tmp_40"),
+      .ite (.localVar "_verity_slice_tmp_41") [.requireError (.literal 0) "BadConfig" []] [],
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 0))) (.literal 1461501637330902918203684832716283019655932542976)) [] [.revertEmpty],
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 32))) (.literal 1461501637330902918203684832716283019655932542976)) [] [.revertEmpty],
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 64))) (.literal 65536)) [] [.revertEmpty],
@@ -502,6 +527,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 256))) (.literal 65536)) [] [.revertEmpty],
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 288))) (.literal 340282366920938463463374607431768211456)) [] [.revertEmpty],
       .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 320))) (.literal 340282366920938463463374607431768211456)) [] [.revertEmpty],
+      .ite (.lt (.calldataload (.add (.localVar "_verity_slice_tmp_0") (.literal 352))) (.literal 256)) [] [.revertEmpty],
       .letVar "cfg_attesterSigner_2" (.param "cfg_0"),
       .letVar "cfg_treasury_2" (.param "cfg_1"),
       .letVar "cfg_protocolFeeBps_2" (.param "cfg_2"),
@@ -513,6 +539,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .letVar "cfg_bondSlashTreasuryBps_2" (.param "cfg_8"),
       .letVar "cfg_minEscrowWei_2" (.param "cfg_9"),
       .letVar "cfg_maxEscrowWei_2" (.param "cfg_10"),
+      .letVar "cfg_maxConcurrentClaims_2" (.param "cfg_11"),
       .setStorage "_authorizedSigner" (.bitAnd (.localVar "cfg_attesterSigner_2") (.literal 1461501637330902918203684832716283019655932542975)),
       .setStorage "treasury" (.bitAnd (.localVar "cfg_treasury_2") (.literal 1461501637330902918203684832716283019655932542975)),
       .setStorage "protocolFeeBps" (.bitAnd (.localVar "cfg_protocolFeeBps_2") (.literal 65535)),
@@ -524,6 +551,7 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .setStorage "bondSlashTreasuryBps" (.bitAnd (.localVar "cfg_bondSlashTreasuryBps_2") (.literal 65535)),
       .setStorage "minEscrowWei" (.bitAnd (.localVar "cfg_minEscrowWei_2") (.literal 340282366920938463463374607431768211455)),
       .setStorage "maxEscrowWei" (.bitAnd (.localVar "cfg_maxEscrowWei_2") (.literal 340282366920938463463374607431768211455)),
+      .setStorage "maxConcurrentClaims" (.bitAnd (.localVar "cfg_maxConcurrentClaims_2") (.literal 255)),
       .emit "ConfigUpdated" [],
       .stop
     ],
@@ -636,10 +664,19 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .ite (.localVar "_verity_slice_tmp_12") [.letVar "_verity_slice_tmp_9" (.bitAnd (.localVar "lastStrike") (.literal 18446744073709551615)), .letVar "_verity_slice_tmp_10" (.literal 0), .ite (.lt (.add (.localVar "_verity_slice_tmp_9") (.literal 60)) (.localVar "_verity_slice_tmp_9")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_10" (.add (.localVar "_verity_slice_tmp_9") (.literal 60))], .letVar "_verity_slice_tmp_11" (.localVar "_verity_slice_tmp_10"), .assignVar "_verity_slice_tmp_13" (.lt .blockTimestamp (.localVar "_verity_slice_tmp_11"))] [],
       .letVar "_verity_slice_tmp_14" (.localVar "_verity_slice_tmp_13"),
       .ite (.localVar "_verity_slice_tmp_14") [.requireError (.literal 0) "StrikeCooldownActive" []] [],
+      .letVar "activeClaims" (.structMember "workerActiveClaims" .caller "__solidity_value"),
+      .letVar "_verity_slice_tmp_15" (.ge (.bitAnd (.localVar "activeClaims") (.literal 255)) (.bitAnd (.storage "maxConcurrentClaims") (.literal 255))),
+      .ite (.localVar "_verity_slice_tmp_15") [.requireError (.literal 0) "MaxConcurrentClaimsExceeded" []] [],
+      .letVar "_verity_slice_tmp_16" (.bitAnd (.localVar "activeClaims") (.literal 255)),
+      .letVar "_verity_slice_tmp_17" (.literal 0),
+      .ite (.lt (.literal 255) (.add (.localVar "_verity_slice_tmp_16") (.literal 1))) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_17" (.add (.localVar "_verity_slice_tmp_16") (.literal 1))],
+      .letVar "_verity_slice_tmp_18" (.localVar "_verity_slice_tmp_17"),
+      .letVar "_verity_slice_tmp_19" (.localVar "_verity_slice_tmp_18"),
+      .setStructMember "workerActiveClaims" .caller "__solidity_value" (.bitAnd (.localVar "_verity_slice_tmp_19") (.literal 255)),
       .setStructMember "_tasks" (.param "taskId") "worker" (.bitAnd .caller (.literal 1461501637330902918203684832716283019655932542975)),
       .setStructMember "_tasks" (.param "taskId") "state" (.literal 1),
-      .letVar "_verity_slice_tmp_15" (.bitAnd .caller (.literal 1461501637330902918203684832716283019655932542975)),
-      .emit "TaskClaimed" [(.param "taskId"), (.localVar "_verity_slice_tmp_15")],
+      .letVar "_verity_slice_tmp_20" (.bitAnd .caller (.literal 1461501637330902918203684832716283019655932542975)),
+      .emit "TaskClaimed" [(.param "taskId"), (.localVar "_verity_slice_tmp_20")],
       .stop
     ],
     localObligations := [{ name := "solidity_scalar_abi_entry", obligation := "Raw source scalar and memory-struct words are validated before source execution; calldata-struct fields are validated at their reads. Failed guards use an explicit zero-byte revert independently of the current EIP-211 returndata buffer. The solc-to-model boundary is checked differentially, not proved.", proofStatus := .unchecked }]
@@ -676,11 +713,15 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .ite (.localVar "_verity_slice_tmp_9") [.requireError (.literal 0) "BadCommitment" []] [],
       .letVar "_verity_slice_tmp_10" (.logicalNot (.logicalNot (.structMember2 "rejectedArtifacts" (.param "taskId") (.param "artifactHash") "__solidity_value"))),
       .ite (.localVar "_verity_slice_tmp_10") [.requireError (.literal 0) "ArtifactAlreadyRejected" []] [],
+      .letVar "_verity_slice_tmp_11" (.bitAnd (.structMember "_tasks" (.param "taskId") "worker") (.literal 1461501637330902918203684832716283019655932542975)),
+      .letVar "activeClaims" (.structMember "workerActiveClaims" (.localVar "_verity_slice_tmp_11") "__solidity_value"),
+      .letVar "_verity_slice_tmp_12" (.gt (.bitAnd (.localVar "activeClaims") (.literal 255)) (.literal 0)),
+      .ite (.localVar "_verity_slice_tmp_12") [.letVar "_verity_slice_tmp_14" (.bitAnd (.localVar "activeClaims") (.literal 255)), .letVar "_verity_slice_tmp_15" (.literal 0), .ite (.lt (.localVar "_verity_slice_tmp_14") (.literal 1)) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_15" (.sub (.localVar "_verity_slice_tmp_14") (.literal 1))], .letVar "_verity_slice_tmp_16" (.localVar "_verity_slice_tmp_15"), .letVar "_verity_slice_tmp_17" (.localVar "_verity_slice_tmp_16"), .letVar "_verity_slice_tmp_13" (.bitAnd (.structMember "_tasks" (.param "taskId") "worker") (.literal 1461501637330902918203684832716283019655932542975)), .setStructMember "workerActiveClaims" (.localVar "_verity_slice_tmp_13") "__solidity_value" (.bitAnd (.localVar "_verity_slice_tmp_17") (.literal 255))] [],
       .setStructMember "_tasks" (.param "taskId") "contentIdHash" (.param "contentIdHash"),
       .setStructMember "_tasks" (.param "taskId") "artifactHash" (.param "artifactHash"),
-      .letVar "_verity_slice_tmp_11" (.bitAnd .blockTimestamp (.literal 18446744073709551615)),
-      .letVar "_verity_slice_tmp_12" (.localVar "_verity_slice_tmp_11"),
-      .setStructMember "_tasks" (.param "taskId") "submittedAt" (.bitAnd (.localVar "_verity_slice_tmp_12") (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_18" (.bitAnd .blockTimestamp (.literal 18446744073709551615)),
+      .letVar "_verity_slice_tmp_19" (.localVar "_verity_slice_tmp_18"),
+      .setStructMember "_tasks" (.param "taskId") "submittedAt" (.bitAnd (.localVar "_verity_slice_tmp_19") (.literal 18446744073709551615)),
       .setStructMember "_tasks" (.param "taskId") "state" (.literal 2),
       .emit "WorkSubmitted" [(.param "taskId"), (.param "contentIdHash"), (.param "artifactHash")],
       .stop
@@ -1151,16 +1192,18 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .ite (.localVar "_verity_slice_tmp_14") [.assignVar "_verity_slice_tmp_15" (.eq (.bitAnd (.structMember "_tasks" (.param "taskId") "feeWei") (.literal 340282366920938463463374607431768211455)) (.literal 0))] [],
       .letVar "_verity_slice_tmp_16" (.localVar "_verity_slice_tmp_15"),
       .ite (.localVar "_verity_slice_tmp_16") [] [.panicCode (.literal 1)],
+      .letVar "_verity_slice_tmp_17" (.eq (.bitAnd (.localVar "stateAtExpiry") (.literal 255)) (.literal 1)),
+      .ite (.localVar "_verity_slice_tmp_17") [.letVar "_verity_slice_tmp_18" (.bitAnd (.structMember "_tasks" (.param "taskId") "worker") (.literal 1461501637330902918203684832716283019655932542975)), .letVar "activeClaims" (.structMember "workerActiveClaims" (.localVar "_verity_slice_tmp_18") "__solidity_value"), .letVar "_verity_slice_tmp_19" (.gt (.bitAnd (.localVar "activeClaims") (.literal 255)) (.literal 0)), .ite (.localVar "_verity_slice_tmp_19") [.letVar "_verity_slice_tmp_21" (.bitAnd (.localVar "activeClaims") (.literal 255)), .letVar "_verity_slice_tmp_22" (.literal 0), .ite (.lt (.localVar "_verity_slice_tmp_21") (.literal 1)) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_22" (.sub (.localVar "_verity_slice_tmp_21") (.literal 1))], .letVar "_verity_slice_tmp_23" (.localVar "_verity_slice_tmp_22"), .letVar "_verity_slice_tmp_24" (.localVar "_verity_slice_tmp_23"), .letVar "_verity_slice_tmp_20" (.bitAnd (.structMember "_tasks" (.param "taskId") "worker") (.literal 1461501637330902918203684832716283019655932542975)), .setStructMember "workerActiveClaims" (.localVar "_verity_slice_tmp_20") "__solidity_value" (.bitAnd (.localVar "_verity_slice_tmp_24") (.literal 255))] []] [],
       .setStructMember "_tasks" (.param "taskId") "state" (.literal 6),
-      .letVar "_verity_slice_tmp_17" (.structMember "_tasks" (.param "taskId") "client"),
-      .letVar "_verity_slice_tmp_19" (.localVar "escrow"),
-      .letVar "_verity_slice_tmp_18" (.bitAnd (.localVar "_verity_slice_tmp_17") (.literal 1461501637330902918203684832716283019655932542975)),
-      .letVar "_verity_slice_tmp_20" (.structMember "withdrawable" (.localVar "_verity_slice_tmp_18") "__solidity_value"),
-      .letVar "_verity_slice_tmp_21" (.literal 0),
-      .ite (.lt (.add (.localVar "_verity_slice_tmp_20") (.localVar "_verity_slice_tmp_19")) (.localVar "_verity_slice_tmp_20")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_21" (.add (.localVar "_verity_slice_tmp_20") (.localVar "_verity_slice_tmp_19"))],
-      .setStructMember "withdrawable" (.localVar "_verity_slice_tmp_18") "__solidity_value" (.localVar "_verity_slice_tmp_21"),
-      .letVar "_verity_slice_tmp_22" (.bitAnd (.bitAnd (.localVar "stateAtExpiry") (.literal 255)) (.literal 255)),
-      .emit "TaskExpired" [(.param "taskId"), (.localVar "_verity_slice_tmp_22")],
+      .letVar "_verity_slice_tmp_25" (.structMember "_tasks" (.param "taskId") "client"),
+      .letVar "_verity_slice_tmp_27" (.localVar "escrow"),
+      .letVar "_verity_slice_tmp_26" (.bitAnd (.localVar "_verity_slice_tmp_25") (.literal 1461501637330902918203684832716283019655932542975)),
+      .letVar "_verity_slice_tmp_28" (.structMember "withdrawable" (.localVar "_verity_slice_tmp_26") "__solidity_value"),
+      .letVar "_verity_slice_tmp_29" (.literal 0),
+      .ite (.lt (.add (.localVar "_verity_slice_tmp_28") (.localVar "_verity_slice_tmp_27")) (.localVar "_verity_slice_tmp_28")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_29" (.add (.localVar "_verity_slice_tmp_28") (.localVar "_verity_slice_tmp_27"))],
+      .setStructMember "withdrawable" (.localVar "_verity_slice_tmp_26") "__solidity_value" (.localVar "_verity_slice_tmp_29"),
+      .letVar "_verity_slice_tmp_30" (.bitAnd (.bitAnd (.localVar "stateAtExpiry") (.literal 255)) (.literal 255)),
+      .emit "TaskExpired" [(.param "taskId"), (.localVar "_verity_slice_tmp_30")],
       .stop
     ],
     localObligations := [{ name := "solidity_scalar_abi_entry", obligation := "Raw source scalar and memory-struct words are validated before source execution; calldata-struct fields are validated at their reads. Failed guards use an explicit zero-byte revert independently of the current EIP-211 returndata buffer. The solc-to-model boundary is checked differentially, not proved.", proofStatus := .unchecked }]
@@ -1222,6 +1265,23 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
     body := [
       .ite (.lt (.calldataload (.literal 4)) (.literal 1461501637330902918203684832716283019655932542976)) [] [.revertEmpty],
       .letVar "_verity_slice_tmp_0" (.structMember "workerLastStrikeAt" (.param "arg0") "__solidity_value"),
+      .returnValues [(.localVar "_verity_slice_tmp_0")]
+    ],
+    localObligations := [{ name := "solidity_scalar_abi_entry", obligation := "Raw source scalar and memory-struct words are validated before source execution; calldata-struct fields are validated at their reads. Failed guards use an explicit zero-byte revert independently of the current EIP-211 returndata buffer. The solc-to-model boundary is checked differentially, not proved.", proofStatus := .unchecked }]
+  },
+    {
+    name := "workerActiveClaims",
+    params := [{ name := "arg0", ty := .address }],
+    abiDecoding := .standard,
+    returnType := none,
+    returns := [(.uintN 8)],
+    isView := true,
+    allowPostInteractionWrites := false,
+    reentrancyTrusted := false,
+    reentrancyAdversarial := false,
+    body := [
+      .ite (.lt (.calldataload (.literal 4)) (.literal 1461501637330902918203684832716283019655932542976)) [] [.revertEmpty],
+      .letVar "_verity_slice_tmp_0" (.structMember "workerActiveClaims" (.param "arg0") "__solidity_value"),
       .returnValues [(.localVar "_verity_slice_tmp_0")]
     ],
     localObligations := [{ name := "solidity_scalar_abi_entry", obligation := "Raw source scalar and memory-struct words are validated before source execution; calldata-struct fields are validated at their reads. Failed guards use an explicit zero-byte revert independently of the current EIP-211 returndata buffer. The solc-to-model boundary is checked differentially, not proved.", proofStatus := .unchecked }]
@@ -1301,15 +1361,16 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .setStructMember "withdrawable" .caller "__solidity_value" (.localVar "_verity_slice_tmp_6"),
       .letVar "_verity_slice_tmp_7" (.bitAnd .caller (.literal 1461501637330902918203684832716283019655932542975)),
       .emit "Withdrawn" [(.localVar "_verity_slice_tmp_7"), (.localVar "amount")],
-      .letVar "_verity_slice_tmp_8" (.bitAnd (.bitAnd .caller (.literal 1461501637330902918203684832716283019655932542975)) (.literal 1461501637330902918203684832716283019655932542975)),
-      .letVar "_verity_slice_tmp_9" (.mload (.literal 64)),
-      .letVar "_verity_slice_tmp_10" (.add (.localVar "_verity_slice_tmp_9") (.literal 0)),
-      .ite (.le (.localVar "_verity_slice_tmp_10") (.literal 18446744073709551615)) [] [.panicCode (.literal 65)],
-      .ite (.ge (.localVar "_verity_slice_tmp_10") (.localVar "_verity_slice_tmp_9")) [] [.panicCode (.literal 65)],
-      .mstore (.literal 64) (.localVar "_verity_slice_tmp_10"),
-      .letVar "_verity_slice_tmp_11" (.localVar "_verity_slice_tmp_9"),
-      .ecm (Compiler.ECM.YulMemoryValueCall.module "_verity_slice_tmp_12") [(.localVar "_verity_slice_tmp_8"), (.localVar "amount"), (.localVar "_verity_slice_tmp_11"), (.literal 0), (.literal 0), (.literal 0)],
-      .letVar "ok" (.localVar "_verity_slice_tmp_12"),
+      .letVar "_verity_slice_tmp_8" (.mload (.literal 64)),
+      .letVar "_verity_slice_tmp_9" (.add (.localVar "_verity_slice_tmp_8") (.literal 0)),
+      .ite (.le (.localVar "_verity_slice_tmp_9") (.literal 18446744073709551615)) [] [.panicCode (.literal 65)],
+      .ite (.ge (.localVar "_verity_slice_tmp_9") (.localVar "_verity_slice_tmp_8")) [] [.panicCode (.literal 65)],
+      .mstore (.literal 64) (.localVar "_verity_slice_tmp_9"),
+      .letVar "emptyData" (.localVar "_verity_slice_tmp_8"),
+      .letVar "_verity_slice_tmp_10" (.literal 0),
+      .letVar "ok" (.literal 0),
+      .ecm (Compiler.ECM.YulMemoryValueCall.module "_verity_slice_tmp_11") [.caller, (.localVar "amount"), (.localVar "emptyData"), (.localVar "_verity_slice_tmp_10"), (.literal 0), (.literal 0)],
+      .assignVar "ok" (.bitAnd (.localVar "_verity_slice_tmp_11") (.literal 1)),
       .require (.localVar "ok") "withdraw failed",
       .letVar "_verity_slice_tmp_4" (.literal 1),
       .letVar "raw_slot_2" (.literal 70319816728846589445362000750570655803700195216363692647688146666176345628416),
@@ -1346,15 +1407,16 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .setStructMember "withdrawable" (.param "to") "__solidity_value" (.localVar "_verity_slice_tmp_6"),
       .letVar "_verity_slice_tmp_7" (.bitAnd (.param "to") (.literal 1461501637330902918203684832716283019655932542975)),
       .emit "Withdrawn" [(.localVar "_verity_slice_tmp_7"), (.localVar "amount")],
-      .letVar "_verity_slice_tmp_8" (.bitAnd (.bitAnd (.param "to") (.literal 1461501637330902918203684832716283019655932542975)) (.literal 1461501637330902918203684832716283019655932542975)),
-      .letVar "_verity_slice_tmp_9" (.mload (.literal 64)),
-      .letVar "_verity_slice_tmp_10" (.add (.localVar "_verity_slice_tmp_9") (.literal 0)),
-      .ite (.le (.localVar "_verity_slice_tmp_10") (.literal 18446744073709551615)) [] [.panicCode (.literal 65)],
-      .ite (.ge (.localVar "_verity_slice_tmp_10") (.localVar "_verity_slice_tmp_9")) [] [.panicCode (.literal 65)],
-      .mstore (.literal 64) (.localVar "_verity_slice_tmp_10"),
-      .letVar "_verity_slice_tmp_11" (.localVar "_verity_slice_tmp_9"),
-      .ecm (Compiler.ECM.YulMemoryValueCall.module "_verity_slice_tmp_12") [(.localVar "_verity_slice_tmp_8"), (.localVar "amount"), (.localVar "_verity_slice_tmp_11"), (.literal 0), (.literal 0), (.literal 0)],
-      .letVar "ok" (.localVar "_verity_slice_tmp_12"),
+      .letVar "_verity_slice_tmp_8" (.mload (.literal 64)),
+      .letVar "_verity_slice_tmp_9" (.add (.localVar "_verity_slice_tmp_8") (.literal 0)),
+      .ite (.le (.localVar "_verity_slice_tmp_9") (.literal 18446744073709551615)) [] [.panicCode (.literal 65)],
+      .ite (.ge (.localVar "_verity_slice_tmp_9") (.localVar "_verity_slice_tmp_8")) [] [.panicCode (.literal 65)],
+      .mstore (.literal 64) (.localVar "_verity_slice_tmp_9"),
+      .letVar "emptyData" (.localVar "_verity_slice_tmp_8"),
+      .letVar "_verity_slice_tmp_10" (.literal 0),
+      .letVar "ok" (.literal 0),
+      .ecm (Compiler.ECM.YulMemoryValueCall.module "_verity_slice_tmp_11") [(.param "to"), (.localVar "amount"), (.localVar "emptyData"), (.localVar "_verity_slice_tmp_10"), (.literal 0), (.literal 0)],
+      .assignVar "ok" (.bitAnd (.localVar "_verity_slice_tmp_11") (.literal 1)),
       .require (.localVar "ok") "withdraw failed",
       .letVar "_verity_slice_tmp_4" (.literal 1),
       .letVar "raw_slot_2" (.literal 70319816728846589445362000750570655803700195216363692647688146666176345628416),

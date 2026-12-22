@@ -431,7 +431,8 @@ contract Handler is Test {
 
     function fundPool(uint96 amount) external {
         uint256 amt = bound(amount, 0, 5 ether);
-        vm.prank(player);
+        vm.deal(owner, amt);
+        vm.prank(owner);
         game.poolDeposit{value: amt}();
     }
 }
@@ -448,6 +449,7 @@ contract CrossChainGameInvariantTest is Test {
     address internal treasury = makeAddr("invTreasury");
 
     function setUp() public {
+        vm.chainId(84532);
         vm.warp(1_765_000_000);
         CrossChainGame impl = new CrossChainGame();
         bytes memory init = abi.encodeCall(

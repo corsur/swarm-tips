@@ -110,8 +110,9 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         uint8 challengeBondMultiplier; // [2, 10] — a MULTIPLIER, not bps (the
         // Solana field's `_bps` suffix is a documented misnomer)
         uint16 bondSlashTreasuryBps; // [0, 10000] treasury share of a slashed bond
-        uint128 minEscrowWei; // > 0
+        uint128 minEscrowWei; // >= MIN_ESCROW_FLOOR_WEI (10_000 wei)
         uint128 maxEscrowWei; // >= minEscrowWei
+        uint8 maxConcurrentClaims; // [1, 100] per-worker concurrent Claimed cap
     }
 
     mapping(uint64 => Task) private _tasks;
@@ -136,7 +137,10 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     uint16 public bondSlashTreasuryBps;
     uint128 public minEscrowWei;
     uint128 public maxEscrowWei;
+    uint8 public maxConcurrentClaims;
 
+    uint128 private constant MIN_ESCROW_FLOOR_WEI = 10_000;
+    uint8 private constant MAX_CONCURRENT_CLAIMS_LIMIT = 100;
     uint16 private constant MIN_FEE_BPS = 100;
     uint16 private constant MAX_FEE_BPS = 2500;
     uint16 private constant BPS_DENOM = 10000;
@@ -180,6 +184,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     error NotParticipant();
     error DeadlinePassed();
     error DeadlineNotReached();
+    error MaxConcurrentClaimsExceeded();
 
     constructor(bytes32 chainTag, address initialOwner, Config memory cfg) Ownable(initialOwner) ChainTagged(chainTag) {
         _validateConfig(initialOwner, cfg);
@@ -239,9 +244,12 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         }
         if (cfg.bondSlashTreasuryBps > BPS_DENOM) revert BadConfig();
         if (
-            cfg.minEscrowWei == 0 || cfg.maxEscrowWei < cfg.minEscrowWei
+            cfg.minEscrowWei < MIN_ESCROW_FLOOR_WEI || cfg.maxEscrowWei < cfg.minEscrowWei
                 || cfg.maxEscrowWei > type(uint128).max / MAX_BOND_MULTIPLIER
         ) revert BadConfig();
+        if (cfg.maxConcurrentClaims == 0 || cfg.maxConcurrentClaims > MAX_CONCURRENT_CLAIMS_LIMIT) {
+            revert BadConfig();
+        }
     }
 
     function _applyConfig(Config memory cfg) private {
@@ -256,6 +264,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         bondSlashTreasuryBps = cfg.bondSlashTreasuryBps;
         minEscrowWei = cfg.minEscrowWei;
         maxEscrowWei = cfg.maxEscrowWei;
+        maxConcurrentClaims = cfg.maxConcurrentClaims;
     }
 
     // ---------------------------------------------------------------------
@@ -322,7 +331,10 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         if (lastStrike > 0 && block.timestamp < uint256(lastStrike) + REOPEN_COOLDOWN_SECS) {
             revert StrikeCooldownActive();
         }
+        uint8 activeClaims = workerActiveClaims[msg.sender];
+        if (activeClaims >= maxConcurrentClaims) revert MaxConcurrentClaimsExceeded();
 
+        workerActiveClaims[msg.sender] = activeClaims + 1;
         t.worker = msg.sender;
         t.state = TaskState.Claimed;
         emit TaskClaimed(taskId, msg.sender);
@@ -344,6 +356,8 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         // permanently block subsequent score-0 verification until verificationTimeout.
         if (rejectedArtifacts[taskId][artifactHash]) revert ArtifactAlreadyRejected();
 
+        uint8 activeClaims = workerActiveClaims[t.worker];
+        if (activeClaims > 0) workerActiveClaims[t.worker] = activeClaims - 1;
         t.contentIdHash = contentIdHash;
         t.artifactHash = artifactHash;
         t.submittedAt = uint64(block.timestamp);
@@ -591,6 +605,10 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         uint256 escrow = t.escrowWei;
         // Effects — full refund, nothing pinned to pay out.
         assert(t.paymentWei == 0 && t.feeWei == 0);
+        if (stateAtExpiry == TaskState.Claimed) {
+            uint8 activeClaims = workerActiveClaims[t.worker];
+            if (activeClaims > 0) workerActiveClaims[t.worker] = activeClaims - 1;
+        }
         t.state = TaskState.Resolved;
         _credit(t.client, escrow);
         emit TaskExpired(taskId, uint8(stateAtExpiry));
@@ -650,4 +668,8 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     /// @notice Per-worker strike timestamp set on CRIT-04 `OnChainAction` score-0
     ///         reopen (`MED-05`, mirrors Solana `AgentState.last_strike_at`).
     mapping(address => uint64) public workerLastStrikeAt;
+
+    /// @notice Active `Claimed` task count per worker (bounded by `maxConcurrentClaims`,
+    ///         decremented on `submitWork` and `expireTask` from `Claimed`, P1-06).
+    mapping(address => uint8) public workerActiveClaims;
 }

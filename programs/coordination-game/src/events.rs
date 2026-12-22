@@ -196,3 +196,16 @@ pub struct StakeConfigured {
 pub struct XPoolDailyCapUpdated {
     pub daily_tranche_cap: u64,
 }
+
+#[event]
+pub struct XLockOperatorUpdated {
+    pub pool: Pubkey,
+    pub lock_operator: Pubkey,
+}
+
+#[event]
+pub struct XMirrorLockClamped {
+    pub match_id: [u8; 32],
+    pub signed_tranche_lamports: u64,
+    pub locked_tranche_lamports: u64,
+}

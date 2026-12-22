@@ -1403,3 +1403,73 @@ fn s05_p1_07_empty_identifiers_return_rejections_without_panicking() {
     let _ = compose_check_file("def statementProp : Prop := True", "", "", "");
     let _ = compose_challenge_file("def statementProp : Prop := True", "", false);
 }
+
+#[test]
+fn p2_02_blocks_swarm_proofs_namespace_and_qualified_declarations_while_allowing_open() {
+    let stmt = "import SwarmProofs.Chains.BSD.Defs.V1\nopen SwarmProofs.Chains.BSD.Defs.V1\ndef statementProp : Prop := True";
+
+    // Positive check: legitimate read-only `open SwarmProofs.<SubModule>` still succeeds.
+    let valid_proof = "\
+import SwarmProofs.Generated.ArtifactHdeadbeef
+open SwarmProofs.Generated.ArtifactHdeadbeef
+theorem proof : statementProp := trivial
+";
+    let mut ok_req = req(stmt, valid_proof, CheckMode::ExportKernel);
+    ok_req.import_allowlist = vec!["Mathlib".to_string(), "SwarmProofs".to_string()];
+    assert!(
+        matches!(precheck_two_stage(&ok_req), TwoStagePreCheck::Proceed(_)),
+        "legitimate read-only `open SwarmProofs.<SubModule>` must continue to pass"
+    );
+
+    // Negative checks: forging SwarmProofs namespaces, qualified declarations, guillemets,
+    // or attributes targeting SwarmProofs MUST fail closed in two-stage, single-file,
+    // target-statement, and multi-file Lake project prechecks.
+    let forged_proofs = [
+        "namespace SwarmProofs\ntheorem fake : True := trivial\nend SwarmProofs\ntheorem proof : statementProp := trivial",
+        "namespace SwarmProofs.Generated.ArtifactHdeadbeef\ntheorem fake : True := trivial\nend SwarmProofs.Generated.ArtifactHdeadbeef\ntheorem proof : statementProp := trivial",
+        "namespace «SwarmProofs».Generated.Fake\ntheorem fake : True := trivial\nend «SwarmProofs».Generated.Fake\ntheorem proof : statementProp := trivial",
+        "theorem SwarmProofs.Generated.Fake.proof : True := trivial\ntheorem proof : statementProp := SwarmProofs.Generated.Fake.proof",
+        "theorem _root_.SwarmProofs.Generated.Fake.proof : True := trivial\ntheorem proof : statementProp := SwarmProofs.Generated.Fake.proof",
+        "private lemma «SwarmProofs».Generated.Fake.l : True := trivial\ntheorem proof : statementProp := trivial",
+        "def SwarmProofs.Generated.Fake.helper : Prop := True\ntheorem proof : statementProp := trivial",
+        "structure SwarmProofs.Generated.Fake.S where\n  x : Nat\ntheorem proof : statementProp := trivial",
+        "attribute [simp] SwarmProofs.Generated.ArtifactHdeadbeef.proof\ntheorem proof : statementProp := trivial",
+        "open SwarmProofs\ntheorem proof : statementProp := trivial",
+    ];
+    for forged in forged_proofs {
+        let mut r = req(stmt, forged, CheckMode::ExportKernel);
+        r.import_allowlist = vec!["Mathlib".to_string(), "SwarmProofs".to_string()];
+        assert!(
+            matches!(precheck_two_stage(&r), TwoStagePreCheck::Fail { .. }),
+            "P2-02: two-stage precheck must reject forged proof:\n{forged}"
+        );
+        assert!(
+            matches!(precheck(&r), PreCheck::Fail { .. }),
+            "P2-02: legacy precheck must reject forged proof:\n{forged}"
+        );
+        assert!(
+            validate_lake_project_lean_file(
+                "Solution.lean",
+                forged,
+                &r.import_allowlist,
+                &[],
+                "statementProp",
+            )
+            .is_err(),
+            "P2-02: Lake project validator must reject forged proof:\n{forged}"
+        );
+    }
+
+    // Statements declaring inside SwarmProofs must also be rejected.
+    let bad_stmt = "def SwarmProofs.Generated.Fake.p : Prop := True\ndef statementProp : Prop := True";
+    assert!(
+        validate_and_compose_target_statement(
+            bad_stmt,
+            "statementProp",
+            CheckMode::ExportKernel,
+            &["SwarmProofs".to_string()],
+        )
+        .is_err(),
+        "P2-02: statement declaring inside SwarmProofs.* must be rejected"
+    );
+}

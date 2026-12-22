@@ -7,6 +7,15 @@ pub struct GlobalInitialized {
     pub treasury: Pubkey,
 }
 
+/// Emitted whenever governance rotates treasury or initiates/completes 2-step
+/// authority transfer (`update_config` / `accept_authority`, P2-03).
+#[event]
+pub struct GlobalConfigUpdated {
+    pub authority: Pubkey,
+    pub pending_authority: Pubkey,
+    pub treasury: Pubkey,
+}
+
 /// Emitted when an extender locks a bond and creates an obligation edge.
 /// The off-chain web-position indexer treats this as a directed edge
 /// extender → recipient, weighted by the extender's own standing.

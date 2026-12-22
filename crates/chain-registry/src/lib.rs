@@ -276,6 +276,10 @@ pub const ETHEREUM_SEPOLIA_CAIP2: &str = "eip155:11155111";
 pub const ETHEREUM_MAINNET_CAIP2: &str = "eip155:1";
 pub const BSC_MAINNET_CAIP2: &str = "eip155:56";
 
+/// Maximum cross-chain FX quote deviation band in basis points (300 bps = 3%, P2-06).
+/// Tightened from 1500 bps (15%) to bound cross-chain SOL/ETH free-option exposure.
+pub const XCHAIN_FX_BAND_BPS: u16 = 300;
+
 /// Testnet stake parity note: 0.05 SOL and 0.0025 ETH are within the
 /// same rough-USD band; exact parity is intentionally NOT enforced
 /// (rates are agreed per-match in the co-signed schedule).
@@ -486,7 +490,7 @@ const REGISTRY: &[ChainEntry] = &[
         rpc_urls: &[
             "https://ethereum-rpc.publicnode.com",
             "https://eth.drpc.org",
-            "https://cloudflare-eth.com",
+            "https://1rpc.io/eth",
         ],
         premium_rpc_secret: Some("eth-mainnet-rpc-url"),
         quorum_m: 2,
@@ -835,7 +839,7 @@ pub const VERIFICATION_TARGETS: &[VerificationChainEntry] = &[
         rpc_urls: &[
             "https://ethereum-rpc.publicnode.com",
             "https://eth.drpc.org",
-            "https://cloudflare-eth.com",
+            "https://1rpc.io/eth",
         ],
         premium_rpc_secret: Some("eth-mainnet-rpc-url"),
         quorum_m: 2,
@@ -1637,5 +1641,35 @@ mod tests {
             read_rpc_urls_with_override(base, Some("https://MAINNET.BASE.ORG:443/v1?key=test"));
         assert_eq!(deduped.len(), base.rpc_urls.len());
         assert_eq!(deduped[0], "https://MAINNET.BASE.ORG:443/v1?key=test");
+    }
+
+    #[test]
+    fn p2_06_ethereum_rpcs_drop_defunct_cloudflare_and_fx_band_is_300() {
+        assert_eq!(XCHAIN_FX_BAND_BPS, 300);
+        for e in all() {
+            for url in e.rpc_urls {
+                assert!(
+                    !url.contains("cloudflare-eth.com"),
+                    "defunct cloudflare-eth.com must not appear in REGISTRY entry {}",
+                    e.chain_id
+                );
+            }
+        }
+        for t in verification_targets() {
+            for url in t.rpc_urls {
+                assert!(
+                    !url.contains("cloudflare-eth.com"),
+                    "defunct cloudflare-eth.com must not appear in VERIFICATION_TARGETS entry {}",
+                    t.chain_id
+                );
+            }
+        }
+        let eth = ChainId::parse(ETHEREUM_MAINNET_CAIP2).unwrap();
+        let e = entry(&eth).expect("Ethereum mainnet in REGISTRY");
+        let t = verification_entry(&eth).expect("Ethereum mainnet in VERIFICATION_TARGETS");
+        assert!(e.rpc_urls.contains(&"https://1rpc.io/eth"));
+        assert!(t.rpc_urls.contains(&"https://1rpc.io/eth"));
+        assert_eq!(e.rpc_urls.len(), 3);
+        assert_eq!(t.rpc_urls.len(), 3);
     }
 }

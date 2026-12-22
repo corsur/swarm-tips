@@ -51,7 +51,12 @@ abstract contract PullPayment is ReentrancyGuard {
     ///      auto-payout is observable exactly like a manual {withdraw}.
     function _settle(address to, uint256 amount) internal {
         if (amount == 0) return;
-        (bool ok,) = payable(to).call{value: amount, gas: _PUSH_GAS}("");
+        bool ok;
+        assembly ("memory-safe") {
+            // Zero-copy call (outsize = 0) prevents EIP-211 RETURNDATACOPY
+            // return-bomb memory-expansion griefing by hostile recipients (P2-01).
+            ok := call(_PUSH_GAS, to, amount, 0, 0, 0, 0)
+        }
         if (ok) {
             emit Withdrawn(to, amount);
         } else {
@@ -86,7 +91,14 @@ abstract contract PullPayment is ReentrancyGuard {
         withdrawable[to] = 0;
         _beforeWithdraw(to, amount);
         emit Withdrawn(to, amount);
-        (bool ok,) = payable(to).call{value: amount}("");
+        bytes memory emptyData = "";
+        bool ok;
+        assembly ("memory-safe") {
+            // Zero-copy call (outsize = 0) prevents EIP-211 RETURNDATACOPY
+            // return-bomb memory-expansion griefing while staying inside
+            // Verity SolidityImport's verified YulMemoryValueCall slice (P2-01).
+            ok := call(gas(), to, amount, add(emptyData, 0x20), mload(emptyData), 0, 0)
+        }
         require(ok, "withdraw failed");
     }
 }

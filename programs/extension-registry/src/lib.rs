@@ -41,6 +41,21 @@ pub mod extension_registry {
         instructions::initialize::initialize(ctx, authority, treasury)
     }
 
+    /// Authority-gated governance rotation (P2-03): rotates treasury immediately
+    /// and/or proposes `pending_authority` for 2-step `accept_authority`.
+    pub fn update_config(
+        ctx: Context<UpdateConfig>,
+        new_authority: Pubkey,
+        new_treasury: Pubkey,
+    ) -> Result<()> {
+        instructions::update_config::update_config(ctx, new_authority, new_treasury)
+    }
+
+    /// Completes a 2-step authority transfer proposed via `update_config`.
+    pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()> {
+        instructions::update_config::accept_authority(ctx)
+    }
+
     /// Extender locks a bond and records an obligation-creating extension to
     /// `recipient`. MVP accepts CapabilityValidation only.
     pub fn submit_extension(

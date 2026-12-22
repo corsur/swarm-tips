@@ -12,16 +12,16 @@ use crate::cert::{
 };
 use crate::errors::CoordinationError;
 use crate::events::{
-    XClaimOpened, XClaimSuperseded, XEquivocationProven, XLocalEquivocationProven, XMatchCreated,
-    XMatchRefunded, XMatchSettled, XPoolDailyCapUpdated, XPoolDeposited, XPoolWithdrawn,
-    XTrancheLocked,
+    XClaimOpened, XClaimSuperseded, XEquivocationProven, XLocalEquivocationProven,
+    XLockOperatorUpdated, XMatchCreated, XMatchRefunded, XMatchSettled, XMirrorLockClamped,
+    XPoolDailyCapUpdated, XPoolDeposited, XPoolWithdrawn, XTrancheLocked,
 };
 use crate::instructions::utils::{
     close_pda, is_intrinsically_uncreditable, resolve_credit_destination, transfer_lamports,
     CreditDestination,
 };
 use crate::state::{
-    GlobalConfig, PlayerProfile, Tournament, XChainMatch, XChainStatus, XPayoutPool,
+    GlobalConfig, PlayerProfile, Tournament, XChainMatch, XChainStatus, XLockOperator, XPayoutPool,
     XPoolDailyWindow,
 };
 use anchor_lang::prelude::*;
@@ -165,6 +165,69 @@ pub fn set_xpool_daily_cap(ctx: Context<SetXPoolDailyCap>, daily_tranche_cap: u6
     Ok(())
 }
 
+pub(crate) fn validate_set_xlock_operator(
+    pool_operator: &Pubkey,
+    lock_operator: &Pubkey,
+) -> Result<()> {
+    // Key separation (P0-06): hot lock_operator must not equal cold pool.operator.
+    // `Pubkey::default()` is allowed to revoke hot-key delegation.
+    require!(lock_operator != pool_operator, CoordinationError::XBadConfig);
+    Ok(())
+}
+
+/// Configure or revoke the dedicated hot `lock_operator` companion PDA for `XPayoutPool` (`P0-06`).
+/// Only the cold `pool.operator` may call this. The hot `lock_operator` is authorized SOLELY
+/// for `lock_xtranche` during the exclusive mirror-lock grace window — NEVER for `xpool_withdraw`.
+pub fn set_xlock_operator(ctx: Context<SetXLockOperator>, lock_operator: Pubkey) -> Result<()> {
+    validate_set_xlock_operator(&ctx.accounts.pool.operator, &lock_operator)?;
+    let op = &mut ctx.accounts.xlock_operator;
+    op.lock_operator = lock_operator;
+    op.bump = ctx.bumps.xlock_operator;
+    emit!(XLockOperatorUpdated {
+        pool: ctx.accounts.pool.key(),
+        lock_operator,
+    });
+    Ok(())
+}
+
+/// Returns `true` iff `cranker` is authorized for `lock_xtranche` operator mirror-lock grace:
+/// either `cranker == pool_operator` (cold operator) OR a canonical, program-owned
+/// `XLockOperator` companion PDA (`[b"xlock_operator", pool]`) is passed in `remaining_accounts`
+/// with `lock_operator == cranker` (non-zero and distinct from `pool_operator`, `P0-06`).
+pub(crate) fn is_authorized_lock_operator(
+    cranker: &Pubkey,
+    pool_key: &Pubkey,
+    pool_operator: &Pubkey,
+    remaining_accounts: &[AccountInfo],
+) -> bool {
+    if cranker == pool_operator {
+        return true;
+    }
+    if remaining_accounts.is_empty() {
+        return false;
+    }
+    let (expected_pda, _) =
+        Pubkey::find_program_address(&[b"xlock_operator", pool_key.as_ref()], &crate::ID);
+    for info in remaining_accounts.iter().take(MAX_XMATCH_FALLBACK_ACCOUNTS) {
+        if info.key() != expected_pda || info.owner != &crate::ID {
+            continue;
+        }
+        let Ok(data) = info.try_borrow_data() else {
+            continue;
+        };
+        let Ok(delegate) = XLockOperator::try_deserialize(&mut &data[..]) else {
+            continue;
+        };
+        if delegate.lock_operator != Pubkey::default()
+            && delegate.lock_operator != *pool_operator
+            && delegate.lock_operator == *cranker
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Match lifecycle — funding and locking
 // ---------------------------------------------------------------------------
@@ -289,7 +352,12 @@ pub fn lock_xtranche(
         xchain_core::can_lock_xtranche(ctx.accounts.xmatch.to_core()),
         CoordinationError::XInvalidStatus
     );
-    let is_operator = ctx.accounts.cranker.key() == ctx.accounts.pool.operator;
+    let is_operator = is_authorized_lock_operator(
+        &ctx.accounts.cranker.key(),
+        &ctx.accounts.pool.key(),
+        &ctx.accounts.pool.operator,
+        ctx.remaining_accounts,
+    );
     let tranche_lamports = verify_lock_authorization(
         &ctx.accounts.xmatch,
         &cert,
@@ -320,6 +388,13 @@ pub fn lock_xtranche(
     let m = &mut ctx.accounts.xmatch;
     m.apply_core(plan.xmatch);
     m.match_live_digest = live_digest;
+    if m.is_mirror_lock_clamped() {
+        emit!(XMirrorLockClamped {
+            match_id: m.match_id,
+            signed_tranche_lamports: tranche_lamports,
+            locked_tranche_lamports: m.tranche_lamports,
+        });
+    }
     emit!(XTrancheLocked {
         match_id: m.match_id,
         tranche_lamports: m.tranche_lamports,
@@ -1272,6 +1347,27 @@ pub struct SetXPoolDailyCap<'info> {
     #[account(mut, seeds = [b"xpool_daily"], bump = daily_window.bump)]
     pub daily_window: Account<'info, XPoolDailyWindow>,
     pub operator: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct SetXLockOperator<'info> {
+    #[account(
+        seeds = [b"xpool"],
+        bump = pool.bump,
+        constraint = pool.operator == operator.key() @ CoordinationError::XBadConfig,
+    )]
+    pub pool: Account<'info, XPayoutPool>,
+    #[account(
+        init_if_needed,
+        payer = operator,
+        space = XLockOperator::SPACE,
+        seeds = [b"xlock_operator", pool.key().as_ref()],
+        bump,
+    )]
+    pub xlock_operator: Account<'info, XLockOperator>,
+    #[account(mut)]
+    pub operator: Signer<'info>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -2614,5 +2710,177 @@ mod chain_tag_tests {
             ZERO_BYTE_RENT
         )
         .is_err());
+    }
+
+    #[test]
+    fn p0_06_xlock_operator_authorizes_lock_grace_only_and_never_xpool_withdraw() {
+        use super::{
+            is_authorized_lock_operator, validate_set_xlock_operator, XLockOperator, XPoolWithdraw,
+            XPoolWithdrawBumps,
+        };
+        use anchor_lang::{prelude::AccountInfo, AccountSerialize, Accounts};
+        use std::collections::BTreeSet;
+
+        let (pool_pda, pool_bump) = Pubkey::find_program_address(&[b"xpool"], &crate::ID);
+        let cold_operator = Pubkey::new_unique();
+        let hot_lock_op = Pubkey::new_unique();
+        let stranger = Pubkey::new_unique();
+        let (xlock_pda, xlock_bump) = Pubkey::find_program_address(
+            &[b"xlock_operator", pool_pda.as_ref()],
+            &crate::ID,
+        );
+
+        // Key separation on set_xlock_operator: hot key cannot equal cold operator,
+        // while distinct hot key and Pubkey::default() (revoke) are accepted.
+        assert!(validate_set_xlock_operator(&cold_operator, &cold_operator).is_err());
+        assert!(validate_set_xlock_operator(&cold_operator, &hot_lock_op).is_ok());
+        assert!(validate_set_xlock_operator(&cold_operator, &Pubkey::default()).is_ok());
+
+        // Cold pool.operator is authorized even with empty remaining_accounts.
+        assert!(is_authorized_lock_operator(
+            &cold_operator,
+            &pool_pda,
+            &cold_operator,
+            &[]
+        ));
+        // Hot lock_operator is NOT authorized without the canonical XLockOperator PDA.
+        assert!(!is_authorized_lock_operator(
+            &hot_lock_op,
+            &pool_pda,
+            &cold_operator,
+            &[]
+        ));
+
+        // Canonical program-owned XLockOperator PDA authorizes hot_lock_op (and not stranger).
+        let xlock_state = XLockOperator {
+            lock_operator: hot_lock_op,
+            bump: xlock_bump,
+        };
+        let mut xlock_data = Vec::new();
+        xlock_state.try_serialize(&mut xlock_data).unwrap();
+        let mut xlock_lamports = 2_000_000u64;
+        let prog_owner = crate::ID;
+        let rem = vec![AccountInfo::new(
+            &xlock_pda,
+            false,
+            false,
+            &mut xlock_lamports,
+            &mut xlock_data,
+            &prog_owner,
+            false,
+            0,
+        )];
+        assert!(is_authorized_lock_operator(
+            &hot_lock_op,
+            &pool_pda,
+            &cold_operator,
+            &rem
+        ));
+        assert!(!is_authorized_lock_operator(
+            &stranger,
+            &pool_pda,
+            &cold_operator,
+            &rem
+        ));
+
+        // Spoofed owner or wrong PDA key is rejected.
+        let fake_owner = Pubkey::new_unique();
+        let mut fake_data = xlock_data.clone();
+        let mut fake_lamports = 2_000_000u64;
+        let fake_rem = vec![AccountInfo::new(
+            &xlock_pda,
+            false,
+            false,
+            &mut fake_lamports,
+            &mut fake_data,
+            &fake_owner,
+            false,
+            0,
+        )];
+        assert!(!is_authorized_lock_operator(
+            &hot_lock_op,
+            &pool_pda,
+            &cold_operator,
+            &fake_rem
+        ));
+
+        // Revoked XLockOperator (Pubkey::default()) rejects everyone except cold_operator.
+        let revoked_state = XLockOperator {
+            lock_operator: Pubkey::default(),
+            bump: xlock_bump,
+        };
+        let mut rev_data = Vec::new();
+        revoked_state.try_serialize(&mut rev_data).unwrap();
+        let mut rev_lamports = 2_000_000u64;
+        let rev_rem = vec![AccountInfo::new(
+            &xlock_pda,
+            false,
+            false,
+            &mut rev_lamports,
+            &mut rev_data,
+            &prog_owner,
+            false,
+            0,
+        )];
+        assert!(!is_authorized_lock_operator(
+            &Pubkey::default(),
+            &pool_pda,
+            &cold_operator,
+            &rev_rem
+        ));
+        assert!(!is_authorized_lock_operator(
+            &hot_lock_op,
+            &pool_pda,
+            &cold_operator,
+            &rev_rem
+        ));
+
+        // Critical isolation check: hot_lock_op MUST NEVER pass XPoolWithdraw::try_accounts!
+        let pool_state = XPayoutPool {
+            operator: cold_operator,
+            operator_signer: [7u8; 20],
+            free_lamports: 100_000_000,
+            locked_lamports: 0,
+            max_tranche_lamports: 50_000_000,
+            max_claim_window_secs: 3_600,
+            skew_margin_secs: 900,
+            bump: pool_bump,
+        };
+        let mut pool_data = Vec::new();
+        pool_state.try_serialize(&mut pool_data).unwrap();
+        let mut pool_lamports = 105_000_000u64;
+        let mut hot_lamports = 1_000_000u64;
+        let mut hot_data = vec![];
+        let sys_owner = anchor_lang::system_program::ID;
+        let withdraw_accounts = vec![
+            AccountInfo::new(
+                &pool_pda,
+                false,
+                true,
+                &mut pool_lamports,
+                &mut pool_data,
+                &prog_owner,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &hot_lock_op,
+                true,
+                true,
+                &mut hot_lamports,
+                &mut hot_data,
+                &sys_owner,
+                false,
+                0,
+            ),
+        ];
+        let mut slice: &[AccountInfo] = &withdraw_accounts;
+        let mut bumps = XPoolWithdrawBumps::default();
+        let mut reallocs = BTreeSet::new();
+        assert!(
+            XPoolWithdraw::try_accounts(&crate::ID, &mut slice, &[], &mut bumps, &mut reallocs)
+                .is_err(),
+            "hot lock_operator MUST NEVER be authorized for xpool_withdraw"
+        );
     }
 }

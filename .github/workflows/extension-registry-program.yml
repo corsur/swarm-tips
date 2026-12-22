@@ -99,6 +99,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: cargo fmt -p extension-registry -- --check
       - run: cargo clippy -p extension-registry --all-targets -- -D warnings
+      - run: cargo test --locked -p extension-registry
 
       - name: Generate throwaway keypair for local validator
         run: |
