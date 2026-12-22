@@ -337,7 +337,7 @@ async fn health_handler() -> Json<HealthResponse> {
 async fn ws_run_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> impl IntoResponse {
     if let Err(reason) = state.auth_policy.verify_headers(&headers) {
         warn!(reason, "rejected mcp-code-sandbox /v1/run caller");
@@ -351,6 +351,11 @@ async fn ws_run_handler(
         )
             .into_response();
     }
+
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     // Non-blocking fail-fast bulkhead so slow/flooding callers never OOM the pod.
     let Ok(permit) = state.run_slots.clone().try_acquire_owned() else {
@@ -651,32 +656,9 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
-    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
-    use aws_lc_rs::rsa::{KeyPair, KeySize};
     use axum::http::header::AUTHORIZATION;
     use axum::http::{HeaderMap, HeaderValue};
-    use jsonwebtoken::{EncodingKey, Header};
-
-    fn generate_rs256_pair(kid: &str) -> (EncodingKey, String) {
-        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
-        let kp = KeyPair::generate(KeySize::Rsa2048).expect("generate ephemeral rsa-2048");
-        let pkcs8 = AsDer::<Pkcs8V1Der<'static>>::as_der(&kp).expect("pkcs8 der");
-        let b64 = base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref());
-        let mut pem = String::from(concat!("-----BEGIN ", "PRIVATE KEY-----\n"));
-        for chunk in b64.as_bytes().chunks(64) {
-            pem.push_str(std::str::from_utf8(chunk).expect("ascii b64"));
-            pem.push('\n');
-        }
-        pem.push_str(concat!("-----END ", "PRIVATE KEY-----\n"));
-        let enc = EncodingKey::from_rsa_pem(pem.as_bytes()).expect("rsa encoding key");
-        let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&enc, Algorithm::RS256)
-            .expect("extract rsa jwk");
-        jwk.common.key_id = Some(kid.to_string());
-        jwk.common.public_key_use = Some(PublicKeyUse::Signature);
-        jwk.common.key_algorithm = Some(KeyAlgorithm::RS256);
-        let jwks_json = serde_json::json!({ "keys": [jwk] }).to_string();
-        (enc, jwks_json)
-    }
+    use swarm_testkit::oidc::TestOidcIdp;
 
     fn bearer_headers(token: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -687,23 +669,12 @@ mod auth_tests {
         h
     }
 
-    fn now_secs() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_secs() as i64
-    }
-
-    fn sign_claims(enc: &EncodingKey, kid: &str, claims: &serde_json::Value) -> String {
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some(kid.to_string());
-        jsonwebtoken::encode(&header, claims, enc).expect("sign rs256 jwt")
-    }
-
-    #[test]
-    fn cloud_run_iam_policy_enforces_rs256_jwt_claims_and_static_jwks_signature() {
-        let (enc, jwks_json) = generate_rs256_pair("sandbox-kid-1");
-        let keys = SandboxAuthPolicy::parse_jwks_json(&jwks_json).expect("parse jwks");
+    #[tokio::test]
+    async fn cloud_run_iam_policy_enforces_rs256_jwt_claims_rotation_and_jwks_signature() {
+        let idp = TestOidcIdp::new("sandbox-kid-1")
+            .with_rotated_key("sandbox-kid-2")
+            .await;
+        let keys = SandboxAuthPolicy::parse_jwks_json(&idp.jwks_json()).expect("parse jwks");
         let aud = "https://mcp-code-sandbox-example.a.run.app";
         let sa = "backend@coordination-game-prod.iam.gserviceaccount.com";
 
@@ -718,17 +689,7 @@ mod auth_tests {
             static_keys: None,
         };
 
-        let valid_token = sign_claims(
-            &enc,
-            "sandbox-kid-1",
-            &serde_json::json!({
-                "iss": "https://accounts.google.com",
-                "aud": aud,
-                "exp": now_secs() + 300,
-                "email": sa,
-                "email_verified": true,
-            }),
-        );
+        let valid_token = idp.mint_valid(aud, sa);
         assert!(crypto_policy
             .verify_headers(&bearer_headers(&valid_token))
             .is_ok());
@@ -736,87 +697,35 @@ mod auth_tests {
             .verify_headers(&bearer_headers(&valid_token))
             .is_ok());
 
-        // Garbage / non-JWT bearer must be rejected (closing has_non_empty_bearer gap).
-        assert!(gfe_policy
-            .verify_headers(&bearer_headers("not-a-jwt"))
-            .is_err());
-
-        // Tampered signature must be rejected by static-JWKS RS256 verification.
-        let mut parts: Vec<&str> = valid_token.split('.').collect();
-        parts[2] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let tampered = parts.join(".");
+        // Rotated secondary kid is also accepted by static JWKS.
+        let rotated_token = idp.mint_with_secondary_key(aud, sa);
         assert!(crypto_policy
-            .verify_headers(&bearer_headers(&tampered))
-            .is_err());
+            .verify_headers(&bearer_headers(&rotated_token))
+            .is_ok());
 
-        // Expired token rejected.
-        let expired = sign_claims(
-            &enc,
-            "sandbox-kid-1",
-            &serde_json::json!({
-                "iss": "https://accounts.google.com",
-                "aud": aud,
-                "exp": now_secs() - 600,
-                "email": sa,
-                "email_verified": true,
-            }),
-        );
-        assert!(crypto_policy
-            .verify_headers(&bearer_headers(&expired))
-            .is_err());
-        assert!(gfe_policy
-            .verify_headers(&bearer_headers(&expired))
-            .is_err());
+        // Missing Authorization header must fail closed.
+        assert!(crypto_policy.verify_headers(&HeaderMap::new()).is_err());
+        assert!(gfe_policy.verify_headers(&HeaderMap::new()).is_err());
 
-        // Wrong audience & wrong service account rejected.
-        let wrong_aud = sign_claims(
-            &enc,
-            "sandbox-kid-1",
-            &serde_json::json!({
-                "iss": "https://accounts.google.com",
-                "aud": "https://wrong.a.run.app",
-                "exp": now_secs() + 300,
-                "email": sa,
-                "email_verified": true,
-            }),
-        );
-        assert!(gfe_policy
-            .verify_headers(&bearer_headers(&wrong_aud))
-            .is_err());
-
-        let wrong_sa = sign_claims(
-            &enc,
-            "sandbox-kid-1",
-            &serde_json::json!({
-                "iss": "https://accounts.google.com",
-                "aud": aud,
-                "exp": now_secs() + 300,
-                "email": "attacker@coordination-game-prod.iam.gserviceaccount.com",
-                "email_verified": true,
-            }),
-        );
-        assert!(crypto_policy
-            .verify_headers(&bearer_headers(&wrong_sa))
-            .is_err());
-        assert!(gfe_policy
-            .verify_headers(&bearer_headers(&wrong_sa))
-            .is_err());
-
-        // HS256 / non-RS256 token rejected.
-        let hs_token = jsonwebtoken::encode(
-            &Header::new(Algorithm::HS256),
-            &serde_json::json!({
-                "iss": "https://accounts.google.com",
-                "aud": aud,
-                "exp": now_secs() + 300,
-                "email": sa,
-                "email_verified": true,
-            }),
-            &EncodingKey::from_secret(b"secret"),
-        )
-        .expect("hs256");
-        assert!(gfe_policy
-            .verify_headers(&bearer_headers(&hs_token))
-            .is_err());
+        // Every fail-closed negative case (opaque "Bearer test", tampered sig, expired,
+        // wrong aud, wrong iss, wrong SA, unverified email, unknown kid, HS256 downgrade)
+        // MUST be rejected by cryptographic static-JWKS verification.
+        for (case_name, bad_token) in idp.negative_cases(aud, sa) {
+            assert!(
+                crypto_policy
+                    .verify_headers(&bearer_headers(&bad_token))
+                    .is_err(),
+                "crypto_policy must reject negative OIDC case `{case_name}`"
+            );
+            // GFE claims-only mode must also reject every non-signature-only failure.
+            if !matches!(case_name, "tampered_signature" | "unknown_kid") {
+                assert!(
+                    gfe_policy
+                        .verify_headers(&bearer_headers(&bad_token))
+                        .is_err(),
+                    "gfe_policy must reject negative OIDC case `{case_name}`"
+                );
+            }
+        }
     }
 }

@@ -31,7 +31,6 @@ tracing-subscriber = { workspace = true }
 url = "2.5"
 
 [dev-dependencies]
-aws-lc-rs = "1"
-base64 = "0.22"
 safe-http-fetch = { workspace = true, features = ["test-loopback"] }
+swarm-testkit = { path = "../swarm-testkit" }
 wiremock = "0.6"

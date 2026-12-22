@@ -82,7 +82,8 @@
     "./vow": "VOW v1 portable attestation verifier",
     "./x402": "Unified x402 v2 payment challenge parser & C9-capped Base/Solana signer",
     "./evm": "EVM EIP-191 & RegistryEscrow helpers",
-    "./evm/testing": "EVM testing and local fixture helpers"
+    "./evm/testing": "EVM testing and local fixture helpers",
+    "./testing": "Zero-Web3 pure-HTTP OpenAPI 3.1 contract-validated fetch mock and nullable fuzzer helpers"
   },
   "subpaths": {
     "shillbot": "@swarm-tips/client/shillbot",
@@ -100,7 +101,8 @@
     "inbox": "@swarm-tips/client/inbox",
     "vow": "@swarm-tips/client/vow",
     "x402": "@swarm-tips/client/x402",
-    "swarm": "@swarm-tips/client/swarm"
+    "swarm": "@swarm-tips/client/swarm",
+    "testing": "@swarm-tips/client/testing"
   },
   "idls": {
     "shillbot": "@swarm-tips/client/idl/shillbot",
