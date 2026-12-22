@@ -2,6 +2,7 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { Keypair } from "@solana/web3.js";
 import {
+  CLIENT_VERSION,
   SUPPORT_MAILBOX_SOL,
   createSwarmAgent,
   fromSolanaKeypair,
@@ -84,7 +85,7 @@ async function main(): Promise<void> {
           : "")
     );
     console.log(
-      `Scaffold locally: npx -y @swarm-tips/client@0.4.40 tasks init ${id} --dir ./work`
+      `Scaffold locally: npx -y @swarm-tips/client@${CLIENT_VERSION} tasks init ${id} --dir ./work`
     );
     if (live) {
       // Platform 10/11 Open Competition (M2) is $0-gas direct submit (NEVER call claimAndExecute or retired onboard()).

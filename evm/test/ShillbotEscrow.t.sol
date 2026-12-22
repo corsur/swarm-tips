@@ -69,7 +69,8 @@ contract ShillbotEscrowTest is BoundaryBattery {
             challengeBondMultiplier: BOND_MULTIPLIER,
             bondSlashTreasuryBps: BOND_SLASH_BPS,
             minEscrowWei: 0.001 ether,
-            maxEscrowWei: 100 ether
+            maxEscrowWei: 100 ether,
+            maxConcurrentClaims: 10
         });
     }
 
@@ -236,6 +237,15 @@ contract ShillbotEscrowTest is BoundaryBattery {
         _expectBadConfig(cfg);
         cfg = _cfg();
         cfg.minEscrowWei = 0;
+        _expectBadConfig(cfg);
+        cfg = _cfg();
+        cfg.minEscrowWei = 9_999;
+        _expectBadConfig(cfg);
+        cfg = _cfg();
+        cfg.maxConcurrentClaims = 0;
+        _expectBadConfig(cfg);
+        cfg = _cfg();
+        cfg.maxConcurrentClaims = 101;
         _expectBadConfig(cfg);
         cfg = _cfg();
         cfg.maxEscrowWei = cfg.minEscrowWei - 1;
@@ -1403,5 +1413,44 @@ contract ShillbotEscrowTest is BoundaryBattery {
 
         vm.expectRevert(ChainTagged.BadChainTag.selector);
         new ShillbotEscrow(keccak256("eip155:31337"), owner, _cfg());
+    }
+
+    function test_P1_06_minEscrowFloor10000AndMaxConcurrentClaimsEnforced() public {
+        // 1) minEscrowWei == 10_000 accepted and produces non-zero fee at 1% (100 bps).
+        ShillbotEscrow.Config memory cfg = _cfg();
+        cfg.minEscrowWei = 10_000;
+        cfg.maxConcurrentClaims = 2;
+        vm.prank(owner);
+        esc.setConfig(cfg);
+        assertEq(esc.minEscrowWei(), 10_000);
+        assertEq(esc.maxConcurrentClaims(), 2);
+
+        // 2) Worker can hold at most maxConcurrentClaims (2) Claimed tasks simultaneously.
+        uint64 id0 = _create(1, false);
+        uint64 id1 = _create(1, false);
+        uint64 id2 = _create(1, false);
+
+        _claim(id0);
+        _claim(id1);
+        assertEq(esc.workerActiveClaims(worker), 2);
+
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.MaxConcurrentClaimsExceeded.selector);
+        esc.claimTask(id2);
+
+        // Submitting id0 frees a claim slot so id2 can be claimed.
+        _submit(id0);
+        assertEq(esc.workerActiveClaims(worker), 1);
+        _claim(id2);
+        assertEq(esc.workerActiveClaims(worker), 2);
+
+        // Expiring Claimed id1 frees a claim slot; expiring Submitted id0 does NOT double-decrement.
+        vm.warp(block.timestamp + 3 days + 1);
+        esc.expireTask(id1);
+        assertEq(esc.workerActiveClaims(worker), 1, "Claimed expiry decrements active claims");
+        esc.expireTask(id0);
+        assertEq(esc.workerActiveClaims(worker), 1, "Submitted expiry does not double-decrement");
+        esc.expireTask(id2);
+        assertEq(esc.workerActiveClaims(worker), 0, "all claims cleanly released");
     }
 }

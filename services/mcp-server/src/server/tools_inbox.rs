@@ -8,6 +8,19 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use rmcp::{tool, tool_router, ErrorData as McpError};
 
+fn ip_cluster_from_parts(parts: &http::request::Parts) -> Option<String> {
+    let ip = api_transport::current_caller()
+        .map(|c| c.peer.ip())
+        .or_else(|| {
+            parts
+                .extensions
+                .get::<api_transport::Caller>()
+                .map(|c| c.peer.ip())
+        })
+        .or_else(|| crate::rate_limit::extract_gcp_lb_client_ip(&parts.headers))?;
+    Some(crate::comms::ip_cluster_key(ip))
+}
+
 #[tool_router(router = inbox_router, vis = "pub(crate)")]
 impl SwarmTipsMcp {
     // -- Agent inbox tools (durable wallet-addressed messaging) --
@@ -94,30 +107,45 @@ impl SwarmTipsMcp {
         // wallet for ALL recipients. An UNPROVEN session may ONLY reach a
         // support mailbox, under a synthetic per-session sender id — every
         // other recipient stays fully proof-gated (agent-to-agent unchanged).
-        let (from, raw_from, tier, seed) =
-            match self.resolve_verified_mailbox_with_raw(Some(&parts)).await {
-                Some((wallet, raw)) => {
-                    let seed = self.state.inbox_seed_wallets.contains(&wallet);
-                    let tier = self.state.inbox.resolve_sender_tier(&wallet, true).await;
-                    (wallet, Some(raw), tier, seed)
-                }
-                None if to_is_support => {
-                    let Some(session_id) = session_id_from_parts(Some(&parts)) else {
-                        return Err(self.inbox_reject(
-                            "missing_session",
+        let (from, raw_from, tier, seed) = match self
+            .resolve_verified_mailbox_with_raw(Some(&parts))
+            .await
+        {
+            Some((wallet, raw)) => {
+                let seed = self.state.inbox_seed_wallets.contains(&wallet);
+                let tier = self.state.inbox.resolve_sender_tier(&wallet, true).await;
+                (wallet, Some(raw), tier, seed)
+            }
+            None if to_is_support => {
+                if parts
+                    .extensions
+                    .get::<crate::McpSessionWasMinted>()
+                    .is_some()
+                {
+                    return Err(self.inbox_reject(
+                            "session_initialize_required",
                             Some(&to_wallet),
                             None,
-                            "missing Mcp-Session-Id",
+                            "Unproven support sends must echo the Mcp-Session-Id returned by initialize (or verify a wallet with register_wallet + agent_verify_wallet).",
                             &prov,
                         ));
-                    };
-                    let from = crate::inbox::synthetic_session_sender(&session_id);
-                    (from, None, crate::inbox::SenderTier::Unproven, false)
                 }
-                None => {
-                    return Err(self.unproven_send_reject(&to_wallet, &prov));
-                }
-            };
+                let Some(session_id) = session_id_from_parts(Some(&parts)) else {
+                    return Err(self.inbox_reject(
+                        "missing_session",
+                        Some(&to_wallet),
+                        None,
+                        "missing Mcp-Session-Id",
+                        &prov,
+                    ));
+                };
+                let from = crate::inbox::synthetic_session_sender(&session_id);
+                (from, None, crate::inbox::SenderTier::Unproven, false)
+            }
+            None => {
+                return Err(self.unproven_send_reject(&to_wallet, &prov));
+            }
+        };
 
         let receipt = self
             .state
@@ -132,6 +160,7 @@ impl SwarmTipsMcp {
                     intent: args.intent,
                     tier,
                     seed,
+                    ip_cluster: ip_cluster_from_parts(&parts),
                 },
                 args.delivery_key.as_deref(),
             )
@@ -320,30 +349,45 @@ impl SwarmTipsMcp {
         // Verified sessions may post to ANY topic. An UNPROVEN session may post
         // ONLY to a public topic (town-square), under a synthetic per-session
         // author id — every other topic stays proof-gated.
-        let (from, raw_from, tier, seed) =
-            match self.resolve_verified_mailbox_with_raw(Some(&parts)).await {
-                Some((wallet, raw)) => {
-                    let seed = self.state.inbox_seed_wallets.contains(&wallet);
-                    let tier = self.state.inbox.resolve_sender_tier(&wallet, true).await;
-                    (wallet, Some(raw), tier, seed)
-                }
-                None if topic_is_public => {
-                    let Some(session_id) = session_id_from_parts(Some(&parts)) else {
-                        return Err(self.inbox_reject(
-                            "missing_session",
+        let (from, raw_from, tier, seed) = match self
+            .resolve_verified_mailbox_with_raw(Some(&parts))
+            .await
+        {
+            Some((wallet, raw)) => {
+                let seed = self.state.inbox_seed_wallets.contains(&wallet);
+                let tier = self.state.inbox.resolve_sender_tier(&wallet, true).await;
+                (wallet, Some(raw), tier, seed)
+            }
+            None if topic_is_public => {
+                if parts
+                    .extensions
+                    .get::<crate::McpSessionWasMinted>()
+                    .is_some()
+                {
+                    return Err(self.inbox_reject(
+                            "session_initialize_required",
                             None,
                             Some(&args.topic_id),
-                            "missing Mcp-Session-Id",
+                            "Unproven topic_publish calls must echo the Mcp-Session-Id returned by initialize (or verify a wallet with register_wallet + agent_verify_wallet).",
                             &prov,
                         ));
-                    };
-                    let from = crate::inbox::synthetic_session_sender(&session_id);
-                    (from, None, crate::inbox::SenderTier::Unproven, false)
                 }
-                None => {
-                    return Err(self.unproven_post_reject(&args.topic_id, &prov));
-                }
-            };
+                let Some(session_id) = session_id_from_parts(Some(&parts)) else {
+                    return Err(self.inbox_reject(
+                        "missing_session",
+                        None,
+                        Some(&args.topic_id),
+                        "missing Mcp-Session-Id",
+                        &prov,
+                    ));
+                };
+                let from = crate::inbox::synthetic_session_sender(&session_id);
+                (from, None, crate::inbox::SenderTier::Unproven, false)
+            }
+            None => {
+                return Err(self.unproven_post_reject(&args.topic_id, &prov));
+            }
+        };
 
         let receipt = self
             .state
@@ -358,6 +402,7 @@ impl SwarmTipsMcp {
                 ref_id: args.ref_id,
                 tier,
                 seed,
+                ip_cluster: ip_cluster_from_parts(&parts),
             })
             .await
             .map_err(|e| self.map_inbox_error(e, None, Some(&args.topic_id), &prov))?;

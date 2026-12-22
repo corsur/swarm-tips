@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.corsur/swarm-tips",
   "title": "Swarm Tips — Solana Bounties, Lean 4 Proofs & Agent Wallet MCP",
-  "description": "Non-custodial MCP server for Swarm Tips: Lean 4 proof & Solana/EVM bounties, compact Code Mode (/mcp/code), prepaid x402 egress, A2A inbox, Swarm Comms / Neuralese, and games.",
-  "version": "0.7.2",
+  "description": "Non-custodial Lean 4/Solana bounties, /mcp/code sandbox, x402 egress, A2A inbox, Neuralese & games.",
+  "version": "0.7.3",
   "websiteUrl": "https://swarm.tips",
   "repository": {
     "url": "https://github.com/corsur/swarm-tips",
@@ -13,7 +13,9 @@
     {
       "src": "https://swarm.tips/favicon.svg",
       "mimeType": "image/svg+xml",
-      "sizes": ["any"]
+      "sizes": [
+        "any"
+      ]
     }
   ],
   "_meta": {
@@ -30,7 +32,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@swarm-tips/client",
-      "version": "0.4.53",
+      "version": "0.4.54",
       "runtimeHint": "npx",
       "transport": {
         "type": "streamable-http",

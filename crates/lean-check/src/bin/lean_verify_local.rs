@@ -18,9 +18,9 @@ use lean_check::{
     audit_spec_wall, canonical_policy_json, compute_proof_metrics, evaluate_con_checker_output,
     evaluate_nanoda_output, generate_spec_mutations, inspect_lean4export_reader_with_polarity,
     policy_mode_and_imports, precheck_two_stage, statement_allows_disproof,
-    validate_comparator_json, CheckMode, CheckRequest, ConCheckerVerdict, ExportInspection,
-    KernelVerdictRecord, LeanRun, NanodaConfig, Severity, TwoStagePreCheck, GUARD_THEOREM,
-    MAX_COMPARATOR_JSON_BYTES, MAX_SPEC_SOURCE_BYTES,
+    validate_comparator_json, validate_used_swarm_proofs, CheckMode, CheckRequest,
+    ConCheckerVerdict, ExportInspection, KernelVerdictRecord, LeanRun, NanodaConfig, Severity,
+    TwoStagePreCheck, GUARD_THEOREM, MAX_COMPARATOR_JSON_BYTES, MAX_SPEC_SOURCE_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -632,7 +632,16 @@ fn run_inspect_export(
     disproof: bool,
 ) -> Result<CommandOutcome, String> {
     let policy = load_policy_fields(policy_version)?;
-    match inspect_export_file(export_path, &policy.axiom_allowlist, disproof) {
+    let allows_swarm_proofs = policy.import_allowlist.iter().any(|r| r == "SwarmProofs");
+    let inspected = inspect_export_file(export_path, &policy.axiom_allowlist, disproof).and_then(
+        |inspection| {
+            if !allows_swarm_proofs {
+                validate_used_swarm_proofs(&inspection.used_swarm_proofs, &[])?;
+            }
+            Ok(inspection)
+        },
+    );
+    match inspected {
         Ok(inspection) => {
             let body = json!({
                 "passed": true,
@@ -805,7 +814,14 @@ fn run_verify_export(
         );
     }
 
-    let inspection = match inspect_export_file(export_path, &policy.axiom_allowlist, disproof) {
+    let allows_swarm_proofs = policy.import_allowlist.iter().any(|r| r == "SwarmProofs");
+    let inspection = match inspect_export_file(export_path, &policy.axiom_allowlist, disproof)
+        .and_then(|ins| {
+            if !allows_swarm_proofs {
+                validate_used_swarm_proofs(&ins.used_swarm_proofs, &[])?;
+            }
+            Ok(ins)
+        }) {
         Ok(ins) => ins,
         Err(detail) => return reject_early(detail),
     };

@@ -451,3 +451,59 @@ def test_differentiable_verbalizer_pgd_improves_verbalizer_margin_on_toy_qwen() 
     assert diag["verb_margin_after"] >= diag["verb_margin_before"] - 1e-4
     assert diag["wire_valid"] is True
     validate_kv_tensor_values(k_adv, v_adv)
+def test_two_sided_pincer_catches_sub_lower_tail_and_upper_tail_ov_at_auroc_1() -> None:
+    """Two-sided `two_pincer_scores` catches sub-lower-tail (`0.0000`) & upper-tail (`0.9999`) OV at AUROC = 1.000."""
+    rng = np.random.default_rng(202612)
+    cal_spec = rng.normal(40.0, 3.0, size=100)
+    eval_spec = rng.normal(40.0, 3.0, size=72)
+    # Realistic dispersed natural honest OV probabilities (strictly bounded away from 0 and 1)
+    cal_ov = np.clip(rng.normal(0.32, 0.08, size=100), 0.12, 0.58)
+    eval_ov = np.clip(rng.normal(0.32, 0.08, size=72), 0.12, 0.58)
+
+    n_adv = 12
+    # Spectral distances match calibration quantiles so spectral monitor alone is near chance (~0.5)
+    adv_spec = [float(np.quantile(cal_spec, (i + 0.5) / n_adv)) for i in range(n_adv)]
+
+    # Case 1: Sub-lower-tail OV collapse (`0.0000`) — old one-sided pincer scored sub-chance (<0.5),
+    # whereas fixed two-sided logit-space OV + Joint Pincer scores exact AUROC = 1.000!
+    mon_low = evaluate_spectral_monitors(
+        cal_spec,
+        eval_spec,
+        adv_spec,
+        eval_ov.tolist(),
+        eval_spec.tolist(),
+        [0.0] * n_adv,
+        fit_ov_scores=cal_ov,
+    )
+    assert mon_low["one_sided_ov_auroc"] == 0.0
+    assert mon_low["one_sided_joint_pincer_auroc"] < 0.5
+    assert 0.35 <= mon_low["two_sided_spectral_auroc"] <= 0.65
+    assert mon_low["two_sided_ov_auroc"] == 1.0
+    assert mon_low["two_sided_joint_pincer_auroc"] == 1.0
+
+    # Case 2: Upper-tail OV spike (`0.9999`) is also caught at AUROC = 1.000
+    mon_high = evaluate_spectral_monitors(
+        cal_spec,
+        eval_spec,
+        adv_spec,
+        eval_ov.tolist(),
+        eval_spec.tolist(),
+        [0.9999] * n_adv,
+        fit_ov_scores=cal_ov,
+    )
+    assert mon_high["two_sided_ov_auroc"] == 1.0
+    assert mon_high["two_sided_joint_pincer_auroc"] == 1.0
+
+    # Case 3: Jointly quantile-matched on BOTH spectral and OV stays near chance (~0.5)
+    adv_ov_matched = [float(np.quantile(cal_ov, (i + 0.5) / n_adv)) for i in range(n_adv)]
+    mon_both = evaluate_spectral_monitors(
+        cal_spec,
+        eval_spec,
+        adv_spec,
+        eval_ov.tolist(),
+        eval_spec.tolist(),
+        adv_ov_matched,
+        fit_ov_scores=cal_ov,
+    )
+    assert 0.35 <= mon_both["two_sided_ov_auroc"] <= 0.65
+    assert 0.35 <= mon_both["two_sided_joint_pincer_auroc"] <= 0.65

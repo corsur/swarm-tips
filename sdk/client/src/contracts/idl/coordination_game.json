@@ -3157,6 +3157,84 @@
       ]
     },
     {
+      "name": "set_xlock_operator",
+      "discriminator": [
+        183,
+        226,
+        82,
+        10,
+        168,
+        103,
+        126,
+        58
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "xlock_operator",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  108,
+                  111,
+                  99,
+                  107,
+                  95,
+                  111,
+                  112,
+                  101,
+                  114,
+                  97,
+                  116,
+                  111,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              }
+            ]
+          }
+        },
+        {
+          "name": "operator",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "lock_operator",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
       "name": "set_xpool_daily_cap",
       "discriminator": [
         139,
@@ -4164,6 +4242,19 @@
       ]
     },
     {
+      "name": "XLockOperator",
+      "discriminator": [
+        159,
+        175,
+        255,
+        181,
+        30,
+        21,
+        232,
+        49
+      ]
+    },
+    {
       "name": "XPayoutPool",
       "discriminator": [
         78,
@@ -4465,6 +4556,19 @@
       ]
     },
     {
+      "name": "XLockOperatorUpdated",
+      "discriminator": [
+        228,
+        185,
+        93,
+        192,
+        148,
+        130,
+        21,
+        225
+      ]
+    },
+    {
       "name": "XMatchCreated",
       "discriminator": [
         138,
@@ -4501,6 +4605,19 @@
         150,
         152,
         100
+      ]
+    },
+    {
+      "name": "XMirrorLockClamped",
+      "discriminator": [
+        145,
+        141,
+        105,
+        73,
+        135,
+        158,
+        88,
+        152
       ]
     },
     {
@@ -6063,6 +6180,38 @@
       }
     },
     {
+      "name": "XLockOperator",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "lock_operator",
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "XLockOperatorUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "lock_operator",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
       "name": "XMatchCreated",
       "type": {
         "kind": "struct",
@@ -6132,6 +6281,31 @@
           },
           {
             "name": "to_treasury",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "XMirrorLockClamped",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "match_id",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "signed_tranche_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "locked_tranche_lamports",
             "type": "u64"
           }
         ]

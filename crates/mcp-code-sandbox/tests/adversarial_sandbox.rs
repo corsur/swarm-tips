@@ -13,7 +13,9 @@ use mcp_code_sandbox::protocol::{
     HealthResponse, SandboxRunLimits, SandboxToHostFrame, StartRequest, HARD_MAX_SCRIPT_BYTES,
     SANDBOX_ENGINE_ID,
 };
-use mcp_code_sandbox::server::{build_router, AppState, DEFAULT_MAX_CONCURRENT_RUNS};
+use mcp_code_sandbox::server::{
+    build_router, AppState, SandboxAuthPolicy, DEFAULT_MAX_CONCURRENT_RUNS,
+};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -25,7 +27,8 @@ struct TestServer {
 
 async fn spawn_test_server(max_concurrent_runs: usize) -> TestServer {
     let engine = SandboxEngine::new().expect("SandboxEngine::new must succeed");
-    let state = AppState::new(engine, max_concurrent_runs);
+    let state =
+        AppState::new(engine, max_concurrent_runs).with_auth_policy(SandboxAuthPolicy::Disabled);
     let app = build_router(state);
 
     let listener = TcpListener::bind("127.0.0.1:0")

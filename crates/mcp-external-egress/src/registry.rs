@@ -690,6 +690,95 @@ impl ProviderRegistry {
     }
 }
 
+/// Maximum number of URLs accepted in a single Tavily `/extract` request (`P0-09`).
+pub const MAX_TAVILY_EXTRACT_URLS: usize = 20;
+
+/// Compute dynamic payload-aware micro-USDC cost for a validated egress call (`P0-09`).
+///
+/// For `tavily_search`, inspects the JSON POST payload so multi-URL `/extract` batches
+/// and `advanced` depth modes cannot be under-billed below upstream COGS:
+/// - `/extract`: `base * ceil(urls.len() / 5) * (2 if extract_depth == "advanced" else 1)`
+///   (capped at `MAX_TAVILY_EXTRACT_URLS = 20`).
+/// - `/search`: `base * (2 if search_depth == "advanced" else 1)`.
+///
+/// Rejects non-object bodies or non-JSON content types on `tavily_search` so callers
+/// cannot smuggle expensive parameters past payload inspection.
+pub fn compute_request_cost_micro_usdc(
+    provider_id: &str,
+    base_unit_cost_micro_usdc: u64,
+    normalized_path: &str,
+    body: Option<&serde_json::Value>,
+    caller_content_type: Option<&str>,
+) -> Result<u64, String> {
+    if provider_id != "tavily_search" {
+        return Ok(base_unit_cost_micro_usdc);
+    }
+    if let Some(ct) = caller_content_type {
+        if !ct.to_ascii_lowercase().contains("json") {
+            return Err("tavily_search requires application/json content-type".to_string());
+        }
+    }
+    let Some(obj) = body.and_then(|v| v.as_object()) else {
+        return Err("tavily_search requires a JSON object request body".to_string());
+    };
+
+    let is_extract = normalized_path == "/extract" || normalized_path.starts_with("/extract/");
+    let is_search = normalized_path == "/search" || normalized_path.starts_with("/search/");
+
+    if is_extract {
+        let url_count: u64 = match obj.get("urls") {
+            Some(serde_json::Value::Array(arr)) => {
+                if arr.is_empty() {
+                    return Err("tavily /extract requires a non-empty `urls` array".to_string());
+                }
+                if arr.len() > MAX_TAVILY_EXTRACT_URLS {
+                    return Err(format!(
+                        "tavily /extract supports at most {MAX_TAVILY_EXTRACT_URLS} urls per request (got {})",
+                        arr.len()
+                    ));
+                }
+                u64::try_from(arr.len()).unwrap_or(MAX_TAVILY_EXTRACT_URLS as u64)
+            }
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => 1,
+            _ => {
+                return Err(format!(
+                    "tavily /extract requires `urls` (non-empty string or array of 1..={MAX_TAVILY_EXTRACT_URLS} URLs)"
+                ));
+            }
+        };
+        let depth_mult: u64 = match obj.get("extract_depth") {
+            None | Some(serde_json::Value::Null) => 1,
+            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("basic") => 1,
+            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("advanced") => 2,
+            _ => {
+                return Err(
+                    "tavily /extract `extract_depth` must be \"basic\" or \"advanced\"".to_string(),
+                );
+            }
+        };
+        let batches = url_count.div_ceil(5).max(1);
+        return Ok(base_unit_cost_micro_usdc
+            .saturating_mul(batches)
+            .saturating_mul(depth_mult));
+    }
+
+    if is_search {
+        let depth_mult: u64 = match obj.get("search_depth") {
+            None | Some(serde_json::Value::Null) => 1,
+            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("basic") => 1,
+            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("advanced") => 2,
+            _ => {
+                return Err(
+                    "tavily /search `search_depth` must be \"basic\" or \"advanced\"".to_string(),
+                );
+            }
+        };
+        return Ok(base_unit_cost_micro_usdc.saturating_mul(depth_mult));
+    }
+
+    Ok(base_unit_cost_micro_usdc)
+}
+
 /// Default declarative external tool provider catalog.
 pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
     vec![
@@ -701,7 +790,8 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             allowed_methods: vec!["GET".to_string()],
             max_req_bytes: 0,
             max_resp_bytes: 262_144,
-            unit_cost_micro_usdc: 5_000,
+            // +50% positive margin over $0.005 Brave Search COGS (`P0-09`).
+            unit_cost_micro_usdc: 7_500,
             timeout_ms: 10_000,
             auth_env_var: Some("BRAVE_SEARCH_API_KEY".to_string()),
             auth_required: true,
@@ -718,7 +808,8 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             allowed_methods: vec!["POST".to_string()],
             max_req_bytes: 16_384,
             max_resp_bytes: 262_144,
-            unit_cost_micro_usdc: 10_000,
+            // +50% positive margin over $0.008 Tavily basic credit COGS (`P0-09`).
+            unit_cost_micro_usdc: 12_000,
             timeout_ms: 15_000,
             auth_env_var: Some("TAVILY_API_KEY".to_string()),
             auth_required: true,

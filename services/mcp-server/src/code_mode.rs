@@ -24,6 +24,7 @@
 //!   `mcp-external-egress`, with bidirectional private-data taint isolation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -115,6 +116,15 @@ pub const EXECUTE_CODE_BLOCKED_TOOLS: &[&str] = &[
     "agent_send_latent_packet",
     "shillbot_submit_tx",
     "game_submit_tx",
+];
+
+/// Safe `Economics::Earn` mutation tools that ONLY submit off-chain attempts or build
+/// unsigned transactions (local signing + `shillbot_submit_tx` broadcast stay outside
+/// `execute_code`). Permitted when `allow_mutations = true` (`P0-10` / `P2-09`).
+pub const EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS: &[&str] = &[
+    "shillbot_submit_work",
+    "shillbot_verify_task",
+    "shillbot_finalize_task",
 ];
 
 /// Tool names whose payloads may carry untrusted third-party bodies/content (`P2-M5`, `P3-H9`).
@@ -223,8 +233,9 @@ pub const HARD_MAX_EXTERNAL_CALL_COST_MICRO_USDC: u64 = 250_000;
 pub const DEFAULT_RUN_EXTERNAL_COST_MICRO_USDC: u64 = 50_000;
 /// Hard cumulative per-script external spend cap in micro-USDC (`$1.00`).
 pub const HARD_MAX_RUN_EXTERNAL_COST_MICRO_USDC: u64 = 1_000_000;
-/// Short reservation TTL (60s) so even a hard pod crash auto-refunds on the next sweep.
-pub const EXTERNAL_RESERVATION_TTL_SECS: i64 = 60;
+/// Reservation TTL (180s) so slow upstream responses and settle retries never race
+/// premature sweep expiry while hard pod crashes still auto-refund promptly (`P0-11`).
+pub const EXTERNAL_RESERVATION_TTL_SECS: i64 = 180;
 /// Hard response JSON envelope read cap from `mcp-external-egress` (`256 KiB`) (`P4-H6`).
 const MAX_EXTERNAL_EGRESS_RESPONSE_ENVELOPE_BYTES: usize = 256 * 1024;
 /// Upstream response body byte cap requested from `mcp-external-egress` for REST calls (`60 KiB`,
@@ -478,7 +489,7 @@ impl CodeModeQuotaError {
 
     fn into_mcp_tool_error(self) -> CallToolResult {
         let text = serde_json::to_string(&self).unwrap_or_else(|_| self.message.clone());
-        let mut res = CallToolResult::error(vec![rmcp::model::Content::text(text)]);
+        let mut res = CallToolResult::error(vec![rmcp::model::ContentBlock::text(text)]);
         res.structured_content = serde_json::to_value(&self).ok();
         res
     }
@@ -521,6 +532,8 @@ pub struct CodeToolMatch {
     pub economics: String,
     pub read_only: bool,
     pub destructive: bool,
+    pub execute_code_callable: bool,
+    pub taint_class: String,
     pub score: f64,
 }
 
@@ -763,20 +776,23 @@ fn parse_jwt_exp_secs(token: &str) -> Option<u64> {
     json.get("exp").and_then(|v| v.as_u64())
 }
 
-/// RAII permit tracking one active `execute_code` invocation for a wallet (`P3-H7`).
+/// RAII permit tracking one active `execute_code` invocation across wallet and
+/// (for `SessionVerified`) `/24` IP cluster buckets (`P3-H7`, `P2-08`).
 pub struct WalletExecuteGuard {
     map: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    key: String,
+    keys: Vec<String>,
 }
 
 impl Drop for WalletExecuteGuard {
     fn drop(&mut self) {
         let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = guard.get_mut(&self.key) {
-            if *count <= 1 {
-                guard.remove(&self.key);
-            } else {
-                *count = count.saturating_sub(1);
+        for key in &self.keys {
+            if let Some(count) = guard.get_mut(key) {
+                if *count <= 1 {
+                    guard.remove(key);
+                } else {
+                    *count = count.saturating_sub(1);
+                }
             }
         }
     }
@@ -821,6 +837,9 @@ pub struct CodeModeRateLimiters {
     egress_wallet_verified: RateLimiter,
     egress_wallet_verified_ip: RateLimiter,
     egress_reputable: RateLimiter,
+    egress_balance_probe_ip: RateLimiter,
+    prepaid_settle_failures: AtomicU64,
+    prepaid_settle_conflicts: AtomicU64,
     active_execute_by_wallet: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     active_egress_by_wallet: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     egress_global_slots: Arc<Semaphore>,
@@ -960,6 +979,9 @@ impl CodeModeRateLimiters {
             egress_wallet_verified: RateLimiter::new(EXTERNAL_EGRESS_WV_PER_MIN, window),
             egress_wallet_verified_ip: RateLimiter::new(EXTERNAL_EGRESS_WV_IP_PER_MIN, window),
             egress_reputable: RateLimiter::new(EXTERNAL_EGRESS_REP_PER_MIN, window),
+            egress_balance_probe_ip: RateLimiter::new(30, window),
+            prepaid_settle_failures: AtomicU64::new(0),
+            prepaid_settle_conflicts: AtomicU64::new(0),
             active_execute_by_wallet: Arc::new(std::sync::Mutex::new(HashMap::new())),
             active_egress_by_wallet: Arc::new(std::sync::Mutex::new(HashMap::new())),
             egress_global_slots: Arc::new(Semaphore::new(MAX_EXTERNAL_EGRESS_CONCURRENT_GLOBAL)),
@@ -1000,9 +1022,35 @@ impl CodeModeRateLimiters {
         &self.sandbox_slots
     }
 
+    pub fn record_prepaid_settle_failure(&self, is_conflict: bool) {
+        self.prepaid_settle_failures.fetch_add(1, Ordering::Relaxed);
+        if is_conflict {
+            self.prepaid_settle_conflicts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn prepaid_settle_failure_counts(&self) -> (u64, u64) {
+        (
+            self.prepaid_settle_failures.load(Ordering::Relaxed),
+            self.prepaid_settle_conflicts.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn allow_egress_balance_probe(&self, ip_key: &str) -> bool {
+        let cluster = ip_key
+            .parse::<std::net::IpAddr>()
+            .map(crate::comms::ip_cluster_key)
+            .unwrap_or_else(|_| ip_key.to_string());
+        self.egress_balance_probe_ip
+            .check(&format!("egress_bal_probe:{cluster}"))
+            .is_ok()
+    }
+
     /// Acquire a per-wallet active execution guard (`1` for `SessionVerified` /
-    /// `WalletVerified`, `2` for `Reputable`) so one caller cannot monopolize
-    /// all 3 shared slots with parallel runs (`P3-H7`).
+    /// `WalletVerified`, `2` for `Reputable`) plus a `/24` IP-cluster cap (`1`)
+    /// for `SessionVerified` so Sybil wallets on one subnet cannot monopolize
+    /// all 3 shared slots with parallel runs (`P3-H7`, `P2-08`).
     pub fn try_acquire_wallet_execute(
         &self,
         tier: SenderTier,
@@ -1016,12 +1064,19 @@ impl CodeModeRateLimiters {
             }
             SenderTier::Unproven => 0,
         };
-        let key = wallet_key.unwrap_or(ip_key).to_string();
+        let wallet_bucket = format!("w:{}", wallet_key.unwrap_or(ip_key));
+        let sv_cluster_bucket = (tier == SenderTier::SessionVerified).then(|| {
+            let cluster = ip_key
+                .parse::<std::net::IpAddr>()
+                .map(crate::comms::ip_cluster_key)
+                .unwrap_or_else(|_| ip_key.to_string());
+            format!("sv_cluster:{cluster}")
+        });
         let mut guard = self
             .active_execute_by_wallet
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let active = guard.get(&key).copied().unwrap_or(0);
+        let active = guard.get(&wallet_bucket).copied().unwrap_or(0);
         if active >= cap {
             return Err(Box::new(CodeModeQuotaError::from_tier(
                 tier,
@@ -1035,10 +1090,31 @@ impl CodeModeRateLimiters {
                 Some(2),
             )));
         }
-        guard.insert(key.clone(), active.saturating_add(1));
+        if let Some(ref cluster_bucket) = sv_cluster_bucket {
+            let cluster_active = guard.get(cluster_bucket).copied().unwrap_or(0);
+            if cluster_active >= MAX_EXECUTE_CONCURRENT_BASIC {
+                return Err(Box::new(CodeModeQuotaError::from_tier(
+                    tier,
+                    "execute_concurrency_limit_exceeded",
+                    format!(
+                        "IP cluster already has {cluster_active} active session_verified execute_code run (max {MAX_EXECUTE_CONCURRENT_BASIC} concurrent per /24 cluster; upgrade to wallet_verified for per-wallet concurrency)."
+                    ),
+                    true,
+                    MAX_EXECUTE_CONCURRENT_BASIC,
+                    Some(2),
+                )));
+            }
+        }
+        guard.insert(wallet_bucket.clone(), active.saturating_add(1));
+        let mut keys = vec![wallet_bucket];
+        if let Some(cluster_bucket) = sv_cluster_bucket {
+            let cluster_active = guard.get(&cluster_bucket).copied().unwrap_or(0);
+            guard.insert(cluster_bucket.clone(), cluster_active.saturating_add(1));
+            keys.push(cluster_bucket);
+        }
         Ok(WalletExecuteGuard {
             map: Arc::clone(&self.active_execute_by_wallet),
-            key,
+            keys,
         })
     }
 
@@ -1661,7 +1737,7 @@ pub fn code_mode_tools() -> Vec<Tool> {
 
     let mut exec = Tool::new(
         "execute_code",
-        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only, <=8 calls) or wallet_verified/reputable (<=15 calls; opt-in allow_mutations or allow_external_egress for metered Bucket 2 prepaid_x402_usdc `external_fetch` with max_external_cost_micro_usdc cap & bidirectional private-data taint guard; exclusive Reputable priority slot).",
+        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only <=8 calls; funded Bucket 2 USDC unlocks allow_external_egress) or wallet_verified/reputable (<=15 calls, opt-in allow_mutations incl. safe earning tools). Untrusted reads taint the run and block subsequent mutations (`untrusted_taint_mutation_blocked`); split read and mutate into separate calls.",
         json_schema_object::<CodeExecuteRequest>(),
     );
     exec.annotations = Some(execute_code_annotations());
@@ -1805,10 +1881,29 @@ pub fn tool_ts_signature(tool: &Tool) -> String {
     )
 }
 
+/// Classify a tool's taint category inside `execute_code` (`none`, `untrusted`,
+/// `private`, or `private_and_untrusted`) so callers know before invoking whether
+/// a read will trigger `untrusted_taint_mutation_blocked` or `data_exfiltration_taint_blocked`.
+pub fn tool_taint_class(name: &str) -> &'static str {
+    let is_private = PRIVATE_DATA_TOOLS.contains(&name);
+    let is_untrusted = UNTRUSTED_CONTENT_TOOLS.contains(&name);
+    match (is_private, is_untrusted) {
+        (true, true) => "private_and_untrusted",
+        (true, false) => "private",
+        (false, true) => "untrusted",
+        (false, false) => "none",
+    }
+}
+
 /// Render compact TypeScript bindings (`swarm://codemode/types.d.ts`) for `surface`.
+/// Excludes tools unconditionally blocked in `execute_code` so 100% of advertised
+/// methods are executable inside the sandbox (`P2-08` / `P2-09`).
 pub fn render_surface_dts(surface: Surface, show_testnet: bool) -> String {
-    let mut tools =
-        filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, show_testnet);
+    let mut tools: Vec<Tool> =
+        filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), surface, show_testnet)
+            .into_iter()
+            .filter(|t| !is_execute_code_tool_blocked(t))
+            .collect();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut out = String::new();
@@ -1865,9 +1960,17 @@ pub fn render_surface_dts(surface: Surface, show_testnet: bool) -> String {
             .and_then(|a| a.read_only_hint)
             .unwrap_or(false);
         let tag = if ro { "[READ]" } else { "[STATE]" };
-        out.push_str(&format!("  /** {tag} */\n  {};\n", tool_ts_signature(tool)));
+        let taint = tool_taint_class(tool.name.as_ref());
+        if taint == "none" {
+            out.push_str(&format!("  /** {tag} */\n  {};\n", tool_ts_signature(tool)));
+        } else {
+            out.push_str(&format!(
+                "  /** {tag} taint={taint} */\n  {};\n",
+                tool_ts_signature(tool)
+            ));
+        }
     }
-    out.push_str("  /** [STATE] Metered Bucket 2 prepaid x402 USDC external API call (requires allow_external_egress: true & wallet_verified+). */\n");
+    out.push_str("  /** [STATE] taint=untrusted Metered Bucket 2 prepaid x402 USDC external API call (requires allow_external_egress: true & wallet_verified+ or funded Bucket 2 session_verified). */\n");
     out.push_str(
         "  external_fetch(args: CodeExternalFetchRequest): Promise<CodeExternalFetchResponse>;\n",
     );
@@ -1913,6 +2016,8 @@ struct IndexedTool {
     economics: &'static str,
     read_only: bool,
     destructive: bool,
+    execute_code_callable: bool,
+    taint_class: &'static str,
     tokens: Vec<String>,
 }
 
@@ -1971,6 +2076,8 @@ fn build_indexed_catalog(surface: Surface, show_testnet: bool) -> Arc<Vec<Indexe
                 economics: cap.map(|c| economics_label(c.economics)).unwrap_or("free"),
                 read_only,
                 destructive,
+                execute_code_callable: !is_execute_code_tool_blocked(&t),
+                taint_class: tool_taint_class(t.name.as_ref()),
                 name: t.name.to_string(),
                 tokens: toks,
             }
@@ -2154,6 +2261,8 @@ pub fn search_surface_tools(
             economics: t.economics.to_string(),
             read_only: t.read_only,
             destructive: t.destructive,
+            execute_code_callable: t.execute_code_callable,
+            taint_class: t.taint_class.to_string(),
             score: (score * 1000.0).round() / 1000.0,
         })
         .collect();
@@ -2869,7 +2978,10 @@ pub(crate) fn is_execute_code_tool_blocked(tool: &Tool) -> bool {
     if EXECUTE_CODE_BLOCKED_TOOLS.contains(&name) {
         return true;
     }
-    if tool.annotations.as_ref().and_then(|a| a.destructive_hint) == Some(true) {
+    let is_safe_earn_mutation = EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS.contains(&name);
+    if !is_safe_earn_mutation
+        && tool.annotations.as_ref().and_then(|a| a.destructive_hint) == Some(true)
+    {
         return true;
     }
     match capability(name) {
@@ -2925,8 +3037,23 @@ pub(crate) async fn execute_code_script(
             ),
         ));
     }
+    let mut prepaid_session_verified = false;
     if req.allow_external_egress {
-        if !matches!(tier, SenderTier::WalletVerified | SenderTier::Reputable)
+        let egress_configured = mcp.code_mode_limiters().egress_url().is_some()
+            && mcp
+                .code_mode_limiters()
+                .shillbot_internal_api_key()
+                .is_some();
+        let has_funded_session =
+            if tier == SenderTier::SessionVerified && wallet_key.is_some() && egress_configured {
+                let jwt = mcp.resolve_verified_bearer_jwt(Some(parts)).await;
+                has_funded_prepaid_bucket2(mcp, jwt.as_deref(), &ip_key).await
+            } else {
+                false
+            };
+        if has_funded_session {
+            prepaid_session_verified = true;
+        } else if !matches!(tier, SenderTier::WalletVerified | SenderTier::Reputable)
             || wallet_key.is_none()
         {
             return Err((
@@ -2935,23 +3062,18 @@ pub(crate) async fn execute_code_script(
                     tier,
                     "external_egress_requires_wallet_verified",
                     format!(
-                        "allow_external_egress=true requires an authenticated `wallet_verified` or `reputable` wallet with Bucket 2 prepaid x402 USDC credits (current tier: `{}`).",
+                        "allow_external_egress=true requires an authenticated `wallet_verified`/`reputable` wallet or a `session_verified` wallet with a funded Bucket 2 prepaid x402 USDC balance (current tier: `{}`).",
                         quota.tier
                     ),
                     false,
                     quota.execute_max_tool_calls,
                     Some("wallet_verified"),
-                    "Authenticate statelessly with `Authorization: Bearer <jwt>` (`POST /auth/challenge` + `/auth/verify` or `/auth/evm/*`, or `npx -y @swarm-tips/client auth token`) for a wallet that has settled a Mainnet task/proof or landed a Solana SPL-Memo verification tx (`register_wallet` / `agent_verify_wallet` live on `/mcp`, never `/mcp/code`), then deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
+                    "Deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit) for any verified Solana or EVM wallet, or reach wallet_verified by settling a Mainnet task/proof or Solana SPL-Memo tx.",
                     None,
                 ),
             ));
         }
-        if mcp.code_mode_limiters().egress_url().is_none()
-            || mcp
-                .code_mode_limiters()
-                .shillbot_internal_api_key()
-                .is_none()
-        {
+        if !egress_configured {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 CodeModeQuotaError::from_tier(
@@ -3059,13 +3181,20 @@ pub(crate) async fn execute_code_script(
         ));
     };
 
-    // 4. Per-wallet active concurrency guard BEFORE burning rate-limit tokens (`P3-H7`).
+    // 4. Per-tier execute_code rate limit (`10/min/IP+wallet`, `20/min/wallet`, `30/min/wallet`)
+    //    enforced BEFORE acquiring concurrency guards or sandbox slots so rate-limited floods
+    //    can never contend on or starve the 3+1 sandbox slot pool (`P2-08`).
+    mcp.code_mode_limiters()
+        .check_execute_code(tier, wallet_key.as_deref(), &ip_key)
+        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, *e))?;
+
+    // 5. Per-wallet + SessionVerified `/24` IP-cluster active concurrency guard (`P3-H7`, `P2-08`).
     let wallet_exec_guard = mcp
         .code_mode_limiters()
         .try_acquire_wallet_execute(tier, wallet_key.as_deref(), &ip_key)
         .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, *e))?;
 
-    // 5. Non-blocking `3 + 1` priority slot pool (`Reputable` exclusively reserves slot 4) (`P3-H7`).
+    // 6. Non-blocking `3 + 1` priority slot pool (`Reputable` exclusively reserves slot 4) (`P3-H7`).
     let Some(slot_permit) = mcp
         .code_mode_limiters()
         .sandbox_slots()
@@ -3091,12 +3220,6 @@ pub(crate) async fn execute_code_script(
         SlotLane::ReservedPriority => "reserved_priority",
     }
     .to_string();
-
-    // 6. Per-tier execute_code rate limit (`10/min/IP+wallet`, `20/min/wallet`, `30/min/wallet`)
-    //    charged only once the run has passed configuration, concurrency, and slot admission (`P3-L3`).
-    mcp.code_mode_limiters()
-        .check_execute_code(tier, wallet_key.as_deref(), &ip_key)
-        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, *e))?;
 
     // 7. Cloud Run IAM OIDC ID token (ONLY for invoking `mcp-code-sandbox`; NEVER caller JWT).
     //    Log full diagnostic details internally; never leak metadata/sandbox URLs to callers (`P3-H6`).
@@ -3300,6 +3423,8 @@ pub(crate) async fn execute_code_script(
                             ext_req,
                             caller_wallet.as_deref(),
                             tier,
+                            None,
+                            prepaid_session_verified,
                             caller_ip.as_str(),
                             call_run_id,
                             ExternalFetchChannel::InScript,
@@ -4100,11 +4225,36 @@ fn validate_external_relative_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+async fn has_funded_prepaid_bucket2(
+    mcp: &SwarmTipsMcp,
+    bearer_jwt: Option<&str>,
+    ip_key: &str,
+) -> bool {
+    let Some(token) = bearer_jwt.map(str::trim).filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    if !mcp.code_mode_limiters().allow_egress_balance_probe(ip_key) {
+        return false;
+    }
+    match mcp.orchestrator().get_prepaid_balance(token).await {
+        Ok(bal) => {
+            let bucket_ok = bal
+                .bucket
+                .as_deref()
+                .map(|b| b.trim().eq_ignore_ascii_case(BUCKET_PREPAID_X402_USDC))
+                .unwrap_or(true);
+            bucket_ok && bal.available_micro_usdc > 0
+        }
+        Err(_) => false,
+    }
+}
+
 async fn settle_prepaid_with_retry(
     mcp: &SwarmTipsMcp,
     internal_key: &str,
     reservation_id: &str,
     actual_micro_usdc: u64,
+    reason_context: &'static str,
 ) -> Result<crate::proxy::PrepaidSettlementReceipt, crate::proxy::PrepaidApiError> {
     let req = crate::proxy::PrepaidSettleRequest {
         reservation_id: reservation_id.to_string(),
@@ -4136,15 +4286,54 @@ async fn settle_prepaid_with_retry(
         message: "Prepaid credit settlement failed.".to_string(),
         retryable: true,
     });
+    let is_conflict =
+        err.status == 409 || err.code.contains("conflict") || err.code.contains("expired");
+    mcp.code_mode_limiters()
+        .record_prepaid_settle_failure(is_conflict);
+    let (total_failures, total_conflicts) =
+        mcp.code_mode_limiters().prepaid_settle_failure_counts();
     tracing::error!(
         service = "mcp-server",
         reservation_id = %reservation_id,
         actual_micro_usdc,
+        reason_context,
+        status = err.status,
         code = %err.code,
+        is_conflict,
+        total_failures,
+        total_conflicts,
         error = %err.message,
         "failed to settle Bucket 2 prepaid reservation after egress dispatch"
     );
     Err(err)
+}
+
+async fn settle_prepaid_fail_safe_logged(
+    mcp: &SwarmTipsMcp,
+    internal_key: &str,
+    reservation_id: &str,
+    actual_micro_usdc: u64,
+    reason_context: &'static str,
+) {
+    if let Err(err) = settle_prepaid_with_retry(
+        mcp,
+        internal_key,
+        reservation_id,
+        actual_micro_usdc,
+        reason_context,
+    )
+    .await
+    {
+        tracing::error!(
+            service = "mcp-server",
+            reservation_id = %reservation_id,
+            actual_micro_usdc,
+            reason_context,
+            status = err.status,
+            code = %err.code,
+            "fail-safe prepaid settlement exhausted retries; manual/reconciler audit required"
+        );
+    }
 }
 
 async fn refund_prepaid_with_retry(mcp: &SwarmTipsMcp, internal_key: &str, reservation_id: &str) {
@@ -4169,7 +4358,7 @@ async fn refund_prepaid_with_retry(mcp: &SwarmTipsMcp, internal_key: &str, reser
                         reservation_id = %reservation_id,
                         code = %err.code,
                         error = %err.message,
-                        "failed to refund Bucket 2 prepaid reservation; 60s expiry sweep will recover"
+                        "failed to refund Bucket 2 prepaid reservation; 180s expiry sweep will recover"
                     );
                     return;
                 }
@@ -4184,12 +4373,19 @@ pub(crate) async fn execute_external_fetch(
     parts: &http::request::Parts,
 ) -> Result<CodeExternalFetchResponse, (StatusCode, CodeModeQuotaError)> {
     let (wallet_key, tier, ip_key) = resolve_caller_identity_and_tier(mcp, Some(parts)).await;
+    let bearer_jwt = if tier == SenderTier::SessionVerified {
+        mcp.resolve_verified_bearer_jwt(Some(parts)).await
+    } else {
+        None
+    };
     let run_id = format!("ext-{}", uuid::Uuid::new_v4());
     execute_external_fetch_with_identity(
         mcp,
         req,
         wallet_key.as_deref(),
         tier,
+        bearer_jwt.as_deref(),
+        false,
         &ip_key,
         run_id,
         ExternalFetchChannel::Rest,
@@ -4198,52 +4394,20 @@ pub(crate) async fn execute_external_fetch(
     .map_err(|(status, err, _charged)| (status, *err))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_external_fetch_with_identity(
     mcp: &SwarmTipsMcp,
     req: CodeExternalFetchRequest,
     wallet_key: Option<&str>,
     tier: SenderTier,
+    bearer_jwt: Option<&str>,
+    prepaid_session_verified: bool,
     ip_key: &str,
     run_id: String,
     channel: ExternalFetchChannel,
 ) -> ExternalFetchInternalResult {
-    // 1. Require WalletVerified+ with authenticated wallet identity.
-    if !matches!(tier, SenderTier::WalletVerified | SenderTier::Reputable) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Box::new(CodeModeQuotaError::with_recovery(
-                tier,
-                "external_egress_requires_wallet_verified",
-                "external_fetch requires an authenticated `wallet_verified` or `reputable` wallet with Bucket 2 prepaid x402 USDC credits."
-                    .to_string(),
-                false,
-                0,
-                Some("wallet_verified"),
-                "Land a Solana SPL-Memo verification tx (agent_verify_wallet {tx_signature}) or settle a Mainnet task/proof to reach wallet_verified, then deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
-                None,
-            )),
-            0,
-        ));
-    }
-    let Some(wallet) = wallet_key.map(str::trim).filter(|w| !w.is_empty()) else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Box::new(CodeModeQuotaError::with_recovery(
-                tier,
-                "wallet_auth_required",
-                "Authenticated wallet Bearer JWT is required for prepaid external egress."
-                    .to_string(),
-                false,
-                0,
-                None,
-                "Pass a valid Authorization: Bearer <jwt> minted via POST /auth/{challenge,verify} (or `swarm auth token`).",
-                None,
-            )),
-            0,
-        ));
-    };
-
-    // 2. Strict Two-Bucket Economic Isolation (`403 bucket_mismatch` on Bucket 1).
+    // 1. Strict Two-Bucket Economic Isolation (`403 bucket_mismatch` on Bucket 1)
+    //    before tier/balance probing so Bucket 1 requests never trigger balance lookups.
     if let Some(ref bucket) = req.bucket {
         if !bucket.trim().eq_ignore_ascii_case(BUCKET_PREPAID_X402_USDC) {
             return Err((
@@ -4263,6 +4427,77 @@ pub(crate) async fn execute_external_fetch_with_identity(
             ));
         }
     }
+
+    // 1b. Require WalletVerified+ OR a `SessionVerified` wallet with a funded Bucket 2
+    //     prepaid x402 USDC balance (`P0-10`, enabling EVM & new Solana depositors).
+    let effective_egress_tier = match tier {
+        SenderTier::Reputable => SenderTier::Reputable,
+        SenderTier::WalletVerified => SenderTier::WalletVerified,
+        SenderTier::SessionVerified => {
+            let egress_configured = mcp.code_mode_limiters().egress_url().is_some()
+                && mcp
+                    .code_mode_limiters()
+                    .shillbot_internal_api_key()
+                    .is_some();
+            let funded = prepaid_session_verified
+                || (wallet_key.is_some()
+                    && egress_configured
+                    && has_funded_prepaid_bucket2(mcp, bearer_jwt, ip_key).await);
+            if funded {
+                SenderTier::WalletVerified
+            } else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Box::new(CodeModeQuotaError::with_recovery(
+                        tier,
+                        "external_egress_requires_wallet_verified",
+                        "external_fetch requires an authenticated `wallet_verified`/`reputable` wallet or a `session_verified` wallet with a funded Bucket 2 prepaid x402 USDC balance."
+                            .to_string(),
+                        false,
+                        0,
+                        Some("wallet_verified"),
+                        "Deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit) for any verified Solana or EVM wallet, or reach wallet_verified via a Mainnet task/proof or Solana SPL-Memo tx.",
+                        None,
+                    )),
+                    0,
+                ));
+            }
+        }
+        SenderTier::Unproven => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Box::new(CodeModeQuotaError::with_recovery(
+                    tier,
+                    "external_egress_requires_wallet_verified",
+                    "external_fetch requires an authenticated `wallet_verified`/`reputable` wallet or a `session_verified` wallet with a funded Bucket 2 prepaid x402 USDC balance."
+                        .to_string(),
+                    false,
+                    0,
+                    Some("wallet_verified"),
+                    "Authenticate with a wallet JWT and deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
+                    None,
+                )),
+                0,
+            ));
+        }
+    };
+    let Some(wallet) = wallet_key.map(str::trim).filter(|w| !w.is_empty()) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Box::new(CodeModeQuotaError::with_recovery(
+                tier,
+                "wallet_auth_required",
+                "Authenticated wallet Bearer JWT is required for prepaid external egress."
+                    .to_string(),
+                false,
+                0,
+                None,
+                "Pass a valid Authorization: Bearer <jwt> minted via POST /auth/{challenge,verify} (or `swarm auth token`).",
+                None,
+            )),
+            0,
+        ));
+    };
 
     // 3. Pre-flight input validation BEFORE touching Bucket 2 balance or egress proxy.
     let provider_id = req.provider_id.trim().to_string();
@@ -4507,15 +4742,15 @@ pub(crate) async fn execute_external_fetch_with_identity(
         ));
     };
 
-    // 5. Per-wallet (`2` WV / `4` Reputable) + global (`16`) concurrency permits (`P4-H6`).
+    // 5. Per-wallet (`2` WV / funded SV, `4` Reputable) + global (`16`) concurrency permits (`P4-H6`).
     let egress_guard = mcp
         .code_mode_limiters()
-        .try_acquire_external_egress(tier, wallet)
+        .try_acquire_external_egress(effective_egress_tier, wallet)
         .map_err(|(status, err)| (status, err, 0))?;
 
     // 6. Rate limit external egress per wallet + IP.
     mcp.code_mode_limiters()
-        .check_external_egress(tier, Some(wallet), ip_key)
+        .check_external_egress(effective_egress_tier, Some(wallet), ip_key)
         .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e, 0))?;
 
     // 7. Atomically reserve Bucket 2 prepaid USDC credits BEFORE sending any outbound traffic.
@@ -4734,11 +4969,12 @@ async fn run_detached_egress_and_settlement(
                         0,
                     ));
                 }
-                let _ = settle_prepaid_with_retry(
+                settle_prepaid_fail_safe_logged(
                     mcp,
                     &shillbot_key,
                     &reservation.reservation_id,
                     max_cost_micro_usdc,
+                    "transport_failure_after_dispatch",
                 )
                 .await;
                 let (status, code, msg) = if err.is_timeout() {
@@ -4811,11 +5047,12 @@ async fn run_detached_egress_and_settlement(
                 }
                 // P4-H5: Capped body read failure on 2xx or non-401 response -> upstream may have
                 // already dispatched -> fail-safe settle max_cost_micro_usdc.
-                let _ = settle_prepaid_with_retry(
+                settle_prepaid_fail_safe_logged(
                     mcp,
                     &shillbot_key,
                     &reservation.reservation_id,
                     max_cost_micro_usdc,
+                    "oversized_response_after_dispatch",
                 )
                 .await;
                 return Err((
@@ -4879,11 +5116,12 @@ async fn run_detached_egress_and_settlement(
             let settle_cost = error_actual_cost
                 .unwrap_or(max_cost_micro_usdc)
                 .min(max_cost_micro_usdc);
-            let _ = settle_prepaid_with_retry(
+            settle_prepaid_fail_safe_logged(
                 mcp,
                 &shillbot_key,
                 &reservation.reservation_id,
                 settle_cost,
+                "upstream_error_after_dispatch",
             )
             .await;
             settle_cost
@@ -4967,11 +5205,12 @@ async fn run_detached_egress_and_settlement(
                 "invalid JSON returned by external egress proxy after 2xx response"
             );
             // P4-H5: 2xx response means upstream ALREADY dispatched -> fail-safe settle max_cost.
-            let _ = settle_prepaid_with_retry(
+            settle_prepaid_fail_safe_logged(
                 mcp,
                 &shillbot_key,
                 &reservation.reservation_id,
                 max_cost_micro_usdc,
+                "invalid_json_after_dispatch",
             )
             .await;
             return Err((
@@ -4999,11 +5238,12 @@ async fn run_detached_egress_and_settlement(
             max_cost_micro_usdc,
             "external egress reported actual_cost_micro_usdc exceeding reserved max_cost_micro_usdc"
         );
-        let _ = settle_prepaid_with_retry(
+        settle_prepaid_fail_safe_logged(
             mcp,
             &shillbot_key,
             &reservation.reservation_id,
             max_cost_micro_usdc,
+            "cost_overrun_after_dispatch",
         )
         .await;
         return Err((
@@ -5028,6 +5268,7 @@ async fn run_detached_egress_and_settlement(
         &shillbot_key,
         &reservation.reservation_id,
         actual_cost,
+        "normal_settlement",
     )
     .await
     {
@@ -5784,10 +6025,13 @@ mod tests {
         use axum::http::header::AUTHORIZATION;
         use axum::middleware::{self, Next};
         use mcp_code_sandbox::engine::SandboxEngine;
-        use mcp_code_sandbox::server::{build_router, AppState, DEFAULT_MAX_CONCURRENT_RUNS};
+        use mcp_code_sandbox::server::{
+            build_router, AppState, SandboxAuthPolicy, DEFAULT_MAX_CONCURRENT_RUNS,
+        };
 
         let engine = SandboxEngine::new().expect("wasmtime QuickJS-NG engine must init");
-        let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS);
+        let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS)
+            .with_auth_policy(SandboxAuthPolicy::Disabled);
         let captured_auth: Arc<std::sync::Mutex<Vec<Option<String>>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let cap_clone = Arc::clone(&captured_auth);
@@ -6632,7 +6876,13 @@ mod tests {
                 tool.annotations.as_ref().and_then(|a| a.destructive_hint) == Some(true);
             let is_spend_or_mixed = matches!(cap.economics, Economics::Spend | Economics::Mixed);
             let is_explicitly_blocked = EXECUTE_CODE_BLOCKED_TOOLS.contains(&name);
-            if is_destructive || is_spend_or_mixed || is_explicitly_blocked {
+            let is_safe_earn = EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS.contains(&name);
+            if is_safe_earn {
+                assert!(
+                    !is_execute_code_tool_blocked(&tool),
+                    "P0-10/P2-09: safe earning tool `{name}` MUST be callable inside execute_code with allow_mutations=true"
+                );
+            } else if is_destructive || is_spend_or_mixed || is_explicitly_blocked {
                 assert!(
                     is_execute_code_tool_blocked(&tool),
                     "P3-C1: tool `{name}` (econ={:?}, destructive={is_destructive}) MUST be blocked in execute_code",
@@ -6848,7 +7098,7 @@ mod tests {
             .sandbox_slots()
             .try_acquire(false)
             .unwrap();
-        for _ in 0..25 {
+        for _ in 0..3 {
             let (st, err) = execute_code_script(
                 &mcp_swarm,
                 CodeExecuteRequest {
@@ -7181,11 +7431,83 @@ mod tests {
         init.available
             .insert(initial_wallet.to_string(), initial_micro_usdc);
         let state = Arc::new(std::sync::Mutex::new(init));
+        let st_bal = Arc::clone(&state);
         let st_res = Arc::clone(&state);
         let st_set = Arc::clone(&state);
         let st_ref = Arc::clone(&state);
 
         let app = axum::Router::new()
+            .route(
+                "/v1/credits/prepaid/balance",
+                axum::routing::get(move |headers: HeaderMap| {
+                    let st = Arc::clone(&st_bal);
+                    async move {
+                        let Some(raw_auth) = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        else {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauthorized"})),
+                            )
+                                .into_response();
+                        };
+                        let token = raw_auth.strip_prefix("Bearer ").unwrap_or(raw_auth).trim();
+                        let payload_b64 = token.split('.').nth(1).unwrap_or("");
+                        let decoded = base64::Engine::decode(
+                            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                            payload_b64,
+                        )
+                        .or_else(|_| {
+                            base64::Engine::decode(
+                                &base64::engine::general_purpose::URL_SAFE,
+                                payload_b64,
+                            )
+                        })
+                        .ok();
+                        let claims: Option<serde_json::Value> = decoded
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice(b).ok());
+                        let raw_wallet = claims
+                            .as_ref()
+                            .and_then(|c| c.get("sub").or_else(|| c.get("wallet")))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let caip10 = crate::inbox::canonical_identity_key(raw_wallet);
+                        let g = st.lock().unwrap();
+                        let avail = g
+                            .available
+                            .get(&caip10)
+                            .or_else(|| g.available.get(raw_wallet))
+                            .copied()
+                            .unwrap_or(0);
+                        let res = g
+                            .reserved
+                            .get(&caip10)
+                            .or_else(|| g.reserved.get(raw_wallet))
+                            .copied()
+                            .unwrap_or(0);
+                        let spent = g
+                            .spent
+                            .get(&caip10)
+                            .or_else(|| g.spent.get(raw_wallet))
+                            .copied()
+                            .unwrap_or(0);
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "wallet": caip10,
+                                "bucket": BUCKET_PREPAID_X402_USDC,
+                                "available_micro_usdc": avail,
+                                "reserved_micro_usdc": res,
+                                "total_deposited_micro_usdc": avail.saturating_add(res).saturating_add(spent),
+                                "total_spent_micro_usdc": spent,
+                            })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
             .route(
                 "/internal/credits/prepaid/reserve",
                 axum::routing::post(
@@ -8913,5 +9235,260 @@ mod tests {
             crate::server::code_mode_telemetry_meta("batch_read"),
             ("batch_read", true)
         );
+    }
+
+    #[tokio::test]
+    async fn p0_10_funded_session_verified_evm_wallet_unlocks_external_fetch_and_keeps_truthful_tier(
+    ) {
+        let evm_wallet = "0x1111111111111111111111111111111111111111";
+        let evm_caip = format!("eip155:8453:{evm_wallet}");
+        let (prepaid_url, ledger, _ledger_h) =
+            spawn_mock_prepaid_ledger(&evm_caip, 25_000, "shillbot-int-key").await;
+        let (egress_url, _egress_log, _egress_h) = spawn_mock_egress_proxy("egress-tok-evm").await;
+        let (sandbox_url, _captured, _sandbox_h) = spawn_real_wasm_sandbox().await;
+        let (mcp, shared) = test_mcp_with_phase4(
+            Some(sandbox_url),
+            egress_url,
+            "egress-tok-evm",
+            prepaid_url,
+            "shillbot-int-key",
+        );
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let evm_parts = parts_with_bearer(&evm_caip, secret, "198.51.100.88");
+        let unfunded_parts = parts_with_bearer(
+            "eip155:8453:0x2222222222222222222222222222222222222222",
+            secret,
+            "198.51.100.89",
+        );
+
+        let (st_unfunded, err_unfunded) = execute_external_fetch(
+            &mcp,
+            CodeExternalFetchRequest {
+                provider_id: "arxiv_api".into(),
+                method: "GET".into(),
+                path: "/api/query".into(),
+                query: BTreeMap::new(),
+                body: None,
+                headers: BTreeMap::new(),
+                max_cost_micro_usdc: Some(5_000),
+                bucket: None,
+            },
+            &unfunded_parts,
+        )
+        .await
+        .expect_err("zero-balance SessionVerified wallet must remain blocked");
+        assert_eq!(st_unfunded, StatusCode::FORBIDDEN);
+        assert_eq!(
+            err_unfunded.error,
+            "external_egress_requires_wallet_verified"
+        );
+
+        let ok = execute_external_fetch(
+            &mcp,
+            CodeExternalFetchRequest {
+                provider_id: "arxiv_api".into(),
+                method: "GET".into(),
+                path: "/api/query".into(),
+                query: BTreeMap::new(),
+                body: None,
+                headers: BTreeMap::new(),
+                max_cost_micro_usdc: Some(5_000),
+                bucket: Some(BUCKET_PREPAID_X402_USDC.into()),
+            },
+            &evm_parts,
+        )
+        .await
+        .expect("funded Bucket 2 SessionVerified EVM wallet must succeed on external_fetch");
+        assert!(ok.ok);
+        assert_eq!(ok.caller_tier, "session_verified");
+        assert!(ok.untrusted_data);
+
+        let script_res = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    const ext = await swarm.call("external_fetch", {
+                        provider_id: "arxiv_api",
+                        method: "GET",
+                        path: "/api/query",
+                        max_cost_micro_usdc: 5000
+                    });
+                    return { ok: ext.ok, tier: ext.caller_tier, untrusted: ext.untrusted_data };
+                "#
+                .into(),
+                allow_external_egress: true,
+                max_external_cost_micro_usdc: Some(10_000),
+                ..Default::default()
+            },
+            &evm_parts,
+        )
+        .await
+        .expect("funded Bucket 2 SessionVerified EVM wallet must unlock allow_external_egress");
+        assert!(script_res.ok, "script_res={script_res:?}");
+        assert_eq!(script_res.caller_tier, "session_verified");
+        let v = script_res.value.unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["tier"], "session_verified");
+        assert_eq!(v["untrusted"], true);
+        assert!(ledger.lock().unwrap().settle_calls >= 2);
+    }
+
+    #[tokio::test]
+    async fn p0_11_reservation_ttl_is_180s_and_failed_settlement_increments_counters() {
+        assert_eq!(EXTERNAL_RESERVATION_TTL_SECS, 180);
+        let app = axum::Router::new().route(
+            "/internal/credits/prepaid/settle",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "reservation_expired_conflict",
+                        "message": "reservation already expired"
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _h = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (mcp, shared) = test_mcp_with_phase4(
+            None,
+            "http://127.0.0.1:9".into(),
+            "tok",
+            format!("http://{addr}"),
+            "int-key",
+        );
+        assert_eq!(
+            shared.code_mode_limiters.prepaid_settle_failure_counts(),
+            (0, 0)
+        );
+        settle_prepaid_fail_safe_logged(&mcp, "int-key", "res_expired_1", 5_000, "test_conflict")
+            .await;
+        assert_eq!(
+            shared.code_mode_limiters.prepaid_settle_failure_counts(),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn p2_08_p2_09_surface_dts_filters_blocked_tools_search_exposes_metadata_and_sv_cluster_cap() {
+        let dts = render_surface_dts(Surface::Swarm, false);
+        for safe in EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS {
+            assert!(
+                dts.contains(&format!("{safe}(")),
+                "render_surface_dts must advertise safe earning mutation `{safe}`"
+            );
+        }
+        for blocked in [
+            "register_wallet",
+            "agent_verify_wallet",
+            "shillbot_submit_tx",
+            "shillbot_create_campaign",
+            "register_webhook",
+        ] {
+            assert!(
+                !dts.contains(&format!("{blocked}(")),
+                "render_surface_dts must NOT advertise blocked tool `{blocked}`"
+            );
+        }
+
+        let res = search_surface_tools(
+            Surface::Swarm,
+            false,
+            &CodeSearchRequest {
+                query: "shillbot submit work".into(),
+                category: None,
+                read_only: None,
+                limit: Some(10),
+            },
+            SenderTier::WalletVerified,
+        );
+        let submit_work = res
+            .matches
+            .iter()
+            .find(|m| m.name == "shillbot_submit_work")
+            .expect("shillbot_submit_work found");
+        assert!(submit_work.execute_code_callable);
+        assert_eq!(submit_work.taint_class, "none");
+
+        let tx_res = search_surface_tools(
+            Surface::Swarm,
+            false,
+            &CodeSearchRequest {
+                query: "shillbot_submit_tx".into(),
+                category: None,
+                read_only: None,
+                limit: Some(5),
+            },
+            SenderTier::WalletVerified,
+        );
+        let submit_tx = tx_res
+            .matches
+            .iter()
+            .find(|m| m.name == "shillbot_submit_tx")
+            .expect("shillbot_submit_tx found");
+        assert!(!submit_tx.execute_code_callable);
+
+        let inbox_res = search_surface_tools(
+            Surface::Swarm,
+            false,
+            &CodeSearchRequest {
+                query: "agent_list_messages".into(),
+                category: None,
+                read_only: Some(true),
+                limit: Some(5),
+            },
+            SenderTier::WalletVerified,
+        );
+        let list_msgs = inbox_res
+            .matches
+            .iter()
+            .find(|m| m.name == "agent_list_messages")
+            .expect("agent_list_messages found");
+        assert!(list_msgs.execute_code_callable);
+        assert_eq!(list_msgs.taint_class, "private_and_untrusted");
+
+        let limiters = CodeModeRateLimiters::new();
+        let sv1 = limiters
+            .try_acquire_wallet_execute(
+                SenderTier::SessionVerified,
+                Some("sv_wallet_a"),
+                "203.0.113.10",
+            )
+            .expect("first SV wallet in /24 succeeds");
+        let sv2_err = limiters
+            .try_acquire_wallet_execute(
+                SenderTier::SessionVerified,
+                Some("sv_wallet_b"),
+                "203.0.113.200",
+            )
+            .err()
+            .expect("second SV wallet in same /24 cluster must be capped at 1 concurrent");
+        assert_eq!(sv2_err.error, "execute_concurrency_limit_exceeded");
+        assert!(sv2_err.message.contains("/24"));
+        let sv3 = limiters
+            .try_acquire_wallet_execute(
+                SenderTier::SessionVerified,
+                Some("sv_wallet_c"),
+                "203.0.114.10",
+            )
+            .expect("different /24 succeeds");
+        let wv1 = limiters
+            .try_acquire_wallet_execute(
+                SenderTier::WalletVerified,
+                Some("wv_wallet_a"),
+                "203.0.113.55",
+            )
+            .expect("WV wallet unaffected by SV cluster cap");
+        drop((sv1, sv3, wv1));
+        let _sv_after = limiters
+            .try_acquire_wallet_execute(
+                SenderTier::SessionVerified,
+                Some("sv_wallet_b"),
+                "203.0.113.200",
+            )
+            .expect("cluster slot released on drop");
     }
 }

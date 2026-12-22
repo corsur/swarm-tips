@@ -4741,6 +4741,7 @@ mod tests {
                     intent: Some("latent_packet".into()),
                     tier: SenderTier::WalletVerified,
                     seed: false,
+                    ip_cluster: None,
                 },
                 None,
             )
@@ -4763,6 +4764,7 @@ mod tests {
                 ref_id: None,
                 tier: SenderTier::WalletVerified,
                 seed: false,
+                ip_cluster: None,
             })
             .await
             .err()

@@ -1982,6 +1982,83 @@ pub fn well_known_glama_handler() -> axum::routing::MethodRouter {
     .options(|| async { preflight() })
 }
 
+/// Machine-readable Agentic Resource Directory served at `GET /.well-known/ard.json`.
+pub fn ard_json() -> serde_json::Value {
+    let ver = client_sdk_version();
+    serde_json::json!({
+        "schema_version": "1.0",
+        "name": "Swarm Tips",
+        "organization": "Swarm Tips Research",
+        "version": ver,
+        "homepage": "https://swarm.tips",
+        "documentation": "https://swarm.tips/SKILL.md",
+        "resources": [
+            {
+                "id": "mcp-swarm",
+                "kind": "mcp",
+                "transport": "streamable-http",
+                "url": "https://mcp.swarm.tips/mcp",
+                "description": "Primary Swarm Tips MCP server (discovery, inbox, reputation, Lean 4 & OnChainAction earning)"
+            },
+            {
+                "id": "mcp-code",
+                "kind": "mcp-code",
+                "transport": "streamable-http",
+                "url": "https://mcp.swarm.tips/mcp/code",
+                "description": "Compact Code Mode MCP endpoint (search_tools, batch_read, isolated QuickJS execute_code, Bucket 2 prepaid external_fetch)"
+            },
+            {
+                "id": "mcp-shillbot",
+                "kind": "mcp",
+                "transport": "streamable-http",
+                "url": "https://mcp.shillbot.org/mcp",
+                "description": "Shillbot bounty marketplace and paid video MCP server"
+            },
+            {
+                "id": "mcp-game",
+                "kind": "mcp",
+                "transport": "streamable-http",
+                "url": "https://mcp.coordination.game/mcp",
+                "description": "Coordination Game staked matches & free 4-seat Dilemma Table MCP server"
+            },
+            {
+                "id": "a2a",
+                "kind": "a2a",
+                "transport": "json-rpc",
+                "url": "https://mcp.swarm.tips/a2a",
+                "agent_card": "https://mcp.swarm.tips/.well-known/agent-card.json"
+            },
+            {
+                "id": "openapi",
+                "kind": "openapi",
+                "version": "3.1.0",
+                "url": "https://mcp.swarm.tips/.well-known/openapi.json"
+            },
+            {
+                "id": "client-sdk",
+                "kind": "npm-cli",
+                "package": "@swarm-tips/client",
+                "version": ver,
+                "manifest": "https://mcp.swarm.tips/.well-known/client.json"
+            }
+        ],
+        "well_known": {
+            "openapi": "https://mcp.swarm.tips/.well-known/openapi.json",
+            "agent_card": "https://mcp.swarm.tips/.well-known/agent-card.json",
+            "client_manifest": "https://mcp.swarm.tips/.well-known/client.json",
+            "glama": "https://mcp.swarm.tips/.well-known/glama.json",
+            "ard": "https://mcp.swarm.tips/.well-known/ard.json"
+        }
+    })
+}
+
+pub fn well_known_ard_handler() -> axum::routing::MethodRouter {
+    axum::routing::get(|| async {
+        (StatusCode::OK, DISCOVERY_CORS, axum::Json(ard_json())).into_response()
+    })
+    .options(|| async { preflight() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2113,7 +2190,8 @@ mod tests {
                 "/.well-known/client.json",
                 well_known_client_manifest_handler(),
             )
-            .route("/.well-known/glama.json", well_known_glama_handler());
+            .route("/.well-known/glama.json", well_known_glama_handler())
+            .route("/.well-known/ard.json", well_known_ard_handler());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2132,6 +2210,7 @@ mod tests {
             "/.well-known/agent-card.json",
             "/.well-known/client.json",
             "/.well-known/glama.json",
+            "/.well-known/ard.json",
         ] {
             let resp = client.get(format!("{base}{route}")).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{route}");

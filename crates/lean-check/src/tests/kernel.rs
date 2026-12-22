@@ -1518,3 +1518,118 @@ fn s05_p1_07_empty_axiom_allowlist_returns_err_and_fail_without_panicking() {
     assert!(!eval_1.passed);
     assert!(eval_1.detail.contains("axiom allowlist"));
 }
+
+#[test]
+fn p2_02_kernel_rejects_forged_and_untrusted_swarm_proof_citations() {
+    let allow = vec!["propext".to_string()];
+
+    // 1. Canonical citation matches exact trusted manifest prefix (and rejects prefix-collision/empty).
+    let valid_cited = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"SwarmProofs"}}
+{"in":5,"str":{"pre":4,"str":"Generated"}}
+{"in":6,"str":{"pre":5,"str":"ArtifactH10"}}
+{"in":7,"str":{"pre":6,"str":"proof"}}
+{"ie":1,"sort":0}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":1,"value":1,"hints":{"opaque":null},"safety":"safe"}}
+{"thm":{"name":7,"levelParams":[],"type":1,"value":1}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":2}}
+"#;
+    assert!(is_valid_swarm_proof_symbol(
+        "SwarmProofs.Generated.ArtifactH10.proof"
+    ));
+    assert!(!is_valid_swarm_proof_symbol(
+        "SwarmProofs.Generated.Shallow"
+    ));
+    assert!(!is_valid_swarm_proof_symbol(
+        "SwarmProofs.Generated.«Fake.X».proof"
+    ));
+
+    // Empty trusted prefix list fails closed (e.g., policy without SwarmProofs import).
+    let err_empty = inspect_lean4export_with_trusted_swarm_proofs(valid_cited, &allow, &[])
+        .expect_err("forged SwarmProofs.Generated citation must fail when trusted list is empty");
+    assert!(err_empty.contains("untrusted or forged"));
+
+    // Prefix collision ("ArtifactH1" must NOT match "ArtifactH10.proof").
+    let err_collision = inspect_lean4export_with_trusted_swarm_proofs(
+        valid_cited,
+        &allow,
+        &["SwarmProofs.Generated.ArtifactH1".to_string()],
+    )
+    .expect_err("prefix boundary attack must fail closed");
+    assert!(err_collision.contains("untrusted or forged"));
+
+    // Exact trusted module prefix succeeds.
+    let ok_ins = inspect_lean4export_with_trusted_swarm_proofs(
+        valid_cited,
+        &allow,
+        &["SwarmProofs.Generated.ArtifactH10".to_string()],
+    )
+    .expect("trusted manifest prefix must pass");
+    assert_eq!(
+        ok_ins.used_swarm_proofs,
+        vec!["SwarmProofs.Generated.ArtifactH10.proof".to_string()]
+    );
+
+    // 2. Shallow SwarmProofs.Generated.<X> (fewer than 4 segments) fails in inspect_lean4export.
+    let shallow_forged = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"SwarmProofs"}}
+{"in":5,"str":{"pre":4,"str":"Generated"}}
+{"in":6,"str":{"pre":5,"str":"ShallowOnly"}}
+{"ie":1,"sort":0}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":1,"value":1,"hints":{"opaque":null},"safety":"safe"}}
+{"thm":{"name":6,"levelParams":[],"type":1,"value":1}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":2}}
+"#;
+    assert!(inspect_lean4export(shallow_forged, &allow)
+        .expect_err("shallow SwarmProofs.Generated symbol must fail")
+        .contains("malformed"));
+
+    // 3. Guillemet/dot-spoofed SwarmProofs.Generated.«ArtifactH10.proof» fails in inspect_lean4export.
+    let guillemet_forged = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"SwarmProofs"}}
+{"in":5,"str":{"pre":4,"str":"Generated"}}
+{"in":6,"str":{"pre":5,"str":"ArtifactH10.proof"}}
+{"ie":1,"sort":0}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":1,"value":1,"hints":{"opaque":null},"safety":"safe"}}
+{"thm":{"name":6,"levelParams":[],"type":1,"value":1}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":2}}
+"#;
+    assert!(inspect_lean4export(guillemet_forged, &allow)
+        .expect_err("guillemet-spoofed SwarmProofs.Generated symbol must fail")
+        .contains("malformed"));
+
+    // 4. Forged axiom under SwarmProofs.Generated.* fails immediately even if allowlisted.
+    let axiom_forged = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"SwarmVerifyTarget"}}
+{"in":2,"str":{"pre":1,"str":"statementProp"}}
+{"in":3,"str":{"pre":0,"str":"swarm_verify_guard"}}
+{"in":4,"str":{"pre":0,"str":"SwarmProofs"}}
+{"in":5,"str":{"pre":4,"str":"Generated"}}
+{"in":6,"str":{"pre":5,"str":"ArtifactH10"}}
+{"in":7,"str":{"pre":6,"str":"proof"}}
+{"ie":1,"sort":0}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":1,"value":1,"hints":{"opaque":null},"safety":"safe"}}
+{"axiom":{"name":7,"levelParams":[],"type":1}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":2}}
+"#;
+    let wide_allow = vec![
+        "propext".to_string(),
+        "SwarmProofs.Generated.ArtifactH10.proof".to_string(),
+    ];
+    assert!(inspect_lean4export(axiom_forged, &wide_allow)
+        .expect_err("axiom under SwarmProofs.Generated.* must fail")
+        .contains("forged axiom"));
+}

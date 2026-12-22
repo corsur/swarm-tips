@@ -22,6 +22,9 @@ pub const BPS_DENOMINATOR: u64 = 10_000;
 pub const MIN_TREASURY_SPLIT_BPS: u16 = 2_000;
 /// Live-contract maximum treasury split in basis points (`GlobalConfig::MAX_TREASURY_SPLIT_BPS`).
 pub const MAX_TREASURY_SPLIT_BPS: u16 = 8_000;
+/// Maximum allowed cross-chain FX quote deviation band in basis points (300 bps = 3%, P2-06).
+/// Tightened from 1500 bps (15%) to bound cross-chain SOL/ETH free-option exposure.
+pub const FX_BAND_BPS: u16 = 300;
 
 /// Terminal transcript step count: both commits + both reveals.
 pub const TERMINAL_STEP_COUNT: u8 = 4;
@@ -1145,6 +1148,16 @@ pub fn plan_lock_tranche(
     if m.fund_deadline < 0 {
         return Err(XChainCoreError::DeadlinePassed);
     }
+    let two_skew = 2i64
+        .checked_mul(pool.skew_margin_secs as i64)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let lock_skew_limit = now
+        .checked_add(two_skew)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    // Exclusive mirror-lock grace window: (fund_deadline - 2*skew, fund_deadline].
+    // Clamping tranche_lamports to pool.free_lamports is strictly restricted to this
+    // window so an operator can never clamp normal matches during the open lock period (P0-06).
+    let in_exclusive_mirror_window = lock_skew_limit > m.fund_deadline;
     if is_operator {
         if now > m.fund_deadline || now >= m.match_deadline {
             return Err(XChainCoreError::DeadlinePassed);
@@ -1154,14 +1167,8 @@ pub fn plan_lock_tranche(
         let quote_valid_until = (quote_timestamp as u128)
             .checked_add(quote_max_age_secs as u128)
             .ok_or(XChainCoreError::ArithmeticOverflow)?;
-        let two_skew = 2i64
-            .checked_mul(pool.skew_margin_secs as i64)
-            .ok_or(XChainCoreError::ArithmeticOverflow)?;
-        let lock_skew_limit = now
-            .checked_add(two_skew)
-            .ok_or(XChainCoreError::ArithmeticOverflow)?;
         if now > m.fund_deadline
-            || lock_skew_limit > m.fund_deadline
+            || in_exclusive_mirror_window
             || quote_valid_until > (m.fund_deadline as u128)
             || now >= m.match_deadline
         {
@@ -1173,7 +1180,7 @@ pub fn plan_lock_tranche(
     }
     let (effective_tranche, mirror_clamped) = if tranche_lamports <= pool.free_lamports {
         (tranche_lamports, false)
-    } else if is_operator {
+    } else if is_operator && in_exclusive_mirror_window {
         (pool.free_lamports, true)
     } else {
         return Err(XChainCoreError::PoolInsufficient);
@@ -3341,5 +3348,31 @@ mod tests {
             derive_terminal_outcome(1, 1, 2, 1),
             XOutcomeCore::HeteroP2Wins
         );
+    }
+
+    #[test]
+    fn p0_06_p2_06_mirror_lock_clamp_restricted_to_exclusive_window_and_fx_band_300() {
+        assert_eq!(FX_BAND_BPS, 300);
+        let mut pool = sample_pool();
+        pool.free_lamports = 15_000_000;
+        pool.skew_margin_secs = 900; // 2*skew = 1_800
+        let m = plan_create_xmatch(true, 20_000_000, 10_000, 20_000, 5_000).unwrap();
+
+        // At now = 8_200 (exact boundary fund_deadline - 2*skew), NOT in exclusive mirror window:
+        // even is_operator == true MUST revert PoolInsufficient instead of clamping.
+        assert_eq!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 60, 8_200, true),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        assert_eq!(
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 60, 5_000, true),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+
+        // At now = 8_201 (inside exclusive mirror window (8_200, 10_000]), operator may clamp.
+        let clamped =
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 60, 8_201, true).unwrap();
+        assert_eq!(clamped.xmatch.tranche_lamports, 15_000_000);
+        assert!(flag_is_mirror_lock_clamped(clamped.xmatch.flags));
     }
 }

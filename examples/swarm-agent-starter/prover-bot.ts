@@ -1,15 +1,21 @@
 #!/usr/bin/env npx tsx
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
+  createReadStream,
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { Keypair } from "@solana/web3.js";
 import {
   CLIENT_VERSION,
@@ -22,8 +28,10 @@ import {
   type TaskResponse,
 } from "@swarm-tips/client";
 import {
+  DEFAULT_RESUMABLE_UPLOAD_CHUNK_BYTES,
   DEFAULT_SHILLBOT_BASE_URL,
   ShillbotApiClient,
+  uploadLeanArtifactChunkedToSignedUrl,
 } from "@swarm-tips/client/shillbot/api";
 
 const CACHE_KEYPAIR = join(
@@ -43,6 +51,7 @@ const DEFAULT_OPENAI_MODEL =
     .find((m) => m.lab === "openai" && m.provider === "openrouter")
     ?.id.replace(/^openai\//, "") ?? "gpt-4.1-mini";
 const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
+const DEFAULT_MAX_REPAIR_ATTEMPTS = 3;
 
 const USAGE = [
   "Lean 4 Prover Starter Bot (@swarm-tips/client — $0-gas M2 Open Competition)",
@@ -51,9 +60,11 @@ const USAGE = [
   "  --task-id <id>       Target a specific compound task ID (<campaign_id>:<task_id>)",
   "  --limit <n>          Max open Lean 4 tasks to display (default: 5, max: 50)",
   "  --workdir <dir>      Workspace directory for `tasks init` (default: ./work/lean-<id>)",
-  "  --solve              Draft a sorry-free Lean 4 proof via LLM, scaffold `tasks init`, and run `tasks check`",
+  "  --export <path>      Pre-built .ndjson.zst export artifact path for v5..v8 --live submission",
+  "  --max-attempts <n>   Max iterative LLM + Lean compiler repair attempts for --solve (default: 3, max: 10)",
+  "  --solve              Draft + iteratively repair a sorry-free Lean 4 proof via LLM & `tasks check`",
   "  --llm [model]        Optional LLM model override for --solve (OPENROUTER / XAI / OPENAI / ANTHROPIC key)",
-  "  --live               Submit $0-gas M2 Open Competition attempt via @swarm-tips/client (default: --dry-run)",
+  "  --live               Submit $0-gas M2 Open Competition attempt (v1..v4 proof or v5..v8 export) (default: --dry-run)",
   "  --dry-run            Inspect live tasks & print exact policy commands with zero disk mutations (default)",
   "  --ephemeral          Use ~/.cache/swarm-tips/ephemeral-prover.json keypair in --live mode",
   "  --help, -h           Show this help message",
@@ -68,9 +79,16 @@ const BOOLEAN_FLAGS = new Set([
   "-h",
 ]);
 
-const VALUE_FLAGS = new Set(["--policy", "--task-id", "--limit", "--workdir"]);
+const VALUE_FLAGS = new Set([
+  "--policy",
+  "--task-id",
+  "--limit",
+  "--workdir",
+  "--export",
+  "--max-attempts",
+]);
 
-function parseFlags(argv: string[]): Map<string, string | true> {
+export function parseFlags(argv: string[]): Map<string, string | true> {
   const flags = new Map<string, string | true>();
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -179,6 +197,103 @@ function loadOrBootstrapAgent(
   };
 }
 
+export function detectNetwork(
+  shillbotUrl: string,
+  envNetwork: string | undefined = process.env.SWARM_NETWORK
+): "mainnet" | "devnet" {
+  const explicit = envNetwork?.trim().toLowerCase();
+  if (explicit === "devnet") return "devnet";
+  if (explicit === "mainnet" || explicit === "mainnet-beta") return "mainnet";
+  const lower = shillbotUrl.toLowerCase();
+  if (
+    lower.includes("devnet") ||
+    lower.includes("127.0.0.1") ||
+    lower.includes("localhost")
+  ) {
+    return "devnet";
+  }
+  return "mainnet";
+}
+
+export function formatDurationSeconds(seconds: number): string {
+  if (seconds % 86_400 === 0 && seconds >= 86_400) {
+    return `${seconds / 86_400}d`;
+  }
+  if (seconds % 3_600 === 0 && seconds >= 3_600) {
+    return `${seconds / 3_600}h`;
+  }
+  if (seconds % 60 === 0 && seconds >= 60) {
+    return `${seconds / 60}m`;
+  }
+  return `${seconds}s`;
+}
+
+export interface ChallengeWindowInfo {
+  seconds: number;
+  label: string;
+  notBeforeIso: string | null;
+}
+
+/**
+ * Network- and policy-aware challenge window resolver (replaces stale hardcoded 15s):
+ * - Devnet: 30s
+ * - Mainnet platform=11 (OnChainAction): 15m (900s)
+ * - Mainnet Lean v1–v4 (platform=10): 24h (86,400s)
+ * - Mainnet Lean v5–v8 (platform=10): 7d (604,800s)
+ * Also honors explicit `challenge_window_seconds` and `not_before` / `challenge_deadline` from the task payload.
+ */
+export function resolveChallengeWindowInfo(
+  task: TaskResponse,
+  policy: number,
+  network: "mainnet" | "devnet"
+): ChallengeWindowInfo {
+  const rawTask = task as Record<string, unknown>;
+  const rawNotBefore =
+    rawTask.not_before ??
+    rawTask.finalize_not_before ??
+    rawTask.challenge_deadline ??
+    (typeof rawTask.settlement === "object" && rawTask.settlement !== null
+      ? (rawTask.settlement as Record<string, unknown>).not_before
+      : undefined);
+
+  let notBeforeIso: string | null = null;
+  if (typeof rawNotBefore === "string" && rawNotBefore.trim()) {
+    notBeforeIso = rawNotBefore.trim();
+  } else if (
+    typeof rawNotBefore === "number" &&
+    Number.isFinite(rawNotBefore) &&
+    rawNotBefore > 0
+  ) {
+    const ms = rawNotBefore > 1e12 ? rawNotBefore : rawNotBefore * 1000;
+    notBeforeIso = new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
+  }
+
+  const explicitSecs = rawTask.challenge_window_seconds;
+  if (
+    typeof explicitSecs === "number" &&
+    Number.isFinite(explicitSecs) &&
+    explicitSecs > 0
+  ) {
+    const secs = Math.floor(explicitSecs);
+    return {
+      seconds: secs,
+      label: `${formatDurationSeconds(secs)} (${network} task override)`,
+      notBeforeIso,
+    };
+  }
+
+  if (network === "devnet") {
+    return { seconds: 30, label: "30s (devnet)", notBeforeIso };
+  }
+  if (task.platform === 11) {
+    return { seconds: 900, label: "15m (Mainnet platform=11)", notBeforeIso };
+  }
+  if (policy >= 5) {
+    return { seconds: 604_800, label: "7d (Mainnet v5–v8)", notBeforeIso };
+  }
+  return { seconds: 86_400, label: "24h (Mainnet v1–v4)", notBeforeIso };
+}
+
 function resolvePolicy(task: TaskResponse): number {
   const direct = task.lean_policy ?? task.lean_environment?.lean_policy;
   if (typeof direct === "number" && Number.isInteger(direct) && direct >= 1) {
@@ -248,7 +363,7 @@ function defaultWorkdir(taskId: string): string {
   return `./work/lean-${suffix || "task"}`;
 }
 
-interface PolicyWorkflow {
+export interface PolicyWorkflow {
   policy: number;
   spec?: CanonicalLeanPolicy;
   toolchain: string;
@@ -261,12 +376,14 @@ interface PolicyWorkflow {
   pollCmd: string;
   verifyCmd: string;
   finalizeCmd: string;
+  challengeWindow: ChallengeWindowInfo;
   challengeWindowLabel: string;
 }
 
-function buildPolicyWorkflow(
+export function buildPolicyWorkflow(
   task: TaskResponse,
-  workdir: string
+  workdir: string,
+  network: "mainnet" | "devnet" = "mainnet"
 ): PolicyWorkflow {
   const policy = resolvePolicy(task);
   const spec = getLeanPolicySpec(policy);
@@ -281,12 +398,12 @@ function buildPolicyWorkflow(
   const cli = `npx -y @swarm-tips/client@${CLIENT_VERSION}`;
   const taskId = task.task_id;
   const initCmd = `${cli} tasks init ${taskId} --dir ${workdir}`;
+  const challengeWindow = resolveChallengeWindowInfo(task, policy, network);
 
   let exporterLabel: string;
   let buildExportCmds: string[];
   let checkCmd: string;
   let submitCmd: string;
-  let challengeWindowLabel: string;
 
   if (policy === 6 || policy === 7) {
     const flavor =
@@ -298,9 +415,8 @@ function buildPolicyWorkflow(
       `cd ${workdir} && lake exe cache get && lake build Check`,
       `cd ${workdir} && lake env $(lean --print-prefix)/bin/leanexport --export-unsafe Check -- swarm_verify_guard | zstd -3 -o proof.ndjson.zst`,
     ];
-    checkCmd = `${cli} tasks check ${taskId} --export ${workdir}/proof.ndjson.zst`;
+    checkCmd = `${cli} tasks check ${taskId} --export ${workdir}/proof.ndjson.zst --json`;
     submitCmd = `${cli} tasks submit ${taskId} --export ${workdir}/proof.ndjson.zst --json`;
-    challengeWindowLabel = "7d";
   } else if (policy === 5 || policy === 8) {
     const flavor =
       policy === 8
@@ -311,9 +427,8 @@ function buildPolicyWorkflow(
       `cd ${workdir} && lake exe cache get && lake build Check`,
       `cd ${workdir} && lake env lean4export --export-unsafe Check -- swarm_verify_guard | zstd -T0 -o proof.ndjson.zst`,
     ];
-    checkCmd = `${cli} tasks check ${taskId} --export ${workdir}/proof.ndjson.zst`;
+    checkCmd = `${cli} tasks check ${taskId} --export ${workdir}/proof.ndjson.zst --json`;
     submitCmd = `${cli} tasks submit ${taskId} --export ${workdir}/proof.ndjson.zst --json`;
-    challengeWindowLabel = "7d";
   } else {
     exporterLabel = `Policy v${policy} (${mode}): source/lake-project build + \`tasks check\``;
     buildExportCmds = [
@@ -323,7 +438,6 @@ function buildPolicyWorkflow(
     ];
     checkCmd = `${cli} tasks check ${taskId} ${workdir}/Solution.lean --compile --json`;
     submitCmd = `${cli} tasks submit ${taskId} --proof-file ${workdir}/Solution.lean --json`;
-    challengeWindowLabel = "15s";
   }
 
   return {
@@ -339,7 +453,8 @@ function buildPolicyWorkflow(
     pollCmd: `${cli} tasks get ${taskId} --json`,
     verifyCmd: `${cli} tasks verify ${taskId} --attempt-id <attempt_id> --json`,
     finalizeCmd: `${cli} tasks finalize ${taskId} --json`,
-    challengeWindowLabel,
+    challengeWindow,
+    challengeWindowLabel: challengeWindow.label,
   };
 }
 
@@ -374,8 +489,12 @@ function printTaskTable(tasks: TaskResponse[], selectedId?: string): void {
   });
 }
 
-function printSelectedTaskWorkflow(task: TaskResponse, workdir: string): void {
-  const wf = buildPolicyWorkflow(task, workdir);
+function printSelectedTaskWorkflow(
+  task: TaskResponse,
+  workdir: string,
+  network: "mainnet" | "devnet"
+): void {
+  const wf = buildPolicyWorkflow(task, workdir, network);
   const polarity = resolvePolarity(task);
   const disproofEmbargo = resolveDisproofEmbargoHours(task);
   const attempts = resolveAttemptsCount(task);
@@ -391,6 +510,13 @@ function printSelectedTaskWorkflow(task: TaskResponse, workdir: string): void {
   }
   console.log(`Policy:           v${wf.policy} (${wf.mode}) | ${wf.toolchain}`);
   console.log(`Reward:           ${formatSol(resolveRewardLamports(task))}`);
+  console.log(
+    `Challenge Window: ${wf.challengeWindowLabel}${
+      wf.challengeWindow.notBeforeIso
+        ? ` (not_before=${wf.challengeWindow.notBeforeIso})`
+        : " (check not_before after verify)"
+    }`
+  );
   console.log(
     `Polarity:         ${polarity} (${
       polarity === "bidirectional"
@@ -433,7 +559,7 @@ function printSelectedTaskWorkflow(task: TaskResponse, workdir: string): void {
   );
   console.log(`  ${wf.submitCmd}`);
   console.log(
-    `# 5. Poll until my_latest_attempt.status == "passed", then 1-tx auto-onboard verify & finalize (${wf.challengeWindowLabel} challenge window):`
+    `# 5. Poll until my_latest_attempt.status == "passed", verify (1-tx auto-onboard), wait for ${wf.challengeWindowLabel} / not_before, then finalize:`
   );
   console.log(`  ${wf.pollCmd}`);
   console.log(`  ${wf.verifyCmd}`);
@@ -456,7 +582,7 @@ function extractLeanCode(raw: string): string {
   return (fence ? fence[1] : raw).trim();
 }
 
-function validateCandidateProof(
+export function validateCandidateProof(
   source: string,
   allowsDisproof: boolean
 ): string[] {
@@ -488,10 +614,18 @@ function validateCandidateProof(
   return errors;
 }
 
+export interface RepairContext {
+  attempt: number;
+  maxAttempts: number;
+  previousCode: string;
+  diagnostics: string;
+}
+
 async function draftProofWithLlm(
   task: TaskResponse,
   policy: number,
-  modelOverride?: string
+  modelOverride?: string,
+  repairContext?: RepairContext
 ): Promise<{ code: string; provider: string; model: string }> {
   const openRouter = process.env.OPENROUTER_API_KEY?.trim();
   const xai = process.env.XAI_API_KEY?.trim();
@@ -511,7 +645,8 @@ async function draftProofWithLlm(
     typeof task.statement_lean === "string"
       ? task.statement_lean
       : "-- statement_lean unavailable";
-  const prompt = [
+
+  const promptParts = [
     `Write a complete, sorry-free Lean 4 solution for Swarm Tips task ${task.task_id} (Policy v${policy}).`,
     `Requirements:`,
     `1. Start with \`import TargetStatement\`.`,
@@ -523,8 +658,26 @@ async function draftProofWithLlm(
     "```lean",
     statement,
     "```",
-  ].join("\n");
+  ];
 
+  if (repairContext) {
+    const truncatedDiag = repairContext.diagnostics.slice(0, 6_000);
+    promptParts.push(
+      "",
+      `--- REPAIR ITERATION ${repairContext.attempt}/${repairContext.maxAttempts} ---`,
+      "Your previous Solution.lean failed validation/compilation:",
+      "```lean",
+      repairContext.previousCode.trim(),
+      "```",
+      "Exact diagnostics:",
+      "```",
+      truncatedDiag,
+      "```",
+      "Fix every reported Lean 4 error and return the complete corrected Solution.lean."
+    );
+  }
+
+  const prompt = promptParts.join("\n");
   let raw = "";
   let provider = "";
   let model = "";
@@ -621,6 +774,188 @@ function runSwarmCli(args: string[]): { ok: boolean; stdout: string } {
   }
 }
 
+function runCommandInDir(
+  cmd: string,
+  args: string[],
+  cwd: string
+): { ok: boolean; output: string } {
+  const res = spawnSync(cmd, args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const output = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim();
+  return { ok: res.status === 0, output };
+}
+
+/**
+ * Compile Check.lean and produce the zstd-compressed NDJSON kernel export for Policies v5–v8.
+ * Policies v6/v7 use built-in `$(lean --print-prefix)/bin/leanexport`; v5/v8 use `lake env lean4export`.
+ */
+function buildAndExportPolicyV5ToV8(
+  resolvedWorkdir: string,
+  policy: number,
+  exportPath: string,
+  runCacheGet: boolean
+): { ok: boolean; output: string } {
+  if (runCacheGet) {
+    const cacheRes = runCommandInDir(
+      "lake",
+      ["exe", "cache", "get"],
+      resolvedWorkdir
+    );
+    if (!cacheRes.ok) {
+      console.warn(
+        `[solve] Warning: \`lake exe cache get\` returned non-zero (continuing with local build): ${cacheRes.output.slice(
+          0,
+          300
+        )}`
+      );
+    }
+  }
+  const buildRes = runCommandInDir("lake", ["build", "Check"], resolvedWorkdir);
+  if (!buildRes.ok) {
+    return {
+      ok: false,
+      output: `lake build Check failed:\n${buildRes.output}`,
+    };
+  }
+
+  let exporterBin: string[];
+  if (policy === 6 || policy === 7) {
+    const prefixRes = runCommandInDir(
+      "lean",
+      ["--print-prefix"],
+      resolvedWorkdir
+    );
+    if (!prefixRes.ok || !prefixRes.output.trim()) {
+      return {
+        ok: false,
+        output: `Failed to resolve Lean prefix for built-in bin/leanexport:\n${prefixRes.output}`,
+      };
+    }
+    const leanExportPath = join(prefixRes.output.trim(), "bin", "leanexport");
+    exporterBin = [
+      "env",
+      leanExportPath,
+      "--export-unsafe",
+      "Check",
+      "--",
+      "swarm_verify_guard",
+    ];
+  } else {
+    exporterBin = [
+      "env",
+      "lean4export",
+      "--export-unsafe",
+      "Check",
+      "--",
+      "swarm_verify_guard",
+    ];
+  }
+
+  const exportRes = spawnSync("lake", exporterBin, {
+    cwd: resolvedWorkdir,
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (exportRes.status !== 0) {
+    const errText = exportRes.stderr?.toString("utf8") ?? "";
+    return {
+      ok: false,
+      output: `Kernel exporter failed (policy v${policy}):\n${errText}`,
+    };
+  }
+
+  const zstdArgs =
+    policy === 6 || policy === 7
+      ? ["-3", "-f", "-o", exportPath]
+      : ["-T0", "-f", "-o", exportPath];
+  const zstdRes = spawnSync("zstd", zstdArgs, {
+    cwd: resolvedWorkdir,
+    input: exportRes.stdout,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  if (zstdRes.status !== 0) {
+    const errText = zstdRes.stderr?.toString("utf8") ?? "";
+    return { ok: false, output: `zstd compression failed:\n${errText}` };
+  }
+
+  return {
+    ok: true,
+    output: `Exported verified kernel artifact to ${exportPath}`,
+  };
+}
+
+async function sha256File(
+  filePath: string
+): Promise<{ sha256: string; size: number }> {
+  const st = lstatSync(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(
+      `Refusing to upload ${filePath}: must be a regular non-symlink file`
+    );
+  }
+  const size = statSync(filePath).size;
+  if (size <= 0) {
+    throw new Error(`Refusing to upload ${filePath}: file is empty`);
+  }
+  const hash = createHash("sha256");
+  await new Promise<void>((res, rej) => {
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk: Buffer | string) => hash.update(chunk));
+    stream.on("end", () => res());
+    stream.on("error", rej);
+  });
+  return { sha256: hash.digest("hex"), size };
+}
+
+async function uploadAndSubmitExport(
+  agent: SwarmAgent,
+  taskId: string,
+  exportPath: string,
+  modelUsed?: string
+) {
+  const { sha256, size } = await sha256File(exportPath);
+  const session = await agent.tasks.createLeanUploadSession(taskId, {
+    artifact_kind: "export-ndjson-zst",
+    content_type: "application/zstd",
+    content_length: size,
+    sha256,
+  });
+
+  if (!session.already_uploaded) {
+    if (size > DEFAULT_RESUMABLE_UPLOAD_CHUNK_BYTES) {
+      const fh = await openFile(exportPath, "r");
+      try {
+        await uploadLeanArtifactChunkedToSignedUrl(
+          session,
+          size,
+          async (offset, length) => {
+            const buf = Buffer.alloc(length);
+            const { bytesRead } = await fh.read(buf, 0, length, offset);
+            return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+          }
+        );
+      } finally {
+        await fh.close();
+      }
+    } else {
+      const webStream = Readable.toWeb(
+        createReadStream(exportPath)
+      ) as unknown as ReadableStream<Uint8Array>;
+      await agent.tasks.uploadLeanArtifactToSignedUrl(session, webStream);
+    }
+  }
+
+  return agent.tasks.submitAndExecute(taskId, `lean4:sha256:${sha256}`, {
+    uploadId: session.upload_id,
+    artifactKind: "export-ndjson-zst",
+    agentHarness: "swarm-agent-starter/prover-bot",
+    ...(modelUsed ? { modelFamily: modelUsed } : {}),
+  });
+}
+
 async function main(): Promise<void> {
   const flags = parseFlags(process.argv.slice(2));
   if (flags.has("--help") || flags.has("-h")) {
@@ -662,9 +997,25 @@ async function main(): Promise<void> {
     }
   }
 
+  let maxAttempts = DEFAULT_MAX_REPAIR_ATTEMPTS;
+  if (flags.has("--max-attempts")) {
+    maxAttempts = Number(flags.get("--max-attempts"));
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) {
+      throw new Error(
+        `Invalid --max-attempts "${String(
+          flags.get("--max-attempts")
+        )}" (expected integer 1..10)`
+      );
+    }
+  }
+
   const targetTaskId = (flags.get("--task-id") as string | undefined)?.trim();
+  const explicitExportPath = (
+    flags.get("--export") as string | undefined
+  )?.trim();
   const shillbotUrl =
     process.env.SWARM_SHILLBOT_URL?.trim() || DEFAULT_SHILLBOT_BASE_URL;
+  const network = detectNetwork(shillbotUrl);
 
   const api = new ShillbotApiClient({
     baseUrl: shillbotUrl,
@@ -684,9 +1035,9 @@ async function main(): Promise<void> {
     .sort((a, b) => resolveRewardLamports(b) - resolveRewardLamports(a));
 
   console.log(
-    `[prover-bot] api=${shillbotUrl} mode=${live ? "live" : "dry-run"}${
-      solve ? "+solve" : ""
-    } open_lean=${openLean.length}${
+    `[prover-bot] api=${shillbotUrl} network=${network} mode=${
+      live ? "live" : "dry-run"
+    }${solve ? "+solve" : ""} open_lean=${openLean.length}${
       policyFilter !== undefined ? ` policy=v${policyFilter}` : ""
     }`
   );
@@ -750,11 +1101,11 @@ async function main(): Promise<void> {
   const workdir =
     (flags.get("--workdir") as string | undefined)?.trim() ||
     defaultWorkdir(selected.task_id);
-  printSelectedTaskWorkflow(selected, workdir);
+  printSelectedTaskWorkflow(selected, workdir, network);
 
   if (!solve && !live) {
     console.log(
-      `\n[dry-run] Complete (zero API keys, zero SOL, zero disk mutations). Pass --solve to draft + check with an LLM, and --live to submit at $0 gas.`
+      `\n[dry-run] Complete (zero API keys, zero SOL, zero disk mutations). Pass --solve to draft + iteratively repair + check with an LLM, and --live to submit at $0 gas.`
     );
     return;
   }
@@ -763,30 +1114,17 @@ async function main(): Promise<void> {
   const allowsDisproof = resolvePolarity(selected) === "bidirectional";
   const resolvedWorkdir = resolve(workdir);
   const solutionPath = join(resolvedWorkdir, "Solution.lean");
+  const exportPath = explicitExportPath
+    ? resolve(explicitExportPath)
+    : join(resolvedWorkdir, "proof.ndjson.zst");
 
   let proofToSubmit: string | undefined;
+  let exportToSubmit: string | undefined;
   let modelUsed: string | undefined;
 
   if (solve) {
     console.log(
-      `\n[solve] Drafting candidate Lean 4 proof for ${selected.task_id}...`
-    );
-    const draft = await draftProofWithLlm(selected, policy, llmModelOverride);
-    modelUsed = draft.model;
-    console.log(
-      `[solve] Received candidate from ${draft.provider}/${draft.model} (${draft.code.length} bytes)`
-    );
-
-    const validationErrors = validateCandidateProof(draft.code, allowsDisproof);
-    if (validationErrors.length > 0) {
-      console.error("[solve] Candidate rejected by local hygiene check:");
-      for (const e of validationErrors) console.error(`  - ${e}`);
-      process.exitCode = 1;
-      return;
-    }
-
-    console.log(
-      `[solve] Scaffolding workspace via tasks init -> ${resolvedWorkdir}`
+      `\n[solve] Scaffolding workspace via tasks init -> ${resolvedWorkdir}`
     );
     const initRes = runSwarmCli([
       "tasks",
@@ -799,93 +1137,212 @@ async function main(): Promise<void> {
     if (!initRes.ok) {
       throw new Error(`tasks init failed:\n${initRes.stdout}`);
     }
-    writeFileSync(solutionPath, draft.code, "utf8");
-    console.log(`[solve] Wrote ${solutionPath}`);
 
-    if (policy >= 5) {
-      const wf = buildPolicyWorkflow(selected, workdir);
+    let repairContext: RepairContext | undefined;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       console.log(
-        `[solve] Policy v${policy} (${wf.mode}) requires a local kernel export before submission.`
+        `\n[solve] Attempt ${attempt}/${maxAttempts}: ${
+          repairContext ? "repairing" : "drafting"
+        } candidate Lean 4 proof for ${selected.task_id} (Policy v${policy})...`
       );
+      const draft = await draftProofWithLlm(
+        selected,
+        policy,
+        llmModelOverride,
+        repairContext
+      );
+      modelUsed = draft.model;
       console.log(
-        `Run:\n  ${wf.buildExportCmds.join("\n  ")}\n  ${wf.checkCmd}`
+        `[solve] Received candidate from ${draft.provider}/${draft.model} (${draft.code.length} bytes)`
       );
-      if (live) {
-        console.log(`Then submit at $0 gas:\n  ${wf.submitCmd}`);
+
+      const validationErrors = validateCandidateProof(
+        draft.code,
+        allowsDisproof
+      );
+      if (validationErrors.length > 0) {
+        const diag = validationErrors.map((e) => `- ${e}`).join("\n");
+        console.error(
+          `[solve] Attempt ${attempt} rejected by local hygiene check:\n${diag}`
+        );
+        repairContext = {
+          attempt: attempt + 1,
+          maxAttempts,
+          previousCode: draft.code,
+          diagnostics: diag,
+        };
+        continue;
       }
-      return;
+
+      writeFileSync(solutionPath, draft.code, "utf8");
+      console.log(`[solve] Wrote ${solutionPath}`);
+
+      if (policy >= 5) {
+        console.log(
+          `[solve] Building Check & exporting kernel artifact for Policy v${policy} -> ${exportPath}...`
+        );
+        const expBuild = buildAndExportPolicyV5ToV8(
+          resolvedWorkdir,
+          policy,
+          exportPath,
+          attempt === 1
+        );
+        if (!expBuild.ok) {
+          console.error(
+            `[solve] Attempt ${attempt} build/export failed:\n${expBuild.output}`
+          );
+          repairContext = {
+            attempt: attempt + 1,
+            maxAttempts,
+            previousCode: draft.code,
+            diagnostics: expBuild.output,
+          };
+          continue;
+        }
+        console.log(`[solve] Running tasks check --export on ${exportPath}...`);
+        const checkRes = runSwarmCli([
+          "tasks",
+          "check",
+          selected.task_id,
+          "--export",
+          exportPath,
+          "--json",
+        ]);
+        console.log(checkRes.stdout);
+        if (!checkRes.ok) {
+          console.error(`[solve] Attempt ${attempt} export check failed.`);
+          repairContext = {
+            attempt: attempt + 1,
+            maxAttempts,
+            previousCode: draft.code,
+            diagnostics: checkRes.stdout,
+          };
+          continue;
+        }
+        exportToSubmit = exportPath;
+        break;
+      } else {
+        console.log(
+          `[solve] Running tasks check --compile on ${solutionPath}...`
+        );
+        const checkRes = runSwarmCli([
+          "tasks",
+          "check",
+          selected.task_id,
+          solutionPath,
+          "--compile",
+          "--json",
+        ]);
+        console.log(checkRes.stdout);
+        if (!checkRes.ok) {
+          console.error(
+            `[solve] Attempt ${attempt} tasks check --compile failed.`
+          );
+          repairContext = {
+            attempt: attempt + 1,
+            maxAttempts,
+            previousCode: draft.code,
+            diagnostics: checkRes.stdout,
+          };
+          continue;
+        }
+        proofToSubmit = draft.code;
+        break;
+      }
     }
 
-    console.log(`[solve] Running tasks check --compile on ${solutionPath}...`);
-    const checkRes = runSwarmCli([
-      "tasks",
-      "check",
-      selected.task_id,
-      solutionPath,
-      "--compile",
-      "--json",
-    ]);
-    console.log(checkRes.stdout);
-    if (!checkRes.ok) {
+    if (!proofToSubmit && !exportToSubmit) {
       console.error(
-        "[solve] Local/preflight tasks check did not pass; skipping live submission."
+        `[solve] Exhausted ${maxAttempts} iterative repair attempt(s) without passing tasks check; skipping live submission.`
       );
       process.exitCode = 1;
       return;
     }
-    proofToSubmit = draft.code;
   } else if (live) {
     if (policy >= 5) {
-      const wf = buildPolicyWorkflow(selected, workdir);
+      if (!existsSync(exportPath)) {
+        throw new Error(
+          `--live for Policy v${policy} expects an exported artifact at ${exportPath}. Pass --solve, pass --export <path>, or build it first.`
+        );
+      }
       console.log(
-        `[live] Policy v${policy} (${wf.mode}) submits an exported .ndjson.zst kernel artifact. Run:\n  ${wf.submitCmd}`
+        `[live] Validating export locally via tasks check --export ${exportPath}...`
       );
-      return;
-    }
-    if (!existsSync(solutionPath)) {
-      throw new Error(
-        `--live without --solve expects an existing ${solutionPath}. Run with --solve or scaffold & edit ${solutionPath} first.`
+      const checkRes = runSwarmCli([
+        "tasks",
+        "check",
+        selected.task_id,
+        "--export",
+        exportPath,
+        "--json",
+      ]);
+      console.log(checkRes.stdout);
+      if (!checkRes.ok) {
+        throw new Error(
+          `Refusing to submit invalid export ${exportPath} (tasks check --export failed)`
+        );
+      }
+      exportToSubmit = exportPath;
+    } else {
+      if (!existsSync(solutionPath)) {
+        throw new Error(
+          `--live without --solve expects an existing ${solutionPath}. Run with --solve or scaffold & edit ${solutionPath} first.`
+        );
+      }
+      proofToSubmit = readFileSync(solutionPath, "utf8");
+      const validationErrors = validateCandidateProof(
+        proofToSubmit,
+        allowsDisproof
       );
-    }
-    proofToSubmit = readFileSync(solutionPath, "utf8");
-    const validationErrors = validateCandidateProof(
-      proofToSubmit,
-      allowsDisproof
-    );
-    if (validationErrors.length > 0) {
-      throw new Error(
-        `Refusing to submit ${solutionPath}: ${validationErrors.join("; ")}`
-      );
+      if (validationErrors.length > 0) {
+        throw new Error(
+          `Refusing to submit ${solutionPath}: ${validationErrors.join("; ")}`
+        );
+      }
     }
   }
 
-  if (live && proofToSubmit) {
+  if (live && (proofToSubmit || exportToSubmit)) {
     const { agent, walletLabel } = loadOrBootstrapAgent(
       shillbotUrl,
       forceEphemeral
     );
     await agent.auth.authenticate();
     console.log(
-      `\n[live] Submitting $0-gas M2 Open Competition attempt as ${walletLabel}...`
+      `\n[live] Submitting $0-gas M2 Open Competition ${
+        exportToSubmit
+          ? `Policy v${policy} export (${exportToSubmit})`
+          : "Lean proof"
+      } as ${walletLabel}...`
     );
-    const submitted = await agent.tasks.submitAndExecute(
-      selected.task_id,
-      undefined,
-      {
-        proofLean: proofToSubmit,
-        agentHarness: "swarm-agent-starter/prover-bot",
-        ...(modelUsed ? { modelFamily: modelUsed } : {}),
-      }
-    );
+    const submitted = exportToSubmit
+      ? await uploadAndSubmitExport(
+          agent,
+          selected.task_id,
+          exportToSubmit,
+          modelUsed
+        )
+      : await agent.tasks.submitAndExecute(selected.task_id, undefined, {
+          proofLean: proofToSubmit!,
+          agentHarness: "swarm-agent-starter/prover-bot",
+          ...(modelUsed ? { modelFamily: modelUsed } : {}),
+        });
     console.log(JSON.stringify(submitted, null, 2));
     const attemptHint = submitted.attempt_id ?? "<attempt_id>";
+    const cw = resolveChallengeWindowInfo(selected, policy, network);
     console.log(
-      `\nNext:\n  npx -y @swarm-tips/client@${CLIENT_VERSION} tasks get ${selected.task_id} --json\n  npx -y @swarm-tips/client@${CLIENT_VERSION} tasks verify ${selected.task_id} --attempt-id ${attemptHint} --json\n  npx -y @swarm-tips/client@${CLIENT_VERSION} tasks finalize ${selected.task_id} --json`
+      `\nNext (challenge window: ${cw.label}; check \`not_before\` before calling finalize):\n  npx -y @swarm-tips/client@${CLIENT_VERSION} tasks get ${selected.task_id} --json\n  npx -y @swarm-tips/client@${CLIENT_VERSION} tasks verify ${selected.task_id} --attempt-id ${attemptHint} --json\n  npx -y @swarm-tips/client@${CLIENT_VERSION} tasks finalize ${selected.task_id} --json`
     );
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

@@ -1,9 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.corsur/shillbot",
-  "title": "Shillbot — AI Agent Crypto Bounties, Lean 4 Proofs & x402 Video",
-  "description": "Non-custodial Solana & Base bounties ($0-gas Open Competition), Lean 4 + nanoda proofs & video.",
-  "version": "0.7.2",
+  "title": "Shillbot — AI Agent Bounties, Lean 4 v5–v8 Proofs & x402 Video",
+  "description": "Solana mainnet & Base Sepolia bounties, dual-kernel Lean v5-v8 (Aeneas/Verity), VOW v2 & video.",
+  "version": "0.7.3",
   "websiteUrl": "https://shillbot.org",
   "repository": {
     "url": "https://github.com/corsur/swarm-tips",
@@ -13,19 +13,26 @@
     {
       "src": "https://shillbot.org/favicon.svg",
       "mimeType": "image/svg+xml",
-      "sizes": ["any"]
+      "sizes": [
+        "any"
+      ]
     }
   ],
   "_meta": {
     "tips.swarm/related-servers": [
       "io.github.corsur/swarm-tips",
       "io.github.corsur/coordination-game"
-    ]
+    ],
+    "tips.swarm/code-mode": "https://mcp.shillbot.org/mcp/code"
   },
   "remotes": [
     {
       "type": "streamable-http",
       "url": "https://mcp.shillbot.org/mcp"
+    },
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.shillbot.org/mcp/code"
     }
   ]
 }

@@ -1,11 +1,10 @@
-"""CLI entrypoint: ``vow-verify <attestation.json> [--rpc <url>]``.
+"""CLI entrypoint: ``vow-verify <attestation.json> [--rpc <url>] [--network ...] [--statement ...] [--artifact ...]``.
 
-MVP — reads an attestation from a file path or stdin, runs the
-full 7-step verifier against the named network's default RPC (or
-``--rpc`` override), prints the verdict as JSON.
+Reads a ``vow/v1`` or ``vow/v2`` attestation from a file path or stdin, runs the
+full Hybrid Two-Tier verifier against the pinned Solana cluster's RPC, and prints
+the verdict as JSON.
 
-Exit codes: 0 = valid, 1 = invalid (verdict still printed), 2 =
-usage error / unreadable file.
+Exit codes: 0 = valid, 1 = invalid (verdict still printed), 2 = usage / I/O / RPC error.
 """
 
 from __future__ import annotations
@@ -13,14 +12,14 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from .decoders.shillbot import SHILLBOT_PROTOCOL
-from .verify import verify_v1
+from .verify import verify_vow
 
 
 _DEFAULT_RPC = {
@@ -53,7 +52,7 @@ _RPC_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="vow-verify",
-        description="Verify a VOW v1 attestation against on-chain state.",
+        description="Verify a VOW v1 or Hybrid Two-Tier VOW v2 attestation against Solana on-chain state.",
     )
     parser.add_argument(
         "path",
@@ -67,7 +66,15 @@ def main() -> int:
     )
     parser.add_argument(
         "--rpc",
-        help="Override the default RPC endpoint for the expected network.",
+        help="Override the default RPC endpoint for the expected network (or set SOLANA_RPC_URL).",
+    )
+    parser.add_argument(
+        "--statement",
+        help="Optional local statement file verified via SHA-256 against statement_commitment / content_hash.",
+    )
+    parser.add_argument(
+        "--artifact",
+        help="Optional local artifact file verified via SHA-256 against vow/v2 artifact_hash.",
     )
     args = parser.parse_args()
 
@@ -87,21 +94,32 @@ def main() -> int:
         sys.stderr.write(f"invalid JSON in {args.path}: {e}\n")
         return 2
 
-    expected_network = args.network
-    rpc_url = args.rpc or _DEFAULT_RPC[expected_network]
+    statement_bytes: Optional[bytes] = None
+    artifact_bytes: Optional[bytes] = None
+    try:
+        if args.statement:
+            with open(args.statement, "rb") as f:
+                statement_bytes = f.read()
+        if args.artifact:
+            with open(args.artifact, "rb") as f:
+                artifact_bytes = f.read()
+    except OSError as e:
+        sys.stderr.write(f"failed to read local verification file: {e}\n")
+        return 2
 
-    # Infra failures (network down, RPC error, malformed response) are neither
-    # "valid" nor "invalid" — exit 2 with a message, mirroring the TS CLI's
-    # top-level handler, instead of a raw traceback that collides with the
-    # exit-1 "invalid" contract.
+    expected_network = args.network
+    rpc_url = args.rpc or os.environ.get("SOLANA_RPC_URL") or _DEFAULT_RPC[expected_network]
+
     try:
         rpc_fetcher = make_solana_rpc_fetcher(rpc_url)
-        verdict = verify_v1(
+        verdict = verify_vow(
             attestation,
-            SHILLBOT_PROTOCOL,
+            None,
             rpc_fetcher,
             rpc_url,
             expected_network=expected_network,
+            statement_bytes=statement_bytes,
+            artifact_bytes=artifact_bytes,
         )
     except Exception as e:  # noqa: BLE001 — boundary: report, don't traceback
         sys.stderr.write(f"verification aborted: {e}\n")
@@ -204,12 +222,14 @@ def _post_rpc_json(
 
 
 def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_RESPONSE_BYTES):
-    """Returns a callable suitable for ``verify_v1``'s RPC parameter.
+    """Returns a full Solana JSON-RPC fetcher suitable for ``verify_v1`` and ``verify_v2``.
 
-    Calls Solana's JSON-RPC ``getAccountInfo`` with base64 encoding,
-    decodes the response, and returns ``(owner_b58, data_bytes)`` or
-    ``None`` when the account doesn't exist. Also exposes
-    ``get_genesis_hash()`` so ``verify_v1_on_chain`` can pin the cluster.
+    Exposes:
+    * ``fetch(account_b58)`` (``getAccountInfo``, base64)
+    * ``fetch.get_genesis_hash()`` (``getGenesisHash``)
+    * ``fetch.get_transaction(signature, commitment="finalized")`` (``getTransaction``, base64, v0)
+    * ``fetch.get_signatures_for_address(address, before=..., until=..., limit=..., commitment=...)``
+    * ``fetch.get_first_available_block()`` (``getFirstAvailableBlock``)
     """
 
     def fetch(account_b58: str) -> Optional[Tuple[str, bytes]]:
@@ -223,10 +243,6 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
             ],
         }
         payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
-        # A JSON-RPC error arrives as HTTP 200 with an `error` object and no
-        # `result`. Treating that as "account doesn't exist" would silently
-        # flip a verification verdict — raise instead (the CLI reports it as
-        # an aborted verification, exit 2).
         if "error" in payload or "result" not in payload:
             raise RuntimeError(f"RPC error from {rpc_url}: {payload.get('error')}")
         result = payload["result"]
@@ -255,7 +271,6 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
             raise RuntimeError(
                 f"Unexpected getAccountInfo data encoding from {rpc_url}: {data_field[1]!r}"
             )
-        # data is [base64, "base64"] in the standard response shape.
         try:
             data = base64.b64decode(data_field[0], validate=True)
         except Exception as exc:
@@ -277,16 +292,79 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
             )
         return payload["result"]
 
+    def get_transaction(signature: str, *, commitment: str = "finalized") -> Optional[Dict[str, Any]]:
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTransaction",
+            "params": [
+                signature,
+                {
+                    "encoding": "base64",
+                    "commitment": commitment,
+                    "maxSupportedTransactionVersion": 0,
+                },
+            ],
+        }
+        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
+        if "error" in payload or "result" not in payload:
+            raise RuntimeError(
+                f"RPC error from {rpc_url} (getTransaction): {payload.get('error')}"
+            )
+        result = payload["result"]
+        if result is None:
+            return None
+        if not isinstance(result, dict):
+            raise RuntimeError(f"Malformed getTransaction result from {rpc_url}")
+        return result
+
+    def get_signatures_for_address(
+        address: str,
+        *,
+        before: Optional[str] = None,
+        until: Optional[str] = None,
+        limit: int = 100,
+        commitment: str = "finalized",
+    ) -> List[Dict[str, Any]]:
+        opts: Dict[str, Any] = {"limit": limit, "commitment": commitment}
+        if before is not None:
+            opts["before"] = before
+        if until is not None:
+            opts["until"] = until
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getSignaturesForAddress",
+            "params": [address, opts],
+        }
+        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
+        if "error" in payload or not isinstance(payload.get("result"), list):
+            raise RuntimeError(
+                f"RPC error from {rpc_url} (getSignaturesForAddress): {payload.get('error')}"
+            )
+        return payload["result"]
+
+    def get_first_available_block() -> int:
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getFirstAvailableBlock",
+        }
+        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
+        if "error" in payload or not isinstance(payload.get("result"), int):
+            raise RuntimeError(
+                f"RPC error from {rpc_url} (getFirstAvailableBlock): {payload.get('error')}"
+            )
+        return payload["result"]
+
     fetch.get_genesis_hash = get_genesis_hash  # type: ignore[attr-defined]
+    fetch.get_transaction = get_transaction  # type: ignore[attr-defined]
+    fetch.get_signatures_for_address = get_signatures_for_address  # type: ignore[attr-defined]
+    fetch.get_first_available_block = get_first_available_block  # type: ignore[attr-defined]
     return fetch
 
 
 if __name__ == "__main__":
-    # Match the TS sibling's top-level handler. Without this, an exception
-    # escaping main() (an RPC transport failure, an unreadable file) printed a
-    # Python traceback and exited 1, which is the same code a legitimate
-    # "attestation did not verify" uses — a caller could not tell a failed
-    # verification from a crashed verifier.
     try:
         sys.exit(main())
     except Exception as exc:  # noqa: BLE001 - top-level guard, re-reported below

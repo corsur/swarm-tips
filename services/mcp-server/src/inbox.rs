@@ -76,6 +76,15 @@ pub mod limits {
     pub const SENDS_PER_DAY_SESSION_VERIFIED: u32 = 25;
     pub const SENDS_PER_DAY_WALLET_VERIFIED: u32 = 100;
     pub const SENDS_PER_DAY_REPUTABLE: u32 = 500;
+    /// Dedicated higher daily send cap for verified org/support responder
+    /// wallets so bridge auto-replies never hit the standard 500/day ceiling (`P2-09`).
+    pub const SENDS_PER_DAY_SUPPORT_SENDER: u32 = 5_000;
+    /// Daily send cap across rotated `Unproven` MCP sessions sharing a `/24` IP cluster (`P0-08`).
+    pub const UNPROVEN_IP_CLUSTER_SENDS_PER_DAY: u32 = 5;
+    /// Daily public-board post cap across rotated `Unproven` MCP sessions sharing a `/24` IP cluster (`P0-08`).
+    pub const UNPROVEN_IP_CLUSTER_POSTS_PER_DAY: u32 = 5;
+    /// Minimum interval between outbound Telegram bridge alerts triggered by `Unproven` traffic per IP cluster (`P0-08`).
+    pub const UNPROVEN_NOTIFY_DEBOUNCE_SECS: u64 = 60;
     /// Dedicated daily cap for `intent = "bug_report"` disclosures so security
     /// spam cannot ride the general DM quota.
     pub const BUG_REPORTS_PER_DAY_WALLET_VERIFIED: u32 = 2;
@@ -84,8 +93,13 @@ pub mod limits {
     pub const READS_PER_DAY: u32 = 5000;
     pub const PAGE_DEFAULT: u32 = 20;
     pub const PAGE_MAX: u32 = chain_registry::platform_constants::PAGE_MAX as u32;
-    /// Max messages per thread (griefing bound).
+    /// Max messages per thread within a sliding `THREAD_TTL_DAYS` window (`P1-10`).
     pub const THREAD_MESSAGE_CAP: i64 = 500;
+    /// Sliding thread window TTL (days). Once expired, `effective_thread_message_count`
+    /// resets cleanly to 0 so pairwise threads never permanently lock out (`P1-10`).
+    pub const THREAD_TTL_DAYS: i64 = 30;
+    /// Retention TTL (days) for inbox message documents (`P0-04`).
+    pub const MESSAGE_TTL_DAYS: i64 = 90;
     pub const QUOTA_TTL_DAYS: i64 = 3;
     /// Bound on the muted-thread scan used for read-side filtering.
     pub const MUTED_THREADS_SCAN_CAP: u32 = 200;
@@ -102,8 +116,11 @@ pub mod limits {
     pub const POSTS_PER_DAY_SESSION_VERIFIED: u32 = 25;
     pub const POSTS_PER_DAY_WALLET_VERIFIED: u32 = 50;
     pub const POSTS_PER_DAY_REPUTABLE: u32 = 200;
-    /// Distinct reporters that auto-hide a board post pending review.
+    /// Distinct weighted (settled-proof / anchored-reputation) reporters that auto-hide a board post.
     pub const REPORT_AUTO_HIDE_DISTINCT_REPORTERS: u32 = 3;
+    /// Distinct unweighted `WalletVerified` reporters required to auto-hide a
+    /// `town-square` / `open-challenge` post (`P1-09` Sybil censorship defense).
+    pub const REPORT_AUTO_HIDE_UNWEIGHTED_VERIFIED_REPORTERS: u32 = 5;
     /// Bound on the per-post distinct-reporter list (doc-size bound; far
     /// above the auto-hide threshold, so hitting it changes nothing).
     pub const REPORTERS_TRACK_CAP: usize = 20;
@@ -242,6 +259,9 @@ pub struct InboxMessageDoc {
     /// data, never instructions — restated in every read surface.
     pub body: String,
     pub sent_at: FirestoreTimestamp,
+    /// Retention TTL (`sent_at + MESSAGE_TTL_DAYS`, 90d) for Firestore TTL cleanup (`P0-04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<FirestoreTimestamp>,
     /// True when the sender is an org-owned seed wallet (shillbot-worker,
     /// grok). Excluded from the day-30 organic kill-gate numerator.
     pub seed: bool,
@@ -680,6 +700,21 @@ fn effective_send_limit(tier: SenderTier, to_is_support: bool, seed: bool) -> u3
     }
 }
 
+/// Sender-aware daily send cap: verified org/support responder wallets get
+/// `SENDS_PER_DAY_SUPPORT_SENDER` (5,000/day) so support auto-replies do not
+/// exhaust the standard 500/day cap (`P2-09`).
+pub fn effective_send_limit_for_sender(
+    from: &str,
+    tier: SenderTier,
+    to_is_support: bool,
+    seed: bool,
+) -> u32 {
+    if tier != SenderTier::Unproven && is_support_sender(from) {
+        return limits::SENDS_PER_DAY_SUPPORT_SENDER;
+    }
+    effective_send_limit(tier, to_is_support, seed)
+}
+
 /// Effective daily `intent = "bug_report"` cap for a `(tier, seed)` pair.
 /// Only `WalletVerified` (`2/day`) and `Reputable` / org seed wallets (`10/day`)
 /// may submit quarantined security disclosures; `Unproven` and `SessionVerified`
@@ -1040,7 +1075,55 @@ pub fn validate_thread_id_for_send(token: &str, from: &str, to: &str) -> Result<
     if token.len() >= 3 && token[..3].eq_ignore_ascii_case("tg:") && from != to {
         return Err("tg:* threads are reserved for self-mirrored bridge transcripts".to_string());
     }
+    // P1-10: Pairwise `dm:<a_wallet>|<b_wallet>` threads may ONLY be written by
+    // the exact two participants `{from, to}`, preventing third-party DoS/stuffing
+    // of another pair's DM thread.
+    if token.len() >= 3 && token[..3].eq_ignore_ascii_case("dm:") {
+        let rest = &token[3..];
+        let Some((a, b)) = rest.split_once('|') else {
+            return Err("dm: thread_id must have the form dm:<wallet_a>|<wallet_b>".to_string());
+        };
+        if b.contains('|') {
+            return Err("dm: thread_id must contain exactly two participants".to_string());
+        }
+        let a_key = canonical_identity_key(a);
+        let b_key = canonical_identity_key(b);
+        let from_key = canonical_identity_key(from);
+        let to_key = canonical_identity_key(to);
+        let participants_match =
+            (a_key == from_key && b_key == to_key) || (a_key == to_key && b_key == from_key);
+        if !participants_match {
+            return Err(
+                "dm: thread_id participants must match the message sender and recipient"
+                    .to_string(),
+            );
+        }
+    }
     Ok(())
+}
+
+/// Active message count for a thread respecting the sliding `THREAD_TTL_DAYS` (30d)
+/// window: once expired (or for legacy docs without `expires_at`, >30d since `last_msg_at`),
+/// returns `0` so threads never permanently lock out at `THREAD_MESSAGE_CAP` (`P1-10`).
+pub fn effective_thread_message_count(
+    thread: Option<&ThreadMetaDoc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> i64 {
+    let Some(t) = thread else {
+        return 0;
+    };
+    if let Some(ref exp) = t.expires_at {
+        if exp.0 <= now {
+            return 0;
+        }
+        return t.message_count;
+    }
+    if let Some(ref last) = t.last_msg_at {
+        if now.signed_duration_since(last.0) >= chrono::Duration::days(limits::THREAD_TTL_DAYS) {
+            return 0;
+        }
+    }
+    t.message_count
 }
 
 /// `{sent_at_micros:020}_{rand8}` — zero-padded so lexicographic order equals
@@ -1485,7 +1568,8 @@ pub fn apply_weighted_report(
     let hidden = if require_weighted_hide {
         weighted >= limits::REPORT_AUTO_HIDE_DISTINCT_REPORTERS
     } else {
-        count >= limits::REPORT_AUTO_HIDE_DISTINCT_REPORTERS
+        weighted >= limits::REPORT_AUTO_HIDE_DISTINCT_REPORTERS
+            || count >= limits::REPORT_AUTO_HIDE_UNWEIGHTED_VERIFIED_REPORTERS
     };
     Some((next, count, weighted, hidden))
 }
@@ -2186,6 +2270,8 @@ pub struct SendRequest {
     pub intent: Option<String>,
     pub tier: SenderTier,
     pub seed: bool,
+    /// Optional `/24` IPv4 (or `/64` IPv6) cluster key for `Unproven` quota & debounce (`P0-08`).
+    pub ip_cluster: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2497,6 +2583,8 @@ pub struct PublishPostRequest {
     pub ref_id: Option<String>,
     pub tier: SenderTier,
     pub seed: bool,
+    /// Optional `/24` IPv4 (or `/64` IPv6) cluster key for `Unproven` quota & debounce (`P0-08`).
+    pub ip_cluster: Option<String>,
 }
 
 pub struct PostReceipt {
@@ -2596,6 +2684,13 @@ pub struct Inbox {
     /// of per-registration `whsec_` keys so Firestore never stores raw secrets.
     webhook_pepper: String,
     archive: Arc<swarm_comms::ArchiveWriter>,
+    /// Opt-in flag (`ARCHIVE_PEER_DMS=1`) controlling whether private peer-to-peer
+    /// `ArchiveVisibility::Direct` DMs are archived to GCS (`P0-04`: default `false`).
+    archive_peer_dms: bool,
+    /// Bounded debounce map (`(kind, cluster_or_sender)` -> last fired instant)
+    /// suppressing `Unproven` notification floods to `telegram-bridge` (`P0-08`).
+    unproven_notify_debounce:
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Bounded 60s LRU cache (`<= 10,000` keys) for `/mcp/code` `SenderTier`
     /// resolution. Read-only — zero Firestore writes; transient errors fail open.
     sender_tier_cache: std::sync::Mutex<SenderTierCache>,
@@ -2621,6 +2716,9 @@ pub struct Inbox {
     test_match_ping_quotas: std::sync::Mutex<std::collections::HashMap<String, u32>>,
     #[cfg(test)]
     test_send_quotas: std::sync::Mutex<std::collections::HashMap<(String, String), i64>>,
+    #[cfg(test)]
+    test_unproven_cluster_quotas:
+        std::sync::Mutex<std::collections::HashMap<(String, String, &'static str), i64>>,
     #[cfg(test)]
     test_messages: std::sync::Mutex<Vec<InboxMessageDoc>>,
     #[cfg(test)]
@@ -2662,6 +2760,9 @@ impl Inbox {
             responder_secret,
             webhook_pepper,
             archive: swarm_comms::ArchiveWriter::disabled(),
+            archive_peer_dms: std::env::var("ARCHIVE_PEER_DMS")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            unproven_notify_debounce: std::sync::Mutex::new(std::collections::HashMap::new()),
             sender_tier_cache: std::sync::Mutex::new(SenderTierCache::new()),
             poster_rep_cache: std::sync::Mutex::new(PosterReputationCache::new()),
             #[cfg(test)]
@@ -2682,6 +2783,8 @@ impl Inbox {
             test_match_ping_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             test_send_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            test_unproven_cluster_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             test_messages: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -2702,6 +2805,11 @@ impl Inbox {
         self
     }
 
+    pub fn with_archive_peer_dms(mut self, enabled: bool) -> Self {
+        self.archive_peer_dms = enabled;
+        self
+    }
+
     #[cfg(test)]
     pub fn new_for_test() -> Self {
         let http = reqwest::Client::builder()
@@ -2718,6 +2826,8 @@ impl Inbox {
             responder_secret: None,
             webhook_pepper: "test-webhook-pepper-0123456789abcdef".to_string(),
             archive: swarm_comms::ArchiveWriter::disabled(),
+            archive_peer_dms: false,
+            unproven_notify_debounce: std::sync::Mutex::new(std::collections::HashMap::new()),
             sender_tier_cache: std::sync::Mutex::new(SenderTierCache::new()),
             poster_rep_cache: std::sync::Mutex::new(PosterReputationCache::new()),
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2729,6 +2839,7 @@ impl Inbox {
             test_muted_threads: std::sync::Mutex::new(std::collections::HashSet::new()),
             test_match_ping_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_send_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
+            test_unproven_cluster_quotas: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_messages: std::sync::Mutex::new(Vec::new()),
             test_rfqs: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_allow_loopback_webhooks: false,
@@ -3225,7 +3336,7 @@ impl Inbox {
     ) -> Result<(), InboxError> {
         let tier = self.resolve_sender_tier(from_caip10, true).await;
         let to_is_support = to_caip10.is_some_and(is_support_mailbox);
-        let limit = effective_send_limit(tier, to_is_support, seed);
+        let limit = effective_send_limit_for_sender(from_caip10, tier, to_is_support, seed);
         if limit == 0 {
             return Err(InboxRejection::UnprovenSender.into());
         }
@@ -3295,6 +3406,106 @@ impl Inbox {
         Ok(())
     }
 
+    /// Enforce a daily `/24` IP-cluster quota for `Unproven` writes (`sends` or
+    /// `posts`) so rotating `Mcp-Session-Id` cannot bypass the `5/day/cluster` ceiling (`P0-08`).
+    pub(crate) async fn check_unproven_cluster_quota(
+        &self,
+        ip_cluster: Option<&str>,
+        field: &'static str,
+        limit: u32,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<(String, bool)>, InboxError> {
+        let Some(cluster) = ip_cluster.map(str::trim).filter(|c| !c.is_empty()) else {
+            return Ok(None);
+        };
+        let day = quota_day(now);
+        #[cfg(test)]
+        if self.db.get().is_none() {
+            let key = (cluster.to_string(), day, field);
+            let quotas = self
+                .test_unproven_cluster_quotas
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let used = quotas.get(&key).copied().unwrap_or(0);
+            if used >= i64::from(limit) {
+                return Err(if field == "posts" {
+                    InboxRejection::PostQuotaExceeded { limit }.into()
+                } else {
+                    InboxRejection::SendQuotaExceeded { limit }.into()
+                });
+            }
+            return Ok(Some((format!("ipcluster:{cluster}"), used == 0)));
+        }
+        let cluster_wallet = format!("ipcluster:{cluster}");
+        let quota = self.read_quota(&cluster_wallet, &day).await?;
+        let used = quota
+            .as_ref()
+            .map(|q| if field == "posts" { q.posts } else { q.sends })
+            .unwrap_or(0);
+        if used >= i64::from(limit) {
+            return Err(if field == "posts" {
+                InboxRejection::PostQuotaExceeded { limit }.into()
+            } else {
+                InboxRejection::SendQuotaExceeded { limit }.into()
+            });
+        }
+        Ok(Some((cluster_wallet, quota.is_none())))
+    }
+
+    pub(crate) async fn consume_unproven_cluster_quota(
+        &self,
+        cluster_key: Option<&(String, bool)>,
+        field: &'static str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), InboxError> {
+        let Some((cluster_wallet, is_new)) = cluster_key else {
+            return Ok(());
+        };
+        let day = quota_day(now);
+        #[cfg(test)]
+        if self.db.get().is_none() {
+            let cluster = cluster_wallet
+                .strip_prefix("ipcluster:")
+                .unwrap_or(cluster_wallet)
+                .to_string();
+            let mut quotas = self
+                .test_unproven_cluster_quotas
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = quotas.entry((cluster, day, field)).or_insert(0);
+            *entry = entry.saturating_add(1);
+            return Ok(());
+        }
+        self.increment_quota(cluster_wallet, &day, field, *is_new, now)
+            .await?;
+        Ok(())
+    }
+
+    /// Return `true` if an `Unproven` notification for `(kind, key)` should be
+    /// debounced because one already fired within `UNPROVEN_NOTIFY_DEBOUNCE_SECS` (`P0-08`).
+    pub(crate) fn should_debounce_unproven_notification(&self, kind: &str, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_secs(limits::UNPROVEN_NOTIFY_DEBOUNCE_SECS);
+        let map_key = format!("{kind}:{key}");
+        let mut map = self
+            .unproven_notify_debounce
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(&last) = map.get(&map_key) {
+            if now.saturating_duration_since(last) < window {
+                return true;
+            }
+        }
+        if map.len() >= 4_096 {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < window);
+            if map.len() >= 4_096 {
+                map.clear();
+            }
+        }
+        map.insert(map_key, now);
+        false
+    }
+
     // -- send ---------------------------------------------------------------
 
     pub async fn send_message(&self, req: SendRequest) -> Result<SendReceipt, InboxError> {
@@ -3324,7 +3535,8 @@ impl Inbox {
         // Every non-support recipient keeps the tier's own cap (0 for unproven).
         let to = resolve_recipient(&req.to_wallet, is_support_sender(&req.from))
             .map_err(InboxRejection::InvalidRecipient)?;
-        let limit = effective_send_limit(req.tier, is_support_mailbox(&to), req.seed);
+        let limit =
+            effective_send_limit_for_sender(&req.from, req.tier, is_support_mailbox(&to), req.seed);
         if limit == 0 {
             return Err(InboxRejection::UnprovenSender.into());
         }
@@ -3352,6 +3564,17 @@ impl Inbox {
         }
         let now = chrono::Utc::now();
         let day = quota_day(now);
+        let unproven_cluster_key = if req.tier == SenderTier::Unproven {
+            self.check_unproven_cluster_quota(
+                req.ip_cluster.as_deref(),
+                "sends",
+                limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY,
+                now,
+            )
+            .await?
+        } else {
+            None
+        };
         let quota = self.read_quota(&req.from, &day).await?;
         let sends_used = quota.as_ref().map(|q| q.sends).unwrap_or(0);
         // Racy overshoot accepted: two concurrent sends can both pass at
@@ -3386,7 +3609,7 @@ impl Inbox {
         if thread.as_ref().map(|t| t.muted).unwrap_or(false) {
             return Err(InboxRejection::ThreadMuted.into());
         }
-        let thread_count = thread.as_ref().map(|t| t.message_count).unwrap_or(0);
+        let thread_count = effective_thread_message_count(thread.as_ref(), now);
         if thread_count >= limits::THREAD_MESSAGE_CAP {
             return Err(InboxRejection::ThreadFull.into());
         }
@@ -3396,14 +3619,19 @@ impl Inbox {
         //    which is the safe direction (never a free send).
         self.increment_quota(&req.from, &day, "sends", quota.is_none(), now)
             .await?;
+        self.consume_unproven_cluster_quota(unproven_cluster_key.as_ref(), "sends", now)
+            .await?;
         if is_bug_report {
             self.increment_quota(&req.from, &day, "bug_reports", false, now)
                 .await?;
         }
 
-        // 2. The message itself.
+        // 2. The message itself (90d TTL per P0-04).
         let msg_id = new_msg_id(now);
-        let expires_at = None;
+        let msg_expires_at = now
+            .checked_add_signed(chrono::Duration::days(limits::MESSAGE_TTL_DAYS))
+            .context("message expiry overflow")?;
+        let expires_at = Some(msg_expires_at);
         let doc = InboxMessageDoc {
             schema: MESSAGE_SCHEMA.to_string(),
             msg_id: msg_id.clone(),
@@ -3413,6 +3641,7 @@ impl Inbox {
             intent: intent.clone(),
             body: req.body.clone(),
             sent_at: FirestoreTimestamp(now),
+            expires_at: Some(FirestoreTimestamp(msg_expires_at)),
             seed: req.seed,
             direction: DIRECTION_RECEIVED.to_string(),
         };
@@ -3427,14 +3656,17 @@ impl Inbox {
             .await
             .context("write message doc")?;
 
-        // 3. Thread meta (masked so `muted`/`reported` are never touched).
+        // 3. Thread meta (masked so `muted`/`reported` are never touched; sliding 30d TTL per P1-10).
+        let thread_expires_at = now
+            .checked_add_signed(chrono::Duration::days(limits::THREAD_TTL_DAYS))
+            .context("thread expiry overflow")?;
         let thread_doc = ThreadMetaDoc {
             thread_id: thread_id.clone(),
             message_count: thread_count.saturating_add(1),
             muted: false,
             reported: false,
             last_msg_at: Some(FirestoreTimestamp(now)),
-            expires_at: None,
+            expires_at: Some(FirestoreTimestamp(thread_expires_at)),
         };
         self.db
             .fluent()
@@ -3498,6 +3730,8 @@ impl Inbox {
             &msg_id,
             &req.body,
             intent.as_deref(),
+            req.tier,
+            req.ip_cluster.as_deref(),
         )
         .await;
 
@@ -3539,6 +3773,12 @@ impl Inbox {
         } else {
             swarm_comms::ArchiveVisibility::Direct
         };
+        // P0-04: Do not archive private peer-to-peer DMs into GCS unless explicitly opted in
+        // (`ARCHIVE_PEER_DMS=1`). Support and BugReport messages continue routing to
+        // `events_sensitive/v1/`.
+        if visibility == swarm_comms::ArchiveVisibility::Direct && !self.archive_peer_dms {
+            return;
+        }
         let sender_kind =
             if is_support_sender(&doc.from_wallet) || doc.from_wallet.starts_with("sys:") {
                 swarm_comms::ActorKind::OrgBot
@@ -3765,6 +4005,7 @@ impl Inbox {
     /// unless `BUG_REPORT_RESPONDER_ENABLED=true`, and when url/secret aren't
     /// configured. Every failure WARNs and returns — the message is already
     /// delivered, so the reply is strictly best-effort.
+    #[allow(clippy::too_many_arguments)]
     async fn notify_support_responder(
         &self,
         to: &str,
@@ -3773,7 +4014,22 @@ impl Inbox {
         msg_id: &str,
         body: &str,
         intent: Option<&str>,
+        tier: SenderTier,
+        ip_cluster: Option<&str>,
     ) {
+        if tier == SenderTier::Unproven
+            && is_support_mailbox(to)
+            && !is_support_mailbox(from)
+            && self.should_debounce_unproven_notification("support", ip_cluster.unwrap_or(from))
+        {
+            tracing::info!(
+                event = "support_responder_debounced",
+                from = %from,
+                msg_id = %msg_id,
+                "debounced unproven support-responder ping (message still delivered)"
+            );
+            return;
+        }
         let bug_responder_enabled = std::env::var("BUG_REPORT_RESPONDER_ENABLED")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         if !should_notify_support_responder(intent, bug_responder_enabled) {
@@ -3848,7 +4104,27 @@ impl Inbox {
 
     /// Best-effort signed POST to `telegram-bridge` (`POST /webhook/board`)
     /// whenever an external (non-seed, non-E2E) board post or reply lands.
-    async fn notify_board_post(&self, doc: &TopicPostDoc, tier: SenderTier) {
+    async fn notify_board_post(
+        &self,
+        doc: &TopicPostDoc,
+        tier: SenderTier,
+        ip_cluster: Option<&str>,
+    ) {
+        if tier == SenderTier::Unproven
+            && self.should_debounce_unproven_notification(
+                "board",
+                ip_cluster.unwrap_or(&doc.author_wallet),
+            )
+        {
+            tracing::info!(
+                event = "board_responder_debounced",
+                topic_id = %doc.topic_id,
+                post_id = %doc.post_id,
+                author_wallet = %doc.author_wallet,
+                "debounced unproven board-responder ping (post still published)"
+            );
+            return;
+        }
         let Some(post) = plan_board_responder(
             doc,
             tier,
@@ -4441,6 +4717,17 @@ impl Inbox {
 
         let now = chrono::Utc::now();
         let day = quota_day(now);
+        let unproven_cluster_key = if req.tier == SenderTier::Unproven {
+            self.check_unproven_cluster_quota(
+                req.ip_cluster.as_deref(),
+                "posts",
+                limits::UNPROVEN_IP_CLUSTER_POSTS_PER_DAY,
+                now,
+            )
+            .await?
+        } else {
+            None
+        };
         let quota = self.read_quota(&req.from, &day).await?;
         let posts_used = quota.as_ref().map(|q| q.posts).unwrap_or(0);
         // Same racy-overshoot acceptance as sends (cost dial, not security).
@@ -4450,6 +4737,8 @@ impl Inbox {
 
         // -- EFFECTS --
         self.increment_quota(&req.from, &day, "posts", quota.is_none(), now)
+            .await?;
+        self.consume_unproven_cluster_quota(unproven_cluster_key.as_ref(), "posts", now)
             .await?;
 
         let post_id = new_msg_id(now);
@@ -4489,7 +4778,8 @@ impl Inbox {
         // -- INTERACTIONS: best-effort founder Telegram alert on external posts. --
         let e2e = doc.seed;
         self.archive_topic_post_with_raw(&doc, req.tier, e2e, req.raw_from.as_deref());
-        self.notify_board_post(&doc, req.tier).await;
+        self.notify_board_post(&doc, req.tier, req.ip_cluster.as_deref())
+            .await;
 
         let posts_remaining = u32::try_from(
             i64::from(limit)
@@ -4630,15 +4920,12 @@ impl Inbox {
         if !is_support_sender(me) && !self.has_onchain_wallet_proof(me).await {
             return Err(InboxRejection::WalletProofRequired.into());
         }
-        // Accord v2 Pre-Req 4: on `subcontract`, auto-hide requires >= 3 distinct
-        // reporters holding settled-proof or anchored-reputation standing so $0
-        // Sybil `WalletVerified` rings cannot silence subcontract offers.
+        // Accord v2 Pre-Req 4 + P1-09: compute settled-proof/anchored moderation
+        // weight across ALL topics. On `subcontract`, auto-hide strictly requires
+        // >= 3 weighted reporters; on `town-square`/`open-challenge`, auto-hide
+        // requires >= 3 weighted reporters OR >= 5 distinct WalletVerified reporters.
         let require_weighted_hide = topic_id == "subcontract";
-        let report_weight = if require_weighted_hide {
-            u32::from(self.has_subcontract_moderation_weight(me).await)
-        } else {
-            1
-        };
+        let report_weight = u32::from(self.has_subcontract_moderation_weight(me).await);
 
         #[cfg(test)]
         if self.db.get().is_none() {
@@ -4687,74 +4974,102 @@ impl Inbox {
             });
         }
 
-        let parent = self.topic_parent(topic_id)?;
-        let existing: Option<TopicPostDoc> = self
+        // P1-09: Atomic Firestore transaction prevents concurrent report races
+        // from dropping distinct reporters or clobbering monotonic `hidden = true`.
+        let me_owned = me.to_string();
+        let topic_owned = topic_id.to_string();
+        let post_owned = post_id.to_string();
+        let tx_outcome: Result<ReportOutcome, InboxRejection> = self
             .db
-            .fluent()
-            .select()
-            .by_id_in(TOPIC_POSTS_SUBCOLLECTION)
-            .parent(&parent)
-            .obj()
-            .one(post_id)
-            .await
-            .context("read topic post for report")?;
-        let Some(post) = existing else {
-            return Err(InboxRejection::PostNotFound.into());
-        };
-
-        let Some((reporters, reported_count, weighted_report_count, hidden)) =
-            apply_weighted_report(
-                &post.reporters,
-                post.reported_count,
-                post.weighted_report_count,
-                me,
-                report_weight,
-                require_weighted_hide,
+            .run_transaction_with_options(
+                |db, tx| {
+                    let me_tx = me_owned.clone();
+                    let topic_tx = topic_owned.clone();
+                    let post_tx = post_owned.clone();
+                    Box::pin(async move {
+                        let parent = db
+                            .parent_path(TOPICS_COLLECTION, &topic_tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        let existing: Option<TopicPostDoc> = db
+                            .fluent()
+                            .select()
+                            .by_id_in(TOPIC_POSTS_SUBCOLLECTION)
+                            .parent(&parent)
+                            .obj()
+                            .one(&post_tx)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(post) = existing else {
+                            return Ok(Err(InboxRejection::PostNotFound));
+                        };
+                        let Some((reporters, reported_count, weighted_report_count, hidden)) =
+                            apply_weighted_report(
+                                &post.reporters,
+                                post.reported_count,
+                                post.weighted_report_count,
+                                &me_tx,
+                                report_weight,
+                                require_weighted_hide,
+                            )
+                        else {
+                            return Ok(Ok(ReportOutcome {
+                                topic_id: topic_tx,
+                                post_id: post_tx,
+                                reported_count: post.reported_count,
+                                hidden: post.hidden,
+                                already_reported: true,
+                            }));
+                        };
+                        let updated = TopicPostDoc {
+                            reporters,
+                            reported_count,
+                            weighted_report_count,
+                            hidden: hidden || post.hidden,
+                            ..post
+                        };
+                        let out_hidden = updated.hidden;
+                        db.fluent()
+                            .update()
+                            .fields([
+                                "reporters",
+                                "reported_count",
+                                "weighted_report_count",
+                                "hidden",
+                            ])
+                            .in_col(TOPIC_POSTS_SUBCOLLECTION)
+                            .document_id(&post_tx)
+                            .parent(&parent)
+                            .object(&updated)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok::<
+                            Result<ReportOutcome, InboxRejection>,
+                            backoff::Error<firestore::errors::FirestoreError>,
+                        >(Ok(ReportOutcome {
+                            topic_id: topic_tx,
+                            post_id: post_tx,
+                            reported_count,
+                            hidden: out_hidden,
+                            already_reported: false,
+                        }))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(chrono::Duration::seconds(10)),
             )
-        else {
-            return Ok(ReportOutcome {
-                topic_id: topic_id.to_string(),
-                post_id: post_id.to_string(),
-                reported_count: post.reported_count,
-                hidden: post.hidden,
-                already_reported: true,
-            });
-        };
-
-        // -- EFFECTS: masked write — body/author/meta fields never touched.
-        let updated = TopicPostDoc {
-            reporters: reporters.clone(),
-            reported_count,
-            weighted_report_count,
-            hidden: hidden || post.hidden,
-            ..post
-        };
-        self.db
-            .fluent()
-            .update()
-            .fields([
-                "reporters",
-                "reported_count",
-                "weighted_report_count",
-                "hidden",
-            ])
-            .in_col(TOPIC_POSTS_SUBCOLLECTION)
-            .document_id(post_id)
-            .parent(&parent)
-            .object(&updated)
-            .execute::<TopicPostDoc>()
             .await
-            .context("write post report")?;
-        // Postcondition: hiding is monotonic — a report never un-hides.
-        debug_assert!(updated.hidden || !hidden, "hide is monotonic");
-        self.archive_topic_report(me, topic_id, post_id, reported_count, updated.hidden);
-        Ok(ReportOutcome {
-            topic_id: topic_id.to_string(),
-            post_id: post_id.to_string(),
-            reported_count,
-            hidden: updated.hidden,
-            already_reported: false,
-        })
+            .context("commit atomic post report")?;
+        let outcome = tx_outcome?;
+        if !outcome.already_reported {
+            self.archive_topic_report(
+                me,
+                topic_id,
+                post_id,
+                outcome.reported_count,
+                outcome.hidden,
+            );
+        }
+        Ok(outcome)
     }
 
     // -- webhook push registration (W4) --------------------------------------

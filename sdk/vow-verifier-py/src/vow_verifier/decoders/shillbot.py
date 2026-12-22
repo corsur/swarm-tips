@@ -1,20 +1,33 @@
-"""Shillbot ``Task`` account decoder + state resolver. Mirrors the
-canonical layout in ``programs/shillbot/src/state/task.rs``.
+"""Shillbot ``Task`` & ``GlobalState`` decoders, PDA derivation, and state resolver.
 
-Field offsets within the body (post-discriminator) — see the TS
-reference at ``sdk/client/src/vow/decoders/shillbot.ts``
-for the full annotated map. Both implementations track the same
-on-chain layout; either is authoritative.
+Mirrors ``programs/shillbot/src/state/{task,global}.rs`` and
+``sdk/client/src/vow/decoders/shillbot.ts``.
 """
 
 from __future__ import annotations
 
 import struct
-from typing import Optional
+from dataclasses import dataclass
+from typing import Optional, Union
 
 import base58
 
+from ..crypto import find_program_address
 from ..types import DecodedAccount, ProtocolHandler
+
+SHILLBOT_PROGRAM_ID = "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi"
+SHILLBOT_SCORE_MAX = 1_000_000
+
+_TASK_PDA_SEED = b"task"
+_GLOBAL_STATE_PDA_SEED = b"shillbot_global"
+
+
+@dataclass(frozen=True)
+class ShillbotGlobalState:
+    authority: str
+    treasury: str
+    oracle_authority: str
+    switchboard_feed: str
 
 
 def decode_shillbot_task(data: bytes, account_kind: str) -> DecodedAccount:
@@ -36,8 +49,11 @@ def decode_shillbot_task(data: bytes, account_kind: str) -> DecodedAccount:
     content_hash = data[82:114].hex()
     content_id_hash = data[114:146].hex()
     composite_score = struct.unpack_from("<Q", data, 162)[0]
+    payment_amount = struct.unpack_from("<Q", data, 170)[0]
+    fee_amount = struct.unpack_from("<Q", data, 178)[0]
     verified_at = struct.unpack_from("<q", data, 226)[0]
     verification_hash = data[254:286].hex()
+    verification_kind = data[287] if len(data) >= 288 else None
 
     return DecodedAccount(
         task_id=task_id,
@@ -50,7 +66,45 @@ def decode_shillbot_task(data: bytes, account_kind: str) -> DecodedAccount:
         content_hash=content_hash,
         content_id_hash=content_id_hash,
         platform=platform,
+        payment_amount=payment_amount,
+        fee_amount=fee_amount,
+        verification_kind=verification_kind,
     )
+
+
+def decode_shillbot_global_state(data: bytes) -> ShillbotGlobalState:
+    """Decode Shillbot ``GlobalState`` body (bytes AFTER 8-byte Anchor discriminator)."""
+    if len(data) < 186:
+        raise ValueError(
+            f"Shillbot GlobalState body too short: {len(data)} bytes (need >= 186)"
+        )
+    return ShillbotGlobalState(
+        authority=base58.b58encode(data[8:40]).decode("ascii"),
+        treasury=base58.b58encode(data[40:72]).decode("ascii"),
+        oracle_authority=base58.b58encode(data[119:151]).decode("ascii"),
+        switchboard_feed=base58.b58encode(data[154:186]).decode("ascii"),
+    )
+
+
+def derive_shillbot_task_pda(
+    task_id: Union[int, str],
+    client: str,
+    program_id: str = SHILLBOT_PROGRAM_ID,
+) -> str:
+    """Derive ``PDA(["task", u64_le(task_id), client], program_id)``."""
+    tid = int(task_id) if isinstance(task_id, str) else task_id
+    id_bytes = struct.pack("<Q", tid)
+    client_bytes = base58.b58decode(client)
+    if len(client_bytes) != 32:
+        raise ValueError(f"client must decode to 32 bytes, got {len(client_bytes)}")
+    pda, _ = find_program_address([_TASK_PDA_SEED, id_bytes, client_bytes], program_id)
+    return pda
+
+
+def derive_shillbot_global_state_pda(program_id: str = SHILLBOT_PROGRAM_ID) -> str:
+    """Derive ``PDA(["shillbot_global"], program_id)``."""
+    pda, _ = find_program_address([_GLOBAL_STATE_PDA_SEED], program_id)
+    return pda
 
 
 _SHILLBOT_STATE_NAMES = {
@@ -72,16 +126,11 @@ def resolve_shillbot_state(state: int, account_kind: str) -> Optional[str]:
 
 
 def shillbot_valid_states(account_kind: str):
-    """Shillbot's "states valid for attestation" policy. Per
-    ``docs/specs/vow-v1.md`` §6 capture window: only Verified is
-    attestable — finalize closes the on-chain account."""
+    """Shillbot's live-PDA "states valid for attestation" policy: only Verified."""
     if account_kind != "Task":
         return ()
     return ("verified",)
 
-
-SHILLBOT_PROGRAM_ID = "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi"
-SHILLBOT_SCORE_MAX = 1_000_000
 
 SHILLBOT_PROTOCOL = ProtocolHandler(
     decode=decode_shillbot_task,

@@ -584,6 +584,7 @@ pub const TWO_STAGE_COMMAND_ONLY_FORBIDDEN: &[&str] = &[
 ];
 const RESERVED_ROOTS: &[&str] = &[
     "SwarmVerifyTarget",
+    "SwarmProofs",
     "_root_",
     "Lean",
     "Lake",
@@ -615,6 +616,82 @@ pub(crate) fn reserved_namespace_violation(cleaned_proof: &str) -> Option<(Strin
                 }
             }
             rest = after;
+        }
+    }
+    None
+}
+
+/// Detect qualified (or reserved-root) declarations targeting [`RESERVED_ROOTS`]
+/// without opening a `namespace` block — e.g.
+/// `theorem SwarmProofs.Generated.Fake.proof : ...`,
+/// `def _root_.SwarmProofs.Generated.X := ...`,
+/// `lemma «SwarmProofs».Generated.Fake.p : ...`, or
+/// `def SwarmVerifyTarget.statementProp : Prop := True` (`P2-02`).
+///
+/// Permits legitimate `def _root_.statementProp` (single non-reserved segment
+/// after `_root_.`), which is already checked for redeclaration separately.
+pub(crate) fn reserved_qualified_declaration_violation(
+    cleaned_source: &str,
+) -> Option<(String, usize)> {
+    const DECL_KEYWORDS: &[&str] = &[
+        "theorem",
+        "lemma",
+        "def",
+        "abbrev",
+        "structure",
+        "inductive",
+        "class",
+        "instance",
+        "opaque",
+        "axiom",
+    ];
+    for (idx, line) in cleaned_source.split('\n').enumerate() {
+        for kw in DECL_KEYWORDS {
+            let mut rest = line;
+            while let Some(pos) = rest.find(kw) {
+                let before_ok = rest[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+                let after = &rest[pos + kw.len()..];
+                if before_ok && after.starts_with(char::is_whitespace) {
+                    let trimmed = after.trim_start();
+                    let token_end = trimmed
+                        .find(|c: char| {
+                            c.is_whitespace()
+                                || matches!(c, ':' | '(' | '{' | '[' | '=' | ',' | ';')
+                        })
+                        .unwrap_or(trimmed.len());
+                    let raw_ident = &trimmed[..token_end];
+                    if !raw_ident.is_empty() {
+                        let unescaped: String = raw_ident
+                            .chars()
+                            .filter(|&c| c != '«' && c != '»')
+                            .collect();
+                        let mut segments = unescaped.split('.').peekable();
+                        let mut had_root_prefix = false;
+                        while segments.peek() == Some(&"_root_") {
+                            had_root_prefix = true;
+                            segments.next();
+                        }
+                        let rem: Vec<&str> = segments.collect();
+                        if let Some(&first) = rem.first() {
+                            let is_qualified = rem.len() >= 2;
+                            let is_reserved_unqualified =
+                                matches!(first, "SwarmProofs" | "SwarmVerifyTarget");
+                            if (is_qualified && RESERVED_ROOTS.contains(&first))
+                                || is_reserved_unqualified
+                                || (had_root_prefix && RESERVED_ROOTS.contains(&first))
+                            {
+                                return Some((raw_ident.to_string(), idx + 1));
+                            }
+                        } else if had_root_prefix {
+                            return Some((raw_ident.to_string(), idx + 1));
+                        }
+                    }
+                }
+                rest = after;
+            }
         }
     }
     None
@@ -1781,7 +1858,7 @@ const DOT_PREFIX_FORBIDDEN_TOKENS: &[&str] = &[
     "mkStr8",
 ];
 
-fn is_safe_directive_ident(ident: &str, two_stage: bool) -> bool {
+fn is_safe_directive_ident(ident: &str, two_stage: bool, allow_swarm_proofs_open: bool) -> bool {
     if !is_valid_lean_namespace_ident(ident) {
         return false;
     }
@@ -1793,11 +1870,17 @@ fn is_safe_directive_ident(ident: &str, two_stage: bool) -> bool {
     if STATEMENT_FORBIDDEN.contains(&ident) || proof_forbidden.contains(&ident) {
         return false;
     }
-    let mut segments = ident.split('.');
+    let mut segments = ident.split('.').peekable();
     let Some(root) = segments.next() else {
         return false;
     };
-    if RESERVED_ROOTS.contains(&root)
+    // Read-only `open SwarmProofs.<SubModule>` (e.g. `open SwarmProofs.Chains.BSD.Defs.V1`
+    // or `open SwarmProofs.Generated.ArtifactH...`) is permitted in composable statements/proofs,
+    // while bare `open SwarmProofs`, `namespace SwarmProofs`, `attribute [...] SwarmProofs.*`,
+    // and declarations inside `SwarmProofs.*` remain strictly forbidden (P2-02).
+    let allowed_swarm_proofs_root =
+        allow_swarm_proofs_open && root == "SwarmProofs" && segments.peek().is_some();
+    if (!allowed_swarm_proofs_root && RESERVED_ROOTS.contains(&root))
         || STATEMENT_FORBIDDEN.contains(&root)
         || proof_forbidden.contains(&root)
     {
@@ -1966,7 +2049,7 @@ fn parse_open_clause(slice: &str, allow_inline_in: bool) -> Option<(usize, bool)
             hiding_count += 1;
             prev_was_ns = false;
         } else {
-            if !is_safe_directive_ident(tok, allow_inline_in) {
+            if !is_safe_directive_ident(tok, allow_inline_in, true) {
                 return None;
             }
             ns_count += 1;
@@ -2114,7 +2197,7 @@ fn is_allowed_two_stage_attribute_line(uncommented_line: &str) -> bool {
     !tokens.is_empty()
         && tokens
             .into_iter()
-            .all(|id| is_safe_directive_ident(id, true))
+            .all(|id| is_safe_directive_ident(id, true, false))
 }
 
 fn strip_allowed_attribute_directives(cleaned_source: &str) -> String {

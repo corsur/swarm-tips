@@ -67,14 +67,29 @@ ALT = {
 }
 
 
+def _find_local(name):
+    for base in (HERE, os.path.join(HERE, "data"), os.path.join(HERE, "..", "data")):
+        cand = os.path.join(base, name)
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(HERE, name)
+
+
 def load():
-    labels = {r["num"]: r["family"] for r in csv.DictReader(open(os.path.join(HERE, "labels.csv")))}
-    tax = json.load(open(os.path.join(HERE, "taxonomy.json")))["families"]
+    labels = {r["num"]: r["family"] for r in csv.DictReader(open(_find_local("labels.csv")))}
+    tax = json.load(open(_find_local("taxonomy.json")))["families"]
     macro = {f: tax[f]["macro"] for f in tax}
     # 6-month stratum: company -> [nums]; importance weight per num across all strata
     sixmo = defaultdict(list)
     imp = defaultdict(float)
-    for f in glob.glob(os.path.join(RAW, "*__*.json")):
+    raw_files = glob.glob(os.path.join(RAW, "*__*.json")) or glob.glob(os.path.join(HERE, "..", "data", "raw", "*__*.json"))
+    if not raw_files:
+        raise SystemExit(
+            "sensitivity.py perturbs per-problem IDs and requires local data/raw/*__*.json "
+            "(withheld per platform ToS). Use analyze.py, significance.py, or company_analysis.py "
+            "to reproduce from the committed anonymized contingency datasets."
+        )
+    for f in raw_files:
         if "EXCLUDED" in f:
             continue
         d = json.load(open(f)); n = d["count"]

@@ -315,8 +315,9 @@ pub fn validate_comparator_json(raw: &str) -> Result<ComparatorAudit, SpecWallEr
     if raw.trim().is_empty() {
         return Err(SpecWallError::InvalidJson("input is empty".to_string()));
     }
-    let val: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| SpecWallError::InvalidJson(e.to_string()))?;
+    let val: serde_json::Value = serde_json::from_str::<crate::kernel::StrictJsonValue>(raw)
+        .map_err(|e| SpecWallError::InvalidJson(e.to_string()))?
+        .0;
     let Some(obj) = val.as_object() else {
         return Err(SpecWallError::InvalidJson(
             "expected top-level JSON object".to_string(),
@@ -619,8 +620,8 @@ fn parse_comparator_json_object(
         );
         return None;
     }
-    let val: serde_json::Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
+    let val: serde_json::Value = match serde_json::from_str::<crate::kernel::StrictJsonValue>(raw) {
+        Ok(v) => v.0,
         Err(err) => {
             push_comparator_finding(
                 findings,
@@ -3768,6 +3769,37 @@ def statementProp : Prop := my_run_cmd_helper = 0
                 rep.passed && rep.findings.is_empty(),
                 "S05-P1-02: valid guarded spec must pass cleanly:\n{valid}\ngot: {:?}",
                 rep.findings
+            );
+        }
+    }
+
+    #[test]
+    fn p3_2_comparator_json_rejects_duplicate_keys_at_all_depths() {
+        let duplicate_payloads = [
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"],"allow_sorry":true,"allow_sorry":false}"#,
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"],"enable_nanoda":false,"enable_nanoda":true}"#,
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["sorryAx"],"permitted_axioms":["propext"]}"#,
+            r#"{"theorem_names":["t"],"definition_names":["statementProp"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"],"extra":{"a":1,"a":2}}"#,
+        ];
+
+        for raw in duplicate_payloads {
+            let err = validate_comparator_json(raw).expect_err(
+                "P3-2: duplicate JSON keys must fail closed in validate_comparator_json",
+            );
+            assert!(
+                matches!(err, SpecWallError::InvalidJson(ref msg) if msg.contains("duplicate JSON object key")),
+                "expected InvalidJson duplicate key error for {raw}, got {err:?}"
+            );
+
+            let findings = audit_comparator_json_findings(raw);
+            assert!(
+                findings.iter().any(|f| {
+                    f.severity == Severity::Error
+                        && f.code == "comparator_invalid_json"
+                        && f.message.contains("duplicate JSON object key")
+                }),
+                "P3-2: duplicate JSON keys must report comparator_invalid_json for {raw}, got {findings:?}"
             );
         }
     }

@@ -502,4 +502,73 @@ describe("extension-registry", () => {
       "treasury received 100% of slashed bond + fallback rent"
     );
   });
+
+  it("P2-03: update_config rotates treasury and performs 2-step accept_authority handover", async () => {
+    const newAuth = Keypair.generate();
+    const newTreas = Keypair.generate();
+    const intruder = Keypair.generate();
+    await fund(newAuth.publicKey, 1);
+    await fund(intruder.publicKey, 1);
+
+    // Non-authority cannot call update_config.
+    try {
+      await program.methods
+        .updateConfig(newAuth.publicKey, newTreas.publicKey)
+        .accountsPartial({ globalState, authority: intruder.publicKey })
+        .signers([intruder])
+        .rpc();
+      assert.fail("expected NotAuthority");
+    } catch (e) {
+      if ((e as Error)?.name === "AssertionError") throw e;
+      assert.include(`${e}`, "NotAuthority");
+    }
+
+    // Current authority rotates treasury immediately and proposes newAuth.
+    await program.methods
+      .updateConfig(newAuth.publicKey, newTreas.publicKey)
+      .accountsPartial({ globalState, authority: authorityKp.publicKey })
+      .signers([authorityKp])
+      .rpc();
+
+    let gs = await program.account.globalState.fetch(globalState);
+    assert.isTrue(gs.authority.equals(authorityKp.publicKey));
+    assert.isTrue(gs.pendingAuthority.equals(newAuth.publicKey));
+    assert.isTrue(gs.treasury.equals(newTreas.publicKey));
+
+    // Intruder cannot accept.
+    try {
+      await program.methods
+        .acceptAuthority()
+        .accountsPartial({ globalState, newAuthority: intruder.publicKey })
+        .signers([intruder])
+        .rpc();
+      assert.fail("expected NotAuthority");
+    } catch (e) {
+      if ((e as Error)?.name === "AssertionError") throw e;
+      assert.include(`${e}`, "NotAuthority");
+    }
+
+    // Pending authority accepts.
+    await program.methods
+      .acceptAuthority()
+      .accountsPartial({ globalState, newAuthority: newAuth.publicKey })
+      .signers([newAuth])
+      .rpc();
+
+    gs = await program.account.globalState.fetch(globalState);
+    assert.isTrue(gs.authority.equals(newAuth.publicKey));
+    assert.isTrue(gs.pendingAuthority.equals(PublicKey.default));
+
+    // Restore original authority & treasury for clean test isolation.
+    await program.methods
+      .updateConfig(authorityKp.publicKey, treasuryKp.publicKey)
+      .accountsPartial({ globalState, authority: newAuth.publicKey })
+      .signers([newAuth])
+      .rpc();
+    await program.methods
+      .acceptAuthority()
+      .accountsPartial({ globalState, newAuthority: authorityKp.publicKey })
+      .signers([authorityKp])
+      .rpc();
+  });
 });

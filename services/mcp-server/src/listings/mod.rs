@@ -59,6 +59,8 @@ struct SourceBackoff {
     skip_until: HashMap<String, DateTime<Utc>>,
 }
 
+type InflightRefreshRx = tokio::sync::watch::Receiver<Option<Result<Vec<AgentJob>, String>>>;
+
 /// State for the listings subsystem, added to SharedState.
 pub struct ListingsState {
     db: Option<FirestoreDb>,
@@ -66,9 +68,10 @@ pub struct ListingsState {
     shillbot_client: api_transport::Client,
     shillbot_url: String,
     cache: Mutex<Option<ListingsCache>>,
-    /// Singleflight guard serializing cold-cache refreshes (`F4-9`) so bursts
-    /// cannot cause a thundering herd against upstream sources and Firestore.
-    refresh_lock: Mutex<()>,
+    /// Decoupled singleflight refresh tracker (`F4-9`, `P2-08`): runs at most one
+    /// background scrape task per pod so a 5s Code Mode sub-call timeout never
+    /// cancels `write_cache()` and concurrent callers share the in-flight refresh.
+    inflight_refresh: Mutex<Option<InflightRefreshRx>>,
     backoff: Mutex<SourceBackoff>,
 }
 
@@ -115,7 +118,7 @@ impl ListingsState {
             shillbot_url: "https://api.shillbot.org".into(),
             http_client,
             cache: Mutex::new(None),
-            refresh_lock: Mutex::new(()),
+            inflight_refresh: Mutex::new(None),
             backoff: Mutex::new(SourceBackoff::default()),
         }
     }
@@ -165,8 +168,8 @@ fn build_scrape_client() -> reqwest::Result<reqwest::Client> {
              (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         )
         .default_headers(headers)
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
+        .connect_timeout(std::time::Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::limited(3))
         // Don't force HTTP/2 — let reqwest negotiate. Bountycaster / botbounty
         // etc. may only support HTTP/1.1 and would break on prior-knowledge.
@@ -228,122 +231,225 @@ fn apply_backoff_update(bk: &mut SourceBackoff, result: &FetchResult, now: DateT
     }
 }
 
-/// Singleflight cache-refresh guard (`F4-9`): fast-path reads the cache without
-/// taking `refresh_lock`, and on a cold/stale cache serializes refreshes behind
-/// `refresh_lock` with a double-checked `read_cache` so concurrent callers share
-/// a single upstream fetch.
+enum CacheSnapshot {
+    Fresh(Vec<AgentJob>),
+    Stale(Vec<AgentJob>),
+    Empty,
+}
+
+/// Spawn or join a single decoupled background refresh task (`F4-9`, `P2-08`).
+///
+/// Running `refresh()` inside a detached `tokio::spawn` task guarantees that a
+/// short caller timeout (such as Code Mode's 5s sub-call ceiling) NEVER cancels
+/// `write_cache()`, eliminating the cold-cache livelock while bounding pod-wide
+/// scrape concurrency to strictly 1 in-flight task.
+async fn ensure_singleflight_refresh_task<F, Fut>(
+    state: &Arc<ListingsState>,
+    refresh: F,
+) -> InflightRefreshRx
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error>>
+        + Send
+        + 'static,
+{
+    let mut inflight = state.inflight_refresh.lock().await;
+    if let Some(rx) = inflight.as_ref() {
+        return rx.clone();
+    }
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    *inflight = Some(rx.clone());
+    drop(inflight);
+
+    let bg_state = Arc::clone(state);
+    tokio::spawn(async move {
+        let outcome = match refresh().await {
+            Ok(Some((agent_jobs, fetched_at))) => {
+                write_cache(&bg_state, &agent_jobs, fetched_at).await;
+                Ok(agent_jobs)
+            }
+            Ok(None) => Ok(Vec::new()),
+            Err(err) => Err(err.to_string()),
+        };
+        {
+            let mut guard = bg_state.inflight_refresh.lock().await;
+            *guard = None;
+        }
+        let _ = tx.send(Some(outcome));
+    });
+
+    rx
+}
+
+/// Singleflight cache-refresh guard (`F4-9`, `P2-08`):
+/// - Fresh cache returns immediately.
+/// - Stale cache returns the last cached snapshot immediately while kicking off
+///   at most one detached background refresh (`tokio::spawn`).
+/// - Cold cache runs/joins one detached `tokio::spawn` refresh so caller
+///   cancellation (e.g. 5s Code Mode timeout) never aborts `write_cache()`.
 async fn get_listings_singleflight<F, Fut>(
     state: &Arc<ListingsState>,
     refresh: F,
 ) -> Result<Vec<AgentJob>, anyhow::Error>
 where
-    F: FnOnce() -> Fut,
-    Fut:
-        std::future::Future<Output = Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error>>,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error>>
+        + Send
+        + 'static,
 {
-    if let Some(cached) = read_cache(state).await {
-        return Ok(cached);
-    }
-
-    let _refresh_guard = state.refresh_lock.lock().await;
-    if let Some(cached) = read_cache(state).await {
-        return Ok(cached);
-    }
-
-    match refresh().await? {
-        Some((agent_jobs, fetched_at)) => {
-            write_cache(state, &agent_jobs, fetched_at).await;
-            Ok(agent_jobs)
+    match read_cache_snapshot(state).await {
+        CacheSnapshot::Fresh(cached) => return Ok(cached),
+        CacheSnapshot::Stale(stale) => {
+            let _ = ensure_singleflight_refresh_task(state, refresh).await;
+            return Ok(stale);
         }
-        None => Ok(Vec::new()),
+        CacheSnapshot::Empty => {}
+    }
+
+    let mut rx = ensure_singleflight_refresh_task(state, refresh).await;
+    let waited = rx
+        .wait_for(|v| v.is_some())
+        .await
+        .ok()
+        .and_then(|guard| guard.clone());
+    match waited {
+        Some(Ok(jobs)) => Ok(jobs),
+        Some(Err(msg)) => Err(anyhow::anyhow!("{msg}")),
+        None => match read_cache_snapshot(state).await {
+            CacheSnapshot::Fresh(jobs) | CacheSnapshot::Stale(jobs) => Ok(jobs),
+            CacheSnapshot::Empty => Err(anyhow::anyhow!("listings refresh task aborted")),
+        },
     }
 }
 
+async fn scrape_and_persist_listings(
+    state: Arc<ListingsState>,
+) -> Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error> {
+    let Some(db) = state.db.as_ref() else {
+        return Ok(None);
+    };
+
+    let fetch_results = fetch_all_sources(&state).await;
+    update_backoff(&state, &fetch_results).await;
+
+    let config = load_ingestion_config(db).await;
+    let all_raw = dedupe_raw_listings(&fetch_results);
+    tracing::info!(
+        total_fetched = all_raw.len(),
+        "fetched from external sources"
+    );
+
+    let existing = load_existing_listings(db).await;
+    let now = Utc::now();
+    let (mut result_listings, active_doc_ids) =
+        upsert_active_listings(db, &all_raw, &existing, &config, now).await;
+
+    let successful_sources: HashSet<&str> = fetch_results
+        .iter()
+        .filter(|r| is_fetch_success(r))
+        .map(|r| r.source.as_str())
+        .collect();
+
+    sweep_disappeared(db, &existing, &active_doc_ids, &successful_sources, now).await;
+    keep_failed_source_listings(
+        &existing,
+        &active_doc_ids,
+        &successful_sources,
+        &mut result_listings,
+    );
+
+    for result in &fetch_results {
+        record_source_health(db, &result.source, &result.health).await;
+    }
+
+    let stale_cutoff = now
+        .checked_sub_signed(chrono::Duration::seconds(STALENESS_THRESHOLD_SECS))
+        .unwrap_or(now);
+    let mut dropped_by_source: HashMap<String, usize> = HashMap::new();
+    result_listings.retain(|doc| {
+        if doc.last_seen_at < stale_cutoff {
+            let entry = dropped_by_source.entry(doc.source.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            false
+        } else {
+            true
+        }
+    });
+    if !dropped_by_source.is_empty() {
+        let dropped_total: usize = dropped_by_source
+            .values()
+            .fold(0usize, |a, b| a.saturating_add(*b));
+        tracing::warn!(
+            dropped_total,
+            by_source = ?dropped_by_source,
+            "dropped stale listings (sources unreachable beyond staleness threshold)"
+        );
+    }
+
+    result_listings.sort_by(|a, b| b.posted_at.cmp(&a.posted_at));
+    let agent_jobs: Vec<AgentJob> = result_listings.iter().map(AgentJob::from).collect();
+    tracing::info!(returned = agent_jobs.len(), "listings ingestion complete");
+    Ok(Some((agent_jobs, now)))
+}
+
+async fn load_firestore_snapshot_fast(db: &FirestoreDb) -> Vec<AgentJob> {
+    let existing = load_existing_listings(db).await;
+    if existing.is_empty() {
+        return Vec::new();
+    }
+    let now = Utc::now();
+    let stale_cutoff = now
+        .checked_sub_signed(chrono::Duration::seconds(STALENESS_THRESHOLD_SECS))
+        .unwrap_or(now);
+    let mut active: Vec<ListingDoc> = existing
+        .into_values()
+        .filter(|doc| doc.status == "open" && doc.last_seen_at >= stale_cutoff)
+        .collect();
+    active.sort_by(|a, b| b.posted_at.cmp(&a.posted_at));
+    active.iter().map(AgentJob::from).collect()
+}
+
 /// Fetch listings, update Firestore, return filtered results.
-/// Called by GET /internal/listings.
+/// Called by GET /internal/listings and `list_earning_opportunities`.
 pub async fn get_listings(state: &Arc<ListingsState>) -> Result<Vec<AgentJob>, anyhow::Error> {
-    get_listings_singleflight(state, || async {
-        let Some(db) = state.db.as_ref() else {
-            return Ok(None);
-        };
-
-        let fetch_results = fetch_all_sources(state).await;
-        update_backoff(state, &fetch_results).await;
-
-        let config = load_ingestion_config(db).await;
-        let all_raw = dedupe_raw_listings(&fetch_results);
-        tracing::info!(
-            total_fetched = all_raw.len(),
-            "fetched from external sources"
-        );
-
-        let existing = load_existing_listings(db).await;
-        let now = Utc::now();
-        let (mut result_listings, active_doc_ids) =
-            upsert_active_listings(db, &all_raw, &existing, &config, now).await;
-
-        let successful_sources: HashSet<&str> = fetch_results
-            .iter()
-            .filter(|r| is_fetch_success(r))
-            .map(|r| r.source.as_str())
-            .collect();
-
-        sweep_disappeared(db, &existing, &active_doc_ids, &successful_sources, now).await;
-        keep_failed_source_listings(
-            &existing,
-            &active_doc_ids,
-            &successful_sources,
-            &mut result_listings,
-        );
-
-        for result in &fetch_results {
-            record_source_health(db, &result.source, &result.health).await;
+    match read_cache_snapshot(state).await {
+        CacheSnapshot::Fresh(cached) => return Ok(cached),
+        CacheSnapshot::Stale(stale) => {
+            let bg = Arc::clone(state);
+            let _ =
+                ensure_singleflight_refresh_task(state, move || scrape_and_persist_listings(bg))
+                    .await;
+            return Ok(stale);
         }
+        CacheSnapshot::Empty => {}
+    }
 
-        // Drop listings whose source last responded successfully more than
-        // STALENESS_THRESHOLD_SECS ago. See the constant's doc-comment for
-        // the rationale.
-        // checked_sub_signed: STALENESS_THRESHOLD_SECS is a small constant so
-        // wraparound is impossible — fall back to `now` if it ever happened,
-        // which would mean "keep nothing" (safer than panicking).
-        let stale_cutoff = now
-            .checked_sub_signed(chrono::Duration::seconds(STALENESS_THRESHOLD_SECS))
-            .unwrap_or(now);
-        let mut dropped_by_source: HashMap<String, usize> = HashMap::new();
-        result_listings.retain(|doc| {
-            if doc.last_seen_at < stale_cutoff {
-                let entry = dropped_by_source.entry(doc.source.clone()).or_insert(0);
-                *entry = entry.saturating_add(1);
-                false
-            } else {
-                true
-            }
-        });
-        if !dropped_by_source.is_empty() {
-            let dropped_total: usize = dropped_by_source
-                .values()
-                .fold(0usize, |a, b| a.saturating_add(*b));
-            tracing::warn!(
-                dropped_total,
-                by_source = ?dropped_by_source,
-                "dropped stale listings (sources unreachable beyond staleness threshold)"
-            );
+    // Cold pod fast-path (`P2-08`): serve last persisted Firestore snapshot
+    // immediately if available while refreshing external sources asynchronously
+    // in a decoupled singleflight task.
+    if let Some(db) = state.db.as_ref() {
+        let snapshot = load_firestore_snapshot_fast(db).await;
+        if !snapshot.is_empty() {
+            let bg = Arc::clone(state);
+            let _ =
+                ensure_singleflight_refresh_task(state, move || scrape_and_persist_listings(bg))
+                    .await;
+            return Ok(snapshot);
         }
+    }
 
-        result_listings.sort_by(|a, b| b.posted_at.cmp(&a.posted_at));
-        let agent_jobs: Vec<AgentJob> = result_listings.iter().map(AgentJob::from).collect();
-        tracing::info!(returned = agent_jobs.len(), "listings ingestion complete");
-        Ok(Some((agent_jobs, now)))
-    })
-    .await
+    let bg = Arc::clone(state);
+    get_listings_singleflight(state, move || scrape_and_persist_listings(bg)).await
 }
 
 /// Jittered TTL: sha(cached.fetched_at) mod (2*jitter) gives a
 /// deterministic [-J, +J] offset so the *same* cached blob gets the same
 /// TTL every call — we want pods to stagger, not flap.
-async fn read_cache(state: &Arc<ListingsState>) -> Option<Vec<AgentJob>> {
+async fn read_cache_snapshot(state: &Arc<ListingsState>) -> CacheSnapshot {
     let cache = state.cache.lock().await;
-    let cached = cache.as_ref()?;
+    let Some(cached) = cache.as_ref() else {
+        return CacheSnapshot::Empty;
+    };
     let age = Utc::now()
         .signed_duration_since(cached.fetched_at)
         .num_seconds();
@@ -354,9 +460,14 @@ async fn read_cache(state: &Arc<ListingsState>) -> Option<Vec<AgentJob>> {
             effective_ttl = effective_ttl,
             "serving listings from cache"
         );
-        Some(cached.listings.clone())
+        CacheSnapshot::Fresh(cached.listings.clone())
     } else {
-        None
+        tracing::debug!(
+            cache_age_secs = age,
+            effective_ttl = effective_ttl,
+            "serving stale listings snapshot while refreshing in background"
+        );
+        CacheSnapshot::Stale(cached.listings.clone())
     }
 }
 
@@ -1160,5 +1271,65 @@ mod singleflight_tests {
             ACTIVE_LISTING_SOURCES,
             &["shillbot", "botbounty", "bountycaster", "0xwork"]
         );
+    }
+
+    #[tokio::test]
+    async fn p2_08_caller_timeout_does_not_cancel_cold_cache_refresh_and_stale_serves_immediately()
+    {
+        let state = Arc::new(ListingsState::new_for_test());
+        let loads = Arc::new(AtomicUsize::new(0));
+
+        // 1. Cold-cache caller times out after 20ms while decoupled scrape takes 120ms.
+        let cnt1 = Arc::clone(&loads);
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            get_listings_singleflight(&state, move || async move {
+                cnt1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                Ok(Some((vec![sample_job("cold-decoupled-1")], Utc::now())))
+            }),
+        )
+        .await;
+        assert!(timed_out.is_err(), "first caller should hit 20ms timeout");
+
+        // Wait for detached refresh task to complete write_cache().
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+
+        // 2. Subsequent caller receives instant cache hit without re-scraping (zero livelock!).
+        let cnt2 = Arc::clone(&loads);
+        let jobs = get_listings_singleflight(&state, move || async move {
+            cnt2.fetch_add(1, Ordering::SeqCst);
+            Ok(Some((vec![sample_job("should-not-run")], Utc::now())))
+        })
+        .await
+        .expect("warmed cache hit succeeds");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].source_id, "cold-decoupled-1");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // 3. Stale cache serves stale snapshot immediately while refreshing once in background.
+        let stale_ts =
+            Utc::now() - chrono::Duration::seconds(CACHE_TTL_SECS + CACHE_TTL_JITTER_SECS + 10);
+        write_cache(&state, &[sample_job("stale-v1")], stale_ts).await;
+        let cnt3 = Arc::clone(&loads);
+        let started = std::time::Instant::now();
+        let swr = get_listings_singleflight(&state, move || async move {
+            cnt3.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            Ok(Some((vec![sample_job("fresh-v2")], Utc::now())))
+        })
+        .await
+        .expect("stale snapshot returns immediately");
+        assert_eq!(swr[0].source_id, "stale-v1");
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+
+        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+        let refreshed = get_listings_singleflight(&state, || async {
+            Ok(Some((vec![sample_job("unused")], Utc::now())))
+        })
+        .await
+        .expect("fresh v2 cached");
+        assert_eq!(refreshed[0].source_id, "fresh-v2");
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
     }
 }

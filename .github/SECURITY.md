@@ -36,7 +36,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | Component ID | Paths | Notes |
 |---|---|---|
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | Testnet-only (Base Sepolia; None on Mainnets). Cash bounties OFF until pre-mainnet blind internal audit completes and founder promotes to in_scope. |
-| `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | Deployed on Solana Mainnet and Devnet per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh), but frozen in pre_audit with cash SOL bounties OFF pending remediation of open P0 audit fixes, CI Rust/Bankrun coverage, and explicit founder promotion to in_scope. |
+| `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | Deployed on Solana Mainnet and Devnet per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh). Mainnet upgrade path restored in .github/mainnet-auto-deploy.yml with CI Rust unit + Bankrun + Aeneas extraction gates and P0/P2 audit fixes applied; remains pre_audit (cash SOL bounties OFF) until explicit founder promotion to in_scope. |
 | `swarm-comms-neuralese` | `crates/swarm-comms` | Experimental latent tensor wire protocol. Cash bounties OFF until blind internal audit + founder promotion. |
 | `vow-verifier-py` | `sdk/vow-verifier-py` | Reference verifier; cash bounties OFF unless promoted by founder. |
 | `aeneas-cert` | `crates/aeneas-cert` | Pre-audit pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4. |
@@ -59,3 +59,12 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 - Verified fixes in explicitly **`in_scope`** (`prod_code`) components earn EigenTrust weight (`low` `1.0`, `medium` `2.0`, `high` `3.5`, `critical` `5.0`), `Reputable` tier standing, and SOL payout settled via `shillbot_admin` (`docs/payouts.md`).
 - Findings in **`pre_audit`**, **`out_of_scope`**, **`example`**, or **`doc`** components are **not eligible for cash SOL bug bounties** (`0 SOL`; helpful private reports may receive non-weighted badge provenance `weight: 0.0`).
 - Publicly disclosed issues without prior private coordination are ineligible for bug-bounty SOL payouts or EigenTrust credit.
+
+## Good-Faith Security Research Safe Harbor (Disclose.io / CFAA / DMCA)
+
+When conducting vulnerability research in good faith strictly against **`in_scope`** components and following this policy, we consider your activities **authorized** under the Computer Fraud and Abuse Act (CFAA), the Digital Millennium Copyright Act (DMCA) anti-circumvention provisions, and applicable international equivalents. We will not initiate or support legal action against you for accidental, good-faith violations of this policy, and if a third party initiates legal action regarding authorized research under this policy, we will take steps to make known that your actions were conducted in compliance with it.
+
+To remain within Safe Harbor, researchers MUST:
+- Test only against **`in_scope`** targets (preferring local builds, devnet, or testnet whenever possible) and avoid disrupting production availability (no DoS/DDoS, spam, or social engineering).
+- Never access, exfiltrate, modify, or destroy other users' funds, private keys, or non-public personal data — stop immediately and report if a vulnerability exposes sensitive data or funds, using only the minimum proof-of-concept necessary to demonstrate impact.
+- Report findings promptly through our official private channels above and allow reasonable remediation time before any public disclosure.

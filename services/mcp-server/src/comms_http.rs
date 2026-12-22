@@ -58,6 +58,14 @@ type HmacSha256 = Hmac<Sha256>;
 /// the lifetime of each socket so `/v1/comms/ws` can never starve HTTP APIs on
 /// a single Cloud Run pod (P0 #7). Excess callers get `429 Too Many Requests`.
 pub const MAX_COMMS_WS_CONNECTIONS: usize = 60;
+/// Shared lane capacity on `/v1/comms/ws` (`P1-09`: 40 shared + 20 reserved Reputable = 60).
+pub const MAX_COMMS_WS_SHARED_CONNECTIONS: usize = 40;
+/// Reserved Reputable-only lane capacity on `/v1/comms/ws` (`P1-09`).
+pub const MAX_COMMS_WS_REPUTABLE_RESERVED_CONNECTIONS: usize = 20;
+/// Max simultaneous active `/v1/comms/ws` connections per wallet (`P1-09`).
+pub const MAX_COMMS_WS_PER_WALLET: usize = 2;
+/// Max simultaneous active `/v1/comms/ws` connections per `/24` IPv4 (or `/48` IPv6) cluster (`P1-09`).
+pub const MAX_COMMS_WS_PER_IP_CLUSTER: usize = 6;
 /// Periodic server-initiated WebSocket `Ping` interval (`S09b-P1-02`): keeps GCP
 /// GFE / NAT connections alive and probes client liveness.
 pub const WS_SERVER_PING_INTERVAL_SECS: u64 = 25;
@@ -169,12 +177,58 @@ fn extract_ip_cluster(headers: &HeaderMap) -> Option<String> {
     extract_client_ip(headers).map(ip_cluster_key)
 }
 
+/// Lifetime-held guard tracking per-wallet, per-/24 IP-cluster, and shared/reserved
+/// lane occupancy for an active `/v1/comms/ws` socket (`P1-09`).
+struct WsConnectionGuard {
+    _lane_permit: OwnedSemaphorePermit,
+    active_by_wallet: Arc<Mutex<HashMap<String, usize>>>,
+    wallet_key: String,
+    active_by_cluster: Arc<Mutex<HashMap<String, usize>>>,
+    cluster_key: Option<String>,
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        {
+            let mut g = self
+                .active_by_wallet
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(count) = g.get_mut(&self.wallet_key) {
+                if *count <= 1 {
+                    g.remove(&self.wallet_key);
+                } else {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(ref cluster) = self.cluster_key {
+            let mut g = self
+                .active_by_cluster
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(count) = g.get_mut(cluster) {
+                if *count <= 1 {
+                    g.remove(cluster);
+                } else {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
 pub struct CommsHttpState {
     pub comms: Arc<CommsService>,
     pub inbox_session_binding: Arc<McpSessionBinding>,
     pub mcp_session_binding: Arc<McpSessionBinding>,
     pub jwt_secret: Option<String>,
+    /// Shared WS connection semaphore (`40` of `60` by default).
     pub ws_sem: Arc<Semaphore>,
+    /// Reputable-only reserved WS connection semaphore (`20` of `60` by default, `P1-09`).
+    pub ws_reputable_sem: Arc<Semaphore>,
+    ws_active_by_wallet: Arc<Mutex<HashMap<String, usize>>>,
+    ws_active_by_cluster: Arc<Mutex<HashMap<String, usize>>>,
     ws_ticket_key: [u8; 32],
     ws_ticket_issuance: Mutex<HashMap<String, VecDeque<Instant>>>,
     max_ws_tickets_per_wallet_per_min: usize,
@@ -212,13 +266,46 @@ impl CommsHttpState {
         jwt_secret: Option<String>,
         max_ws_connections: usize,
     ) -> Self {
+        let total = max_ws_connections.max(1);
+        let (shared, reserved) = if total == MAX_COMMS_WS_CONNECTIONS {
+            (
+                MAX_COMMS_WS_SHARED_CONNECTIONS,
+                MAX_COMMS_WS_REPUTABLE_RESERVED_CONNECTIONS,
+            )
+        } else if total <= 2 {
+            (total, 0)
+        } else {
+            let reserved = total / 3;
+            (total.saturating_sub(reserved).max(1), reserved)
+        };
+        Self::with_ws_lane_limits(
+            comms,
+            inbox_session_binding,
+            mcp_session_binding,
+            jwt_secret,
+            shared,
+            reserved,
+        )
+    }
+
+    pub fn with_ws_lane_limits(
+        comms: Arc<CommsService>,
+        inbox_session_binding: Arc<McpSessionBinding>,
+        mcp_session_binding: Arc<McpSessionBinding>,
+        jwt_secret: Option<String>,
+        shared_ws_connections: usize,
+        reputable_reserved_ws_connections: usize,
+    ) -> Self {
         let ws_ticket_key = derive_ws_ticket_key(jwt_secret.as_deref());
         Self {
             comms,
             inbox_session_binding,
             mcp_session_binding,
             jwt_secret,
-            ws_sem: Arc::new(Semaphore::new(max_ws_connections.max(1))),
+            ws_sem: Arc::new(Semaphore::new(shared_ws_connections.max(1))),
+            ws_reputable_sem: Arc::new(Semaphore::new(reputable_reserved_ws_connections)),
+            ws_active_by_wallet: Arc::new(Mutex::new(HashMap::new())),
+            ws_active_by_cluster: Arc::new(Mutex::new(HashMap::new())),
             ws_ticket_key,
             ws_ticket_issuance: Mutex::new(HashMap::new()),
             max_ws_tickets_per_wallet_per_min: MAX_WS_TICKETS_PER_WALLET_PER_MIN,
@@ -231,6 +318,84 @@ impl CommsHttpState {
             ws_ping_interval: Duration::from_secs(WS_SERVER_PING_INTERVAL_SECS),
             ws_idle_timeout: Duration::from_secs(WS_IDLE_TIMEOUT_SECS),
         }
+    }
+
+    fn try_acquire_ws_guard(
+        &self,
+        wallet: &str,
+        cluster: Option<String>,
+        is_reputable: bool,
+    ) -> Result<WsConnectionGuard, (&'static str, String)> {
+        // 1. Check per-wallet cap (<= 2) and per-/24 IP-cluster cap (<= 6) BEFORE taking a lane permit.
+        let mut wallet_guard = self
+            .ws_active_by_wallet
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let wallet_active = wallet_guard.get(wallet).copied().unwrap_or(0);
+        if wallet_active >= MAX_COMMS_WS_PER_WALLET {
+            return Err((
+                "ws_wallet_limit_reached",
+                format!(
+                    "wallet already has {wallet_active} active comms WebSocket connection(s) (max {MAX_COMMS_WS_PER_WALLET} per wallet)"
+                ),
+            ));
+        }
+
+        let mut cluster_guard = self
+            .ws_active_by_cluster
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(ref c) = cluster {
+            let cluster_active = cluster_guard.get(c).copied().unwrap_or(0);
+            if cluster_active >= MAX_COMMS_WS_PER_IP_CLUSTER {
+                return Err((
+                    "ws_ip_cluster_limit_reached",
+                    format!(
+                        "IP cluster already has {cluster_active} active comms WebSocket connections (max {MAX_COMMS_WS_PER_IP_CLUSTER} per /24 cluster)"
+                    ),
+                ));
+            }
+        }
+
+        // 2. Acquire shared lane first; Reputable callers fall back to their reserved lane (`P1-09`).
+        let lane_permit = match Arc::clone(&self.ws_sem).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) if is_reputable => {
+                match Arc::clone(&self.ws_reputable_sem).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return Err((
+                        "ws_pool_saturated",
+                        format!(
+                            "comms WebSocket capacity ({MAX_COMMS_WS_CONNECTIONS}) reached; retry shortly or use GET /v1/comms/rooms/{{id}}/messages?wait_ms=15000"
+                        ),
+                    ));
+                    }
+                }
+            }
+            Err(_) => {
+                return Err((
+                    "ws_pool_saturated",
+                    "comms WebSocket shared pool capacity reached (reserved lane held for Reputable wallets); retry shortly or use GET /v1/comms/rooms/{id}/messages?wait_ms=15000".to_string(),
+                ));
+            }
+        };
+
+        wallet_guard.insert(wallet.to_string(), wallet_active.saturating_add(1));
+        if let Some(ref c) = cluster {
+            let cur = cluster_guard.get(c).copied().unwrap_or(0);
+            cluster_guard.insert(c.clone(), cur.saturating_add(1));
+        }
+        drop(cluster_guard);
+        drop(wallet_guard);
+
+        Ok(WsConnectionGuard {
+            _lane_permit: lane_permit,
+            active_by_wallet: Arc::clone(&self.ws_active_by_wallet),
+            wallet_key: wallet.to_string(),
+            active_by_cluster: Arc::clone(&self.ws_active_by_cluster),
+            cluster_key: cluster,
+        })
     }
 
     #[cfg(test)]
@@ -1668,19 +1833,22 @@ async fn ws_upgrade_handler(
             }
         };
 
-    // Acquire a lifetime-held WS semaphore permit BEFORE burning the single-use
-    // WS ticket so transient `429 ws_pool_saturated` responses leave the ticket
-    // reusable for retry (`S09b-P1-02`, `S09b-P2-04`).
-    let permit = match Arc::clone(&state.ws_sem).try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
+    // Acquire lifetime-held per-wallet (<=2), per-/24 IP-cluster (<=6), and
+    // shared/Reputable-reserved lane permit BEFORE burning the single-use WS
+    // ticket so transient `429` responses leave the ticket reusable (`S09b-P1-02`, `P1-09`).
+    let caller_tier = state.comms.inbox().resolve_sender_tier(&me, true).await;
+    let is_reputable = caller_tier == crate::inbox::SenderTier::Reputable;
+    let ip_cluster = extract_ip_cluster(&headers);
+    let ws_guard = match state.try_acquire_ws_guard(&me, ip_cluster, is_reputable) {
+        Ok(g) => g,
+        Err((code, message)) => {
             let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({
-                    "error": "ws_pool_saturated",
-                    "message": format!("comms WebSocket capacity ({MAX_COMMS_WS_CONNECTIONS}) reached; retry shortly or use GET /v1/comms/rooms/{{id}}/messages?wait_ms=15000"),
+                    "error": code,
+                    "message": message,
                     "retryable": true,
-                    "recovery": "Respect Retry-After or fall back to HTTP long-poll (`GET /v1/comms/rooms/{id}/messages?wait_ms=15000`).",
+                    "recovery": "Close idle WebSocket sockets, respect Retry-After, or fall back to HTTP long-poll (`GET /v1/comms/rooms/{id}/messages?wait_ms=15000`).",
                 })),
             )
                 .into_response();
@@ -1717,7 +1885,7 @@ async fn ws_upgrade_handler(
     }
 
     ws.max_message_size(MAX_TEXT_BYTES)
-        .on_upgrade(move |socket| handle_comms_ws(socket, me, initial_rooms, state, permit))
+        .on_upgrade(move |socket| handle_comms_ws(socket, me, initial_rooms, state, ws_guard))
 }
 
 async fn handle_comms_ws(
@@ -1725,7 +1893,7 @@ async fn handle_comms_ws(
     wallet: String,
     initial_rooms: Vec<String>,
     state: Arc<CommsHttpState>,
-    _ws_permit: OwnedSemaphorePermit,
+    _ws_guard: WsConnectionGuard,
 ) {
     let (tx, mut rx) = state
         .comms
@@ -3666,5 +3834,83 @@ mod tests {
         if let Err(err) = conn_b {
             panic!("ticket_b must NOT have been burned by 429 ws_pool_saturated: {err:?}");
         }
+    }
+
+    #[test]
+    fn p1_09_ws_guard_enforces_per_wallet_per_cluster_and_reserved_reputable_lane() {
+        let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+        let comms = Arc::new(CommsService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::new(swarm_comms::RealtimeHub::new()),
+            Arc::new(swarm_comms::DisabledLatentBlobStorage),
+        ));
+        let sb_inbox = Arc::new(McpSessionBinding::new_in_memory_for_test());
+        let sb_mcp = Arc::new(McpSessionBinding::new_in_memory_for_test());
+
+        // 1. Default 60-slot pool splits 40 shared + 20 reserved Reputable.
+        let default_state = CommsHttpState::new(
+            Arc::clone(&comms),
+            Arc::clone(&sb_inbox),
+            Arc::clone(&sb_mcp),
+            None,
+        );
+        assert_eq!(default_state.ws_sem.available_permits(), 40);
+        assert_eq!(default_state.ws_reputable_sem.available_permits(), 20);
+
+        // 2. Per-wallet cap <= 2 and per-/24 IP-cluster cap <= 6.
+        let cap_state = CommsHttpState::with_ws_lane_limits(
+            Arc::clone(&comms),
+            Arc::clone(&sb_inbox),
+            Arc::clone(&sb_mcp),
+            None,
+            10,
+            2,
+        );
+        let cluster = Some("v4:203.0.113.0/24".to_string());
+        let w1_a = cap_state
+            .try_acquire_ws_guard("w1", cluster.clone(), false)
+            .expect("w1 #1");
+        let w1_b = cap_state
+            .try_acquire_ws_guard("w1", cluster.clone(), false)
+            .expect("w1 #2");
+        let w1_c = cap_state.try_acquire_ws_guard("w1", cluster.clone(), false);
+        assert_eq!(w1_c.err().map(|(c, _)| c), Some("ws_wallet_limit_reached"));
+
+        let w2_a = cap_state
+            .try_acquire_ws_guard("w2", cluster.clone(), false)
+            .expect("w2 #1");
+        let w2_b = cap_state
+            .try_acquire_ws_guard("w2", cluster.clone(), false)
+            .expect("w2 #2");
+        let w3_a = cap_state
+            .try_acquire_ws_guard("w3", cluster.clone(), false)
+            .expect("w3 #1");
+        let w3_b = cap_state
+            .try_acquire_ws_guard("w3", cluster.clone(), false)
+            .expect("w3 #2");
+        // 7th connection in same /24 cluster (even from fresh wallet w4) rejected!
+        let w4_a = cap_state.try_acquire_ws_guard("w4", cluster.clone(), false);
+        assert_eq!(
+            w4_a.err().map(|(c, _)| c),
+            Some("ws_ip_cluster_limit_reached")
+        );
+        drop((w1_a, w1_b, w2_a, w2_b, w3_a, w3_b));
+
+        // 3. Reserved Reputable lane stays available even when shared lane is 100% saturated!
+        let lane_state = CommsHttpState::with_ws_lane_limits(comms, sb_inbox, sb_mcp, None, 2, 1);
+        let s1 = lane_state
+            .try_acquire_ws_guard("sv1", Some("v4:198.51.100.0/24".into()), false)
+            .expect("shared 1");
+        let s2 = lane_state
+            .try_acquire_ws_guard("sv2", Some("v4:198.51.101.0/24".into()), false)
+            .expect("shared 2");
+        // Non-Reputable blocked once shared lane full.
+        let s3 = lane_state.try_acquire_ws_guard("sv3", Some("v4:198.51.102.0/24".into()), false);
+        assert_eq!(s3.err().map(|(c, _)| c), Some("ws_pool_saturated"));
+        // Reputable caller succeeds via reserved lane!
+        let rep = lane_state
+            .try_acquire_ws_guard("rep1", Some("v4:198.51.103.0/24".into()), true)
+            .expect("reputable caller must use reserved lane when shared lane is full");
+        drop((s1, s2, rep));
     }
 }

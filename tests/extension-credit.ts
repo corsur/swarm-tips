@@ -1,8 +1,9 @@
 import path from "node:path";
 import { BN, Program } from "@coral-xyz/anchor";
 import { BankrunProvider } from "anchor-bankrun";
-import { type ProgramTestContext, start } from "solana-bankrun";
+import { Clock, type ProgramTestContext, start } from "solana-bankrun";
 import {
+  ComputeBudgetProgram,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
@@ -19,6 +20,7 @@ const MIN_ADVANCE_LAMPORTS = 1_000_000;
 const ADVANCE = new BN(2_000_000); // 0.002 SOL fronted
 const ADVANCE_SPACE = 113;
 const BOND = new BN(5_000_000); // 0.005 SOL backing vouch
+const MIN_DEFAULT_MATURITY_SECS = 86_400;
 
 function advancePda(
   backer: PublicKey,
@@ -54,6 +56,19 @@ describe("extension-credit", () => {
   async function bal(pk: PublicKey): Promise<number> {
     const acct = await context.banksClient.getAccount(pk);
     return acct ? Number(acct.lamports) : 0;
+  }
+
+  async function warpForward(secs: number): Promise<void> {
+    const c = await context.banksClient.getClock();
+    context.setClock(
+      new Clock(
+        c.slot + 1n,
+        c.epochStartTimestamp,
+        c.epoch,
+        c.leaderScheduleEpoch,
+        c.unixTimestamp + BigInt(secs)
+      )
+    );
   }
 
   async function transferFromPayer(
@@ -230,7 +245,28 @@ describe("extension-credit", () => {
     const available = vaultBefore - rentFloor;
     const backerBefore = await bal(backerKp.publicKey);
 
+    // P2-03: premature mark_default before 24h maturity must fail with DefaultMaturityNotReached.
+    try {
+      await program.methods
+        .markDefault()
+        .accountsPartial({
+          advance,
+          backer: backerKp.publicKey,
+          recipient: recipient.publicKey,
+        })
+        .signers([backerKp])
+        .rpc();
+      assert.fail("expected DefaultMaturityNotReached");
+    } catch (e) {
+      if ((e as Error)?.name === "AssertionError") throw e;
+      assert.include(`${e}`, "DefaultMaturityNotReached");
+    }
+
+    await warpForward(MIN_DEFAULT_MATURITY_SECS);
+
     // provider.wallet pays fee while backerKp co-signs markDefault -> exact lamport check!
+    // Distinct CU limit differentiates the tx signature from the pre-maturity failed attempt
+    // under Bankrun's unchanged latestBlockhash across setClock().
     await program.methods
       .markDefault()
       .accountsPartial({
@@ -238,6 +274,9 @@ describe("extension-credit", () => {
         backer: backerKp.publicKey,
         recipient: recipient.publicKey,
       })
+      .preInstructions([
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 200_002 }),
+      ])
       .signers([backerKp])
       .rpc();
 
@@ -884,6 +923,7 @@ describe("extension-credit", () => {
       executable: true,
     });
     await transferFromPayer(adv2, 500_000);
+    await warpForward(MIN_DEFAULT_MATURITY_SECS);
 
     const backerBefore2 = await bal(backerKp.publicKey);
     await program.methods
@@ -901,6 +941,29 @@ describe("extension-credit", () => {
       (await bal(backerKp.publicKey)) - backerBefore2,
       500_000 + rentFloor,
       "mark_default swept partial earnings + rent despite executable recipient"
+    );
+
+    // Case 3 (P2-03): late payout arriving on closed adv2 with executable recipient sweeps to treasury fallback!
+    await transferFromPayer(adv2, 1_200_000);
+    const treasuryBefore3 = await bal(backerKp.publicKey);
+    await program.methods
+      .sweepClosedAdvance()
+      .accountsPartial({
+        advancePda: adv2,
+        backer: backerKp.publicKey,
+        recipient: execRecip2.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .remainingAccounts([
+        { pubkey: globalState, isWritable: false, isSigner: false },
+        { pubkey: backerKp.publicKey, isWritable: true, isSigner: false },
+      ])
+      .rpc();
+    assert.equal(await bal(adv2), 0, "closed advance PDA drained cleanly");
+    assert.equal(
+      (await bal(backerKp.publicKey)) - treasuryBefore3,
+      1_200_000,
+      "sweep_closed_advance routed executable recipient late payout to registry treasury"
     );
   });
 });

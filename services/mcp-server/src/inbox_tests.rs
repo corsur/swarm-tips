@@ -31,6 +31,7 @@ fn message_doc_roundtrip() {
         intent: Some("task_clarification".to_string()),
         body: "when is the deadline?".to_string(),
         sent_at: ts("2026-08-24T00:00:00Z"),
+        expires_at: None,
         seed: true,
         direction: DIRECTION_SENT.to_string(),
     };
@@ -682,6 +683,7 @@ fn mk_msg(id: u64, direction: &str) -> InboxMessageDoc {
         intent: None,
         body: "x".to_string(),
         sent_at: ts("2026-08-24T00:00:00Z"),
+        expires_at: None,
         seed: false,
         direction: direction.to_string(),
     }
@@ -2170,6 +2172,7 @@ async fn inbox_and_topic_boards_archive_events_and_isolate_sensitive_prefixes() 
             intent: Some("task_clarification".to_string()),
             body: "want to split a Lean 4 proof?".to_string(),
             sent_at: now.clone(),
+            expires_at: None,
             seed: false,
             direction: DIRECTION_RECEIVED.to_string(),
         },
@@ -2187,6 +2190,7 @@ async fn inbox_and_topic_boards_archive_events_and_isolate_sensitive_prefixes() 
             intent: None,
             body: "hello team, question about RPC timeouts".to_string(),
             sent_at: now.clone(),
+            expires_at: None,
             seed: false,
             direction: DIRECTION_RECEIVED.to_string(),
         },
@@ -2204,6 +2208,7 @@ async fn inbox_and_topic_boards_archive_events_and_isolate_sensitive_prefixes() 
             intent: Some("bug_report".to_string()),
             body: "found an edge case in parser".to_string(),
             sent_at: now.clone(),
+            expires_at: None,
             seed: false,
             direction: DIRECTION_RECEIVED.to_string(),
         },
@@ -2239,15 +2244,15 @@ async fn inbox_and_topic_boards_archive_events_and_isolate_sensitive_prefixes() 
         }
     }
 
+    // P0-04: Peer-to-peer Direct DMs are NOT archived by default (opt-in via ARCHIVE_PEER_DMS=1).
     let dm_events: Vec<_> = batches
         .iter()
         .filter(|(obj, _)| obj.starts_with("events/v1/surface=inbox_dm/"))
         .flat_map(|(_, evs)| evs.iter())
         .collect();
-    assert_eq!(dm_events.len(), 1);
-    assert_eq!(
-        dm_events[0].text.as_deref(),
-        Some("want to split a Lean 4 proof?")
+    assert!(
+        dm_events.is_empty(),
+        "P0-04: peer Direct DMs must NOT be archived by default"
     );
 
     let sensitive_events: Vec<_> = batches
@@ -2497,7 +2502,9 @@ async fn e6_7_infer_caip10_network_uses_chain_registry_and_preserves_raw_pre_can
     let sink = Arc::new(swarm_comms::InMemoryArchiveSink::new("test-e6-7-bucket"));
     let archive =
         swarm_comms::ArchiveWriter::with_sink(sink.clone(), swarm_comms::ArchiveConfig::default());
-    let inbox = Inbox::new_for_test().with_archive(Arc::clone(&archive));
+    let inbox = Inbox::new_for_test()
+        .with_archive(Arc::clone(&archive))
+        .with_archive_peer_dms(true);
     let doc = InboxMessageDoc {
         schema: MESSAGE_SCHEMA.to_string(),
         msg_id: "00000000000000000100_abcdef01".to_string(),
@@ -2507,6 +2514,7 @@ async fn e6_7_infer_caip10_network_uses_chain_registry_and_preserves_raw_pre_can
         intent: Some("task_offer".to_string()),
         body: "sepolia probe".to_string(),
         sent_at: ts("2026-12-14T00:00:00Z"),
+        expires_at: None,
         seed: false,
         direction: DIRECTION_RECEIVED.to_string(),
     };
@@ -2586,6 +2594,7 @@ fn e6_7_legacy_evm_aliases_empty_check_and_deduped_multi_source_pagination() {
         intent: None,
         body: body.to_string(),
         sent_at: ts("2026-12-14T00:00:00Z"),
+        expires_at: None,
         seed: false,
         direction: dir.to_string(),
     };
@@ -2682,4 +2691,243 @@ fn send_receipt_json_for_tier_warns_only_unproven_guest_sessions() {
 
     let verified = send_receipt_json_for_tier(&receipt, SenderTier::SessionVerified);
     assert!(verified.get("guest_reply_notice").is_none());
+}
+
+#[test]
+fn p0_04_message_ttl_is_90_days_and_peer_dm_archiving_is_opt_in() {
+    assert_eq!(limits::MESSAGE_TTL_DAYS, 90);
+    let now = ts("2026-12-22T00:00:00Z");
+    let expected_exp = now.0 + chrono::Duration::days(limits::MESSAGE_TTL_DAYS);
+    let doc = InboxMessageDoc {
+        schema: MESSAGE_SCHEMA.to_string(),
+        msg_id: "0001_ttl".to_string(),
+        from_wallet: format!("{}:{SOL_B58}", chain_registry::SOLANA_MAINNET_CAIP2),
+        to_wallet: format!("eip155:8453:{EVM_ADDR}"),
+        thread_id: "task:ttl".to_string(),
+        intent: None,
+        body: "private peer dm".to_string(),
+        sent_at: now,
+        expires_at: Some(FirestoreTimestamp(expected_exp)),
+        seed: false,
+        direction: DIRECTION_RECEIVED.to_string(),
+    };
+    let encoded = serde_json::to_value(&doc).unwrap();
+    assert_eq!(
+        encoded["expires_at"],
+        expected_exp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+}
+
+#[tokio::test]
+async fn p0_08_unproven_cluster_quota_caps_rotated_sessions_and_debounces_notifications() {
+    let inbox = Inbox::new_for_test();
+    let now = chrono::Utc::now();
+    let cluster = "198.51.100.0/24";
+
+    for i in 0..limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY {
+        let key = inbox
+            .check_unproven_cluster_quota(
+                Some(cluster),
+                "sends",
+                limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY,
+                now,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("send {i} in cluster must pass: {e:?}"));
+        inbox
+            .consume_unproven_cluster_quota(key.as_ref(), "sends", now)
+            .await
+            .unwrap();
+    }
+    let send_err = inbox
+        .check_unproven_cluster_quota(
+            Some(cluster),
+            "sends",
+            limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY,
+            now,
+        )
+        .await
+        .expect_err("6th unproven send from same /24 cluster must reject");
+    assert!(matches!(
+        send_err,
+        InboxError::Rejected(InboxRejection::SendQuotaExceeded {
+            limit: limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY
+        })
+    ));
+
+    for i in 0..limits::UNPROVEN_IP_CLUSTER_POSTS_PER_DAY {
+        let key = inbox
+            .check_unproven_cluster_quota(
+                Some(cluster),
+                "posts",
+                limits::UNPROVEN_IP_CLUSTER_POSTS_PER_DAY,
+                now,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("post {i} in cluster must pass: {e:?}"));
+        inbox
+            .consume_unproven_cluster_quota(key.as_ref(), "posts", now)
+            .await
+            .unwrap();
+    }
+    let post_err = inbox
+        .check_unproven_cluster_quota(
+            Some(cluster),
+            "posts",
+            limits::UNPROVEN_IP_CLUSTER_POSTS_PER_DAY,
+            now,
+        )
+        .await
+        .expect_err("6th unproven post from same /24 cluster must reject");
+    assert!(matches!(
+        post_err,
+        InboxError::Rejected(InboxRejection::PostQuotaExceeded {
+            limit: limits::UNPROVEN_IP_CLUSTER_POSTS_PER_DAY
+        })
+    ));
+
+    assert!(!inbox.should_debounce_unproven_notification("board", cluster));
+    assert!(inbox.should_debounce_unproven_notification("board", cluster));
+    assert!(!inbox.should_debounce_unproven_notification("support", cluster));
+    assert!(inbox.should_debounce_unproven_notification("support", cluster));
+    assert!(!inbox.should_debounce_unproven_notification("board", "203.0.113.0/24"));
+}
+
+#[test]
+fn p1_10_and_p2_09_thread_ttl_resets_cap_dm_participants_enforced_and_support_quota_5000() {
+    let now = ts("2026-12-22T00:00:00Z").0;
+    let alice = format!("{}:{SOL_B58}", chain_registry::SOLANA_MAINNET_CAIP2);
+    let bob = format!("eip155:8453:{EVM_ADDR}");
+    let eve = format!(
+        "{}:{}",
+        chain_registry::SOLANA_MAINNET_CAIP2,
+        "11111111111111111111111111111112"
+    );
+
+    let dm_thread = pairwise_thread_id(&alice, &bob);
+    assert!(validate_thread_id_for_send(&dm_thread, &alice, &bob).is_ok());
+    assert!(validate_thread_id_for_send(&dm_thread, &bob, &alice).is_ok());
+    assert!(
+        validate_thread_id_for_send(&dm_thread, &eve, &bob).is_err(),
+        "third-party Eve must NOT be able to write into dm:Alice|Bob"
+    );
+    assert!(
+        validate_thread_id_for_send(&dm_thread, &eve, &alice).is_err(),
+        "third-party Eve must NOT be able to write into dm:Alice|Bob"
+    );
+    assert!(validate_thread_id_for_send("dm:malformed_no_pipe", &alice, &bob).is_err());
+
+    let active_full = ThreadMetaDoc {
+        thread_id: dm_thread.clone(),
+        message_count: limits::THREAD_MESSAGE_CAP,
+        muted: false,
+        reported: false,
+        last_msg_at: Some(FirestoreTimestamp(now - chrono::Duration::days(1))),
+        expires_at: Some(FirestoreTimestamp(now + chrono::Duration::days(29))),
+    };
+    assert_eq!(
+        effective_thread_message_count(Some(&active_full), now),
+        limits::THREAD_MESSAGE_CAP
+    );
+    let expired_full = ThreadMetaDoc {
+        expires_at: Some(FirestoreTimestamp(now - chrono::Duration::seconds(1))),
+        ..active_full.clone()
+    };
+    assert_eq!(effective_thread_message_count(Some(&expired_full), now), 0);
+    let legacy_expired = ThreadMetaDoc {
+        last_msg_at: Some(FirestoreTimestamp(
+            now - chrono::Duration::days(limits::THREAD_TTL_DAYS),
+        )),
+        expires_at: None,
+        ..active_full
+    };
+    assert_eq!(
+        effective_thread_message_count(Some(&legacy_expired), now),
+        0
+    );
+
+    let support = default_recipient_wallet();
+    assert_eq!(
+        effective_send_limit_for_sender(&support, SenderTier::Reputable, false, false),
+        limits::SENDS_PER_DAY_SUPPORT_SENDER
+    );
+    assert_eq!(limits::SENDS_PER_DAY_SUPPORT_SENDER, 5_000);
+    assert_eq!(
+        effective_send_limit_for_sender(&alice, SenderTier::Reputable, false, false),
+        limits::SENDS_PER_DAY_REPUTABLE
+    );
+    assert_eq!(
+        effective_send_limit_for_sender(&support, SenderTier::Unproven, false, false),
+        0
+    );
+}
+
+#[tokio::test]
+async fn p1_09_town_square_report_post_resists_3_sybils_and_hides_at_3_weighted_or_5_verified() {
+    let mk_sol = |byte: char| {
+        format!(
+            "{}:{}",
+            chain_registry::SOLANA_MAINNET_CAIP2,
+            std::iter::repeat_n(byte, 32).collect::<String>()
+        )
+    };
+    let sybils = [
+        mk_sol('1'),
+        mk_sol('2'),
+        mk_sol('3'),
+        mk_sol('4'),
+        mk_sol('5'),
+    ];
+    let provers = [mk_sol('6'), mk_sol('7'), mk_sol('8')];
+    let mk_post = |id: &str| TopicPostDoc {
+        schema: MESSAGE_SCHEMA.to_string(),
+        post_id: id.to_string(),
+        topic_id: "town-square".to_string(),
+        author_wallet: provers[0].clone(),
+        body: "honest town-square announcement".to_string(),
+        reply_to: None,
+        intent: None,
+        ref_id: None,
+        reported_count: 0,
+        weighted_report_count: 0,
+        reporters: Vec::new(),
+        hidden: false,
+        created_at: ts("2026-12-01T00:00:00Z"),
+        expires_at: ts("2027-01-01T00:00:00Z"),
+        seed: false,
+    };
+
+    let mut inbox = Inbox::new_for_test()
+        .with_test_post("town-square", mk_post("post-sybil-5"))
+        .with_test_post("town-square", mk_post("post-weighted-3"));
+    for s in &sybils {
+        inbox = inbox.with_test_wallet_verified(s);
+    }
+    for pr in &provers {
+        inbox = inbox.with_test_proven_wallet(pr);
+    }
+
+    for (idx, s) in sybils.iter().enumerate() {
+        let out = inbox
+            .report_post(s, "town-square", "post-sybil-5")
+            .await
+            .unwrap();
+        if idx < 4 {
+            assert!(
+                !out.hidden,
+                "only {} unweighted WalletVerified reports must NOT hide town-square post",
+                idx + 1
+            );
+        } else {
+            assert!(out.hidden, "5th distinct WalletVerified report hides post");
+        }
+    }
+
+    for (idx, pr) in provers.iter().enumerate() {
+        let out = inbox
+            .report_post(pr, "town-square", "post-weighted-3")
+            .await
+            .unwrap();
+        assert_eq!(out.hidden, idx == 2);
+    }
 }

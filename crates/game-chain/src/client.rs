@@ -670,13 +670,23 @@ impl GameTxBuilder {
                     // Don't retry non-transient errors (program errors, blockhash expired, etc.)
                     if !is_transient {
                         let balance = self.balance_for_log(&wallet).await;
-                        tracing::error!(
-                            wallet = %wallet,
-                            balance_lamports = ?balance,
-                            error_kind = error_kind,
-                            error = %e,
-                            "transaction failed (non-retryable)"
-                        );
+                        if is_warn_only_tx_error_kind(error_kind) {
+                            tracing::warn!(
+                                wallet = %wallet,
+                                balance_lamports = ?balance,
+                                error_kind = error_kind,
+                                error = %e,
+                                "transaction failed (non-retryable, expected expiry)"
+                            );
+                        } else {
+                            tracing::error!(
+                                wallet = %wallet,
+                                balance_lamports = ?balance,
+                                error_kind = error_kind,
+                                error = %e,
+                                "transaction failed (non-retryable)"
+                            );
+                        }
                         return Err(e).context(format!(
                             "send_and_confirm_transaction ({error_kind}): {err_str}"
                         ));
@@ -844,6 +854,10 @@ impl GameTxBuilder {
             num_signers: message.header.num_required_signatures,
         })
     }
+}
+
+fn is_warn_only_tx_error_kind(error_kind: &str) -> bool {
+    error_kind == "blockhash_expired"
 }
 
 #[cfg(test)]
@@ -1175,5 +1189,13 @@ mod tests {
             Some(expected_pda)
         );
         assert_eq!(deposit_stake_tournament_pda(&transfer_bytes), None);
+    }
+
+    #[test]
+    fn blockhash_expired_is_classified_warn_only_while_other_faults_remain_error() {
+        assert!(is_warn_only_tx_error_kind("blockhash_expired"));
+        assert!(!is_warn_only_tx_error_kind("insufficient_funds"));
+        assert!(!is_warn_only_tx_error_kind("program_error"));
+        assert!(!is_warn_only_tx_error_kind("unknown"));
     }
 }

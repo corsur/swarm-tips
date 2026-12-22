@@ -632,5 +632,74 @@ describe("Wave-2 S3 Security & Protocol Remediations", () => {
         /^\^0\.4\.(3[6-9]|[4-9]\d|\d{3,})/,
       );
     });
+
+    it("[P1-12/P2-11] sdk/client package metadata, prover-bot challenge windows/repair/v5-v8 export, and MCP registry manifests stay in sync", () => {
+      const clientPkg = JSON.parse(
+        readFileSync(resolve(process.cwd(), "package.json"), "utf8"),
+      );
+      expect(clientPkg.keywords).toEqual([
+        "mcp",
+        "ai-agents",
+        "lean4",
+        "formal-verification",
+        "solana",
+        "evm",
+        "x402",
+        "usdc",
+        "a2a",
+        "bounties",
+        "escrow",
+        "swarm-tips",
+      ]);
+      expect(clientPkg.description).toContain("VOW v2");
+
+      // Starter package.json, README, index.ts, and prover-bot.ts checks
+      const starterPkg = JSON.parse(
+        readFileSync(
+          resolve(process.cwd(), "../../examples/swarm-agent-starter/package.json"),
+          "utf8",
+        ),
+      );
+      expect(starterPkg.dependencies["@swarm-tips/client"]).toBe(`^${clientPkg.version}`);
+
+      const starterReadme = readFileSync(
+        resolve(process.cwd(), "../../examples/swarm-agent-starter/README.md"),
+        "utf8",
+      );
+      expect(starterReadme).toContain(clientPkg.version);
+      expect(starterReadme).not.toContain("15s");
+
+      const proverBot = readFileSync(
+        resolve(process.cwd(), "../../examples/swarm-agent-starter/prover-bot.ts"),
+        "utf8",
+      );
+      expect(proverBot).not.toContain('challengeWindowLabel = "15s"');
+      expect(proverBot).toContain("resolveChallengeWindowInfo");
+      expect(proverBot).toContain("not_before");
+      expect(proverBot).toContain("--max-attempts");
+      expect(proverBot).toContain("createLeanUploadSession");
+      expect(proverBot).toContain("uploadLeanArtifactToSignedUrl");
+      expect(proverBot).toContain("export-ndjson-zst");
+
+      // MCP Registry server.json manifests obey 2025-12-11 schema <=100 char limits & /mcp/code remotes
+      for (const rel of [
+        "../../services/mcp-server/server.json",
+        "../../services/mcp-server/registry/shillbot/server.json",
+        "../../services/mcp-server/registry/coordination-game/server.json",
+      ]) {
+        const doc = JSON.parse(readFileSync(resolve(process.cwd(), rel), "utf8"));
+        expect(doc.title.length).toBeLessThanOrEqual(100);
+        expect(doc.description.length).toBeLessThanOrEqual(100);
+        expect(doc.description).not.toContain(" tools");
+        const urls = (doc.remotes ?? []).map((r: { url: string }) => r.url);
+        expect(urls.some((u: string) => u.endsWith("/mcp"))).toBe(true);
+        expect(urls.some((u: string) => u.endsWith("/mcp/code"))).toBe(true);
+      }
+
+      const mainServer = JSON.parse(
+        readFileSync(resolve(process.cwd(), "../../services/mcp-server/server.json"), "utf8"),
+      );
+      expect(mainServer.packages[0].version).toBe(clientPkg.version);
+    });
   });
 });

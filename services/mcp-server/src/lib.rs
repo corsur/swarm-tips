@@ -52,7 +52,7 @@ use crate::session_binding::McpSessionBinding;
 use anyhow::Context;
 use firestore::FirestoreDb;
 use rmcp::transport::streamable_http_server::{
-    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use std::sync::Arc;
 
@@ -249,6 +249,18 @@ pub async fn initialize_with_dependencies(
         None if dependencies.offline_secrets => None,
         None => config::load_optional_secret(&cfg.gcp_project_id, "jwt-secret").await,
     };
+    let previous_jwt_secret = std::env::var("JWT_SECRET_PREVIOUS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let previous_jwt_secret = match previous_jwt_secret {
+        Some(prev) => Some(prev),
+        None if dependencies.offline_secrets => None,
+        None => config::load_optional_secret(&cfg.gcp_project_id, "jwt-secret-previous").await,
+    };
+    if let Some(prev) = previous_jwt_secret {
+        crate::jwt::configure_previous_jwt_secret(prev);
+    }
     if game_jwt_secret.is_none() {
         tracing::warn!("jwt-secret unavailable — game-api /internal/* calls go unauthenticated, Bearer /mcp auth disabled, and session JWT auto-refresh disabled");
     }
@@ -1248,13 +1260,13 @@ fn build_router(
         ))
 }
 
-type McpTransport = StreamableHttpService<SwarmTipsMcp, LocalSessionManager>;
+type McpTransport = StreamableHttpService<SwarmTipsMcp, NeverSessionManager>;
 
 fn streamable_http_server_config(
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> StreamableHttpServerConfig {
     StreamableHttpServerConfig::default()
-        .with_stateful_mode(false)
+        .with_legacy_session_mode(false)
         .with_json_response(true)
         // Outer `ensure_mcp_session_id` middleware enforces strict first-party
         // `Host` + `Origin` DNS-rebinding validation (`swarm.tips`, `shillbot.org`,
@@ -1272,7 +1284,7 @@ fn streamable_service(
 ) -> McpTransport {
     StreamableHttpService::new(
         move || Ok(SwarmTipsMcp::new(Arc::clone(&shared), surface)),
-        LocalSessionManager::default().into(),
+        NeverSessionManager::default().into(),
         streamable_http_server_config(cancellation),
     )
 }
@@ -1284,7 +1296,7 @@ fn streamable_code_service(
 ) -> McpTransport {
     StreamableHttpService::new(
         move || Ok(SwarmTipsMcp::new_code_mode(Arc::clone(&shared), surface)),
-        LocalSessionManager::default().into(),
+        NeverSessionManager::default().into(),
         streamable_http_server_config(cancellation),
     )
 }
@@ -1475,6 +1487,14 @@ pub(crate) fn verify_signed_mcp_session_id(token: &str, key: &[u8; 32]) -> bool 
 /// Internal header set by `combined-api` ONLY after verifying a Google OIDC
 /// callback token on `/_internal/*` (and stripped from all public requests).
 pub(crate) const COMBINED_CALLBACK_VERIFIED_HEADER: &str = "x-combined-callback-verified";
+
+/// Marker extension inserted by `ensure_mcp_session_id` whenever the incoming
+/// request lacked an `Mcp-Session-Id` header and the middleware minted a fresh
+/// ephemeral session ID (`P0-08`). Write handlers (`agent_send_message`,
+/// `topic_publish`) require clients to echo a previously issued `initialize`
+/// session rather than minting a fresh unproven quota bucket per request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct McpSessionWasMinted;
 
 fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -1987,6 +2007,7 @@ pub(crate) async fn ensure_mcp_session_id(
             if let Some(ref v) = val {
                 req.headers_mut().insert(header.clone(), v.clone());
             }
+            req.extensions_mut().insert(McpSessionWasMinted);
             (minted, val)
         }
         None => {
@@ -2329,6 +2350,7 @@ fn attach_public_discovery_routes_with_tasks_base(
             "/.well-known/glama.json",
             openapi::well_known_glama_handler(),
         )
+        .route("/.well-known/ard.json", openapi::well_known_ard_handler())
 }
 
 const BUILD_VERIFY_CORS: [(&str, &str); 3] = [
@@ -4458,7 +4480,7 @@ mod readiness_tests {
         let ct = tokio_util::sync::CancellationToken::new();
         let mcp_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
             || Ok(TestHandler),
-            rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default()
+            rmcp::transport::streamable_http_server::session::never::NeverSessionManager::default()
                 .into(),
             super::streamable_http_server_config(&ct),
         );

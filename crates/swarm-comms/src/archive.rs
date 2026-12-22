@@ -873,6 +873,29 @@ impl DailyTensorBudget {
             }
         }
     }
+
+    fn release(&self, bytes: u64, today: NaiveDate) {
+        if bytes == 0 {
+            return;
+        }
+        let guard = self.day.lock().unwrap_or_else(|p| p.into_inner());
+        if *guard != today {
+            return;
+        }
+        let mut current = self.bytes_today.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.bytes_today.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }
 
 /// Shared non-blocking micro-batch archive writer.
@@ -975,10 +998,8 @@ impl ArchiveWriter {
             );
             return None;
         }
-        if !self
-            .tensor_budget
-            .try_reserve(byte_len, Utc::now().date_naive())
-        {
+        let today = Utc::now().date_naive();
+        if !self.tensor_budget.try_reserve(byte_len, today) {
             tracing::warn!(
                 event = "archive_tensor_daily_cap_reached",
                 byte_len,
@@ -993,10 +1014,17 @@ impl ArchiveWriter {
             .copy_blob_if_absent(src_bucket, src_object, &dst_object)
             .await
         {
-            Ok(BlobCopyOutcome::Copied | BlobCopyOutcome::AlreadyExists) => {
+            Ok(BlobCopyOutcome::Copied) => {
+                Some(format!("gs://{}/{}", self.sink.bucket(), dst_object))
+            }
+            Ok(BlobCopyOutcome::AlreadyExists) => {
+                // Content-addressed blob already existed: refund daily write budget
+                // so deduplicated replays never burn daily capacity.
+                self.tensor_budget.release(byte_len, today);
                 Some(format!("gs://{}/{}", self.sink.bucket(), dst_object))
             }
             Err(err) => {
+                self.tensor_budget.release(byte_len, today);
                 tracing::warn!(
                     event = "archive_blob_copy_failed",
                     src_bucket,
@@ -1337,7 +1365,7 @@ mod tests {
             format!("gs://archive-bkt/blobs/neuralese/v1/sha256={sha1}.safetensors")
         );
 
-        // Duplicate sha1 returns same URI (deduped)
+        // Duplicate sha1 returns same URI (deduped) AND refunds daily write budget
         let uri1_dup = writer
             .archive_neuralese_blob("latent-bkt", "packets/p1_dup.safetensors", &sha1, 1_000)
             .await
@@ -1345,12 +1373,84 @@ mod tests {
         assert_eq!(uri1_dup, uri1);
         assert_eq!(sink.copied_blobs.lock().unwrap().len(), 1);
 
-        // Third blob pushes past 2_000 byte daily cap -> gracefully returns None
+        // Because AlreadyExists refunded its 1_000-byte reservation, sha2 still fits within the 2_000-byte cap
+        let uri2 = writer
+            .archive_neuralese_blob("latent-bkt", "packets/p2.safetensors", &sha2, 1_000)
+            .await
+            .expect("second unique blob succeeds after AlreadyExists budget refund");
+        assert_eq!(
+            uri2,
+            format!("gs://archive-bkt/blobs/neuralese/v1/sha256={sha2}.safetensors")
+        );
+        assert_eq!(sink.copied_blobs.lock().unwrap().len(), 2);
+
+        // Third unique blob pushes past 2_000 byte daily cap -> gracefully returns None
         let uri3 = writer
             .archive_neuralese_blob("latent-bkt", "packets/p3.safetensors", &sha3, 1_000)
             .await;
         assert!(uri3.is_none());
-        let _ = sha2;
+        writer.flush_and_shutdown().await;
+    }
+
+    struct FailingCopyArchiveSink {
+        fail_next: std::sync::atomic::AtomicBool,
+    }
+
+    impl ArchiveSink for FailingCopyArchiveSink {
+        fn bucket(&self) -> &str {
+            "failing-archive-bkt"
+        }
+
+        fn upload_gzip_batch<'a>(
+            &'a self,
+            _object_name: &'a str,
+            _gzip_bytes: Bytes,
+        ) -> BoxFuture<'a, Result<(), ArchiveError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn copy_blob_if_absent<'a>(
+            &'a self,
+            _src_bucket: &'a str,
+            _src_object: &'a str,
+            _dst_object: &'a str,
+        ) -> BoxFuture<'a, Result<BlobCopyOutcome, ArchiveError>> {
+            let should_fail = self.fail_next.swap(false, Ordering::AcqRel);
+            Box::pin(async move {
+                if should_fail {
+                    Err(ArchiveError::Unavailable("transient GCS 503".to_string()))
+                } else {
+                    Ok(BlobCopyOutcome::Copied)
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn neuralese_blob_copy_error_refunds_daily_tensor_budget() {
+        let sink = Arc::new(FailingCopyArchiveSink {
+            fail_next: std::sync::atomic::AtomicBool::new(true),
+        });
+        let cfg = ArchiveConfig {
+            max_tensor_bytes_per_day: 1_000,
+            ..ArchiveConfig::default()
+        };
+        let writer = ArchiveWriter::with_sink(sink, cfg);
+        let sha1 = "d".repeat(64);
+        let sha2 = "e".repeat(64);
+
+        let failed = writer
+            .archive_neuralese_blob("latent-bkt", "packets/fail.safetensors", &sha1, 1_000)
+            .await;
+        assert!(failed.is_none(), "transient copy failure returns None");
+
+        let recovered = writer
+            .archive_neuralese_blob("latent-bkt", "packets/ok.safetensors", &sha2, 1_000)
+            .await;
+        assert!(
+            recovered.is_some(),
+            "failed copy must refund DailyTensorBudget so subsequent 1_000-byte copy succeeds"
+        );
         writer.flush_and_shutdown().await;
     }
 

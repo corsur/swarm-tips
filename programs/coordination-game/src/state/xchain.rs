@@ -275,6 +275,30 @@ impl XPoolDailyWindow {
     }
 }
 
+/// Companion PDA storing a dedicated hot `lock_operator` key for `XPayoutPool`
+/// (`P0-06`). Authorized ONLY for `lock_xtranche` during the exclusive
+/// mirror-lock grace window `(fund_deadline - 2*skew, fund_deadline]`;
+/// NEVER authorized for `xpool_withdraw`, `set_xpool_daily_cap`, or
+/// `set_xlock_operator`.
+///
+/// Stored as a sibling PDA seeded by `[b"xlock_operator", pool.key().as_ref()]`
+/// so live Mainnet `XPayoutPool` accounts require zero migration.
+///
+/// Seeds: `["xlock_operator", pool]`
+#[account]
+pub struct XLockOperator {
+    /// Hot watchtower key authorized solely for `lock_xtranche` operator grace/mirror-lock.
+    /// `Pubkey::default()` disables hot-key delegation (only `pool.operator` remains privileged).
+    pub lock_operator: Pubkey,
+    pub bump: u8,
+}
+
+impl XLockOperator {
+    pub const SPACE: usize = 8  // discriminator
+        + 32 // lock_operator
+        + 1; // bump
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +331,7 @@ mod tests {
         assert_eq!(XChainMatch::SPACE, 211);
         assert_eq!(XPayoutPool::SPACE, 93);
         assert_eq!(XPoolDailyWindow::SPACE, 33);
+        assert_eq!(XLockOperator::SPACE, 41);
         let mut m = XChainMatch {
             match_id: [0; 32],
             tournament_id: 1,

@@ -22,10 +22,10 @@ pub mod registry;
 pub mod router;
 
 pub use registry::{
-    default_provider_specs, validate_relative_path, AuthInjection, ExternalToolSpec,
-    PathBuildError, ProviderRegistry, RegisteredProvider, RegistryError, SecretStore,
-    MAX_EGRESS_REDIRECTS, MAX_EGRESS_REQ_BYTES, MAX_EGRESS_RESP_BYTES, MAX_QUERY_PARAMS,
-    MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    compute_request_cost_micro_usdc, default_provider_specs, validate_relative_path, AuthInjection,
+    ExternalToolSpec, PathBuildError, ProviderRegistry, RegisteredProvider, RegistryError,
+    SecretStore, MAX_EGRESS_REDIRECTS, MAX_EGRESS_REQ_BYTES, MAX_EGRESS_RESP_BYTES,
+    MAX_QUERY_PARAMS, MAX_TAVILY_EXTRACT_URLS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
 };
 pub use router::{
     build_router, resolve_max_concurrent_calls, resolve_max_concurrent_calls_from,
@@ -1814,6 +1814,174 @@ mod tests {
         assert_eq!(by_id.get("coingecko_simple"), Some(&false));
         assert_eq!(by_id.get("github_public_api"), Some(&false));
         assert_eq!(by_id.get("arxiv_api"), Some(&false));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn p0_09_positive_margin_and_payload_aware_tavily_extract_and_search_pricing() {
+        let specs = default_provider_specs();
+        let brave = specs
+            .iter()
+            .find(|s| s.provider_id == "brave_search")
+            .expect("brave_search");
+        let tavily = specs
+            .iter()
+            .find(|s| s.provider_id == "tavily_search")
+            .expect("tavily_search");
+        assert_eq!(brave.unit_cost_micro_usdc, 7_500);
+        assert_eq!(tavily.unit_cost_micro_usdc, 12_000);
+
+        let base = tavily.unit_cost_micro_usdc;
+        // /search basic = 1x (12_000), advanced = 2x (24_000)
+        assert_eq!(
+            compute_request_cost_micro_usdc(
+                "tavily_search",
+                base,
+                "/search",
+                Some(&serde_json::json!({"query": "lean4"})),
+                None,
+            )
+            .unwrap(),
+            12_000
+        );
+        assert_eq!(
+            compute_request_cost_micro_usdc(
+                "tavily_search",
+                base,
+                "/search",
+                Some(&serde_json::json!({"query": "lean4", "search_depth": "advanced"})),
+                None,
+            )
+            .unwrap(),
+            24_000
+        );
+
+        // /extract with 20 URLs + advanced = base * ceil(20/5) * 2 = 12_000 * 4 * 2 = 96_000 (> $0.064 COGS)
+        let urls_20: Vec<String> = (0..20)
+            .map(|i| format!("https://example.org/doc-{i}"))
+            .collect();
+        assert_eq!(
+            compute_request_cost_micro_usdc(
+                "tavily_search",
+                base,
+                "/extract",
+                Some(&serde_json::json!({
+                    "urls": urls_20,
+                    "extract_depth": "advanced"
+                })),
+                None,
+            )
+            .unwrap(),
+            96_000
+        );
+        // /extract with 6 URLs basic = base * ceil(6/5) * 1 = 24_000
+        assert_eq!(
+            compute_request_cost_micro_usdc(
+                "tavily_search",
+                base,
+                "/extract",
+                Some(&serde_json::json!({
+                    "urls": &urls_20[..6],
+                    "extract_depth": "basic"
+                })),
+                None,
+            )
+            .unwrap(),
+            24_000
+        );
+        // >20 URLs, 0 URLs, unknown depth, and non-JSON raw-string smuggling must be rejected.
+        let mut urls_21 = urls_20.clone();
+        urls_21.push("https://example.org/doc-20".to_string());
+        assert!(compute_request_cost_micro_usdc(
+            "tavily_search",
+            base,
+            "/extract",
+            Some(&serde_json::json!({"urls": urls_21})),
+            None,
+        )
+        .is_err());
+        assert!(compute_request_cost_micro_usdc(
+            "tavily_search",
+            base,
+            "/extract",
+            Some(&serde_json::json!({"urls": []})),
+            None,
+        )
+        .is_err());
+        assert!(compute_request_cost_micro_usdc(
+            "tavily_search",
+            base,
+            "/extract",
+            Some(&serde_json::json!(
+                r#"{"urls":["https://a.test"],"extract_depth":"advanced"}"#
+            )),
+            Some("text/plain"),
+        )
+        .is_err());
+
+        // End-to-end loopback proxy enforcement: 20-URL advanced /extract rejects 95_999 (402, 0 upstream hits)
+        // and bills exact 96_000 micro-USDC when max_cost_micro_usdc == 96_000.
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/extract"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": []
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let mut tavily_loopback = tavily.clone();
+        tavily_loopback.allowed_hosts = vec!["127.0.0.1".to_string()];
+        tavily_loopback.base_url = mock.uri();
+        tavily_loopback.auth_required = false;
+
+        let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(
+            vec![tavily_loopback],
+            mock.address().port(),
+        )
+        .expect("loopback tavily registry");
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(BTreeMap::new()),
+            EgressAuthConfig::Disabled,
+        );
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        let under = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "tavily_search",
+                "method": "POST",
+                "path": "/extract",
+                "body": { "urls": urls_20, "extract_depth": "advanced" },
+                "max_cost_micro_usdc": 95_999
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(under.status(), 402);
+        let under_env: ErrorEnvelope = under.json().await.unwrap();
+        assert_eq!(under_env.error, "cost_limit_exceeded");
+        assert!(!under_env.upstream_dispatched);
+
+        let exact = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "tavily_search",
+                "method": "POST",
+                "path": "/extract",
+                "body": { "urls": urls_20, "extract_depth": "advanced" },
+                "max_cost_micro_usdc": 96_000
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exact.status(), 200);
+        let ok_body: EgressCallResponse = exact.json().await.unwrap();
+        assert_eq!(ok_body.actual_cost_micro_usdc, 96_000);
 
         handle.abort();
     }

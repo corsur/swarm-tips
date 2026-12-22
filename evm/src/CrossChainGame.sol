@@ -150,6 +150,9 @@ contract CrossChainGame is
 
     event MatchCreated(bytes32 indexed matchId, address indexed player, uint128 stakeWei);
     event TrancheLocked(bytes32 indexed matchId, uint128 trancheWei);
+    event MirrorLockClamped(bytes32 indexed matchId, uint128 signedTranche, uint128 lockedTranche);
+    event ShortfallRecorded(bytes32 indexed matchId, address indexed player, uint128 shortfallWei);
+    event ShortfallClaimed(address indexed player, uint256 amount);
     event Settled(bytes32 indexed matchId, uint8 outcomeKind, uint256 toPlayer, uint256 toTreasury);
     event ClaimOpened(bytes32 indexed matchId, uint8 claimedOutcome, uint64 claimWindowEnd);
     event ClaimSuperseded(bytes32 indexed matchId, uint8 stepCount, uint8 claimedOutcome);
@@ -177,6 +180,8 @@ contract CrossChainGame is
     error BadOutcome();
     error BadConfig();
     error DailyTrancheCapExceeded();
+    error ShortfallOutstanding();
+    error UnauthorizedPoolFunder();
 
     /// @dev Locks the implementation so it can never be initialized directly —
     ///      only through a proxy. Mirrors CoordinationGameV4.
@@ -333,6 +338,7 @@ contract CrossChainGame is
         m.stakeWei = uint128(msg.value);
         m.fundDeadline = fundDeadline;
         m.matchDeadline = matchDeadline;
+        matchSkewMarginSecs[matchId] = skewMarginSecs;
         emit MatchCreated(matchId, msg.sender, uint128(msg.value));
     }
 
@@ -372,6 +378,10 @@ contract CrossChainGame is
                 || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei
                 || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
+        uint32 matchSkew = matchSkewMarginSecs[cert.matchId];
+        if (matchSkew == 0) matchSkew = skewMarginSecs;
+        bool inExclusiveMirrorWindow = uint256(block.timestamp) + 2 * uint256(matchSkew) > uint256(m.fundDeadline);
+
         if (isOperator) {
             if (block.timestamp > m.fundDeadline || block.timestamp >= m.matchDeadline) {
                 revert DeadlinePassed();
@@ -380,9 +390,8 @@ contract CrossChainGame is
             uint256 quoteValidUntil = uint256(cert.quoteTimestamp) + cert.quoteMaxAgeSecs;
             if (quoteValidUntil < block.timestamp) revert StaleQuote();
             if (
-                block.timestamp > m.fundDeadline
-                    || uint256(block.timestamp) + 2 * uint256(skewMarginSecs) > uint256(m.fundDeadline)
-                    || quoteValidUntil > m.fundDeadline || block.timestamp >= m.matchDeadline
+                block.timestamp > m.fundDeadline || inExclusiveMirrorWindow || quoteValidUntil > m.fundDeadline
+                    || block.timestamp >= m.matchDeadline
             ) revert DeadlinePassed();
         }
         // Only the operator signature is required — the lock precedes the
@@ -390,15 +399,19 @@ contract CrossChainGame is
         bytes32 liveDigest = cert.matchLiveDigest();
         _requireOperatorSig(liveDigest, operatorSig);
 
-        uint128 trancheWei = leg.tranche;
+        uint128 signedTranche = leg.tranche;
+        uint128 trancheWei = signedTranche;
         if (trancheWei > maxTrancheWei) revert TrancheTooLarge();
         if (poolFree < trancheWei) {
-            if (!isOperator) revert PoolInsufficient();
-            // F-P0-02: Clamp operator mirror-lock to available `poolFree` so the
-            // match transitions Funded -> Locked (blocking risk-free refundNoCert)
-            // without ever violating `poolFree + poolLocked` solvency.
+            // P0-06: Restrict operator clamping strictly to the exclusive mirror
+            // window (fundDeadline - 2*skew, fundDeadline] so early locks cannot
+            // silently under-collateralize a match before players' window closes.
+            if (!isOperator || !inExclusiveMirrorWindow) revert PoolInsufficient();
             trancheWei = uint128(poolFree);
+            uint128 shortfall = signedTranche - trancheWei;
             mirrorLockClamped[cert.matchId] = true;
+            matchShortfallWei[cert.matchId] = shortfall;
+            emit MirrorLockClamped(cert.matchId, signedTranche, trancheWei);
         }
 
         // M6: enforce the rolling-24h aggregate tranche-lock cap for non-operators,
@@ -489,7 +502,7 @@ contract CrossChainGame is
 
         m.status = Status.Settled;
         m.matchLiveDigest = liveDigest;
-        (uint256 toPlayer, uint256 toTreasury) = _execute(m, oc.outcomeKind);
+        (uint256 toPlayer, uint256 toTreasury) = _execute(cert.matchId, m, oc.outcomeKind);
         emit Settled(cert.matchId, oc.outcomeKind, toPlayer, toTreasury);
     }
 
@@ -762,7 +775,7 @@ contract CrossChainGame is
         }
 
         m.status = Status.ClaimSettled;
-        (uint256 toPlayer,) = _execute(m, m.bestOutcomeKind);
+        (uint256 toPlayer,) = _execute(matchId, m, m.bestOutcomeKind);
         emit ClaimSettled(matchId, m.bestOutcomeKind, toPlayer);
     }
 
@@ -776,7 +789,9 @@ contract CrossChainGame is
     function refundNoCert(bytes32 matchId) external nonReentrant {
         Match storage m = matches[matchId];
         if (m.status != Status.Funded) revert InvalidStatus();
-        if (block.timestamp <= uint256(m.fundDeadline) + 2 * uint256(skewMarginSecs)) revert DeadlineNotReached();
+        uint32 matchSkew = matchSkewMarginSecs[matchId];
+        if (matchSkew == 0) matchSkew = skewMarginSecs;
+        if (block.timestamp <= uint256(m.fundDeadline) + 2 * uint256(matchSkew)) revert DeadlineNotReached();
 
         m.status = Status.RefundedNoCert;
         uint256 amount = m.stakeWei;
@@ -800,12 +815,13 @@ contract CrossChainGame is
 
         if (m.status == Status.Claiming) {
             m.status = Status.ClaimSettled;
-            (uint256 toPlayer,) = _execute(m, m.bestOutcomeKind);
+            (uint256 toPlayer,) = _execute(matchId, m, m.bestOutcomeKind);
             emit ClaimSettled(matchId, m.bestOutcomeKind, toPlayer);
             return;
         }
 
         m.status = Status.RefundedTimeout;
+        if (matchShortfallWei[matchId] > 0) matchShortfallWei[matchId] = 0;
         _releaseTranche(m);
         uint256 amount = m.stakeWei;
         emit Refunded(matchId, Status.RefundedTimeout, amount);
@@ -816,18 +832,37 @@ contract CrossChainGame is
     // Float pool
     // ---------------------------------------------------------------------
 
+    /// @notice Fund operator float — restricted to owner or operatorSigner (P1-06).
     function poolDeposit() external payable {
+        if (msg.sender != owner() && msg.sender != operatorSigner()) revert UnauthorizedPoolFunder();
         poolFree += msg.value;
         emit PoolDeposited(msg.sender, msg.value);
     }
 
     /// @notice Withdraw operator float — free balance only; locked tranches
-    ///         are player-protected until their match resolves.
+    ///         and any unpaid mirror-lock player shortfalls are strictly senior
+    ///         and block `poolWithdraw` until fully reimbursed (P0-06).
     function poolWithdraw(uint256 amount) external onlyOwner nonReentrant {
+        if (totalShortfallWei > 0) revert ShortfallOutstanding();
         if (amount > poolFree) revert PoolInsufficient();
         poolFree -= amount;
         emit PoolWithdrawn(amount);
         _pay(owner(), amount);
+    }
+
+    /// @notice Permissionlessly reimburse a winning player's recorded mirror-lock
+    ///         shortfall from available `poolFree` liquidity (P0-06). Supports
+    ///         partial claims when `poolFree < owed` so players never deadlock.
+    function claimShortfall(address player) external nonReentrant {
+        uint256 owed = shortfallOwed[player];
+        if (owed == 0) revert NothingToWithdraw();
+        if (poolFree == 0) revert PoolInsufficient();
+        uint256 pay = poolFree < owed ? poolFree : owed;
+        shortfallOwed[player] = owed - pay;
+        totalShortfallWei -= pay;
+        poolFree -= pay;
+        emit ShortfallClaimed(player, pay);
+        _settle(player, pay);
     }
 
     /// @notice Sweep the per-chain tournament pot (homogeneous forfeits) to
@@ -961,7 +996,10 @@ contract CrossChainGame is
     ///          == toPlayer + toTreasury + toPrize + toPoolReimburse + trancheReleased
     ///      i.e. every wei of escrowed stake and locked tranche is routed
     ///      exactly once.
-    function _execute(Match storage m, uint8 outcomeKind) private returns (uint256 toPlayer, uint256 toTreasury) {
+    function _execute(bytes32 matchId, Match storage m, uint8 outcomeKind)
+        private
+        returns (uint256 toPlayer, uint256 toTreasury)
+    {
         uint256 stake = m.stakeWei;
         uint256 tranche = m.trancheWei;
 
@@ -1009,6 +1047,16 @@ contract CrossChainGame is
         poolLocked -= tranche;
         poolFree += trancheReleased + toPoolReimburse;
         prizePoolWei += toPrize;
+
+        uint128 pendingShortfall = matchShortfallWei[matchId];
+        if (pendingShortfall > 0) {
+            matchShortfallWei[matchId] = 0;
+            if (r == Result.WinAll) {
+                shortfallOwed[m.player] += pendingShortfall;
+                totalShortfallWei += pendingShortfall;
+                emit ShortfallRecorded(matchId, m.player, pendingShortfall);
+            }
+        }
 
         // Interactions last. The player is PUSH-PREFERRED via {_settle}: an EOA
         // wallet is paid inside this settling tx (matching the Solana xmatch leg,
@@ -1060,7 +1108,10 @@ contract CrossChainGame is
     }
 
     function _pay(address to, uint256 amount) private {
-        (bool ok,) = payable(to).call{value: amount}("");
+        bool ok;
+        assembly ("memory-safe") {
+            ok := call(gas(), to, amount, 0, 0, 0, 0)
+        }
         require(ok, "transfer failed");
     }
 
@@ -1084,6 +1135,20 @@ contract CrossChainGame is
     ///         still transitions `Funded -> Locked` without violating pool solvency (`F-P0-02`).
     mapping(bytes32 => bool) public mirrorLockClamped;
 
-    /// @dev Reserved storage gap for future UUPS upgrades.
-    uint256[46] private __gap;
+    /// @notice Appended per-match snapshotted `skewMarginSecs` (slot 17) so live
+    ///         `setConfig` never shifts in-flight `refundNoCert` or mirror windows (P1-06).
+    mapping(bytes32 => uint32) public matchSkewMarginSecs;
+
+    /// @notice Appended per-match clamped tranche shortfall (slot 18): `signedTranche - lockedTranche`.
+    mapping(bytes32 => uint128) public matchShortfallWei;
+
+    /// @notice Appended per-player unpaid mirror-lock shortfall owed after a clamped `WinAll` (slot 19).
+    mapping(address => uint256) public shortfallOwed;
+
+    /// @notice Appended aggregate unpaid player shortfall across all matches (slot 20);
+    ///         blocks `poolWithdraw` while `> 0` (P0-06).
+    uint256 public totalShortfallWei;
+
+    /// @dev Reserved storage gap for future UUPS upgrades (decremented 46 -> 42 for slots 17..20).
+    uint256[42] private __gap;
 }

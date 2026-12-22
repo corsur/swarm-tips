@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
+
 /// @title ChainTaggedUpgradeable — proxy-safe CAIP-2 chain-tag domain binding
 /// @notice The upgradeable twin of {ChainTagged}. Same purpose — pin a
 ///         deployment to one chain so a certificate authored for another chain
@@ -24,7 +26,8 @@ abstract contract ChainTaggedUpgradeable {
     /// @dev Set the tag once, from the consumer's `initializer`. Mirrors the
     ///      immutable base's zero-check.
     function _setChainTag(bytes32 chainTag_) internal {
-        if (chainTag_ == bytes32(0)) revert BadChainTag();
+        bytes32 expected = keccak256(abi.encodePacked("eip155:", Strings.toString(block.chainid)));
+        if (chainTag_ == bytes32(0) || chainTag_ != expected) revert BadChainTag();
         chainTag = chainTag_;
     }
 

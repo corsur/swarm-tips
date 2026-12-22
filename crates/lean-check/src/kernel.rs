@@ -2,7 +2,7 @@ use std::io::BufRead;
 
 use serde::{Deserialize, Serialize};
 
-use crate::lexer::is_lean_ident_continue;
+use crate::lexer::{is_lean_ident_continue, is_valid_lean_decl_ident};
 use crate::types::{
     truncate_for_detail, ConCheckerVerdict, LeanDiagnostic, ALWAYS_FORBIDDEN_AXIOMS, GUARD_THEOREM,
     SUBMISSION_MODULE, TARGET_STATEMENT_PROP,
@@ -396,6 +396,92 @@ pub fn inspect_lean4export_auto_polarity(
     )
 }
 
+/// Returns `true` iff `name` is a canonical `SwarmProofs.Generated.<Module>.<Decl>...`
+/// symbol with at least 4 dot-separated valid Lean identifier segments (rejecting
+/// guillemet-escaped, shallow, or malformed symbols, `P2-02`).
+pub fn is_valid_swarm_proof_symbol(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(SWARM_PROOFS_GENERATED_PREFIX) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for seg in rest.split('.') {
+        if !is_valid_lean_decl_ident(seg) {
+            return false;
+        }
+        count = count.saturating_add(1);
+    }
+    count >= 2
+}
+
+/// Cross-check recorded `SwarmProofs.Generated.*` citations against an explicit
+/// trusted registry manifest prefix allowlist (e.g. `SwarmProofs.Generated.ArtifactH...`).
+/// Fails closed if ANY cited `SwarmProofs.Generated.*` symbol is malformed or does
+/// not match a trusted prefix on a strict `.` segment boundary (`P2-02`).
+///
+/// Passing an empty `allowed_module_prefixes` slice enforces that NO
+/// `SwarmProofs.Generated.*` symbol may appear in the export (e.g., for policies
+/// that do not permit `SwarmProofs` imports).
+pub fn validate_used_swarm_proofs(
+    used_swarm_proofs: &[String],
+    allowed_module_prefixes: &[String],
+) -> Result<(), String> {
+    for sym in used_swarm_proofs {
+        if !is_valid_swarm_proof_symbol(sym) {
+            return Err(format!(
+                "malformed `{SWARM_PROOFS_GENERATED_PREFIX}` citation `{}`",
+                truncate_for_detail(sym)
+            ));
+        }
+        let trusted = allowed_module_prefixes.iter().any(|prefix| {
+            let trimmed = prefix.trim_end_matches('.');
+            let Some(rest) = trimmed.strip_prefix(SWARM_PROOFS_GENERATED_PREFIX) else {
+                return false;
+            };
+            if rest.is_empty() || !rest.split('.').all(is_valid_lean_decl_ident) {
+                return false;
+            }
+            sym == trimmed
+                || sym
+                    .strip_prefix(trimmed)
+                    .is_some_and(|tail| tail.starts_with('.'))
+        });
+        if !trusted {
+            return Err(format!(
+                "untrusted or forged `{SWARM_PROOFS_GENERATED_PREFIX}` citation `{}` \
+                 (not present in trusted registry manifest prefixes)",
+                truncate_for_detail(sym)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Inspect `lean4export` v3 NDJSON from a reader AND validate all recorded
+/// `SwarmProofs.Generated.*` citations against `allowed_module_prefixes` (`P2-02`).
+pub fn inspect_lean4export_reader_with_trusted_swarm_proofs<R: std::io::BufRead>(
+    reader: R,
+    allowlist: &[String],
+    allowed_module_prefixes: &[String],
+) -> Result<ExportInspection, String> {
+    let inspection = inspect_lean4export_reader(reader, allowlist)?;
+    validate_used_swarm_proofs(&inspection.used_swarm_proofs, allowed_module_prefixes)?;
+    Ok(inspection)
+}
+
+/// Inspect in-memory `lean4export` v3 NDJSON AND validate all recorded
+/// `SwarmProofs.Generated.*` citations against `allowed_module_prefixes` (`P2-02`).
+pub fn inspect_lean4export_with_trusted_swarm_proofs(
+    raw_export: &str,
+    allowlist: &[String],
+    allowed_module_prefixes: &[String],
+) -> Result<ExportInspection, String> {
+    inspect_lean4export_reader_with_trusted_swarm_proofs(
+        std::io::Cursor::new(raw_export.as_bytes()),
+        allowlist,
+        allowed_module_prefixes,
+    )
+}
+
 const ALLOWED_NDJSON_TOP_LEVEL_KEYS: &[&str] = &[
     "meta",
     "in",
@@ -429,7 +515,7 @@ const ALLOWED_NDJSON_TOP_LEVEL_KEYS: &[&str] = &[
 /// Strict `serde_json::Value` wrapper that rejects duplicate object keys at
 /// EVERY nesting depth so solver-supplied `lean4export` NDJSON cannot exploit
 /// last-key-wins vs first-key-wins parser differentials (`S05-P1-06`).
-struct StrictJsonValue(serde_json::Value);
+pub(crate) struct StrictJsonValue(pub(crate) serde_json::Value);
 
 impl<'de> Deserialize<'de> for StrictJsonValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -876,12 +962,31 @@ impl ExportAccumulator {
         Ok(())
     }
 
-    fn record_used_swarm_proof(&mut self, name: &str) {
-        if name.starts_with(SWARM_PROOFS_GENERATED_PREFIX)
-            && self.used_swarm_proofs_seen.insert(name.to_string())
-        {
+    fn record_used_swarm_proof(
+        &mut self,
+        kind: &str,
+        name: &str,
+        line_no: usize,
+    ) -> Result<(), String> {
+        if !name.starts_with(SWARM_PROOFS_GENERATED_PREFIX) {
+            return Ok(());
+        }
+        if kind == "axiom" {
+            return Err(format!(
+                "forged axiom `{}` under reserved `{SWARM_PROOFS_GENERATED_PREFIX}` namespace on line {line_no}",
+                truncate_for_detail(name)
+            ));
+        }
+        if !is_valid_swarm_proof_symbol(name) {
+            return Err(format!(
+                "malformed `{SWARM_PROOFS_GENERATED_PREFIX}` symbol `{}` on line {line_no}",
+                truncate_for_detail(name)
+            ));
+        }
+        if self.used_swarm_proofs_seen.insert(name.to_string()) {
             self.used_swarm_proofs.push(name.to_string());
         }
+        Ok(())
     }
 
     fn into_inspection(mut self) -> ExportInspection {
@@ -1206,7 +1311,7 @@ impl ExportAccumulator {
                     ));
                 }
                 self.declaration_count += 1;
-                self.record_used_swarm_proof(&name);
+                self.record_used_swarm_proof(kind, &name, line_no)?;
                 if kind == "axiom" {
                     if self.axioms.len() >= MAX_EXPORT_AXIOMS {
                         return Err(format!(
@@ -1300,7 +1405,7 @@ impl ExportAccumulator {
                             ));
                         }
                         self.declaration_count += 1;
-                        self.record_used_swarm_proof(&name);
+                        self.record_used_swarm_proof("inductive", &name, line_no)?;
                     }
                 }
             }

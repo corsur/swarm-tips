@@ -260,7 +260,7 @@ pub(crate) fn negotiate_protocol_version(requested: &ProtocolVersion) -> Protoco
 // except for the host-specific registry filter and stateless protocol negotiation.
 
 impl ServerHandler for SwarmTipsMcp {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let capabilities =
             if self.surface == crate::surfaces::Surface::Swarm || self.mode == McpMode::Code {
                 ServerCapabilities::builder()
@@ -274,7 +274,7 @@ impl ServerHandler for SwarmTipsMcp {
             McpMode::Standard => crate::instructions::for_surface(self.surface),
             McpMode::Code => crate::instructions::for_code_mode(self.surface),
         };
-        ServerInfo::new(capabilities)
+        ServerConfig::new(capabilities)
             .with_server_info(Implementation::new(
                 self.surface.server_name(),
                 env!("CARGO_PKG_VERSION"),
@@ -296,7 +296,7 @@ impl ServerHandler for SwarmTipsMcp {
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         if self.mode == McpMode::Code {
             let (operation, read_only) = code_mode_telemetry_meta(request.name.as_ref());
             let error_context =
@@ -337,7 +337,9 @@ impl ServerHandler for SwarmTipsMcp {
                 Some(c) => api_transport::with_caller(c, fut).instrument(span).await,
                 None => fut.instrument(span).await,
             };
-            return result.map_err(|error| crate::request_errors::decorate(error, &error_context));
+            return result
+                .map(rmcp::model::CallToolResponse::from)
+                .map_err(|error| crate::request_errors::decorate(error, &error_context));
         }
 
         let tool = self.tool_router.get(request.name.as_ref());
@@ -436,6 +438,7 @@ impl ServerHandler for SwarmTipsMcp {
             meta: None,
             next_cursor: None,
             tools,
+            ..Default::default()
         })
     }
 
@@ -445,19 +448,19 @@ impl ServerHandler for SwarmTipsMcp {
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         let code_types_resource =
-            RawResource::new(crate::code_mode::CODE_MODE_TYPES_URI, "codemode-types")
+            Resource::new(crate::code_mode::CODE_MODE_TYPES_URI, "codemode-types")
                 .with_title("Swarm Tips Code Mode TypeScript bindings")
                 .with_description(
                     "Compact TypeScript declarations for tools available on this host",
                 )
-                .with_mime_type("text/typescript")
-                .no_annotation();
+                .with_mime_type("text/typescript");
         if self.surface != crate::surfaces::Surface::Swarm {
             if self.mode == McpMode::Code {
                 return Ok(ListResourcesResult {
                     meta: None,
                     next_cursor: None,
                     resources: vec![code_types_resource],
+                    ..Default::default()
                 });
             }
             return Ok(ListResourcesResult::default());
@@ -468,6 +471,7 @@ impl ServerHandler for SwarmTipsMcp {
             meta: None,
             next_cursor: None,
             resources,
+            ..Default::default()
         })
     }
 
@@ -475,17 +479,15 @@ impl ServerHandler for SwarmTipsMcp {
         &self,
         request: ReadResourceRequestParams,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         if request.uri.as_str() == crate::code_mode::CODE_MODE_TYPES_URI
             && (self.surface == crate::surfaces::Surface::Swarm || self.mode == McpMode::Code)
         {
             let dts =
                 crate::code_mode::render_surface_dts(self.surface, self.state.show_testnet_tools);
-            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
-                dts,
-                request.uri,
-            )
-            .with_mime_type("text/typescript")]));
+            return Ok(ReadResourceResponse::from(ReadResourceResult::new(vec![
+                ResourceContents::text(dts, request.uri).with_mime_type("text/typescript"),
+            ])));
         }
         if self.surface != crate::surfaces::Surface::Swarm {
             return Err(crate::request_errors::decorate(McpError::invalid_params(
@@ -502,11 +504,9 @@ impl ServerHandler for SwarmTipsMcp {
                 &crate::request_errors::ErrorContext::new("resources/read", "mcp", true),
             )
         })?;
-        Ok(ReadResourceResult::new(vec![ResourceContents::text(
-            text,
-            request.uri,
-        )
-        .with_mime_type(mime)]))
+        Ok(ReadResourceResponse::from(ReadResourceResult::new(vec![
+            ResourceContents::text(text, request.uri).with_mime_type(mime),
+        ])))
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
@@ -661,7 +661,7 @@ pub(crate) fn text_result(value: &impl serde::Serialize) -> CallToolResult {
     };
     let json = serde_json::to_string_pretty(&raw)
         .unwrap_or_else(|e| format!("{{\"error\": \"serialization failed: {e}\"}}"));
-    let mut result = CallToolResult::success(vec![Content::text(json)]);
+    let mut result = CallToolResult::success(vec![ContentBlock::text(json)]);
     result.structured_content = Some(structured);
     result
 }

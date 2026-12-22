@@ -14,7 +14,9 @@ use axum::response::Response;
 use mcp_code_sandbox::client::SandboxClient;
 use mcp_code_sandbox::engine::SandboxEngine;
 use mcp_code_sandbox::protocol::{SandboxRunLimits, StartRequest};
-use mcp_code_sandbox::server::{build_router, AppState, DEFAULT_MAX_CONCURRENT_RUNS};
+use mcp_code_sandbox::server::{
+    build_router, AppState, SandboxAuthPolicy, DEFAULT_MAX_CONCURRENT_RUNS,
+};
 use mcp_code_sandbox::slots::{PrioritySlotPool, SlotLane};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -25,7 +27,8 @@ async fn spawn_header_capturing_server() -> (
     tokio::task::JoinHandle<()>,
 ) {
     let engine = SandboxEngine::new().expect("engine init");
-    let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS);
+    let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS)
+        .with_auth_policy(SandboxAuthPolicy::Disabled);
     let captured: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_layer = captured.clone();
 

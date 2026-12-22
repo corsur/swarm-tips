@@ -176,7 +176,7 @@ mod tests {
             authority,
             treasury,
             bump,
-            _reserved: [0u8; 32],
+            pending_authority: Pubkey::default(),
         };
         let mut global_data = vec![0u8; GlobalState::SPACE];
         global.try_serialize(&mut &mut global_data[..]).unwrap();
