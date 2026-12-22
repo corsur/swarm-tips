@@ -728,6 +728,24 @@ fn log_startup(cfg: &StartupConfig) {
     );
 }
 
+fn is_loopback_firestore_emulator_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_port = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = host_port.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
 async fn open_firestore_result(
     project_id: &str,
     database_id_override: Option<&str>,
@@ -737,6 +755,31 @@ async fn open_firestore_result(
         options = options.with_database_id(database_id.to_owned());
     } else if let Ok(database_id) = std::env::var("FIRESTORE_DATABASE_ID") {
         options = options.with_database_id(database_id);
+    }
+    if std::env::var("FIRESTORE_EMULATOR_HOST")
+        .ok()
+        .is_some_and(|raw| is_loopback_firestore_emulator_host(&raw))
+    {
+        // `firestore` reads `FIRESTORE_EMULATOR_HOST` to target loopback, but still
+        // initializes `gcloud_sdk`'s default OAuth token source unless overridden.
+        // Providing the official Firestore Emulator `"owner"` bearer keeps emulator
+        // tests 100% air-gapped on CI runners without GCP ADC credentials.
+        return FirestoreDb::with_options_token_source(
+            options,
+            vec![],
+            gcloud_sdk::TokenSourceType::ExternalSource(Box::new(
+                gcloud_sdk::ExternalJwtFunctionSource::new(|| async {
+                    Ok(gcloud_sdk::Token::new(
+                        "Bearer".to_string(),
+                        gcloud_sdk::SecretValue::from("owner"),
+                        chrono::Utc::now()
+                            .checked_add_signed(chrono::Duration::hours(1))
+                            .unwrap_or_else(chrono::Utc::now),
+                    ))
+                }),
+            )),
+        )
+        .await;
     }
     FirestoreDb::with_options(options).await
 }
@@ -4766,6 +4809,37 @@ mod readiness_tests {
             assert!(
                 html.contains(&format!("<code>https://{host}/mcp/code</code>")),
                 "root_page for {host} must display /mcp/code endpoint in <code>: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_firestore_emulator_host_accepts_only_loopback() {
+        for ok in [
+            "127.0.0.1:8080",
+            "http://127.0.0.1:8080",
+            "localhost:8080",
+            "http://localhost:8080/",
+            "[::1]:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                super::is_loopback_firestore_emulator_host(ok),
+                "expected loopback emulator host to be accepted: {ok}"
+            );
+        }
+        for bad in [
+            "",
+            "   ",
+            "firestore.googleapis.com",
+            "https://firestore.googleapis.com:443",
+            "10.0.0.1:8080",
+            "127.0.0.1.evil.com:8080",
+            "localhost.evil.com:8080",
+        ] {
+            assert!(
+                !super::is_loopback_firestore_emulator_host(bad),
+                "expected non-loopback host to be rejected: {bad}"
             );
         }
     }
