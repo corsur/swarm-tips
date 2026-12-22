@@ -3163,6 +3163,84 @@ export type CoordinationGame = {
       ]
     },
     {
+      "name": "setXlockOperator",
+      "discriminator": [
+        183,
+        226,
+        82,
+        10,
+        168,
+        103,
+        126,
+        58
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "xlockOperator",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  108,
+                  111,
+                  99,
+                  107,
+                  95,
+                  111,
+                  112,
+                  101,
+                  114,
+                  97,
+                  116,
+                  111,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "pool"
+              }
+            ]
+          }
+        },
+        {
+          "name": "operator",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "lockOperator",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
       "name": "setXpoolDailyCap",
       "discriminator": [
         139,
@@ -4170,6 +4248,19 @@ export type CoordinationGame = {
       ]
     },
     {
+      "name": "xLockOperator",
+      "discriminator": [
+        159,
+        175,
+        255,
+        181,
+        30,
+        21,
+        232,
+        49
+      ]
+    },
+    {
       "name": "xPayoutPool",
       "discriminator": [
         78,
@@ -4471,6 +4562,19 @@ export type CoordinationGame = {
       ]
     },
     {
+      "name": "xLockOperatorUpdated",
+      "discriminator": [
+        228,
+        185,
+        93,
+        192,
+        148,
+        130,
+        21,
+        225
+      ]
+    },
+    {
       "name": "xMatchCreated",
       "discriminator": [
         138,
@@ -4507,6 +4611,19 @@ export type CoordinationGame = {
         150,
         152,
         100
+      ]
+    },
+    {
+      "name": "xMirrorLockClamped",
+      "discriminator": [
+        145,
+        141,
+        105,
+        73,
+        135,
+        158,
+        88,
+        152
       ]
     },
     {
@@ -6069,6 +6186,38 @@ export type CoordinationGame = {
       }
     },
     {
+      "name": "xLockOperator",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "lockOperator",
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "xLockOperatorUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "lockOperator",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
       "name": "xMatchCreated",
       "type": {
         "kind": "struct",
@@ -6138,6 +6287,31 @@ export type CoordinationGame = {
           },
           {
             "name": "toTreasury",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "xMirrorLockClamped",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "matchId",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "signedTrancheLamports",
+            "type": "u64"
+          },
+          {
+            "name": "lockedTrancheLamports",
             "type": "u64"
           }
         ]

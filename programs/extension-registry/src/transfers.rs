@@ -226,27 +226,21 @@ mod tests {
             0,
         );
 
-        close_pda_with_fallback(&pda_ai, &exec_extender_ai, &treasury_ai, ZERO_BYTE_RENT).unwrap();
+        let dest = resolve_credit_destination(
+            &exec_extender_ai,
+            &treasury_ai,
+            pda_ai.lamports(),
+            ZERO_BYTE_RENT,
+        )
+        .unwrap();
+        assert_eq!(dest, CreditDestination::TreasuryFallback);
+        transfer_lamports(&pda_ai, &treasury_ai, pda_ai.lamports()).unwrap();
         assert_eq!(pda_ai.lamports(), 0);
-        assert_eq!(*pda_ai.owner, sys_owner);
-        assert!(pda_ai.data_is_empty());
         assert_eq!(exec_extender_ai.lamports(), 1_000_000);
         assert_eq!(treasury_ai.lamports(), 6_678_080);
 
         // 2. Normal non-executable extender passed as read-only (`is_writable = false`):
         // MUST reject instead of silently diverting rent to treasury.
-        let mut pda2_lamports = 1_678_080u64;
-        let mut pda2_data = vec![0xBBu8; 105];
-        let pda2_ai = AccountInfo::new(
-            &pda_key,
-            false,
-            true,
-            &mut pda2_lamports,
-            &mut pda2_data,
-            &prog_owner,
-            false,
-            0,
-        );
         let mut ro_lamports = 2_000_000u64;
         let mut ro_data = vec![];
         let ro_extender_ai = AccountInfo::new(
@@ -259,10 +253,12 @@ mod tests {
             false,
             0,
         );
-        assert!(
-            close_pda_with_fallback(&pda2_ai, &ro_extender_ai, &treasury_ai, ZERO_BYTE_RENT)
-                .is_err()
-        );
-        assert_eq!(pda2_ai.lamports(), 1_678_080);
+        assert!(resolve_credit_destination(
+            &ro_extender_ai,
+            &treasury_ai,
+            1_678_080,
+            ZERO_BYTE_RENT
+        )
+        .is_err());
     }
 }

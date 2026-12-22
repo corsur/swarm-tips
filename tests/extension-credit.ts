@@ -3,6 +3,7 @@ import { BN, Program } from "@coral-xyz/anchor";
 import { BankrunProvider } from "anchor-bankrun";
 import { Clock, type ProgramTestContext, start } from "solana-bankrun";
 import {
+  ComputeBudgetProgram,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
@@ -264,6 +265,8 @@ describe("extension-credit", () => {
     await warpForward(MIN_DEFAULT_MATURITY_SECS);
 
     // provider.wallet pays fee while backerKp co-signs markDefault -> exact lamport check!
+    // Distinct CU limit differentiates the tx signature from the pre-maturity failed attempt
+    // under Bankrun's unchanged latestBlockhash across setClock().
     await program.methods
       .markDefault()
       .accountsPartial({
@@ -271,6 +274,9 @@ describe("extension-credit", () => {
         backer: backerKp.publicKey,
         recipient: recipient.publicKey,
       })
+      .preInstructions([
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 200_002 }),
+      ])
       .signers([backerKp])
       .rpc();
 

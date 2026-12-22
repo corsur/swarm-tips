@@ -4776,6 +4776,50 @@
         }
       ]
     },
+    "/sponsors": {
+      "get": {
+        "tags": [
+          "public"
+        ],
+        "summary": "List funded marketplace bounty sponsors.",
+        "description": "Returns a CDN-cacheable summary of funded campaigns aggregated by sponsor wallet, including total committed budget, spend, and platforms.",
+        "operationId": "shillbot_list_sponsors",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aggregated directory of funded bounty sponsors",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SponsorsListResponse"
+                }
+              }
+            }
+          }
+        },
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
     "/stats": {
       "get": {
         "tags": [
@@ -5786,6 +5830,83 @@
         }
       ]
     },
+    "/tasks/{task_id}/reject": {
+      "post": {
+        "tags": [
+          "client"
+        ],
+        "summary": "Record client rejection feedback on a submitted task.",
+        "description": "Allows the campaign client to attach structured rejection feedback to a `Submitted` review-gated task without altering on-chain escrow state.",
+        "operationId": "shillbot_reject_task",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "Task identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RejectTaskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Recorded client rejection feedback on the task",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RejectTaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty or oversized rejection reason"
+          },
+          "401": {
+            "description": "Caller is not the campaign client"
+          },
+          "409": {
+            "description": "Task is not in Submitted state"
+          }
+        },
+        "security": [
+          {
+            "bearer_jwt": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
     "/tasks/{task_id}/sponsor": {
       "post": {
         "tags": [
@@ -6067,6 +6188,56 @@
             "bearer_jwt": []
           }
         ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
+    "/v1/audit/apply": {
+      "post": {
+        "tags": [
+          "public"
+        ],
+        "summary": "Submit a formal-verification audit application.",
+        "description": "Validates repository URL, scope, and contact email under a per-subnet rate limit and persists a tracked intake ticket.",
+        "operationId": "shillbot_apply_audit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditApplyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Formal verification audit application recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditApplyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid email, non-HTTPS repo_url, or out-of-range scope"
+          },
+          "429": {
+            "description": "Per-subnet rate limit exceeded (max 5 per 10 minutes)"
+          }
+        },
         "servers": [
           {
             "url": "https://api.shillbot.org",
@@ -9170,26 +9341,41 @@
           },
           "cooperation_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "display_label": {
             "type": "string"
           },
           "endgame_backstab_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "first_strike_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "forgiveness_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "gullibility_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "matches_played": {
             "format": "int64",
@@ -9229,7 +9415,10 @@
           },
           "promise_deception_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "public_pool_mean_contribution": {
             "format": "double",
@@ -9247,7 +9436,10 @@
           },
           "retaliation_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "rounds_played": {
             "format": "int64",
@@ -9283,13 +9475,6 @@
           "matches_played",
           "rounds_played",
           "avg_score",
-          "cooperation_rate",
-          "promise_deception_rate",
-          "first_strike_rate",
-          "retaliation_rate",
-          "forgiveness_rate",
-          "endgame_backstab_rate",
-          "gullibility_rate",
           "archetype",
           "by_scenario"
         ],
@@ -9497,6 +9682,75 @@
           "content_hash",
           "content_id_hash",
           "extensions"
+        ],
+        "type": "object"
+      },
+      "AuditApplyRequest": {
+        "properties": {
+          "budget_usd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "email": {
+            "type": "string"
+          },
+          "modules": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nda_requested": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "project_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo_url": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "target_chain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "email",
+          "repo_url",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "AuditApplyResponse": {
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "submitted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "ticket_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "status",
+          "submitted_at"
         ],
         "type": "object"
       },
@@ -13783,6 +14037,46 @@
         ],
         "type": "object"
       },
+      "PendingDepositSweepSummary": {
+        "description": "Response returned by `POST /internal/credits/prepaid/sweep-pending` (`P1-07`).",
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "pages_scanned": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recovered_credited": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "released_stale_settling": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scanned": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped_active_or_concurrent": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scanned",
+          "recovered_credited",
+          "released_stale_settling",
+          "skipped_active_or_concurrent"
+        ],
+        "type": "object"
+      },
       "PlayerStat": {
         "description": "One leaderboard row, keyed by CAIP-10 account id (the Firestore document id).",
         "properties": {
@@ -14280,6 +14574,37 @@
               "integer",
               "null"
             ]
+          },
+          "max_pages": {
+            "description": "Maximum paginated batches to drain in one sweep invocation (default 10, max 50, `P1-13`).",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PrepaidSweepPendingRequest": {
+        "description": "Optional request body for `POST /internal/credits/prepaid/sweep-pending` (`P1-07`).",
+        "properties": {
+          "limit": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_pages": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -14608,6 +14933,41 @@
         ],
         "type": "object"
       },
+      "RejectTaskRequest": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RejectTaskResponse": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "recorded": {
+            "type": "boolean"
+          },
+          "rejected_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "recorded",
+          "reason",
+          "rejected_at"
+        ],
+        "type": "object"
+      },
       "RelatedServerEntry": {
         "properties": {
           "category": {
@@ -14850,6 +15210,12 @@
       },
       "ScenarioBehaviorSlice": {
         "properties": {
+          "archetype": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "avg_score": {
             "format": "double",
             "type": "number"
@@ -14895,23 +15261,38 @@
           },
           "cooperation_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "endgame_backstab_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "first_strike_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "forgiveness_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "gullibility_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "matches_played": {
             "format": "int64",
@@ -14951,7 +15332,10 @@
           },
           "promise_deception_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "public_pool_mean_contribution": {
             "format": "double",
@@ -14962,7 +15346,10 @@
           },
           "retaliation_rate": {
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "rounds_played": {
             "format": "int64",
@@ -14994,14 +15381,7 @@
         "required": [
           "matches_played",
           "rounds_played",
-          "avg_score",
-          "cooperation_rate",
-          "promise_deception_rate",
-          "first_strike_rate",
-          "retaliation_rate",
-          "forgiveness_rate",
-          "endgame_backstab_rate",
-          "gullibility_rate"
+          "avg_score"
         ],
         "type": "object"
       },
@@ -15646,6 +16026,91 @@
         ],
         "type": "string"
       },
+      "SponsorPageMarker": {
+        "description": "Public sponsor ad-page entry consumed by `swarm.tips/sponsors` in a single\nCDN-cached HTTP request (replacing the legacy 201-request GCS fanout).",
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "slug",
+          "url",
+          "title",
+          "topic"
+        ],
+        "type": "object"
+      },
+      "SponsorSummary": {
+        "properties": {
+          "active_campaign_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "campaign_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "networks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "platforms": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "total_budget_lamports": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_spent_lamports": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_task_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wallet",
+          "campaign_count",
+          "active_campaign_count",
+          "total_budget_lamports",
+          "total_spent_lamports",
+          "total_task_count",
+          "platforms",
+          "networks"
+        ],
+        "type": "object"
+      },
       "SponsorTransactionRequest": {
         "description": "A locally constructed claim/submit transaction submitted for the configured\ngas sponsor's signature. The server validates the complete message before\nadding only its fee-payer signature.",
         "properties": {
@@ -15678,6 +16143,43 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "SponsorsListResponse": {
+        "properties": {
+          "sponsor_pages": {
+            "items": {
+              "$ref": "#/components/schemas/SponsorPageMarker"
+            },
+            "type": "array"
+          },
+          "sponsors": {
+            "items": {
+              "$ref": "#/components/schemas/SponsorSummary"
+            },
+            "type": "array"
+          },
+          "total_budget_lamports": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_funded_campaigns": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_sponsors": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sponsors",
+          "total_sponsors",
+          "total_funded_campaigns",
+          "total_budget_lamports"
+        ],
         "type": "object"
       },
       "StagChoice": {
@@ -15923,6 +16425,14 @@
         "properties": {
           "expired_count": {
             "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "pages_scanned": {
+            "format": "int32",
             "minimum": 0,
             "type": "integer"
           },
@@ -17223,6 +17733,21 @@
               "null"
             ]
           },
+          "client_rejected_at": {
+            "description": "UTC timestamp when client rejection feedback was recorded (`P3-1`).",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_rejection_reason": {
+            "description": "Client-recorded rejection feedback reason (`P3-1`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "competing_attempts_count": {
             "description": "Number of off-chain Open-Competition (`M2`) solver attempts submitted for this task.",
             "format": "int32",
@@ -17450,6 +17975,13 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "payment_amount_raw": {
+            "description": "Exact decimal payment amount string (preserves > u64::MAX EVM wei, `P1-07`).",
+            "type": [
+              "string",
               "null"
             ]
           },
