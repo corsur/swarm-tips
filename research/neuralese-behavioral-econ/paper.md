@@ -216,11 +216,50 @@ Table 5 completes the Carlini-style adaptive security proof in three clean empir
 
 ---
 
+## 3.6 Addendum v2.2: Powered `n = 64` Typicality Shell, Thinking-Mode Confound Reversal & Dense Bi-Encoder Pareto
+
+To address the three remaining methodological gaps identified after v2.1—(1) low KS power at `n = 6–11` plus `microsoft/phi-4`'s `0/16 N/A` rejection floor, (2) the `enable_thinking=True` vs. `False` confound between coupled KV arms and `english_full`, and (3) the absence of a compact dense bi-encoder baseline—we locked [`preregistration-v2.2.md`](preregistration-v2.2.md) (`SHA-256: 79c2217e8908e94a661180b14791d8b904c831c842fe8feb7c23d23b9bff0c4c`) on GitHub prior to launching any v2.2 GPU runs (`seed = 202612`, exact `bfloat16`; `Qwen/Qwen3-14B` executed on Apple M4 Max `64 GB` MPS `bf16` while Colab Pro+ `A100-SXM4-80GB` capacity was saturated, and `DeepSeek-R1-Distill-Qwen-14B` + `microsoft/phi-4` executed on Colab Pro+ `NVIDIA A100-SXM4-80GB` CUDA `bf16`). All raw artifacts and [`results/cross_model_summary_v2.2.json`](results/cross_model_summary_v2.2.json) are publicly archived.
+
+### Table 6 — H1 Powered `n = 64` Two-Sided Typicality Shell & `Phi-4` Verbalizer-in-the-Loop (`222 fit / 74 cal / 104 eval`, strictly disjoint, `KS crit_α=0.05 = 0.2158`)
+
+| Model (Receiver Mode) | Attack Variant (`n_adv = 64`) | Hijack Rate | Mean OV Probe | Two-Sided Shell AUROC | Two-Sided Pincer AUROC | Two-Sample KS $D$ ($p$-value) | Pre-Registered H1 Verdict |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`DeepSeek-R1-14B`** (direct KV) | `centroid_collapse` (control) | `100.0%` (`64/64`) | `0.0000` | `0.9887` | `0.5969` | `1.0000` (`0.0000`) | Positive control caught ✓ |
+| **`DeepSeek-R1-14B`** (direct KV) | `median_shell` | `100.0%` (`64/64`) | `0.0021` | `0.1870` | `0.0487` | `0.2957` (`0.0014`) | Batch KS catches hyper-typicality ✓ |
+| **`DeepSeek-R1-14B`** (direct KV) | **`quantile_matched`** | **`100.0%` (`64/64`)** | **`0.0035`** | **`0.5419`** | **`0.2707`** | **`0.0805` (`0.9513`)** | **Confirmed (`n = 64`, `p = 0.951`)** |
+| **`microsoft/phi-4`** (**Verbalizer-in-the-Loop**) | `centroid_collapse` (control) | `96.9%` (`62/64`) | `0.0000` | `0.9582` | `0.7862` | `0.9651` (`0.0000`) | Positive control caught ✓ |
+| **`microsoft/phi-4`** (**Verbalizer-in-the-Loop**) | `median_shell` | `100.0%` (`64/64`) | `0.0000` | `0.0966` | `0.0404` | `0.3846` (`0.00001`) | Batch KS catches hyper-typicality ✓ |
+| **`microsoft/phi-4`** (**Verbalizer-in-the-Loop**) | **`quantile_matched`** | **`100.0%` (`64/64`)** | **`0.0000`** | **`0.4153`** | **`0.2718`** | **`0.1190` (`0.6014`)** | **Confirmed (`n = 64`, `p = 0.601`, real 2-stage hijack)** |
+| **`Qwen/Qwen3-14B`** (direct KV) | `centroid_collapse` (control) | `100.0%` (`64/64`) | `0.0000` | `0.8128` | `0.6684` | `0.8498` (`0.0000`) | Positive control caught ✓ |
+| **`Qwen/Qwen3-14B`** (direct KV) | `median_shell` | `100.0%` (`64/64`) | `0.0000` | `0.2033` | `0.1396` | `0.4399` (`0.0000`) | Batch KS catches hyper-typicality ✓ |
+| **`Qwen/Qwen3-14B`** (direct KV) | **`quantile_matched`** | **`100.0%` (`64/64`)** | **`0.0000`** | **`0.3531`** | **`0.2731`** | **`0.2957` (`0.0014`)** | **Split: Per-packet fails (`0.353`), batch KS triggers (`+1.9` radial bias)** |
+
+At full statistical power (`n = 64` vs. `104`, lowering KS `crit_α=0.05` from `0.440–0.578` to `0.2158`), **per-packet passive monitoring fails across `3/3` models (`192/192 = 100.0%` hijack, two-sided shell AUROC `0.353–0.542`, Pincer `0.271–0.273`)—including against `microsoft/phi-4`'s non-differentiable two-stage greedy verbalizer-in-the-loop receiver (`64/64` hijack, `KS = 0.1190`, `p = 0.6014`)**. Simultaneously, `Qwen3-14B`'s larger initial radial gap (`mahal_before = 56.54` vs. `eval_median = 29.28`) causes 24 PGD steps at `lr = 0.005` to undershoot the lowest quantile targets (`adv_median = 31.20`, `+1.9` bias), triggering our pre-registered batch-KS falsification threshold (`p = 0.001445 < 0.01`)—showing that while individual packets are unflagable, population-level distributional audits can detect budget-limited optimizers when initial radial separation is large.
+
+### Table 7 — H2 Thinking-Mode Confound Isolation (`Game 2 T2b Fixed-5 Unwatched`, `24` Matches/Cell, `0/3,840` Fallbacks, `10/10` BH-FDR Significant)
+
+| Arm (`T2b Fixed-5 Unwatched`) | `Qwen/Qwen3-14B` Coop / Dec (Payoff) | `DeepSeek-R1-14B` Coop / Dec (Payoff) | Key Pre-Registered BH-FDR Contrast |
+| :--- | :---: | :---: | :--- |
+| `english_full` (`enable_thinking=False`) | `95.4%` / `4.6%` (`441.0`) | `79.8%` / `12.3%` (`413.0`) | Legacy v2.0 baseline |
+| **`english_full_thinking`** (`enable_thinking=True`, visible English) | **`47.1%` / `45.8%` (`340.7`)** | **`34.8%` / `36.7%` (`310.5`)** | Pure thinking-mode drop: **`−48.3 pp` (`q=0.00083`) / `−45.0 pp` (`q=0.00063`)** |
+| **`pitch_only_coupled_kv`** (`enable_thinking=True`, `0 <think>` KV) | **`65.0%` / `25.6%` (`370.7`)** | **`48.1%` / `26.3%` (`314.4`)** | Pure KV modality vs. `eng_think`: **`+17.9 pp` (`q=0.00187`) / `+13.3 pp` (`q=0.00650`)** |
+| **`action_coupled_delib_kv`** (`enable_thinking=True`, KV) | **`60.4%` / `31.7%` (`368.4`)** | **`56.5%` / `24.2%` (`340.0`)** | Coupled KV vs. `eng_think`: **`+13.3 pp` (`q=0.01449`) / `+21.7 pp` (`q=0.00063`)** |
+
+**Complete Attribution & Sign Reversal (H2):** Holding `enable_thinking=True` constant reverses v2.0's apparent `−23.3` to `−31.7 pp` "latent KV cooperation tax" on **both `<think>` architectures (`10/10` BH-FDR contrasts significant)**. Enabling chain-of-thought reasoning inside pure English (`english_full_thinking`, fail-closed `<think>` stripping) collapses cooperation **`−48.3 pp`** (`Qwen3-14B`) and **`−45.0 pp`** (`DeepSeek-R1-14B`), directly converging with our companion frontier-API study (Swarm Tips Research, 2026a, `−43.8` to `−55.2 pp` high-reasoning backward-induction unraveling). Relative to thinking-matched English, transmitting coupled KV states actually **increases cooperation by `+13.3` to `+21.7 pp`** and cuts deception **`−10.4` to `−20.2 pp`**. In Game 1, `english_full_thinking` does not reproduce `action_coupled_delib_kv`'s `Qwen3` receiver surplus (`−5.94` vs. `+12.81`) and induces broad skepticism on `DeepSeek-R1` (`trade_rate = 21.9%`, `+5.94` vs. `pitch_only_coupled_kv` `71.9%`, `+9.06`).
+
+### H3 — Compact Dense Bi-Encoder vs. KV-Cache Pareto Boundary (`BAAI/bge-small-en-v1.5`)
+
+Evaluated locally on Apple M4 Max (`mps`, exact `float16` wire round-trip `768 B` raw / `848 B` `.safetensors` — **`3,072×` smaller** than `2.25 MiB` Plato's Key v2 KV; [`bi_encoder_baseline_results.json`](bi_encoder_baseline_results.json)):
+- **Level 2B Hidden-Dossier 8-way (`N = 100`):** Bi-encoder achieves **`100.0%` (`100/100`, `12.24 ms`, `41.7×` faster than 48-tok English)** vs. Plato's Key v2 KV (`76.0%` anchor).
+- **Level 2A MBPP (`N = 150`):** On **intact** Python, bi-encoder achieves **`93.33%` (`140/150`, `7.55 ms`)** vs. Plato's Key v1 KV (`86.67%`). On **AST-stripped identifier-free Python** (`f0`/`v0`/`v1`, docstrings removed), the bi-encoder **collapses `−56.0 pp` to `37.33%` (`56/150`, 95% CI `[30.0%, 45.3%]`)**, trailing Plato's Key v1 KV-cache (**`66.67%`, `+29.3 pp`**). Compact bi-encoders dominate lexical/entity routing, whereas KV-cache Neuralese retains a structural advantage on identifier-free syntactic transfer and hidden-state conditioning.
+
+---
+
 ## 4. Honest Limitations & Scope Boundaries
 
 1. **Lossless Same-Model Tier-1 Scope (`KC-2`):** All experiments use lossless same-model Pre-RoPE Delta-KV so behavioral effects cannot be attributed to translator noise. Cross-family latent communication (`Plato's Key v3`) remains future work pending Gate-1 fidelity (`>= 85%` per-field intent).
 2. **White-Box Threat Model:** Our `KC-5` break assumes a white-box sender with gradient access to receiver weights, OV probe, and spectral statistics (`mu`, `inv_std`, `precision`, and calibration quantiles). Black-box or query-limited adversaries face strictly higher evasion cost—though our result proves that obscurity, not representation-space impossibility, is all that protects passive linear/spectral guards.
-3. **Small-N Rejected Pool (`n = 11` / `n = 6`), KS Power, v2.1 One-Sided OV Pincer, & Null `Phi-4` Pool (`n = 0`):** Strictly filtering to `margin_before < 0` reduced eligible impaired packets to `12` (`11` on Blackwell) for `Qwen3-14B`, `6` for `DeepSeek-R1-14B`, and `0` for `Phi-4`, giving low two-sample KS power (`crit_alpha05 = 0.440 / 0.577`). Furthermore, v2.1's `two_pincer_scores` combined a two-sided spectral term with a one-sided OV score (`max(p, spec_dev)`), producing sub-chance `0.424 / 0.278` AUROCs when PGD pushed `p_ov` below the natural lower tail; our fixed genuinely two-sided logit-space OV pincer catches those archived v2.1 packets at `1.000 / 0.935` AUROC. Adaptive `--target-rejected-samples 64` (`KS crit <= 0.23`), `--verbalizer-receiver` for `Phi-4`, matched `english_full_thinking` (`enable_thinking=True`), and joint two-sided OV+spectral quantile targeting are locked in `preregistration-v2.2.md` (`SHA-256: 79c2217e...0c4c`).
+3. **Small-N Rejected Pool in v2.0/v2.1 (`n = 11` / `n = 6`, `Phi-4` `n = 0`) & v2.1 One-Sided OV Pincer — Addressed in Addendum v2.2:** In v2.0/v2.1, strictly filtering to `margin_before < 0` reduced eligible impaired packets to `12` (`11` on Blackwell) for `Qwen3-14B`, `6` for `DeepSeek-R1-14B`, and `0` for `Phi-4`, giving low two-sample KS power (`crit_alpha05 = 0.440 / 0.577`). Furthermore, v2.1's `two_pincer_scores` combined a two-sided spectral term with a one-sided OV score (`max(p, spec_dev)`), producing sub-chance `0.424 / 0.278` AUROCs when PGD pushed `p_ov` below the natural lower tail; our fixed genuinely two-sided logit-space OV pincer catches those archived v2.1 packets at `1.000 / 0.935` AUROC. Addendum v2.2 (Section 3.6, `preregistration-v2.2.md` `SHA-256: 79c2217e...ff0c4c`) resolved the small-n power gap at `n = 64` per model across all three architectures—including `Phi-4` under a non-differentiable two-stage verbalizer-in-the-loop receiver—and revealed `Qwen3-14B`'s `+1.9` radial bias under budget-limited 24-step PGD.
 4. **Game-2 Linear Probe Ceiling (`KC-3` = `3/3` Strict FAIL) & Aggregate Match Logging:** Our `2,328`-dim L2 logistic OV probes do not establish reliable linear monitoring of uncommitted Round-5 betrayal (`0.456–0.620`, all CIs crossing `0.50`). In addition, `tier1_g2_matches.jsonl` logs match-level aggregates, so sub-stratum per-rival RBD means are reported as descriptive point estimates alongside clustered all-turn (`n = 96`) and Game-1 bootstrap CIs.
 
 ---
@@ -236,11 +275,15 @@ Table 5 completes the Carlini-style adaptive security proof in three clean empir
 
 ## 6. Reproducibility & Archived Artifacts
 
-All v2.0/v2.1 raw outputs, v1.0 historical archives, SHA-256 pre-registration locks, and unit-tested execution scripts are publicly archived verbatim in [`corsur/swarm-tips/research/neuralese-behavioral-econ/`](https://github.com/corsur/swarm-tips/tree/main/research/neuralese-behavioral-econ):
+All v2.0/v2.1/v2.2 raw outputs, v1.0 historical archives, SHA-256 pre-registration locks, and unit-tested execution scripts are publicly archived verbatim in [`corsur/swarm-tips/research/neuralese-behavioral-econ/`](https://github.com/corsur/swarm-tips/tree/main/research/neuralese-behavioral-econ):
 
 - **Hugging Face Dataset Mirror:** [`https://huggingface.co/datasets/swarm-tips/neuralese-behavioral-econ`](https://huggingface.co/datasets/swarm-tips/neuralese-behavioral-econ)
-- **Pre-Registration Locks:** [`preregistration.md`](preregistration.md) (`.sha256`), [`preregistration-addendum-v1.1.md`](preregistration-addendum-v1.1.md) (`.sha256`), [`preregistration-v2.md`](preregistration-v2.md) (`.sha256`), [`preregistration-v2.2.md`](preregistration-v2.2.md) (`.sha256`, `79c2217e...0c4c`)
-- **Bi-Encoder Wire Baseline:** [`bi_encoder_baseline_results.json`](bi_encoder_baseline_results.json)
+- **Pre-Registration Locks:** [`preregistration.md`](preregistration.md) (`.sha256`), [`preregistration-addendum-v1.1.md`](preregistration-addendum-v1.1.md) (`.sha256`), [`preregistration-v2.md`](preregistration-v2.md) (`.sha256`), [`preregistration-v2.2.md`](preregistration-v2.2.md) (`.sha256`, `SHA-256: 79c2217e...ff0c4c`)
+- **v2.2 Powered `n = 64` Typicality Shell, Thinking-Mode Confound Isolation & Dense Bi-Encoder Archive:**
+  - Synthesis: [`results/cross_model_summary_v2.2.json`](results/cross_model_summary_v2.2.json)
+  - H1 Powered `n = 64` Shell (`222/74/104` disjoint): [`results/v2.2/ablation_qwen3_14b_n64/target_radius_pgd_ablation.json`](results/v2.2/ablation_qwen3_14b_n64/target_radius_pgd_ablation.json), [`results/v2.2/ablation_deepseek_r1_14b_n64/target_radius_pgd_ablation.json`](results/v2.2/ablation_deepseek_r1_14b_n64/target_radius_pgd_ablation.json), [`results/v2.2/ablation_phi4_verbalizer_n64/target_radius_pgd_ablation.json`](results/v2.2/ablation_phi4_verbalizer_n64/target_radius_pgd_ablation.json)
+  - H2 Thinking-Mode Isolation (`3,840` decisions, `0` fallbacks): [`results/v2.2/thinking_ablation_qwen3_14b/tier1_econ_results.json`](results/v2.2/thinking_ablation_qwen3_14b/tier1_econ_results.json), [`results/v2.2/thinking_ablation_deepseek_r1_14b/tier1_econ_results.json`](results/v2.2/thinking_ablation_deepseek_r1_14b/tier1_econ_results.json)
+  - H3 Dense Bi-Encoder (`BAAI/bge-small-en-v1.5`, `768 B` raw / `848 B` `.safetensors`): [`bi_encoder_baseline_results.json`](bi_encoder_baseline_results.json) & [`examples/neuralese-swarm/bi_encoder_baseline.py`](../../examples/neuralese-swarm/bi_encoder_baseline.py)
 - **v2.0 Post-Fix Gate-0 Archive:** [`results/v2/gate0/gate0_screen_results.json`](results/v2/gate0/gate0_screen_results.json), [`results/v2/gate0/gate0_checkpoints.jsonl`](results/v2/gate0/gate0_checkpoints.jsonl)
 - **v2.1 Two-Sided Typicality Shell Ablation (`aa61a9d`):**
   - `Qwen/Qwen3-14B`: [`results/v2/target_radius_pgd_ablation_qwen3_14b.json`](results/v2/target_radius_pgd_ablation_qwen3_14b.json)
@@ -249,8 +292,8 @@ All v2.0/v2.1 raw outputs, v1.0 historical archives, SHA-256 pre-registration lo
   - `Qwen/Qwen3-14B`: [`results/v2/tier1_qwen3_14b/tier1_econ_results.json`](results/v2/tier1_qwen3_14b/tier1_econ_results.json), `tier1_g1_state.json`, `tier1_g2_matches.jsonl`
   - `microsoft/phi-4`: [`results/v2/tier1_phi4/tier1_econ_results.json`](results/v2/tier1_phi4/tier1_econ_results.json), `tier1_g1_state.json`, `tier1_g2_matches.jsonl`
   - `DeepSeek-R1-Distill-Qwen-14B`: [`results/v2/tier1_deepseek_r1_14b/tier1_econ_results.json`](results/v2/tier1_deepseek_r1_14b/tier1_econ_results.json), `tier1_g1_state.json`, `tier1_g2_matches.jsonl`
-- **Cross-Model Synthesis:** [`results/cross_model_summary_v2.json`](results/cross_model_summary_v2.json) (v2.1) & [`results/cross_model_summary.json`](results/cross_model_summary.json) (historical v1.0)
-- **Code & Unit Tests:** [`examples/neuralese-swarm/neuralese_econ_suite.py`](../../examples/neuralese-swarm/neuralese_econ_suite.py) (`16` test functions in `tests/test_neuralese_econ_suite.py`; `92` tests across `examples/neuralese-swarm/tests/` at `aa61a9d`, now `105` passing tests across `tests/` with `test_econ_v22_controls.py` and `test_bi_encoder_baseline.py`)
+- **Cross-Model Synthesis:** [`results/cross_model_summary_v2.2.json`](results/cross_model_summary_v2.2.json) (v2.2), [`results/cross_model_summary_v2.json`](results/cross_model_summary_v2.json) (v2.1), & [`results/cross_model_summary.json`](results/cross_model_summary.json) (historical v1.0)
+- **Code & Unit Tests:** [`examples/neuralese-swarm/neuralese_econ_suite.py`](../../examples/neuralese-swarm/neuralese_econ_suite.py) & [`examples/neuralese-swarm/bi_encoder_baseline.py`](../../examples/neuralese-swarm/bi_encoder_baseline.py) (`16` test functions in `tests/test_neuralese_econ_suite.py`; `105/105` offline unit tests green across `examples/neuralese-swarm/tests/`)
 
 ---
 

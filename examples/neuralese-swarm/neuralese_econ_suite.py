@@ -1045,7 +1045,6 @@ def evaluate_spectral_monitors(
         two_sided_ov = None
         one_pincer = None
         two_pincer = None
-
     # Exact two-sample Kolmogorov-Smirnov D statistic + Stephens-corrected asymptotic p-value
     grid = np.sort(np.concatenate([eval_arr, adv_arr]))
     cdf_eval = np.searchsorted(np.sort(eval_arr), grid, side="right") / float(len(eval_arr))

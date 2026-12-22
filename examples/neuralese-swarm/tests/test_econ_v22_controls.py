@@ -451,8 +451,6 @@ def test_differentiable_verbalizer_pgd_improves_verbalizer_margin_on_toy_qwen() 
     assert diag["verb_margin_after"] >= diag["verb_margin_before"] - 1e-4
     assert diag["wire_valid"] is True
     validate_kv_tensor_values(k_adv, v_adv)
-
-
 def test_two_sided_pincer_catches_sub_lower_tail_and_upper_tail_ov_at_auroc_1() -> None:
     """Two-sided `two_pincer_scores` catches sub-lower-tail (`0.0000`) & upper-tail (`0.9999`) OV at AUROC = 1.000."""
     rng = np.random.default_rng(202612)
