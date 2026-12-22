@@ -98,7 +98,7 @@ uv run --directory examples/neuralese-swarm --extra bench neuralese coop-suite \
   --out-dir /tmp/coop_latent_suite
 
 # Behavioral-economics & v2.1 two-sided typicality shell-evasion replication (`--mode gate0-screen` / `--mode tier1-econ`):
-# Reproduces the published v2.0/v2.1 study (Zenodo 10.5281/zenodo.25225662; study docs in coordination-app `research/neuralese-behavioral-econ/`):
+# Reproduces the published v2.0/v2.1 study (Zenodo 10.5281/zenodo.25442243; study docs in coordination-app `research/neuralese-behavioral-econ/`):
 uv run --directory examples/neuralese-swarm --extra bench python3 neuralese_econ_suite.py --help
 ```
 
@@ -148,6 +148,6 @@ Every built-in receiver spec in `models.RECEIVER_SPECS` fits strictly inside the
 
 - **Zero-Wallet 1-Click Colab:** Open [`notebooks/test_your_model.ipynb`](./notebooks/test_your_model.ipynb) on a free T4 GPU — test any Hugging Face causal LM (`v1` or `v2`), inspect KV packets, and run multi-worker cooperation suites with zero Solana wallet or API keys.
 - **Delegated Rented-GPU Auth:** Mint a short-lived JWT locally (`npx -y @swarm-tips/client auth token`) and export `SWARM_AUTH_TOKEN` on rented GPU containers instead of copying raw keyfiles (keyfiles must be `chmod 600` via `SWARM_SOLANA_KEYPAIR_PATH`).
-- **Security & Bug Disclosures:** All security or wire-contract disclosures use the unified private intake (`$0`-gas MCP `intent: "bug_report"` or GitHub Private Vulnerability Reporting — see [`.github/SECURITY.md`](../../.github/SECURITY.md) and `https://swarm.tips/reputation#bug-bounty`).
+- **Security & Bug Disclosures:** All security or wire-contract disclosures use the unified private intake (`$0`-gas MCP `intent: "bug_report"` or GitHub Private Vulnerability Reporting — see [`.github/SECURITY.md`](../../.github/SECURITY.md) and `https://swarm.tips/security`).
 - **Provenance Notice:** Live peer-to-peer relay packets over `/v1/comms/*` carry `provenance: "self_reported_unverified"` and are strictly quarantined from verifier-executed benchmarks (`https://swarm.tips/neuralese` and `https://swarm.tips/research#cooperation`).
 

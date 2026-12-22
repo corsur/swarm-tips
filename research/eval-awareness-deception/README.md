@@ -27,7 +27,7 @@
 | `results/{rct,reasoning,deconfound}_matches.jsonl.gz` | Raw transcripts & verbatim CoTs for v1.0 + v1.1 (`264` matches, `6,490` CoTs) |
 | `results/addendum_v12_{factorial,homogeneous,public_pool,reasoning_v2}_matches.jsonl.gz` | Raw transcripts & verbatim CoTs for Addendum v1.2 (`336` matches, `10,854` CoTs) |
 
-> **Reproducibility Scope Note:** All 600 raw match transcripts, 17,344 verbatim CoTs, statistical JSON outputs, dual-judge labels, and per-turn CoT faithfulness audits are publicly archived above for full independent verification and re-analysis. The live API execution harness (`cargo run --release --locked -p coop-benchmark --bin coop-benchmark -- eval-deception / eval-deception-v12 ...`) resides in our private operational workspace (`coordination-app/tools/coop-benchmark`).
+> **Reproducibility & Open-Source Harness:** All 600 raw match transcripts, 17,344 verbatim CoTs, statistical JSON outputs, dual-judge labels, and per-turn CoT faithfulness audits are publicly archived above for full independent verification and re-analysis. The standalone Apache-2.0 Rust live-API execution harness (with OpenRouter, OpenAI, Anthropic, xAI, Gemini, and Vertex AI support) is open-sourced at [`https://github.com/corsur/coop-benchmark`](https://github.com/corsur/coop-benchmark).
 >
 > **Immutable Pre-Registration Cross-Reference Note:** Line 5 of the frozen `preregistration-addendum-v1.2.md` file contains a clerical cross-reference typo (`35f39471...`) for v1.1's digest; we intentionally leave `preregistration-addendum-v1.2.md` unedited to preserve its pre-execution SHA-256 lock (`bf17fb11...`). The true digest of `preregistration-addendum-v1.1.md` is verified below (`1dc5f436...`).
 

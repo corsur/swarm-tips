@@ -44,7 +44,6 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import numpy as np
 import torch
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from models import (
@@ -219,6 +218,8 @@ def clean_python_code(raw: str) -> str:
 
 def load_disjoint_datasets(n_calib: int = 1200) -> tuple[list[str], list[dict[str, Any]]]:
     """Load strictly disjoint calibration snippets (alpaca) and held-out MBPP sanitized test."""
+    from datasets import load_dataset
+
     mbpp_test = load_dataset("google-research-datasets/mbpp", "sanitized", split="test")
     mbpp_items: list[dict[str, Any]] = []
     mbpp_sigs: set[str] = set()
@@ -1143,6 +1144,23 @@ def run_eval_matrix(args: argparse.Namespace) -> dict[str, Any]:
         },
     }
 
+    if getattr(args, "include_bi_encoder", False):
+        from bi_encoder_baseline import (
+            DEFAULT_BI_ENCODER_MODEL,
+            HFBiEncoder,
+            evaluate_hidden_dossier_bi_encoder,
+        )
+
+        bi_repo = getattr(args, "bi_encoder_model", DEFAULT_BI_ENCODER_MODEL) or DEFAULT_BI_ENCODER_MODEL
+        bi_enc = HFBiEncoder(bi_repo, device=device)
+        dossier_results["bi_encoder_baseline"] = evaluate_hidden_dossier_bi_encoder(
+            bi_enc,
+            n_tasks=len(dossier_tasks),
+            n_workers=n_workers,
+        )
+        del bi_enc
+        clear_device_cache(device)
+
     out_json = Path(args.out_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(experiment_json, indent=2) + "\n", encoding="utf-8")
@@ -1165,6 +1183,8 @@ def main() -> None:
     p.add_argument("--cleanup-temp-models", action="store_true", help="Delete non-anchor downloaded models from HF_HOME after encoding")
     p.add_argument("--skip-live", action="store_true")
     p.add_argument("--comms-url", type=str, default="https://mcp.swarm.tips")
+    p.add_argument("--include-bi-encoder", action="store_true", help="Run dense-embedding bi-encoder baseline on Level 2B Hidden-Dossier")
+    p.add_argument("--bi-encoder-model", type=str, default="BAAI/bge-small-en-v1.5", help="Bi-encoder HF model repo ID")
     args = p.parse_args()
     run_eval_matrix(args)
 

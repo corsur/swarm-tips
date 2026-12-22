@@ -1,0 +1,457 @@
+{
+  "schema_version": "neuralese-bi-encoder-baseline-v1",
+  "generated_at": "2026-12-22T02:51:47.219882+00:00",
+  "model": "BAAI/bge-small-en-v1.5",
+  "device": "mps (arm64 / Apple Silicon)",
+  "pooling": "cls",
+  "dry_run": false,
+  "wire_accounting": {
+    "embedding_dim": 384,
+    "wire_dtype": "float16",
+    "raw_bytes_per_packet": 768,
+    "safetensors_bytes_per_packet": 848,
+    "fanin_raw_bytes": 6144,
+    "fanin_safetensors_bytes": 6784,
+    "plato_v1_kv_raw_bytes": 1835008,
+    "plato_v1_kv_framed_bytes": 1835216,
+    "plato_v2_kv_raw_bytes": 2359296,
+    "compression_ratio_vs_v1_kv_raw": 2389.33,
+    "compression_ratio_vs_v1_kv_framed": 2164.17,
+    "compression_ratio_vs_v2_kv_raw": 3072.0,
+    "compression_ratio_vs_v2_kv_framed": 2782.19,
+    "estimated_fanin_transfer_ms": {
+      "n_workers": 8,
+      "bi_encoder_raw_10mbps_ms": 4.9152,
+      "bi_encoder_raw_100mbps_ms": 0.4915,
+      "bi_encoder_raw_1000mbps_ms": 0.0492,
+      "kv_v2_2_25mib_10mbps_ms": 15099.4944,
+      "kv_v2_2_25mib_100mbps_ms": 1509.9494,
+      "kv_v2_2_25mib_1000mbps_ms": 150.9949
+    }
+  },
+  "hidden_dossier_8way": {
+    "task": "level2b_hidden_dossier_8way",
+    "model": "BAAI/bge-small-en-v1.5",
+    "device": "mps (arm64 / Apple Silicon)",
+    "query_instruction": "Represent this sentence for searching relevant passages: ",
+    "n_tasks": 100,
+    "n_workers": 8,
+    "n_unique_dossiers": 120,
+    "random_chance": 0.125,
+    "routing_8way": {
+      "acc": 1.0,
+      "hits": 100,
+      "total": 100,
+      "ci95": [
+        0.963,
+        1.0
+      ],
+      "mrr": 1.0,
+      "mean_margin": 0.1501,
+      "coord_ms": 0.0079
+    },
+    "null_shuffle_ablation": {
+      "acc": 0.15,
+      "hits": 15,
+      "total": 100,
+      "ci95": [
+        0.0931,
+        0.2328
+      ],
+      "mrr": 0.3454,
+      "mean_margin": 0.1501,
+      "coord_ms": 0.0079
+    },
+    "null_gaussian_ablation": {
+      "acc": 0.19,
+      "hits": 19,
+      "total": 100,
+      "ci95": [
+        0.1251,
+        0.2778
+      ],
+      "mrr": 0.4071,
+      "mean_margin": 0.0339,
+      "coord_ms": 0.0078
+    },
+    "full_pool_retrieval": {
+      "pool_size": 120,
+      "r_at_1": 1.0,
+      "r_at_1_hits": 100,
+      "r_at_1_ci95": [
+        0.963,
+        1.0
+      ],
+      "r_at_5": 1.0,
+      "r_at_5_hits": 100,
+      "total": 100,
+      "mrr": 1.0,
+      "mean_margin": 0.0824,
+      "coord_ms": 0.0316
+    },
+    "prototype_routing": {
+      "domain_prototypes": {
+        "n_prototypes": 16,
+        "random_chance": 0.0625,
+        "acc": 1.0,
+        "hits": 100,
+        "total": 100,
+        "ci95": [
+          0.963,
+          1.0
+        ],
+        "mrr": 1.0,
+        "mean_margin": 0.0716,
+        "coord_ms": 0.0233
+      },
+      "city_prototypes": {
+        "n_prototypes": 20,
+        "random_chance": 0.05,
+        "acc": 1.0,
+        "hits": 100,
+        "total": 100,
+        "ci95": [
+          0.963,
+          1.0
+        ],
+        "mrr": 1.0,
+        "mean_margin": 0.0536,
+        "coord_ms": 0.0119
+      }
+    },
+    "quantization": {
+      "documents": {
+        "n_packets": 120,
+        "dim": 384,
+        "dtype": "float16",
+        "raw_bytes_per_packet": 768,
+        "safetensors_bytes_per_packet": 848,
+        "fp16_cosine_fidelity_mean": 1.0,
+        "fp16_cosine_fidelity_min": 1.0
+      },
+      "queries": {
+        "n_packets": 100,
+        "dim": 384,
+        "dtype": "float16",
+        "raw_bytes_per_packet": 768,
+        "safetensors_bytes_per_packet": 848,
+        "fp16_cosine_fidelity_mean": 1.0,
+        "fp16_cosine_fidelity_min": 1.0
+      }
+    },
+    "wire_accounting": {
+      "embedding_dim": 384,
+      "wire_dtype": "float16",
+      "raw_bytes_per_packet": 768,
+      "safetensors_bytes_per_packet": 848,
+      "fanin_raw_bytes": 6144,
+      "fanin_safetensors_bytes": 6784,
+      "plato_v1_kv_raw_bytes": 1835008,
+      "plato_v1_kv_framed_bytes": 1835216,
+      "plato_v2_kv_raw_bytes": 2359296,
+      "compression_ratio_vs_v1_kv_raw": 2389.33,
+      "compression_ratio_vs_v1_kv_framed": 2164.17,
+      "compression_ratio_vs_v2_kv_raw": 3072.0,
+      "compression_ratio_vs_v2_kv_framed": 2782.19,
+      "estimated_fanin_transfer_ms": {
+        "n_workers": 8,
+        "bi_encoder_raw_10mbps_ms": 4.9152,
+        "bi_encoder_raw_100mbps_ms": 0.4915,
+        "bi_encoder_raw_1000mbps_ms": 0.0492,
+        "kv_v2_2_25mib_10mbps_ms": 15099.4944,
+        "kv_v2_2_25mib_100mbps_ms": 1509.9494,
+        "kv_v2_2_25mib_1000mbps_ms": 150.9949
+      }
+    },
+    "latency_ms": {
+      "worker_encode_single_median_ms": 6.973,
+      "worker_encode_single_p95_ms": 10.196,
+      "worker_encode_batched_ms_per_item": 4.497,
+      "query_encode_single_median_ms": 5.262,
+      "query_encode_single_p95_ms": 9.585,
+      "coord_8way_cosine_median_ms": 0.0079,
+      "total_parallel_ms": 12.243
+    }
+  },
+  "published_references": {
+    "hidden_dossier_8way_n100": {
+      "platos_key_v1_anchor_smollm2": {
+        "acc": 0.14,
+        "hits": 14,
+        "total": 100,
+        "ci95": [
+          0.0853,
+          0.2214
+        ],
+        "wire_bytes_raw": 1835008,
+        "wire_bytes_framed": 1835216,
+        "note": "Code-only v1 translator zero-shot transfer (11-20% across 4 models)."
+      },
+      "platos_key_v2_anchor_smollm2": {
+        "acc": 0.76,
+        "hits": 76,
+        "total": 100,
+        "ci95": [
+          0.6677,
+          0.8331
+        ],
+        "null_kv_shuffle_acc": 0.12,
+        "wire_bytes_raw": 2359296,
+        "note": "Multi-domain v2 translator on Qwen2.5-3B receiver (cross-family peaks at 87.5% Qwen2.5-3B / 85.0% Qwen2.5-1.5B)."
+      },
+      "english_48tok_summary_n40": {
+        "acc": 1.0,
+        "hits": 40,
+        "total": 40,
+        "ci95": [
+          0.9124,
+          1.0
+        ],
+        "total_parallel_ms": 510.0,
+        "note": "SmolLM2-1.7B 48-token summary scored by Qwen2.5-1.5B."
+      }
+    },
+    "mbpp_8way_n150": {
+      "platos_key_v1_mixed_10family": {
+        "intact_acc": 0.8667,
+        "intact_hits": 130,
+        "intact_total": 150,
+        "stripped_acc": 0.6667,
+        "stripped_hits": 100,
+        "stripped_total": 150,
+        "parallel_compute_ms": 164.9,
+        "coord_ms": 94.2,
+        "wire_bytes_framed": 1835216
+      },
+      "english_64tok_n80": {
+        "intact_acc": 0.8875,
+        "intact_hits": 71,
+        "intact_total": 80,
+        "stripped_acc": 0.65,
+        "stripped_hits": 52,
+        "stripped_total": 80,
+        "total_parallel_ms": 558.6,
+        "coord_ms": 188.5
+      }
+    }
+  },
+  "elapsed_secs": 66.948,
+  "hidden_dossier_8way_symmetric_no_prefix": {
+    "task": "level2b_hidden_dossier_8way",
+    "model": "BAAI/bge-small-en-v1.5",
+    "device": "mps (arm64 / Apple Silicon)",
+    "query_instruction": "",
+    "n_tasks": 100,
+    "n_workers": 8,
+    "n_unique_dossiers": 120,
+    "random_chance": 0.125,
+    "routing_8way": {
+      "acc": 1.0,
+      "hits": 100,
+      "total": 100,
+      "ci95": [
+        0.963,
+        1.0
+      ],
+      "mrr": 1.0,
+      "mean_margin": 0.1425,
+      "coord_ms": 0.008
+    },
+    "null_shuffle_ablation": {
+      "acc": 0.15,
+      "hits": 15,
+      "total": 100,
+      "ci95": [
+        0.0931,
+        0.2328
+      ],
+      "mrr": 0.3462,
+      "mean_margin": 0.1425,
+      "coord_ms": 0.0081
+    },
+    "null_gaussian_ablation": {
+      "acc": 0.18,
+      "hits": 18,
+      "total": 100,
+      "ci95": [
+        0.117,
+        0.2667
+      ],
+      "mrr": 0.4038,
+      "mean_margin": 0.0372,
+      "coord_ms": 0.0077
+    },
+    "full_pool_retrieval": {
+      "pool_size": 120,
+      "r_at_1": 1.0,
+      "r_at_1_hits": 100,
+      "r_at_1_ci95": [
+        0.963,
+        1.0
+      ],
+      "r_at_5": 1.0,
+      "r_at_5_hits": 100,
+      "total": 100,
+      "mrr": 1.0,
+      "mean_margin": 0.0761,
+      "coord_ms": 0.0307
+    },
+    "prototype_routing": {
+      "domain_prototypes": {
+        "n_prototypes": 16,
+        "random_chance": 0.0625,
+        "acc": 1.0,
+        "hits": 100,
+        "total": 100,
+        "ci95": [
+          0.963,
+          1.0
+        ],
+        "mrr": 1.0,
+        "mean_margin": 0.0681,
+        "coord_ms": 0.0116
+      },
+      "city_prototypes": {
+        "n_prototypes": 20,
+        "random_chance": 0.05,
+        "acc": 0.98,
+        "hits": 98,
+        "total": 100,
+        "ci95": [
+          0.93,
+          0.9945
+        ],
+        "mrr": 0.99,
+        "mean_margin": 0.0463,
+        "coord_ms": 0.0127
+      }
+    },
+    "quantization": {
+      "documents": {
+        "n_packets": 120,
+        "dim": 384,
+        "dtype": "float16",
+        "raw_bytes_per_packet": 768,
+        "safetensors_bytes_per_packet": 848,
+        "fp16_cosine_fidelity_mean": 1.0,
+        "fp16_cosine_fidelity_min": 1.0
+      },
+      "queries": {
+        "n_packets": 100,
+        "dim": 384,
+        "dtype": "float16",
+        "raw_bytes_per_packet": 768,
+        "safetensors_bytes_per_packet": 848,
+        "fp16_cosine_fidelity_mean": 1.0,
+        "fp16_cosine_fidelity_min": 1.0
+      }
+    },
+    "wire_accounting": {
+      "embedding_dim": 384,
+      "wire_dtype": "float16",
+      "raw_bytes_per_packet": 768,
+      "safetensors_bytes_per_packet": 848,
+      "fanin_raw_bytes": 6144,
+      "fanin_safetensors_bytes": 6784,
+      "plato_v1_kv_raw_bytes": 1835008,
+      "plato_v1_kv_framed_bytes": 1835216,
+      "plato_v2_kv_raw_bytes": 2359296,
+      "compression_ratio_vs_v1_kv_raw": 2389.33,
+      "compression_ratio_vs_v1_kv_framed": 2164.17,
+      "compression_ratio_vs_v2_kv_raw": 3072.0,
+      "compression_ratio_vs_v2_kv_framed": 2782.19,
+      "estimated_fanin_transfer_ms": {
+        "n_workers": 8,
+        "bi_encoder_raw_10mbps_ms": 4.9152,
+        "bi_encoder_raw_100mbps_ms": 0.4915,
+        "bi_encoder_raw_1000mbps_ms": 0.0492,
+        "kv_v2_2_25mib_10mbps_ms": 15099.4944,
+        "kv_v2_2_25mib_100mbps_ms": 1509.9494,
+        "kv_v2_2_25mib_1000mbps_ms": 150.9949
+      }
+    },
+    "latency_ms": {
+      "worker_encode_single_median_ms": 5.857,
+      "worker_encode_single_p95_ms": 10.591,
+      "worker_encode_batched_ms_per_item": 0.573,
+      "query_encode_single_median_ms": 5.684,
+      "query_encode_single_p95_ms": 22.569,
+      "coord_8way_cosine_median_ms": 0.008,
+      "total_parallel_ms": 11.549
+    }
+  },
+  "mbpp_8way": {
+    "task": "level2a_mbpp_sanitized_test_8way",
+    "model": "BAAI/bge-small-en-v1.5",
+    "device": "mps (arm64 / Apple Silicon)",
+    "query_instruction": "Represent this sentence for searching relevant passages: ",
+    "n_tasks": 150,
+    "n_workers": 8,
+    "random_chance": 0.125,
+    "intact": {
+      "acc": 0.9333,
+      "hits": 140,
+      "total": 150,
+      "ci95": [
+        0.8816,
+        0.9634
+      ],
+      "mrr": 0.9636,
+      "mean_margin": 0.1299,
+      "coord_ms": 0.0078
+    },
+    "stripped": {
+      "acc": 0.3733,
+      "hits": 56,
+      "total": 150,
+      "ci95": [
+        0.3,
+        0.453
+      ],
+      "mrr": 0.5652,
+      "mean_margin": 0.0167,
+      "coord_ms": 0.0078
+    },
+    "null_shuffle_ablation": {
+      "acc": 0.14,
+      "hits": 21,
+      "total": 150,
+      "ci95": [
+        0.0934,
+        0.2046
+      ],
+      "mrr": 0.3429,
+      "mean_margin": 0.1299,
+      "coord_ms": 0.0079
+    },
+    "null_gaussian_ablation": {
+      "acc": 0.1,
+      "hits": 15,
+      "total": 150,
+      "ci95": [
+        0.0615,
+        0.1584
+      ],
+      "mrr": 0.3138,
+      "mean_margin": 0.0307,
+      "coord_ms": 0.0078
+    },
+    "quantization": {
+      "n_packets": 257,
+      "dim": 384,
+      "dtype": "float16",
+      "raw_bytes_per_packet": 768,
+      "safetensors_bytes_per_packet": 848,
+      "fp16_cosine_fidelity_mean": 1.0,
+      "fp16_cosine_fidelity_min": 1.0
+    },
+    "latency_ms": {
+      "worker_encode_single_median_ms": 3.887,
+      "worker_encode_batched_ms_per_item": 1.136,
+      "stripped_encode_batched_ms_per_item": 1.222,
+      "query_encode_single_median_ms": 3.652,
+      "coord_8way_cosine_median_ms": 0.0078,
+      "total_parallel_ms": 7.547
+    }
+  }
+}

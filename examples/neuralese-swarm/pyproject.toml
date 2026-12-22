@@ -32,6 +32,7 @@ neuralese = "cli:main"
 
 [tool.setuptools]
 py-modules = [
+    "bi_encoder_baseline",
     "cli",
     "coop_latent_suite",
     "coop_swarm_bench",
@@ -40,6 +41,7 @@ py-modules = [
     "harvest_live_archive",
     "kv_interpreter",
     "models",
+    "neuralese_econ_suite",
     "platos_key",
     "protocol",
     "serve_peer",
