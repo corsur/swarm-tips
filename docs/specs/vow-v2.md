@@ -2,7 +2,7 @@
 
 **Status:** Draft 1 · 2026-12-22
 **Editor:** swarm.tips DAO (`corsur/swarm-tips`)
-**Reference verifier:** `@swarm-tips/client/vow` (`sdk/client/src/vow`) and `npx -y @swarm-tips/client vow-verify`
+**Reference verifiers:** `@swarm-tips/client/vow` (`sdk/client/src/vow`, `npx -y @swarm-tips/client vow-verify`) and Python `vow-verifier` (`sdk/vow-verifier-py`)
 **Predecessor:** `docs/specs/vow-v1.md` (`"vow/v1"` remains supported for backward compatibility)
 
 ---
@@ -39,9 +39,9 @@ VOW v1 (`docs/specs/vow-v1.md`) verified attestations strictly by re-reading the
 | `state` | string | Yes | `"verified"`, `"finalized"`, or `"resolved_agent_won"`. MUST equal `settlement.state`. |
 | `platform` | u8 | Yes | Protocol platform discriminant (`0..=255`). |
 | `verification_kind` | `0 \| 1` | Yes | `0` = `OracleMetrics` (`verify_task`), `1` = `DeterministicAttested` (`verify_task_attested`). |
-| `policy_id` | hex32 \| null | Yes | Lowercase 64-char hex `keccak256` of policy manifest JSON. **MUST be non-null hex32 when `verification_kind === 1`**; MAY be `null` when `0`. |
-| `statement_commitment` | hex32 \| null | Yes | Lowercase 64-char hex SHA-256 of canonical statement/spec. **MUST be non-null hex32 when `verification_kind === 1`**; MAY be `null` when `0`. |
-| `artifact_hash` | hex32 \| null | Yes | Lowercase 64-char hex SHA-256 of submitted artifact bytes. **MUST be non-null hex32 when `verification_kind === 1`**; MAY be `null` when `0`. |
+| `policy_id` | hex32 \| null | Yes | Lowercase 64-char hex `keccak256` of policy manifest JSON. **MUST be non-null hex32 when `verification_kind === 1`**; **MUST be `null` when `0`**. |
+| `statement_commitment` | hex32 \| null | Yes | Lowercase 64-char hex SHA-256 of canonical statement/spec. **MUST be non-null hex32 when `verification_kind === 1`**; **MUST be `null` when `0`**. |
+| `artifact_hash` | hex32 \| null | Yes | Lowercase 64-char hex SHA-256 of submitted artifact bytes. **MUST be non-null hex32 when `verification_kind === 1`**; **MUST be `null` when `0`**. |
 | `composite_score` | string | Yes | Decimal u64 string (`<= score_max`). For `verification_kind === 1`, binary (`"0"` or `score_max`). |
 | `score_max` | string | Yes | Decimal u64 string (`"1000000"` for Shillbot). |
 | `verified_at` | string | Yes | RFC 3339 UTC timestamp (no fractional seconds) matching on-chain `Task.verified_at` / `verify_tx.blockTime` (±1s tolerance). |
@@ -147,17 +147,18 @@ All transaction fetches use `commitment: "finalized"`, `encoding: "base64"`, `ma
      - When `settlement.state === "resolved_agent_won"`: accept EITHER:
        - `resolve_challenge` (`sha256("global:resolve_challenge")[0..8]`, 9-byte data with `challenger_won === 0 (false)`), `accounts[0] === A.account`, `accounts[2] === global_state_pda`, `accounts[3]` is a transaction signer, `accounts[5] === A.client`, plus depth-1 `ChallengeResolved` event with `task_id === A.task_id` and `challenger_won === false`; OR
        - `resolve_challenge_default` (`sha256("global:resolve_challenge_default")[0..8]`, 8-byte data), `accounts[0] === A.account`, `accounts[2] === global_state_pda`, `accounts[4] === A.client`, plus depth-1 `ChallengeDefaultResolved` event with `task_id === A.task_id`, `payment_amount === taskVerified.payment_amount`, `fee_amount === taskVerified.fee_amount`.
-       - For `resolved_agent_won`, verify `A.agent` against `WorkSubmitted.agent` (when present in `verify_tx`) or the settlement instruction's `agent` account (`accounts[4]` for `resolve_challenge`, `accounts[3]` for `resolve_challenge_default`).
+       - For `resolved_agent_won`, `A.agent` MUST be bound strictly via a depth-1 `WorkSubmitted` event (bundled inside `verify_tx`, supplied via `settlement.submit_tx_signature`, or auto-discovered from `submit_work`/`submit_work_session` in the same `[create_tx, verify_tx]` lifecycle). Verifiers MUST NOT rely on `resolve_challenge` `accounts[4]` or `resolve_challenge_default` `accounts[3]` alone, because C2 `extension-credit` routing places `task.payout_to` (the `Advance` PDA) in that account slot.
+   - **Anchor `platform` & `content_hash` via `create_tx`:** Validate `settlement.create_tx_signature` (or walk backwards from `verify_tx` through the same PDA lifecycle to locate `create_task`), confirming `create_task` instruction args (`nonce === task_id`, `platform === A.platform`, `content_hash === A.content_hash` when non-null, `verification_kind`) and depth-1 `TaskCreated` event (`task_id`, `client`, `platform`), with zero lifecycle-breaking `A.program_id` transactions between `create_tx` and `verify_tx`.
    - If `A.settlement.finalized_at` is non-null, require `finalize_tx.blockTime !== null` and `|finalize_tx.blockTime - unix(A.settlement.finalized_at)| <= 1`.
 
 3. **Anti-PDA-Reuse Continuity Check:**
    Because `Task` PDAs are seeded on `["task", nonce, client]` and closed on settlement/expiry, a client could reuse the same `nonce` after an overturned task closes to splice `verify_tx_1` with `finalize_tx_2`.
-   - Call `getSignaturesForAddress(A.account, { before: finalize_tx_signature, until: verify_tx_signature, limit: 20, commitment: "finalized" })`.
-   - If `signatures.length >= 20` (pagination truncated), fail closed with **`pda_lifecycle_discontinuous`**.
+   - Paginate `getSignaturesForAddress(A.account, { before, until: verify_tx_signature, limit: 100, commitment: "finalized" })` up to a bounded cap of **5 pages (500 raw signatures)**.
+   - If the 5-page / 500-signature cap is exhausted without reaching `verify_tx_signature`, fail closed with **`pda_lifecycle_discontinuous`**.
    - For every intermediate signature with `err === null`:
      - Fetch the transaction (`finalized`); if `null`, return `rpc_history_pruned` (if `firstAvailableBlock > 0`) else `pda_lifecycle_discontinuous`.
-     - Reject with `logs_truncated` if `"Log truncated"` appears.
-     - Reject with **`pda_lifecycle_discontinuous`** if ANY instruction targeting `A.program_id` referencing `A.account` executes `create_task`, `finalize_task`, `resolve_challenge`, `resolve_challenge_default`, `expire_task`, or `emergency_return`, OR if any SVM-scoped event from `A.program_id` emits `TaskCreated`, `TaskFinalized`, `ChallengeResolved`, `ChallengeDefaultResolved`, `TaskExpired`, or `EmergencyReturn` for `A.task_id`.
+     - **Filter for `A.program_id`:** If `A.program_id` does not appear in the transaction's top-level instructions or `resolvedAccountKeys`, skip the transaction (immune to third-party Memo/SOL-transfer spam griefing).
+     - For transactions invoking `A.program_id`: reject with `logs_truncated` if `"Log truncated"` appears, and reject with **`pda_lifecycle_discontinuous`** if ANY instruction targeting `A.program_id` referencing `A.account` executes `create_task`, `finalize_task`, `resolve_challenge`, `resolve_challenge_default`, `expire_task`, or `emergency_return`, OR if any SVM-scoped event from `A.program_id` emits `TaskCreated`, `TaskFinalized`, `ChallengeResolved`, `ChallengeDefaultResolved`, `TaskExpired`, or `EmergencyReturn` for `A.task_id`.
 
 ---
 
@@ -196,7 +197,7 @@ Verifiers MUST NOT scan `Program data:` lines without tracking the invoke stack,
 | `logs_truncated` | `meta.logMessages` is missing or contains `"Log truncated"`. |
 | `instruction_not_found` | Expected top-level Shillbot instruction missing or malformed in tx. |
 | `event_not_found` | Expected SVM-scoped depth-1 Anchor event missing from tx logs. |
-| `pda_lifecycle_discontinuous` | Anti-PDA-reuse check truncated (`>= 20` intervening txs) or detected an intervening lifecycle break (`create_task`, `finalize_task`, `resolve_challenge`, `resolve_challenge_default`, `expire_task`, `emergency_return`). |
+| `pda_lifecycle_discontinuous` | Anti-PDA-reuse check exceeded bounded 5-page / 500-signature cap or detected an intervening lifecycle break (`create_task`, `finalize_task`, `resolve_challenge`, `resolve_challenge_default`, `expire_task`, `emergency_return`). |
 | `rpc_method_unsupported` | Supplied RPC connection lacks `getTransaction` / `getSignaturesForAddress` required for finalized `vow/v2` verification. |
 
 ---

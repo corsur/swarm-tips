@@ -133,21 +133,15 @@ export function checkSchemaV2(input: unknown): FailureReason | null {
     }
     if (!isHex32(a.artifact_hash)) return "schema_invalid:artifact_hash";
   } else {
-    if (a.policy_id !== null && a.policy_id !== undefined && !isHex32(a.policy_id)) {
+    // P1-02: vk=0 (OracleMetrics) does NOT commit to AttestationCert preimage fields on-chain;
+    // forbid non-null vk=1-only fields so verifiers cannot be spoofed with unanchored hashes.
+    if (a.policy_id !== null && a.policy_id !== undefined) {
       return "schema_invalid:policy_id";
     }
-    if (
-      a.statement_commitment !== null &&
-      a.statement_commitment !== undefined &&
-      !isHex32(a.statement_commitment)
-    ) {
+    if (a.statement_commitment !== null && a.statement_commitment !== undefined) {
       return "schema_invalid:statement_commitment";
     }
-    if (
-      a.artifact_hash !== null &&
-      a.artifact_hash !== undefined &&
-      !isHex32(a.artifact_hash)
-    ) {
+    if (a.artifact_hash !== null && a.artifact_hash !== undefined) {
       return "schema_invalid:artifact_hash";
     }
   }

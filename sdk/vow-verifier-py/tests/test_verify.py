@@ -146,10 +146,45 @@ def test_discriminator_is_deterministic():
 # ----- step 2-5+7 on-chain (mocked RPC) -----------------------------
 
 
-def _stub_rpc(account: Optional[Tuple[str, bytes]]):
-    def fetch(_b58: str):
+_MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+_HAPPY_ORACLE_FEED = "11111111111111111111111111111115"
+
+
+def _build_global_state_bytes(
+    *,
+    authority: str = "11111111111111111111111111111116",
+    oracle_authority: str = "11111111111111111111111111111117",
+    switchboard_feed: str = _HAPPY_ORACLE_FEED,
+) -> bytes:
+    import base58 as _b58
+
+    body = bytearray(219)
+    body[8:40] = _b58.b58decode(authority)
+    body[119:151] = _b58.b58decode(oracle_authority)
+    body[154:186] = _b58.b58decode(switchboard_feed)
+    return anchor_discriminator("GlobalState") + bytes(body)
+
+
+def _stub_rpc(
+    account: Optional[Tuple[str, bytes]],
+    *,
+    genesis_hash: Optional[str] = _MAINNET_GENESIS,
+    include_genesis: bool = True,
+    global_state_data: Optional[bytes] = None,
+    include_global_state: bool = True,
+):
+    from vow_verifier import SHILLBOT_PROGRAM_ID, derive_shillbot_global_state_pda
+
+    gs_pda = derive_shillbot_global_state_pda(SHILLBOT_PROGRAM_ID)
+    gs_bytes = global_state_data if global_state_data is not None else _build_global_state_bytes()
+
+    def fetch(b58_addr: str):
+        if include_global_state and b58_addr == gs_pda:
+            return (SHILLBOT_PROGRAM_ID, gs_bytes)
         return account
 
+    if include_genesis:
+        fetch.get_genesis_hash = lambda: genesis_hash  # type: ignore[attr-defined]
     return fetch
 
 
@@ -393,7 +428,8 @@ def test_p2_26_devnet_attestation_rejected_by_default_mainnet_pin():
 
     def tracking_rpc(acct: str):
         nonlocal calls
-        calls += 1
+        if acct == _HAPPY_ACCOUNT:
+            calls += 1
         return base_rpc(acct)
 
     tracking_rpc.get_genesis_hash = (  # type: ignore[attr-defined]
@@ -420,7 +456,8 @@ def test_p2_26_mainnet_attestation_rejects_devnet_rpc_genesis_hash():
 
     def devnet_rpc(acct: str):
         nonlocal calls
-        calls += 1
+        if acct == _HAPPY_ACCOUNT:
+            calls += 1
         return base_rpc(acct)
 
     devnet_rpc.get_genesis_hash = (  # type: ignore[attr-defined]
@@ -468,3 +505,95 @@ def test_med_21_decimal_u64_rejects_oversized_digit_strings_fast():
     assert check_schema(_fixture(score_max="9" * 21)) == "schema_invalid:score_max"
 
 
+
+
+# ----- P2-04: unconditional get_genesis_hash, oracle_feed, and Extension wiring -----
+
+
+def test_p2_04_missing_get_genesis_hash_fails_closed():
+    """RPC fetchers lacking get_genesis_hash MUST fail closed (never silently skip cluster pin)."""
+    rpc_no_genesis = _stub_rpc(
+        (_SHILLBOT_PROGRAM_ID, _build_happy_account_bytes()),
+        include_genesis=False,
+    )
+    verdict = verify_v1(_happy_attestation(), SHILLBOT_PROTOCOL, rpc_no_genesis)
+    assert verdict["valid"] is False
+    assert verdict["failure_reason"] == "network_mismatch"
+
+
+def test_p2_04_oracle_feed_verified_against_global_state():
+    # Spoofed oracle_feed that does not match GlobalState.switchboard_feed/oracle_authority/authority MUST fail!
+    bad_feed_att = _happy_attestation(oracle_feed="11111111111111111111111111111119")
+    verdict = verify_v1(bad_feed_att, SHILLBOT_PROTOCOL, _happy_rpc())
+    assert verdict["valid"] is False
+    assert verdict["failure_reason"] == "field_mismatch:oracle_feed"
+
+    # Missing GlobalState when oracle_feed is non-null MUST fail closed!
+    rpc_no_gs = _stub_rpc(
+        (_SHILLBOT_PROGRAM_ID, _build_happy_account_bytes()),
+        include_global_state=False,
+    )
+    verdict_no_gs = verify_v1(_happy_attestation(), SHILLBOT_PROTOCOL, rpc_no_gs)
+    assert verdict_no_gs["valid"] is False
+    assert verdict_no_gs["failure_reason"] == "field_mismatch:oracle_feed"
+
+    # oracle_feed=None succeeds without requiring GlobalState
+    null_feed_att = _happy_attestation(oracle_feed=None)
+    assert verify_v1(null_feed_att, SHILLBOT_PROTOCOL, rpc_no_gs)["valid"] is True
+
+
+def test_p2_04_wired_extension_decoder_verifies_real_devnet_pda():
+    import base64
+    from vow_verifier import (
+        EXTENSION_REGISTRY_PROGRAM_ID,
+        derive_extension_pda,
+        verify_vow,
+    )
+
+    real_b64 = (
+        "jbd+KhftCwWoRiwGfwms/EriH89VTKrVNRnA02kf0yLikuVftJPCQ5azt3iMmNnp+2hG"
+        "XMiDkChIC/TXJfvXpZ6D8YT57eObAEBLTAAAAAAAyR4fagAAAAD/AAAAAAAAAAAAAAAA"
+        "AAAAAA=="
+    )
+    raw = base64.b64decode(real_b64)
+    extender = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY"
+    recipient = "B9H6dLnZNrYa6Gkho8TsKo7nRKgpuK7SSYBbHNC4qiY2"
+    pda = derive_extension_pda(extender, recipient, EXTENSION_REGISTRY_PROGRAM_ID)
+    assert pda == "4gAYnHAChB6PMroRa6Rv7C2MTkf86R2f6qqe6kbWwvSZ"
+
+    created_iso = (
+        datetime.fromtimestamp(1_780_424_393, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    ext_att = {
+        "version": "vow/v1",
+        "network": "devnet",
+        "program_id": EXTENSION_REGISTRY_PROGRAM_ID,
+        "account": pda,
+        "account_kind": "Extension",
+        "task_id": "0",
+        "client": extender,
+        "agent": recipient,
+        "state": "active",
+        "platform": 0,
+        "composite_score": "5000000",
+        "score_max": "5000000",
+        "verified_at": created_iso,
+        "verification_hash": "0" * 64,
+        "content_hash": "0" * 64,
+        "content_id_hash": "0" * 64,
+        "oracle_feed": None,
+    }
+
+    rpc_devnet = _stub_rpc(
+        (EXTENSION_REGISTRY_PROGRAM_ID, raw),
+        genesis_hash="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+        include_global_state=False,
+    )
+    ok = verify_vow(ext_att, None, rpc_devnet, expected_network="devnet")
+    assert ok["valid"] is True
+
+    # Mutating recipient or PDA fails closed
+    bad_pda = dict(ext_att, account="11111111111111111111111111111112")
+    bad_verdict = verify_vow(bad_pda, None, rpc_devnet, expected_network="devnet")
+    assert bad_verdict["valid"] is False
+    assert bad_verdict["failure_reason"] == "pda_mismatch"

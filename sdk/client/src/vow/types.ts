@@ -144,6 +144,7 @@ export interface VowVerificationChecks {
   statement_hash_verified?: boolean;
   artifact_hash_verified?: boolean;
   continuity_verified?: boolean;
+  create_slot?: number;
   verify_slot?: number;
   finalize_slot?: number;
 }

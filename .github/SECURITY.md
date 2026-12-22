@@ -59,3 +59,12 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 - Verified fixes in explicitly **`in_scope`** (`prod_code`) components earn EigenTrust weight (`low` `1.0`, `medium` `2.0`, `high` `3.5`, `critical` `5.0`), `Reputable` tier standing, and SOL payout settled via `shillbot_admin` (`docs/payouts.md`).
 - Findings in **`pre_audit`**, **`out_of_scope`**, **`example`**, or **`doc`** components are **not eligible for cash SOL bug bounties** (`0 SOL`; helpful private reports may receive non-weighted badge provenance `weight: 0.0`).
 - Publicly disclosed issues without prior private coordination are ineligible for bug-bounty SOL payouts or EigenTrust credit.
+
+## Good-Faith Security Research Safe Harbor (Disclose.io / CFAA / DMCA)
+
+When conducting vulnerability research in good faith strictly against **`in_scope`** components and following this policy, we consider your activities **authorized** under the Computer Fraud and Abuse Act (CFAA), the Digital Millennium Copyright Act (DMCA) anti-circumvention provisions, and applicable international equivalents. We will not initiate or support legal action against you for accidental, good-faith violations of this policy, and if a third party initiates legal action regarding authorized research under this policy, we will take steps to make known that your actions were conducted in compliance with it.
+
+To remain within Safe Harbor, researchers MUST:
+- Test only against **`in_scope`** targets (preferring local builds, devnet, or testnet whenever possible) and avoid disrupting production availability (no DoS/DDoS, spam, or social engineering).
+- Never access, exfiltrate, modify, or destroy other users' funds, private keys, or non-public personal data — stop immediately and report if a vulnerability exposes sensitive data or funds, using only the minimum proof-of-concept necessary to demonstrate impact.
+- Report findings promptly through our official private channels above and allow reasonable remediation time before any public disclosure.

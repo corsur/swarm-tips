@@ -745,6 +745,62 @@ function encodeResolveChallengeIxData(challengerWon: boolean): Uint8Array {
   return out;
 }
 
+function encodeCreateTaskIxData(args: {
+  nonce: bigint;
+  escrow_lamports?: bigint;
+  content_hash: string;
+  deadline?: bigint;
+  submit_margin?: bigint;
+  claim_buffer?: bigint;
+  platform: number;
+  verification_kind?: number;
+}): Uint8Array {
+  const out = new Uint8Array(95);
+  out.set(SHILLBOT_INSTRUCTION_DISCRIMINATORS.create_task, 0);
+  const view = new DataView(out.buffer);
+  view.setBigUint64(8, args.nonce, true);
+  view.setBigUint64(16, args.escrow_lamports ?? 10_000_000n, true);
+  out.set(hexToBytes(args.content_hash), 24);
+  view.setBigInt64(56, args.deadline ?? BigInt(V2_VERIFIED_AT_SECS + 86_400), true);
+  view.setBigInt64(64, args.submit_margin ?? 600n, true);
+  view.setBigInt64(72, args.claim_buffer ?? 1_200n, true);
+  out[80] = args.platform;
+  // overrides [81..93] = 0, requires_approval [93] = 0
+  out[94] = args.verification_kind ?? (args.platform === 10 || args.platform === 11 ? 1 : 0);
+  return out;
+}
+
+function encodeSubmitWorkIxData(
+  kind: "submit_work" | "submit_work_session" = "submit_work",
+  contentId = "gs://shillbot-artifacts/demo-proof.ndjson.zst",
+): Uint8Array {
+  const body = new TextEncoder().encode(contentId);
+  const out = new Uint8Array(12 + body.length);
+  out.set(SHILLBOT_INSTRUCTION_DISCRIMINATORS[kind], 0);
+  new DataView(out.buffer).setUint32(8, body.length, true);
+  out.set(body, 12);
+  return out;
+}
+
+function encodeTaskCreatedEventLog(args: {
+  task_id: bigint;
+  client: string;
+  escrow_lamports?: bigint;
+  deadline?: bigint;
+  platform: number;
+}): string {
+  const buf = new Uint8Array(81);
+  buf.set(SHILLBOT_EVENT_DISCRIMINATORS.TaskCreated, 0);
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(8, args.task_id, true);
+  buf.set(bs58.decode(args.client), 16);
+  view.setBigUint64(48, args.escrow_lamports ?? 10_000_000n, true);
+  view.setBigInt64(56, args.deadline ?? BigInt(V2_VERIFIED_AT_SECS + 86_400), true);
+  // task_nonce [64..80] = 0
+  buf[80] = args.platform;
+  return `Program data: ${Buffer.from(buf).toString("base64")}`;
+}
+
 function encodeTaskVerifiedEventLog(args: {
   task_id: bigint;
   composite_score: bigint;
@@ -878,9 +934,14 @@ const V2_FINALIZED_AT_SECS = V2_VERIFIED_AT_SECS + 600;
 const V2_FINALIZED_AT_ISO = new Date(V2_FINALIZED_AT_SECS * 1000)
   .toISOString()
   .replace(/\.\d+Z$/, "Z");
+const V2_CREATE_SIG = makeSig(0x30);
+const V2_SUBMIT_SIG = makeSig(0x2f);
 const V2_VERIFY_SIG = makeSig(0x31);
 const V2_FINALIZE_SIG = makeSig(0x32);
 const V2_INTERVENING_SIG = makeSig(0x33);
+const V2_CLIENT_STATE_PDA = makePubkey(0x29);
+const V2_AGENT_STATE_PDA = makePubkey(0x2a);
+const V2_MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
 const V2_CERT_DIGEST = computeAttestationCertDigest({
   chain: SOLANA_CAIP2_BY_NETWORK.mainnet,
@@ -1068,13 +1129,167 @@ function makeStandardFinalizeTx(opts?: {
   });
 }
 
+function makeStandardCreateTx(opts?: {
+  slot?: number;
+  blockTime?: number;
+  taskId?: bigint;
+  client?: string;
+  platform?: number;
+  contentHash?: string;
+  verificationKind?: number;
+  err?: unknown;
+}) {
+  const platform = opts?.platform ?? 10;
+  const taskId = opts?.taskId ?? V2_TASK_ID;
+  const client = opts?.client ?? V2_CLIENT;
+  const contentHash = opts?.contentHash ?? V2_STATEMENT_SHA;
+  const verificationKind =
+    opts?.verificationKind ?? (platform === 10 || platform === 11 ? 1 : 0);
+  return makeWireTxResponse({
+    slot: opts?.slot ?? 300_000_010,
+    blockTime: opts?.blockTime ?? V2_VERIFIED_AT_SECS - 300,
+    payer: client,
+    instructions: [
+      {
+        programId: SHILLBOT_PROGRAM_ID,
+        keys: [
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_CLIENT_STATE_PDA, isSigner: false, isWritable: true },
+          { pubkey: client, isSigner: true, isWritable: true },
+        ],
+        data: encodeCreateTaskIxData({
+          nonce: taskId,
+          content_hash: contentHash,
+          platform,
+          verification_kind: verificationKind,
+        }),
+      },
+    ],
+    logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+      encodeTaskCreatedEventLog({ task_id: taskId, client, platform }),
+    ]),
+    err: opts?.err ?? null,
+  });
+}
+
+function makeStandardSubmitTx(opts?: {
+  slot?: number;
+  blockTime?: number;
+  taskId?: bigint;
+  agent?: string;
+  contentIdHash?: string;
+  kind?: "submit_work" | "submit_work_session";
+  err?: unknown;
+}) {
+  const kind = opts?.kind ?? "submit_work";
+  const taskId = opts?.taskId ?? V2_TASK_ID;
+  const agent = opts?.agent ?? V2_AGENT;
+  const contentIdHash = opts?.contentIdHash ?? V2_CONTENT_ID_SHA;
+  const keys =
+    kind === "submit_work_session"
+      ? [
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: V2_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+          { pubkey: makePubkey(0x2b), isSigner: false, isWritable: false },
+          { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+        ]
+      : [
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: V2_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+          { pubkey: agent, isSigner: true, isWritable: false },
+        ];
+  return makeWireTxResponse({
+    slot: opts?.slot ?? 300_000_050,
+    blockTime: opts?.blockTime ?? V2_VERIFIED_AT_SECS - 120,
+    payer: kind === "submit_work_session" ? V2_ATTESTER : agent,
+    instructions: [
+      {
+        programId: SHILLBOT_PROGRAM_ID,
+        keys,
+        data: encodeSubmitWorkIxData(kind),
+      },
+    ],
+    logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+      encodeWorkSubmittedEventLog({
+        task_id: taskId,
+        agent,
+        content_id_hash: contentIdHash,
+      }),
+    ]),
+    err: opts?.err ?? null,
+  });
+}
+
+function makeMemoTx(opts?: {
+  slot?: number;
+  blockTime?: number;
+  memoText?: string;
+  truncatedLogs?: boolean;
+}) {
+  const memoBytes = new TextEncoder().encode(opts?.memoText ?? "memo-spam");
+  return makeWireTxResponse({
+    slot: opts?.slot ?? 300_000_120,
+    blockTime: opts?.blockTime ?? V2_VERIFIED_AT_SECS + 30,
+    payer: V2_CHALLENGER,
+    instructions: [
+      {
+        programId: V2_MEMO_PROGRAM_ID,
+        keys: [
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: false },
+          { pubkey: V2_CHALLENGER, isSigner: true, isWritable: true },
+        ],
+        data: memoBytes,
+      },
+    ],
+    logMessages: opts?.truncatedLogs
+      ? [
+          `Program ${V2_MEMO_PROGRAM_ID} invoke [1]`,
+          "Log truncated",
+          `Program ${V2_MEMO_PROGRAM_ID} success`,
+        ]
+      : encodeProgramFrame(V2_MEMO_PROGRAM_ID, []),
+  });
+}
+
 function makeV2MockRpc(args: {
   genesisHash?: string;
   accountInfo?: { owner: string; data: Uint8Array } | null;
   txs?: Record<string, unknown | null>;
+  /** Intervening signatures between verify_tx and finalize_tx (newest-first). */
   signatures?: Array<{ signature: string; slot: number; err: unknown; blockTime?: number | null }>;
+  /** Optional full PDA signature history (newest-first); when omitted, synthesized from finalize + signatures + verify + preVerify + create. */
+  allSignatures?: Array<{ signature: string; slot: number; err: unknown; blockTime?: number | null }>;
+  /** Optional pre-verify signatures between create_tx and verify_tx (newest-first). */
+  preVerifySignatures?: Array<{ signature: string; slot: number; err: unknown; blockTime?: number | null }>;
+  /** Optional default create_tx override (pass null to omit create_tx entirely). */
+  createTx?: unknown | null;
   firstAvailableBlock?: number;
 }): VowRpcConnection {
+  const txs: Record<string, unknown | null> = { ...(args.txs ?? {}) };
+  if (args.createTx !== null && !(V2_CREATE_SIG in txs)) {
+    txs[V2_CREATE_SIG] = args.createTx ?? makeStandardCreateTx();
+  }
+
+  const orderedHistory: Array<{
+    signature: string;
+    slot: number;
+    err: unknown;
+    blockTime?: number | null;
+  }> =
+    args.allSignatures ??
+    [
+      { signature: V2_FINALIZE_SIG, slot: 300_000_250, err: null },
+      ...(args.signatures ?? []),
+      { signature: V2_VERIFY_SIG, slot: 300_000_100, err: null },
+      ...(args.preVerifySignatures ?? []),
+      ...(args.createTx === null
+        ? []
+        : [{ signature: V2_CREATE_SIG, slot: 300_000_010, err: null }]),
+    ];
+
   return {
     rpcEndpoint: "mock://vow-v2",
     async getGenesisHash() {
@@ -1088,13 +1303,26 @@ function makeV2MockRpc(args: {
       };
     },
     async getTransaction(sig: string) {
-      if (args.txs && sig in args.txs) {
-        return args.txs[sig];
+      if (sig in txs) {
+        return txs[sig];
       }
       return null;
     },
-    async getSignaturesForAddress() {
-      return args.signatures ?? [];
+    async getSignaturesForAddress(_addr, opts) {
+      let startIdx = 0;
+      if (opts?.before) {
+        const beforeIdx = orderedHistory.findIndex((s) => s.signature === opts.before);
+        startIdx = beforeIdx === -1 ? orderedHistory.length : beforeIdx + 1;
+      }
+      const out: Array<{ signature: string; slot: number; err: unknown; blockTime?: number | null }> = [];
+      const limit = opts?.limit ?? 1000;
+      for (let i = startIdx; i < orderedHistory.length && out.length < limit; i++) {
+        if (opts?.until && orderedHistory[i].signature === opts.until) {
+          break;
+        }
+        out.push(orderedHistory[i]);
+      }
+      return out;
     },
     async getFirstAvailableBlock() {
       return args.firstAvailableBlock ?? 0;
@@ -1438,6 +1666,7 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       oracle_feed: V2_ATTESTER,
     });
     const rpc = makeV2MockRpc({
+      createTx: makeStandardCreateTx({ platform: 3, verificationKind: 0 }),
       txs: {
         [V2_VERIFY_SIG]: makeStandardVerifyTx({
           kind: "verify_task",
@@ -1641,17 +1870,23 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       expect(spliceVerdict.failure_reason).toBe("pda_lifecycle_discontinuous");
     }
 
-    // 2. Truncated getSignaturesForAddress (len === 20) -> fail closed
+    // 2. Exceeding bounded 5-page / 500-signature pagination cap -> fail closed
     const rpcTruncated = makeV2MockRpc({
       txs: {
         [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
         [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
       },
-      signatures: Array.from({ length: 20 }, (_, i) => ({
-        signature: makeSig(0x40 + i),
-        slot: 300_000_110 + i,
-        err: { InstructionError: [0, "Custom"] },
-      })),
+      signatures: Array.from({ length: 505 }, (_, i) => {
+        const raw = new Uint8Array(64);
+        raw[0] = 0x50;
+        raw[1] = (i >> 8) & 0xff;
+        raw[2] = i & 0xff;
+        return {
+          signature: bs58.encode(raw),
+          slot: 300_000_110 + i,
+          err: { InstructionError: [0, "Custom"] },
+        };
+      }),
     });
     const truncVerdict = await verifyV2(att, shillbotProtocol, rpcTruncated);
     expect(truncVerdict.valid).toBe(false);
@@ -1785,6 +2020,345 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
     expect(unsignedVerdict.valid).toBe(false);
     if (!unsignedVerdict.valid) {
       expect(unsignedVerdict.failure_reason).toBe("instruction_not_found");
+    }
+  });
+
+  it("[P1-02a] anchors platform & content_hash via create_tx (explicit & discovered) and rejects vk=0 preimage spoofing", async () => {
+    // 1. Relabeling a vk=0 Twitter task (platform=3) as LeanProof (platform=10) fails offline immediately
+    const legacyHash = "e".repeat(64);
+    const twitterRelabeledAsLean = makeV2Attestation({
+      platform: 10,
+      verification_kind: 0,
+      policy_id: null,
+      statement_commitment: null,
+      artifact_hash: null,
+      composite_score: "850000",
+      verification_hash: legacyHash,
+      content_id_hash: null,
+      oracle_feed: V2_ATTESTER,
+    });
+    expect(verifyV2Offline(twitterRelabeledAsLean)).toMatchObject({
+      ok: false,
+      reason: "field_mismatch:platform",
+    });
+
+    // 2. Relabeling an OnChainAction vk=1 task (platform=11 on-chain) as LeanProof (platform=10 on wire)
+    //    MUST fail with field_mismatch:platform both WITH and WITHOUT create_tx_signature!
+    const onchainAsLeanAtt = makeV2Attestation({
+      platform: 10,
+      settlement: {
+        state: "finalized",
+        create_tx_signature: V2_CREATE_SIG,
+        verify_tx_signature: V2_VERIFY_SIG,
+        finalize_tx_signature: V2_FINALIZE_SIG,
+        payment_amount: "9500000",
+        fee_amount: "500000",
+        finalized_at: V2_FINALIZED_AT_ISO,
+      },
+    });
+    const onchainCreateRpc = makeV2MockRpc({
+      createTx: makeStandardCreateTx({ platform: 11, verificationKind: 1 }),
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+    });
+    const explicitPlatformFail = await verifyV2(onchainAsLeanAtt, shillbotProtocol, onchainCreateRpc);
+    expect(explicitPlatformFail.valid).toBe(false);
+    if (!explicitPlatformFail.valid) {
+      expect(explicitPlatformFail.failure_reason).toBe("field_mismatch:platform");
+    }
+
+    // Even if attacker strips create_tx_signature from the wire receipt, backward discovery catches it!
+    const strippedCreateAtt = makeV2Attestation({ platform: 10 });
+    const discoveredPlatformFail = await verifyV2(strippedCreateAtt, shillbotProtocol, onchainCreateRpc);
+    expect(discoveredPlatformFail.valid).toBe(false);
+    if (!discoveredPlatformFail.valid) {
+      expect(discoveredPlatformFail.failure_reason).toBe("field_mismatch:platform");
+    }
+
+    // 3. Relabeling a Twitter vk=0 task (platform=3 on-chain) as YouTube (platform=0 on wire) fails!
+    const twitterAsYoutubeAtt = makeV2Attestation({
+      platform: 0,
+      verification_kind: 0,
+      policy_id: null,
+      statement_commitment: null,
+      artifact_hash: null,
+      composite_score: "850000",
+      verification_hash: legacyHash,
+      content_id_hash: null,
+      oracle_feed: V2_ATTESTER,
+    });
+    const twitterRpc = makeV2MockRpc({
+      createTx: makeStandardCreateTx({ platform: 3, verificationKind: 0 }),
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({
+          kind: "verify_task",
+          score: 850_000n,
+          verificationHash: legacyHash,
+          m2WorkSubmitted: false,
+        }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+    });
+    const twitterFail = await verifyV2(twitterAsYoutubeAtt, shillbotProtocol, twitterRpc);
+    expect(twitterFail.valid).toBe(false);
+    if (!twitterFail.valid) {
+      expect(twitterFail.failure_reason).toBe("field_mismatch:platform");
+    }
+
+    // 4. Mutating content_hash in a finalized receipt fails against create_task instruction args!
+    const badContentHashAtt = makeV2Attestation({ content_hash: "d".repeat(64) });
+    const goodRpc = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+      },
+    });
+    const badContentHashVerdict = await verifyV2(badContentHashAtt, shillbotProtocol, goodRpc);
+    expect(badContentHashVerdict.valid).toBe(false);
+    if (!badContentHashVerdict.valid) {
+      expect(badContentHashVerdict.failure_reason).toBe("field_mismatch:content_hash");
+    }
+
+    // 5. vk=0 MUST forbid non-null policy_id / statement_commitment / artifact_hash (anti-spoofing!)
+    const baseVk0 = makeV2Attestation({
+      platform: 3,
+      verification_kind: 0,
+      policy_id: null,
+      statement_commitment: null,
+      artifact_hash: null,
+      composite_score: "850000",
+      verification_hash: legacyHash,
+      content_id_hash: null,
+      oracle_feed: V2_ATTESTER,
+    });
+    expect(checkSchemaV2({ ...baseVk0, policy_id: LEAN_POLICY_V8_ID })).toBe(
+      "schema_invalid:policy_id",
+    );
+    expect(checkSchemaV2({ ...baseVk0, statement_commitment: V2_STATEMENT_SHA })).toBe(
+      "schema_invalid:statement_commitment",
+    );
+    expect(checkSchemaV2({ ...baseVk0, artifact_hash: V2_ARTIFACT_SHA })).toBe(
+      "schema_invalid:artifact_hash",
+    );
+    expect(
+      verifyV2Offline({ ...baseVk0, statement_commitment: V2_STATEMENT_SHA }, shillbotProtocol, {
+        statementBytes: V2_STATEMENT_BYTES,
+      }),
+    ).toMatchObject({ ok: false, reason: "schema_invalid:statement_commitment" });
+  });
+
+  it("[P1-02b] binds resolved_agent_won agent via submit_tx WorkSubmitted for extension-credit Advance PDA and rejects spoofed Advance PDA", async () => {
+    // Non-M2 dispute where submit_work was in a SEPARATE submit_tx (not bundled in verify_tx)
+    // and resolve_challenge accounts[4] is task.payout_to (the extension-credit Advance PDA = V2_PAYOUT_TO).
+    const rcExtensionCreditTx = makeWireTxResponse({
+      slot: 300_000_250,
+      blockTime: V2_FINALIZED_AT_SECS,
+      payer: V2_AUTHORITY,
+      instructions: [
+        {
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGE_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+            { pubkey: V2_AUTHORITY, isSigner: true, isWritable: false },
+            { pubkey: V2_PAYOUT_TO, isSigner: false, isWritable: true }, // extension-credit Advance PDA!
+            { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGER, isSigner: false, isWritable: true },
+            { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+          ],
+          data: encodeResolveChallengeIxData(false),
+        },
+      ],
+      logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+        encodeChallengeResolvedEventLog({
+          task_id: V2_TASK_ID,
+          challenger_won: false,
+          bond_slashed: 20_000_000n,
+        }),
+      ]),
+    });
+
+    const rpc = makeV2MockRpc({
+      txs: {
+        [V2_SUBMIT_SIG]: makeStandardSubmitTx({ agent: V2_AGENT }),
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: false }),
+        [V2_FINALIZE_SIG]: rcExtensionCreditTx,
+      },
+      preVerifySignatures: [{ signature: V2_SUBMIT_SIG, slot: 300_000_050, err: null }],
+    });
+
+    // 1. Real agent with explicit submit_tx_signature -> PASSES even though rcIx.accounts[4] === V2_PAYOUT_TO!
+    const realAgentExplicitAtt = makeV2Attestation({
+      agent: V2_AGENT,
+      state: "resolved_agent_won",
+      settlement: {
+        state: "resolved_agent_won",
+        create_tx_signature: V2_CREATE_SIG,
+        submit_tx_signature: V2_SUBMIT_SIG,
+        verify_tx_signature: V2_VERIFY_SIG,
+        finalize_tx_signature: V2_FINALIZE_SIG,
+        payment_amount: "9500000",
+        fee_amount: "500000",
+        finalized_at: V2_FINALIZED_AT_ISO,
+      },
+    });
+    const okExplicit = await verifyV2(realAgentExplicitAtt, shillbotProtocol, rpc);
+    expect(okExplicit.valid).toBe(true);
+
+    // 2. Real agent with submit_tx auto-discovered from PDA history -> ALSO PASSES!
+    const realAgentAutoAtt = makeV2Attestation({
+      agent: V2_AGENT,
+      state: "resolved_agent_won",
+      settlement: {
+        state: "resolved_agent_won",
+        verify_tx_signature: V2_VERIFY_SIG,
+        finalize_tx_signature: V2_FINALIZE_SIG,
+        payment_amount: "9500000",
+        fee_amount: "500000",
+        finalized_at: V2_FINALIZED_AT_ISO,
+      },
+    });
+    const okAuto = await verifyV2(realAgentAutoAtt, shillbotProtocol, rpc);
+    expect(okAuto.valid).toBe(true);
+
+    // 3. Spoofing the extension-credit Advance PDA (V2_PAYOUT_TO) as a.agent -> MUST FAIL with field_mismatch:agent!
+    const spoofedAdvanceAtt = makeV2Attestation({
+      agent: V2_PAYOUT_TO,
+      state: "resolved_agent_won",
+      settlement: {
+        state: "resolved_agent_won",
+        verify_tx_signature: V2_VERIFY_SIG,
+        finalize_tx_signature: V2_FINALIZE_SIG,
+        payment_amount: "9500000",
+        fee_amount: "500000",
+        finalized_at: V2_FINALIZED_AT_ISO,
+      },
+    });
+    const spoofedVerdict = await verifyV2(spoofedAdvanceAtt, shillbotProtocol, rpc);
+    expect(spoofedVerdict.valid).toBe(false);
+    if (!spoofedVerdict.valid) {
+      expect(spoofedVerdict.failure_reason).toBe("field_mismatch:agent");
+    }
+
+    // 4. Same check for resolve_challenge_default with extension-credit Advance PDA in rcdIx.accounts[3]
+    const rcdExtensionCreditTx = makeWireTxResponse({
+      slot: 300_000_250,
+      blockTime: V2_FINALIZED_AT_SECS,
+      payer: V2_AGENT,
+      instructions: [
+        {
+          programId: SHILLBOT_PROGRAM_ID,
+          keys: [
+            { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGE_PDA, isSigner: false, isWritable: true },
+            { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+            { pubkey: V2_PAYOUT_TO, isSigner: false, isWritable: true }, // extension-credit Advance PDA!
+            { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+            { pubkey: V2_CHALLENGER, isSigner: false, isWritable: true },
+            { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+          ],
+          data: SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge_default,
+        },
+      ],
+      logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+        encodeChallengeDefaultResolvedEventLog({
+          task_id: V2_TASK_ID,
+          payment_amount: 9_500_000n,
+          fee_amount: 500_000n,
+          bond_returned: 20_000_000n,
+        }),
+      ]),
+    });
+    const rpcDefault = makeV2MockRpc({
+      txs: {
+        [V2_SUBMIT_SIG]: makeStandardSubmitTx({ kind: "submit_work_session", agent: V2_AGENT }),
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: false }),
+        [V2_FINALIZE_SIG]: rcdExtensionCreditTx,
+      },
+      preVerifySignatures: [{ signature: V2_SUBMIT_SIG, slot: 300_000_050, err: null }],
+    });
+    expect((await verifyV2(realAgentAutoAtt, shillbotProtocol, rpcDefault)).valid).toBe(true);
+    const spoofedDefault = await verifyV2(spoofedAdvanceAtt, shillbotProtocol, rpcDefault);
+    expect(spoofedDefault.valid).toBe(false);
+    if (!spoofedDefault.valid) {
+      expect(spoofedDefault.failure_reason).toBe("field_mismatch:agent");
+    }
+  });
+
+  it("[P1-02c] survives 25 intervening Memo spam txs (and >100 across multiple pages) while still catching real program_id breaks", async () => {
+    const att = makeV2Attestation();
+    const memoTxs: Record<string, unknown> = {};
+    const memoSigs: Array<{ signature: string; slot: number; err: unknown }> = [];
+    for (let i = 0; i < 25; i++) {
+      const raw = new Uint8Array(64);
+      raw[0] = 0x60;
+      raw[1] = i;
+      const sig = bs58.encode(raw);
+      memoSigs.push({ signature: sig, slot: 300_000_200 - i, err: null });
+      // Include a Memo tx with "Log truncated" to prove non-program_id spam cannot DoS via logs_truncated either
+      memoTxs[sig] = makeMemoTx({
+        slot: 300_000_200 - i,
+        memoText: `grief-memo-${i}`,
+        truncatedLogs: i === 5,
+      });
+    }
+
+    const rpc25Memos = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        ...memoTxs,
+      },
+      signatures: memoSigs,
+    });
+    const memoVerdict = await verifyV2(att, shillbotProtocol, rpc25Memos);
+    expect(memoVerdict.valid).toBe(true);
+    if (memoVerdict.valid) {
+      expect(memoVerdict.checks?.continuity_verified).toBe(true);
+    }
+
+    // Now test multi-page pagination (125 Memo txs across 2 pages of 100) -> STILL PASSES!
+    const multiPageTxs: Record<string, unknown> = {};
+    const multiPageSigs: Array<{ signature: string; slot: number; err: unknown }> = [];
+    for (let i = 0; i < 125; i++) {
+      const raw = new Uint8Array(64);
+      raw[0] = 0x61;
+      raw[1] = i;
+      const sig = bs58.encode(raw);
+      multiPageSigs.push({ signature: sig, slot: 300_000_240 - i, err: null });
+      multiPageTxs[sig] = makeMemoTx({ slot: 300_000_240 - i, memoText: `page-memo-${i}` });
+    }
+    const rpcMultiPage = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        ...multiPageTxs,
+      },
+      signatures: multiPageSigs,
+    });
+    expect((await verifyV2(att, shillbotProtocol, rpcMultiPage)).valid).toBe(true);
+
+    // If a real lifecycle-breaking create_task hides BEHIND 125 Memo txs on page 2, we MUST STILL catch it!
+    const hiddenSpliceSig = makeSig(0x69);
+    const rpcHiddenSplice = makeV2MockRpc({
+      txs: {
+        [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+        [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        ...multiPageTxs,
+        [hiddenSpliceSig]: makeStandardCreateTx({ slot: 300_000_110 }),
+      },
+      signatures: [
+        ...multiPageSigs,
+        { signature: hiddenSpliceSig, slot: 300_000_110, err: null },
+      ],
+    });
+    const hiddenSpliceVerdict = await verifyV2(att, shillbotProtocol, rpcHiddenSplice);
+    expect(hiddenSpliceVerdict.valid).toBe(false);
+    if (!hiddenSpliceVerdict.valid) {
+      expect(hiddenSpliceVerdict.failure_reason).toBe("pda_lifecycle_discontinuous");
     }
   });
 

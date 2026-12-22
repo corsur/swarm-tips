@@ -7,6 +7,8 @@ on:
       - 'sdk/client/**'
       - 'target/idl/**'
       - 'target/types/**'
+      - 'services/mcp-server/server.json'
+      - 'services/mcp-server/registry/**/server.json'
       - '.github/workflows/client-publish.yml'
   workflow_dispatch:
 
@@ -148,3 +150,122 @@ jobs:
           git add skill/client-manifest.json
           git commit -m "chore(release): pin skill/client-manifest.json integrity & source_commit for @swarm-tips/client@${package_version}"
           git push origin main
+
+      - name: Install mcp-publisher
+        run: |
+          set -euo pipefail
+          MCP_PUBLISHER_VERSION="v1.8.16"
+          MCP_PUBLISHER_SHA256="6e2f799550cf843c6fd3350498d56cc49be3dc0af1e6237eb0e6435c7a9d5c05"
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" -o /tmp/mcp-publisher.tar.gz
+          echo "${MCP_PUBLISHER_SHA256}  /tmp/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/mcp-publisher.tar.gz -C /usr/local/bin mcp-publisher
+          chmod +x /usr/local/bin/mcp-publisher
+          rm -f /tmp/mcp-publisher.tar.gz
+
+      - name: Auto-bump & publish MCP Registry server.json manifests
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout -B main origin/main
+
+          # Inspect the immutable MCP Registry; if the current top-level server.json version is
+          # already published with a different @swarm-tips/client package version or manifest metadata,
+          # bump top-level semver patch across all 3 server.json manifests before publishing.
+          action="$(node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const paths = [
+              "services/mcp-server/server.json",
+              "services/mcp-server/registry/shillbot/server.json",
+              "services/mcp-server/registry/coordination-game/server.json",
+            ];
+            const mainManifest = JSON.parse(readFileSync(paths[0], "utf8"));
+            const pkgVer = mainManifest.packages?.[0]?.version;
+            const curVer = mainManifest.version;
+            const bumpPatch = (v) => {
+              const parts = v.split(".").map(Number);
+              if (parts.length !== 3 || parts.some((n) => !Number.isInteger(n))) {
+                throw new Error(`Non-semver server.json version: ${v}`);
+              }
+              return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
+            };
+
+            const res = await fetch("https://registry.modelcontextprotocol.io/v0/servers?search=io.github.corsur%2Fswarm-tips");
+            if (!res.ok) {
+              throw new Error(`MCP Registry lookup failed: HTTP ${res.status}`);
+            }
+            const data = await res.json();
+            const entries = (data.servers ?? []).map((item) => item.server ?? item).filter((s) => s?.name === "io.github.corsur/swarm-tips");
+            const existing = entries.find((s) => s.version === curVer);
+
+            if (!existing) {
+              process.stdout.write("publish");
+              process.exit(0);
+            }
+
+            const existingPkgVer = existing.packages?.find((p) => p.identifier === "@swarm-tips/client")?.version;
+            if (existingPkgVer === pkgVer && existing.description === mainManifest.description) {
+              process.stdout.write("noop");
+              process.exit(0);
+            }
+
+            const publishedVersions = new Set(entries.map((s) => s.version));
+            let nextVer = bumpPatch(curVer);
+            while (publishedVersions.has(nextVer)) {
+              nextVer = bumpPatch(nextVer);
+            }
+            for (const p of paths) {
+              const doc = JSON.parse(readFileSync(p, "utf8"));
+              doc.version = nextVer;
+              writeFileSync(p, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+            }
+            process.stdout.write(`bumped:${nextVer}`);
+          ')"
+
+          echo "MCP Registry sync action: ${action}"
+          if [ "$action" = "noop" ]; then
+            echo "MCP Registry manifests are already published and up to date."
+            exit 0
+          fi
+
+          (cd services/mcp-server && mcp-publisher validate)
+          (cd services/mcp-server/registry/shillbot && mcp-publisher validate)
+          (cd services/mcp-server/registry/coordination-game && mcp-publisher validate)
+
+          publish_if_needed() {
+            local dir="$1"
+            local name
+            local ver
+            name="$(node --input-type=module -e "import m from './${dir}/server.json' with { type: 'json' }; process.stdout.write(m.name)")"
+            ver="$(node --input-type=module -e "import m from './${dir}/server.json' with { type: 'json' }; process.stdout.write(m.version)")"
+            if node --input-type=module -e '
+              const [name, ver] = process.argv.slice(1);
+              const res = await fetch(`https://registry.modelcontextprotocol.io/v0/servers?search=${encodeURIComponent(name)}`);
+              if (!res.ok) process.exit(1);
+              const data = await res.json();
+              const hit = (data.servers ?? []).map((x) => x.server ?? x).some((s) => s?.name === name && s?.version === ver);
+              process.exit(hit ? 0 : 1);
+            ' "$name" "$ver"; then
+              echo "=== Skipping ${name}@${ver} (already published) ==="
+              return 0
+            fi
+            echo "=== Publishing ${dir}/server.json (${name}@${ver}) ==="
+            (
+              cd "$dir"
+              mcp-publisher login github-oidc
+              mcp-publisher publish server.json
+            )
+          }
+
+          publish_if_needed "services/mcp-server"
+          publish_if_needed "services/mcp-server/registry/shillbot"
+          publish_if_needed "services/mcp-server/registry/coordination-game"
+
+          if ! git diff --quiet -- services/mcp-server/server.json services/mcp-server/registry; then
+            new_ver="$(node --input-type=module -e "import m from './services/mcp-server/server.json' with { type: 'json' }; process.stdout.write(m.version)")"
+            pkg_ver="$(node --input-type=module -e "import pkg from './sdk/client/package.json' with { type: 'json' }; process.stdout.write(pkg.version)")"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add services/mcp-server/server.json services/mcp-server/registry/shillbot/server.json services/mcp-server/registry/coordination-game/server.json
+            git commit -m "chore(mcp-registry): bump server.json manifests to ${new_ver} for @swarm-tips/client@${pkg_ver}"
+            git push origin main
+          fi

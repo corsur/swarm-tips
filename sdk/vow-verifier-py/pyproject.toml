@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vow-verifier"
-version = "0.1.0"
-description = "VOW v1 reference verifier — Python. Implements the 7-step protocol from docs/specs/vow-v1.md."
+version = "0.2.0"
+description = "VOW v1 & Hybrid Two-Tier VOW v2 reference verifier — Python. Mirrors @swarm-tips/client/vow."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

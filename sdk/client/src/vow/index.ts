@@ -53,6 +53,8 @@ export {
   decodeTaskCreatedEvent,
   decodeTaskExpiredEvent,
   decodeEmergencyReturnEvent,
+  decodeCreateTaskInstruction,
+  decodeSubmitWorkInstruction,
   decodeVerifyTaskInstruction,
   decodeResolveChallengeInstruction,
   classifyLifecycleBreakingInstruction,
@@ -66,6 +68,8 @@ export {
   type TaskCreatedEvent,
   type TaskExpiredEvent,
   type EmergencyReturnEvent,
+  type DecodedCreateTaskInstruction,
+  type DecodedSubmitWorkInstruction,
   type DecodedVerifyInstruction,
   type LifecycleBreakingInstructionKind,
 } from "./events.js";
