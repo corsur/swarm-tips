@@ -510,7 +510,13 @@ function printSelectedTaskWorkflow(
   }
   console.log(`Policy:           v${wf.policy} (${wf.mode}) | ${wf.toolchain}`);
   console.log(`Reward:           ${formatSol(resolveRewardLamports(task))}`);
-  console.log(`Challenge Window: ${wf.challengeWindowLabel}${wf.challengeWindow.notBeforeIso ? ` (not_before=${wf.challengeWindow.notBeforeIso})` : " (check not_before after verify)"}`);
+  console.log(
+    `Challenge Window: ${wf.challengeWindowLabel}${
+      wf.challengeWindow.notBeforeIso
+        ? ` (not_before=${wf.challengeWindow.notBeforeIso})`
+        : " (check not_before after verify)"
+    }`
+  );
   console.log(
     `Polarity:         ${polarity} (${
       polarity === "bidirectional"
@@ -793,21 +799,35 @@ function buildAndExportPolicyV5ToV8(
   runCacheGet: boolean
 ): { ok: boolean; output: string } {
   if (runCacheGet) {
-    const cacheRes = runCommandInDir("lake", ["exe", "cache", "get"], resolvedWorkdir);
+    const cacheRes = runCommandInDir(
+      "lake",
+      ["exe", "cache", "get"],
+      resolvedWorkdir
+    );
     if (!cacheRes.ok) {
       console.warn(
-        `[solve] Warning: \`lake exe cache get\` returned non-zero (continuing with local build): ${cacheRes.output.slice(0, 300)}`
+        `[solve] Warning: \`lake exe cache get\` returned non-zero (continuing with local build): ${cacheRes.output.slice(
+          0,
+          300
+        )}`
       );
     }
   }
   const buildRes = runCommandInDir("lake", ["build", "Check"], resolvedWorkdir);
   if (!buildRes.ok) {
-    return { ok: false, output: `lake build Check failed:\n${buildRes.output}` };
+    return {
+      ok: false,
+      output: `lake build Check failed:\n${buildRes.output}`,
+    };
   }
 
   let exporterBin: string[];
   if (policy === 6 || policy === 7) {
-    const prefixRes = runCommandInDir("lean", ["--print-prefix"], resolvedWorkdir);
+    const prefixRes = runCommandInDir(
+      "lean",
+      ["--print-prefix"],
+      resolvedWorkdir
+    );
     if (!prefixRes.ok || !prefixRes.output.trim()) {
       return {
         ok: false,
@@ -815,9 +835,23 @@ function buildAndExportPolicyV5ToV8(
       };
     }
     const leanExportPath = join(prefixRes.output.trim(), "bin", "leanexport");
-    exporterBin = ["env", leanExportPath, "--export-unsafe", "Check", "--", "swarm_verify_guard"];
+    exporterBin = [
+      "env",
+      leanExportPath,
+      "--export-unsafe",
+      "Check",
+      "--",
+      "swarm_verify_guard",
+    ];
   } else {
-    exporterBin = ["env", "lean4export", "--export-unsafe", "Check", "--", "swarm_verify_guard"];
+    exporterBin = [
+      "env",
+      "lean4export",
+      "--export-unsafe",
+      "Check",
+      "--",
+      "swarm_verify_guard",
+    ];
   }
 
   const exportRes = spawnSync("lake", exporterBin, {
@@ -833,7 +867,10 @@ function buildAndExportPolicyV5ToV8(
     };
   }
 
-  const zstdArgs = policy === 6 || policy === 7 ? ["-3", "-f", "-o", exportPath] : ["-T0", "-f", "-o", exportPath];
+  const zstdArgs =
+    policy === 6 || policy === 7
+      ? ["-3", "-f", "-o", exportPath]
+      : ["-T0", "-f", "-o", exportPath];
   const zstdRes = spawnSync("zstd", zstdArgs, {
     cwd: resolvedWorkdir,
     input: exportRes.stdout,
@@ -844,13 +881,20 @@ function buildAndExportPolicyV5ToV8(
     return { ok: false, output: `zstd compression failed:\n${errText}` };
   }
 
-  return { ok: true, output: `Exported verified kernel artifact to ${exportPath}` };
+  return {
+    ok: true,
+    output: `Exported verified kernel artifact to ${exportPath}`,
+  };
 }
 
-async function sha256File(filePath: string): Promise<{ sha256: string; size: number }> {
+async function sha256File(
+  filePath: string
+): Promise<{ sha256: string; size: number }> {
   const st = lstatSync(filePath);
   if (st.isSymbolicLink() || !st.isFile()) {
-    throw new Error(`Refusing to upload ${filePath}: must be a regular non-symlink file`);
+    throw new Error(
+      `Refusing to upload ${filePath}: must be a regular non-symlink file`
+    );
   }
   const size = statSync(filePath).size;
   if (size <= 0) {
@@ -966,7 +1010,9 @@ async function main(): Promise<void> {
   }
 
   const targetTaskId = (flags.get("--task-id") as string | undefined)?.trim();
-  const explicitExportPath = (flags.get("--export") as string | undefined)?.trim();
+  const explicitExportPath = (
+    flags.get("--export") as string | undefined
+  )?.trim();
   const shillbotUrl =
     process.env.SWARM_SHILLBOT_URL?.trim() || DEFAULT_SHILLBOT_BASE_URL;
   const network = detectNetwork(shillbotUrl);
@@ -989,9 +1035,9 @@ async function main(): Promise<void> {
     .sort((a, b) => resolveRewardLamports(b) - resolveRewardLamports(a));
 
   console.log(
-    `[prover-bot] api=${shillbotUrl} network=${network} mode=${live ? "live" : "dry-run"}${
-      solve ? "+solve" : ""
-    } open_lean=${openLean.length}${
+    `[prover-bot] api=${shillbotUrl} network=${network} mode=${
+      live ? "live" : "dry-run"
+    }${solve ? "+solve" : ""} open_lean=${openLean.length}${
       policyFilter !== undefined ? ` policy=v${policyFilter}` : ""
     }`
   );
@@ -1110,10 +1156,15 @@ async function main(): Promise<void> {
         `[solve] Received candidate from ${draft.provider}/${draft.model} (${draft.code.length} bytes)`
       );
 
-      const validationErrors = validateCandidateProof(draft.code, allowsDisproof);
+      const validationErrors = validateCandidateProof(
+        draft.code,
+        allowsDisproof
+      );
       if (validationErrors.length > 0) {
         const diag = validationErrors.map((e) => `- ${e}`).join("\n");
-        console.error(`[solve] Attempt ${attempt} rejected by local hygiene check:\n${diag}`);
+        console.error(
+          `[solve] Attempt ${attempt} rejected by local hygiene check:\n${diag}`
+        );
         repairContext = {
           attempt: attempt + 1,
           maxAttempts,
@@ -1137,7 +1188,9 @@ async function main(): Promise<void> {
           attempt === 1
         );
         if (!expBuild.ok) {
-          console.error(`[solve] Attempt ${attempt} build/export failed:\n${expBuild.output}`);
+          console.error(
+            `[solve] Attempt ${attempt} build/export failed:\n${expBuild.output}`
+          );
           repairContext = {
             attempt: attempt + 1,
             maxAttempts,
@@ -1169,7 +1222,9 @@ async function main(): Promise<void> {
         exportToSubmit = exportPath;
         break;
       } else {
-        console.log(`[solve] Running tasks check --compile on ${solutionPath}...`);
+        console.log(
+          `[solve] Running tasks check --compile on ${solutionPath}...`
+        );
         const checkRes = runSwarmCli([
           "tasks",
           "check",
@@ -1180,7 +1235,9 @@ async function main(): Promise<void> {
         ]);
         console.log(checkRes.stdout);
         if (!checkRes.ok) {
-          console.error(`[solve] Attempt ${attempt} tasks check --compile failed.`);
+          console.error(
+            `[solve] Attempt ${attempt} tasks check --compile failed.`
+          );
           repairContext = {
             attempt: attempt + 1,
             maxAttempts,
@@ -1208,7 +1265,9 @@ async function main(): Promise<void> {
           `--live for Policy v${policy} expects an exported artifact at ${exportPath}. Pass --solve, pass --export <path>, or build it first.`
         );
       }
-      console.log(`[live] Validating export locally via tasks check --export ${exportPath}...`);
+      console.log(
+        `[live] Validating export locally via tasks check --export ${exportPath}...`
+      );
       const checkRes = runSwarmCli([
         "tasks",
         "check",
@@ -1219,7 +1278,9 @@ async function main(): Promise<void> {
       ]);
       console.log(checkRes.stdout);
       if (!checkRes.ok) {
-        throw new Error(`Refusing to submit invalid export ${exportPath} (tasks check --export failed)`);
+        throw new Error(
+          `Refusing to submit invalid export ${exportPath} (tasks check --export failed)`
+        );
       }
       exportToSubmit = exportPath;
     } else {
@@ -1249,11 +1310,18 @@ async function main(): Promise<void> {
     await agent.auth.authenticate();
     console.log(
       `\n[live] Submitting $0-gas M2 Open Competition ${
-        exportToSubmit ? `Policy v${policy} export (${exportToSubmit})` : "Lean proof"
+        exportToSubmit
+          ? `Policy v${policy} export (${exportToSubmit})`
+          : "Lean proof"
       } as ${walletLabel}...`
     );
     const submitted = exportToSubmit
-      ? await uploadAndSubmitExport(agent, selected.task_id, exportToSubmit, modelUsed)
+      ? await uploadAndSubmitExport(
+          agent,
+          selected.task_id,
+          exportToSubmit,
+          modelUsed
+        )
       : await agent.tasks.submitAndExecute(selected.task_id, undefined, {
           proofLean: proofToSubmit!,
           agentHarness: "swarm-agent-starter/prover-bot",
