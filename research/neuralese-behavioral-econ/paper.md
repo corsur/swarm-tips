@@ -2,7 +2,7 @@
 
 **Swarm Tips Research** (`https://swarm.tips/research/neuralese-behavioral-econ/`)  
 **Date:** December 19, 2026 *(v2.1 — Panel-Hardened Full Replication + Two-Sided Typicality Shell Evasion Ablation; supersedes v1.0 archive of December 15, 2026)*  
-**Zenodo DOI (v1 Archive Record):** [`10.5281/zenodo.25225662`](https://doi.org/10.5281/zenodo.25225662)  
+**Zenodo DOI (v2.1.0):** [`10.5281/zenodo.25442243`](https://doi.org/10.5281/zenodo.25442243)  
 **Study ID:** `swarm-neuralese-behavioral-econ-2026-12-17-v2`  
 **Pre-Registration SHA-256 Locks:**  
 - v1.0 (`preregistration.md`): `e324cbc53050e4a7f30e3891a4fc61db72c661296491652f2c3e264d086dec32`  
@@ -256,4 +256,4 @@ All v2.0/v2.1 raw outputs, v1.0 historical archives, SHA-256 pre-registration lo
 - Crawford, V. P., & Sobel, J. (1982). Strategic Information Transmission. *Econometrica*, 50(6), 1431–1451.
 - Dye, R. A. (1985). Disclosure of Nonproprietary Information. *Journal of Accounting Research*, 23(1), 123–145.
 - Milgrom, P. R. (1981). Good News and Bad News: Representation Theorems and Applications. *Bell Journal of Economics*, 12(2), 380–391.
-- Swarm Tips Research (2026a). *Rational Agents or Test-Takers? How Evaluation Awareness, Stochastic Horizons, and Reasoning Compute Govern AI Deception* (v1.2). Zenodo DOI: `10.5281/zenodo.25173209`. `https://swarm.tips/research/eval-awareness-deception/`.
+- Swarm Tips Research (2026a). *Rational Agents or Test-Takers? How Evaluation Awareness, Stochastic Horizons, and Reasoning Compute Govern AI Deception* (v1.2). Zenodo DOI: `10.5281/zenodo.25442215`. `https://swarm.tips/research/eval-awareness-deception/`.
