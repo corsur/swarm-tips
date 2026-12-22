@@ -833,6 +833,7 @@ pub struct CodeModeRateLimiters {
     egress_client: reqwest::Client,
     oidc_cache: tokio::sync::Mutex<HashMap<String, (String, Instant)>>,
     metadata_identity_url: String,
+    loopback_oidc_token: Option<String>,
 }
 
 impl Default for CodeModeRateLimiters {
@@ -886,6 +887,15 @@ impl CodeModeRateLimiters {
     pub fn with_sandbox_url(mut self, url: impl Into<String>) -> Self {
         let trimmed = url.into().trim().to_string();
         self.sandbox_url = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Attach a static RS256 OIDC Bearer token sent ONLY to loopback (`127.0.0.1` / `localhost` /
+    /// `[::1]`) sandbox or egress endpoints during local/CI integration tests. Never honored for
+    /// non-loopback production Cloud Run targets.
+    pub fn with_loopback_oidc_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into().trim().to_string();
+        self.loopback_oidc_token = (!trimmed.is_empty()).then_some(trimmed);
         self
     }
 
@@ -962,6 +972,7 @@ impl CodeModeRateLimiters {
             egress_client: build_egress_http_client(),
             oidc_cache: tokio::sync::Mutex::new(HashMap::new()),
             metadata_identity_url: METADATA_IDENTITY_URL.to_string(),
+            loopback_oidc_token: None,
         }
     }
 
@@ -1484,7 +1495,7 @@ impl CodeModeRateLimiters {
             return Err(format!("{env_label} missing host"));
         }
         if is_loopback_host(&host) {
-            return Ok(None);
+            return Ok(self.loopback_oidc_token.clone());
         }
         if !matches!(parsed.scheme(), "https" | "wss") {
             return Err(format!(

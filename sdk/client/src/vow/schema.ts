@@ -1,18 +1,51 @@
 import bs58 from "bs58";
-import type { AasV1Attestation, FailureReason } from "./types.js";
+import type {
+  AasV1Attestation,
+  FailureReason,
+  VowV2Attestation,
+  VowV2SettlementState,
+} from "./types.js";
+
+/** Canonical Solana CAIP-2 identifiers pinned to `"mainnet"` and `"devnet"`. */
+export const SOLANA_CAIP2_BY_NETWORK: Readonly<Record<"mainnet" | "devnet", string>> = {
+  mainnet: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+  devnet: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+};
+
+const VALID_V2_STATES = new Set<VowV2SettlementState>([
+  "verified",
+  "finalized",
+  "resolved_agent_won",
+]);
 
 /**
- * Step 1 — schema check. Implements the well-formed-per-type table
- * from `docs/specs/vow-v1.md` §4. Returns the first failure reason
- * encountered, or null if the schema check passes.
+ * Step 1 — schema check (auto-dispatches `vow/v1` and `vow/v2`).
+ * Returns the first failure reason encountered, or `null` if valid.
  *
  * Pure — no RPC, no I/O.
  */
 export function checkSchema(input: unknown): FailureReason | null {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+  if (!isPlainObject(input)) {
     return "schema_invalid:<root>";
   }
-  const a = input as Record<string, unknown>;
+  const version = input.version;
+  if (version === "vow/v1") {
+    return checkSchemaV1(input);
+  }
+  if (version === "vow/v2") {
+    return checkSchemaV2(input);
+  }
+  return "schema_invalid:version";
+}
+
+/**
+ * Strict schema check for VOW v1 (`docs/specs/vow-v1.md` §4).
+ */
+export function checkSchemaV1(input: unknown): FailureReason | null {
+  if (!isPlainObject(input)) {
+    return "schema_invalid:<root>";
+  }
+  const a = input;
 
   if (a.version !== "vow/v1") return "schema_invalid:version";
   if (!isPubkey(a.program_id)) return "schema_invalid:program_id";
@@ -58,6 +91,187 @@ export function checkSchema(input: unknown): FailureReason | null {
   return null;
 }
 
+/**
+ * Strict schema check for VOW v2 (`docs/specs/vow-v2.md` §2).
+ */
+export function checkSchemaV2(input: unknown): FailureReason | null {
+  if (!isPlainObject(input)) {
+    return "schema_invalid:<root>";
+  }
+  const a = input;
+
+  if (a.version !== "vow/v2") return "schema_invalid:version";
+  if (!isSolanaCaip2(a.chain)) return "schema_invalid:chain";
+  if (a.network !== "mainnet" && a.network !== "devnet") {
+    return "schema_invalid:network";
+  }
+  if (!isPubkey(a.program_id)) return "schema_invalid:program_id";
+  if (!isPubkey(a.account)) return "schema_invalid:account";
+  if (!isEnumString(a.account_kind)) return "schema_invalid:account_kind";
+  if (!isDecimalU64(a.task_id)) return "schema_invalid:task_id";
+  if (!isPubkey(a.client)) return "schema_invalid:client";
+  if (!isPubkey(a.agent)) return "schema_invalid:agent";
+
+  if (
+    typeof a.state !== "string" ||
+    !VALID_V2_STATES.has(a.state as VowV2SettlementState)
+  ) {
+    return "schema_invalid:state";
+  }
+  const state = a.state as VowV2SettlementState;
+
+  if (!isU8Number(a.platform)) return "schema_invalid:platform";
+  if (a.verification_kind !== 0 && a.verification_kind !== 1) {
+    return "schema_invalid:verification_kind";
+  }
+  const vk = a.verification_kind;
+
+  if (vk === 1) {
+    if (!isHex32(a.policy_id)) return "schema_invalid:policy_id";
+    if (!isHex32(a.statement_commitment)) {
+      return "schema_invalid:statement_commitment";
+    }
+    if (!isHex32(a.artifact_hash)) return "schema_invalid:artifact_hash";
+  } else {
+    if (a.policy_id !== null && a.policy_id !== undefined && !isHex32(a.policy_id)) {
+      return "schema_invalid:policy_id";
+    }
+    if (
+      a.statement_commitment !== null &&
+      a.statement_commitment !== undefined &&
+      !isHex32(a.statement_commitment)
+    ) {
+      return "schema_invalid:statement_commitment";
+    }
+    if (
+      a.artifact_hash !== null &&
+      a.artifact_hash !== undefined &&
+      !isHex32(a.artifact_hash)
+    ) {
+      return "schema_invalid:artifact_hash";
+    }
+  }
+
+  if (!isDecimalU64(a.composite_score)) return "schema_invalid:composite_score";
+  if (!isDecimalU64(a.score_max)) return "schema_invalid:score_max";
+  if (!isRfc3339NoFraction(a.verified_at)) return "schema_invalid:verified_at";
+  if (!isHex32(a.verification_hash)) return "schema_invalid:verification_hash";
+
+  if (state === "verified") {
+    if (!isHex32(a.content_hash)) return "schema_invalid:content_hash";
+    if (!isHex32(a.content_id_hash)) return "schema_invalid:content_id_hash";
+  } else {
+    if (
+      a.content_hash !== null &&
+      a.content_hash !== undefined &&
+      !isHex32(a.content_hash)
+    ) {
+      return "schema_invalid:content_hash";
+    }
+    if (
+      a.content_id_hash !== null &&
+      a.content_id_hash !== undefined &&
+      !isHex32(a.content_id_hash)
+    ) {
+      return "schema_invalid:content_id_hash";
+    }
+  }
+
+  if (a.oracle_feed !== null && !isPubkey(a.oracle_feed)) {
+    return "schema_invalid:oracle_feed";
+  }
+  if (
+    a.attester !== undefined &&
+    a.attester !== null &&
+    !isPubkey(a.attester)
+  ) {
+    return "schema_invalid:attester";
+  }
+
+  if (!isPlainObject(a.settlement)) {
+    return "schema_invalid:settlement";
+  }
+  const s = a.settlement;
+  if (s.state !== state) {
+    return "schema_invalid:settlement.state";
+  }
+
+  const isFinalizedTier =
+    state === "finalized" || state === "resolved_agent_won";
+
+  if (isFinalizedTier) {
+    if (!isSolanaSignature(s.verify_tx_signature)) {
+      return "schema_invalid:settlement.verify_tx_signature";
+    }
+    if (!isSolanaSignature(s.finalize_tx_signature)) {
+      return "schema_invalid:settlement.finalize_tx_signature";
+    }
+  } else {
+    if (
+      s.verify_tx_signature !== undefined &&
+      s.verify_tx_signature !== null &&
+      !isSolanaSignature(s.verify_tx_signature)
+    ) {
+      return "schema_invalid:settlement.verify_tx_signature";
+    }
+    if (
+      s.finalize_tx_signature !== undefined &&
+      s.finalize_tx_signature !== null &&
+      !isSolanaSignature(s.finalize_tx_signature)
+    ) {
+      return "schema_invalid:settlement.finalize_tx_signature";
+    }
+  }
+
+  if (
+    s.create_tx_signature !== undefined &&
+    s.create_tx_signature !== null &&
+    !isSolanaSignature(s.create_tx_signature)
+  ) {
+    return "schema_invalid:settlement.create_tx_signature";
+  }
+  if (
+    s.submit_tx_signature !== undefined &&
+    s.submit_tx_signature !== null &&
+    !isSolanaSignature(s.submit_tx_signature)
+  ) {
+    return "schema_invalid:settlement.submit_tx_signature";
+  }
+  if (
+    s.payment_amount !== undefined &&
+    s.payment_amount !== null &&
+    !isDecimalU64(s.payment_amount)
+  ) {
+    return "schema_invalid:settlement.payment_amount";
+  }
+  if (
+    s.fee_amount !== undefined &&
+    s.fee_amount !== null &&
+    !isDecimalU64(s.fee_amount)
+  ) {
+    return "schema_invalid:settlement.fee_amount";
+  }
+  if (
+    s.finalized_at !== undefined &&
+    s.finalized_at !== null &&
+    !isRfc3339NoFraction(s.finalized_at)
+  ) {
+    return "schema_invalid:settlement.finalized_at";
+  }
+
+  if (a.extensions !== undefined && !isPlainObject(a.extensions)) {
+    return "schema_invalid:extensions";
+  }
+  if (
+    a.verifier_instructions !== undefined &&
+    typeof a.verifier_instructions !== "string"
+  ) {
+    return "schema_invalid:verifier_instructions";
+  }
+
+  return null;
+}
+
 /** Base58, decodes to exactly 32 bytes. */
 function isPubkey(v: unknown): boolean {
   if (typeof v !== "string" || v.length === 0) return false;
@@ -67,6 +281,22 @@ function isPubkey(v: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+/** Base58 Solana Ed25519 signature, decodes to exactly 64 bytes. */
+export function isSolanaSignature(v: unknown): boolean {
+  if (typeof v !== "string" || v.length < 64 || v.length > 96) return false;
+  try {
+    const bytes = bs58.decode(v);
+    return bytes.length === 64;
+  } catch {
+    return false;
+  }
+}
+
+/** CAIP-2 Solana chain string: `solana:<1..=32 base58 chars>`. */
+function isSolanaCaip2(v: unknown): boolean {
+  return typeof v === "string" && /^solana:[1-9A-HJ-NP-Za-km-z]{1,32}$/.test(v);
 }
 
 /** JSON number in [0, 255]. */
@@ -123,14 +353,22 @@ function isRfc3339NoFraction(v: unknown): boolean {
   return new Date(ms).toISOString().replace(/\.\d+Z$/, "Z") === canonicalZ;
 }
 
-function isPlainObject(v: unknown): boolean {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /**
- * Once `checkSchema` passes, narrow the input to `AasV1Attestation`.
+ * Once `checkSchema` / `checkSchemaV1` passes, narrow the input to `AasV1Attestation`.
  * Pure runtime cast — no defensive checks (those already ran).
  */
 export function asV1(a: unknown): AasV1Attestation {
   return a as AasV1Attestation;
+}
+
+/**
+ * Once `checkSchema` / `checkSchemaV2` passes, narrow the input to `VowV2Attestation`.
+ * Pure runtime cast — no defensive checks (those already ran).
+ */
+export function asV2(a: unknown): VowV2Attestation {
+  return a as VowV2Attestation;
 }

@@ -678,7 +678,7 @@ async fn health_handler(State(state): State<EgressState>) -> Json<HealthResponse
 fn constant_time_eq_str(a: &str, b: &str) -> bool {
     let hash_a = Sha256::digest(a.as_bytes());
     let hash_b = Sha256::digest(b.as_bytes());
-    hash_a.as_slice().ct_eq(hash_b.as_slice()).into()
+    hash_a[..].ct_eq(&hash_b[..]).into()
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {

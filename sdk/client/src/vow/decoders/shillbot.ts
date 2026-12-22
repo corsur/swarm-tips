@@ -1,11 +1,15 @@
 import bs58 from "bs58";
 import { PLATFORM_CONSTANTS } from "../../generated/platform-constants.js";
+import { findProgramAddressSync, SolanaPublicKey } from "../../solana/primitives.js";
 import type {
   AccountDecoder,
   DecodedAccount,
   ProtocolHandler,
   StateResolver,
 } from "../types.js";
+
+const TASK_PDA_SEED = new TextEncoder().encode("task");
+const GLOBAL_STATE_PDA_SEED = new TextEncoder().encode("shillbot_global");
 
 /**
  * Shillbot Task account decoder (post-#12 layout).
@@ -30,8 +34,8 @@ import type {
  *   114    32  content_id_hash    (sha256)
  *   146    16  task_nonce         (skipped)
  *   162     8  composite_score    (u64 LE)
- *   170     8  payment_amount     (skipped)
- *   178     8  fee_amount         (skipped)
+ *   170     8  payment_amount     (u64 LE)
+ *   178     8  fee_amount         (u64 LE)
  *   186     8  deadline           (skipped)
  *   194     8  submit_margin      (skipped)
  *   202     8  claim_buffer       (skipped)
@@ -40,17 +44,17 @@ import type {
  *   226     8  verified_at        (i64 LE)
  *   234     8  challenge_deadline (skipped)
  *   242    12  three u32 overrides (skipped)
- *   254    32  verification_hash  (sha256)
+ *   254    32  verification_hash  (sha256/keccak256)
  *   286     1  requires_approval  (skipped; D1 — carved from _reserved)
- *   287     1  verification_kind  (skipped; 2026-07-07 — carved from _reserved)
+ *   287     1  verification_kind  (u8; 2026-07-07 — carved from _reserved)
  *   288    18  _reserved          (skipped)
  *   306     1  bump               (skipped)
  *   307    32  payout_to          (skipped; C2 — appended after bump)
  *
  * Total body = 339 bytes. With the 8-byte discriminator, the full
  * account is 347 bytes (matches `Task::SPACE`); pre-C2 accounts are 315
- * bytes until `migrate_task` reallocs them — the decoder only reads
- * fields below offset 286, so both sizes decode identically.
+ * bytes until `migrate_task` reallocs them — the decoder only requires
+ * >= 286 bytes and reads `verification_kind` when >= 288 bytes.
  */
 export const decodeShillbotTask: AccountDecoder = (data, accountKind) => {
   if (accountKind !== "Task") {
@@ -74,8 +78,11 @@ export const decodeShillbotTask: AccountDecoder = (data, accountKind) => {
   const content_hash = bytesToHex(data.slice(82, 114));
   const content_id_hash = bytesToHex(data.slice(114, 146));
   const composite_score = view.getBigUint64(162, true);
+  const payment_amount = view.getBigUint64(170, true);
+  const fee_amount = view.getBigUint64(178, true);
   const verified_at = view.getBigInt64(226, true);
   const verification_hash = bytesToHex(data.slice(254, 286));
+  const verification_kind = data.length >= 288 ? data[287] : undefined;
 
   const decoded: DecodedAccount = {
     task_id,
@@ -84,10 +91,13 @@ export const decodeShillbotTask: AccountDecoder = (data, accountKind) => {
     state,
     platform,
     composite_score,
+    payment_amount,
+    fee_amount,
     verified_at,
     verification_hash,
     content_hash,
     content_id_hash,
+    ...(verification_kind !== undefined ? { verification_kind } : {}),
   };
   return decoded;
 };
@@ -121,9 +131,9 @@ export const resolveShillbotState: StateResolver = (state, accountKind) => {
   }
 };
 
-/** Shillbot's "states valid for attestation" policy, per `docs/specs/vow-v1.md`
- *  §6 capture window: only Verified is attestable. Finalize closes the on-chain
- *  account, so post-finalize the attestation is permanently unverifiable. */
+/** Shillbot's live-PDA "states valid for attestation" policy: only Verified
+ *  is attestable via live PDA (finalized accounts are closed and verified via
+ *  VOW v2 finalized transaction anchoring). */
 export const shillbotValidStates = (accountKind: string): readonly string[] => {
   if (accountKind !== "Task") return [];
   return ["verified"];
@@ -131,6 +141,34 @@ export const shillbotValidStates = (accountKind: string): readonly string[] => {
 
 export const SHILLBOT_VOW_PROGRAM_ID = PLATFORM_CONSTANTS.programs.shillbot_sol;
 export const SHILLBOT_SCORE_MAX = BigInt(PLATFORM_CONSTANTS.protocol.max_score);
+
+/**
+ * Derive the canonical Shillbot Task PDA:
+ * `PDA(["task", u64_le(task_id), client], program_id)`.
+ */
+export function deriveShillbotTaskPda(
+  taskId: bigint | string,
+  client: string,
+  programId: string = SHILLBOT_VOW_PROGRAM_ID,
+): string {
+  const id = typeof taskId === "bigint" ? taskId : BigInt(taskId);
+  const idBytes = new Uint8Array(8);
+  new DataView(idBytes.buffer).setBigUint64(0, id, true);
+  const clientBytes = new SolanaPublicKey(client).toBytes();
+  const [pda] = findProgramAddressSync([TASK_PDA_SEED, idBytes, clientBytes], programId);
+  return pda.toBase58();
+}
+
+/**
+ * Derive the canonical Shillbot GlobalState PDA:
+ * `PDA(["shillbot_global"], program_id)`.
+ */
+export function deriveShillbotGlobalStatePda(
+  programId: string = SHILLBOT_VOW_PROGRAM_ID,
+): string {
+  const [pda] = findProgramAddressSync([GLOBAL_STATE_PDA_SEED], programId);
+  return pda.toBase58();
+}
 
 /** Convenience bundle for callers that just want the canonical Shillbot triple. */
 export const shillbotProtocol: ProtocolHandler = {

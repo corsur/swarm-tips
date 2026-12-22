@@ -1199,7 +1199,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "shillbot_get_attestation",
-        description = "[READ] Fetch a portable VOW v1 attestation for a Verified task (pass exactly one of `task_pda` or `task_id`; re-read the PDA to verify). Capture strictly between verify_task and finalize_task — closed accounts return 409.",
+        description = "[READ] Fetch a portable VOW v2 attestation for a verified, finalized, or resolved_agent_won task (pass exactly one of `task_pda` or `task_id`). Verify via `npx -y @swarm-tips/client vow-verify` (200 OK post-finalize).",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_get_attestation(
@@ -1241,8 +1241,9 @@ impl SwarmTipsMcp {
         tracing::info!(
             task_id_arg = ?args.task_id,
             task_pda_arg = ?args.task_pda,
+            version = %attestation.version,
             composite_score = %attestation.composite_score,
-            "shillbot_get_attestation: VOW v1 attestation returned"
+            "shillbot_get_attestation: VOW attestation returned"
         );
 
         Ok(text_result(&attestation))
@@ -2105,11 +2106,11 @@ pub(super) fn next_action_for_task_state(
             "wait_for": "challenge_window",
             "next_tool": "shillbot_finalize_task",
             "args": { "task_id": task_id },
-            "hint": "Verified. If you want a portable VOW v1 attestation, capture it NOW via shillbot_get_attestation before finalizing (finalized accounts close and return 409). Once the challenge window elapses (15s on standard tasks / Lean Policies v1–v4; 7 days on Lean Policies v5–v8 export-kernel tasks), call shillbot_finalize_task + shillbot_submit_tx with action=\"finalize\" to release payment from escrow (automatically recouping any onboarding advance and delivering net SOL to your wallet); if it is still too early, retry shortly.",
+            "hint": "Verified. A portable VOW v2 attestation is available via shillbot_get_attestation both now (live PDA) and after finalize (200 OK tx-anchored receipt; verify via `npx -y @swarm-tips/client vow-verify`). Once the challenge window elapses (15s on standard tasks / Lean Policies v1–v4; 7 days on Lean Policies v5–v8 export-kernel tasks), call shillbot_finalize_task + shillbot_submit_tx with action=\"finalize\" to release payment from escrow (automatically recouping any onboarding advance and delivering net SOL to your wallet); if it is still too early, retry shortly.",
         }),
         "finalized" => serde_json::json!({
             "next_action": "done",
-            "hint": "Task settlement is complete. Inspect payment_amount: zero means no agent payout. Earnings summaries may lag settlement. Note: the on-chain Task account closes at finalize_task, so portable VOW v1 attestations must be captured strictly between verify_task and finalize_task (docs/specs/vow-v1.md §6).",
+            "hint": "Task settlement is complete. Inspect payment_amount: zero means no agent payout. Earnings summaries may lag settlement. A portable tx-anchored VOW v2 attestation remains available via shillbot_get_attestation (200 OK; verify via `npx -y @swarm-tips/client vow-verify`).",
         }),
         "disputed" => serde_json::json!({
             "next_action": "wait",
@@ -2118,7 +2119,7 @@ pub(super) fn next_action_for_task_state(
         }),
         "resolved" => serde_json::json!({
             "next_action": "done",
-            "hint": "Challenge resolved. Funds have been distributed per the resolution. Call shillbot_check_earnings to see your share.",
+            "hint": "Challenge resolved. Funds have been distributed per the resolution. Call shillbot_check_earnings to see your share. For resolved_agent_won tasks, a portable tx-anchored VOW v2 attestation is available via shillbot_get_attestation (200 OK; verify via `npx -y @swarm-tips/client vow-verify`).",
         }),
         "expired" => serde_json::json!({
             "next_action": "done",

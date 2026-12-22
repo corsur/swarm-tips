@@ -1,19 +1,71 @@
+import bs58 from "bs58";
+import { Buffer } from "buffer";
+import { sha256 } from "js-sha256";
 import { SwarmClientError } from "../errors.js";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import type { FetchLike } from "../http.js";
 import {
   asSolanaPublicKey,
   createSolanaJsonRpcClient,
+  decodeWireSolanaTransaction,
+  type ParsedWireSolanaTx,
+  type SolanaLoadedAddresses,
+  type SolanaSignatureInfo,
+  type SolanaTransactionMeta,
 } from "../solana/primitives.js";
-import { shillbotProtocol } from "./decoders/shillbot.js";
+import { computeAttestationCertDigest } from "./attestation-cert.js";
+import {
+  deriveShillbotGlobalStatePda,
+  deriveShillbotTaskPda,
+  shillbotProtocol,
+} from "./decoders/shillbot.js";
 import { anchorDiscriminator, bytesEqual } from "./discriminator.js";
-import { asV1, checkSchema } from "./schema.js";
+import {
+  SHILLBOT_INSTRUCTION_DISCRIMINATORS,
+  classifyLifecycleBreakingInstruction,
+  decodeChallengeDefaultResolvedEvent,
+  decodeChallengeResolvedEvent,
+  decodeEmergencyReturnEvent,
+  decodeResolveChallengeInstruction,
+  decodeTaskCreatedEvent,
+  decodeTaskExpiredEvent,
+  decodeTaskFinalizedEvent,
+  decodeTaskVerifiedEvent,
+  decodeVerifyTaskInstruction,
+  decodeWorkSubmittedEvent,
+  parseProgramLogEvents,
+  type TaskVerifiedEvent,
+} from "./events.js";
+import {
+  SOLANA_CAIP2_BY_NETWORK,
+  asV1,
+  asV2,
+  checkSchemaV1,
+  checkSchemaV2,
+} from "./schema.js";
 import type {
   AasV1Attestation,
   FailureReason,
   ProtocolHandler,
   Verdict,
+  VowAttestation,
+  VowV2Attestation,
+  VowVerificationChecks,
+  VowVerificationMode,
 } from "./types.js";
+
+/**
+ * Minimal signature info shape accepted by VOW v2 continuity verification.
+ * Satisfied both by `LightweightSolanaRpcClient` and `@solana/web3.js` `Connection`.
+ */
+export interface VowSignatureInfo {
+  readonly signature: string;
+  readonly slot: number;
+  readonly err: unknown;
+  readonly memo?: string | null;
+  readonly blockTime?: number | null;
+  readonly confirmationStatus?: "processed" | "confirmed" | "finalized" | null;
+}
 
 /**
  * Minimal RPC connection interface accepted by VOW verifiers.
@@ -25,6 +77,24 @@ export interface VowRpcConnection {
     publicKey: { toBase58(): string },
   ): Promise<{ data: Uint8Array; owner: { toBase58(): string } | string } | null>;
   getGenesisHash?: () => Promise<string>;
+  getTransaction?(
+    signature: string,
+    opts?: {
+      commitment?: "finalized" | "confirmed";
+      maxSupportedTransactionVersion?: number;
+    },
+  ): Promise<unknown | null>;
+  getSignaturesForAddress?(
+    address: { toBase58(): string },
+    opts?: {
+      before?: string;
+      until?: string;
+      limit?: number;
+      commitment?: "finalized" | "confirmed";
+    },
+    commitment?: "finalized" | "confirmed",
+  ): Promise<Array<VowSignatureInfo | SolanaSignatureInfo>>;
+  getFirstAvailableBlock?(): Promise<number>;
 }
 
 export const DEFAULT_SCORE_MAX = BigInt(PLATFORM_CONSTANTS.protocol.max_score);
@@ -36,6 +106,8 @@ const DEFAULT_VOW_SOLANA_RPC: Readonly<Record<"mainnet" | "devnet", string>> = {
   mainnet: "https://api.mainnet-beta.solana.com",
   devnet: "https://api.devnet.solana.com",
 };
+
+const CONTINUITY_SIG_LIMIT = 20;
 
 const MAX_VOW_URL_LENGTH = 2048;
 const FORBIDDEN_EXACT_HOSTS = new Set([
@@ -63,12 +135,25 @@ export interface FetchVowOptions {
   operation?: string;
 }
 
+export interface VerifyV2Options {
+  expectedScoreMax?: bigint | number | string;
+  expectedNetwork?: "mainnet" | "devnet";
+  /** Optional raw statement bytes (`--statement <file>`) verified via SHA-256 against `statement_commitment`. */
+  statementBytes?: Uint8Array;
+  /** Optional raw artifact bytes (`--artifact <file>`) verified via SHA-256 against `artifact_hash`. */
+  artifactBytes?: Uint8Array;
+}
+
 export interface VerifyVowOptions extends FetchVowOptions {
   rpcUrl?: string;
   connection?: VowRpcConnection;
   network?: "mainnet" | "devnet";
   protocol?: ProtocolHandler;
   expectedScoreMax?: bigint | number | string;
+  /** Optional raw statement bytes (`--statement <file>`) verified via SHA-256. */
+  statementBytes?: Uint8Array;
+  /** Optional raw artifact bytes (`--artifact <file>`) verified via SHA-256. */
+  artifactBytes?: Uint8Array;
 }
 
 function isNonGlobalIpv4(o0: number, o1: number, o2: number, _o3: number): boolean {
@@ -292,7 +377,7 @@ export function validateVowUrl(
 }
 
 /**
- * Safely fetch and JSON-decode a VOW v1 attestation document with `redirect: "error"`
+ * Safely fetch and JSON-decode a VOW attestation document with `redirect: "error"`
  * and a strict streaming byte cap (`DEFAULT_MAX_VOW_BYTES` = 2 MiB).
  */
 export async function fetchVowAttestationJson(
@@ -456,7 +541,8 @@ export async function fetchVowAttestationJson(
 }
 
 /**
- * High-level VOW v1 verifier accepting an HTTPS URL, JSON string, or parsed object.
+ * High-level VOW verifier (auto-dispatches `"vow/v1"` and `"vow/v2"`) accepting
+ * an HTTPS URL, JSON string, or parsed object.
  * Enforces SSRF host/IP validation, `redirect: "error"`, and a 2 MiB streaming body cap.
  */
 export async function verifyVow(
@@ -501,13 +587,58 @@ export async function verifyVow(
       opts?.rpcUrl ?? DEFAULT_VOW_SOLANA_RPC[expectedNetwork],
       { fetch: opts?.fetch },
     );
-  return verifyV1(
+  const protocol = opts?.protocol ?? shillbotProtocol;
+
+  if (
+    typeof attestation === "object" &&
+    attestation !== null &&
+    !Array.isArray(attestation) &&
+    (attestation as Record<string, unknown>).version === "vow/v2"
+  ) {
+    return verifyV2(attestation, protocol, conn, {
+      expectedScoreMax: opts?.expectedScoreMax,
+      expectedNetwork,
+      statementBytes: opts?.statementBytes,
+      artifactBytes: opts?.artifactBytes,
+    });
+  }
+
+  const verdict = await verifyV1(
     attestation,
-    opts?.protocol ?? shillbotProtocol,
+    protocol,
     conn,
     opts?.expectedScoreMax,
     expectedNetwork,
   );
+  if (!verdict.valid) {
+    return verdict;
+  }
+  const v1 = verdict.attestation as AasV1Attestation;
+  if (opts?.statementBytes !== undefined) {
+    const actualStmtHash = sha256(opts.statementBytes);
+    if (actualStmtHash !== v1.content_hash) {
+      return {
+        valid: false,
+        attestation: v1,
+        checked_at: verdict.checked_at,
+        rpc_endpoint: verdict.rpc_endpoint,
+        mode: "live_pda",
+        failure_reason: "statement_hash_mismatch",
+      };
+    }
+  }
+  if (opts?.artifactBytes !== undefined) {
+    return {
+      valid: false,
+      attestation: v1,
+      checked_at: verdict.checked_at,
+      rpc_endpoint: verdict.rpc_endpoint,
+      mode: "live_pda",
+      failure_reason: "artifact_hash_mismatch",
+      hint: "VOW v1 attestations do not carry artifact_hash; request a vow/v2 receipt to verify local artifact bytes.",
+    };
+  }
+  return verdict;
 }
 
 /** Canonical Solana cluster genesis hashes (full 44-char base58 + 32-char CAIP-2 prefix, P2-26). */
@@ -523,6 +654,10 @@ export const SOLANA_GENESIS_HASHES: Readonly<
     "EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
   ],
 };
+
+// ---------------------------------------------------------------------------
+// VOW v1 Verifier (Backward Compatible Live-PDA Pipeline)
+// ---------------------------------------------------------------------------
 
 /**
  * Step-by-step verifier per `docs/specs/vow-v1.md` §4.
@@ -551,6 +686,7 @@ export async function verifyV1(
       attestation: attestation as AasV1Attestation,
       checked_at: checkedAt,
       rpc_endpoint: rpcEndpoint,
+      mode: "live_pda",
       failure_reason: schemaFail,
     };
   }
@@ -569,6 +705,7 @@ export async function verifyV1(
       attestation: a,
       checked_at: checkedAt,
       rpc_endpoint: rpcEndpoint,
+      mode: "live_pda",
       failure_reason: onChainFail,
     };
   }
@@ -578,15 +715,16 @@ export async function verifyV1(
     attestation: a,
     checked_at: checkedAt,
     rpc_endpoint: rpcEndpoint,
+    mode: "live_pda",
   };
 }
 
 /**
- * Pure step 1 + step 6 of the protocol. Returns null on success or
+ * Pure step 1 + step 6 of the v1 protocol. Returns null on success or
  * the first failure reason.
  */
 export function verifyV1Schema(attestation: unknown): FailureReason | null {
-  const schemaFail = checkSchema(attestation);
+  const schemaFail = checkSchemaV1(attestation);
   if (schemaFail) return schemaFail;
 
   const a = asV1(attestation);
@@ -616,18 +754,8 @@ export async function verifyV1OnChain(
   }
 
   // Verify the RPC cluster's genesis hash when the connection exposes `getGenesisHash`.
-  const maybeGetGenesisHash = (
-    rpc as unknown as { getGenesisHash?: () => Promise<string> }
-  ).getGenesisHash;
-  if (typeof maybeGetGenesisHash === "function") {
-    const genesisHash = await maybeGetGenesisHash.call(rpc);
-    if (
-      typeof genesisHash !== "string" ||
-      !allowedGenesisHashes.includes(genesisHash)
-    ) {
-      return "network_mismatch";
-    }
-  }
+  const genesisFail = await verifyClusterGenesisHash(rpc, expectedNetwork);
+  if (genesisFail) return genesisFail;
 
   const expectedMax = BigInt(
     expectedScoreMax ?? protocol.scoreMax ?? DEFAULT_SCORE_MAX
@@ -665,11 +793,6 @@ export async function verifyV1OnChain(
   }
 
   // Step 5 — field equality. Decoder strips the 8-byte discriminator.
-  // The decoders THROW on a short/malformed body (shillbot rejects < 286 bytes,
-  // extension likewise). Letting that escape turned "this account does not
-  // verify" into an exception the caller had to catch, so a truncated or
-  // wrong-kind account crashed the verifier instead of returning a verdict.
-  // A body we cannot decode IS a schema failure — report it as one.
   let decoded: ReturnType<ProtocolHandler["decode"]>;
   try {
     decoded = protocol.decode(data.slice(8), a.account_kind);
@@ -718,18 +841,1032 @@ export async function verifyV1OnChain(
     return "field_mismatch:state";
   }
 
-  // Step 7 — state validity. Spec §4 step 7 says protocols publish
-  // which on-chain states are "valid for attestation"; the verifier
-  // delegates to the protocol handler's `validStates` to avoid
-  // hardcoding any one protocol's policy. Shillbot returns
-  // `["verified"]`; other protocols can return larger sets without
-  // forking this verifier.
+  // Step 7 — state validity.
   const valid = protocol.validStates(a.account_kind);
   if (!valid.includes(a.state)) {
     return "state_invalid";
   }
 
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// VOW v2 Verifier (Hybrid Two-Tier: Live PDA + Finalized Tx-Anchored)
+// ---------------------------------------------------------------------------
+
+/**
+ * Pure Step 1 offline checks for VOW v2 (`docs/specs/vow-v2.md` §4 Step 1):
+ * schema check, score bounds, network/chain/program pin, offline PDA derivation,
+ * offline `AttestationCert` `keccak256` verification (`vk=1`), and optional
+ * `--statement` / `--artifact` SHA-256 verification.
+ */
+export function verifyV2Offline(
+  attestation: unknown,
+  protocol: ProtocolHandler = shillbotProtocol,
+  opts?: VerifyV2Options,
+):
+  | { ok: true; attestation: VowV2Attestation; checks: VowVerificationChecks }
+  | { ok: false; reason: FailureReason; mode?: VowVerificationMode } {
+  const schemaFail = checkSchemaV2(attestation);
+  if (schemaFail) {
+    return { ok: false, reason: schemaFail };
+  }
+  const a = asV2(attestation);
+  const mode: VowVerificationMode =
+    a.settlement.state === "verified" ? "live_pda" : "tx_finalized";
+
+  const score = BigInt(a.composite_score);
+  const scoreMax = BigInt(a.score_max);
+  if (score > scoreMax) {
+    return { ok: false, reason: "score_above_max", mode };
+  }
+
+  const expectedMax = BigInt(
+    opts?.expectedScoreMax ?? protocol.scoreMax ?? DEFAULT_SCORE_MAX,
+  );
+  if (scoreMax !== expectedMax) {
+    return { ok: false, reason: "field_mismatch:score_max", mode };
+  }
+  if (a.verification_kind === 1 && score !== 0n && score !== scoreMax) {
+    return { ok: false, reason: "field_mismatch:composite_score", mode };
+  }
+
+  const expectedNetwork = opts?.expectedNetwork ?? "mainnet";
+  const expectedCaip2 = SOLANA_CAIP2_BY_NETWORK[expectedNetwork];
+  if (!expectedCaip2 || a.network !== expectedNetwork || a.chain !== expectedCaip2) {
+    return { ok: false, reason: "network_mismatch", mode };
+  }
+
+  if (protocol.programId !== undefined && a.program_id !== protocol.programId) {
+    return { ok: false, reason: "owner_mismatch", mode };
+  }
+
+  // Offline PDA derivation: PDA(["task", u64_le(task_id), client], program_id) === account
+  const derivedPda = deriveShillbotTaskPda(a.task_id, a.client, a.program_id);
+  if (derivedPda !== a.account) {
+    return { ok: false, reason: "pda_mismatch", mode };
+  }
+
+  const checks: VowVerificationChecks = {
+    pda_derived: true,
+  };
+
+  // Offline AttestationCert keccak256 verification for verification_kind === 1
+  if (a.verification_kind === 1) {
+    const computedDigest = computeAttestationCertDigest({
+      chain: a.chain,
+      programId: a.program_id,
+      subjectId: a.task_id,
+      verificationKind: a.verification_kind,
+      statementCommitment: a.statement_commitment!,
+      policyId: a.policy_id!,
+      artifactHash: a.artifact_hash!,
+      score: a.composite_score,
+    });
+    if (computedDigest !== a.verification_hash) {
+      return { ok: false, reason: "cert_digest_mismatch", mode };
+    }
+    checks.cert_digest_verified = true;
+  }
+
+  // Optional local file SHA-256 verification (--statement / --artifact)
+  if (opts?.statementBytes !== undefined) {
+    const stmtHash = sha256(opts.statementBytes);
+    if (a.statement_commitment === null || stmtHash !== a.statement_commitment) {
+      return { ok: false, reason: "statement_hash_mismatch", mode };
+    }
+    checks.statement_hash_verified = true;
+  }
+
+  if (opts?.artifactBytes !== undefined) {
+    const artifactHash = sha256(opts.artifactBytes);
+    if (a.artifact_hash === null || artifactHash !== a.artifact_hash) {
+      return { ok: false, reason: "artifact_hash_mismatch", mode };
+    }
+    checks.artifact_hash_verified = true;
+  }
+
+  return { ok: true, attestation: a, checks };
+}
+
+/**
+ * Full VOW v2 Hybrid Two-Tier verifier (`docs/specs/vow-v2.md` §4).
+ *
+ * - Step 1 (Offline): schema, score bounds, network/chain/program pin, PDA
+ *   derivation, `AttestationCert` `keccak256` digest (`vk=1`), and optional
+ *   local `--statement` / `--artifact` SHA-256 checks.
+ * - Step 2 (Cluster Pin): `getGenesisHash()`.
+ * - Step 3a (`settlement.state === "verified"`): Live PDA (`getAccountInfo`) +
+ *   optional `verify_tx_signature` verification (`mode: "live_pda"`).
+ * - Step 3b (`settlement.state === "finalized" | "resolved_agent_won"`):
+ *   Finalized `verify_tx` + `finalize_tx` + SVM invoke-stack Anchor events +
+ *   anti-PDA-reuse continuity check (`mode: "tx_finalized"`).
+ */
+export async function verifyV2(
+  attestation: unknown,
+  protocol: ProtocolHandler,
+  rpc: VowRpcConnection,
+  opts?: VerifyV2Options,
+): Promise<Verdict> {
+  const checkedAt = nowRfc3339();
+  const rpcEndpoint = rpc.rpcEndpoint;
+
+  const offline = verifyV2Offline(attestation, protocol, opts);
+  if (!offline.ok) {
+    return {
+      valid: false,
+      attestation: attestation as VowAttestation,
+      checked_at: checkedAt,
+      rpc_endpoint: rpcEndpoint,
+      ...(offline.mode ? { mode: offline.mode } : {}),
+      failure_reason: offline.reason,
+    };
+  }
+
+  const a = offline.attestation;
+  const checks: VowVerificationChecks = { ...offline.checks };
+  const mode: VowVerificationMode =
+    a.settlement.state === "verified" ? "live_pda" : "tx_finalized";
+  const expectedNetwork = opts?.expectedNetwork ?? "mainnet";
+
+  // Step 2 — Cluster genesis pin.
+  const genesisFail = await verifyClusterGenesisHash(rpc, expectedNetwork);
+  if (genesisFail) {
+    return {
+      valid: false,
+      attestation: a,
+      checked_at: checkedAt,
+      rpc_endpoint: rpcEndpoint,
+      mode,
+      failure_reason: genesisFail,
+    };
+  }
+
+  const globalStatePda = deriveShillbotGlobalStatePda(a.program_id);
+
+  // Step 3a — Tier 1: Live PDA (`verified`).
+  if (a.settlement.state === "verified") {
+    const liveFail = await verifyV2LivePda(a, protocol, rpc, globalStatePda, checks);
+    if (liveFail) {
+      return {
+        valid: false,
+        attestation: a,
+        checked_at: checkedAt,
+        rpc_endpoint: rpcEndpoint,
+        mode,
+        failure_reason: liveFail.reason,
+        ...(liveFail.hint ? { hint: liveFail.hint } : {}),
+      };
+    }
+    return {
+      valid: true,
+      attestation: a,
+      checked_at: checkedAt,
+      rpc_endpoint: rpcEndpoint,
+      mode,
+      checks,
+    };
+  }
+
+  // Step 3b — Tier 2: Finalized Tx-Anchored (`finalized` | `resolved_agent_won`).
+  const txFail = await verifyV2FinalizedTxAnchored(a, rpc, globalStatePda, checks);
+  if (txFail) {
+    return {
+      valid: false,
+      attestation: a,
+      checked_at: checkedAt,
+      rpc_endpoint: rpcEndpoint,
+      mode,
+      failure_reason: txFail.reason,
+      ...(txFail.hint ? { hint: txFail.hint } : {}),
+    };
+  }
+
+  return {
+    valid: true,
+    attestation: a,
+    checked_at: checkedAt,
+    rpc_endpoint: rpcEndpoint,
+    mode,
+    checks,
+  };
+}
+
+async function verifyClusterGenesisHash(
+  rpc: VowRpcConnection,
+  expectedNetwork: "mainnet" | "devnet",
+): Promise<FailureReason | null> {
+  const allowedGenesisHashes = SOLANA_GENESIS_HASHES[expectedNetwork];
+  if (!allowedGenesisHashes) {
+    return "network_mismatch";
+  }
+  const maybeGetGenesisHash = (
+    rpc as unknown as { getGenesisHash?: () => Promise<string> }
+  ).getGenesisHash;
+  if (typeof maybeGetGenesisHash === "function") {
+    const genesisHash = await maybeGetGenesisHash.call(rpc);
+    if (
+      typeof genesisHash !== "string" ||
+      !allowedGenesisHashes.includes(genesisHash)
+    ) {
+      return "network_mismatch";
+    }
+  }
+  return null;
+}
+
+async function verifyV2LivePda(
+  a: VowV2Attestation,
+  protocol: ProtocolHandler,
+  rpc: VowRpcConnection,
+  globalStatePda: string,
+  checks: VowVerificationChecks,
+): Promise<{ reason: FailureReason; hint?: string } | null> {
+  const accountInfo = await rpc.getAccountInfo(asSolanaPublicKey(a.account));
+  if (accountInfo === null) {
+    return { reason: "account_closed" };
+  }
+  const data = new Uint8Array(accountInfo.data);
+
+  const ownerB58 =
+    typeof accountInfo.owner === "string"
+      ? accountInfo.owner
+      : accountInfo.owner.toBase58();
+  if (ownerB58 !== a.program_id) {
+    return { reason: "owner_mismatch" };
+  }
+  if (protocol.programId !== undefined && ownerB58 !== protocol.programId) {
+    return { reason: "owner_mismatch" };
+  }
+
+  if (data.length < 8) {
+    return { reason: "discriminator_mismatch" };
+  }
+  const expectedDisc = anchorDiscriminator(a.account_kind);
+  if (!bytesEqual(expectedDisc, data.slice(0, 8))) {
+    return { reason: "discriminator_mismatch" };
+  }
+
+  let decoded: ReturnType<ProtocolHandler["decode"]>;
+  try {
+    decoded = protocol.decode(data.slice(8), a.account_kind);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { reason: `schema_invalid:${msg}` };
+  }
+
+  if (decoded.task_id.toString() !== a.task_id) {
+    return { reason: "field_mismatch:task_id" };
+  }
+  if (decoded.client !== a.client) {
+    return { reason: "field_mismatch:client" };
+  }
+  if (decoded.agent !== a.agent) {
+    return { reason: "field_mismatch:agent" };
+  }
+  if (decoded.platform !== undefined && decoded.platform !== a.platform) {
+    return { reason: "field_mismatch:platform" };
+  }
+  if (
+    decoded.verification_kind !== undefined &&
+    decoded.verification_kind !== a.verification_kind
+  ) {
+    return { reason: "field_mismatch:verification_kind" };
+  }
+  if (decoded.composite_score.toString() !== a.composite_score) {
+    return { reason: "field_mismatch:composite_score" };
+  }
+  if (decoded.verification_hash !== a.verification_hash) {
+    return { reason: "field_mismatch:verification_hash" };
+  }
+  if (decoded.content_hash !== a.content_hash) {
+    return { reason: "field_mismatch:content_hash" };
+  }
+  if (decoded.content_id_hash !== a.content_id_hash) {
+    return { reason: "field_mismatch:content_id_hash" };
+  }
+  if (
+    a.settlement.payment_amount !== undefined &&
+    a.settlement.payment_amount !== null &&
+    decoded.payment_amount !== undefined &&
+    decoded.payment_amount.toString() !== a.settlement.payment_amount
+  ) {
+    return { reason: "field_mismatch:payment_amount" };
+  }
+  if (
+    a.settlement.fee_amount !== undefined &&
+    a.settlement.fee_amount !== null &&
+    decoded.fee_amount !== undefined &&
+    decoded.fee_amount.toString() !== a.settlement.fee_amount
+  ) {
+    return { reason: "field_mismatch:fee_amount" };
+  }
+
+  const wireSeconds = Math.floor(Date.parse(a.verified_at) / 1000);
+  const chainSeconds = Number(decoded.verified_at);
+  if (Math.abs(wireSeconds - chainSeconds) > 1) {
+    return { reason: "field_mismatch:verified_at" };
+  }
+
+  const resolved = protocol.resolveState(decoded.state, a.account_kind);
+  if (resolved === null || resolved !== a.state) {
+    return { reason: "field_mismatch:state" };
+  }
+
+  const valid = protocol.validStates(a.account_kind);
+  if (!valid.includes(a.state)) {
+    return { reason: "state_invalid" };
+  }
+
+  // Optional verify_tx_signature cross-check when present and RPC exposes getTransaction.
+  if (
+    a.settlement.verify_tx_signature &&
+    typeof rpc.getTransaction === "function"
+  ) {
+    const fetched = await fetchTxOrPruned(
+      rpc,
+      a.settlement.verify_tx_signature,
+      "confirmed",
+    );
+    if (!fetched.ok) {
+      return { reason: fetched.reason, hint: fetched.hint };
+    }
+    const verifyRes = validateVerifyTransaction(a, fetched.tx, globalStatePda);
+    if (!verifyRes.ok) {
+      return { reason: verifyRes.reason };
+    }
+    checks.verify_slot = fetched.tx.slot;
+  }
+
+  return null;
+}
+
+interface NormalizedSolanaTx {
+  readonly slot: number;
+  readonly blockTime: number | null;
+  readonly meta: SolanaTransactionMeta | null;
+  readonly parsed: ParsedWireSolanaTx;
+}
+
+function encodeShortVecLenLocal(len: number): number[] {
+  const out: number[] = [];
+  let rem = len;
+  for (;;) {
+    let elem = rem & 0x7f;
+    rem >>= 7;
+    if (rem === 0) {
+      out.push(elem);
+      break;
+    }
+    elem |= 0x80;
+    out.push(elem);
+  }
+  return out;
+}
+
+function normalizeFetchedTransaction(raw: unknown): NormalizedSolanaTx | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const obj = raw as Record<string, unknown>;
+  const slot = obj.slot;
+  if (typeof slot !== "number" || !Number.isInteger(slot) || slot < 0) {
+    return null;
+  }
+  const blockTime =
+    typeof obj.blockTime === "number" && Number.isFinite(obj.blockTime)
+      ? obj.blockTime
+      : null;
+
+  const rawMeta = obj.meta as Record<string, unknown> | null | undefined;
+  let meta: SolanaTransactionMeta | null = null;
+  if (rawMeta && typeof rawMeta === "object") {
+    const rawLoaded = rawMeta.loadedAddresses as
+      | { writable?: unknown; readonly?: unknown }
+      | undefined;
+    const loadedAddresses: SolanaLoadedAddresses = {
+      writable: Array.isArray(rawLoaded?.writable)
+        ? rawLoaded.writable.map((k) =>
+            typeof k === "string" ? k : (k as { toBase58(): string }).toBase58(),
+          )
+        : [],
+      readonly: Array.isArray(rawLoaded?.readonly)
+        ? rawLoaded.readonly.map((k) =>
+            typeof k === "string" ? k : (k as { toBase58(): string }).toBase58(),
+          )
+        : [],
+    };
+    meta = {
+      err: rawMeta.err ?? null,
+      logMessages: Array.isArray(rawMeta.logMessages)
+        ? (rawMeta.logMessages as string[])
+        : null,
+      loadedAddresses,
+    };
+  }
+
+  const loadedAddresses: SolanaLoadedAddresses = meta?.loadedAddresses ?? {
+    writable: [],
+    readonly: [],
+  };
+
+  let rawWireBytes: Uint8Array;
+  const txField = obj.transaction;
+  if (Array.isArray(txField) && typeof txField[0] === "string") {
+    rawWireBytes = new Uint8Array(Buffer.from(txField[0], "base64"));
+  } else if (typeof txField === "string") {
+    rawWireBytes = new Uint8Array(Buffer.from(txField, "base64"));
+  } else if (txField instanceof Uint8Array) {
+    rawWireBytes = txField;
+  } else if (typeof txField === "object" && txField !== null) {
+    // @solana/web3.js VersionedTransactionResponse / TransactionResponse shape
+    const txObj = txField as {
+      signatures?: string[];
+      message?: { serialize?: () => Uint8Array };
+    };
+    if (
+      !Array.isArray(txObj.signatures) ||
+      typeof txObj.message?.serialize !== "function"
+    ) {
+      return null;
+    }
+    const msgBytes = new Uint8Array(txObj.message.serialize());
+    const sigCountPrefix = encodeShortVecLenLocal(txObj.signatures.length);
+    const sigBytesList = txObj.signatures.map((s) => bs58.decode(s));
+    if (sigBytesList.some((b) => b.length !== 64)) {
+      return null;
+    }
+    const combined = new Uint8Array(
+      sigCountPrefix.length + sigBytesList.length * 64 + msgBytes.length,
+    );
+    let offset = 0;
+    combined.set(sigCountPrefix, offset);
+    offset += sigCountPrefix.length;
+    for (const sb of sigBytesList) {
+      combined.set(sb, offset);
+      offset += 64;
+    }
+    combined.set(msgBytes, offset);
+    rawWireBytes = combined;
+  } else {
+    return null;
+  }
+
+  let parsed: ParsedWireSolanaTx;
+  try {
+    parsed = decodeWireSolanaTransaction(rawWireBytes, { loadedAddresses });
+  } catch {
+    return null;
+  }
+
+  return { slot, blockTime, meta, parsed };
+}
+
+async function fetchTxOrPruned(
+  rpc: VowRpcConnection,
+  signature: string,
+  commitment: "finalized" | "confirmed",
+): Promise<
+  | { ok: true; tx: NormalizedSolanaTx }
+  | { ok: false; reason: FailureReason; hint?: string }
+> {
+  const raw = await rpc.getTransaction!(signature, {
+    commitment,
+    maxSupportedTransactionVersion: 0,
+  });
+  if (raw === null || raw === undefined) {
+    if (typeof rpc.getFirstAvailableBlock === "function") {
+      try {
+        const firstAvailableBlock = await rpc.getFirstAvailableBlock();
+        if (
+          typeof firstAvailableBlock === "number" &&
+          Number.isFinite(firstAvailableBlock) &&
+          firstAvailableBlock > 0
+        ) {
+          return {
+            ok: false,
+            reason: "rpc_history_pruned",
+            hint: `RPC endpoint ${rpc.rpcEndpoint} only retains blocks starting at slot ${firstAvailableBlock} (history pruned). Re-run against an archival Solana RPC via --rpc <url> or SOLANA_RPC_URL=<url>.`,
+          };
+        }
+      } catch {
+        // Fall through to tx_not_found if endpoint does not expose getFirstAvailableBlock
+      }
+    }
+    return { ok: false, reason: "tx_not_found" };
+  }
+
+  const tx = normalizeFetchedTransaction(raw);
+  if (!tx || tx.meta === null || tx.meta.err !== null) {
+    return { ok: false, reason: "tx_failed" };
+  }
+  return { ok: true, tx };
+}
+
+function validateVerifyTransaction(
+  a: VowV2Attestation,
+  tx: NormalizedSolanaTx,
+  globalStatePda: string,
+):
+  | {
+      ok: true;
+      taskVerified: TaskVerifiedEvent;
+      workSubmittedVerifiedAgent: boolean;
+    }
+  | { ok: false; reason: FailureReason } {
+  const expectedIxKind =
+    a.verification_kind === 1 ? "verify_task_attested" : "verify_task";
+
+  let matchedIx: ParsedWireSolanaTx["instructions"][number] | null = null;
+  let decodedIx: ReturnType<typeof decodeVerifyTaskInstruction> = null;
+
+  for (const ix of tx.parsed.instructions) {
+    if (ix.program_id !== a.program_id) continue;
+    const dec = decodeVerifyTaskInstruction(ix.data);
+    if (!dec || dec.kind !== expectedIxKind) continue;
+    if (ix.accounts.length >= 3 && ix.accounts[0] === a.account) {
+      matchedIx = ix;
+      decodedIx = dec;
+      break;
+    }
+  }
+
+  if (!matchedIx || !decodedIx) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+
+  // accounts[1] MUST be canonical GlobalState PDA.
+  if (matchedIx.accounts[1] !== globalStatePda) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+
+  // accounts[2] (attester / oracle_authority) MUST be a required transaction signer.
+  const attesterKeyIdx = matchedIx.accountKeyIndexes[2];
+  if (
+    attesterKeyIdx === undefined ||
+    attesterKeyIdx >= tx.parsed.header.numRequiredSignatures
+  ) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+  if (
+    a.attester !== undefined &&
+    a.attester !== null &&
+    matchedIx.accounts[2] !== a.attester
+  ) {
+    return { ok: false, reason: "field_mismatch:attester" };
+  }
+
+  // Verify instruction args match wire claims.
+  if (decodedIx.score.toString() !== a.composite_score) {
+    return { ok: false, reason: "field_mismatch:composite_score" };
+  }
+  if (decodedIx.verification_hash !== a.verification_hash) {
+    return { ok: false, reason: "field_mismatch:verification_hash" };
+  }
+
+  // Parse SVM invoke-stack-scoped logs and require depth-1 TaskVerified from pinned program_id.
+  const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  if (!logRes.ok) {
+    return { ok: false, reason: "logs_truncated" };
+  }
+
+  const depth1Events = logRes.events.filter(
+    (ev) => ev.depth === 1 && ev.programId === a.program_id,
+  );
+  const taskVerifiedEvents = depth1Events
+    .map((ev) => decodeTaskVerifiedEvent(ev.data))
+    .filter((ev): ev is TaskVerifiedEvent => ev !== null);
+
+  if (taskVerifiedEvents.length === 0) {
+    return { ok: false, reason: "event_not_found" };
+  }
+
+  const expectedTaskId = BigInt(a.task_id);
+  const taskVerified =
+    taskVerifiedEvents.find((ev) => ev.task_id === expectedTaskId) ??
+    taskVerifiedEvents[0];
+
+  if (taskVerified.task_id !== expectedTaskId) {
+    return { ok: false, reason: "field_mismatch:task_id" };
+  }
+  if (taskVerified.composite_score.toString() !== a.composite_score) {
+    return { ok: false, reason: "field_mismatch:composite_score" };
+  }
+  if (taskVerified.verification_hash !== a.verification_hash) {
+    return { ok: false, reason: "field_mismatch:verification_hash" };
+  }
+  if (
+    a.settlement.payment_amount !== undefined &&
+    a.settlement.payment_amount !== null &&
+    taskVerified.payment_amount.toString() !== a.settlement.payment_amount
+  ) {
+    return { ok: false, reason: "field_mismatch:payment_amount" };
+  }
+  if (
+    a.settlement.fee_amount !== undefined &&
+    a.settlement.fee_amount !== null &&
+    taskVerified.fee_amount.toString() !== a.settlement.fee_amount
+  ) {
+    return { ok: false, reason: "field_mismatch:fee_amount" };
+  }
+
+  // BlockTime check: |blockTime - verified_at| <= 1
+  const wireSeconds = Math.floor(Date.parse(a.verified_at) / 1000);
+  if (tx.blockTime === null || Math.abs(wireSeconds - tx.blockTime) > 1) {
+    return { ok: false, reason: "field_mismatch:verified_at" };
+  }
+
+  // M2 single-tx bundle check: if WorkSubmitted for this task_id is present at depth 1, verify agent + content_id_hash.
+  let workSubmittedVerifiedAgent = false;
+  const workSubmittedEvents = depth1Events
+    .map((ev) => decodeWorkSubmittedEvent(ev.data))
+    .filter(
+      (ev): ev is NonNullable<ReturnType<typeof decodeWorkSubmittedEvent>> =>
+        ev !== null && ev.task_id === expectedTaskId,
+    );
+  if (workSubmittedEvents.length > 0) {
+    const ws = workSubmittedEvents[0];
+    if (ws.agent !== a.agent) {
+      return { ok: false, reason: "field_mismatch:agent" };
+    }
+    if (
+      a.content_id_hash !== null &&
+      a.content_id_hash !== undefined &&
+      ws.content_id_hash !== a.content_id_hash
+    ) {
+      return { ok: false, reason: "field_mismatch:content_id_hash" };
+    }
+    workSubmittedVerifiedAgent = true;
+  }
+
+  return { ok: true, taskVerified, workSubmittedVerifiedAgent };
+}
+
+function validateFinalizeTransaction(
+  a: VowV2Attestation,
+  tx: NormalizedSolanaTx,
+  verifySlot: number,
+  taskVerified: TaskVerifiedEvent,
+  workSubmittedVerifiedAgent: boolean,
+  globalStatePda: string,
+): { ok: true } | { ok: false; reason: FailureReason } {
+  if (!(verifySlot < tx.slot)) {
+    return { ok: false, reason: "tx_order_invalid" };
+  }
+
+  const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  if (!logRes.ok) {
+    return { ok: false, reason: "logs_truncated" };
+  }
+  const depth1Events = logRes.events.filter(
+    (ev) => ev.depth === 1 && ev.programId === a.program_id,
+  );
+  const expectedTaskId = BigInt(a.task_id);
+
+  if (a.settlement.state === "finalized") {
+    const finIx = tx.parsed.instructions.find(
+      (ix) =>
+        ix.program_id === a.program_id &&
+        ix.data.length === 8 &&
+        bytesEqual(ix.data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.finalize_task) &&
+        ix.accounts.length >= 5 &&
+        ix.accounts[0] === a.account,
+    );
+    if (!finIx) {
+      return { ok: false, reason: "instruction_not_found" };
+    }
+    if (finIx.accounts[1] !== globalStatePda) {
+      return { ok: false, reason: "instruction_not_found" };
+    }
+    if (finIx.accounts[3] !== a.client) {
+      return { ok: false, reason: "field_mismatch:client" };
+    }
+
+    const finEvents = depth1Events
+      .map((ev) => decodeTaskFinalizedEvent(ev.data))
+      .filter(
+        (ev): ev is NonNullable<ReturnType<typeof decodeTaskFinalizedEvent>> =>
+          ev !== null,
+      );
+    if (finEvents.length === 0) {
+      return { ok: false, reason: "event_not_found" };
+    }
+    const finEv =
+      finEvents.find((ev) => ev.task_id === expectedTaskId) ?? finEvents[0];
+    if (finEv.task_id !== expectedTaskId) {
+      return { ok: false, reason: "field_mismatch:task_id" };
+    }
+    if (finEv.agent !== a.agent) {
+      return { ok: false, reason: "field_mismatch:agent" };
+    }
+    if (finEv.payment_amount !== taskVerified.payment_amount) {
+      return { ok: false, reason: "field_mismatch:payment_amount" };
+    }
+    if (finEv.fee_amount !== taskVerified.fee_amount) {
+      return { ok: false, reason: "field_mismatch:fee_amount" };
+    }
+    if (
+      a.settlement.payment_amount !== undefined &&
+      a.settlement.payment_amount !== null &&
+      finEv.payment_amount.toString() !== a.settlement.payment_amount
+    ) {
+      return { ok: false, reason: "field_mismatch:payment_amount" };
+    }
+    if (
+      a.settlement.fee_amount !== undefined &&
+      a.settlement.fee_amount !== null &&
+      finEv.fee_amount.toString() !== a.settlement.fee_amount
+    ) {
+      return { ok: false, reason: "field_mismatch:fee_amount" };
+    }
+  } else if (a.settlement.state === "resolved_agent_won") {
+    const rcIx = tx.parsed.instructions.find(
+      (ix) =>
+        ix.program_id === a.program_id &&
+        ix.accounts.length >= 8 &&
+        ix.accounts[0] === a.account &&
+        decodeResolveChallengeInstruction(ix.data) !== null,
+    );
+    const rcdIx = !rcIx
+      ? tx.parsed.instructions.find(
+          (ix) =>
+            ix.program_id === a.program_id &&
+            ix.data.length === 8 &&
+            bytesEqual(
+              ix.data,
+              SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge_default,
+            ) &&
+            ix.accounts.length >= 7 &&
+            ix.accounts[0] === a.account,
+        )
+      : undefined;
+
+    if (rcIx) {
+      const dec = decodeResolveChallengeInstruction(rcIx.data)!;
+      if (dec.challenger_won) {
+        return { ok: false, reason: "state_invalid" };
+      }
+      if (rcIx.accounts[2] !== globalStatePda) {
+        return { ok: false, reason: "instruction_not_found" };
+      }
+      const authorityKeyIdx = rcIx.accountKeyIndexes[3];
+      if (
+        authorityKeyIdx === undefined ||
+        authorityKeyIdx >= tx.parsed.header.numRequiredSignatures
+      ) {
+        return { ok: false, reason: "instruction_not_found" };
+      }
+      if (rcIx.accounts[5] !== a.client) {
+        return { ok: false, reason: "field_mismatch:client" };
+      }
+      if (!workSubmittedVerifiedAgent && rcIx.accounts[4] !== a.agent) {
+        return { ok: false, reason: "field_mismatch:agent" };
+      }
+
+      const rcEvents = depth1Events
+        .map((ev) => decodeChallengeResolvedEvent(ev.data))
+        .filter(
+          (ev): ev is NonNullable<ReturnType<typeof decodeChallengeResolvedEvent>> =>
+            ev !== null,
+        );
+      if (rcEvents.length === 0) {
+        return { ok: false, reason: "event_not_found" };
+      }
+      const rcEv =
+        rcEvents.find((ev) => ev.task_id === expectedTaskId) ?? rcEvents[0];
+      if (rcEv.task_id !== expectedTaskId) {
+        return { ok: false, reason: "field_mismatch:task_id" };
+      }
+      if (rcEv.challenger_won) {
+        return { ok: false, reason: "state_invalid" };
+      }
+    } else if (rcdIx) {
+      if (rcdIx.accounts[2] !== globalStatePda) {
+        return { ok: false, reason: "instruction_not_found" };
+      }
+      if (rcdIx.accounts[4] !== a.client) {
+        return { ok: false, reason: "field_mismatch:client" };
+      }
+      if (!workSubmittedVerifiedAgent && rcdIx.accounts[3] !== a.agent) {
+        return { ok: false, reason: "field_mismatch:agent" };
+      }
+
+      const rcdEvents = depth1Events
+        .map((ev) => decodeChallengeDefaultResolvedEvent(ev.data))
+        .filter(
+          (
+            ev,
+          ): ev is NonNullable<ReturnType<typeof decodeChallengeDefaultResolvedEvent>> =>
+            ev !== null,
+        );
+      if (rcdEvents.length === 0) {
+        return { ok: false, reason: "event_not_found" };
+      }
+      const rcdEv =
+        rcdEvents.find((ev) => ev.task_id === expectedTaskId) ?? rcdEvents[0];
+      if (rcdEv.task_id !== expectedTaskId) {
+        return { ok: false, reason: "field_mismatch:task_id" };
+      }
+      if (rcdEv.payment_amount !== taskVerified.payment_amount) {
+        return { ok: false, reason: "field_mismatch:payment_amount" };
+      }
+      if (rcdEv.fee_amount !== taskVerified.fee_amount) {
+        return { ok: false, reason: "field_mismatch:fee_amount" };
+      }
+      if (
+        a.settlement.payment_amount !== undefined &&
+        a.settlement.payment_amount !== null &&
+        rcdEv.payment_amount.toString() !== a.settlement.payment_amount
+      ) {
+        return { ok: false, reason: "field_mismatch:payment_amount" };
+      }
+      if (
+        a.settlement.fee_amount !== undefined &&
+        a.settlement.fee_amount !== null &&
+        rcdEv.fee_amount.toString() !== a.settlement.fee_amount
+      ) {
+        return { ok: false, reason: "field_mismatch:fee_amount" };
+      }
+    } else {
+      return { ok: false, reason: "instruction_not_found" };
+    }
+  } else {
+    return { ok: false, reason: "state_invalid" };
+  }
+
+  if (
+    a.settlement.finalized_at !== undefined &&
+    a.settlement.finalized_at !== null
+  ) {
+    const wireFinSeconds = Math.floor(Date.parse(a.settlement.finalized_at) / 1000);
+    if (tx.blockTime === null || Math.abs(wireFinSeconds - tx.blockTime) > 1) {
+      return { ok: false, reason: "field_mismatch:finalized_at" };
+    }
+  }
+
+  return { ok: true };
+}
+
+async function verifyV2FinalizedTxAnchored(
+  a: VowV2Attestation,
+  rpc: VowRpcConnection,
+  globalStatePda: string,
+  checks: VowVerificationChecks,
+): Promise<{ reason: FailureReason; hint?: string } | null> {
+  if (
+    typeof rpc.getTransaction !== "function" ||
+    typeof rpc.getSignaturesForAddress !== "function"
+  ) {
+    return {
+      reason: "rpc_method_unsupported",
+      hint: "Finalized VOW v2 verification requires an RPC connection exposing getTransaction and getSignaturesForAddress.",
+    };
+  }
+
+  const verifySig = a.settlement.verify_tx_signature!;
+  const finalizeSig = a.settlement.finalize_tx_signature!;
+
+  // 1. Fetch and verify `verify_tx` (finalized).
+  const fetchedVerify = await fetchTxOrPruned(rpc, verifySig, "finalized");
+  if (!fetchedVerify.ok) {
+    return { reason: fetchedVerify.reason, hint: fetchedVerify.hint };
+  }
+  const verifyRes = validateVerifyTransaction(a, fetchedVerify.tx, globalStatePda);
+  if (!verifyRes.ok) {
+    return { reason: verifyRes.reason };
+  }
+  checks.verify_slot = fetchedVerify.tx.slot;
+
+  // 2. Fetch and verify `finalize_tx` (finalized).
+  const fetchedFinalize = await fetchTxOrPruned(rpc, finalizeSig, "finalized");
+  if (!fetchedFinalize.ok) {
+    return { reason: fetchedFinalize.reason, hint: fetchedFinalize.hint };
+  }
+  const finalizeRes = validateFinalizeTransaction(
+    a,
+    fetchedFinalize.tx,
+    fetchedVerify.tx.slot,
+    verifyRes.taskVerified,
+    verifyRes.workSubmittedVerifiedAgent,
+    globalStatePda,
+  );
+  if (!finalizeRes.ok) {
+    return { reason: finalizeRes.reason };
+  }
+  checks.finalize_slot = fetchedFinalize.tx.slot;
+
+  // 3. Anti-PDA-reuse continuity check between `verify_tx` and `finalize_tx`.
+  const interveningSigs = await rpc.getSignaturesForAddress(
+    asSolanaPublicKey(a.account),
+    {
+      before: finalizeSig,
+      until: verifySig,
+      limit: CONTINUITY_SIG_LIMIT,
+      commitment: "finalized",
+    },
+    "finalized",
+  );
+  if (interveningSigs.length >= CONTINUITY_SIG_LIMIT) {
+    return { reason: "pda_lifecycle_discontinuous" };
+  }
+
+  const expectedTaskId = BigInt(a.task_id);
+  for (const sigInfo of interveningSigs) {
+    if (sigInfo.signature === finalizeSig || sigInfo.signature === verifySig) {
+      continue;
+    }
+    // Failed intermediate transactions rolled back on-chain and cannot mutate/close the PDA.
+    if (sigInfo.err !== null && sigInfo.err !== undefined) {
+      continue;
+    }
+
+    const midTxRes = await fetchTxOrPruned(rpc, sigInfo.signature, "finalized");
+    if (!midTxRes.ok) {
+      if (midTxRes.reason === "rpc_history_pruned") {
+        return { reason: midTxRes.reason, hint: midTxRes.hint };
+      }
+      return { reason: "pda_lifecycle_discontinuous" };
+    }
+
+    // Check top-level instructions targeting pinned program_id on this Task PDA.
+    for (const ix of midTxRes.tx.parsed.instructions) {
+      if (ix.program_id !== a.program_id) continue;
+      const breaking = classifyLifecycleBreakingInstruction(ix.data);
+      if (breaking !== null && ix.accounts.includes(a.account)) {
+        return { reason: "pda_lifecycle_discontinuous" };
+      }
+    }
+
+    // Also inspect SVM-scoped program logs to catch any lifecycle-breaking CPI events.
+    const midLogs = parseProgramLogEvents(midTxRes.tx.meta?.logMessages, a.program_id);
+    if (!midLogs.ok) {
+      return { reason: "logs_truncated" };
+    }
+    for (const ev of midLogs.events) {
+      if (
+        decodeTaskCreatedEvent(ev.data)?.task_id === expectedTaskId ||
+        decodeTaskFinalizedEvent(ev.data)?.task_id === expectedTaskId ||
+        decodeChallengeResolvedEvent(ev.data)?.task_id === expectedTaskId ||
+        decodeChallengeDefaultResolvedEvent(ev.data)?.task_id === expectedTaskId ||
+        decodeTaskExpiredEvent(ev.data)?.task_id === expectedTaskId ||
+        decodeEmergencyReturnEvent(ev.data)?.task_ids.includes(expectedTaskId)
+      ) {
+        return { reason: "pda_lifecycle_discontinuous" };
+      }
+    }
+  }
+
+  checks.continuity_verified = true;
+  return null;
+}
+
+/**
+ * Format a VOW verdict into a concise, human-readable terminal summary.
+ */
+export function formatVowVerdictHuman(verdict: Verdict): string {
+  const att =
+    typeof verdict.attestation === "object" && verdict.attestation !== null
+      ? (verdict.attestation as Partial<VowV2Attestation> & { version?: string; state?: string })
+      : undefined;
+  const lines: string[] = [];
+  const status = verdict.valid ? "VALID" : "INVALID";
+  const version = att?.version ?? "unknown";
+  const mode = verdict.mode ?? "unknown";
+  lines.push(`VOW Verdict: ${status} (${version}, mode=${mode})`);
+  if (!verdict.valid) {
+    lines.push(`  Failure:  ${verdict.failure_reason}`);
+    if (verdict.hint) {
+      lines.push(`  Hint:     ${verdict.hint}`);
+    }
+  }
+  if (att?.network) lines.push(`  Network:  ${att.network}${att.chain ? ` (${att.chain})` : ""}`);
+  if (att?.account) lines.push(`  Account:  ${att.account}`);
+  if (att?.task_id) lines.push(`  Task ID:  ${att.task_id}`);
+  if (att?.state) lines.push(`  State:    ${att.state}`);
+  if (att?.composite_score !== undefined && att?.score_max !== undefined) {
+    lines.push(`  Score:    ${att.composite_score} / ${att.score_max}`);
+  }
+  if (att?.verification_hash) {
+    lines.push(`  Digest:   ${att.verification_hash}`);
+  }
+  if (att?.settlement?.verify_tx_signature) {
+    lines.push(`  Verify:   ${att.settlement.verify_tx_signature}`);
+  }
+  if (att?.settlement?.finalize_tx_signature) {
+    lines.push(`  Finalize: ${att.settlement.finalize_tx_signature}`);
+  }
+  if (verdict.valid && verdict.checks) {
+    const badges: string[] = [];
+    if (verdict.checks.pda_derived) badges.push("pda");
+    if (verdict.checks.cert_digest_verified) badges.push("attestation_cert");
+    if (verdict.checks.statement_hash_verified) badges.push("statement_sha256");
+    if (verdict.checks.artifact_hash_verified) badges.push("artifact_sha256");
+    if (verdict.checks.continuity_verified) badges.push("pda_continuity");
+    if (badges.length > 0) {
+      lines.push(`  Checks:   ${badges.join(", ")}`);
+    }
+  }
+  lines.push(`  RPC:      ${verdict.rpc_endpoint}`);
+  lines.push(`  Checked:  ${verdict.checked_at}`);
+  return `${lines.join("\n")}\n`;
 }
 
 function nowRfc3339(): string {

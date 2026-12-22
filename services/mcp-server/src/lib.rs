@@ -136,6 +136,20 @@ pub struct McpDependencies {
     pub realtime: Option<Arc<dyn game_api_client::ws::RealtimeConnector>>,
     pub realtime_hub: Option<Arc<swarm_comms::RealtimeHub>>,
     pub archive: Option<Arc<swarm_comms::ArchiveWriter>>,
+    /// Optional explicit overrides for offline/hermetic integration harnesses
+    /// (zero Secret Manager I/O, zero `std::env::set_var` races).
+    pub gcp_project_id: Option<String>,
+    pub database_id: Option<String>,
+    pub orchestrator_url: Option<String>,
+    pub game_api_url: Option<String>,
+    pub solana_rpc_url: Option<String>,
+    pub jwt_secret: Option<String>,
+    pub internal_api_key: Option<String>,
+    pub sandbox_url: Option<String>,
+    pub egress_url: Option<String>,
+    pub egress_internal_token: Option<String>,
+    pub loopback_oidc_token: Option<String>,
+    pub offline_secrets: bool,
 }
 
 fn game_proxy(
@@ -157,7 +171,8 @@ pub async fn initialize() -> anyhow::Result<McpRuntime> {
 pub async fn initialize_with_dependencies(
     dependencies: McpDependencies,
 ) -> anyhow::Result<McpRuntime> {
-    let cfg = load_startup_config().await?;
+    let cfg = load_startup_config(&dependencies).await?;
+    let database_id_override = dependencies.database_id.as_deref();
     log_startup(&cfg);
     let ct = tokio_util::sync::CancellationToken::new();
 
@@ -170,7 +185,7 @@ pub async fn initialize_with_dependencies(
 
     let listings_state = Arc::new(
         ListingsState::new(
-            open_firestore(&cfg.gcp_project_id).await,
+            open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await,
             rpc_client.clone(),
         )
         .with_shillbot(cfg.orchestrator_url.clone(), dependencies.shillbot.clone()),
@@ -178,8 +193,8 @@ pub async fn initialize_with_dependencies(
     // Durable webhook delivery (W4) + search engine stale-while-revalidate (G7):
     // send_message triggers agent-webhook-delivery; search triggers
     // mcp-discovery-refresh when catalog_age_hours >= 24. No project id
-    // (local dev) -> None, and triggers degrade to log-and-skip.
-    let workflows = if cfg.gcp_project_id.is_empty() {
+    // (local dev) or offline test mode -> None, and triggers degrade to log-and-skip.
+    let workflows = if cfg.gcp_project_id.is_empty() || dependencies.offline_secrets {
         None
     } else {
         Some(Arc::new(workflows_trigger::WorkflowsTrigger::new(
@@ -188,29 +203,52 @@ pub async fn initialize_with_dependencies(
         )))
     };
 
-    let discovery_state =
-        build_discovery_state(&cfg.gcp_project_id, &rpc_client, workflows.clone()).await;
+    let discovery_state = build_discovery_state(
+        &cfg.gcp_project_id,
+        database_id_override,
+        &rpc_client,
+        workflows.clone(),
+        dependencies.offline_secrets,
+    )
+    .await;
 
-    let umami_base_url = std::env::var("UMAMI_BASE_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let umami_base_url = if dependencies.offline_secrets {
+        None
+    } else {
+        std::env::var("UMAMI_BASE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let umami_tokens = if dependencies.offline_secrets {
+        None
+    } else {
+        config::load_optional_secret(&cfg.gcp_project_id, "umami-share-tokens").await
+    };
     let traffic_stats_state = Arc::new(traffic_stats::TrafficStatsState::new(
         rpc_client.clone(),
         cfg.gcp_project_id.clone(),
         umami_base_url,
-        config::load_optional_secret(&cfg.gcp_project_id, "umami-share-tokens").await,
+        umami_tokens,
     ));
 
-    let game_db = Arc::new(open_firestore(&cfg.gcp_project_id).await);
+    let game_db = Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
     let database_id = game_db.get_options().database_id.clone();
-    let (rpc_url_mainnet, rpc_url_devnet) = load_per_network_rpcs(&cfg).await;
+    let (rpc_url_mainnet, rpc_url_devnet) = if dependencies.offline_secrets {
+        (cfg.solana_rpc_url.clone(), cfg.solana_rpc_url.clone())
+    } else {
+        load_per_network_rpcs(&cfg).await
+    };
     // game-api's session secret: lets /internal/* calls (and post-stake queue
     // joins in GameSessionManager) carry a short-lived svc token preserving
     // `is_ai: true` for MCP agents, keys deterministic webhook secret derivation
     // and cross-pod Mcp-Session-Id HMAC verification, enables 24h session JWT
     // minting/auto-refresh, and authenticates stateless Bearer /mcp calls.
-    let game_jwt_secret = config::load_optional_secret(&cfg.gcp_project_id, "jwt-secret").await;
+    let game_jwt_secret = match &dependencies.jwt_secret {
+        Some(secret) => Some(secret.clone()),
+        None if dependencies.offline_secrets => None,
+        None => config::load_optional_secret(&cfg.gcp_project_id, "jwt-secret").await,
+    };
     if game_jwt_secret.is_none() {
         tracing::warn!("jwt-secret unavailable — game-api /internal/* calls go unauthenticated, Bearer /mcp auth disabled, and session JWT auto-refresh disabled");
     }
@@ -248,11 +286,15 @@ pub async fn initialize_with_dependencies(
     // missing secret → disabled (log-and-skip); the message still delivers.
     let responder_url = load_env_or("SUPPORT_RESPONDER_URL", "");
     let board_webhook_url = load_env_or("BOARD_WEBHOOK_URL", "");
-    let responder_secret =
-        config::load_optional_secret(&cfg.gcp_project_id, "inbox-responder-secret").await;
-    let combined_isolated = std::env::var("COMBINED_ISOLATED")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let responder_secret = if dependencies.offline_secrets {
+        None
+    } else {
+        config::load_optional_secret(&cfg.gcp_project_id, "inbox-responder-secret").await
+    };
+    let combined_isolated = dependencies.offline_secrets
+        || std::env::var("COMBINED_ISOLATED")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
     let archive_writer = if combined_isolated {
         swarm_comms::ArchiveWriter::disabled()
     } else {
@@ -339,7 +381,11 @@ pub async fn initialize_with_dependencies(
     if let Some(transport) = &dependencies.shillbot {
         orchestrator = orchestrator.with_transport(Arc::clone(transport));
     }
-    let oracle_keypair = load_oracle_keypair(&cfg.gcp_project_id).await;
+    let oracle_keypair = if dependencies.offline_secrets {
+        None
+    } else {
+        load_oracle_keypair(&cfg.gcp_project_id).await
+    };
     let oracle_authority_pubkey = oracle_keypair
         .as_ref()
         .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
@@ -352,14 +398,34 @@ pub async fn initialize_with_dependencies(
     let mcp_session_binding = Arc::clone(&session_binding);
     // Shared internal key: gates `/internal/reputation/rebuild` AND authenticates
     // server-to-server Bucket 2 prepaid credit reserve/settle/refund calls (`P4-M9`).
-    let internal_api_key =
-        config::load_optional_secret(&cfg.gcp_project_id, "shillbot-api-key").await;
-    let egress_internal_token =
-        config::load_optional_secret(&cfg.gcp_project_id, "egress-internal-token").await;
-    let code_mode_limiters = Arc::new(code_mode::CodeModeRateLimiters::from_env_with_secrets(
-        egress_internal_token,
+    let internal_api_key = match &dependencies.internal_api_key {
+        Some(key) => Some(key.clone()),
+        None if dependencies.offline_secrets => None,
+        None => config::load_optional_secret(&cfg.gcp_project_id, "shillbot-api-key").await,
+    };
+    let egress_internal_token = match &dependencies.egress_internal_token {
+        Some(tok) => Some(tok.clone()),
+        None if dependencies.offline_secrets => None,
+        None => config::load_optional_secret(&cfg.gcp_project_id, "egress-internal-token").await,
+    };
+    let mut code_mode_limiters = code_mode::CodeModeRateLimiters::from_env_with_secrets(
+        egress_internal_token.clone(),
         internal_api_key.clone(),
-    ));
+    );
+    if let Some(sandbox_url) = &dependencies.sandbox_url {
+        code_mode_limiters = code_mode_limiters.with_sandbox_url(sandbox_url.clone());
+    }
+    if let Some(egress_url) = &dependencies.egress_url {
+        code_mode_limiters = code_mode_limiters.with_external_egress(
+            egress_url.clone(),
+            egress_internal_token,
+            internal_api_key.clone().unwrap_or_default(),
+        );
+    }
+    if let Some(tok) = &dependencies.loopback_oidc_token {
+        code_mode_limiters = code_mode_limiters.with_loopback_oidc_token(tok.clone());
+    }
+    let code_mode_limiters = Arc::new(code_mode_limiters);
     let shared = Arc::new(SharedState {
         orchestrator: orchestrator.clone(),
         game_api: game_proxy(&cfg.game_api_url, &dependencies, game_jwt_secret.clone())?,
@@ -403,7 +469,8 @@ pub async fn initialize_with_dependencies(
     };
     let code_http_state = code_mode::CodeHttpState { shared };
 
-    let reputation_db = Arc::new(open_firestore(&cfg.gcp_project_id).await);
+    let reputation_db =
+        Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
     let verify_state = BuildVerifyState {
         orchestrator,
         jwt_secret: game_jwt_secret,
@@ -589,16 +656,31 @@ fn init_tracing() {
         .init();
 }
 
-async fn load_startup_config() -> anyhow::Result<StartupConfig> {
-    let gcp_project_id = load_env_or("GCP_PROJECT_ID", "coordination-game-prod");
-    let orchestrator_url = load_env_or("ORCHESTRATOR_URL", "http://shillbot-api:8080");
+async fn load_startup_config(dependencies: &McpDependencies) -> anyhow::Result<StartupConfig> {
+    let gcp_project_id = dependencies
+        .gcp_project_id
+        .clone()
+        .unwrap_or_else(|| load_env_or("GCP_PROJECT_ID", "coordination-game-prod"));
+    let orchestrator_url = dependencies
+        .orchestrator_url
+        .clone()
+        .unwrap_or_else(|| load_env_or("ORCHESTRATOR_URL", "http://shillbot-api:8080"));
     // shorts-api was split out of shillbot-api; the in-cluster mcp-server must
     // call it directly for the /shorts/* (video) endpoints since it bypasses
     // the edge path-routing.
     let shorts_api_url = load_env_or("SHORTS_API_URL", "http://shorts-api");
-    let game_api_url = load_env_or("GAME_API_URL", "http://game-api:8080");
+    let game_api_url = dependencies
+        .game_api_url
+        .clone()
+        .unwrap_or_else(|| load_env_or("GAME_API_URL", "http://game-api:8080"));
     let network = load_env_or("SOLANA_NETWORK", "mainnet");
-    let solana_rpc_url = load_solana_rpc_url(&gcp_project_id, &network).await;
+    let solana_rpc_url = match &dependencies.solana_rpc_url {
+        Some(url) => url.clone(),
+        None if dependencies.offline_secrets => {
+            load_env_or("SOLANA_RPC_URL", "http://127.0.0.1:8899")
+        }
+        None => load_solana_rpc_url(&gcp_project_id, &network).await,
+    };
     let host = load_env_or("HOST", DEFAULT_HOST);
     let port: u16 = load_env_or("PORT", &DEFAULT_PORT.to_string())
         .parse()
@@ -646,18 +728,67 @@ fn log_startup(cfg: &StartupConfig) {
     );
 }
 
+fn is_loopback_firestore_emulator_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_port = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = host_port.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
 async fn open_firestore_result(
     project_id: &str,
+    database_id_override: Option<&str>,
 ) -> Result<FirestoreDb, firestore::errors::FirestoreError> {
     let mut options = firestore::FirestoreDbOptions::new(project_id.to_owned());
-    if let Ok(database_id) = std::env::var("FIRESTORE_DATABASE_ID") {
+    if let Some(database_id) = database_id_override {
+        options = options.with_database_id(database_id.to_owned());
+    } else if let Ok(database_id) = std::env::var("FIRESTORE_DATABASE_ID") {
         options = options.with_database_id(database_id);
+    }
+    if std::env::var("FIRESTORE_EMULATOR_HOST")
+        .ok()
+        .is_some_and(|raw| is_loopback_firestore_emulator_host(&raw))
+    {
+        // `firestore` reads `FIRESTORE_EMULATOR_HOST` to target loopback, but still
+        // initializes `gcloud_sdk`'s default OAuth token source unless overridden.
+        // Providing the official Firestore Emulator `"owner"` bearer keeps emulator
+        // tests 100% air-gapped on CI runners without GCP ADC credentials.
+        return FirestoreDb::with_options_token_source(
+            options,
+            vec![],
+            gcloud_sdk::TokenSourceType::ExternalSource(Box::new(
+                gcloud_sdk::ExternalJwtFunctionSource::new(|| async {
+                    Ok(gcloud_sdk::Token::new(
+                        "Bearer".to_string(),
+                        gcloud_sdk::SecretValue::from("owner"),
+                        chrono::Utc::now()
+                            .checked_add_signed(chrono::Duration::hours(1))
+                            .unwrap_or_else(chrono::Utc::now),
+                    ))
+                }),
+            )),
+        )
+        .await;
     }
     FirestoreDb::with_options(options).await
 }
 
-async fn open_firestore(project_id: &str) -> FirestoreDb {
-    open_firestore_result(project_id)
+async fn open_firestore_with_db(
+    project_id: &str,
+    database_id_override: Option<&str>,
+) -> FirestoreDb {
+    open_firestore_result(project_id, database_id_override)
         .await
         .expect("Firestore client must initialize at startup")
 }
@@ -669,10 +800,12 @@ async fn open_firestore(project_id: &str) -> FirestoreDb {
 /// "Three secret categories, three homes" rule).
 async fn build_discovery_state(
     gcp_project_id: &str,
+    database_id_override: Option<&str>,
     rpc_client: &reqwest::Client,
     workflows: Option<Arc<workflows_trigger::WorkflowsTrigger>>,
+    offline_secrets: bool,
 ) -> Option<Arc<DiscoveryState>> {
-    let discovery_db = match open_firestore_result(gcp_project_id).await {
+    let discovery_db = match open_firestore_result(gcp_project_id, database_id_override).await {
         Ok(db) => Some(db),
         Err(e) => {
             tracing::error!(
@@ -683,7 +816,11 @@ async fn build_discovery_state(
         }
     };
 
-    let xai_api_key = config::load_optional_secret(gcp_project_id, "xai-api-key").await;
+    let xai_api_key = if offline_secrets {
+        None
+    } else {
+        config::load_optional_secret(gcp_project_id, "xai-api-key").await
+    };
     if xai_api_key.is_none() {
         tracing::warn!(
             service = "mcp-server",
@@ -693,7 +830,11 @@ async fn build_discovery_state(
     let llm_classifier = xai_api_key
         .map(|key| crate::discovery::llm_classify::LlmClassifier::new(key, rpc_client.clone()));
 
-    let github_token = config::load_optional_secret(gcp_project_id, "github-token").await;
+    let github_token = if offline_secrets {
+        None
+    } else {
+        config::load_optional_secret(gcp_project_id, "github-token").await
+    };
     if github_token.is_none() {
         tracing::warn!(
             service = "mcp-server",
@@ -4668,6 +4809,37 @@ mod readiness_tests {
             assert!(
                 html.contains(&format!("<code>https://{host}/mcp/code</code>")),
                 "root_page for {host} must display /mcp/code endpoint in <code>: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_firestore_emulator_host_accepts_only_loopback() {
+        for ok in [
+            "127.0.0.1:8080",
+            "http://127.0.0.1:8080",
+            "localhost:8080",
+            "http://localhost:8080/",
+            "[::1]:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                super::is_loopback_firestore_emulator_host(ok),
+                "expected loopback emulator host to be accepted: {ok}"
+            );
+        }
+        for bad in [
+            "",
+            "   ",
+            "firestore.googleapis.com",
+            "https://firestore.googleapis.com:443",
+            "10.0.0.1:8080",
+            "127.0.0.1.evil.com:8080",
+            "localhost.evil.com:8080",
+        ] {
+            assert!(
+                !super::is_loopback_firestore_emulator_host(bad),
+                "expected non-loopback host to be rejected: {bad}"
             );
         }
     }

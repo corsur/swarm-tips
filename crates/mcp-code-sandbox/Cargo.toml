@@ -54,5 +54,5 @@ wasmtime = { version = "36.0.24", default-features = false, optional = true, fea
 ] }
 
 [dev-dependencies]
-aws-lc-rs = "1"
+swarm-testkit = { path = "../swarm-testkit" }
 tokio = { workspace = true, features = ["test-util", "macros"] }

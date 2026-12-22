@@ -269,10 +269,10 @@ pub struct TransactionResponse {
     pub open_competition: Option<bool>,
 }
 
-/// VOW v1 attestation — mirrors orchestrator
-/// `shillbot-api::models::task::AttestationResponse`. A portable,
-/// structured proof an agent earned a specific composite score on a
-/// specific Task PDA. Verifiable off-chain by re-reading the named PDA.
+/// VOW attestation (`vow/v1` or `vow/v2`) — mirrors orchestrator
+/// `shillbot-api::models::task::AttestationResponse`. Supports both live-PDA
+/// (`verified`) and tx-anchored post-finalize (`finalized` / `resolved_agent_won`)
+/// `vow/v2` receipts verifiable via `npx -y @swarm-tips/client vow-verify`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AttestationResponse {
     pub version: String,
@@ -280,7 +280,7 @@ pub struct AttestationResponse {
     pub program_id: String,
     pub account: String,
     pub account_kind: String,
-    // VOW v1 decimal strings preserve u64 values above JavaScript's safe integer range.
+    // VOW decimal strings preserve u64 values above JavaScript's safe integer range.
     pub task_id: String,
     pub client: String,
     pub agent: String,
@@ -290,12 +290,20 @@ pub struct AttestationResponse {
     pub score_max: String,
     pub verified_at: String,
     pub verification_hash: String,
-    pub content_hash: String,
-    pub content_id_hash: String,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub content_id_hash: Option<String>,
+    #[serde(default)]
     pub oracle_feed: Option<String>,
-    pub extensions: serde_json::Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_instructions: Option<String>,
+    /// Preserves VOW v2 fields (`chain`, `verification_kind`, `policy_id`,
+    /// `statement_commitment`, `artifact_hash`, `attester`, `settlement`) losslessly.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Verification data needed to build a bundled crank+verify transaction.
@@ -1442,7 +1450,8 @@ impl OrchestratorProxy {
         })
     }
 
-    /// VOW v1: fetch the portable attestation tuple by on-chain Task PDA.
+    /// VOW (v1/v2): fetch the portable attestation tuple by on-chain Task PDA
+    /// (200 OK for `verified`, `finalized`, and `resolved_agent_won` tasks).
     /// The PDA is the canonical VOW identifier — derivable from any public
     /// indexer of the `TaskCreated` event, so third-party verifiers don't
     /// need orchestrator access (unlike the legacy task_id route, which

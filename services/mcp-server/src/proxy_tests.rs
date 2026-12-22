@@ -1286,6 +1286,60 @@ mod video_and_attestation_flow_tests {
     }
 
     #[tokio::test]
+    async fn get_attestation_preserves_vow_v2_finalized_fields_losslessly() {
+        let v2_body = serde_json::json!({
+            "version": "vow/v2",
+            "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+            "network": "mainnet",
+            "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+            "account": "GtBz1WcJs5tKMLQWaZdd3osYsGzK59onCvbNVPMaQSLU",
+            "account_kind": "Task",
+            "task_id": "42",
+            "client": "ClientWallet1",
+            "agent": "AgentWallet1",
+            "state": "finalized",
+            "platform": 10,
+            "verification_kind": 1,
+            "policy_id": "8758cb2d03124b3254c52fe8c1bcb9e87c321d175d86c99653853ad2e83ee32c",
+            "statement_commitment": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "artifact_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "composite_score": "1000000",
+            "score_max": "1000000",
+            "verified_at": "2026-12-22T00:00:00Z",
+            "verification_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "content_id_hash": null,
+            "oracle_feed": null,
+            "attester": "AttesterWallet1",
+            "settlement": {
+                "state": "finalized",
+                "verify_tx_signature": "5VerSig11111111111111111111111111111111111111111111111111111111111111111111111111111111",
+                "finalize_tx_signature": "5FinSig11111111111111111111111111111111111111111111111111111111111111111111111111111111",
+                "payment_amount": "9500000",
+                "fee_amount": "500000",
+                "finalized_at": "2026-12-22T00:15:00Z"
+            },
+            "extensions": {}
+        });
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tasks/task-v2/attestation"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(v2_body.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let att = proxy_for(&server)
+            .get_attestation("task-v2", None)
+            .await
+            .expect("v2 ok");
+        assert_eq!(att.version, "vow/v2");
+        assert_eq!(att.state, "finalized");
+        let roundtrip = serde_json::to_value(&att).expect("serialize v2");
+        assert_eq!(roundtrip, v2_body);
+    }
+
+    #[tokio::test]
     async fn get_attestation_by_pda_uses_the_pda_route() {
         // Must be base58-pubkey-shaped: the proxy rejects short ids at the boundary.
         const PDA: &str = "GtBz1WcJs5tKMLQWaZdd3osYsGzK59onCvbNVPMaQSLU";

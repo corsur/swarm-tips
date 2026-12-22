@@ -2,16 +2,16 @@
   "schema": "swarm.client-manifest/v1",
   "name": "@swarm-tips/client",
   "package": "@swarm-tips/client",
-  "version": "0.4.52",
-  "registry": "https://www.npmjs.com/package/@swarm-tips/client/v/0.4.52",
-  "tarball": "https://registry.npmjs.org/@swarm-tips/client/-/client-0.4.52.tgz",
-  "integrity": "sha512-7VBeZJi087Bg27UkLq+XCJVLCLkbTJB7ZCZTnVDifABnwMN/hpEK4c4ECppOfqYcmXWob08JV0Lgwx+FCVozCw==",
-  "shasum": "4faf7a0ffc86c6a063f847269b1b9cfbe600ed34",
-  "provenance": "https://registry.npmjs.org/-/npm/v1/attestations/@swarm-tips%2fclient@0.4.52",
-  "source_commit": "0d01f5850c6ed3e74f9a657a52932a8921925413",
-  "source": "https://github.com/corsur/swarm-tips/tree/0d01f5850c6ed3e74f9a657a52932a8921925413/sdk/client",
+  "version": "0.4.53",
+  "registry": "https://www.npmjs.com/package/@swarm-tips/client/v/0.4.53",
+  "tarball": "https://registry.npmjs.org/@swarm-tips/client/-/client-0.4.53.tgz",
+  "integrity": "sha512-7Umu4gTswlJ1x3vjtqILwwpwoLKuX+xcrQgMXzRfSg6NqAVlU6TN7vgVmeTJneL8MvqQ7CCM2p/nATkWdmAqqw==",
+  "shasum": "b86f87e73f408c6e9f7acb1b7216bc2e4603f8d5",
+  "provenance": "https://registry.npmjs.org/-/npm/v1/attestations/@swarm-tips%2fclient@0.4.53",
+  "source_commit": "a0746fcb948524453f127c9b08cc84a669551165",
+  "source": "https://github.com/corsur/swarm-tips/tree/a0746fcb948524453f127c9b08cc84a669551165/sdk/client",
   "repository": "https://github.com/corsur/swarm-tips/tree/main/sdk/client",
-  "sbom": "https://unpkg.com/@swarm-tips/client@0.4.52/SBOM.spdx.json",
+  "sbom": "https://unpkg.com/@swarm-tips/client@0.4.53/SBOM.spdx.json",
   "cli": {
     "bin": "swarm",
     "npx": "npx @swarm-tips/client",
@@ -82,7 +82,8 @@
     "./vow": "VOW v1 portable attestation verifier",
     "./x402": "Unified x402 v2 payment challenge parser & C9-capped Base/Solana signer",
     "./evm": "EVM EIP-191 & RegistryEscrow helpers",
-    "./evm/testing": "EVM testing and local fixture helpers"
+    "./evm/testing": "EVM testing and local fixture helpers",
+    "./testing": "Zero-Web3 pure-HTTP OpenAPI 3.1 contract-validated fetch mock and nullable fuzzer helpers"
   },
   "subpaths": {
     "shillbot": "@swarm-tips/client/shillbot",
@@ -100,7 +101,8 @@
     "inbox": "@swarm-tips/client/inbox",
     "vow": "@swarm-tips/client/vow",
     "x402": "@swarm-tips/client/x402",
-    "swarm": "@swarm-tips/client/swarm"
+    "swarm": "@swarm-tips/client/swarm",
+    "testing": "@swarm-tips/client/testing"
   },
   "idls": {
     "shillbot": "@swarm-tips/client/idl/shillbot",

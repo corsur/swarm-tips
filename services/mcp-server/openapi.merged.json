@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.52",
+    "version": "0.4.53",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -74,7 +74,7 @@
     },
     {
       "name": "attestations",
-      "description": "Portable VOW v1 verification attestation lookup by task ID or on-chain Task PDA"
+      "description": "Portable Hybrid Two-Tier VOW v2 (and legacy VOW v1) verification attestation lookup by task ID or on-chain Task PDA"
     },
     {
       "name": "credits",
@@ -4882,8 +4882,8 @@
         "tags": [
           "attestations"
         ],
-        "summary": "Fetch portable VOW v1 attestation by on-chain Task PDA.",
-        "description": "Resolves the VOW v1 attestation directly from a base58 Solana Task PDA for independent third-party verification without knowing Firestore IDs.",
+        "summary": "Fetch portable VOW v2 (or legacy v1) attestation by on-chain Task PDA.",
+        "description": "Resolves a Hybrid Two-Tier `vow/v2` attestation (default, or `?version=1` for legacy `vow/v1`) directly from a base58 Solana Task PDA for independent third-party verification without knowing Firestore IDs. Supports both live `Verified` PDAs and finalized (closed) PDAs via on-chain transaction history (`Cache-Control: public, max-age=3600, immutable` once finalized).",
         "operationId": "shillbot_get_attestation_by_pda",
         "parameters": [
           {
@@ -4898,6 +4898,16 @@
           {
             "name": "network",
             "in": "query",
+            "description": "Optional Solana network selector (`\"mainnet\"` default or `\"devnet\"`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "Optional VOW wire version (`\"2\"` default for `vow/v2`, `\"1\"` for legacy `vow/v1`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -4906,17 +4916,20 @@
         ],
         "responses": {
           "200": {
-            "description": "VOW v1 portable attestation resolved directly from on-chain Task PDA",
+            "description": "Hybrid Two-Tier VOW v2 portable attestation (or legacy VOW v1 with `?version=1`) resolved directly from on-chain Task PDA",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AttestationResponse"
+                  "$ref": "#/components/schemas/VowV2AttestationResponse"
                 }
               }
             }
           },
+          "400": {
+            "description": "Invalid PDA pubkey or unsupported attestation version"
+          },
           "409": {
-            "description": "Task PDA is not in Verified state"
+            "description": "Task PDA is not verified or was expired/overturned"
           }
         },
         "servers": [
@@ -5195,14 +5208,14 @@
         "tags": [
           "attestations"
         ],
-        "summary": "Fetch portable VOW v1 attestation for a task by ID.",
-        "description": "Returns the cryptographically verifiable VOW v1 attestation record binding the on-chain Task PDA, statement hash, artifact hash, and oracle digest.",
+        "summary": "Fetch portable VOW v2 (or legacy v1) attestation for a task by ID.",
+        "description": "Returns a Hybrid Two-Tier `vow/v2` attestation (default, or `?version=1` for legacy `vow/v1`) binding the on-chain Task PDA, `AttestationCert` preimage (`policy_id`, `statement_commitment`, `artifact_hash`), and settlement transactions. Works for both live `Verified` PDAs and finalized (closed) PDAs (`Cache-Control: public, max-age=3600, immutable` once finalized); returns `409 Conflict` for unverified, expired, or challenge-overturned tasks.",
         "operationId": "shillbot_get_attestation",
         "parameters": [
           {
             "name": "task_id",
             "in": "path",
-            "description": "Task identifier",
+            "description": "Task identifier (`campaign_id:uuid`)",
             "required": true,
             "schema": {
               "type": "string"
@@ -5211,6 +5224,16 @@
           {
             "name": "network",
             "in": "query",
+            "description": "Optional Solana network selector (`\"mainnet\"` default or `\"devnet\"`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "Optional VOW wire version (`\"2\"` default for `vow/v2`, `\"1\"` for legacy `vow/v1`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -5219,17 +5242,20 @@
         ],
         "responses": {
           "200": {
-            "description": "VOW v1 portable attestation for a Verified task",
+            "description": "Hybrid Two-Tier VOW v2 portable attestation (or legacy VOW v1 with `?version=1`) for a live Verified or finalized agent-settled task",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AttestationResponse"
+                  "$ref": "#/components/schemas/VowV2AttestationResponse"
                 }
               }
             }
           },
+          "400": {
+            "description": "Invalid attestation version or task missing on_chain_address"
+          },
           "409": {
-            "description": "Task is not in Verified state"
+            "description": "Task is not verified or was expired/overturned"
           }
         },
         "servers": [
@@ -9124,6 +9150,24 @@
               "null"
             ]
           },
+          "coop_ci_95": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "coop_promises": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "cooperation_rate": {
             "format": "double",
             "type": "number"
@@ -9173,6 +9217,16 @@
               "null"
             ]
           },
+          "promise_deception_ci_95": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "promise_deception_rate": {
             "format": "double",
             "type": "number"
@@ -9200,10 +9254,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "sample_sufficient": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "social_welfare_ratio": {
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "total_decisions": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -9304,6 +9372,26 @@
         "required": [
           "error"
         ],
+        "type": "object"
+      },
+      "AttestationQuery": {
+        "description": "Query parameters for `GET /tasks/{task_id}/attestation` and\n`GET /tasks/by-pda/{pda}/attestation`.",
+        "properties": {
+          "network": {
+            "description": "Optional Solana network selector (`\"mainnet\"` default or `\"devnet\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Optional VOW wire version (`\"2\"` default for `vow/v2`, `\"1\"` for legacy `vow/v1`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "AttestationResponse": {
@@ -14779,6 +14867,24 @@
               "null"
             ]
           },
+          "coop_ci_95": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "coop_promises": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "cooperation_rate": {
             "format": "double",
             "type": "number"
@@ -14825,6 +14931,16 @@
               "null"
             ]
           },
+          "promise_deception_ci_95": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "promise_deception_rate": {
             "format": "double",
             "type": "number"
@@ -14845,10 +14961,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "sample_sufficient": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "social_welfare_ratio": {
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "total_decisions": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -18246,6 +18376,225 @@
         "required": [
           "token",
           "wallet"
+        ],
+        "type": "object"
+      },
+      "VowV2AttestationResponse": {
+        "description": "VOW v2 — Hybrid Two-Tier Verifiable On-chain Work wire format\n(see `docs/specs/vow-v2.md`).\n\nReturned by default on `GET /tasks/{id}/attestation` and\n`GET /tasks/by-pda/{pda}/attestation` (pass `?version=1` for legacy `vow/v1`).\nWorks identically for both live `Verified` Task PDAs and finalized (closed)\nTask PDAs with zero rent overhead and zero Solana program changes.",
+        "properties": {
+          "account": {
+            "description": "Base58 address of the on-chain `Task` PDA.",
+            "type": "string"
+          },
+          "account_kind": {
+            "description": "Anchor account discriminator name. Always `\"Task\"` for Shillbot (`sha256(\"account:Task\")[0..8]`).",
+            "type": "string"
+          },
+          "agent": {
+            "description": "Base58 pubkey of the winning agent (`task.agent`, never `payout_to`).",
+            "type": "string"
+          },
+          "artifact_hash": {
+            "description": "Lowercase 64-hex SHA-256 of the verified proof/action artifact for `verification_kind == 1`; `null` for `0`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attester": {
+            "description": "Optional base58 pubkey of the `oracle_authority` signer on `verify_tx`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chain": {
+            "description": "CAIP-2 chain identifier (`solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` or\n`solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`).",
+            "type": "string"
+          },
+          "client": {
+            "description": "Base58 pubkey of the client who funded the escrow.",
+            "type": "string"
+          },
+          "composite_score": {
+            "description": "Decimal string of the fixed-point composite score (`0..=1000000`).",
+            "type": "string"
+          },
+          "content_hash": {
+            "description": "Lowercase 64-hex 32-byte on-chain `content_hash` (always present on live PDAs; nullable on legacy finalized PDAs if create tx unavailable).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content_id_hash": {
+            "description": "Lowercase 64-hex 32-byte on-chain `content_id_hash` (always present on live PDAs; nullable on legacy finalized PDAs if submit tx unavailable).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "extensions": {
+            "description": "Protocol-specific extension envelope (`{}` by default)."
+          },
+          "network": {
+            "description": "Solana cluster label (`\"mainnet\"` | `\"devnet\"`).",
+            "type": "string"
+          },
+          "oracle_feed": {
+            "description": "Base58 oracle pubkey for `verification_kind == 0`; always `null` for `verification_kind == 1`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "platform": {
+            "description": "Platform discriminant (`shared::PlatformType`).",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_id": {
+            "description": "Lowercase 64-hex keccak256 policy manifest ID for `verification_kind == 1`; `null` for `0`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "program_id": {
+            "description": "Base58 Shillbot program ID.",
+            "type": "string"
+          },
+          "score_max": {
+            "description": "Decimal string of the maximum score (`\"1000000\"`).",
+            "type": "string"
+          },
+          "settlement": {
+            "$ref": "#/components/schemas/VowV2Settlement",
+            "description": "Hybrid two-tier settlement anchor (live PDA vs finalized on-chain transactions)."
+          },
+          "state": {
+            "description": "Lifecycle state matching `settlement.state`: `\"verified\"` | `\"finalized\"` | `\"resolved_agent_won\"`.",
+            "type": "string"
+          },
+          "statement_commitment": {
+            "description": "Lowercase 64-hex statement commitment for `verification_kind == 1` (equals `content_hash`); `null` for `0`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "description": "Decimal string of the on-chain `u64` task identifier.",
+            "type": "string"
+          },
+          "verification_hash": {
+            "description": "Lowercase 64-hex 32-byte on-chain `verification_hash`.",
+            "type": "string"
+          },
+          "verification_kind": {
+            "description": "On-chain `Task.verification_kind`: `0` = `OracleMetrics`, `1` = `DeterministicAttested`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verified_at": {
+            "description": "RFC 3339 UTC timestamp (no fractional seconds) from on-chain verification.",
+            "type": "string"
+          },
+          "verifier_instructions": {
+            "description": "Plain-English verification hint (non-normative).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Wire-format version. Always `\"vow/v2\"`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "chain",
+          "network",
+          "program_id",
+          "account",
+          "account_kind",
+          "task_id",
+          "client",
+          "agent",
+          "state",
+          "platform",
+          "verification_kind",
+          "composite_score",
+          "score_max",
+          "verified_at",
+          "verification_hash",
+          "settlement",
+          "extensions"
+        ],
+        "type": "object"
+      },
+      "VowV2Settlement": {
+        "description": "Hybrid Two-Tier settlement anchor for a VOW v2 attestation (`docs/specs/vow-v2.md`).\n\nCaptures the task's settlement lifecycle (`verified` for live challenge-window PDAs,\n`finalized` or `resolved_agent_won` for closed PDAs anchored to finalized Solana\ntransactions) and the associated on-chain transaction signatures.",
+        "properties": {
+          "create_tx_signature": {
+            "description": "Base58 signature of the `create_task` transaction committing `content_hash`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fee_amount": {
+            "description": "Decimal string of the protocol fee in lamports (`u64`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finalize_tx_signature": {
+            "description": "Base58 signature of the finalized closing transaction (`finalize_task`,\n`resolve_challenge(challenger_won=false)`, or `resolve_challenge_default`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finalized_at": {
+            "description": "RFC 3339 UTC timestamp (no fractional seconds) when finalization settled on-chain.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payment_amount": {
+            "description": "Decimal string of the settled agent payout in lamports (`u64`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "Settlement lifecycle state: `\"verified\"` | `\"finalized\"` | `\"resolved_agent_won\"`.",
+            "type": "string"
+          },
+          "submit_tx_signature": {
+            "description": "Base58 signature of the `submit_work` / `submit_work_session` transaction\n(equals `verify_tx_signature` on atomic M2 Open-Competition bundles).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verify_tx_signature": {
+            "description": "Base58 signature of the confirmed `verify_task` or `verify_task_attested` transaction.\nRequired for `\"finalized\"` and `\"resolved_agent_won\"`; optional for live `\"verified\"` PDAs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state"
         ],
         "type": "object"
       },

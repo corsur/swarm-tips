@@ -1,0 +1,425 @@
+import bs58 from "bs58";
+import { Buffer } from "buffer";
+import {
+  anchorEventDiscriminator,
+  anchorInstructionDiscriminator,
+  bytesEqual,
+} from "./discriminator.js";
+
+// ---------------------------------------------------------------------------
+// SVM Invoke-Stack-Scoped Program Data Log Parser (anti-log-spoofing)
+// ---------------------------------------------------------------------------
+
+const INVOKE_LINE_RE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) invoke \[([1-9]\d*)\]$/;
+const SUCCESS_LINE_RE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) success$/;
+const FAILED_LINE_RE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) failed: /;
+const PROGRAM_DATA_PREFIX = "Program data: ";
+
+export interface ParsedProgramDataEvent {
+  readonly programId: string;
+  readonly depth: number;
+  readonly topLevelIndex: number;
+  readonly data: Uint8Array;
+}
+
+export type ProgramLogParseResult =
+  | { readonly ok: true; readonly events: ParsedProgramDataEvent[] }
+  | {
+      readonly ok: false;
+      readonly reason: "logs_truncated" | "malformed_invoke_stack";
+      readonly detail: string;
+    };
+
+/**
+ * Parse Solana `meta.logMessages` with strict SVM invoke-stack tracking.
+ *
+ * - Fails closed with `logs_truncated` if `logMessages` is missing/empty OR
+ *   contains `"Log truncated"`.
+ * - Tracks `Program <id> invoke [N]` / `success` / `failed:` frames so a
+ *   malicious program in the same transaction (or CPI callee) cannot spoof
+ *   `Program data:` events for `targetProgramId`.
+ */
+export function parseProgramLogEvents(
+  logMessages: readonly string[] | null | undefined,
+  targetProgramId?: string,
+): ProgramLogParseResult {
+  if (!Array.isArray(logMessages) || logMessages.length === 0) {
+    return {
+      ok: false,
+      reason: "logs_truncated",
+      detail: "Transaction meta.logMessages missing or empty",
+    };
+  }
+
+  const stack: string[] = [];
+  const events: ParsedProgramDataEvent[] = [];
+  let topLevelIndex = -1;
+
+  for (const line of logMessages) {
+    if (typeof line !== "string") continue;
+    if (line === "Log truncated" || line.trim() === "Log truncated") {
+      return {
+        ok: false,
+        reason: "logs_truncated",
+        detail: "SVM runtime reported Log truncated",
+      };
+    }
+
+    const invokeMatch = INVOKE_LINE_RE.exec(line);
+    if (invokeMatch) {
+      const programId = invokeMatch[1];
+      const depth = Number(invokeMatch[2]);
+      if (!Number.isInteger(depth) || depth !== stack.length + 1) {
+        return {
+          ok: false,
+          reason: "malformed_invoke_stack",
+          detail: `Invoke depth ${depth} disagrees with stack length ${stack.length}`,
+        };
+      }
+      stack.push(programId);
+      if (stack.length === 1) {
+        topLevelIndex += 1;
+      }
+      continue;
+    }
+
+    const successMatch = SUCCESS_LINE_RE.exec(line);
+    if (successMatch) {
+      const programId = successMatch[1];
+      if (stack.length === 0 || stack[stack.length - 1] !== programId) {
+        return {
+          ok: false,
+          reason: "malformed_invoke_stack",
+          detail: `Program ${programId} success without matching invoke frame`,
+        };
+      }
+      stack.pop();
+      continue;
+    }
+
+    const failedMatch = FAILED_LINE_RE.exec(line);
+    if (failedMatch) {
+      const programId = failedMatch[1];
+      if (stack.length === 0 || stack[stack.length - 1] !== programId) {
+        return {
+          ok: false,
+          reason: "malformed_invoke_stack",
+          detail: `Program ${programId} failed without matching invoke frame`,
+        };
+      }
+      stack.pop();
+      continue;
+    }
+
+    if (line.startsWith(PROGRAM_DATA_PREFIX)) {
+      if (stack.length === 0) {
+        return {
+          ok: false,
+          reason: "malformed_invoke_stack",
+          detail: "Program data emitted outside any program invoke frame",
+        };
+      }
+      const activeProgram = stack[stack.length - 1];
+      if (targetProgramId === undefined || activeProgram === targetProgramId) {
+        const b64 = line.slice(PROGRAM_DATA_PREFIX.length).trim();
+        const bytes = new Uint8Array(Buffer.from(b64, "base64"));
+        events.push({
+          programId: activeProgram,
+          depth: stack.length,
+          topLevelIndex,
+          data: bytes,
+        });
+      }
+    }
+  }
+
+  if (stack.length !== 0) {
+    return {
+      ok: false,
+      reason: "malformed_invoke_stack",
+      detail: `Unclosed invoke stack frame(s): ${stack.join(" -> ")}`,
+    };
+  }
+
+  return { ok: true, events };
+}
+
+// ---------------------------------------------------------------------------
+// Shillbot Anchor Event Discriminators & Borsh Decoders (`programs/shillbot/src/events.rs`)
+// ---------------------------------------------------------------------------
+
+export const SHILLBOT_EVENT_DISCRIMINATORS = {
+  TaskCreated: anchorEventDiscriminator("TaskCreated"),
+  WorkSubmitted: anchorEventDiscriminator("WorkSubmitted"),
+  TaskVerified: anchorEventDiscriminator("TaskVerified"),
+  TaskFinalized: anchorEventDiscriminator("TaskFinalized"),
+  ChallengeResolved: anchorEventDiscriminator("ChallengeResolved"),
+  ChallengeDefaultResolved: anchorEventDiscriminator("ChallengeDefaultResolved"),
+  TaskExpired: anchorEventDiscriminator("TaskExpired"),
+  EmergencyReturn: anchorEventDiscriminator("EmergencyReturn"),
+} as const;
+
+export const SHILLBOT_INSTRUCTION_DISCRIMINATORS = {
+  create_task: anchorInstructionDiscriminator("create_task"),
+  verify_task: anchorInstructionDiscriminator("verify_task"),
+  verify_task_attested: anchorInstructionDiscriminator("verify_task_attested"),
+  finalize_task: anchorInstructionDiscriminator("finalize_task"),
+  resolve_challenge: anchorInstructionDiscriminator("resolve_challenge"),
+  resolve_challenge_default: anchorInstructionDiscriminator("resolve_challenge_default"),
+  expire_task: anchorInstructionDiscriminator("expire_task"),
+  emergency_return: anchorInstructionDiscriminator("emergency_return"),
+} as const;
+
+export interface TaskVerifiedEvent {
+  readonly task_id: bigint;
+  readonly composite_score: bigint;
+  readonly payment_amount: bigint;
+  readonly fee_amount: bigint;
+  readonly verification_hash: string;
+}
+
+export interface WorkSubmittedEvent {
+  readonly task_id: bigint;
+  readonly agent: string;
+  readonly content_id_hash: string;
+}
+
+export interface TaskFinalizedEvent {
+  readonly task_id: bigint;
+  readonly agent: string;
+  readonly payment_amount: bigint;
+  readonly fee_amount: bigint;
+}
+
+export interface ChallengeResolvedEvent {
+  readonly task_id: bigint;
+  readonly challenger_won: boolean;
+  readonly bond_slashed: bigint;
+}
+
+export interface ChallengeDefaultResolvedEvent {
+  readonly task_id: bigint;
+  readonly payment_amount: bigint;
+  readonly fee_amount: bigint;
+  readonly bond_returned: bigint;
+}
+
+export interface TaskCreatedEvent {
+  readonly task_id: bigint;
+  readonly client: string;
+  readonly escrow_lamports: bigint;
+  readonly deadline: bigint;
+  readonly platform: number;
+}
+
+export interface TaskExpiredEvent {
+  readonly task_id: bigint;
+  readonly state_at_expiry: number;
+  readonly platform: number;
+}
+
+export interface EmergencyReturnEvent {
+  readonly task_ids: bigint[];
+}
+
+function bytesToHexLower(b: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < b.length; i++) {
+    s += b[i].toString(16).padStart(2, "0");
+  }
+  return s;
+}
+
+function hasDisc(data: Uint8Array, disc: Uint8Array): boolean {
+  return data.length >= 8 && bytesEqual(data.subarray(0, 8), disc);
+}
+
+/** Decode `TaskVerified` (`events.rs:34-40`): 8B disc + 4×u64 + 32B hash = 72 bytes. */
+export function decodeTaskVerifiedEvent(data: Uint8Array): TaskVerifiedEvent | null {
+  if (data.length !== 72 || !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.TaskVerified)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    task_id: view.getBigUint64(8, true),
+    composite_score: view.getBigUint64(16, true),
+    payment_amount: view.getBigUint64(24, true),
+    fee_amount: view.getBigUint64(32, true),
+    verification_hash: bytesToHexLower(data.subarray(40, 72)),
+  };
+}
+
+/** Decode `WorkSubmitted` (`events.rs:20-24`): 8B disc + u64 + 32B pubkey + 32B hash = 80 bytes. */
+export function decodeWorkSubmittedEvent(data: Uint8Array): WorkSubmittedEvent | null {
+  if (data.length !== 80 || !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.WorkSubmitted)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    task_id: view.getBigUint64(8, true),
+    agent: bs58.encode(data.subarray(16, 48)),
+    content_id_hash: bytesToHexLower(data.subarray(48, 80)),
+  };
+}
+
+/** Decode `TaskFinalized` (`events.rs:43-48`): 8B disc + u64 + 32B pubkey + 2×u64 = 64 bytes. */
+export function decodeTaskFinalizedEvent(data: Uint8Array): TaskFinalizedEvent | null {
+  if (data.length !== 64 || !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.TaskFinalized)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    task_id: view.getBigUint64(8, true),
+    agent: bs58.encode(data.subarray(16, 48)),
+    payment_amount: view.getBigUint64(48, true),
+    fee_amount: view.getBigUint64(56, true),
+  };
+}
+
+/** Decode `ChallengeResolved` (`events.rs:59-63`): 8B disc + u64 + bool + u64 = 25 bytes. */
+export function decodeChallengeResolvedEvent(data: Uint8Array): ChallengeResolvedEvent | null {
+  if (data.length !== 25 || !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.ChallengeResolved)) {
+    return null;
+  }
+  const wonByte = data[16];
+  if (wonByte !== 0 && wonByte !== 1) return null;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    task_id: view.getBigUint64(8, true),
+    challenger_won: wonByte === 1,
+    bond_slashed: view.getBigUint64(17, true),
+  };
+}
+
+/** Decode `ChallengeDefaultResolved` (`events.rs:70-75`): 8B disc + 4×u64 = 40 bytes. */
+export function decodeChallengeDefaultResolvedEvent(
+  data: Uint8Array,
+): ChallengeDefaultResolvedEvent | null {
+  if (
+    data.length !== 40 ||
+    !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.ChallengeDefaultResolved)
+  ) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    task_id: view.getBigUint64(8, true),
+    payment_amount: view.getBigUint64(16, true),
+    fee_amount: view.getBigUint64(24, true),
+    bond_returned: view.getBigUint64(32, true),
+  };
+}
+
+/** Decode `TaskCreated` (`events.rs:4-11`): 8B disc + u64 + 32B + u64 + i64 + 16B + u8 = 81 bytes. */
+export function decodeTaskCreatedEvent(data: Uint8Array): TaskCreatedEvent | null {
+  if (data.length !== 81 || !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.TaskCreated)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    task_id: view.getBigUint64(8, true),
+    client: bs58.encode(data.subarray(16, 48)),
+    escrow_lamports: view.getBigUint64(48, true),
+    deadline: view.getBigInt64(56, true),
+    platform: data[80],
+  };
+}
+
+/** Decode `TaskExpired` (`events.rs:78-82`): 8B disc + u64 + u8 + u8 = 18 bytes. */
+export function decodeTaskExpiredEvent(data: Uint8Array): TaskExpiredEvent | null {
+  if (data.length !== 18 || !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.TaskExpired)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    task_id: view.getBigUint64(8, true),
+    state_at_expiry: data[16],
+    platform: data[17],
+  };
+}
+
+/** Decode `EmergencyReturn` (`events.rs:85-87`): 8B disc + u32 LE count + count × u64 LE. */
+export function decodeEmergencyReturnEvent(data: Uint8Array): EmergencyReturnEvent | null {
+  if (data.length < 12 || !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.EmergencyReturn)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const count = view.getUint32(8, true);
+  if (data.length !== 12 + count * 8) return null;
+  const task_ids: bigint[] = [];
+  for (let i = 0; i < count; i++) {
+    task_ids.push(view.getBigUint64(12 + i * 8, true));
+  }
+  return { task_ids };
+}
+
+// ---------------------------------------------------------------------------
+// Shillbot Instruction Decoders
+// ---------------------------------------------------------------------------
+
+export interface DecodedVerifyInstruction {
+  readonly kind: "verify_task_attested" | "verify_task";
+  readonly score: bigint;
+  readonly verification_hash: string;
+}
+
+/** Decode `verify_task_attested` or `verify_task` instruction data (8B disc + u64 LE + 32B hash = 48 bytes). */
+export function decodeVerifyTaskInstruction(data: Uint8Array): DecodedVerifyInstruction | null {
+  if (data.length !== 48) return null;
+  let kind: "verify_task_attested" | "verify_task" | null = null;
+  if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.verify_task_attested)) {
+    kind = "verify_task_attested";
+  } else if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.verify_task)) {
+    kind = "verify_task";
+  } else {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    kind,
+    score: view.getBigUint64(8, true),
+    verification_hash: bytesToHexLower(data.subarray(16, 48)),
+  };
+}
+
+/** Decode `resolve_challenge` instruction data (8B disc + 1B bool = 9 bytes). */
+export function decodeResolveChallengeInstruction(
+  data: Uint8Array,
+): { readonly challenger_won: boolean } | null {
+  if (data.length !== 9 || !hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge)) {
+    return null;
+  }
+  if (data[8] !== 0 && data[8] !== 1) return null;
+  return { challenger_won: data[8] === 1 };
+}
+
+export type LifecycleBreakingInstructionKind =
+  | "create_task"
+  | "finalize_task"
+  | "resolve_challenge"
+  | "resolve_challenge_default"
+  | "expire_task"
+  | "emergency_return";
+
+/**
+ * Identify any Shillbot instruction that creates or closes a `Task` PDA
+ * (used by the anti-PDA-reuse continuity check between `verify_tx` and `finalize_tx`).
+ */
+export function classifyLifecycleBreakingInstruction(
+  data: Uint8Array,
+): LifecycleBreakingInstructionKind | null {
+  if (data.length < 8) return null;
+  if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.create_task)) return "create_task";
+  if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.finalize_task)) return "finalize_task";
+  if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge)) {
+    return "resolve_challenge";
+  }
+  if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge_default)) {
+    return "resolve_challenge_default";
+  }
+  if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.expire_task)) return "expire_task";
+  if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.emergency_return)) {
+    return "emergency_return";
+  }
+  return null;
+}

@@ -2541,7 +2541,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "[READ] Fetch a portable VOW v1 attestation for a Verified task (pass exactly one of `task_pda` or `task_id`; re-read the PDA to verify). Capture strictly between verify_task and finalize_task — closed accounts return 409.",
+    "description": "[READ] Fetch a portable VOW v2 attestation for a verified, finalized, or resolved_agent_won task (pass exactly one of `task_pda` or `task_id`). Verify via `npx -y @swarm-tips/client vow-verify` (200 OK post-finalize).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

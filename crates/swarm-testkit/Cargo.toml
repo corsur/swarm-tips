@@ -1,0 +1,26 @@
+[package]
+name = "swarm-testkit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Dev-only security & chain boundary test helpers (RS256 OIDC JWKS IdP, stateful Solana JSON-RPC ledger with account closure, SIWS/SIWE wallet signers)"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"
+
+[dependencies]
+aws-lc-rs = "1"
+base64 = "0.22"
+bs58 = "0.5"
+ed25519-dalek = "2"
+hex = "0.4"
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+rand = "0.8"
+serde_json = { workspace = true }
+tiny-keccak = { version = "2", features = ["keccak"] }
+tokio = { workspace = true }
+wiremock = "0.6"
