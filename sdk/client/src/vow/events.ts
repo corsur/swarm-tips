@@ -161,6 +161,8 @@ export const SHILLBOT_EVENT_DISCRIMINATORS = {
 
 export const SHILLBOT_INSTRUCTION_DISCRIMINATORS = {
   create_task: anchorInstructionDiscriminator("create_task"),
+  submit_work: anchorInstructionDiscriminator("submit_work"),
+  submit_work_session: anchorInstructionDiscriminator("submit_work_session"),
   verify_task: anchorInstructionDiscriminator("verify_task"),
   verify_task_attested: anchorInstructionDiscriminator("verify_task_attested"),
   finalize_task: anchorInstructionDiscriminator("finalize_task"),
@@ -356,6 +358,68 @@ export function decodeEmergencyReturnEvent(data: Uint8Array): EmergencyReturnEve
 // ---------------------------------------------------------------------------
 // Shillbot Instruction Decoders
 // ---------------------------------------------------------------------------
+
+export interface DecodedCreateTaskInstruction {
+  readonly nonce: bigint;
+  readonly escrow_lamports: bigint;
+  readonly content_hash: string;
+  readonly deadline: bigint;
+  readonly submit_margin: bigint;
+  readonly claim_buffer: bigint;
+  readonly platform: number;
+  readonly verification_kind?: number;
+}
+
+/**
+ * Decode `create_task` instruction data (`programs/shillbot/src/instructions/create_task.rs`):
+ * 8B disc + u64 nonce + u64 escrow + 32B content_hash + 3×i64 timings + u8 platform = 81 bytes
+ * (+ 3×u32 overrides + bool requires_approval + u8 verification_kind = 95 bytes on current mainnet).
+ */
+export function decodeCreateTaskInstruction(
+  data: Uint8Array,
+): DecodedCreateTaskInstruction | null {
+  if (data.length < 81 || !hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.create_task)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const verification_kind = data.length >= 95 ? data[94] : undefined;
+  return {
+    nonce: view.getBigUint64(8, true),
+    escrow_lamports: view.getBigUint64(16, true),
+    content_hash: bytesToHexLower(data.subarray(24, 56)),
+    deadline: view.getBigInt64(56, true),
+    submit_margin: view.getBigInt64(64, true),
+    claim_buffer: view.getBigInt64(72, true),
+    platform: data[80],
+    ...(verification_kind !== undefined ? { verification_kind } : {}),
+  };
+}
+
+export interface DecodedSubmitWorkInstruction {
+  readonly kind: "submit_work" | "submit_work_session";
+  readonly content_id_len: number;
+}
+
+/**
+ * Decode `submit_work` or `submit_work_session` instruction data (8B disc + Borsh Vec<u8>).
+ */
+export function decodeSubmitWorkInstruction(
+  data: Uint8Array,
+): DecodedSubmitWorkInstruction | null {
+  if (data.length < 12) return null;
+  let kind: "submit_work" | "submit_work_session" | null = null;
+  if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.submit_work)) {
+    kind = "submit_work";
+  } else if (hasDisc(data, SHILLBOT_INSTRUCTION_DISCRIMINATORS.submit_work_session)) {
+    kind = "submit_work_session";
+  } else {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const vecLen = view.getUint32(8, true);
+  if (data.length !== 12 + vecLen) return null;
+  return { kind, content_id_len: vecLen };
+}
 
 export interface DecodedVerifyInstruction {
   readonly kind: "verify_task_attested" | "verify_task";

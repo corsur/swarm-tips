@@ -15,6 +15,7 @@ import {
 } from "../solana/primitives.js";
 import { computeAttestationCertDigest } from "./attestation-cert.js";
 import {
+  SHILLBOT_VOW_PROGRAM_ID,
   deriveShillbotGlobalStatePda,
   deriveShillbotTaskPda,
   shillbotProtocol,
@@ -25,8 +26,10 @@ import {
   classifyLifecycleBreakingInstruction,
   decodeChallengeDefaultResolvedEvent,
   decodeChallengeResolvedEvent,
+  decodeCreateTaskInstruction,
   decodeEmergencyReturnEvent,
   decodeResolveChallengeInstruction,
+  decodeSubmitWorkInstruction,
   decodeTaskCreatedEvent,
   decodeTaskExpiredEvent,
   decodeTaskFinalizedEvent,
@@ -107,7 +110,11 @@ const DEFAULT_VOW_SOLANA_RPC: Readonly<Record<"mainnet" | "devnet", string>> = {
   devnet: "https://api.devnet.solana.com",
 };
 
-const CONTINUITY_SIG_LIMIT = 20;
+const CONTINUITY_PAGE_SIZE = 100;
+const CONTINUITY_MAX_PAGES = 5;
+const SHILLBOT_PLATFORM_MAX = 11;
+const SHILLBOT_PLATFORM_LEAN_PROOF = 10;
+const SHILLBOT_PLATFORM_ONCHAIN_ACTION = 11;
 
 const MAX_VOW_URL_LENGTH = 2048;
 const FORBIDDEN_EXACT_HOSTS = new Set([
@@ -891,6 +898,22 @@ export function verifyV2Offline(
     return { ok: false, reason: "field_mismatch:composite_score", mode };
   }
 
+  // P1-02 defense-in-depth: vk=0 does not bind AttestationCert preimage fields on-chain.
+  if (a.verification_kind === 0) {
+    if (a.policy_id !== null && a.policy_id !== undefined) {
+      return { ok: false, reason: "schema_invalid:policy_id", mode };
+    }
+    if (a.statement_commitment !== null && a.statement_commitment !== undefined) {
+      return { ok: false, reason: "schema_invalid:statement_commitment", mode };
+    }
+    if (a.artifact_hash !== null && a.artifact_hash !== undefined) {
+      return { ok: false, reason: "schema_invalid:artifact_hash", mode };
+    }
+  } else if (a.oracle_feed !== null) {
+    // Per docs/specs/vow-v2.md §2.1, deterministic attested tasks (vk=1) MUST emit oracle_feed: null.
+    return { ok: false, reason: "field_mismatch:oracle_feed", mode };
+  }
+
   const expectedNetwork = opts?.expectedNetwork ?? "mainnet";
   const expectedCaip2 = SOLANA_CAIP2_BY_NETWORK[expectedNetwork];
   if (!expectedCaip2 || a.network !== expectedNetwork || a.chain !== expectedCaip2) {
@@ -899,6 +922,30 @@ export function verifyV2Offline(
 
   if (protocol.programId !== undefined && a.program_id !== protocol.programId) {
     return { ok: false, reason: "owner_mismatch", mode };
+  }
+
+  // Enforce Shillbot's on-chain platform <-> verification_kind invariant offline
+  // (mirrors crates/shillbot-core::validate_platform_and_kind).
+  if (
+    protocol.programId === SHILLBOT_VOW_PROGRAM_ID ||
+    a.program_id === SHILLBOT_VOW_PROGRAM_ID
+  ) {
+    if (a.platform > SHILLBOT_PLATFORM_MAX) {
+      return { ok: false, reason: "field_mismatch:platform", mode };
+    }
+    if (a.platform === SHILLBOT_PLATFORM_LEAN_PROOF && a.verification_kind !== 1) {
+      return { ok: false, reason: "field_mismatch:platform", mode };
+    }
+    if (a.platform < SHILLBOT_PLATFORM_LEAN_PROOF && a.verification_kind !== 0) {
+      return { ok: false, reason: "field_mismatch:platform", mode };
+    }
+    if (
+      a.platform === SHILLBOT_PLATFORM_ONCHAIN_ACTION &&
+      a.network === "mainnet" &&
+      a.verification_kind !== 1
+    ) {
+      return { ok: false, reason: "field_mismatch:platform", mode };
+    }
   }
 
   // Offline PDA derivation: PDA(["task", u64_le(task_id), client], program_id) === account
@@ -1413,6 +1460,13 @@ function validateVerifyTransaction(
   ) {
     return { ok: false, reason: "field_mismatch:attester" };
   }
+  if (
+    a.verification_kind === 0 &&
+    a.oracle_feed !== null &&
+    matchedIx.accounts[2] !== a.oracle_feed
+  ) {
+    return { ok: false, reason: "field_mismatch:oracle_feed" };
+  }
 
   // Verify instruction args match wire claims.
   if (decodedIx.score.toString() !== a.composite_score) {
@@ -1617,8 +1671,10 @@ function validateFinalizeTransaction(
       if (rcIx.accounts[5] !== a.client) {
         return { ok: false, reason: "field_mismatch:client" };
       }
-      if (!workSubmittedVerifiedAgent && rcIx.accounts[4] !== a.agent) {
-        return { ok: false, reason: "field_mismatch:agent" };
+      // P1-02: rcIx.accounts[4] is task.payout_to (which may be an extension-credit Advance PDA,
+      // not task.agent). Require agent attribution strictly from WorkSubmitted (verify_tx or submit_tx).
+      if (!workSubmittedVerifiedAgent) {
+        return { ok: false, reason: "event_not_found" };
       }
 
       const rcEvents = depth1Events
@@ -1645,8 +1701,10 @@ function validateFinalizeTransaction(
       if (rcdIx.accounts[4] !== a.client) {
         return { ok: false, reason: "field_mismatch:client" };
       }
-      if (!workSubmittedVerifiedAgent && rcdIx.accounts[3] !== a.agent) {
-        return { ok: false, reason: "field_mismatch:agent" };
+      // P1-02: rcdIx.accounts[3] may be task.payout_to (extension-credit Advance PDA).
+      // Require agent attribution strictly from WorkSubmitted (verify_tx or submit_tx).
+      if (!workSubmittedVerifiedAgent) {
+        return { ok: false, reason: "event_not_found" };
       }
 
       const rcdEvents = depth1Events
@@ -1705,6 +1763,341 @@ function validateFinalizeTransaction(
   return { ok: true };
 }
 
+function txInvokesProgram(tx: NormalizedSolanaTx, programId: string): boolean {
+  return (
+    tx.parsed.instructions.some((ix) => ix.program_id === programId) ||
+    tx.parsed.resolvedAccountKeys.includes(programId)
+  );
+}
+
+function txHasCreateTaskForAccount(
+  tx: NormalizedSolanaTx,
+  programId: string,
+  account: string,
+): boolean {
+  return tx.parsed.instructions.some(
+    (ix) =>
+      ix.program_id === programId &&
+      ix.accounts.length >= 4 &&
+      ix.accounts[1] === account &&
+      decodeCreateTaskInstruction(ix.data) !== null,
+  );
+}
+
+function txHasSubmitWorkForAccount(
+  tx: NormalizedSolanaTx,
+  programId: string,
+  account: string,
+): boolean {
+  return tx.parsed.instructions.some(
+    (ix) =>
+      ix.program_id === programId &&
+      ix.accounts.length >= 4 &&
+      ix.accounts[0] === account &&
+      decodeSubmitWorkInstruction(ix.data) !== null,
+  );
+}
+
+function validateCreateTransaction(
+  a: VowV2Attestation,
+  tx: NormalizedSolanaTx,
+  verifySlot: number,
+  globalStatePda: string,
+): { ok: true } | { ok: false; reason: FailureReason } {
+  if (tx.slot > verifySlot) {
+    return { ok: false, reason: "tx_order_invalid" };
+  }
+
+  let matchedIx: ParsedWireSolanaTx["instructions"][number] | null = null;
+  let decodedIx: ReturnType<typeof decodeCreateTaskInstruction> = null;
+  for (const ix of tx.parsed.instructions) {
+    if (ix.program_id !== a.program_id) continue;
+    const dec = decodeCreateTaskInstruction(ix.data);
+    if (!dec) continue;
+    if (ix.accounts.length >= 4 && ix.accounts[1] === a.account) {
+      matchedIx = ix;
+      decodedIx = dec;
+      break;
+    }
+  }
+  if (!matchedIx || !decodedIx) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+
+  if (matchedIx.accounts[0] !== globalStatePda) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+  if (matchedIx.accounts[3] !== a.client) {
+    return { ok: false, reason: "field_mismatch:client" };
+  }
+  const clientKeyIdx = matchedIx.accountKeyIndexes[3];
+  if (
+    clientKeyIdx === undefined ||
+    clientKeyIdx >= tx.parsed.header.numRequiredSignatures
+  ) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+
+  const expectedTaskId = BigInt(a.task_id);
+  if (decodedIx.nonce !== expectedTaskId) {
+    return { ok: false, reason: "field_mismatch:task_id" };
+  }
+  if (decodedIx.platform !== a.platform) {
+    return { ok: false, reason: "field_mismatch:platform" };
+  }
+  if (
+    a.content_hash !== null &&
+    a.content_hash !== undefined &&
+    decodedIx.content_hash !== a.content_hash
+  ) {
+    return { ok: false, reason: "field_mismatch:content_hash" };
+  }
+  if (
+    decodedIx.verification_kind !== undefined &&
+    decodedIx.verification_kind !== a.verification_kind
+  ) {
+    return { ok: false, reason: "field_mismatch:verification_kind" };
+  }
+
+  const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  if (!logRes.ok) {
+    return { ok: false, reason: "logs_truncated" };
+  }
+  const depth1Events = logRes.events.filter(
+    (ev) => ev.depth === 1 && ev.programId === a.program_id,
+  );
+  const createdEvents = depth1Events
+    .map((ev) => decodeTaskCreatedEvent(ev.data))
+    .filter(
+      (ev): ev is NonNullable<ReturnType<typeof decodeTaskCreatedEvent>> =>
+        ev !== null,
+    );
+  if (createdEvents.length === 0) {
+    return { ok: false, reason: "event_not_found" };
+  }
+  const createdEv =
+    createdEvents.find((ev) => ev.task_id === expectedTaskId) ?? createdEvents[0];
+  if (createdEv.task_id !== expectedTaskId) {
+    return { ok: false, reason: "field_mismatch:task_id" };
+  }
+  if (createdEv.client !== a.client) {
+    return { ok: false, reason: "field_mismatch:client" };
+  }
+  if (createdEv.platform !== a.platform) {
+    return { ok: false, reason: "field_mismatch:platform" };
+  }
+
+  return { ok: true };
+}
+
+function validateSubmitTransaction(
+  a: VowV2Attestation,
+  tx: NormalizedSolanaTx,
+  minSlot: number | null,
+  maxSlot: number,
+  globalStatePda: string,
+): { ok: true } | { ok: false; reason: FailureReason } {
+  if (tx.slot > maxSlot || (minSlot !== null && tx.slot < minSlot)) {
+    return { ok: false, reason: "tx_order_invalid" };
+  }
+
+  let matchedIx: ParsedWireSolanaTx["instructions"][number] | null = null;
+  let decodedIx: ReturnType<typeof decodeSubmitWorkInstruction> = null;
+  for (const ix of tx.parsed.instructions) {
+    if (ix.program_id !== a.program_id) continue;
+    const dec = decodeSubmitWorkInstruction(ix.data);
+    if (!dec) continue;
+    const minAccounts = dec.kind === "submit_work_session" ? 5 : 4;
+    if (ix.accounts.length >= minAccounts && ix.accounts[0] === a.account) {
+      matchedIx = ix;
+      decodedIx = dec;
+      break;
+    }
+  }
+  if (!matchedIx || !decodedIx) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+  if (matchedIx.accounts[1] !== globalStatePda) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+  const signerPos = decodedIx.kind === "submit_work_session" ? 4 : 3;
+  const signerKeyIdx = matchedIx.accountKeyIndexes[signerPos];
+  if (
+    signerKeyIdx === undefined ||
+    signerKeyIdx >= tx.parsed.header.numRequiredSignatures
+  ) {
+    return { ok: false, reason: "instruction_not_found" };
+  }
+
+  const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  if (!logRes.ok) {
+    return { ok: false, reason: "logs_truncated" };
+  }
+  const expectedTaskId = BigInt(a.task_id);
+  const depth1Events = logRes.events.filter(
+    (ev) => ev.depth === 1 && ev.programId === a.program_id,
+  );
+  const wsEvents = depth1Events
+    .map((ev) => decodeWorkSubmittedEvent(ev.data))
+    .filter(
+      (ev): ev is NonNullable<ReturnType<typeof decodeWorkSubmittedEvent>> =>
+        ev !== null,
+    );
+  if (wsEvents.length === 0) {
+    return { ok: false, reason: "event_not_found" };
+  }
+  const ws = wsEvents.find((ev) => ev.task_id === expectedTaskId) ?? wsEvents[0];
+  if (ws.task_id !== expectedTaskId) {
+    return { ok: false, reason: "field_mismatch:task_id" };
+  }
+  if (ws.agent !== a.agent) {
+    return { ok: false, reason: "field_mismatch:agent" };
+  }
+  if (
+    a.content_id_hash !== null &&
+    a.content_id_hash !== undefined &&
+    ws.content_id_hash !== a.content_id_hash
+  ) {
+    return { ok: false, reason: "field_mismatch:content_id_hash" };
+  }
+
+  return { ok: true };
+}
+
+function checkProgramTxForLifecycleBreak(
+  tx: NormalizedSolanaTx,
+  a: VowV2Attestation,
+  expectedTaskId: bigint,
+  ignoreCreateTask = false,
+): FailureReason | null {
+  for (const ix of tx.parsed.instructions) {
+    if (ix.program_id !== a.program_id) continue;
+    const breaking = classifyLifecycleBreakingInstruction(ix.data);
+    if (breaking === null) continue;
+    if (ignoreCreateTask && breaking === "create_task") continue;
+    if (ix.accounts.includes(a.account)) {
+      return "pda_lifecycle_discontinuous";
+    }
+  }
+
+  const midLogs = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  if (!midLogs.ok) {
+    return "logs_truncated";
+  }
+  for (const ev of midLogs.events) {
+    if (
+      (!ignoreCreateTask && decodeTaskCreatedEvent(ev.data)?.task_id === expectedTaskId) ||
+      decodeTaskFinalizedEvent(ev.data)?.task_id === expectedTaskId ||
+      decodeChallengeResolvedEvent(ev.data)?.task_id === expectedTaskId ||
+      decodeChallengeDefaultResolvedEvent(ev.data)?.task_id === expectedTaskId ||
+      decodeTaskExpiredEvent(ev.data)?.task_id === expectedTaskId ||
+      decodeEmergencyReturnEvent(ev.data)?.task_ids.includes(expectedTaskId)
+    ) {
+      return "pda_lifecycle_discontinuous";
+    }
+  }
+  return null;
+}
+
+/**
+ * Paginated, `program_id`-filtered history walker (P1-02): walks up to
+ * `CONTINUITY_MAX_PAGES` pages × `CONTINUITY_PAGE_SIZE` signatures (500 raw
+ * signatures) from `beforeSig` down to `untilSig` (or until `onProgramTx`
+ * signals `"stop"`), skipping failed txs and pure third-party transactions
+ * (e.g. Memo spam) that do not invoke `a.program_id`.
+ */
+async function walkPaginatedProgramHistory(
+  rpc: VowRpcConnection,
+  a: VowV2Attestation,
+  beforeSig: string,
+  untilSig: string | undefined,
+  onProgramTx: (
+    sig: string,
+    tx: NormalizedSolanaTx,
+  ) =>
+    | { action: "continue" }
+    | { action: "stop" }
+    | { action: "fail"; reason: FailureReason; hint?: string },
+): Promise<{ ok: true; stoppedEarly: boolean } | { ok: false; reason: FailureReason; hint?: string }> {
+  let cursorBefore: string | undefined = beforeSig;
+  const seenSigs = new Set<string>([beforeSig]);
+  let exhausted = false;
+
+  for (let page = 0; page < CONTINUITY_MAX_PAGES; page++) {
+    const batch = await rpc.getSignaturesForAddress!(
+      asSolanaPublicKey(a.account),
+      {
+        before: cursorBefore,
+        ...(untilSig ? { until: untilSig } : {}),
+        limit: CONTINUITY_PAGE_SIZE,
+        commitment: "finalized",
+      },
+      "finalized",
+    );
+
+    if (batch.length === 0) {
+      exhausted = true;
+      break;
+    }
+
+    let madeProgress = false;
+    for (const sigInfo of batch) {
+      if (untilSig && sigInfo.signature === untilSig) {
+        exhausted = true;
+        break;
+      }
+      if (seenSigs.has(sigInfo.signature)) {
+        continue;
+      }
+      seenSigs.add(sigInfo.signature);
+      madeProgress = true;
+
+      // Failed intermediate transactions rolled back on-chain and cannot mutate/close the PDA.
+      if (sigInfo.err !== null && sigInfo.err !== undefined) {
+        continue;
+      }
+
+      const midTxRes = await fetchTxOrPruned(rpc, sigInfo.signature, "finalized");
+      if (!midTxRes.ok) {
+        if (midTxRes.reason === "rpc_history_pruned") {
+          return { ok: false, reason: midTxRes.reason, hint: midTxRes.hint };
+        }
+        return { ok: false, reason: "pda_lifecycle_discontinuous" };
+      }
+
+      // Filter strictly for transactions that invoke a.program_id (immune to Memo/SOL transfer spam).
+      if (!txInvokesProgram(midTxRes.tx, a.program_id)) {
+        continue;
+      }
+
+      const decision = onProgramTx(sigInfo.signature, midTxRes.tx);
+      if (decision.action === "fail") {
+        return { ok: false, reason: decision.reason, hint: decision.hint };
+      }
+      if (decision.action === "stop") {
+        return { ok: true, stoppedEarly: true };
+      }
+    }
+
+    if (exhausted) {
+      break;
+    }
+    if (batch.length < CONTINUITY_PAGE_SIZE) {
+      exhausted = true;
+      break;
+    }
+    if (!madeProgress) {
+      return { ok: false, reason: "pda_lifecycle_discontinuous" };
+    }
+    cursorBefore = batch[batch.length - 1].signature;
+  }
+
+  if (!exhausted) {
+    return { ok: false, reason: "pda_lifecycle_discontinuous" };
+  }
+  return { ok: true, stoppedEarly: false };
+}
+
 async function verifyV2FinalizedTxAnchored(
   a: VowV2Attestation,
   rpc: VowRpcConnection,
@@ -1723,6 +2116,9 @@ async function verifyV2FinalizedTxAnchored(
 
   const verifySig = a.settlement.verify_tx_signature!;
   const finalizeSig = a.settlement.finalize_tx_signature!;
+  const createSig = a.settlement.create_tx_signature ?? null;
+  const submitSig = a.settlement.submit_tx_signature ?? null;
+  const expectedTaskId = BigInt(a.task_id);
 
   // 1. Fetch and verify `verify_tx` (finalized).
   const fetchedVerify = await fetchTxOrPruned(rpc, verifySig, "finalized");
@@ -1733,19 +2129,207 @@ async function verifyV2FinalizedTxAnchored(
   if (!verifyRes.ok) {
     return { reason: verifyRes.reason };
   }
-  checks.verify_slot = fetchedVerify.tx.slot;
+  const verifySlot = fetchedVerify.tx.slot;
+  checks.verify_slot = verifySlot;
 
-  // 2. Fetch and verify `finalize_tx` (finalized).
+  // 1b. Fetch `finalize_tx` early and fail fast on pruned/missing/failed/out-of-order txs.
   const fetchedFinalize = await fetchTxOrPruned(rpc, finalizeSig, "finalized");
   if (!fetchedFinalize.ok) {
     return { reason: fetchedFinalize.reason, hint: fetchedFinalize.hint };
   }
+  if (!(verifySlot < fetchedFinalize.tx.slot)) {
+    return { reason: "tx_order_invalid" };
+  }
+
+  let workSubmittedVerifiedAgent = verifyRes.workSubmittedVerifiedAgent;
+  let createVerified = false;
+  let createSlot: number | null = null;
+
+  // Support single-tx create+verify edge case if present.
+  if (txHasCreateTaskForAccount(fetchedVerify.tx, a.program_id, a.account)) {
+    const cr = validateCreateTransaction(a, fetchedVerify.tx, verifySlot, globalStatePda);
+    if (!cr.ok) {
+      return { reason: cr.reason };
+    }
+    createVerified = true;
+    createSlot = verifySlot;
+    checks.create_slot = verifySlot;
+  }
+
+  // 2. Anchor `a.platform` and `a.content_hash` via `create_tx` (`TaskCreated`) and,
+  //    when `submit_work` was not bundled inside `verify_tx`, bind `a.agent` via
+  //    `submit_tx` (`WorkSubmitted`) — closing P1-02 gaps (a) & (b).
+  let explicitSubmitTx: NormalizedSolanaTx | null = null;
+  if (submitSig !== null && submitSig !== verifySig) {
+    const fetchedSubmit = await fetchTxOrPruned(rpc, submitSig, "finalized");
+    if (!fetchedSubmit.ok) {
+      return { reason: fetchedSubmit.reason, hint: fetchedSubmit.hint };
+    }
+    const subRes = validateSubmitTransaction(
+      a,
+      fetchedSubmit.tx,
+      null,
+      verifySlot,
+      globalStatePda,
+    );
+    if (!subRes.ok) {
+      return { reason: subRes.reason };
+    }
+    explicitSubmitTx = fetchedSubmit.tx;
+    workSubmittedVerifiedAgent = true;
+  }
+
+  if (!createVerified) {
+    if (createSig !== null) {
+      const fetchedCreate = await fetchTxOrPruned(rpc, createSig, "finalized");
+      if (!fetchedCreate.ok) {
+        return { reason: fetchedCreate.reason, hint: fetchedCreate.hint };
+      }
+      const createRes = validateCreateTransaction(
+        a,
+        fetchedCreate.tx,
+        verifySlot,
+        globalStatePda,
+      );
+      if (!createRes.ok) {
+        return { reason: createRes.reason };
+      }
+      createSlot = fetchedCreate.tx.slot;
+      checks.create_slot = createSlot;
+      if (explicitSubmitTx !== null && explicitSubmitTx.slot < createSlot) {
+        return { reason: "tx_order_invalid" };
+      }
+
+      // Check lifecycle continuity in (create_tx, verify_tx) and also bind the most recent
+      // WorkSubmitted when submit_work was not bundled in verify_tx.
+      let seenExplicitSubmit = submitSig === null || submitSig === verifySig || submitSig === createSig;
+      let checkedLatestSubmit = verifyRes.workSubmittedVerifiedAgent;
+      const preWalk = await walkPaginatedProgramHistory(
+        rpc,
+        a,
+        verifySig,
+        createSig,
+        (sig, midTx) => {
+          const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, false);
+          if (breakReason !== null) {
+            return { action: "fail", reason: breakReason };
+          }
+          if (submitSig !== null && sig === submitSig) {
+            seenExplicitSubmit = true;
+            checkedLatestSubmit = true;
+          } else if (
+            !checkedLatestSubmit &&
+            txHasSubmitWorkForAccount(midTx, a.program_id, a.account)
+          ) {
+            const subRes = validateSubmitTransaction(
+              a,
+              midTx,
+              createSlot,
+              verifySlot,
+              globalStatePda,
+            );
+            if (!subRes.ok) {
+              return { action: "fail", reason: subRes.reason };
+            }
+            workSubmittedVerifiedAgent = true;
+            checkedLatestSubmit = true;
+          }
+          return { action: "continue" };
+        },
+      );
+      if (!preWalk.ok) {
+        return { reason: preWalk.reason, hint: preWalk.hint };
+      }
+      if (
+        explicitSubmitTx !== null &&
+        !seenExplicitSubmit &&
+        (explicitSubmitTx.slot === createSlot || explicitSubmitTx.slot === verifySlot)
+      ) {
+        return { reason: "pda_lifecycle_discontinuous" };
+      }
+      createVerified = true;
+    } else {
+      // No explicit create_tx_signature: discover the current lifecycle's create_task backwards
+      // from verify_tx so an attacker cannot bypass platform/content_hash checks by omitting it.
+      let seenExplicitSubmit = submitSig === null || submitSig === verifySig;
+      let checkedLatestSubmit = verifyRes.workSubmittedVerifiedAgent;
+      const discoverWalk = await walkPaginatedProgramHistory(
+        rpc,
+        a,
+        verifySig,
+        undefined,
+        (sig, midTx) => {
+          if (txHasCreateTaskForAccount(midTx, a.program_id, a.account)) {
+            const createRes = validateCreateTransaction(
+              a,
+              midTx,
+              verifySlot,
+              globalStatePda,
+            );
+            if (!createRes.ok) {
+              return { action: "fail", reason: createRes.reason };
+            }
+            createSlot = midTx.slot;
+            checks.create_slot = createSlot;
+            createVerified = true;
+            return { action: "stop" };
+          }
+
+          const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, false);
+          if (breakReason !== null) {
+            return { action: "fail", reason: breakReason };
+          }
+
+          if (submitSig !== null && sig === submitSig) {
+            seenExplicitSubmit = true;
+            checkedLatestSubmit = true;
+          } else if (
+            !checkedLatestSubmit &&
+            txHasSubmitWorkForAccount(midTx, a.program_id, a.account)
+          ) {
+            const subRes = validateSubmitTransaction(
+              a,
+              midTx,
+              null,
+              verifySlot,
+              globalStatePda,
+            );
+            if (!subRes.ok) {
+              return { action: "fail", reason: subRes.reason };
+            }
+            workSubmittedVerifiedAgent = true;
+            checkedLatestSubmit = true;
+          }
+          return { action: "continue" };
+        },
+      );
+      if (!discoverWalk.ok) {
+        return { reason: discoverWalk.reason, hint: discoverWalk.hint };
+      }
+      if (!createVerified || createSlot === null) {
+        return { reason: "instruction_not_found" };
+      }
+      if (explicitSubmitTx !== null) {
+        if (explicitSubmitTx.slot < createSlot) {
+          return { reason: "tx_order_invalid" };
+        }
+        if (
+          !seenExplicitSubmit &&
+          (explicitSubmitTx.slot === createSlot || explicitSubmitTx.slot === verifySlot)
+        ) {
+          return { reason: "pda_lifecycle_discontinuous" };
+        }
+      }
+    }
+  }
+
+  // 3. Validate `finalize_tx` (finalized).
   const finalizeRes = validateFinalizeTransaction(
     a,
     fetchedFinalize.tx,
-    fetchedVerify.tx.slot,
+    verifySlot,
     verifyRes.taskVerified,
-    verifyRes.workSubmittedVerifiedAgent,
+    workSubmittedVerifiedAgent,
     globalStatePda,
   );
   if (!finalizeRes.ok) {
@@ -1753,65 +2337,22 @@ async function verifyV2FinalizedTxAnchored(
   }
   checks.finalize_slot = fetchedFinalize.tx.slot;
 
-  // 3. Anti-PDA-reuse continuity check between `verify_tx` and `finalize_tx`.
-  const interveningSigs = await rpc.getSignaturesForAddress(
-    asSolanaPublicKey(a.account),
-    {
-      before: finalizeSig,
-      until: verifySig,
-      limit: CONTINUITY_SIG_LIMIT,
-      commitment: "finalized",
+  // 4. Paginated, program_id-filtered anti-PDA-reuse continuity check between `verify_tx` and `finalize_tx`.
+  const postWalk = await walkPaginatedProgramHistory(
+    rpc,
+    a,
+    finalizeSig,
+    verifySig,
+    (_sig, midTx) => {
+      const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, false);
+      if (breakReason !== null) {
+        return { action: "fail", reason: breakReason };
+      }
+      return { action: "continue" };
     },
-    "finalized",
   );
-  if (interveningSigs.length >= CONTINUITY_SIG_LIMIT) {
-    return { reason: "pda_lifecycle_discontinuous" };
-  }
-
-  const expectedTaskId = BigInt(a.task_id);
-  for (const sigInfo of interveningSigs) {
-    if (sigInfo.signature === finalizeSig || sigInfo.signature === verifySig) {
-      continue;
-    }
-    // Failed intermediate transactions rolled back on-chain and cannot mutate/close the PDA.
-    if (sigInfo.err !== null && sigInfo.err !== undefined) {
-      continue;
-    }
-
-    const midTxRes = await fetchTxOrPruned(rpc, sigInfo.signature, "finalized");
-    if (!midTxRes.ok) {
-      if (midTxRes.reason === "rpc_history_pruned") {
-        return { reason: midTxRes.reason, hint: midTxRes.hint };
-      }
-      return { reason: "pda_lifecycle_discontinuous" };
-    }
-
-    // Check top-level instructions targeting pinned program_id on this Task PDA.
-    for (const ix of midTxRes.tx.parsed.instructions) {
-      if (ix.program_id !== a.program_id) continue;
-      const breaking = classifyLifecycleBreakingInstruction(ix.data);
-      if (breaking !== null && ix.accounts.includes(a.account)) {
-        return { reason: "pda_lifecycle_discontinuous" };
-      }
-    }
-
-    // Also inspect SVM-scoped program logs to catch any lifecycle-breaking CPI events.
-    const midLogs = parseProgramLogEvents(midTxRes.tx.meta?.logMessages, a.program_id);
-    if (!midLogs.ok) {
-      return { reason: "logs_truncated" };
-    }
-    for (const ev of midLogs.events) {
-      if (
-        decodeTaskCreatedEvent(ev.data)?.task_id === expectedTaskId ||
-        decodeTaskFinalizedEvent(ev.data)?.task_id === expectedTaskId ||
-        decodeChallengeResolvedEvent(ev.data)?.task_id === expectedTaskId ||
-        decodeChallengeDefaultResolvedEvent(ev.data)?.task_id === expectedTaskId ||
-        decodeTaskExpiredEvent(ev.data)?.task_id === expectedTaskId ||
-        decodeEmergencyReturnEvent(ev.data)?.task_ids.includes(expectedTaskId)
-      ) {
-        return { reason: "pda_lifecycle_discontinuous" };
-      }
-    }
+  if (!postWalk.ok) {
+    return { reason: postWalk.reason, hint: postWalk.hint };
   }
 
   checks.continuity_verified = true;

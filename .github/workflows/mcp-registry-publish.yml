@@ -13,6 +13,17 @@ on:
           - shillbot
           - coordination-game
         default: "all"
+      bump_patch:
+        description: "Auto-bump top-level server.json patch version if already published"
+        required: false
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      target:
+        required: false
+        type: string
+        default: "all"
 
 permissions:
   contents: read
@@ -22,8 +33,16 @@ jobs:
   publish-mcp-registry:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: lts/*
 
       - name: Install mcp-publisher
         run: |
@@ -35,6 +54,34 @@ jobs:
           tar -xzf /tmp/mcp-publisher.tar.gz -C /usr/local/bin mcp-publisher
           chmod +x /usr/local/bin/mcp-publisher
           rm -f /tmp/mcp-publisher.tar.gz
+
+      - name: Optional top-level server.json patch bump
+        if: ${{ inputs.bump_patch == true }}
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const paths = [
+              "services/mcp-server/server.json",
+              "services/mcp-server/registry/shillbot/server.json",
+              "services/mcp-server/registry/coordination-game/server.json",
+            ];
+            const bumpPatch = (v) => {
+              const p = v.split(".").map(Number);
+              if (p.length !== 3 || p.some((n) => !Number.isInteger(n))) {
+                throw new Error(`Invalid semver version: ${v}`);
+              }
+              return `${p[0]}.${p[1]}.${p[2] + 1}`;
+            };
+            const cur = JSON.parse(readFileSync(paths[0], "utf8")).version;
+            const next = bumpPatch(cur);
+            for (const f of paths) {
+              const doc = JSON.parse(readFileSync(f, "utf8"));
+              doc.version = next;
+              writeFileSync(f, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+            }
+            console.log(`Bumped server.json manifests: ${cur} -> ${next}`);
+          '
 
       - name: Validate manifests
         run: |
@@ -48,10 +95,24 @@ jobs:
           TARGET: ${{ inputs.target || 'all' }}
         run: |
           set -euo pipefail
-          mcp-publisher login github-oidc
           publish_dir() {
             local dir="$1"
-            echo "=== Publishing $dir/server.json ==="
+            local name
+            local ver
+            name="$(node --input-type=module -e "import m from './${dir}/server.json' with { type: 'json' }; process.stdout.write(m.name)")"
+            ver="$(node --input-type=module -e "import m from './${dir}/server.json' with { type: 'json' }; process.stdout.write(m.version)")"
+            if node --input-type=module -e '
+              const [name, ver] = process.argv.slice(1);
+              const res = await fetch(`https://registry.modelcontextprotocol.io/v0/servers?search=${encodeURIComponent(name)}`);
+              if (!res.ok) process.exit(1);
+              const data = await res.json();
+              const hit = (data.servers ?? []).map((x) => x.server ?? x).some((s) => s?.name === name && s?.version === ver);
+              process.exit(hit ? 0 : 1);
+            ' "$name" "$ver"; then
+              echo "=== Skipping ${name}@${ver} (already published in immutable registry) ==="
+              return 0
+            fi
+            echo "=== Publishing ${dir}/server.json (${name}@${ver}) ==="
             (
               cd "$dir"
               mcp-publisher login github-oidc
@@ -67,3 +128,17 @@ jobs:
           if [ "$TARGET" = "all" ] || [ "$TARGET" = "coordination-game" ]; then
             publish_dir "services/mcp-server/registry/coordination-game"
           fi
+
+      - name: Commit bumped server.json manifests if changed
+        if: ${{ inputs.bump_patch == true }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- services/mcp-server/server.json services/mcp-server/registry; then
+            exit 0
+          fi
+          new_ver="$(node --input-type=module -e "import m from './services/mcp-server/server.json' with { type: 'json' }; process.stdout.write(m.version)")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add services/mcp-server/server.json services/mcp-server/registry/shillbot/server.json services/mcp-server/registry/coordination-game/server.json
+          git commit -m "chore(mcp-registry): bump server.json manifests to ${new_ver}"
+          git push origin main

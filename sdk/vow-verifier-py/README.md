@@ -1,68 +1,20 @@
 # `vow-verifier` (Python)
 
-> **Archived Reference (`vow/v1` Pre-Finalize Live-PDA Only):**
-> `vow-verifier-py` is the archived reference verifier for **`vow/v1`**
-> (pre-finalize live-PDA verification per `docs/specs/vow-v1.md`).
->
-> **Post-finalize `vow/v2` verification** (tx-anchored finalized Solana consensus
-> receipts + offline `AttestationCert` `keccak256` verification + anti-PDA-reuse
-> continuity checks, `docs/specs/vow-v2.md`) lives in the unified zero-Web3
-> TypeScript SDK & CLI:
->
-> ```sh
-> npx -y @swarm-tips/client vow-verify <file-or-url> [--statement <file>] [--artifact <file>]
-> ```
->
-> Programmatic API: `import { verifyVow, verifyV2 } from "@swarm-tips/client/vow"`.
+Reference Python verifier for **VOW v1** (`docs/specs/vow-v1.md`) and **Hybrid Two-Tier VOW v2** (`docs/specs/vow-v2.md`), maintaining full cross-language parity with `@swarm-tips/client/vow`.
 
-Reference implementation of the VOW v1 verification protocol from
-`docs/specs/vow-v1.md`. Non-normative — the spec is authoritative.
+## Features
 
-## Install
+- **Zero C extensions / zero `requests` dependency:** Pure-Python Keccak-256 (`AttestationCert` digest matching Rust `chain-core` byte-for-byte), pure-Python RFC 8032 Ed25519 PDA derivation (`Task`, `GlobalState`, `Extension`), legacy + v0 ALT Solana wire transaction decoding, and strict SVM invoke-stack log event parsing.
+- **Unconditional cluster genesis pinning:** Refuses RPC fetchers lacking `get_genesis_hash()` (fail-closed `network_mismatch`).
+- **Tier 1 (Live PDA, `mode: "live_pda"`):** Verifies live `Task` accounts (including `oracle_feed` against on-chain `GlobalState`), `extension-registry` `Extension` PDAs, and optional `verify_tx_signature` cross-checks.
+- **Tier 2 (Finalized Tx-Anchored, `mode: "tx_finalized"`):** Permanently verifies closed post-finalize receipts (`finalized` and `resolved_agent_won`), anchoring `platform` & `content_hash` via `create_tx`, binding `agent` via `WorkSubmitted` (supporting C2 `extension-credit` `Advance` PDA payout routing), and paginating `program_id`-filtered PDA history (up to 5 pages / 500 signatures) to resist Memo-spam DoS while catching PDA-reuse splice attacks.
 
-```sh
-pip install vow-verifier
+## Usage
+
+```bash
+# Install locally (uv or pip)
+uv run --extra dev pytest -v
+
+# Verify a vow/v2 (or vow/v1) attestation against Solana mainnet
+vow-verify receipt.json --rpc "$SOLANA_RPC_URL" --statement TargetStatement.lean --artifact proof.ndjson.zst
 ```
-
-## Use
-
-```python
-from vow_verifier import verify_v1, SHILLBOT_PROTOCOL
-from vow_verifier.cli import make_solana_rpc_fetcher
-
-rpc = make_solana_rpc_fetcher("https://api.mainnet-beta.solana.com")
-verdict = verify_v1(attestation_dict, SHILLBOT_PROTOCOL, rpc)
-if verdict["valid"]:
-    print("verified:", attestation_dict["composite_score"])
-else:
-    print("rejected:", verdict["failure_reason"])
-```
-
-For non-Shillbot protocols, supply your own `ProtocolHandler`:
-
-```python
-from vow_verifier import ProtocolHandler, verify_v1
-
-my_protocol = ProtocolHandler(
-    decode=my_decoder,
-    resolve_state=my_resolver,
-    valid_states=my_valid_states,
-)
-verify_v1(attestation, my_protocol, rpc)
-```
-
-## CLI
-
-```sh
-vow-verify path/to/attestation.json
-vow-verify - < attestation.json    # stdin
-vow-verify path/to/a.json --rpc https://my-rpc.example
-```
-
-Exit codes: 0 = valid, 1 = invalid (verdict still printed), 2 = usage / read error.
-
-## Conformance
-
-Implements all 7 steps of `docs/specs/vow-v1.md` §4 with the closed
-failure-reason taxonomy. Bug reports welcome — if a verdict
-disagrees with the spec, please file an issue.
