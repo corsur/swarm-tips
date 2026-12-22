@@ -10750,6 +10750,9 @@
           "economics": {
             "type": "string"
           },
+          "execute_code_callable": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -10759,6 +10762,9 @@
           "score": {
             "format": "double",
             "type": "number"
+          },
+          "taint_class": {
+            "type": "string"
           },
           "ts_signature": {
             "type": "string"
@@ -10772,6 +10778,8 @@
           "economics",
           "read_only",
           "destructive",
+          "execute_code_callable",
+          "taint_class",
           "score"
         ],
         "type": "object"

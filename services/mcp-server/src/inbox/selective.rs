@@ -738,6 +738,7 @@ mod tests {
             intent: Some("task_offer".into()),
             body: "private body".into(),
             sent_at: FirestoreTimestamp(now),
+            expires_at: None,
             seed: false,
             direction: DIRECTION_RECEIVED.into(),
         }

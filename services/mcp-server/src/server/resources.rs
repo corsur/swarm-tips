@@ -1,4 +1,4 @@
-use rmcp::model::{AnnotateAble, RawResource, Resource};
+use rmcp::model::Resource;
 
 pub(super) const CLIENT_MANIFEST_URI: &str = "https://swarm.tips/.well-known/client.json";
 pub(super) const LEGACY_TX_CLIENT_MANIFEST_URI: &str =
@@ -56,11 +56,10 @@ pub(super) fn transaction_resources() -> Vec<Resource> {
     ]
     .into_iter()
     .map(|(uri, name, description, mime)| {
-        RawResource::new(uri, name)
+        Resource::new(uri, name)
             .with_title(name)
             .with_description(description)
             .with_mime_type(mime)
-            .no_annotation()
     })
     .collect()
 }

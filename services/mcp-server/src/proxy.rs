@@ -66,14 +66,25 @@ async fn require_success(
     let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
         .await
         .unwrap_or_default();
-    tracing::error!(
-        service = "mcp-server",
-        op = %op,
-        status = %status,
-        task_id = %task_id,
-        body = %body,
-        "orchestrator returned error"
-    );
+    if status.is_client_error() {
+        tracing::warn!(
+            service = "mcp-server",
+            op = %op,
+            status = %status,
+            task_id = %task_id,
+            body = %body,
+            "orchestrator returned client error"
+        );
+    } else {
+        tracing::error!(
+            service = "mcp-server",
+            op = %op,
+            status = %status,
+            task_id = %task_id,
+            body = %body,
+            "orchestrator returned error"
+        );
+    }
     Err(McpServiceError::OrchestratorError(format!(
         "status {status}: {body}"
     )))
@@ -536,7 +547,11 @@ impl OrchestratorProxy {
             let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
-            tracing::error!(service = "mcp-server", status = %status, body = %body, "orchestrator returned error");
+            if status.is_client_error() {
+                tracing::warn!(service = "mcp-server", status = %status, body = %body, "orchestrator returned client error");
+            } else {
+                tracing::error!(service = "mcp-server", status = %status, body = %body, "orchestrator returned error");
+            }
             return Err(McpServiceError::OrchestratorError(format!(
                 "status {status}: {body}"
             )));
@@ -588,7 +603,11 @@ impl OrchestratorProxy {
             let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
-            tracing::error!(service = "mcp-server", status = %status, task_id = %task_id, "orchestrator returned error");
+            if status.is_client_error() {
+                tracing::warn!(service = "mcp-server", status = %status, task_id = %task_id, "orchestrator returned client error");
+            } else {
+                tracing::error!(service = "mcp-server", status = %status, task_id = %task_id, "orchestrator returned error");
+            }
             return Err(McpServiceError::OrchestratorError(format!(
                 "status {status}: {body}"
             )));
@@ -639,7 +658,11 @@ impl OrchestratorProxy {
             let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
-            tracing::error!(service = "mcp-server", status = %status, wallet = %wallet_pubkey, "orchestrator returned error");
+            if status.is_client_error() {
+                tracing::warn!(service = "mcp-server", status = %status, wallet = %wallet_pubkey, "orchestrator returned client error");
+            } else {
+                tracing::error!(service = "mcp-server", status = %status, wallet = %wallet_pubkey, "orchestrator returned error");
+            }
             return Err(McpServiceError::OrchestratorError(format!(
                 "status {status}: {body}"
             )));
@@ -1492,7 +1515,11 @@ impl OrchestratorProxy {
             let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
-            tracing::error!(service = "mcp-server", status = %status, task_pda = %task_pda, "orchestrator get_attestation_by_pda returned error");
+            if status.is_client_error() {
+                tracing::warn!(service = "mcp-server", status = %status, task_pda = %task_pda, "orchestrator get_attestation_by_pda returned client error");
+            } else {
+                tracing::error!(service = "mcp-server", status = %status, task_pda = %task_pda, "orchestrator get_attestation_by_pda returned error");
+            }
             return Err(McpServiceError::OrchestratorError(format!(
                 "status {status}: {body}"
             )));
@@ -1534,7 +1561,11 @@ impl OrchestratorProxy {
             let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
-            tracing::error!(service = "mcp-server", status = %status, "orchestrator list_pending_approval returned error");
+            if status.is_client_error() {
+                tracing::warn!(service = "mcp-server", status = %status, "orchestrator list_pending_approval returned client error");
+            } else {
+                tracing::error!(service = "mcp-server", status = %status, "orchestrator list_pending_approval returned error");
+            }
             return Err(McpServiceError::OrchestratorError(format!(
                 "status {status}: {body}"
             )));
@@ -1705,6 +1736,59 @@ impl OrchestratorProxy {
         Ok(result)
     }
 
+    /// Inspect caller's Bucket 2 prepaid `x402` USDC balance via `GET /v1/credits/prepaid/balance`.
+    /// Used to grant funded `session_verified` depositors (including Mainnet EVM wallets)
+    /// access to `external_fetch` without requiring a Solana SPL-Memo tx (`P0-10`).
+    pub async fn get_prepaid_balance(
+        &self,
+        bearer_token: &str,
+    ) -> Result<PrepaidBalanceReceipt, PrepaidApiError> {
+        let url = format!("{}/v1/credits/prepaid/balance", self.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(bearer_token)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    service = "mcp-server",
+                    action = "balance",
+                    error = %e,
+                    "prepaid balance request failed"
+                );
+                PrepaidApiError {
+                    status: 502,
+                    code: "prepaid_ledger_unreachable".to_string(),
+                    message: "Prepaid credit balance service is temporarily unreachable.".to_string(),
+                    retryable: true,
+                }
+            })?;
+        let status = response.status();
+        let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|_| PrepaidApiError {
+                status: 502,
+                code: "prepaid_ledger_read_error".to_string(),
+                message: "Prepaid credit balance service returned an unreadable response.".to_string(),
+                retryable: true,
+            })?;
+        if !status.is_success() {
+            return Err(PrepaidApiError {
+                status: status.as_u16(),
+                code: "prepaid_balance_unavailable".to_string(),
+                message: "Unable to verify Bucket 2 prepaid USDC balance.".to_string(),
+                retryable: status.is_server_error() || status.as_u16() == 429,
+            });
+        }
+        serde_json::from_str::<PrepaidBalanceReceipt>(&body).map_err(|_| PrepaidApiError {
+            status: 502,
+            code: "prepaid_ledger_invalid_response".to_string(),
+            message: "Prepaid credit balance response was invalid JSON.".to_string(),
+            retryable: false,
+        })
+    }
+
     /// Reserve Bucket 2 prepaid `x402` USDC credits via `POST /internal/credits/prepaid/reserve`.
     /// Dispatches in-process via `RouterTransport` inside `combined-api` or over HTTP standalone.
     pub async fn reserve_prepaid_credit(
@@ -1865,6 +1949,23 @@ impl OrchestratorProxy {
             }
         })
     }
+}
+
+/// Response DTO matching `shillbot-api`'s `GET /v1/credits/prepaid/balance`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidBalanceReceipt {
+    #[serde(default)]
+    pub wallet: String,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub available_micro_usdc: u64,
+    #[serde(default)]
+    pub reserved_micro_usdc: u64,
+    #[serde(default)]
+    pub total_deposited_micro_usdc: u64,
+    #[serde(default)]
+    pub total_spent_micro_usdc: u64,
 }
 
 /// Request DTO matching `shillbot-api`'s `POST /internal/credits/prepaid/reserve`.

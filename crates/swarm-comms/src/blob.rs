@@ -474,6 +474,9 @@ impl LatentBlobStorage for GcsLatentBlobStorage {
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>, BlobError>> {
         Box::pin(async move {
+            if max_bytes == 0 {
+                return Ok(Vec::new());
+            }
             let token = self.fetch_access_token().await?;
             let encoded = encode_gcs_object_segment(object_name);
             let url = format!(
@@ -499,14 +502,23 @@ impl LatentBlobStorage for GcsLatentBlobStorage {
                     resp.status()
                 )));
             }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| BlobError::Unavailable(format!("GCS range read body failed: {e}")))?;
-            if bytes.len() > max_bytes {
-                return Ok(bytes[..max_bytes].to_vec());
+            let mut resp = resp;
+            let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+            while buf.len() < max_bytes {
+                let Some(chunk) = resp.chunk().await.map_err(|e| {
+                    BlobError::Unavailable(format!("GCS range read body failed: {e}"))
+                })?
+                else {
+                    break;
+                };
+                let remaining = max_bytes.saturating_sub(buf.len());
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= max_bytes {
+                    break;
+                }
             }
-            Ok(bytes.to_vec())
+            Ok(buf)
         })
     }
 
@@ -671,5 +683,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tok2, "tok_cached_123");
+    }
+
+    #[tokio::test]
+    async fn read_prefix_range_stream_bounds_oversized_200_response() {
+        let server = MockServer::start().await;
+        let storage = GcsLatentBlobStorage::with_override(
+            reqwest::Client::new(),
+            "test-bucket".into(),
+            server.uri(),
+            "test-token".into(),
+        );
+
+        let mut payload = vec![0xAAu8; 64];
+        payload.extend_from_slice(&vec![0xBBu8; 256 * 1024]);
+        Mock::given(method("GET"))
+            .and(path(
+                "/storage/v1/b/test-bucket/o/latent-packets%2Foversized.safetensors",
+            ))
+            .and(query_param("alt", "media"))
+            .and(header("range", "bytes=0-63"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload))
+            .mount(&server)
+            .await;
+
+        let prefix = storage
+            .read_prefix_range("latent-packets/oversized.safetensors", 64)
+            .await
+            .unwrap();
+        assert_eq!(prefix.len(), 64);
+        assert!(prefix.iter().all(|&b| b == 0xAA));
+
+        let empty = storage
+            .read_prefix_range("latent-packets/oversized.safetensors", 0)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
     }
 }

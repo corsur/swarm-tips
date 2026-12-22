@@ -382,6 +382,33 @@ impl SwarmTipsMcp {
         extract_bearer_verified(self.state.jwt_secret.as_deref(), parts)
     }
 
+    /// Extract the caller's verified user JWT token from either `Authorization: Bearer <jwt>`
+    /// or a verified `Mcp-Session-Id` binding (for checking Bucket 2 prepaid balance on
+    /// `session_verified` callers without passing unverified credentials).
+    pub(crate) async fn resolve_verified_bearer_jwt(
+        &self,
+        parts: Option<&http::request::Parts>,
+    ) -> Option<String> {
+        if let Ok(Some((_verified, token))) = self.bearer_verified_from_parts(parts) {
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+        if let Some(session_id) = session_id_from_parts(parts) {
+            if let Ok(Some((_wallet, token))) = self
+                .state
+                .session_binding
+                .resolve_access_token(&session_id)
+                .await
+            {
+                if !token.is_empty() {
+                    return Some(token);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) async fn resolve_wallet(
         &self,
         parts: Option<&http::request::Parts>,

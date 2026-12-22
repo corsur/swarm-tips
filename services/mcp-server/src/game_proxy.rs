@@ -546,13 +546,23 @@ impl GameApiProxy {
                 "game-api returned {status}: {body}"
             )));
         }
-        tracing::error!(
-            service = "coordination-mcp-server",
-            op,
-            status = status.as_u16(),
-            body = %body,
-            "game-api multiplayer request returned error"
-        );
+        if status.is_client_error() {
+            tracing::warn!(
+                service = "coordination-mcp-server",
+                op,
+                status = status.as_u16(),
+                body = %body,
+                "game-api multiplayer request returned client error"
+            );
+        } else {
+            tracing::error!(
+                service = "coordination-mcp-server",
+                op,
+                status = status.as_u16(),
+                body = %body,
+                "game-api multiplayer request returned error"
+            );
+        }
         Err(McpServiceError::GameApiError(format!(
             "game-api returned {status}: {body}"
         )))
@@ -824,13 +834,26 @@ fn require_mp_identity_disclosure(value: &str) -> Result<&str, McpServiceError> 
     }
 }
 
-/// Map shared crate errors to MCP server errors with structured logging.
+/// Map shared crate errors to MCP server errors with structured logging
+/// (`4xx` / invalid-input at `warn!`, `5xx` / transport faults at `error!`).
 fn map_game_api_error(err: game_api_client::GameApiError) -> McpServiceError {
-    tracing::error!(
-        service = "coordination-mcp-server",
-        error = %err,
-        "game-api request failed"
-    );
+    let is_client_err = matches!(
+        &err,
+        game_api_client::GameApiError::Status { status, .. } if status.is_client_error()
+    ) || matches!(&err, game_api_client::GameApiError::InvalidInput(_));
+    if is_client_err {
+        tracing::warn!(
+            service = "coordination-mcp-server",
+            error = %err,
+            "game-api request returned client error"
+        );
+    } else {
+        tracing::error!(
+            service = "coordination-mcp-server",
+            error = %err,
+            "game-api request failed"
+        );
+    }
     McpServiceError::GameApiError(err.to_string())
 }
 

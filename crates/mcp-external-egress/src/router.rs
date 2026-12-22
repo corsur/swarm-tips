@@ -1,4 +1,7 @@
-use crate::registry::{PathBuildError, ProviderRegistry, SecretStore, MAX_EGRESS_RESP_BYTES};
+use crate::registry::{
+    compute_request_cost_micro_usdc, PathBuildError, ProviderRegistry, SecretStore,
+    MAX_EGRESS_RESP_BYTES,
+};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -1208,6 +1211,33 @@ async fn egress_call_handler(
         }
     };
 
+    // 6b. Payload-aware dynamic cost computation (`P0-09`) BEFORE checking secrets or dispatching I/O.
+    let effective_cost_micro_usdc = match compute_request_cost_micro_usdc(
+        &provider.spec.provider_id,
+        provider.spec.unit_cost_micro_usdc,
+        target_url.path(),
+        req.body.as_ref(),
+        caller_content_type.as_deref(),
+    ) {
+        Ok(cost) => cost,
+        Err(msg) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_body", msg, false);
+        }
+    };
+    if let Some(max_cost) = req.max_cost_micro_usdc {
+        if effective_cost_micro_usdc > max_cost {
+            return error_response(
+                StatusCode::PAYMENT_REQUIRED,
+                "cost_limit_exceeded",
+                format!(
+                    "provider {:?} computed cost {} micro-USDC exceeds max_cost_micro_usdc {}",
+                    provider.spec.provider_id, effective_cost_micro_usdc, max_cost
+                ),
+                false,
+            );
+        }
+    }
+
     // 7. Fail closed BEFORE any outbound I/O if a provider requires an API key that is not provisioned.
     if provider.spec.auth_required {
         let secret_present = provider
@@ -1246,7 +1276,7 @@ async fn egress_call_handler(
         Ok(r) => r,
         Err(err) => {
             let dispatched = outbound_dispatched.load(Ordering::Acquire);
-            let billed_cost = dispatched.then_some(provider.spec.unit_cost_micro_usdc);
+            let billed_cost = dispatched.then_some(effective_cost_micro_usdc);
             return map_external_fetch_error(err, dispatched, billed_cost, &active_secrets);
         }
     };
@@ -1262,7 +1292,7 @@ async fn egress_call_handler(
             status: resp.status,
             body,
             bytes_read,
-            actual_cost_micro_usdc: provider.spec.unit_cost_micro_usdc,
+            actual_cost_micro_usdc: effective_cost_micro_usdc,
             latency_ms,
             provider_id: provider.spec.provider_id.clone(),
         }),

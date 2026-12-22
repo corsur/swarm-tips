@@ -127,13 +127,16 @@ pub fn traffic_stats_handler(state: Arc<TrafficStatsState>) -> axum::routing::Me
         }
     })
     .options(|| async {
-        axum::http::Response::builder()
-            .header("Access-Control-Allow-Origin", "*")
-            .header("Access-Control-Allow-Methods", "GET, OPTIONS")
-            .header("Access-Control-Allow-Headers", "content-type")
-            .header("Access-Control-Max-Age", "3600")
-            .body(axum::body::Body::empty())
-            .unwrap()
+        (
+            axum::http::StatusCode::OK,
+            [
+                ("Access-Control-Allow-Origin", "*"),
+                ("Access-Control-Allow-Methods", "GET, OPTIONS"),
+                ("Access-Control-Allow-Headers", "content-type"),
+                ("Access-Control-Max-Age", "3600"),
+            ],
+            axum::body::Body::empty(),
+        )
     })
 }
 
@@ -917,5 +920,35 @@ mod tests {
         assert!(RESPONSE_HEADERS
             .iter()
             .any(|(k, v)| *k == "Cache-Control" && v.contains("stale-while-revalidate=300")));
+    }
+
+    #[tokio::test]
+    async fn options_preflight_returns_200_with_cors_headers() {
+        let state = Arc::new(TrafficStatsState::new(
+            reqwest::Client::new(),
+            "test-project".into(),
+            None,
+            None,
+        ));
+        let app = axum::Router::new().route("/stats", traffic_stats_handler(state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let resp = reqwest::Client::new()
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/stats"))
+            .send()
+            .await
+            .expect("OPTIONS /stats");
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
     }
 }
