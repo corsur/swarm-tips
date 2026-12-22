@@ -363,7 +363,7 @@ ${workspaceFvLines}  inbox list [--status pending|all] [--limit N] [--page-curso
   credits info | balance | prepaid-balance | prepaid-deposit [--payment-signature <sig>] [--auto-pay --max-spend-usdc <N>] [--chain <caip2>] [--amount-micro-usdc N]
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
-  vow-verify <file-or-url> [--rpc <url>]
+  vow-verify <file-or-url> [--rpc <url>] [--statement <file>] [--artifact <file>]
 
 Global Options:
   --json                     Output structured JSON (auto-enabled when stdout is non-TTY)
@@ -379,6 +379,7 @@ Global Options:
   --version, -v              Print CLI version
 
 Environment Variables:
+  SOLANA_RPC_URL             Default Solana RPC URL (archival RPC recommended for finalized vow/v2)
   SWARM_SOLANA_KEYPAIR_PATH  Path to chmod 600 Solana keypair JSON/base58 file
   SWARM_SOLANA_SECRET_KEY    Base58 or JSON 64-byte Solana secret key
   SWARM_EVM_KEYPAIR_PATH     Path to chmod 600 0x-prefixed 32-byte EVM hex private key file
@@ -798,7 +799,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       throw new CliUsageError(`Invalid --network "${rawNetwork}". Expected "mainnet" or "devnet".`);
     }
     const network: SwarmNetwork = rawNetwork;
-    const rpcUrl = getStringFlag(flags, "--rpc-url") ?? getStringFlag(flags, "--rpc") ?? env.SWARM_RPC_URL;
+    const rpcUrl =
+      getStringFlag(flags, "--rpc-url") ??
+      getStringFlag(flags, "--rpc") ??
+      env.SWARM_RPC_URL ??
+      env.SOLANA_RPC_URL;
     const maxEscrowSpendLamports = getBigIntFlag(flags, "--max-spend-lamports");
     const maxEscrowSpendWei = getBigIntFlag(flags, "--max-spend-wei");
 
@@ -2657,7 +2662,31 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     if (cmd === "vow-verify") {
       const target = sub;
       if (!target) {
-        throw new CliUsageError("Usage: swarm vow-verify <file-or-url> [--rpc <url>]");
+        throw new CliUsageError(
+          "Usage: swarm vow-verify <file-or-url> [--rpc <url>] [--statement <file>] [--artifact <file>] [--json]",
+        );
+      }
+      const statementPath = getStringFlag(flags, "--statement");
+      const artifactPath = getStringFlag(flags, "--artifact");
+      let statementBytes: Uint8Array | undefined;
+      if (statementPath !== undefined) {
+        try {
+          statementBytes = new Uint8Array(readFileSync(statementPath));
+        } catch (err) {
+          throw new CliUsageError(
+            `Failed to read --statement file ${statementPath}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      let artifactBytes: Uint8Array | undefined;
+      if (artifactPath !== undefined) {
+        try {
+          artifactBytes = new Uint8Array(readFileSync(artifactPath));
+        } catch (err) {
+          throw new CliUsageError(
+            `Failed to read --artifact file ${artifactPath}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
       let payload: string | Record<string, unknown>;
       if (target === "-") {
@@ -2676,8 +2705,15 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       const verdict = await agent.tasks.verifyVow(payload, {
         rpcUrl,
         allowLocalhostHttp: Boolean(flags.get("--allow-localhost-http")),
+        statementBytes,
+        artifactBytes,
       });
-      writeOutput(stdout, jsonMode, verdict);
+      if (jsonMode) {
+        writeOutput(stdout, true, verdict);
+      } else {
+        const { formatVowVerdictHuman } = await import("../vow/verify.js");
+        stdout.write(formatVowVerdictHuman(verdict));
+      }
       return verdict.valid ? 0 : 1;
     }
 

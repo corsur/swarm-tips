@@ -520,4 +520,36 @@ mod tests {
         other.descriptor.verification_kind = VerificationKind::OracleMetrics as u8;
         assert_ne!(other.digest(), base_digest);
     }
+
+    #[cfg(feature = "keccak")]
+    #[test]
+    fn solana_mainnet_v8_vow_v2_attestation_cert_vector() {
+        use crate::cert_schema::keccak256;
+        // Cross-language Rust↔TypeScript VOW v2 golden vector pinned in
+        // `sdk/client/src/vow/verify.test.ts` (Solana Mainnet + Shillbot
+        // `2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi` + Lean Policy v8).
+        let chain_tag = keccak256(b"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
+        let shillbot_program_id_bytes: [u8; 32] = [
+            28, 7, 124, 129, 74, 19, 228, 168, 126, 66, 193, 171, 116, 11, 13, 253, 81, 236, 166,
+            143, 80, 16, 121, 65, 252, 114, 27, 112, 122, 127, 168, 137,
+        ];
+        let cert = AttestationCert {
+            chain_tag,
+            contract: shillbot_program_id_bytes,
+            subject_id: 42,
+            descriptor: VerifyDescriptor {
+                verification_kind: VerificationKind::DeterministicAttested as u8,
+                statement_commitment: [0x11; 32],
+                policy_id: LEAN_POLICY_V8_ID,
+                artifact_hash: [0x22; 32],
+            },
+            score: 1_000_000,
+        };
+        let expected_digest: [u8; 32] = [
+            0x00, 0x81, 0x12, 0x13, 0x00, 0xc6, 0x5a, 0xad, 0x19, 0x00, 0xb7, 0xa7, 0x34, 0x01,
+            0x10, 0x5d, 0xa3, 0x9f, 0x6e, 0xe9, 0x2a, 0xe9, 0xb9, 0xce, 0xa2, 0xc1, 0xab, 0xeb,
+            0xc7, 0x52, 0x75, 0xe3,
+        ];
+        assert_eq!(cert.digest(), expected_digest);
+    }
 }

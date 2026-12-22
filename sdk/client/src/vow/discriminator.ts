@@ -3,7 +3,7 @@ import { sha256 } from "js-sha256";
 /**
  * Anchor account discriminator: sha256("account:" + name)[0..8].
  *
- * Used by step 4 of the verification protocol — the first 8 bytes of
+ * Used by step 4 of live-PDA verification — the first 8 bytes of
  * the on-chain account data MUST equal this for the named
  * `account_kind` under the named `program_id`. Anchor accounts derive
  * their discriminator deterministically from the struct name; the
@@ -11,6 +11,24 @@ import { sha256 } from "js-sha256";
  */
 export function anchorDiscriminator(accountKind: string): Uint8Array {
   const preimage = `account:${accountKind}`;
+  const hash = sha256.array(preimage);
+  return new Uint8Array(hash.slice(0, 8));
+}
+
+/**
+ * Anchor instruction discriminator: sha256("global:" + snakeCaseName)[0..8].
+ */
+export function anchorInstructionDiscriminator(instructionName: string): Uint8Array {
+  const preimage = `global:${instructionName}`;
+  const hash = sha256.array(preimage);
+  return new Uint8Array(hash.slice(0, 8));
+}
+
+/**
+ * Anchor event discriminator: sha256("event:" + structName)[0..8].
+ */
+export function anchorEventDiscriminator(eventName: string): Uint8Array {
+  const preimage = `event:${eventName}`;
   const hash = sha256.array(preimage);
   return new Uint8Array(hash.slice(0, 8));
 }

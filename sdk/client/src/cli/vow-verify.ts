@@ -1,38 +1,52 @@
 #!/usr/bin/env node
 /**
- * `vow-verify <attestation.json> [--network mainnet|devnet] [--rpc <url>]`
+ * `vow-verify <file-or-url> [--network mainnet|devnet] [--rpc <url>] [--statement <file>] [--artifact <file>] [--json]`
  *
- * MVP CLI entrypoint. Reads a VOW v1 attestation from a file path or
- * stdin, runs the full 7-step verifier against the named network's
- * default RPC (or the `--rpc` override), prints the verdict as JSON.
+ * Standalone CLI entrypoint for VOW v1 & v2 verification. Reads a VOW
+ * attestation from a file path, HTTPS URL, or stdin (`-`), runs the full
+ * verifier (live-PDA or finalized tx-anchored + offline AttestationCert)
+ * against `--rpc`, `SOLANA_RPC_URL` / `SWARM_RPC_URL`, or the default cluster
+ * RPC, and prints either human-readable output (TTY) or structured JSON
+ * (`--json` or non-TTY pipe).
  *
  * Exits with code 0 on `valid: true`, code 1 on `valid: false`, code
  * 2 on usage error / unreadable file.
  */
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createSolanaJsonRpcClient } from "../solana/primitives.js";
-import { verifyV1, verifyVow } from "../vow/verify.js";
-import { shillbotProtocol } from "../vow/decoders/shillbot.js";
+import { formatVowVerdictHuman, verifyVow } from "../vow/verify.js";
 
-const DEFAULT_RPC: Record<string, string> = {
+const DEFAULT_RPC: Record<"mainnet" | "devnet", string> = {
   mainnet: "https://api.mainnet-beta.solana.com",
   devnet: "https://api.devnet.solana.com",
 };
 
 const USAGE =
-  "Usage: vow-verify <file-or-url> [--network mainnet|devnet] [--rpc <url>] [--json]\n" +
-  "       vow-verify - [--network mainnet|devnet] [--rpc <url>] [--json]   (read from stdin)\n";
+  "Usage: vow-verify <file-or-url> [--network mainnet|devnet] [--rpc <url>] [--statement <file>] [--artifact <file>] [--json]\n" +
+  "       vow-verify - [--network mainnet|devnet] [--rpc <url>] [--statement <file>] [--artifact <file>] [--json]   (read from stdin)\n" +
+  "\nEnvironment:\n" +
+  "  SOLANA_RPC_URL   Default Solana RPC URL when --rpc is omitted (archival RPC recommended for finalized vow/v2)\n";
 
-export function parseVowVerifyArgs(args: readonly string[]):
-  | { ok: true; path: string; expectedNetwork: "mainnet" | "devnet"; rpcUrlOverride?: string }
-  | { ok: false; error: string } {
+export interface ParsedVowVerifyArgs {
+  ok: true;
+  path: string;
+  expectedNetwork: "mainnet" | "devnet";
+  rpcUrlOverride: string | undefined;
+  statementPath?: string;
+  artifactPath?: string;
+}
+
+export function parseVowVerifyArgs(
+  args: readonly string[],
+): ParsedVowVerifyArgs | { ok: false; error: string } {
   if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
     return { ok: false, error: USAGE };
   }
 
   let path: string | undefined;
   let rpcUrlOverride: string | undefined;
+  let statementPath: string | undefined;
+  let artifactPath: string | undefined;
   let expectedNetwork: "mainnet" | "devnet" = "mainnet";
   let positionalOnly = false;
 
@@ -43,7 +57,7 @@ export function parseVowVerifyArgs(args: readonly string[]):
       continue;
     }
     if (!positionalOnly && arg === "--json") {
-      // Output is always structured JSON; accept --json for parity with `swarm vow-verify`.
+      // Handled at output formatting time in main(); kept out of returned object for API stability.
       continue;
     }
     if (!positionalOnly && (arg === "--rpc" || arg.startsWith("--rpc="))) {
@@ -52,6 +66,26 @@ export function parseVowVerifyArgs(args: readonly string[]):
         return { ok: false, error: "missing value for --rpc\n" };
       }
       rpcUrlOverride = value;
+      continue;
+    }
+    if (!positionalOnly && (arg === "--statement" || arg.startsWith("--statement="))) {
+      const value = arg.startsWith("--statement=")
+        ? arg.slice("--statement=".length)
+        : args[++i];
+      if (!value) {
+        return { ok: false, error: "missing value for --statement\n" };
+      }
+      statementPath = value;
+      continue;
+    }
+    if (!positionalOnly && (arg === "--artifact" || arg.startsWith("--artifact="))) {
+      const value = arg.startsWith("--artifact=")
+        ? arg.slice("--artifact=".length)
+        : args[++i];
+      if (!value) {
+        return { ok: false, error: "missing value for --artifact\n" };
+      }
+      artifactPath = value;
       continue;
     }
     if (!positionalOnly && (arg === "--network" || arg.startsWith("--network="))) {
@@ -79,55 +113,97 @@ export function parseVowVerifyArgs(args: readonly string[]):
   if (!path) {
     return { ok: false, error: USAGE };
   }
-  return { ok: true, path, expectedNetwork, rpcUrlOverride };
+  return {
+    ok: true,
+    path,
+    expectedNetwork,
+    rpcUrlOverride,
+    ...(statementPath !== undefined ? { statementPath } : {}),
+    ...(artifactPath !== undefined ? { artifactPath } : {}),
+  };
+}
+
+function hasExplicitJsonFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "--json") return true;
+  }
+  return false;
 }
 
 async function main(): Promise<number> {
-  const parsed = parseVowVerifyArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const parsed = parseVowVerifyArgs(argv);
   if (!parsed.ok) {
     process.stderr.write(parsed.error);
     return 2;
   }
-  const { path, expectedNetwork, rpcUrlOverride } = parsed;
+  const { path, expectedNetwork, rpcUrlOverride, statementPath, artifactPath } = parsed;
+  const jsonOutput = hasExplicitJsonFlag(argv) || !process.stdout.isTTY;
 
+  let statementBytes: Uint8Array | undefined;
+  if (statementPath !== undefined) {
+    try {
+      statementBytes = new Uint8Array(readFileSync(statementPath));
+    } catch (e) {
+      process.stderr.write(
+        `failed to read --statement ${statementPath}: ${(e as Error).message}\n`,
+      );
+      return 2;
+    }
+  }
+
+  let artifactBytes: Uint8Array | undefined;
+  if (artifactPath !== undefined) {
+    try {
+      artifactBytes = new Uint8Array(readFileSync(artifactPath));
+    } catch (e) {
+      process.stderr.write(
+        `failed to read --artifact ${artifactPath}: ${(e as Error).message}\n`,
+      );
+      return 2;
+    }
+  }
+
+  const resolvedRpcUrl =
+    rpcUrlOverride ??
+    (process.env.SOLANA_RPC_URL?.trim() ||
+      process.env.SWARM_RPC_URL?.trim() ||
+      DEFAULT_RPC[expectedNetwork]);
+
+  let payload: string | Record<string, unknown>;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(path)) {
-    const verdict = await verifyVow(path, {
-      network: expectedNetwork,
-      rpcUrl: rpcUrlOverride,
-      operation: "vow-verify",
-    });
+    payload = path;
+  } else {
+    let raw: string;
+    try {
+      raw = path === "-" ? readStdinSync() : readFileSync(path, "utf8");
+    } catch (e) {
+      process.stderr.write(`failed to read ${path}: ${(e as Error).message}\n`);
+      return 2;
+    }
+
+    try {
+      payload = JSON.parse(raw) as Record<string, unknown>;
+    } catch (e) {
+      process.stderr.write(`invalid JSON in ${path}: ${(e as Error).message}\n`);
+      return 2;
+    }
+  }
+
+  const verdict = await verifyVow(payload, {
+    network: expectedNetwork,
+    rpcUrl: resolvedRpcUrl,
+    statementBytes,
+    artifactBytes,
+    operation: "vow-verify",
+  });
+
+  if (jsonOutput) {
     process.stdout.write(JSON.stringify(verdict, null, 2) + "\n");
-    return verdict.valid ? 0 : 1;
+  } else {
+    process.stdout.write(formatVowVerdictHuman(verdict));
   }
-
-  let raw: string;
-  try {
-    raw = path === "-" ? readStdinSync() : readFileSync(path, "utf8");
-  } catch (e) {
-    process.stderr.write(`failed to read ${path}: ${(e as Error).message}\n`);
-    return 2;
-  }
-
-  let attestation: unknown;
-  try {
-    attestation = JSON.parse(raw);
-  } catch (e) {
-    process.stderr.write(`invalid JSON in ${path}: ${(e as Error).message}\n`);
-    return 2;
-  }
-
-  const rpcUrl = rpcUrlOverride ?? DEFAULT_RPC[expectedNetwork];
-
-  const rpc = createSolanaJsonRpcClient(rpcUrl);
-  const verdict = await verifyV1(
-    attestation,
-    shillbotProtocol,
-    rpc,
-    undefined,
-    expectedNetwork
-  );
-
-  process.stdout.write(JSON.stringify(verdict, null, 2) + "\n");
   return verdict.valid ? 0 : 1;
 }
 
