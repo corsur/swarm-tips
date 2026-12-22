@@ -2502,7 +2502,9 @@ async fn e6_7_infer_caip10_network_uses_chain_registry_and_preserves_raw_pre_can
     let sink = Arc::new(swarm_comms::InMemoryArchiveSink::new("test-e6-7-bucket"));
     let archive =
         swarm_comms::ArchiveWriter::with_sink(sink.clone(), swarm_comms::ArchiveConfig::default());
-    let inbox = Inbox::new_for_test().with_archive(Arc::clone(&archive)).with_archive_peer_dms(true);
+    let inbox = Inbox::new_for_test()
+        .with_archive(Arc::clone(&archive))
+        .with_archive_peer_dms(true);
     let doc = InboxMessageDoc {
         schema: MESSAGE_SCHEMA.to_string(),
         msg_id: "00000000000000000100_abcdef01".to_string(),
@@ -2691,7 +2693,6 @@ fn send_receipt_json_for_tier_warns_only_unproven_guest_sessions() {
     assert!(verified.get("guest_reply_notice").is_none());
 }
 
-
 #[test]
 fn p0_04_message_ttl_is_90_days_and_peer_dm_archiving_is_opt_in() {
     assert_eq!(limits::MESSAGE_TTL_DAYS, 90);
@@ -2711,7 +2712,10 @@ fn p0_04_message_ttl_is_90_days_and_peer_dm_archiving_is_opt_in() {
         direction: DIRECTION_RECEIVED.to_string(),
     };
     let encoded = serde_json::to_value(&doc).unwrap();
-    assert_eq!(encoded["expires_at"], expected_exp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    assert_eq!(
+        encoded["expires_at"],
+        expected_exp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
 }
 
 #[tokio::test]
@@ -2837,7 +2841,10 @@ fn p1_10_and_p2_09_thread_ttl_resets_cap_dm_participants_enforced_and_support_qu
         expires_at: None,
         ..active_full
     };
-    assert_eq!(effective_thread_message_count(Some(&legacy_expired), now), 0);
+    assert_eq!(
+        effective_thread_message_count(Some(&legacy_expired), now),
+        0
+    );
 
     let support = default_recipient_wallet();
     assert_eq!(
@@ -2864,7 +2871,13 @@ async fn p1_09_town_square_report_post_resists_3_sybils_and_hides_at_3_weighted_
             std::iter::repeat_n(byte, 32).collect::<String>()
         )
     };
-    let sybils = [mk_sol('1'), mk_sol('2'), mk_sol('3'), mk_sol('4'), mk_sol('5')];
+    let sybils = [
+        mk_sol('1'),
+        mk_sol('2'),
+        mk_sol('3'),
+        mk_sol('4'),
+        mk_sol('5'),
+    ];
     let provers = [mk_sol('6'), mk_sol('7'), mk_sol('8')];
     let mk_post = |id: &str| TopicPostDoc {
         schema: MESSAGE_SCHEMA.to_string(),

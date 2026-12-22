@@ -1913,7 +1913,9 @@ mod tests {
             "tavily_search",
             base,
             "/extract",
-            Some(&serde_json::json!(r#"{"urls":["https://a.test"],"extract_depth":"advanced"}"#)),
+            Some(&serde_json::json!(
+                r#"{"urls":["https://a.test"],"extract_depth":"advanced"}"#
+            )),
             Some("text/plain"),
         )
         .is_err());

@@ -360,17 +360,19 @@ impl CommsHttpState {
         // 2. Acquire shared lane first; Reputable callers fall back to their reserved lane (`P1-09`).
         let lane_permit = match Arc::clone(&self.ws_sem).try_acquire_owned() {
             Ok(p) => p,
-            Err(_) if is_reputable => match Arc::clone(&self.ws_reputable_sem).try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Err((
+            Err(_) if is_reputable => {
+                match Arc::clone(&self.ws_reputable_sem).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return Err((
                         "ws_pool_saturated",
                         format!(
                             "comms WebSocket capacity ({MAX_COMMS_WS_CONNECTIONS}) reached; retry shortly or use GET /v1/comms/rooms/{{id}}/messages?wait_ms=15000"
                         ),
                     ));
+                    }
                 }
-            },
+            }
             Err(_) => {
                 return Err((
                     "ws_pool_saturated",
@@ -3895,14 +3897,7 @@ mod tests {
         drop((w1_a, w1_b, w2_a, w2_b, w3_a, w3_b));
 
         // 3. Reserved Reputable lane stays available even when shared lane is 100% saturated!
-        let lane_state = CommsHttpState::with_ws_lane_limits(
-            comms,
-            sb_inbox,
-            sb_mcp,
-            None,
-            2,
-            1,
-        );
+        let lane_state = CommsHttpState::with_ws_lane_limits(comms, sb_inbox, sb_mcp, None, 2, 1);
         let s1 = lane_state
             .try_acquire_ws_guard("sv1", Some("v4:198.51.100.0/24".into()), false)
             .expect("shared 1");

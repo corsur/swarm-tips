@@ -2,9 +2,8 @@ use crate::lexer::{
     extract_imports, forbidden_token, forbidden_token_with_line, has_unclosed_delimiters,
     import_allowed, is_allowed_open_directive_line, is_ident_continue_char,
     is_valid_lean_decl_ident, module_matches_root, reserved_namespace_violation,
-    reserved_qualified_declaration_violation,
-    scan_lean_comments_closed, strip_lean_comments, PROOF_FORBIDDEN, PROOF_FORBIDDEN_TWO_STAGE,
-    STATEMENT_FORBIDDEN,
+    reserved_qualified_declaration_violation, scan_lean_comments_closed, strip_lean_comments,
+    PROOF_FORBIDDEN, PROOF_FORBIDDEN_TWO_STAGE, STATEMENT_FORBIDDEN,
 };
 use crate::types::{
     check_proof_limits, compute_proof_metrics, parse_proof_limits, statement_allows_disproof,

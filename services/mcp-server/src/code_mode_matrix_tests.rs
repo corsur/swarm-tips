@@ -3225,7 +3225,8 @@ async fn execute_code_loopback_enforces_rs256_jwks_oidc_and_rejects_forged_token
 
     let engine = SandboxEngine::new().expect("wasmtime engine init");
     let sandbox_state = SandboxAppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS).with_auth_policy(
-        SandboxAuthPolicy::cloud_run_iam_static(aud, sa, keys).expect("static cloud run iam policy"),
+        SandboxAuthPolicy::cloud_run_iam_static(aud, sa, keys)
+            .expect("static cloud run iam policy"),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

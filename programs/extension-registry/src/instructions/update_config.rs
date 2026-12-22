@@ -169,7 +169,10 @@ mod tests {
 
         // Propose auth2 + rotate treasury to treas2.
         apply_update_config(&mut global, &auth1, auth2, treas2).unwrap();
-        assert_eq!(global.authority, auth1, "authority unchanged until accepted");
+        assert_eq!(
+            global.authority, auth1,
+            "authority unchanged until accepted"
+        );
         assert_eq!(global.pending_authority, auth2);
         assert_eq!(global.treasury, treas2);
 

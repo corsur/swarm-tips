@@ -1760,7 +1760,8 @@ impl OrchestratorProxy {
                 PrepaidApiError {
                     status: 502,
                     code: "prepaid_ledger_unreachable".to_string(),
-                    message: "Prepaid credit balance service is temporarily unreachable.".to_string(),
+                    message: "Prepaid credit balance service is temporarily unreachable."
+                        .to_string(),
                     retryable: true,
                 }
             })?;
@@ -1770,7 +1771,8 @@ impl OrchestratorProxy {
             .map_err(|_| PrepaidApiError {
                 status: 502,
                 code: "prepaid_ledger_read_error".to_string(),
-                message: "Prepaid credit balance service returned an unreadable response.".to_string(),
+                message: "Prepaid credit balance service returned an unreadable response."
+                    .to_string(),
                 retryable: true,
             })?;
         if !status.is_success() {

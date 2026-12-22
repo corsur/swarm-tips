@@ -171,7 +171,10 @@ pub(crate) fn validate_set_xlock_operator(
 ) -> Result<()> {
     // Key separation (P0-06): hot lock_operator must not equal cold pool.operator.
     // `Pubkey::default()` is allowed to revoke hot-key delegation.
-    require!(lock_operator != pool_operator, CoordinationError::XBadConfig);
+    require!(
+        lock_operator != pool_operator,
+        CoordinationError::XBadConfig
+    );
     Ok(())
 }
 
@@ -2725,10 +2728,8 @@ mod chain_tag_tests {
         let cold_operator = Pubkey::new_unique();
         let hot_lock_op = Pubkey::new_unique();
         let stranger = Pubkey::new_unique();
-        let (xlock_pda, xlock_bump) = Pubkey::find_program_address(
-            &[b"xlock_operator", pool_pda.as_ref()],
-            &crate::ID,
-        );
+        let (xlock_pda, xlock_bump) =
+            Pubkey::find_program_address(&[b"xlock_operator", pool_pda.as_ref()], &crate::ID);
 
         // Key separation on set_xlock_operator: hot key cannot equal cold operator,
         // while distinct hot key and Pubkey::default() (revoke) are accepted.

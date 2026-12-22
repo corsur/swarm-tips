@@ -1858,11 +1858,7 @@ const DOT_PREFIX_FORBIDDEN_TOKENS: &[&str] = &[
     "mkStr8",
 ];
 
-fn is_safe_directive_ident(
-    ident: &str,
-    two_stage: bool,
-    allow_swarm_proofs_open: bool,
-) -> bool {
+fn is_safe_directive_ident(ident: &str, two_stage: bool, allow_swarm_proofs_open: bool) -> bool {
     if !is_valid_lean_namespace_ident(ident) {
         return false;
     }

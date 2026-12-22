@@ -3370,8 +3370,8 @@ mod tests {
         );
 
         // At now = 8_201 (inside exclusive mirror window (8_200, 10_000]), operator may clamp.
-        let clamped = plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 60, 8_201, true)
-            .unwrap();
+        let clamped =
+            plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 60, 8_201, true).unwrap();
         assert_eq!(clamped.xmatch.tranche_lamports, 15_000_000);
         assert!(flag_is_mirror_lock_clamped(clamped.xmatch.flags));
     }

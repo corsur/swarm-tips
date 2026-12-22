@@ -64,18 +64,7 @@ contract CrossChainGameHalmos is Test {
         CrossChainGame impl = new CrossChainGame();
         bytes memory init = abi.encodeCall(
             CrossChainGame.initialize,
-            (
-                chainTag,
-                OWNER,
-                operatorSigner,
-                TREASURY,
-                5000,
-                DEFAULT_STAKE,
-                0.005 ether,
-                100 ether,
-                CLAIM_WINDOW,
-                SKEW
-            )
+            (chainTag, OWNER, operatorSigner, TREASURY, 5000, DEFAULT_STAKE, 0.005 ether, 100 ether, CLAIM_WINDOW, SKEW)
         );
         game = CrossChainGame(payable(address(new ERC1967Proxy(address(impl), init))));
 

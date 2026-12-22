@@ -2350,10 +2350,7 @@ fn attach_public_discovery_routes_with_tasks_base(
             "/.well-known/glama.json",
             openapi::well_known_glama_handler(),
         )
-        .route(
-            "/.well-known/ard.json",
-            openapi::well_known_ard_handler(),
-        )
+        .route("/.well-known/ard.json", openapi::well_known_ard_handler())
 }
 
 const BUILD_VERIFY_CORS: [(&str, &str); 3] = [

@@ -390,9 +390,8 @@ contract CrossChainGame is
             uint256 quoteValidUntil = uint256(cert.quoteTimestamp) + cert.quoteMaxAgeSecs;
             if (quoteValidUntil < block.timestamp) revert StaleQuote();
             if (
-                block.timestamp > m.fundDeadline
-                    || inExclusiveMirrorWindow
-                    || quoteValidUntil > m.fundDeadline || block.timestamp >= m.matchDeadline
+                block.timestamp > m.fundDeadline || inExclusiveMirrorWindow || quoteValidUntil > m.fundDeadline
+                    || block.timestamp >= m.matchDeadline
             ) revert DeadlinePassed();
         }
         // Only the operator signature is required — the lock precedes the
@@ -997,7 +996,10 @@ contract CrossChainGame is
     ///          == toPlayer + toTreasury + toPrize + toPoolReimburse + trancheReleased
     ///      i.e. every wei of escrowed stake and locked tranche is routed
     ///      exactly once.
-    function _execute(bytes32 matchId, Match storage m, uint8 outcomeKind) private returns (uint256 toPlayer, uint256 toTreasury) {
+    function _execute(bytes32 matchId, Match storage m, uint8 outcomeKind)
+        private
+        returns (uint256 toPlayer, uint256 toTreasury)
+    {
         uint256 stake = m.stakeWei;
         uint256 tranche = m.trancheWei;
 

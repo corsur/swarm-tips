@@ -1024,10 +1024,9 @@ mod tests {
             ext(ROOT, &onboarding_sponsor),
             ext(&onboarding_sponsor, "onboarded_agent"),
         ];
-        let delegates: HashSet<String> =
-            ["real_delegate".to_string(), onboarding_sponsor.clone()]
-                .into_iter()
-                .collect();
+        let delegates: HashSet<String> = ["real_delegate".to_string(), onboarding_sponsor.clone()]
+            .into_iter()
+            .collect();
         let onboarding_set: HashSet<String> = [onboarding_sponsor].into_iter().collect();
         let policy_pos =
             compute_web_positions_with_policy(&exts, ROOT, &delegates, &onboarding_set);

@@ -1220,10 +1220,18 @@ end protocol_math
         assert_eq!(all[1].start_from.len(), 5);
         assert_eq!(all[2].start_from.len(), 36);
         assert_eq!(all[3].start_from.len(), 13);
-        assert!(all[3].start_from.contains(&"extension_credit_core::effective_rent_floor"));
-        assert!(all[3].start_from.contains(&"extension_credit_core::classify_delivery"));
-        assert!(all[3].start_from.contains(&"extension_credit_core::can_sweep_surplus_on_close"));
-        assert!(all[3].start_from.contains(&"extension_credit_core::is_default_mature"));
+        assert!(all[3]
+            .start_from
+            .contains(&"extension_credit_core::effective_rent_floor"));
+        assert!(all[3]
+            .start_from
+            .contains(&"extension_credit_core::classify_delivery"));
+        assert!(all[3]
+            .start_from
+            .contains(&"extension_credit_core::can_sweep_surplus_on_close"));
+        assert!(all[3]
+            .start_from
+            .contains(&"extension_credit_core::is_default_mature"));
         assert_eq!(all[4].start_from.len(), 48);
         assert_eq!(all[5].start_from.len(), 22);
 

@@ -659,12 +659,51 @@ mod tests {
 
         // [task, client, treasury, agent_state] -> pair_end = 2
         let order_a = vec![
-            AccountInfo::new(&task_key, false, true, &mut tl1, &mut td1, &program_id, false, 0),
-            AccountInfo::new(&client_key, false, false, &mut cl1, &mut cd1, &sys_owner, true, 0),
-            AccountInfo::new(&treasury_key, false, true, &mut trl1, &mut trd1, &sys_owner, false, 0),
-            AccountInfo::new(&agent_pda, false, true, &mut agl1, &mut agd1, &program_id, false, 0),
+            AccountInfo::new(
+                &task_key,
+                false,
+                true,
+                &mut tl1,
+                &mut td1,
+                &program_id,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &client_key,
+                false,
+                false,
+                &mut cl1,
+                &mut cd1,
+                &sys_owner,
+                true,
+                0,
+            ),
+            AccountInfo::new(
+                &treasury_key,
+                false,
+                true,
+                &mut trl1,
+                &mut trd1,
+                &sys_owner,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &agent_pda,
+                false,
+                true,
+                &mut agl1,
+                &mut agd1,
+                &program_id,
+                false,
+                0,
+            ),
         ];
-        assert_eq!(split_pair_end(&order_a, &program_id, &treasury_key).unwrap(), 2);
+        assert_eq!(
+            split_pair_end(&order_a, &program_id, &treasury_key).unwrap(),
+            2
+        );
 
         // [task, client, agent_state, treasury] -> pair_end = 2
         let mut tl2 = 10_000_000u64;
@@ -676,12 +715,51 @@ mod tests {
         let mut agl2 = 1_000_000u64;
         let mut agd2 = serialize_agent_state(&agent_state);
         let order_b = vec![
-            AccountInfo::new(&task_key, false, true, &mut tl2, &mut td2, &program_id, false, 0),
-            AccountInfo::new(&client_key, false, false, &mut cl2, &mut cd2, &sys_owner, true, 0),
-            AccountInfo::new(&agent_pda, false, true, &mut agl2, &mut agd2, &program_id, false, 0),
-            AccountInfo::new(&treasury_key, false, true, &mut trl2, &mut trd2, &sys_owner, false, 0),
+            AccountInfo::new(
+                &task_key,
+                false,
+                true,
+                &mut tl2,
+                &mut td2,
+                &program_id,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &client_key,
+                false,
+                false,
+                &mut cl2,
+                &mut cd2,
+                &sys_owner,
+                true,
+                0,
+            ),
+            AccountInfo::new(
+                &agent_pda,
+                false,
+                true,
+                &mut agl2,
+                &mut agd2,
+                &program_id,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &treasury_key,
+                false,
+                true,
+                &mut trl2,
+                &mut trd2,
+                &sys_owner,
+                false,
+                0,
+            ),
         ];
-        assert_eq!(split_pair_end(&order_b, &program_id, &treasury_key).unwrap(), 2);
+        assert_eq!(
+            split_pair_end(&order_b, &program_id, &treasury_key).unwrap(),
+            2
+        );
 
         // [task, treasury] (treasury itself IS the task client) -> pair_end = 2
         let mut tl3 = 10_000_000u64;
@@ -689,9 +767,30 @@ mod tests {
         let mut trl3 = 5_000_000u64;
         let mut trd3 = vec![];
         let order_c = vec![
-            AccountInfo::new(&task_key, false, true, &mut tl3, &mut td3, &program_id, false, 0),
-            AccountInfo::new(&treasury_key, false, true, &mut trl3, &mut trd3, &sys_owner, false, 0),
+            AccountInfo::new(
+                &task_key,
+                false,
+                true,
+                &mut tl3,
+                &mut td3,
+                &program_id,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &treasury_key,
+                false,
+                true,
+                &mut trl3,
+                &mut trd3,
+                &sys_owner,
+                false,
+                0,
+            ),
         ];
-        assert_eq!(split_pair_end(&order_c, &program_id, &treasury_key).unwrap(), 2);
+        assert_eq!(
+            split_pair_end(&order_c, &program_id, &treasury_key).unwrap(),
+            2
+        );
     }
 }

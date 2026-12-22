@@ -136,7 +136,9 @@ mod tests {
             .unwrap_err(),
             ExtensionCreditError::DefaultMaturityNotReached.into()
         );
-        assert!(check_default_maturity(created_at, created_at.checked_add(maturity).unwrap()).is_ok());
+        assert!(
+            check_default_maturity(created_at, created_at.checked_add(maturity).unwrap()).is_ok()
+        );
     }
 
     #[test]

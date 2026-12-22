@@ -18,9 +18,9 @@ use lean_check::{
     audit_spec_wall, canonical_policy_json, compute_proof_metrics, evaluate_con_checker_output,
     evaluate_nanoda_output, generate_spec_mutations, inspect_lean4export_reader_with_polarity,
     policy_mode_and_imports, precheck_two_stage, statement_allows_disproof,
-    validate_comparator_json, validate_used_swarm_proofs, CheckMode, CheckRequest, ConCheckerVerdict, ExportInspection,
-    KernelVerdictRecord, LeanRun, NanodaConfig, Severity, TwoStagePreCheck, GUARD_THEOREM,
-    MAX_COMPARATOR_JSON_BYTES, MAX_SPEC_SOURCE_BYTES,
+    validate_comparator_json, validate_used_swarm_proofs, CheckMode, CheckRequest,
+    ConCheckerVerdict, ExportInspection, KernelVerdictRecord, LeanRun, NanodaConfig, Severity,
+    TwoStagePreCheck, GUARD_THEOREM, MAX_COMPARATOR_JSON_BYTES, MAX_SPEC_SOURCE_BYTES,
 };
 use serde_json::{json, Value};
 

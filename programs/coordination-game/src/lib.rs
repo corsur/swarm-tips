@@ -222,10 +222,7 @@ pub mod coordination_game {
         instructions::xchain::set_xpool_daily_cap(ctx, daily_tranche_cap)
     }
 
-    pub fn set_xlock_operator(
-        ctx: Context<SetXLockOperator>,
-        lock_operator: Pubkey,
-    ) -> Result<()> {
+    pub fn set_xlock_operator(ctx: Context<SetXLockOperator>, lock_operator: Pubkey) -> Result<()> {
         instructions::xchain::set_xlock_operator(ctx, lock_operator)
     }
 

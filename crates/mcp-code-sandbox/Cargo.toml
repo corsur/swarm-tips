@@ -16,7 +16,6 @@ default = ["runtime"]
 # `client`, and `slots` without pulling Wasmtime/Cranelift into `combined-api`.
 runtime = [
     "dep:axum",
-    "dep:base64",
     "dep:hex",
     "dep:jsonwebtoken",
     "dep:reqwest",
@@ -35,7 +34,6 @@ all = "deny"
 [dependencies]
 anyhow = { workspace = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
-base64 = { version = "0.22", optional = true }
 futures-util = "0.3"
 hex = { version = "0.4", optional = true }
 http = "1"

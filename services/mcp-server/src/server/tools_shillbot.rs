@@ -342,12 +342,14 @@ impl SwarmTipsMcp {
 
         let effective_lean_policy = match args.lean_policy {
             Some(p) => p,
-            None => resolve_inherited_sublemma_policy(
-                &orchestrator,
-                args.parent_task_id.as_deref(),
-                network,
-            )
-            .await,
+            None => {
+                resolve_inherited_sublemma_policy(
+                    &orchestrator,
+                    args.parent_task_id.as_deref(),
+                    network,
+                )
+                .await
+            }
         };
         let campaign_id = orchestrator
             .create_campaign(crate::proxy::CreateCampaignParams {
@@ -453,12 +455,14 @@ impl SwarmTipsMcp {
         });
         let lean_policy = match args.lean_policy {
             Some(p) => p,
-            None => resolve_inherited_sublemma_policy(
-                &orchestrator,
-                args.parent_task_id.as_deref(),
-                network,
-            )
-            .await,
+            None => {
+                resolve_inherited_sublemma_policy(
+                    &orchestrator,
+                    args.parent_task_id.as_deref(),
+                    network,
+                )
+                .await
+            }
         };
         let campaign_id = orchestrator
             .create_campaign(crate::proxy::CreateCampaignParams {

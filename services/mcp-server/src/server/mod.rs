@@ -337,7 +337,9 @@ impl ServerHandler for SwarmTipsMcp {
                 Some(c) => api_transport::with_caller(c, fut).instrument(span).await,
                 None => fut.instrument(span).await,
             };
-            return result.map(rmcp::model::CallToolResponse::from).map_err(|error| crate::request_errors::decorate(error, &error_context));
+            return result
+                .map(rmcp::model::CallToolResponse::from)
+                .map_err(|error| crate::request_errors::decorate(error, &error_context));
         }
 
         let tool = self.tool_router.get(request.name.as_ref());

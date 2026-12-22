@@ -63,9 +63,8 @@ contract CoordinationGameV4Halmos is Test {
 
         // Neither createGame nor joinGame digest binds stakeWei or treasurySplitBps,
         // so one concrete signature authorizes ALL symbolic stake/split configurations!
-        preSignedCreateHomog = _sign(
-            OPERATOR_PK, keccak256(abi.encode(block.chainid, address(game), GAME_ID, P1, COMMIT_HOMOG))
-        );
+        preSignedCreateHomog =
+            _sign(OPERATOR_PK, keccak256(abi.encode(block.chainid, address(game), GAME_ID, P1, COMMIT_HOMOG)));
         preSignedJoin = _sign(OPERATOR_PK, keccak256(abi.encode(block.chainid, address(game), GAME_ID, P2)));
     }
 
@@ -134,9 +133,7 @@ contract CoordinationGameV4Halmos is Test {
         (,,,, uint256 prizeWei,,) = game.seasons(1);
 
         assert(p1Out + p2Out + treasOut + prizeWei == 2 * uint256(stakeCfg));
-        assert(
-            address(game).balance == prizeWei + game.withdrawable(P1) + game.withdrawable(P2) + treasOut
-        );
+        assert(address(game).balance == prizeWei + game.withdrawable(P1) + game.withdrawable(P2) + treasOut);
 
         // Terminal Resolved rejects replay.
         (bool okReplay,) = address(game).call(abi.encodeCall(CoordinationGameV4.resolveTimeout, (GAME_ID)));

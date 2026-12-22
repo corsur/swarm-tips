@@ -2689,7 +2689,8 @@ pub struct Inbox {
     archive_peer_dms: bool,
     /// Bounded debounce map (`(kind, cluster_or_sender)` -> last fired instant)
     /// suppressing `Unproven` notification floods to `telegram-bridge` (`P0-08`).
-    unproven_notify_debounce: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    unproven_notify_debounce:
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Bounded 60s LRU cache (`<= 10,000` keys) for `/mcp/code` `SenderTier`
     /// resolution. Read-only — zero Firestore writes; transient errors fail open.
     sender_tier_cache: std::sync::Mutex<SenderTierCache>,
@@ -5060,7 +5061,13 @@ impl Inbox {
             .context("commit atomic post report")?;
         let outcome = tx_outcome?;
         if !outcome.already_reported {
-            self.archive_topic_report(me, topic_id, post_id, outcome.reported_count, outcome.hidden);
+            self.archive_topic_report(
+                me,
+                topic_id,
+                post_id,
+                outcome.reported_count,
+                outcome.hidden,
+            );
         }
         Ok(outcome)
     }

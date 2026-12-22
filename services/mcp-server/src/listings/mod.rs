@@ -249,9 +249,8 @@ async fn ensure_singleflight_refresh_task<F, Fut>(
 ) -> InflightRefreshRx
 where
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<
-            Output = Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error>,
-        > + Send
+    Fut: std::future::Future<Output = Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error>>
+        + Send
         + 'static,
 {
     let mut inflight = state.inflight_refresh.lock().await;
@@ -294,9 +293,8 @@ async fn get_listings_singleflight<F, Fut>(
 ) -> Result<Vec<AgentJob>, anyhow::Error>
 where
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<
-            Output = Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error>,
-        > + Send
+    Fut: std::future::Future<Output = Result<Option<(Vec<AgentJob>, DateTime<Utc>)>, anyhow::Error>>
+        + Send
         + 'static,
 {
     match read_cache_snapshot(state).await {
@@ -1276,7 +1274,8 @@ mod singleflight_tests {
     }
 
     #[tokio::test]
-    async fn p2_08_caller_timeout_does_not_cancel_cold_cache_refresh_and_stale_serves_immediately() {
+    async fn p2_08_caller_timeout_does_not_cancel_cold_cache_refresh_and_stale_serves_immediately()
+    {
         let state = Arc::new(ListingsState::new_for_test());
         let loads = Arc::new(AtomicUsize::new(0));
 
@@ -1309,7 +1308,8 @@ mod singleflight_tests {
         assert_eq!(loads.load(Ordering::SeqCst), 1);
 
         // 3. Stale cache serves stale snapshot immediately while refreshing once in background.
-        let stale_ts = Utc::now() - chrono::Duration::seconds(CACHE_TTL_SECS + CACHE_TTL_JITTER_SECS + 10);
+        let stale_ts =
+            Utc::now() - chrono::Duration::seconds(CACHE_TTL_SECS + CACHE_TTL_JITTER_SECS + 10);
         write_cache(&state, &[sample_job("stale-v1")], stale_ts).await;
         let cnt3 = Arc::clone(&loads);
         let started = std::time::Instant::now();

@@ -790,10 +790,7 @@ impl SwarmTipsMcp {
             .mp_table_replay(match_id)
             .await
             .map_err(map_mp_proxy_error)?;
-        stamp_untrusted_mp_table_framing(
-            &mut resp,
-            &["rounds[].chat", "transcript", "chat"],
-        );
+        stamp_untrusted_mp_table_framing(&mut resp, &["rounds[].chat", "transcript", "chat"]);
         tracing::info!(
             event = "mp_table_replay",
             match_id,

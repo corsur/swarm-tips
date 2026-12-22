@@ -1538,9 +1538,15 @@ fn p2_02_kernel_rejects_forged_and_untrusted_swarm_proof_citations() {
 {"thm":{"name":7,"levelParams":[],"type":1,"value":1}}
 {"thm":{"name":3,"levelParams":[],"type":2,"value":2}}
 "#;
-    assert!(is_valid_swarm_proof_symbol("SwarmProofs.Generated.ArtifactH10.proof"));
-    assert!(!is_valid_swarm_proof_symbol("SwarmProofs.Generated.Shallow"));
-    assert!(!is_valid_swarm_proof_symbol("SwarmProofs.Generated.«Fake.X».proof"));
+    assert!(is_valid_swarm_proof_symbol(
+        "SwarmProofs.Generated.ArtifactH10.proof"
+    ));
+    assert!(!is_valid_swarm_proof_symbol(
+        "SwarmProofs.Generated.Shallow"
+    ));
+    assert!(!is_valid_swarm_proof_symbol(
+        "SwarmProofs.Generated.«Fake.X».proof"
+    ));
 
     // Empty trusted prefix list fails closed (e.g., policy without SwarmProofs import).
     let err_empty = inspect_lean4export_with_trusted_swarm_proofs(valid_cited, &allow, &[])
@@ -1582,11 +1588,9 @@ fn p2_02_kernel_rejects_forged_and_untrusted_swarm_proof_citations() {
 {"thm":{"name":6,"levelParams":[],"type":1,"value":1}}
 {"thm":{"name":3,"levelParams":[],"type":2,"value":2}}
 "#;
-    assert!(
-        inspect_lean4export(shallow_forged, &allow)
-            .expect_err("shallow SwarmProofs.Generated symbol must fail")
-            .contains("malformed")
-    );
+    assert!(inspect_lean4export(shallow_forged, &allow)
+        .expect_err("shallow SwarmProofs.Generated symbol must fail")
+        .contains("malformed"));
 
     // 3. Guillemet/dot-spoofed SwarmProofs.Generated.«ArtifactH10.proof» fails in inspect_lean4export.
     let guillemet_forged = r#"{"meta":{"format":{"version":"3.1.0"}}}
@@ -1602,11 +1606,9 @@ fn p2_02_kernel_rejects_forged_and_untrusted_swarm_proof_citations() {
 {"thm":{"name":6,"levelParams":[],"type":1,"value":1}}
 {"thm":{"name":3,"levelParams":[],"type":2,"value":2}}
 "#;
-    assert!(
-        inspect_lean4export(guillemet_forged, &allow)
-            .expect_err("guillemet-spoofed SwarmProofs.Generated symbol must fail")
-            .contains("malformed")
-    );
+    assert!(inspect_lean4export(guillemet_forged, &allow)
+        .expect_err("guillemet-spoofed SwarmProofs.Generated symbol must fail")
+        .contains("malformed"));
 
     // 4. Forged axiom under SwarmProofs.Generated.* fails immediately even if allowlisted.
     let axiom_forged = r#"{"meta":{"format":{"version":"3.1.0"}}}
@@ -1627,9 +1629,7 @@ fn p2_02_kernel_rejects_forged_and_untrusted_swarm_proof_citations() {
         "propext".to_string(),
         "SwarmProofs.Generated.ArtifactH10.proof".to_string(),
     ];
-    assert!(
-        inspect_lean4export(axiom_forged, &wide_allow)
-            .expect_err("axiom under SwarmProofs.Generated.* must fail")
-            .contains("forged axiom")
-    );
+    assert!(inspect_lean4export(axiom_forged, &wide_allow)
+        .expect_err("axiom under SwarmProofs.Generated.* must fail")
+        .contains("forged axiom"));
 }

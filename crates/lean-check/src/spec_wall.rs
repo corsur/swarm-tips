@@ -620,9 +620,8 @@ fn parse_comparator_json_object(
         );
         return None;
     }
-    let val: serde_json::Value =
-        match serde_json::from_str::<crate::kernel::StrictJsonValue>(raw) {
-            Ok(v) => v.0,
+    let val: serde_json::Value = match serde_json::from_str::<crate::kernel::StrictJsonValue>(raw) {
+        Ok(v) => v.0,
         Err(err) => {
             push_comparator_finding(
                 findings,
@@ -3785,8 +3784,9 @@ def statementProp : Prop := my_run_cmd_helper = 0
         ];
 
         for raw in duplicate_payloads {
-            let err = validate_comparator_json(raw)
-                .expect_err("P3-2: duplicate JSON keys must fail closed in validate_comparator_json");
+            let err = validate_comparator_json(raw).expect_err(
+                "P3-2: duplicate JSON keys must fail closed in validate_comparator_json",
+            );
             assert!(
                 matches!(err, SpecWallError::InvalidJson(ref msg) if msg.contains("duplicate JSON object key")),
                 "expected InvalidJson duplicate key error for {raw}, got {err:?}"

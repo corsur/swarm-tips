@@ -39,12 +39,10 @@ contract ReturnBombReverter {
         }
     }
 
-    function createGame(
-        CoordinationGameV4 game,
-        bytes32 gameId,
-        bytes32 commitment,
-        bytes calldata sig
-    ) external payable {
+    function createGame(CoordinationGameV4 game, bytes32 gameId, bytes32 commitment, bytes calldata sig)
+        external
+        payable
+    {
         game.createGame{value: msg.value}(gameId, commitment, sig, address(this));
     }
 
@@ -83,12 +81,10 @@ contract AllocOnlyReverter {
         }
     }
 
-    function createGame(
-        CoordinationGameV4 game,
-        bytes32 gameId,
-        bytes32 commitment,
-        bytes calldata sig
-    ) external payable {
+    function createGame(CoordinationGameV4 game, bytes32 gameId, bytes32 commitment, bytes calldata sig)
+        external
+        payable
+    {
         game.createGame{value: msg.value}(gameId, commitment, sig, address(this));
     }
 
@@ -169,8 +165,7 @@ contract PullPaymentReturnBombTest is Test {
 
         CoordinationGameV4 v4Impl = new CoordinationGameV4();
         bytes memory v4Init = abi.encodeCall(
-            CoordinationGameV4.initialize,
-            (owner, operatorSigner, treasury, 5000, STAKE, 3600, 3600, 1, 365 days)
+            CoordinationGameV4.initialize, (owner, operatorSigner, treasury, 5000, STAKE, 3600, 3600, 1, 365 days)
         );
         game = CoordinationGameV4(payable(address(new ERC1967Proxy(address(v4Impl), v4Init))));
 
@@ -310,7 +305,9 @@ contract PullPaymentReturnBombTest is Test {
             game,
             gameIdBomb2,
             matchupCommit,
-            _sign(OP_PK, keccak256(abi.encode(block.chainid, address(game), gameIdBomb2, address(bomb1), matchupCommit)))
+            _sign(
+                OP_PK, keccak256(abi.encode(block.chainid, address(game), gameIdBomb2, address(bomb1), matchupCommit))
+            )
         );
         bomb2.joinGame{value: STAKE}(
             game,
@@ -425,9 +422,7 @@ contract PullPaymentReturnBombTest is Test {
             )
         );
         vm.prank(player);
-        xgame.createMatch{value: STAKE}(
-            matchId, localSess, counterSess, true, fundDeadline, matchDeadline, createSig
-        );
+        xgame.createMatch{value: STAKE}(matchId, localSess, counterSess, true, fundDeadline, matchDeadline, createSig);
 
         CertLib.MatchLiveCert memory cert = CertLib.MatchLiveCert({
             matchId: matchId,

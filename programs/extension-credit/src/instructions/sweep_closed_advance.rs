@@ -68,7 +68,9 @@ pub fn plan_sweep_delivery(
 /// be swept directly to `recipient` using PDA signer seeds (or to the verified
 /// `extension-registry` treasury via optional `remaining_accounts` when
 /// `recipient` is executable / uncreditable, `F-P0-04`).
-pub fn sweep_closed_advance<'info>(ctx: Context<'_, '_, '_, 'info, SweepClosedAdvance<'info>>) -> Result<()> {
+pub fn sweep_closed_advance<'info>(
+    ctx: Context<'_, '_, '_, 'info, SweepClosedAdvance<'info>>,
+) -> Result<()> {
     let vault_ai = ctx.accounts.advance_pda.to_account_info();
     let plan = extension_credit_core::plan_sweep_closed_advance(
         vault_ai.owner == &system_program::ID && vault_ai.data_is_empty(),
@@ -300,7 +302,8 @@ mod tests {
         let mut sys_lamports = 1u64;
         let mut sys_data = vec![];
 
-        let native_loader_id = Pubkey::from_str_const("NativeLoader1111111111111111111111111111111");
+        let native_loader_id =
+            Pubkey::from_str_const("NativeLoader1111111111111111111111111111111");
         let accounts = vec![
             AccountInfo::new(
                 &advance_pda,

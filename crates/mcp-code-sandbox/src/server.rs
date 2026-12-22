@@ -433,8 +433,9 @@ impl SandboxAuthPolicy {
         allowed_caller_sa: impl Into<String>,
         keys: BTreeMap<String, DecodingKey>,
     ) -> anyhow::Result<Self> {
-        let verifier = SandboxOidcVerifier::with_static_keys(expected_audience, allowed_caller_sa, keys)
-            .map_err(anyhow::Error::msg)?;
+        let verifier =
+            SandboxOidcVerifier::with_static_keys(expected_audience, allowed_caller_sa, keys)
+                .map_err(anyhow::Error::msg)?;
         Ok(Self::CloudRunIam(verifier))
     }
 
@@ -472,8 +473,12 @@ impl SandboxAuthPolicy {
             };
             if let Some(raw_jwks) = non_empty("SANDBOX_OIDC_JWKS_JSON") {
                 return match Self::parse_jwks_json(&raw_jwks).and_then(|keys| {
-                    SandboxOidcVerifier::with_static_keys(expected_audience, allowed_caller_sa, keys)
-                        .map_err(anyhow::Error::msg)
+                    SandboxOidcVerifier::with_static_keys(
+                        expected_audience,
+                        allowed_caller_sa,
+                        keys,
+                    )
+                    .map_err(anyhow::Error::msg)
                 }) {
                     Ok(verifier) => Self::CloudRunIam(verifier),
                     Err(err) => {
@@ -985,9 +990,13 @@ mod auth_tests {
     }
 
     #[test]
-    fn p1_01_from_env_fails_closed_on_cloud_run_unset_or_invalid_mode_and_refuses_non_loopback_disabled() {
+    fn p1_01_from_env_fails_closed_on_cloud_run_unset_or_invalid_mode_and_refuses_non_loopback_disabled(
+    ) {
         // 1. Empty env fails closed.
-        assert!(matches!(policy_from_pairs(&[]), SandboxAuthPolicy::FailClosed));
+        assert!(matches!(
+            policy_from_pairs(&[]),
+            SandboxAuthPolicy::FailClosed
+        ));
 
         // 2. K_SERVICE=1 with unset, invalid, or disabled mode ALWAYS fails closed,
         //    even when SANDBOX_ALLOW_INSECURE_NO_AUTH=1 is set!
@@ -1030,7 +1039,10 @@ mod auth_tests {
         assert!(matches!(
             policy_from_pairs(&[
                 ("SANDBOX_AUTH_MODE", "cloud_run_iam"),
-                ("SANDBOX_ALLOWED_CALLER_SA", "caller@proj.iam.gserviceaccount.com"),
+                (
+                    "SANDBOX_ALLOWED_CALLER_SA",
+                    "caller@proj.iam.gserviceaccount.com"
+                ),
             ]),
             SandboxAuthPolicy::FailClosed
         ));
@@ -1038,7 +1050,10 @@ mod auth_tests {
             policy_from_pairs(&[
                 ("SANDBOX_AUTH_MODE", "cloud_run_iam"),
                 ("SANDBOX_OIDC_AUDIENCE", "https://sandbox.a.run.app"),
-                ("SANDBOX_ALLOWED_CALLER_SA", "caller@proj.iam.gserviceaccount.com"),
+                (
+                    "SANDBOX_ALLOWED_CALLER_SA",
+                    "caller@proj.iam.gserviceaccount.com"
+                ),
             ]),
             SandboxAuthPolicy::CloudRunIam(_)
         ));
@@ -1082,7 +1097,10 @@ mod auth_tests {
             .is_ok());
 
         // Missing Authorization header must fail closed.
-        assert!(crypto_policy.verify_headers(&HeaderMap::new()).await.is_err());
+        assert!(crypto_policy
+            .verify_headers(&HeaderMap::new())
+            .await
+            .is_err());
 
         // Every fail-closed negative case (opaque "Bearer test", tampered sig, expired,
         // wrong aud, wrong iss, wrong SA, unverified email, unknown kid, HS256 downgrade)
@@ -1099,7 +1117,8 @@ mod auth_tests {
     }
 
     #[tokio::test]
-    async fn p1_01_live_jwks_fetch_caches_throttles_unknown_kid_and_rejects_forged_rs256_with_401() {
+    async fn p1_01_live_jwks_fetch_caches_throttles_unknown_kid_and_rejects_forged_rs256_with_401()
+    {
         let aud = "https://mcp-code-sandbox-live.a.run.app";
         let sa = "backend@coordination-game-prod.iam.gserviceaccount.com";
         let trusted_key = Rs256Key::generate("google-live-kid-1");

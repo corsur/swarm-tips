@@ -453,7 +453,7 @@ contract ShillbotEscrowPaymentFuzz is Test {
             bondSlashTreasuryBps: 5000,
             minEscrowWei: 0.001 ether,
             maxEscrowWei: 100 ether,
-                maxConcurrentClaims: 10
+            maxConcurrentClaims: 10
         });
     }
 

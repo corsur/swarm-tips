@@ -45,8 +45,8 @@ pub use kernel::{
     inspect_lean4export_reader_auto_polarity, inspect_lean4export_reader_with_polarity,
     inspect_lean4export_reader_with_trusted_swarm_proofs, inspect_lean4export_with_polarity,
     inspect_lean4export_with_trusted_swarm_proofs, is_valid_swarm_proof_symbol, parse_axioms,
-    parse_lean_diagnostics, validate_used_swarm_proofs, ExportInspection,
-    LeanEvaluation, LeanRun, NanodaConfig,
+    parse_lean_diagnostics, validate_used_swarm_proofs, ExportInspection, LeanEvaluation, LeanRun,
+    NanodaConfig,
 };
 pub use lexer::{
     first_disallowed_import, forbidden_token, forbidden_token_with_line,

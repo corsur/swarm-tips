@@ -1461,7 +1461,8 @@ theorem proof : statementProp := trivial
     }
 
     // Statements declaring inside SwarmProofs must also be rejected.
-    let bad_stmt = "def SwarmProofs.Generated.Fake.p : Prop := True\ndef statementProp : Prop := True";
+    let bad_stmt =
+        "def SwarmProofs.Generated.Fake.p : Prop := True\ndef statementProp : Prop := True";
     assert!(
         validate_and_compose_target_statement(
             bad_stmt,

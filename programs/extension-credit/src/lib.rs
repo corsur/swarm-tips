@@ -57,7 +57,9 @@ pub mod extension_credit {
 
     /// Permissionless recovery crank: sweeps any late-arriving routed earnings
     /// sitting on a closed Advance PDA directly to `recipient`.
-    pub fn sweep_closed_advance<'info>(ctx: Context<'_, '_, '_, 'info, SweepClosedAdvance<'info>>) -> Result<()> {
+    pub fn sweep_closed_advance<'info>(
+        ctx: Context<'_, '_, '_, 'info, SweepClosedAdvance<'info>>,
+    ) -> Result<()> {
         instructions::sweep_closed_advance::sweep_closed_advance(ctx)
     }
 }

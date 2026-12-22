@@ -3044,15 +3044,13 @@ pub(crate) async fn execute_code_script(
                 .code_mode_limiters()
                 .shillbot_internal_api_key()
                 .is_some();
-        let has_funded_session = if tier == SenderTier::SessionVerified
-            && wallet_key.is_some()
-            && egress_configured
-        {
-            let jwt = mcp.resolve_verified_bearer_jwt(Some(parts)).await;
-            has_funded_prepaid_bucket2(mcp, jwt.as_deref(), &ip_key).await
-        } else {
-            false
-        };
+        let has_funded_session =
+            if tier == SenderTier::SessionVerified && wallet_key.is_some() && egress_configured {
+                let jwt = mcp.resolve_verified_bearer_jwt(Some(parts)).await;
+                has_funded_prepaid_bucket2(mcp, jwt.as_deref(), &ip_key).await
+            } else {
+                false
+            };
         if has_funded_session {
             prepaid_session_verified = true;
         } else if !matches!(tier, SenderTier::WalletVerified | SenderTier::Reputable)
@@ -4288,12 +4286,12 @@ async fn settle_prepaid_with_retry(
         message: "Prepaid credit settlement failed.".to_string(),
         retryable: true,
     });
-    let is_conflict = err.status == 409
-        || err.code.contains("conflict")
-        || err.code.contains("expired");
+    let is_conflict =
+        err.status == 409 || err.code.contains("conflict") || err.code.contains("expired");
     mcp.code_mode_limiters()
         .record_prepaid_settle_failure(is_conflict);
-    let (total_failures, total_conflicts) = mcp.code_mode_limiters().prepaid_settle_failure_counts();
+    let (total_failures, total_conflicts) =
+        mcp.code_mode_limiters().prepaid_settle_failure_counts();
     tracing::error!(
         service = "mcp-server",
         reservation_id = %reservation_id,
@@ -4500,8 +4498,6 @@ pub(crate) async fn execute_external_fetch_with_identity(
             0,
         ));
     };
-
-
 
     // 3. Pre-flight input validation BEFORE touching Bucket 2 balance or egress proxy.
     let provider_id = req.provider_id.trim().to_string();
@@ -6029,10 +6025,13 @@ mod tests {
         use axum::http::header::AUTHORIZATION;
         use axum::middleware::{self, Next};
         use mcp_code_sandbox::engine::SandboxEngine;
-        use mcp_code_sandbox::server::{build_router, AppState, SandboxAuthPolicy, DEFAULT_MAX_CONCURRENT_RUNS};
+        use mcp_code_sandbox::server::{
+            build_router, AppState, SandboxAuthPolicy, DEFAULT_MAX_CONCURRENT_RUNS,
+        };
 
         let engine = SandboxEngine::new().expect("wasmtime QuickJS-NG engine must init");
-        let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS).with_auth_policy(SandboxAuthPolicy::Disabled);
+        let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS)
+            .with_auth_policy(SandboxAuthPolicy::Disabled);
         let captured_auth: Arc<std::sync::Mutex<Vec<Option<String>>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let cap_clone = Arc::clone(&captured_auth);
@@ -9239,7 +9238,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p0_10_funded_session_verified_evm_wallet_unlocks_external_fetch_and_keeps_truthful_tier() {
+    async fn p0_10_funded_session_verified_evm_wallet_unlocks_external_fetch_and_keeps_truthful_tier(
+    ) {
         let evm_wallet = "0x1111111111111111111111111111111111111111";
         let evm_caip = format!("eip155:8453:{evm_wallet}");
         let (prepaid_url, ledger, _ledger_h) =
@@ -9278,7 +9278,10 @@ mod tests {
         .await
         .expect_err("zero-balance SessionVerified wallet must remain blocked");
         assert_eq!(st_unfunded, StatusCode::FORBIDDEN);
-        assert_eq!(err_unfunded.error, "external_egress_requires_wallet_verified");
+        assert_eq!(
+            err_unfunded.error,
+            "external_egress_requires_wallet_verified"
+        );
 
         let ok = execute_external_fetch(
             &mcp,
@@ -9357,10 +9360,16 @@ mod tests {
             format!("http://{addr}"),
             "int-key",
         );
-        assert_eq!(shared.code_mode_limiters.prepaid_settle_failure_counts(), (0, 0));
+        assert_eq!(
+            shared.code_mode_limiters.prepaid_settle_failure_counts(),
+            (0, 0)
+        );
         settle_prepaid_fail_safe_logged(&mcp, "int-key", "res_expired_1", 5_000, "test_conflict")
             .await;
-        assert_eq!(shared.code_mode_limiters.prepaid_settle_failure_counts(), (1, 1));
+        assert_eq!(
+            shared.code_mode_limiters.prepaid_settle_failure_counts(),
+            (1, 1)
+        );
     }
 
     #[test]
