@@ -357,13 +357,17 @@ fn json_error(status: StatusCode, reason: &str, message: &str) -> axum::response
         ),
         None => format!("{message} Next step: {next_step}"),
     };
+    let retryable = retry == "safe_read"
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::SERVICE_UNAVAILABLE
+        || status == StatusCode::GATEWAY_TIMEOUT;
     let mut body = serde_json::json!({
-        "error": readable,
+        "error": reason,
         "message": readable,
         "reason": reason,
         "error_code": reason,
         "retry": retry,
-        "retryable": retry,
+        "retryable": retryable,
         "next_step": next_step,
         "recovery": next_step,
     });
@@ -1318,6 +1322,7 @@ async fn handle_send<B: InboxBackend>(
                 intent: body.intent,
                 tier,
                 seed,
+                ip_cluster: None,
             },
             body.delivery_key.as_deref(),
         )
@@ -1408,6 +1413,7 @@ async fn handle_topic_publish<B: InboxBackend>(
             ref_id: body.ref_id,
             tier,
             seed,
+            ip_cluster: None,
         })
         .await
     {
@@ -1681,6 +1687,7 @@ async fn a2a_message_send<B: InboxBackend>(
             intent: mapped.intent,
             tier,
             seed,
+            ip_cluster: None,
         })
         .await
     {
@@ -2260,13 +2267,15 @@ mod tests {
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "internal");
         assert_eq!(body["reason"], "internal");
         assert_eq!(body["retry"], "reconcile_first");
-        assert!(body["error"]
+        assert_eq!(body["retryable"], false);
+        assert!(body["message"]
             .as_str()
             .unwrap()
             .contains("Do not automatically repeat"));
-        assert!(body["error"].as_str().unwrap().contains(&ctx.request_id));
+        assert!(body["message"].as_str().unwrap().contains(&ctx.request_id));
         assert_eq!(body["request_id"], ctx.request_id);
         assert_eq!(body["operation"], "agent_send_message");
         let response = crate::request_errors::CONTEXT

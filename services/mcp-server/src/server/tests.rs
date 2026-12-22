@@ -306,10 +306,10 @@ mod structured_result_tests {
     fn local_transaction_resources_are_stable_and_public() {
         let resources = transaction_resources();
         assert_eq!(resources.len(), 3);
-        assert_eq!(resources[0].raw.uri, CLIENT_MANIFEST_URI);
+        assert_eq!(resources[0].uri, CLIENT_MANIFEST_URI);
         assert!(resources
             .iter()
-            .all(|resource| resource.raw.uri != LEGACY_TX_CLIENT_MANIFEST_URI));
+            .all(|resource| resource.uri != LEGACY_TX_CLIENT_MANIFEST_URI));
         assert_eq!(
             resource_payload(LEGACY_TX_CLIENT_MANIFEST_URI),
             Some((CLIENT_MANIFEST, "application/json"))

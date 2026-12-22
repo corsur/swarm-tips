@@ -5,8 +5,10 @@
 //! - `GET /v1/run`  -> WebSocket upgrade running one isolated script execution
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -14,13 +16,13 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::engine::SandboxEngine;
 use crate::protocol::{
@@ -33,6 +35,9 @@ pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 16;
 /// Hard upper bound on simultaneous WebSocket runs on one pod (`P3-L2`).
 pub const MAX_CONCURRENT_RUNS_CEILING: usize = 64;
 
+/// Default Google OIDC JWKS certificate endpoint for Cloud Run IAM RS256 verification.
+pub const GOOGLE_OIDC_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
+
 /// Handshake deadline waiting for the initial `Start` frame after WS upgrade.
 const START_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -41,44 +46,345 @@ const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const GOOGLE_OIDC_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.google.com"];
 const MAX_OIDC_TOKEN_BYTES: usize = 16 * 1024;
-const OIDC_CLOCK_SKEW_SECS: i64 = 60;
+const OIDC_CLOCK_SKEW_SECS: u64 = 30;
+const JWKS_DEFAULT_TTL: Duration = Duration::from_secs(3600);
+const JWKS_MIN_TTL: Duration = Duration::from_secs(60);
+const JWKS_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_JWKS_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct JwksCacheState {
+    keys: BTreeMap<String, DecodingKey>,
+    last_fetched: Option<Instant>,
+    expires_at: Option<Instant>,
+}
 
 #[derive(Debug, Deserialize)]
 struct GoogleOidcClaims {
     iss: String,
     aud: String,
-    exp: i64,
-    #[serde(default)]
-    nbf: Option<i64>,
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
     email_verified: Option<bool>,
 }
 
-/// Authentication policy for `GET /v1/run` on `mcp-code-sandbox`.
+fn build_jwks_http_client(https_only: bool) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .https_only(https_only)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("failed to build sandbox OIDC JWKS HTTP client: {e}"))
+}
+
+fn is_loopback_jwks_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn parse_cache_control_max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::CACHE_CONTROL)?.to_str().ok()?;
+    for directive in raw.split(',') {
+        let trimmed = directive.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("max-age") {
+                if let Ok(secs) = v.trim().trim_matches('"').parse::<u64>() {
+                    return Some(Duration::from_secs(secs).clamp(JWKS_MIN_TTL, JWKS_DEFAULT_TTL));
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn read_jwks_body_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read OIDC JWKS body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_JWKS_RESPONSE_BYTES {
+            return Err(format!(
+                "OIDC JWKS response exceeded {MAX_JWKS_RESPONSE_BYTES} bytes"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Cryptographic Google RS256 OIDC ID token verifier for `SandboxAuthPolicy::CloudRunIam` (`P1-01`).
 ///
-/// Architectural boundary: in production `mcp-code-sandbox` runs inside the
-/// deny-all-egress `lean-sandbox-vpc` (`egress = ALL_TRAFFIC`, no NAT, Private
-/// Google Access off), so it MUST NEVER make outbound HTTPS requests (including
-/// live JWKS fetches). Cloud Run GFE cryptographically verifies the Google
-/// RS256 OIDC signature + authoritative `roles/run.invoker` IAM before ingress,
-/// and `CloudRunIam` enforces defense-in-depth in-process verification of the
-/// forwarded JWT (`alg == RS256`, non-empty `kid`, Google `iss`, `exp`/`nbf`,
-/// `email_verified == true`, plus pinned `aud` and caller `email` when
-/// configured, and full cryptographic RS256 signature verification whenever
-/// offline static JWKS keys are supplied).
-#[derive(Clone, Default)]
+/// Always performs real cryptographic RS256 signature verification against either:
+/// - Cached live Google JWKS (`https://www.googleapis.com/oauth2/v3/certs`, with TTL caching
+///   and single-flight unknown-`kid` refresh throttling), OR
+/// - Explicit offline static RS256 keys (`SANDBOX_OIDC_JWKS_JSON` / `with_static_keys`).
+///
+/// Enforces mandatory non-empty `expected_audience` and `allowed_caller_sa`, Google `iss`,
+/// `exp`/`nbf`, and `email_verified == true`.
+#[derive(Clone)]
+pub struct SandboxOidcVerifier {
+    pub expected_audience: String,
+    pub allowed_caller_sa: String,
+    pub jwks_url: String,
+    cache_ttl: Duration,
+    min_refresh_interval: Duration,
+    cache: Arc<RwLock<JwksCacheState>>,
+    refresh_lock: Arc<Mutex<()>>,
+    static_keys: Option<Arc<BTreeMap<String, DecodingKey>>>,
+    http_client: reqwest::Client,
+}
+
+impl fmt::Debug for SandboxOidcVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxOidcVerifier")
+            .field("expected_audience", &self.expected_audience)
+            .field("allowed_caller_sa", &self.allowed_caller_sa)
+            .field("jwks_url", &self.jwks_url)
+            .field("has_static_keys", &self.static_keys.is_some())
+            .finish()
+    }
+}
+
+impl SandboxOidcVerifier {
+    /// Production verifier pinned to Google's official OIDC JWKS endpoint.
+    pub fn new(
+        expected_audience: impl Into<String>,
+        allowed_caller_sa: impl Into<String>,
+    ) -> Result<Self, String> {
+        Self::with_jwks_url(expected_audience, allowed_caller_sa, GOOGLE_OIDC_JWKS_URL)
+    }
+
+    /// Construct a verifier pointing at a custom JWKS URL (`https://`, or loopback `http://` for tests).
+    pub fn with_jwks_url(
+        expected_audience: impl Into<String>,
+        allowed_caller_sa: impl Into<String>,
+        jwks_url: impl Into<String>,
+    ) -> Result<Self, String> {
+        let aud = expected_audience.into().trim().to_string();
+        if aud.is_empty() {
+            return Err("SANDBOX_OIDC_AUDIENCE must not be empty".to_string());
+        }
+        let sa = allowed_caller_sa.into().trim().to_string();
+        if sa.is_empty() {
+            return Err("SANDBOX_ALLOWED_CALLER_SA must not be empty".to_string());
+        }
+        let jwks = jwks_url.into().trim().to_string();
+        let parsed = Url::parse(&jwks).map_err(|e| format!("invalid JWKS URL {jwks:?}: {e}"))?;
+        let https_only = if parsed.scheme() == "https" {
+            true
+        } else if parsed.scheme() == "http" && is_loopback_jwks_url(&parsed) {
+            false
+        } else {
+            return Err(format!(
+                "JWKS URL {jwks:?} must use https (or loopback http for tests)"
+            ));
+        };
+        let http_client = build_jwks_http_client(https_only)?;
+        Ok(Self {
+            expected_audience: aud,
+            allowed_caller_sa: sa,
+            jwks_url: jwks,
+            cache_ttl: JWKS_DEFAULT_TTL,
+            min_refresh_interval: JWKS_MIN_REFRESH_INTERVAL,
+            cache: Arc::new(RwLock::new(JwksCacheState::default())),
+            refresh_lock: Arc::new(Mutex::new(())),
+            static_keys: None,
+            http_client,
+        })
+    }
+
+    /// Offline verifier backed by an explicit static map of `kid -> DecodingKey` (zero network I/O).
+    pub fn with_static_keys(
+        expected_audience: impl Into<String>,
+        allowed_caller_sa: impl Into<String>,
+        keys: BTreeMap<String, DecodingKey>,
+    ) -> Result<Self, String> {
+        let aud = expected_audience.into().trim().to_string();
+        if aud.is_empty() {
+            return Err("SANDBOX_OIDC_AUDIENCE must not be empty".to_string());
+        }
+        let sa = allowed_caller_sa.into().trim().to_string();
+        if sa.is_empty() {
+            return Err("SANDBOX_ALLOWED_CALLER_SA must not be empty".to_string());
+        }
+        if keys.is_empty() {
+            return Err("static OIDC keys map must not be empty".to_string());
+        }
+        let http_client = build_jwks_http_client(true)?;
+        Ok(Self {
+            expected_audience: aud,
+            allowed_caller_sa: sa,
+            jwks_url: GOOGLE_OIDC_JWKS_URL.to_string(),
+            cache_ttl: JWKS_DEFAULT_TTL,
+            min_refresh_interval: JWKS_MIN_REFRESH_INTERVAL,
+            cache: Arc::new(RwLock::new(JwksCacheState::default())),
+            refresh_lock: Arc::new(Mutex::new(())),
+            static_keys: Some(Arc::new(keys)),
+            http_client,
+        })
+    }
+
+    /// Override the minimum interval between unknown-`kid` JWKS refreshes (primarily for tests).
+    pub fn with_min_refresh_interval(mut self, interval: Duration) -> Self {
+        self.min_refresh_interval = interval;
+        self
+    }
+
+    async fn fetch_jwks_keys(&self) -> Result<(BTreeMap<String, DecodingKey>, Duration), String> {
+        let resp = self
+            .http_client
+            .get(&self.jwks_url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(|e| format!("failed to fetch OIDC JWKS: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "OIDC JWKS endpoint returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let ttl = parse_cache_control_max_age(resp.headers()).unwrap_or(self.cache_ttl);
+        let body = read_jwks_body_bounded(resp).await?;
+        let raw = std::str::from_utf8(&body)
+            .map_err(|e| format!("invalid UTF-8 in OIDC JWKS response: {e}"))?;
+        let keys = SandboxAuthPolicy::parse_jwks_json(raw).map_err(|e| e.to_string())?;
+        Ok((keys, ttl))
+    }
+
+    async fn resolve_key(&self, kid: &str) -> Result<DecodingKey, String> {
+        if let Some(ref static_keys) = self.static_keys {
+            return static_keys
+                .get(kid)
+                .cloned()
+                .ok_or_else(|| "OIDC JWT signed by unknown key id (kid)".to_string());
+        }
+
+        {
+            let guard = self.cache.read().await;
+            if guard.expires_at.is_some_and(|exp| Instant::now() < exp) {
+                if let Some(key) = guard.keys.get(kid) {
+                    return Ok(key.clone());
+                }
+            }
+        }
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cache.read().await;
+            let now = Instant::now();
+            let cache_fresh = guard.expires_at.is_some_and(|exp| now < exp);
+            if cache_fresh {
+                if let Some(key) = guard.keys.get(kid) {
+                    return Ok(key.clone());
+                }
+                if guard.last_fetched.is_some_and(|last| {
+                    now.saturating_duration_since(last) < self.min_refresh_interval
+                }) {
+                    return Err("unknown OIDC signing key id (JWKS refresh throttled)".to_string());
+                }
+            }
+        }
+
+        let (keys, ttl) = self.fetch_jwks_keys().await?;
+        let fetched_at = Instant::now();
+        let matched = keys.get(kid).cloned();
+        {
+            let mut guard = self.cache.write().await;
+            guard.keys = keys;
+            guard.last_fetched = Some(fetched_at);
+            guard.expires_at = Some(fetched_at + ttl);
+        }
+        matched.ok_or_else(|| "OIDC JWT signed by unknown key id (kid)".to_string())
+    }
+
+    /// Cryptographically verify a Google RS256 OIDC JWT against JWKS and expected claims.
+    pub async fn verify_token(&self, token: &str) -> Result<(), String> {
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        if token.is_empty() || token.len() > MAX_OIDC_TOKEN_BYTES {
+            return Err("OIDC Bearer token exceeds maximum allowed size".to_string());
+        }
+        let header = jsonwebtoken::decode_header(token)
+            .map_err(|_| "malformed Cloud Run IAM OIDC JWT header".to_string())?;
+        if header.alg != Algorithm::RS256 {
+            return Err("OIDC JWT must use RS256 algorithm".to_string());
+        }
+        let Some(kid) = header
+            .kid
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return Err("OIDC JWT missing key id (kid)".to_string());
+        };
+        let key = self.resolve_key(kid).await?;
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(GOOGLE_OIDC_ISSUERS);
+        validation.set_audience(&[self.expected_audience.as_str()]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+        validation.validate_exp = true;
+        validation.validate_aud = true;
+        validation.validate_nbf = true;
+        validation.leeway = OIDC_CLOCK_SKEW_SECS;
+
+        let token_data = jsonwebtoken::decode::<GoogleOidcClaims>(token, &key, &validation)
+            .map_err(|_| "OIDC JWT signature or claims verification failed".to_string())?;
+
+        if !GOOGLE_OIDC_ISSUERS.contains(&token_data.claims.iss.as_str()) {
+            return Err("OIDC JWT issuer is not Google".to_string());
+        }
+        if token_data.claims.aud != self.expected_audience {
+            return Err("OIDC JWT audience mismatch".to_string());
+        }
+        if token_data.claims.email_verified != Some(true) {
+            return Err("OIDC JWT caller email is not verified".to_string());
+        }
+        let caller_ok = token_data
+            .claims
+            .email
+            .as_deref()
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case(&self.allowed_caller_sa));
+        if !caller_ok {
+            return Err("OIDC JWT caller service account is not allowed".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Authentication policy for `GET /v1/run` on `mcp-code-sandbox` (`P1-01`).
+///
+/// **FAIL CLOSED BY DEFAULT EVERYWHERE** (matching `mcp-external-egress`):
+/// - `FailClosed` refuses startup in `validate_startup_config` and returns `503` if reached.
+/// - `CloudRunIam(SandboxOidcVerifier)` enforces mandatory `expected_audience` +
+///   `allowed_caller_sa` and full cryptographic RS256 JWT signature verification via live
+///   Google JWKS fetch/cache (or explicit `SANDBOX_OIDC_JWKS_JSON` static keys).
+/// - `Disabled` is ONLY permitted outside Cloud Run (`K_SERVICE` unset) with explicit
+///   `SANDBOX_ALLOW_INSECURE_NO_AUTH=1` AND a loopback-only bind address (`127.0.0.1` / `::1`).
+#[derive(Clone, Debug, Default)]
 pub enum SandboxAuthPolicy {
-    /// Local / unit-test mode only (no Bearer validation).
+    /// Fail-closed default whenever no valid authentication configuration is present.
     #[default]
+    FailClosed,
+    /// Cloud Run IAM OIDC verification with cryptographic RS256 JWKS signature validation.
+    CloudRunIam(SandboxOidcVerifier),
+    /// Local loopback / unit-test mode only (no Bearer validation).
     Disabled,
-    /// Cloud Run IAM OIDC verification (zero outbound network calls).
-    CloudRunIam {
-        expected_audience: Option<String>,
-        allowed_caller_sa: Option<String>,
-        static_keys: Option<Arc<BTreeMap<String, DecodingKey>>>,
-    },
 }
 
 impl SandboxAuthPolicy {
@@ -121,152 +427,169 @@ impl SandboxAuthPolicy {
         Ok(keys)
     }
 
+    /// Build a `CloudRunIam` policy backed by explicit offline static RS256 JWKS keys.
+    pub fn cloud_run_iam_static(
+        expected_audience: impl Into<String>,
+        allowed_caller_sa: impl Into<String>,
+        keys: BTreeMap<String, DecodingKey>,
+    ) -> anyhow::Result<Self> {
+        let verifier = SandboxOidcVerifier::with_static_keys(expected_audience, allowed_caller_sa, keys)
+            .map_err(anyhow::Error::msg)?;
+        Ok(Self::CloudRunIam(verifier))
+    }
+
     /// Build `SandboxAuthPolicy` from standard Cloud Run env vars (`SANDBOX_AUTH_MODE`,
-    /// `SANDBOX_OIDC_AUDIENCE`, `SANDBOX_ALLOWED_CALLER_SA`, optional `SANDBOX_OIDC_JWKS_JSON`).
+    /// `SANDBOX_OIDC_AUDIENCE`, `SANDBOX_ALLOWED_CALLER_SA`, optional `SANDBOX_OIDC_JWKS_JSON` /
+    /// `SANDBOX_OIDC_JWKS_URL`, `SANDBOX_ALLOW_INSECURE_NO_AUTH`, `K_SERVICE`).
     pub fn from_env() -> anyhow::Result<Self> {
-        let mode = std::env::var("SANDBOX_AUTH_MODE")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if mode != "cloud_run_iam" {
-            return Ok(Self::Disabled);
-        }
-        let expected_audience = std::env::var("SANDBOX_OIDC_AUDIENCE")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let allowed_caller_sa = std::env::var("SANDBOX_ALLOWED_CALLER_SA")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let static_keys = match std::env::var("SANDBOX_OIDC_JWKS_JSON") {
-            Ok(raw) if !raw.trim().is_empty() => Some(Arc::new(Self::parse_jwks_json(&raw)?)),
-            _ => None,
+        Ok(Self::from_env_lookup(|k| std::env::var(k).ok()))
+    }
+
+    /// Pure deterministic env resolver for startup and unit testing without mutating process env.
+    pub fn from_env_lookup<F>(get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |key: &str| -> Option<String> {
+            get(key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         };
-        Ok(Self::CloudRunIam {
-            expected_audience,
-            allowed_caller_sa,
-            static_keys,
-        })
+
+        let mode = non_empty("SANDBOX_AUTH_MODE").map(|v| v.to_ascii_lowercase());
+        if mode.as_deref() == Some("cloud_run_iam") {
+            let Some(expected_audience) = non_empty("SANDBOX_OIDC_AUDIENCE") else {
+                tracing::error!(
+                    "SANDBOX_AUTH_MODE=cloud_run_iam requires non-empty SANDBOX_OIDC_AUDIENCE; failing closed"
+                );
+                return Self::FailClosed;
+            };
+            let Some(allowed_caller_sa) = non_empty("SANDBOX_ALLOWED_CALLER_SA") else {
+                tracing::error!(
+                    "SANDBOX_AUTH_MODE=cloud_run_iam requires non-empty SANDBOX_ALLOWED_CALLER_SA; failing closed"
+                );
+                return Self::FailClosed;
+            };
+            if let Some(raw_jwks) = non_empty("SANDBOX_OIDC_JWKS_JSON") {
+                return match Self::parse_jwks_json(&raw_jwks).and_then(|keys| {
+                    SandboxOidcVerifier::with_static_keys(expected_audience, allowed_caller_sa, keys)
+                        .map_err(anyhow::Error::msg)
+                }) {
+                    Ok(verifier) => Self::CloudRunIam(verifier),
+                    Err(err) => {
+                        tracing::error!(error = %err, "invalid SANDBOX_OIDC_JWKS_JSON; failing closed");
+                        Self::FailClosed
+                    }
+                };
+            }
+            let verifier = if let Some(jwks_url) = non_empty("SANDBOX_OIDC_JWKS_URL") {
+                SandboxOidcVerifier::with_jwks_url(expected_audience, allowed_caller_sa, jwks_url)
+            } else {
+                SandboxOidcVerifier::new(expected_audience, allowed_caller_sa)
+            };
+            return match verifier {
+                Ok(v) => Self::CloudRunIam(v),
+                Err(err) => {
+                    tracing::error!(error = %err, "invalid cloud_run_iam OIDC verifier config; failing closed");
+                    Self::FailClosed
+                }
+            };
+        }
+
+        let running_on_cloud_run = non_empty("K_SERVICE").is_some();
+        let allow_insecure_no_auth =
+            non_empty("SANDBOX_ALLOW_INSECURE_NO_AUTH").as_deref() == Some("1");
+        let mode_allows_disabled = matches!(mode.as_deref(), None | Some("disabled"));
+        if !running_on_cloud_run && allow_insecure_no_auth && mode_allows_disabled {
+            return Self::Disabled;
+        }
+
+        Self::FailClosed
     }
 
     pub fn is_enforced(&self) -> bool {
         !matches!(self, Self::Disabled)
     }
 
-    pub fn verify_headers(&self, headers: &axum::http::HeaderMap) -> Result<(), &'static str> {
-        let Self::CloudRunIam {
-            expected_audience,
-            allowed_caller_sa,
-            static_keys,
-        } = self
-        else {
-            return Ok(());
-        };
-
-        let raw_auth = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .ok_or("missing Cloud Run IAM OIDC Bearer token")?;
-        let token = raw_auth
-            .strip_prefix("Bearer ")
-            .or_else(|| raw_auth.strip_prefix("bearer "))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or("missing Cloud Run IAM OIDC Bearer token")?;
-        if token.len() > MAX_OIDC_TOKEN_BYTES {
-            return Err("OIDC Bearer token exceeds maximum allowed size");
-        }
-
-        let header = jsonwebtoken::decode_header(token)
-            .map_err(|_| "malformed Cloud Run IAM OIDC JWT header")?;
-        if header.alg != Algorithm::RS256 {
-            return Err("OIDC JWT must use RS256 algorithm");
-        }
-        let kid = header
-            .kid
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .ok_or("OIDC JWT missing key id (kid)")?;
-
-        let claims: GoogleOidcClaims = if let Some(keys) = static_keys {
-            let key = keys
-                .get(kid)
-                .ok_or("OIDC JWT signed by unknown key id (kid)")?;
-            let mut validation = Validation::new(Algorithm::RS256);
-            validation.set_issuer(GOOGLE_OIDC_ISSUERS);
-            validation.validate_exp = true;
-            validation.validate_nbf = true;
-            validation.leeway = OIDC_CLOCK_SKEW_SECS as u64;
-            if let Some(aud) = expected_audience {
-                validation.set_audience(&[aud.as_str()]);
-            } else {
-                validation.validate_aud = false;
-            }
-            jsonwebtoken::decode::<GoogleOidcClaims>(token, key, &validation)
-                .map_err(|_| "OIDC JWT signature or claims verification failed")?
-                .claims
-        } else {
-            // Air-gapped deny-all VPC mode: Cloud Run GFE has already verified the
-            // Google RS256 signature + `roles/run.invoker` IAM; validate JWT
-            // structure, issuer, expiry, audience, and caller SA in-process.
-            let mut parts = token.split('.');
-            let (_h, payload_b64, sig_b64) =
-                match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                    (Some(h), Some(p), Some(s), None)
-                        if !h.is_empty() && !p.is_empty() && !s.is_empty() =>
-                    {
-                        (h, p, s)
-                    }
-                    _ => return Err("malformed Cloud Run IAM OIDC JWT"),
-                };
-            if base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(sig_b64)
-                .is_err()
-            {
-                return Err("malformed Cloud Run IAM OIDC JWT signature encoding");
-            }
-            let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(payload_b64)
-                .map_err(|_| "malformed Cloud Run IAM OIDC JWT payload")?;
-            let parsed: GoogleOidcClaims = serde_json::from_slice(&payload_bytes)
-                .map_err(|_| "malformed Cloud Run IAM OIDC JWT claims")?;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            if !GOOGLE_OIDC_ISSUERS.contains(&parsed.iss.as_str()) {
-                return Err("OIDC JWT issuer is not Google");
-            }
-            if parsed.exp.saturating_add(OIDC_CLOCK_SKEW_SECS) < now {
-                return Err("OIDC JWT is expired");
-            }
-            if let Some(nbf) = parsed.nbf {
-                if nbf.saturating_sub(OIDC_CLOCK_SKEW_SECS) > now {
-                    return Err("OIDC JWT is not yet valid");
-                }
-            }
-            if let Some(aud) = expected_audience {
-                if parsed.aud != *aud {
-                    return Err("OIDC JWT audience mismatch");
-                }
-            }
-            parsed
-        };
-
-        if claims.email_verified != Some(true) {
-            return Err("OIDC JWT caller email is not verified");
-        }
-        if let Some(expected_sa) = allowed_caller_sa {
-            match claims.email.as_deref() {
-                Some(email) if email.eq_ignore_ascii_case(expected_sa) => {}
-                _ => return Err("OIDC JWT caller service account is not allowed"),
+    pub async fn verify_headers(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<(), (StatusCode, &'static str, String)> {
+        match self {
+            Self::Disabled => Ok(()),
+            Self::FailClosed => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_misconfigured",
+                "SANDBOX_AUTH_MODE=cloud_run_iam (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
+                    .to_string(),
+            )),
+            Self::CloudRunIam(verifier) => {
+                let raw_auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            "unauthorized",
+                            "missing Cloud Run IAM OIDC Bearer token".to_string(),
+                        )
+                    })?;
+                let token = raw_auth
+                    .strip_prefix("Bearer ")
+                    .or_else(|| raw_auth.strip_prefix("bearer "))
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            "unauthorized",
+                            "missing Cloud Run IAM OIDC Bearer token".to_string(),
+                        )
+                    })?;
+                verifier
+                    .verify_token(token)
+                    .await
+                    .map_err(|reason| (StatusCode::UNAUTHORIZED, "unauthorized", reason))
             }
         }
-        Ok(())
     }
+}
+
+/// Validate startup authentication & bind-address invariants before opening a listening socket (`P1-01`).
+///
+/// - `FailClosed` ALWAYS refuses startup.
+/// - `Disabled` (`SANDBOX_ALLOW_INSECURE_NO_AUTH=1`) is ONLY permitted on loopback bind addresses
+///   (`127.0.0.1` / `::1`) and MUST refuse non-loopback addresses such as `0.0.0.0` or `[::]`.
+pub fn validate_startup_config(
+    auth: &SandboxAuthPolicy,
+    bind_addr: SocketAddr,
+) -> anyhow::Result<()> {
+    match auth {
+        SandboxAuthPolicy::FailClosed => anyhow::bail!(
+            "refusing to start: SANDBOX_AUTH_MODE=cloud_run_iam (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
+        ),
+        SandboxAuthPolicy::Disabled if !bind_addr.ip().is_loopback() => anyhow::bail!(
+            "refusing to start: SANDBOX_ALLOW_INSECURE_NO_AUTH=1 (Disabled auth) is only permitted on loopback bind addresses (127.0.0.1 / ::1), refusing to bind on {bind_addr}"
+        ),
+        SandboxAuthPolicy::Disabled | SandboxAuthPolicy::CloudRunIam(_) => Ok(()),
+    }
+}
+
+fn resolve_bind_addr() -> anyhow::Result<SocketAddr> {
+    if let Ok(explicit) = std::env::var("SANDBOX_BIND_ADDR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<SocketAddr>()
+                .map_err(|e| anyhow::anyhow!("invalid SANDBOX_BIND_ADDR {trimmed:?}: {e}"));
+        }
+    }
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(8080);
+    Ok(SocketAddr::from(([0, 0, 0, 0], port)))
 }
 
 #[derive(Clone)]
@@ -274,7 +597,7 @@ pub struct AppState {
     pub engine: Arc<SandboxEngine>,
     pub run_slots: Arc<Semaphore>,
     pub server_ceilings: crate::protocol::SandboxRunLimits,
-    /// Authentication policy enforced on `GET /v1/run` (`P3-L2` / OIDC claim + optional static-JWKS RS256).
+    /// Authentication policy enforced on `GET /v1/run` (`P1-01` fail-closed / cryptographic RS256 JWKS).
     pub auth_policy: SandboxAuthPolicy,
 }
 
@@ -298,21 +621,8 @@ impl AppState {
                 max_concurrent_runs.clamp(1, MAX_CONCURRENT_RUNS_CEILING),
             )),
             server_ceilings: ceilings.clamp_to_hard_limits(),
-            auth_policy: SandboxAuthPolicy::Disabled,
+            auth_policy: SandboxAuthPolicy::FailClosed,
         }
-    }
-
-    pub fn with_require_bearer(mut self, require_bearer: bool) -> Self {
-        self.auth_policy = if require_bearer {
-            SandboxAuthPolicy::CloudRunIam {
-                expected_audience: None,
-                allowed_caller_sa: None,
-                static_keys: None,
-            }
-        } else {
-            SandboxAuthPolicy::Disabled
-        };
-        self
     }
 
     pub fn with_auth_policy(mut self, auth_policy: SandboxAuthPolicy) -> Self {
@@ -339,12 +649,12 @@ async fn ws_run_handler(
     headers: axum::http::HeaderMap,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> impl IntoResponse {
-    if let Err(reason) = state.auth_policy.verify_headers(&headers) {
-        warn!(reason, "rejected mcp-code-sandbox /v1/run caller");
+    if let Err((status, code, reason)) = state.auth_policy.verify_headers(&headers).await {
+        warn!(%status, code, reason = %reason, "rejected mcp-code-sandbox /v1/run caller");
         return (
-            StatusCode::UNAUTHORIZED,
+            status,
             Json(serde_json::json!({
-                "error": "unauthorized",
+                "error": code,
                 "message": reason,
                 "retryable": false
             })),
@@ -578,13 +888,12 @@ where
 /// their own structured logger prior to calling `run_server_from_env()`.
 pub async fn run_server_from_env() -> anyhow::Result<()> {
     use anyhow::Context;
-    use std::net::SocketAddr;
     use tracing::info;
 
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(8080);
+    let auth_policy = SandboxAuthPolicy::from_env()?;
+    let addr = resolve_bind_addr()?;
+    validate_startup_config(&auth_policy, addr)?;
+    let require_bearer = auth_policy.is_enforced();
 
     let max_concurrent_runs: usize = match std::env::var("SANDBOX_MAX_CONCURRENT_RUNS") {
         Ok(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
@@ -597,16 +906,11 @@ pub async fn run_server_from_env() -> anyhow::Result<()> {
         _ => DEFAULT_MAX_CONCURRENT_RUNS,
     };
 
-    let auth_policy = SandboxAuthPolicy::from_env()?;
-    let require_bearer = auth_policy.is_enforced();
-
     let engine = SandboxEngine::new().context("failed to initialize SandboxEngine")?;
     let ceilings = crate::protocol::SandboxRunLimits::from_env();
     let state = AppState::with_ceilings(engine, max_concurrent_runs, ceilings.clone())
         .with_auth_policy(auth_policy);
     let app = build_router(state);
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
@@ -658,7 +962,10 @@ mod auth_tests {
     use super::*;
     use axum::http::header::AUTHORIZATION;
     use axum::http::{HeaderMap, HeaderValue};
-    use swarm_testkit::oidc::TestOidcIdp;
+    use std::collections::HashMap;
+    use swarm_testkit::oidc::{Rs256Key, TestOidcIdp};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn bearer_headers(token: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -667,6 +974,87 @@ mod auth_tests {
             HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
         );
         h
+    }
+
+    fn policy_from_pairs(pairs: &[(&str, &str)]) -> SandboxAuthPolicy {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        SandboxAuthPolicy::from_env_lookup(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn p1_01_from_env_fails_closed_on_cloud_run_unset_or_invalid_mode_and_refuses_non_loopback_disabled() {
+        // 1. Empty env fails closed.
+        assert!(matches!(policy_from_pairs(&[]), SandboxAuthPolicy::FailClosed));
+
+        // 2. K_SERVICE=1 with unset, invalid, or disabled mode ALWAYS fails closed,
+        //    even when SANDBOX_ALLOW_INSECURE_NO_AUTH=1 is set!
+        assert!(matches!(
+            policy_from_pairs(&[("K_SERVICE", "mcp-code-sandbox")]),
+            SandboxAuthPolicy::FailClosed
+        ));
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("K_SERVICE", "mcp-code-sandbox"),
+                ("SANDBOX_ALLOW_INSECURE_NO_AUTH", "1"),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("K_SERVICE", "mcp-code-sandbox"),
+                ("SANDBOX_AUTH_MODE", "bogus_mode"),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+
+        // 3. Unknown SANDBOX_AUTH_MODE fails closed even off Cloud Run with insecure opt-in.
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("SANDBOX_AUTH_MODE", "unknown"),
+                ("SANDBOX_ALLOW_INSECURE_NO_AUTH", "1"),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+
+        // 4. cloud_run_iam missing audience or allowed_caller_sa fails closed.
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("SANDBOX_AUTH_MODE", "cloud_run_iam"),
+                ("SANDBOX_OIDC_AUDIENCE", "https://sandbox.a.run.app"),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("SANDBOX_AUTH_MODE", "cloud_run_iam"),
+                ("SANDBOX_ALLOWED_CALLER_SA", "caller@proj.iam.gserviceaccount.com"),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("SANDBOX_AUTH_MODE", "cloud_run_iam"),
+                ("SANDBOX_OIDC_AUDIENCE", "https://sandbox.a.run.app"),
+                ("SANDBOX_ALLOWED_CALLER_SA", "caller@proj.iam.gserviceaccount.com"),
+            ]),
+            SandboxAuthPolicy::CloudRunIam(_)
+        ));
+
+        // 5. Explicit insecure opt-in off Cloud Run yields Disabled ONLY for loopback bind addresses.
+        let disabled = policy_from_pairs(&[("SANDBOX_ALLOW_INSECURE_NO_AUTH", "1")]);
+        assert!(matches!(disabled, SandboxAuthPolicy::Disabled));
+        assert!(validate_startup_config(&disabled, "127.0.0.1:8080".parse().unwrap()).is_ok());
+        assert!(validate_startup_config(&disabled, "[::1]:8080".parse().unwrap()).is_ok());
+        assert!(validate_startup_config(&disabled, "0.0.0.0:8080".parse().unwrap()).is_err());
+        assert!(validate_startup_config(&disabled, "[::]:8080".parse().unwrap()).is_err());
+        assert!(validate_startup_config(
+            &SandboxAuthPolicy::FailClosed,
+            "127.0.0.1:8080".parse().unwrap()
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -678,54 +1066,118 @@ mod auth_tests {
         let aud = "https://mcp-code-sandbox-example.a.run.app";
         let sa = "backend@coordination-game-prod.iam.gserviceaccount.com";
 
-        let crypto_policy = SandboxAuthPolicy::CloudRunIam {
-            expected_audience: Some(aud.to_string()),
-            allowed_caller_sa: Some(sa.to_string()),
-            static_keys: Some(Arc::new(keys)),
-        };
-        let gfe_policy = SandboxAuthPolicy::CloudRunIam {
-            expected_audience: Some(aud.to_string()),
-            allowed_caller_sa: Some(sa.to_string()),
-            static_keys: None,
-        };
+        let crypto_policy = SandboxAuthPolicy::cloud_run_iam_static(aud, sa, keys).expect("policy");
 
         let valid_token = idp.mint_valid(aud, sa);
         assert!(crypto_policy
             .verify_headers(&bearer_headers(&valid_token))
-            .is_ok());
-        assert!(gfe_policy
-            .verify_headers(&bearer_headers(&valid_token))
+            .await
             .is_ok());
 
         // Rotated secondary kid is also accepted by static JWKS.
         let rotated_token = idp.mint_with_secondary_key(aud, sa);
         assert!(crypto_policy
             .verify_headers(&bearer_headers(&rotated_token))
+            .await
             .is_ok());
 
         // Missing Authorization header must fail closed.
-        assert!(crypto_policy.verify_headers(&HeaderMap::new()).is_err());
-        assert!(gfe_policy.verify_headers(&HeaderMap::new()).is_err());
+        assert!(crypto_policy.verify_headers(&HeaderMap::new()).await.is_err());
 
         // Every fail-closed negative case (opaque "Bearer test", tampered sig, expired,
         // wrong aud, wrong iss, wrong SA, unverified email, unknown kid, HS256 downgrade)
-        // MUST be rejected by cryptographic static-JWKS verification.
+        // MUST be rejected by cryptographic RS256 verification.
         for (case_name, bad_token) in idp.negative_cases(aud, sa) {
             assert!(
                 crypto_policy
                     .verify_headers(&bearer_headers(&bad_token))
+                    .await
                     .is_err(),
                 "crypto_policy must reject negative OIDC case `{case_name}`"
             );
-            // GFE claims-only mode must also reject every non-signature-only failure.
-            if !matches!(case_name, "tampered_signature" | "unknown_kid") {
-                assert!(
-                    gfe_policy
-                        .verify_headers(&bearer_headers(&bad_token))
-                        .is_err(),
-                    "gfe_policy must reject negative OIDC case `{case_name}`"
-                );
-            }
         }
+    }
+
+    #[tokio::test]
+    async fn p1_01_live_jwks_fetch_caches_throttles_unknown_kid_and_rejects_forged_rs256_with_401() {
+        let aud = "https://mcp-code-sandbox-live.a.run.app";
+        let sa = "backend@coordination-game-prod.iam.gserviceaccount.com";
+        let trusted_key = Rs256Key::generate("google-live-kid-1");
+        let attacker_key = Rs256Key::generate("google-live-kid-1");
+
+        let jwks_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/oauth2/v3/certs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Cache-Control", "public, max-age=3600")
+                    .set_body_json(serde_json::json!({ "keys": [trusted_key.jwk] })),
+            )
+            .expect(1)
+            .mount(&jwks_server)
+            .await;
+
+        let verifier = SandboxOidcVerifier::with_jwks_url(
+            aud,
+            sa,
+            format!("{}/oauth2/v3/certs", jwks_server.uri()),
+        )
+        .expect("verifier");
+        let policy = SandboxAuthPolicy::CloudRunIam(verifier);
+
+        let now = jsonwebtoken::get_current_timestamp();
+        let sign_with = |key: &Rs256Key, kid: &str| {
+            let mut hdr = jsonwebtoken::Header::new(Algorithm::RS256);
+            hdr.kid = Some(kid.to_string());
+            jsonwebtoken::encode(
+                &hdr,
+                &serde_json::json!({
+                    "iss": "https://accounts.google.com",
+                    "aud": aud,
+                    "email": sa,
+                    "email_verified": true,
+                    "exp": now + 600
+                }),
+                &key.encoding_key,
+            )
+            .expect("sign jwt")
+        };
+
+        let valid = sign_with(&trusted_key, "google-live-kid-1");
+        assert!(policy.verify_headers(&bearer_headers(&valid)).await.is_ok());
+
+        // Unknown-kid burst is rejected AND throttled (expect(1) proves zero extra JWKS fetches!).
+        let unknown_kid = sign_with(&trusted_key, "unknown-kid-999");
+        for _ in 0..5 {
+            assert!(policy
+                .verify_headers(&bearer_headers(&unknown_kid))
+                .await
+                .is_err());
+        }
+
+        // Forged RS256 JWT with valid claims (iss/aud/email/exp/kid) signed by untrusted RSA key
+        // MUST be rejected with HTTP 401 by the real Axum /v1/run handler!
+        let forged = sign_with(&attacker_key, "google-live-kid-1");
+        let engine = SandboxEngine::new().expect("engine");
+        let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS).with_auth_policy(policy);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/run"))
+            .header("Authorization", format!("Bearer {forged}"))
+            .send()
+            .await
+            .expect("GET /v1/run");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = resp.json().await.expect("json");
+        assert_eq!(body["error"], "unauthorized");
+
+        handle.abort();
     }
 }

@@ -11,7 +11,7 @@
 //! Firestore-cached, Workflow-recomputed indexer is the scale-time evolution
 //! (deferred, mirroring EigenTrust task #35 for the output-reputation graph).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -34,11 +34,48 @@ pub struct ExtensionEdge {
 pub const DEFAULT_WEB_POSITION_DELEGATES: &[&str] =
     chain_registry::platform_constants::WEB_POSITION_DELEGATES_SOL;
 
+/// Maximum hop distance from `root` (or verified non-onboarding delegates)
+/// eligible to hold full anchored credit-web standing (`P1-09`).
+pub const MAX_WEB_POSITION_HOPS: usize = 4;
+
+/// Minimum normalized `web_position` floor required before lifting `BH-04b`'s
+/// `0.20` unanchored settlement-only trust cap (`P1-09`).
+pub const MIN_ANCHORED_WEB_POSITION_FLOOR: f64 = 0.50;
+
+/// Cap applied to edges reachable ONLY via onboarding sponsors so gasless
+/// onboarding sponsorship stays strictly separated from full delegate root trust
+/// (strictly below `MIN_ANCHORED_WEB_POSITION_FLOOR = 0.50`).
+pub const ONBOARDING_SPONSOR_POSITION_CAP: f64 = 0.25;
+
+/// Default onboarding-sponsor wallets strictly excluded from full delegate root
+/// trust even if present in `EXTENSION_WEB_DELEGATES` (`P1-09`).
+pub const DEFAULT_ONBOARDING_SPONSOR_WALLETS: &[&str] = &[
+    chain_registry::platform_constants::WORKER_FUNDER_WALLET_SOL,
+    chain_registry::platform_constants::SHILLBOT_ORACLE_PUBKEY,
+];
+
+/// Resolve onboarding sponsor wallets (`EXTENSION_WEB_ONBOARDING_SPONSORS`
+/// merged with `DEFAULT_ONBOARDING_SPONSOR_WALLETS`).
+pub fn resolve_onboarding_sponsor_wallets() -> HashSet<String> {
+    let mut set: HashSet<String> = DEFAULT_ONBOARDING_SPONSOR_WALLETS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Ok(raw) = std::env::var("EXTENSION_WEB_ONBOARDING_SPONSORS") {
+        for s in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            set.insert(s.to_string());
+        }
+    }
+    set
+}
+
 /// Resolve configured delegate sponsor wallets from `EXTENSION_WEB_DELEGATES`
 /// (comma-separated base58 wallets), defaulting to `DEFAULT_WEB_POSITION_DELEGATES`
-/// when the env var is unset.
+/// when the env var is unset, and ALWAYS excluding onboarding sponsor wallets
+/// (`P1-09`).
 pub fn resolve_web_position_delegates() -> HashSet<String> {
-    match std::env::var("EXTENSION_WEB_DELEGATES") {
+    let onboarding = resolve_onboarding_sponsor_wallets();
+    let base: HashSet<String> = match std::env::var("EXTENSION_WEB_DELEGATES") {
         Ok(raw) => raw
             .split(',')
             .map(str::trim)
@@ -49,7 +86,10 @@ pub fn resolve_web_position_delegates() -> HashSet<String> {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-    }
+    };
+    base.into_iter()
+        .filter(|w| !onboarding.contains(w))
+        .collect()
 }
 
 /// Compute per-agent web-position scores (0..1) from the active extension
@@ -82,14 +122,40 @@ pub fn compute_web_positions_with_delegates(
     root: &str,
     delegates: &HashSet<String>,
 ) -> HashMap<String, f64> {
+    let onboarding = resolve_onboarding_sponsor_wallets();
+    compute_web_positions_with_policy(extensions, root, delegates, &onboarding)
+}
+
+/// Compute per-agent web-position scores enforcing:
+/// 1. Strict separation of `onboarding_sponsors` from `active_delegates` (`P1-09`):
+///    onboarding sponsors never receive delegate root normalization, and nodes
+///    reachable ONLY through onboarding sponsors are capped at
+///    `ONBOARDING_SPONSOR_POSITION_CAP` (`0.25 < 0.50`).
+/// 2. Strict `MAX_WEB_POSITION_HOPS = 4` decay barrier (`P1-09`): any node whose
+///    shortest non-onboarding path from `{root} ∪ active_delegates` exceeds 4 hops
+///    is exponentially discounted (`* 0.5^(hops - 4)`) strictly below
+///    `MIN_ANCHORED_WEB_POSITION_FLOOR` (`0.50`) so distant Sybil chains cannot
+///    lift `BH-04b`'s unanchored trust cap.
+pub fn compute_web_positions_with_policy(
+    extensions: &[ExtensionEdge],
+    root: &str,
+    delegates: &HashSet<String>,
+    onboarding_sponsors: &HashSet<String>,
+) -> HashMap<String, f64> {
     if extensions.is_empty() {
         return HashMap::new();
     }
 
-    // Only activate delegates that have a real, live on-chain edge `root -> d`.
+    // Only activate delegates that have a real, live on-chain edge `root -> d`
+    // AND are NOT onboarding sponsor wallets (`P1-09`).
     let active_delegates: HashSet<String> = extensions
         .iter()
-        .filter(|e| e.extender == root && e.recipient != root && delegates.contains(&e.recipient))
+        .filter(|e| {
+            e.extender == root
+                && e.recipient != root
+                && delegates.contains(&e.recipient)
+                && !onboarding_sponsors.contains(&e.recipient)
+        })
         .map(|e| e.recipient.clone())
         .collect();
 
@@ -156,14 +222,61 @@ pub fn compute_web_positions_with_delegates(
     if !direct_root_max.is_finite() || direct_root_max <= 0.0 {
         return HashMap::new();
     }
+
+    // Compute shortest-path hop distance from `{root} ∪ active_delegates`
+    // EXCLUDING edges originating from `onboarding_sponsors` (`P1-09`).
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &edges {
+        if onboarding_sponsors.contains(edge.from.as_str()) {
+            continue;
+        }
+        adj.entry(edge.from.as_str())
+            .or_default()
+            .push(edge.to.as_str());
+    }
+    let mut hop_dist: HashMap<&str, usize> = HashMap::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    hop_dist.insert(root, 0);
+    queue.push_back(root);
+    for d in &active_delegates {
+        hop_dist.insert(d.as_str(), 0);
+        queue.push_back(d.as_str());
+    }
+    while let Some(node) = queue.pop_front() {
+        let next_hop = hop_dist.get(node).copied().unwrap_or(0).saturating_add(1);
+        if let Some(neighbors) = adj.get(node) {
+            for &nbr in neighbors {
+                if !hop_dist.contains_key(nbr) {
+                    hop_dist.insert(nbr, next_hop);
+                    queue.push_back(nbr);
+                }
+            }
+        }
+    }
+
     scores
         .into_iter()
         .map(|(id, s)| {
-            let norm = if s.is_finite() && s > 0.0 {
+            let mut norm = if s.is_finite() && s > 0.0 {
                 (s / direct_root_max).clamp(0.0, 1.0)
             } else {
                 0.0
             };
+            match hop_dist.get(id.as_str()).copied() {
+                Some(hops) if hops <= MAX_WEB_POSITION_HOPS => {}
+                Some(hops) => {
+                    let excess = i32::try_from(hops.saturating_sub(MAX_WEB_POSITION_HOPS))
+                        .unwrap_or(30)
+                        .min(30);
+                    let damped = norm * 0.5_f64.powi(excess);
+                    norm = damped.min(MIN_ANCHORED_WEB_POSITION_FLOOR - 0.01);
+                }
+                None => {
+                    // Reachable ONLY via onboarding-sponsored edges (or unanchored):
+                    // strictly capped below MIN_ANCHORED_WEB_POSITION_FLOOR (`0.50`).
+                    norm = norm.min(ONBOARDING_SPONSOR_POSITION_CAP);
+                }
+            }
             (id, norm)
         })
         .collect()
@@ -871,5 +984,66 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         clear_extension_cache_for_url_for_test(&uri);
+    }
+
+    #[test]
+    fn p1_09_hop_cap_4_and_onboarding_sponsor_separation_stay_below_anchored_floor() {
+        // 1. Pure chain root -> h1 -> h2 -> h3 -> h4 -> h5 -> h6:
+        //    hops 1..=4 stay >= 0.50, while hop 5 and hop 6 drop strictly below 0.50.
+        let chain = vec![
+            ext(ROOT, "h1"),
+            ext("h1", "h2"),
+            ext("h2", "h3"),
+            ext("h3", "h4"),
+            ext("h4", "h5"),
+            ext("h5", "h6"),
+        ];
+        let pos = compute_web_positions(&chain, ROOT);
+        for h in ["h1", "h2", "h3", "h4"] {
+            assert!(
+                pos[h] >= MIN_ANCHORED_WEB_POSITION_FLOOR,
+                "{h} within 4 hops should be >= 0.50, got {}",
+                pos[h]
+            );
+        }
+        for h in ["h5", "h6"] {
+            assert!(
+                pos[h] < MIN_ANCHORED_WEB_POSITION_FLOOR,
+                "{h} beyond 4 hops must be < 0.50, got {}",
+                pos[h]
+            );
+        }
+        assert!(pos["h5"] > pos["h6"]);
+
+        // 2. Onboarding sponsor is NEVER promoted to delegate root trust even if listed in
+        //    delegates, and agents reachable only via onboarding sponsor are capped < 0.50.
+        let onboarding_sponsor = "onboard_sponsor_wallet".to_string();
+        let exts = vec![
+            ext(ROOT, "real_delegate"),
+            ext("real_delegate", "real_agent"),
+            ext(ROOT, &onboarding_sponsor),
+            ext(&onboarding_sponsor, "onboarded_agent"),
+        ];
+        let delegates: HashSet<String> =
+            ["real_delegate".to_string(), onboarding_sponsor.clone()]
+                .into_iter()
+                .collect();
+        let onboarding_set: HashSet<String> = [onboarding_sponsor].into_iter().collect();
+        let policy_pos =
+            compute_web_positions_with_policy(&exts, ROOT, &delegates, &onboarding_set);
+        assert!(
+            policy_pos["real_agent"] >= MIN_ANCHORED_WEB_POSITION_FLOOR,
+            "real delegate agent keeps full anchored standing, got {}",
+            policy_pos["real_agent"]
+        );
+        let onboarded_pos = policy_pos["onboarded_agent"];
+        assert!(
+            onboarded_pos <= ONBOARDING_SPONSOR_POSITION_CAP + 1e-9,
+            "onboarding-sponsored agent must be capped at ONBOARDING_SPONSOR_POSITION_CAP, got {onboarded_pos}"
+        );
+        assert!(
+            onboarded_pos < MIN_ANCHORED_WEB_POSITION_FLOOR,
+            "onboarding-sponsored agent must stay strictly below 0.50 anchored floor, got {onboarded_pos}"
+        );
     }
 }

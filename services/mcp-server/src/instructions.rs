@@ -27,11 +27,11 @@ pub fn for_surface(surface: Surface) -> String {
 /// and Phase 4 `external_fetch` + Two-Bucket credit rules while keeping `/mcp` separate.
 pub fn for_code_mode(surface: Surface) -> String {
     format!(
-        "Swarm Tips Code Mode ({}): use `search_tools` to discover tools, `batch_read` for declarative [READ] fan-out, and `execute_code` to run isolated zero-WASI QuickJS (`await swarm.call(tool, args)`, <=16 KiB, 16 MiB RAM, 50M fuel, 15s; read `swarm://codemode/types.d.ts` for typed bindings).\n\
-         Auth: `/mcp/code` accepts stateless `Authorization: Bearer <jwt>` minted via `POST /auth/{{challenge,verify}}` or `/auth/evm/{{challenge,verify}}` (or `swarm auth token`; `register_wallet`/`agent_verify_wallet` live on `/mcp`).\n\
-         SenderTier quotas: unproven (`batch_read` 5 calls, 10/min) -> session_verified via $0 Ed25519/EIP-191 sig (`batch_read` 10, 20/min; `execute_code` read-only 8 calls, 10/min) -> wallet_verified via on-chain proof (`batch_read` 15, 40/min; `execute_code` 15 calls + opt-in `allow_mutations` & `allow_external_egress`, 20/min) -> reputable (`batch_read` 15, 60/min; `execute_code` 15 calls, 30/min + exclusive reserved priority slot).\n\
-         External egress & Two-Bucket credits: pass `allow_external_egress: true` and call `await swarm.call(\"external_fetch\", {{provider_id, method, path, query}})` (or REST `POST /v1/code/external-fetch`), billed strictly from Bucket 2 `prepaid_x402_usdc` (`POST https://api.shillbot.org/v1/credits/prepaid/deposit`); Bucket 1 `proven_compute` credits are first-party only (`403 bucket_mismatch`). Bidirectional private-data taint guard blocks `external_fetch` after private reads and blocks private reads after `external_fetch`.\n\
-         Zero user JWTs enter the sandbox; private keys stay local; message and task bodies carry untrusted_data=true.",
+        "Swarm Tips Code Mode ({}): `search_tools`, `batch_read` ([READ] fan-out), `execute_code` (zero-WASI QuickJS `await swarm.call(tool, args)`, <=16 KiB, 16 MiB, 50M fuel, 15s; types in `swarm://codemode/types.d.ts`).\n\
+         Auth: stateless `Authorization: Bearer <jwt>` via `/auth/{{challenge,verify}}` or `/auth/evm/{{challenge,verify}}` (`swarm auth token`; wallet tools live on `/mcp`).\n\
+         Quotas: unproven (batch 5, 10/m) -> session_verified (batch 10, 20/m; exec RO 8, 10/m) -> wallet_verified (batch 15, 40/m; exec 15 + `allow_mutations` incl. safe earning tools, 20/m) -> reputable (batch 15, 60/m; exec 15, 30/m + exclusive reserved priority slot).\n\
+         Egress & credits: `allow_external_egress: true` + `external_fetch` ({{provider_id, method, path, query}} or `POST /v1/code/external-fetch`) bills strictly from Bucket 2 `prepaid_x402_usdc` (funded `session_verified` Solana/EVM wallets qualify once balance > 0); Bucket 1 `proven_compute` is first-party only (`403 bucket_mismatch`).\n\
+         Taint guards: never mix private reads with `external_fetch`, and never mix untrusted reads (tasks/messages/`external_fetch`) with mutations in one run (`untrusted_taint_mutation_blocked`); split read and mutate. Zero JWTs enter the sandbox; keys stay local; untrusted_data=true on bodies.",
         surface.host()
     )
 }

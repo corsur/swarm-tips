@@ -819,16 +819,25 @@ async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
         let callable_names: BTreeSet<String> =
             callable.iter().map(|t| t.name.to_string()).collect();
 
-        // DTS includes every callable tool on that surface (including DEFAULT_LIST_HIDDEN_TOOLS) and the host name.
+        // DTS includes every execute_code-callable tool on that surface and omits blocked tools (`P2-08`/`P2-09`).
         let dts = render_surface_dts(surface, false);
         assert!(dts.contains(surface.host()));
         assert!(dts.contains("export type SenderTier"));
         assert!(dts.contains("export interface CodeModeCallerLimits"));
-        for name in &callable_names {
-            assert!(
-                dts.contains(&format!("{name}(")),
-                "surface {surface:?} dts missing {name}"
-            );
+        for tool in &callable {
+            let name = tool.name.as_ref();
+            let blocked = crate::code_mode::is_execute_code_tool_blocked(tool);
+            if blocked {
+                assert!(
+                    !dts.contains(&format!("{name}(")),
+                    "surface {surface:?} dts must omit execute_code-blocked tool {name}"
+                );
+            } else {
+                assert!(
+                    dts.contains(&format!("{name}(")),
+                    "surface {surface:?} dts missing execute_code-callable tool {name}"
+                );
+            }
         }
 
         // Grid over (read_only × limit × tier)
@@ -1733,7 +1742,8 @@ async fn spawn_matrix_wasm_sandbox() -> (
     let state = mcp_code_sandbox::server::AppState::new(
         engine,
         mcp_code_sandbox::server::DEFAULT_MAX_CONCURRENT_RUNS,
-    );
+    )
+    .with_auth_policy(mcp_code_sandbox::server::SandboxAuthPolicy::Disabled);
     let captured_auth: Arc<std::sync::Mutex<Vec<Option<String>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let cap_clone = Arc::clone(&captured_auth);
@@ -3215,11 +3225,7 @@ async fn execute_code_loopback_enforces_rs256_jwks_oidc_and_rejects_forged_token
 
     let engine = SandboxEngine::new().expect("wasmtime engine init");
     let sandbox_state = SandboxAppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS).with_auth_policy(
-        SandboxAuthPolicy::CloudRunIam {
-            expected_audience: Some(aud.to_string()),
-            allowed_caller_sa: Some(sa.to_string()),
-            static_keys: Some(Arc::new(keys)),
-        },
+        SandboxAuthPolicy::cloud_run_iam_static(aud, sa, keys).expect("static cloud run iam policy"),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

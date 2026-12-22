@@ -133,15 +133,21 @@ impl Accounting {
         if self.thread.muted {
             return Err(InboxRejection::ThreadMuted);
         }
-        if self.thread.message_count >= limits::THREAD_MESSAGE_CAP {
+        let active_thread_count = effective_thread_message_count(Some(&self.thread), doc.sent_at.0);
+        if active_thread_count >= limits::THREAD_MESSAGE_CAP {
             return Err(InboxRejection::ThreadFull);
         }
         self.quota.sends = self.quota.sends.saturating_add(1);
         if is_bug_report {
             self.quota.bug_reports = self.quota.bug_reports.saturating_add(1);
         }
-        self.thread.message_count = self.thread.message_count.saturating_add(1);
+        self.thread.message_count = active_thread_count.saturating_add(1);
         self.thread.last_msg_at = Some(doc.sent_at.clone());
+        self.thread.expires_at = doc
+            .sent_at
+            .0
+            .checked_add_signed(chrono::Duration::days(limits::THREAD_TTL_DAYS))
+            .map(FirestoreTimestamp);
         self.mailbox.unread_count = self.mailbox.unread_count.saturating_add(1);
         if doc.msg_id > self.mailbox.latest_cursor {
             self.mailbox.latest_cursor = doc.msg_id.clone();
@@ -153,7 +159,7 @@ impl Accounting {
             thread_id: doc.thread_id.clone(),
             intent: doc.intent.clone(),
             bytes: doc.body.len(),
-            expires_at: None,
+            expires_at: doc.expires_at.as_ref().map(|t| t.0),
             sends_remaining_today: u32::try_from(
                 i64::from(proposed.limit)
                     .saturating_sub(self.quota.sends)
@@ -274,13 +280,32 @@ impl Inbox {
         key: &str,
     ) -> Result<SendReceipt, InboxError> {
         let now = chrono::Utc::now();
+        let unproven_cluster_key = if req.tier == SenderTier::Unproven {
+            self.check_unproven_cluster_quota(
+                req.ip_cluster.as_deref(),
+                "sends",
+                limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY,
+                now,
+            )
+            .await?
+        } else {
+            None
+        };
         let quota_expiry = now
             .checked_add_signed(chrono::Duration::days(limits::QUOTA_TTL_DAYS))
             .context("quota expiry overflow")?;
+        let msg_expires_at = now
+            .checked_add_signed(chrono::Duration::days(limits::MESSAGE_TTL_DAYS))
+            .context("message expiry overflow")?;
         let proposed = ProposedDelivery {
             id: digest(&["inbox-delivery-v1", &req.from, key]),
             fingerprint: digest(&[&to, &thread_id, intent.as_deref().unwrap_or(""), &req.body]),
-            limit: effective_send_limit(req.tier, is_support_mailbox(&to), req.seed),
+            limit: effective_send_limit_for_sender(
+                &req.from,
+                req.tier,
+                is_support_mailbox(&to),
+                req.seed,
+            ),
             bug_report_limit: effective_bug_report_limit(req.tier, req.seed),
             quota_expiry: FirestoreTimestamp(quota_expiry),
             message: InboxMessageDoc {
@@ -292,6 +317,7 @@ impl Inbox {
                 intent,
                 body: req.body.clone(),
                 sent_at: FirestoreTimestamp(now),
+                expires_at: Some(FirestoreTimestamp(msg_expires_at)),
                 seed: req.seed,
                 direction: DIRECTION_RECEIVED.into(),
             },
@@ -306,6 +332,9 @@ impl Inbox {
             .await
             .context("commit keyed inbox delivery")??;
         if fresh {
+            let _ = self
+                .consume_unproven_cluster_quota(unproven_cluster_key.as_ref(), "sends", now)
+                .await;
             self.archive_inbox_message_with_raw(
                 &proposed.message,
                 Some(req.tier),
@@ -321,6 +350,8 @@ impl Inbox {
                 &receipt.msg_id,
                 &req.body,
                 proposed.message.intent.as_deref(),
+                req.tier,
+                req.ip_cluster.as_deref(),
             )
             .await;
         }
@@ -370,6 +401,7 @@ mod tests {
             intent: None,
             tier: SenderTier::WalletVerified,
             seed: true,
+            ip_cluster: None,
         };
         let (a, b) = tokio::join!(
             inbox.send_message_with_key(request("synthetic"), Some("retry")),

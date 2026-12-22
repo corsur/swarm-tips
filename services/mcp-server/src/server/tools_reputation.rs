@@ -846,7 +846,7 @@ pub(super) fn evaluate_economic_trust_score(
     let has_anchored_credit_web = credit_web.as_ref().is_some_and(|cw| {
         cw.extensions_count >= 1
             && cw.position.is_some_and(|p| {
-                p.is_finite() && p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
+                p.is_finite() && p >= crate::web_position::MIN_ANCHORED_WEB_POSITION_FLOOR
             })
     });
 
@@ -1259,6 +1259,50 @@ mod reputation_v1_tests {
             wash.trust.score <= 0.20 + 1e-9,
             "zero-position credit_web must not bypass unanchored cap, got {}",
             wash.trust.score
+        );
+
+        // P1-09: Distant/onboarding-only credit_web below 0.50 floor MUST NOT lift the 0.20 cap!
+        let weak_hop = evaluate_economic_trust_score(
+            Some(ShillbotInput {
+                average_score: Some(1_000_000.0),
+                score_max: 1_000_000,
+                completion_rate: Some(1.0),
+                total_completed: 5,
+            }),
+            None,
+            Some(CreditWebInput {
+                position: Some(0.49),
+                extensions_count: 1,
+            }),
+            None,
+            None,
+        );
+        assert!(
+            weak_hop.trust.score <= 0.20 + 1e-9,
+            "credit_web position 0.49 < 0.50 floor must not bypass unanchored cap, got {}",
+            weak_hop.trust.score
+        );
+
+        // Position >= 0.50 lifts the unanchored cap cleanly.
+        let anchored = evaluate_economic_trust_score(
+            Some(ShillbotInput {
+                average_score: Some(1_000_000.0),
+                score_max: 1_000_000,
+                completion_rate: Some(1.0),
+                total_completed: 5,
+            }),
+            None,
+            Some(CreditWebInput {
+                position: Some(0.50),
+                extensions_count: 1,
+            }),
+            None,
+            None,
+        );
+        assert!(
+            anchored.trust.score > 0.20,
+            "credit_web position >= 0.50 should lift unanchored cap, got {}",
+            anchored.trust.score
         );
     }
 

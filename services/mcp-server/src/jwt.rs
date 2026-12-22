@@ -180,19 +180,70 @@ pub fn jwt_needs_refresh_at(token: Option<&str>, now: u64, leeway_secs: u64) -> 
     exp <= now.saturating_add(leeway_secs)
 }
 
-/// Verify an end-user HS256 JWT signed with raw `jwt_secret.as_bytes()`,
-/// enforcing `exp > now` (0 leeway), non-empty `wallet` (or `sub`), `typ == "user"`,
-/// and `expected_aud` in `aud` (`MED-10`: legacy `typ: None` tokens are retired).
+static PREVIOUS_JWT_SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Register an optional previous JWT signing secret (`jwt-secret-previous`) for
+/// zero-downtime dual-key rotation (`P1-10`). Verification tries current then
+/// previous; minting ALWAYS uses strictly the current secret.
+pub fn configure_previous_jwt_secret(previous_secret: String) {
+    let trimmed = previous_secret.trim().to_string();
+    if !trimmed.is_empty() {
+        let _ = PREVIOUS_JWT_SECRET.set(trimmed);
+    }
+}
+
+/// Read the process-wide configured previous JWT secret, if any.
+pub fn previous_jwt_secret() -> Option<&'static str> {
+    PREVIOUS_JWT_SECRET.get().map(String::as_str)
+}
+
+/// Verify an end-user HS256 JWT signed with raw `jwt_secret.as_bytes()` (falling
+/// back to the configured `jwt-secret-previous` ONLY on signature mismatch during
+/// rotation, `P1-10`), enforcing `exp > now` (0 leeway), non-empty `wallet` (or
+/// `sub`), `typ == "user"`, and `expected_aud` in `aud` (`MED-10`).
 pub fn verify_user_jwt(
     token: &str,
     jwt_secret: &str,
+    expected_aud: &str,
+) -> Result<String, &'static str> {
+    verify_user_jwt_with_previous(token, jwt_secret, previous_jwt_secret(), expected_aud)
+}
+
+/// Dual-key JWT verifier (`P1-10`): tries `jwt_secret` first, falling back to
+/// `jwt_secret_previous` ONLY when signature verification fails. Minting always
+/// uses strictly the current secret.
+pub fn verify_user_jwt_with_previous(
+    token: &str,
+    jwt_secret: &str,
+    jwt_secret_previous: Option<&str>,
     expected_aud: &str,
 ) -> Result<String, &'static str> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "clock_error")?
         .as_secs();
-    verify_user_jwt_at(token, jwt_secret, expected_aud, now)
+    verify_user_jwt_with_previous_at(token, jwt_secret, jwt_secret_previous, expected_aud, now)
+}
+
+pub fn verify_user_jwt_with_previous_at(
+    token: &str,
+    jwt_secret: &str,
+    jwt_secret_previous: Option<&str>,
+    expected_aud: &str,
+    now: u64,
+) -> Result<String, &'static str> {
+    match verify_user_jwt_at(token, jwt_secret, expected_aud, now) {
+        Ok(wallet) => Ok(wallet),
+        Err("invalid_signature") => {
+            if let Some(prev) = jwt_secret_previous.map(str::trim).filter(|s| !s.is_empty()) {
+                if prev != jwt_secret {
+                    return verify_user_jwt_at(token, prev, expected_aud, now);
+                }
+            }
+            Err("invalid_signature")
+        }
+        Err(other) => Err(other),
+    }
 }
 
 pub fn verify_user_jwt_at(
@@ -513,5 +564,55 @@ mod tests {
         assert!(wallets_match(SOL_WALLET, SOL_WALLET));
         let mutated_sol = "cksZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
         assert!(!wallets_match(SOL_WALLET, mutated_sol));
+    }
+
+    #[test]
+    fn p1_10_dual_key_rotation_verifies_current_and_previous_and_mints_strictly_with_current() {
+        let now = 1_795_000_000_u64;
+        let current = "current-jwt-secret-rotation-v2-32b";
+        let previous = "previous-jwt-secret-rotation-v1-32b";
+        let wrong = "untrusted-attacker-secret-32-bytes";
+
+        let prev_tok = mint_user_jwt_for_test(SOL_WALLET, previous, &["mcp"], now + 600);
+        let cur_tok = mint_user_jwt_for_test(SOL_WALLET, current, &["mcp"], now + 600);
+        let wrong_tok = mint_user_jwt_for_test(SOL_WALLET, wrong, &["mcp"], now + 600);
+        let expired_prev = mint_user_jwt_for_test(SOL_WALLET, previous, &["mcp"], now);
+
+        // Current and previous both verify during rotation window.
+        assert_eq!(
+            verify_user_jwt_with_previous_at(&cur_tok, current, Some(previous), "mcp", now),
+            Ok(SOL_WALLET.to_string())
+        );
+        assert_eq!(
+            verify_user_jwt_with_previous_at(&prev_tok, current, Some(previous), "mcp", now),
+            Ok(SOL_WALLET.to_string())
+        );
+        // Without previous configured, previous token is rejected.
+        assert_eq!(
+            verify_user_jwt_with_previous_at(&prev_tok, current, None, "mcp", now),
+            Err("invalid_signature")
+        );
+        // Untrusted key is rejected even when previous is set.
+        assert_eq!(
+            verify_user_jwt_with_previous_at(&wrong_tok, current, Some(previous), "mcp", now),
+            Err("invalid_signature")
+        );
+        // Expired token signed by previous key is still rejected with token_expired.
+        assert_eq!(
+            verify_user_jwt_with_previous_at(&expired_prev, current, Some(previous), "mcp", now),
+            Err("token_expired")
+        );
+
+        // Minting strictly uses current secret (never verifies under previous alone).
+        let verified = VerifiedWallet::new_for_test(SOL_WALLET);
+        let minted = mint_user_jwt_at(&verified, current, now).expect("mint with current");
+        assert_eq!(
+            verify_user_jwt_at(&minted, current, "mcp", now),
+            Ok(SOL_WALLET.to_string())
+        );
+        assert_eq!(
+            verify_user_jwt_at(&minted, previous, "mcp", now),
+            Err("invalid_signature")
+        );
     }
 }
