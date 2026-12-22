@@ -44,6 +44,9 @@ pub enum ExtensionCreditError {
 
     #[msg("Advance PDA is already initialized")]
     AdvanceAlreadyActive,
+
+    #[msg("Advance has not reached the minimum default maturity window yet")]
+    DefaultMaturityNotReached,
 }
 
 impl From<ExtensionCreditCoreError> for ExtensionCreditError {

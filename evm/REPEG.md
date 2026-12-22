@@ -65,7 +65,7 @@ Two constraints, and only one of them binds:
   The FX option and the cost of playing both scale linearly with the stake, so
   the ratio is stake-invariant (~2% at every size). What actually bounds it is
   the 40-minute exposure window (`MATCH_DURATION_SECS` 1800 +
-  `QUOTE_MAX_AGE_SECS` 600) and `FX_BAND_BPS` 1500. Lengthening matches would
+  `QUOTE_MAX_AGE_SECS` 600) and `FX_BAND_BPS` 300 (tightened from 1500 under P2-06). Lengthening matches would
   reopen it; changing the price would not.
 
 > **Two contracts per chain.** One registry `stake_base_units` governs BOTH the

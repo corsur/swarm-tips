@@ -3,12 +3,15 @@ use anchor_lang::prelude::*;
 use crate::errors::ShillbotError;
 use crate::events::EmergencyReturn;
 use crate::state::{AgentState, GlobalState, Task};
+use crate::transfers::{close_pda, close_pda_with_fallback, is_intrinsically_uncreditable};
 use crate::MAX_EMERGENCY_RETURN_ACCOUNTS;
 
 /// Authority only. Returns escrow for Open/Claimed tasks.
 /// Accepts `[task_account, client_account, ...]` pairs as `remaining_accounts`,
-/// optionally followed by `AgentState` PDAs for any `Claimed` tasks so their
-/// `claimed_count` is decremented in the same transaction (SC-MED-01).
+/// followed by required writable canonical `AgentState` PDAs for any `Claimed`
+/// tasks (P1-06: omitting or passing a read-only/wrong `AgentState` rejects with
+/// `MissingAgentState`) and an optional writable `global_state.treasury` account
+/// for executable / intrinsically uncreditable clients (`F-P0-03` / `P1-06`).
 pub fn emergency_return(ctx: Context<EmergencyReturnAccounts>) -> Result<()> {
     let global = &ctx.accounts.global_state;
 
@@ -24,23 +27,10 @@ pub fn emergency_return(ctx: Context<EmergencyReturnAccounts>) -> Result<()> {
         ShillbotError::InvalidAccountPairs
     );
 
-    // Split trailing AgentState accounts from the leading [task, client] pairs.
+    let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
     let accounts = ctx.remaining_accounts;
-    let mut pair_end = accounts.len();
-    while pair_end > 0 {
-        let candidate = &accounts[pair_end.saturating_sub(1)];
-        let is_agent_state = if candidate.owner == ctx.program_id {
-            let data = candidate.try_borrow_data()?;
-            data.len() >= 8 && &data[..8] == AgentState::DISCRIMINATOR
-        } else {
-            false
-        };
-        if is_agent_state {
-            pair_end = pair_end.saturating_sub(1);
-        } else {
-            break;
-        }
-    }
+    let pair_end = split_pair_end(accounts, ctx.program_id, &global.treasury)?;
+    let fallback_treasury = find_fallback_treasury(accounts, &global.treasury);
 
     let pair_accounts = &accounts[..pair_end];
     require!(
@@ -64,11 +54,17 @@ pub fn emergency_return(ctx: Context<EmergencyReturnAccounts>) -> Result<()> {
         let client_info = &pair_accounts[client_idx];
 
         require!(
-            task_info.owner == ctx.program_id,
+            task_info.owner == ctx.program_id && task_info.is_writable,
             ShillbotError::InvalidTaskState
         );
 
-        if let Some((task_id, claimed_agent)) = process_emergency_task(task_info, client_info, i)? {
+        if let Some((task_id, claimed_agent)) = process_emergency_task(
+            task_info,
+            client_info,
+            fallback_treasury,
+            zero_byte_rent_floor,
+            i,
+        )? {
             if let Some(agent_pubkey) = claimed_agent {
                 decrement_agent_claimed_count(accounts, ctx.program_id, &agent_pubkey)?;
             }
@@ -83,12 +79,78 @@ pub fn emergency_return(ctx: Context<EmergencyReturnAccounts>) -> Result<()> {
     Ok(())
 }
 
+fn is_agent_state_account(acc: &AccountInfo, program_id: &Pubkey) -> Result<bool> {
+    if acc.owner != program_id {
+        return Ok(false);
+    }
+    let data = acc.try_borrow_data()?;
+    Ok(data.len() >= 8 && &data[..8] == AgentState::DISCRIMINATOR)
+}
+
+fn is_task_account(acc: &AccountInfo, program_id: &Pubkey) -> Result<bool> {
+    if acc.owner != program_id {
+        return Ok(false);
+    }
+    let data = acc.try_borrow_data()?;
+    Ok(data.len() >= 8 && &data[..8] == Task::DISCRIMINATOR)
+}
+
+/// Splits trailing auxiliary accounts (`AgentState` PDAs and an optional
+/// fallback `global.treasury`) from the leading `[task, client]` pairs while
+/// preserving pairs where `global.treasury` itself is a task's `client`.
+pub(crate) fn split_pair_end(
+    accounts: &[AccountInfo],
+    program_id: &Pubkey,
+    treasury_key: &Pubkey,
+) -> Result<usize> {
+    let mut pair_end = accounts.len();
+    let mut peeled_treasury = false;
+    while pair_end > 0 {
+        let last_idx = pair_end.saturating_sub(1);
+        let candidate = &accounts[last_idx];
+        if is_agent_state_account(candidate, program_id)? {
+            pair_end = last_idx;
+            continue;
+        }
+        if !peeled_treasury
+            && candidate.key() == *treasury_key
+            && !is_task_account(candidate, program_id)?
+        {
+            let prev_is_agent_state = if last_idx > 0 {
+                is_agent_state_account(&accounts[last_idx.saturating_sub(1)], program_id)?
+            } else {
+                false
+            };
+            if !pair_end.is_multiple_of(2) || prev_is_agent_state {
+                pair_end = last_idx;
+                peeled_treasury = true;
+                continue;
+            }
+        }
+        break;
+    }
+    Ok(pair_end)
+}
+
+/// Locates a writable, non-executable `global.treasury` account in `remaining_accounts`
+/// to receive redirected lamports when a task's `client` is executable / uncreditable.
+pub(crate) fn find_fallback_treasury<'a, 'info>(
+    accounts: &'a [AccountInfo<'info>],
+    treasury_key: &Pubkey,
+) -> Option<&'a AccountInfo<'info>> {
+    accounts
+        .iter()
+        .find(|acc| acc.key() == *treasury_key && acc.is_writable && !acc.executable)
+}
+
 /// Validate, close, and return escrow for a single task account.
 /// Returns `(task_id, Some(agent))` if a `Claimed` task was processed,
 /// `(task_id, None)` if an `Open` task was processed, or `None` if skipped.
-fn process_emergency_task(
+pub(crate) fn process_emergency_task(
     task_info: &AccountInfo,
     client_info: &AccountInfo,
+    fallback_treasury: Option<&AccountInfo>,
+    zero_byte_rent_floor: u64,
     pair_index: usize,
 ) -> Result<Option<(u64, Option<Pubkey>)>> {
     let data = task_info.try_borrow_data()?;
@@ -129,64 +191,72 @@ fn process_emergency_task(
     .map_err(|err| error!(ShillbotError::from(err)))?;
 
     let task_id = task.task_id;
-    let claimed_agent = if plan.decrement_agent_claimed_count && task.agent != Pubkey::default() {
+    let claimed_agent = if plan.decrement_agent_claimed_count {
         Some(task.agent)
     } else {
         None
     };
     drop(data);
 
-    // Close task: transfer ALL lamports to client, zero data, reassign to System,
-    // and truncate account data length to 0 (`F1-9`: `AccountInfo::resize(0)` is
-    // Solana SDK 2.3 / Anchor 0.32's non-deprecated equivalent of `realloc(0, false)`).
-    let all_lamports = plan.lamports_to_client;
-    let new_client = client_info
-        .lamports()
-        .checked_add(all_lamports)
-        .ok_or(ShillbotError::ArithmeticOverflow)?;
+    require!(
+        plan.lamports_to_client == task_info.lamports(),
+        ShillbotError::InvalidTaskState
+    );
 
-    **task_info.try_borrow_mut_lamports()? = 0;
-    **client_info.try_borrow_mut_lamports()? = new_client;
-
-    task_info.try_borrow_mut_data()?.fill(0);
-    task_info.assign(&anchor_lang::system_program::ID);
-    task_info.resize(0)?;
+    // Close task via `close_pda_with_fallback` / `close_pda`: zeroes data,
+    // transfers ALL lamports to `client` (or to `global.treasury` when `client`
+    // is executable / intrinsically uncreditable so Agave write-lock demotion
+    // cannot revert with ReadonlyLamportChange, P1-06), reassigns to System,
+    // and truncates account data length to 0 (`F1-9`).
+    if is_intrinsically_uncreditable(client_info, plan.lamports_to_client, zero_byte_rent_floor) {
+        let treasury_info = fallback_treasury.ok_or(ShillbotError::InvalidPayoutTarget)?;
+        close_pda_with_fallback(task_info, client_info, treasury_info, zero_byte_rent_floor)?;
+    } else {
+        require!(client_info.is_writable, ShillbotError::InvalidPayoutTarget);
+        close_pda(task_info, client_info)?;
+    }
 
     Ok(Some((task_id, claimed_agent)))
 }
 
-/// Decrements `AgentState.claimed_count` when a `Claimed` task is emergency-returned
-/// and the corresponding writable canonical `AgentState` PDA is present in `remaining_accounts`.
-fn decrement_agent_claimed_count(
+/// Decrements `AgentState.claimed_count` when a `Claimed` task is emergency-returned.
+/// Requires the canonical writable `AgentState` PDA in `remaining_accounts`
+/// (matching `expire_task.rs`, P1-06: returns `MissingAgentState` if omitted,
+/// wrong key, or read-only, and `InvalidAccountOwner` if owned by another program).
+pub(crate) fn decrement_agent_claimed_count(
     remaining_accounts: &[AccountInfo],
     program_id: &Pubkey,
     expected_agent: &Pubkey,
 ) -> Result<()> {
+    require!(
+        *expected_agent != Pubkey::default(),
+        ShillbotError::MissingAgentState
+    );
     let (expected_pda, _) =
         Pubkey::find_program_address(&[b"agent_state", expected_agent.as_ref()], program_id);
-    for acc in remaining_accounts {
-        if acc.owner != program_id || !acc.is_writable || acc.key() != expected_pda {
-            continue;
-        }
-        let mut data = acc.try_borrow_mut_data()?;
-        if data.len() < 8 || &data[..8] != AgentState::DISCRIMINATOR {
-            continue;
-        }
-        let mut agent_state = match AgentState::try_deserialize(&mut &data[..]) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if agent_state.agent != *expected_agent {
-            continue;
-        }
-        agent_state.claimed_count = agent_state.claimed_count.saturating_sub(1);
-        agent_state.try_serialize(&mut &mut data[..])?;
-        return Ok(());
-    }
-    msg!(
-        "emergency_return: AgentState for {} not provided in remaining_accounts; claimed_count unchanged",
-        expected_agent
+    let agent_state_info = remaining_accounts
+        .iter()
+        .find(|acc| acc.key() == expected_pda)
+        .ok_or(ShillbotError::MissingAgentState)?;
+
+    require!(
+        agent_state_info.is_writable,
+        ShillbotError::MissingAgentState
     );
+    require_keys_eq!(
+        *agent_state_info.owner,
+        *program_id,
+        ShillbotError::InvalidAccountOwner
+    );
+
+    let mut data = agent_state_info.try_borrow_mut_data()?;
+    let mut agent_state = AgentState::try_deserialize(&mut &data[..])?;
+    require!(
+        agent_state.agent == *expected_agent,
+        ShillbotError::NotTaskAgent
+    );
+    agent_state.claimed_count = agent_state.claimed_count.saturating_sub(1);
+    agent_state.try_serialize(&mut &mut data[..])?;
     Ok(())
 }
 
@@ -212,6 +282,58 @@ pub struct EmergencyReturnAccounts<'info> {
 mod tests {
     use super::*;
     use crate::state::TaskState;
+    use anchor_lang::solana_program::bpf_loader_upgradeable;
+
+    const ZERO_BYTE_RENT: u64 = 890_880;
+
+    fn sample_task(task_id: u64, client: Pubkey, agent: Pubkey, state: TaskState) -> Task {
+        Task {
+            task_id,
+            client,
+            agent,
+            state,
+            platform: 0,
+            escrow_lamports: 10_000_000,
+            content_hash: [0u8; 32],
+            content_id_hash: [0u8; 32],
+            task_nonce: [0u8; 16],
+            composite_score: 0,
+            payment_amount: 0,
+            fee_amount: 0,
+            deadline: 1_800_000_000,
+            submit_margin: 300,
+            claim_buffer: 600,
+            created_at: 1_765_000_000,
+            submitted_at: 0,
+            verified_at: 0,
+            challenge_deadline: 0,
+            attestation_delay_override: 0,
+            challenge_window_override: 0,
+            verification_timeout_override: 0,
+            verification_hash: [0u8; 32],
+            requires_approval: 0,
+            verification_kind: 1,
+            payout_route_kind: 0,
+            _reserved: [0u8; 17],
+            bump: 255,
+            payout_to: Pubkey::default(),
+        }
+    }
+
+    fn serialize_task(task: &Task) -> Vec<u8> {
+        let mut buf = vec![0u8; Task::SPACE];
+        task.try_serialize(&mut &mut buf[..])
+            .expect("Task serialization must succeed");
+        buf
+    }
+
+    fn serialize_agent_state(state: &AgentState) -> Vec<u8> {
+        let mut buf = vec![0u8; AgentState::SPACE];
+        state
+            .try_serialize(&mut &mut buf[..])
+            .expect("AgentState serialization must succeed");
+        buf
+    }
 
     #[test]
     fn emergency_return_admits_only_open_and_claimed_states() {
@@ -230,15 +352,346 @@ mod tests {
     }
 
     #[test]
-    fn f1_9_emergency_return_truncates_closed_task_account_data() {
-        let src = include_str!("emergency_return.rs");
-        let cutoff = src
-            .find("#[cfg(test)]")
-            .expect("test module marker should exist");
-        let production = &src[..cutoff];
-        assert!(
-            production.contains("task_info.resize(0)?;"),
-            "emergency_return must truncate closed task data to 0 bytes (F1-9)"
+    fn p1_06_decrement_agent_claimed_count_requires_canonical_writable_pda() {
+        let program_id = crate::ID;
+        let agent = Pubkey::new_unique();
+        let (canonical_pda, bump) =
+            Pubkey::find_program_address(&[b"agent_state", agent.as_ref()], &program_id);
+        let state = AgentState {
+            agent,
+            claimed_count: 2,
+            total_completed: 0,
+            total_earned: 0,
+            total_score_sum: 0,
+            total_tasks_claimed: 2,
+            total_challenges_lost: 0,
+            last_strike_at: 0,
+            bump,
+        };
+
+        // 1) Omitted AgentState -> MissingAgentState (no silent leak)
+        assert_eq!(
+            decrement_agent_claimed_count(&[], &program_id, &agent).unwrap_err(),
+            ShillbotError::MissingAgentState.into()
         );
+
+        // 2) Wrong (non-canonical) PDA -> MissingAgentState
+        let fake_pda = Pubkey::new_unique();
+        let mut fake_lamports = 1_000_000u64;
+        let mut fake_data = serialize_agent_state(&state);
+        let fake_info = AccountInfo::new(
+            &fake_pda,
+            false,
+            true,
+            &mut fake_lamports,
+            &mut fake_data,
+            &program_id,
+            false,
+            0,
+        );
+        assert_eq!(
+            decrement_agent_claimed_count(std::slice::from_ref(&fake_info), &program_id, &agent)
+                .unwrap_err(),
+            ShillbotError::MissingAgentState.into()
+        );
+
+        // 3) Canonical PDA marked read-only -> MissingAgentState
+        let mut ro_lamports = 1_000_000u64;
+        let mut ro_data = serialize_agent_state(&state);
+        let ro_info = AccountInfo::new(
+            &canonical_pda,
+            false,
+            false,
+            &mut ro_lamports,
+            &mut ro_data,
+            &program_id,
+            false,
+            0,
+        );
+        assert_eq!(
+            decrement_agent_claimed_count(std::slice::from_ref(&ro_info), &program_id, &agent)
+                .unwrap_err(),
+            ShillbotError::MissingAgentState.into()
+        );
+
+        // 4) Canonical writable PDA owned by wrong program -> InvalidAccountOwner
+        let wrong_owner = anchor_lang::system_program::ID;
+        let mut bad_lamports = 1_000_000u64;
+        let mut bad_data = serialize_agent_state(&state);
+        let bad_info = AccountInfo::new(
+            &canonical_pda,
+            false,
+            true,
+            &mut bad_lamports,
+            &mut bad_data,
+            &wrong_owner,
+            false,
+            0,
+        );
+        assert_eq!(
+            decrement_agent_claimed_count(std::slice::from_ref(&bad_info), &program_id, &agent)
+                .unwrap_err(),
+            ShillbotError::InvalidAccountOwner.into()
+        );
+
+        // 5) Canonical writable program-owned PDA decrements and persists claimed_count.
+        let mut ok_lamports = 1_000_000u64;
+        let mut ok_data = serialize_agent_state(&state);
+        {
+            let ok_info = AccountInfo::new(
+                &canonical_pda,
+                false,
+                true,
+                &mut ok_lamports,
+                &mut ok_data,
+                &program_id,
+                false,
+                0,
+            );
+            decrement_agent_claimed_count(std::slice::from_ref(&ok_info), &program_id, &agent)
+                .expect("valid canonical AgentState must decrement cleanly");
+        }
+        let updated = AgentState::try_deserialize(&mut &ok_data[..]).unwrap();
+        assert_eq!(updated.claimed_count, 1);
+    }
+
+    #[test]
+    fn p1_06_process_emergency_task_closes_normal_and_routes_executable_client_to_treasury() {
+        let sys_owner = anchor_lang::system_program::ID;
+        let loader_owner = bpf_loader_upgradeable::ID;
+        let task_key = Pubkey::new_unique();
+        let client_key = Pubkey::new_unique();
+        let agent_key = Pubkey::new_unique();
+        let treasury_key = Pubkey::new_unique();
+
+        // 1) Normal writable client: closes PDA, truncates to 0 bytes (F1-9), returns all lamports.
+        {
+            let task = sample_task(7, client_key, agent_key, TaskState::Claimed);
+            let mut task_lamports = 12_500_000u64;
+            let mut task_data = serialize_task(&task);
+            let mut client_lamports = 1_000_000u64;
+            let mut client_data = vec![];
+
+            let prog_owner = crate::ID;
+            let task_info = AccountInfo::new(
+                &task_key,
+                false,
+                true,
+                &mut task_lamports,
+                &mut task_data,
+                &prog_owner,
+                false,
+                0,
+            );
+            let client_info = AccountInfo::new(
+                &client_key,
+                false,
+                true,
+                &mut client_lamports,
+                &mut client_data,
+                &sys_owner,
+                false,
+                0,
+            );
+            let res = process_emergency_task(&task_info, &client_info, None, ZERO_BYTE_RENT, 0)
+                .expect("normal emergency_return must succeed")
+                .expect("task must not be skipped");
+            assert_eq!(res, (7, Some(agent_key)));
+            assert_eq!(task_info.lamports(), 0);
+            assert!(task_info.data_is_empty());
+            assert_eq!(task_info.owner, &sys_owner);
+            assert_eq!(client_info.lamports(), 13_500_000);
+        }
+
+        // 2) Executable read-only client: fails without treasury fallback, succeeds with treasury.
+        {
+            let task = sample_task(8, client_key, Pubkey::default(), TaskState::Open);
+            let mut task_lamports = 12_500_000u64;
+            let mut task_data = serialize_task(&task);
+            let mut exec_lamports = 1_141_440u64;
+            let mut exec_data = vec![1u8; 36];
+            let mut treasury_lamports = 5_000_000u64;
+            let mut treasury_data = vec![];
+
+            let prog_owner = crate::ID;
+            let task_info = AccountInfo::new(
+                &task_key,
+                false,
+                true,
+                &mut task_lamports,
+                &mut task_data,
+                &prog_owner,
+                false,
+                0,
+            );
+            let exec_client = AccountInfo::new(
+                &client_key,
+                false,
+                false, // Agave demotes executable accounts to read-only
+                &mut exec_lamports,
+                &mut exec_data,
+                &loader_owner,
+                true,
+                0,
+            );
+            let treasury_info = AccountInfo::new(
+                &treasury_key,
+                false,
+                true,
+                &mut treasury_lamports,
+                &mut treasury_data,
+                &sys_owner,
+                false,
+                0,
+            );
+
+            assert_eq!(
+                process_emergency_task(&task_info, &exec_client, None, ZERO_BYTE_RENT, 0)
+                    .unwrap_err(),
+                ShillbotError::InvalidPayoutTarget.into()
+            );
+
+            let res = process_emergency_task(
+                &task_info,
+                &exec_client,
+                Some(&treasury_info),
+                ZERO_BYTE_RENT,
+                0,
+            )
+            .expect("executable client must route through treasury fallback")
+            .expect("task must not be skipped");
+            assert_eq!(res, (8, None));
+            assert_eq!(task_info.lamports(), 0);
+            assert!(task_info.data_is_empty());
+            assert_eq!(task_info.owner, &sys_owner);
+            assert_eq!(exec_client.lamports(), 1_141_440);
+            assert_eq!(treasury_info.lamports(), 17_500_000);
+        }
+
+        // 3) Anti-grief: normal creditable client passed read-only MUST revert even if treasury is present.
+        {
+            let task = sample_task(9, client_key, Pubkey::default(), TaskState::Open);
+            let mut task_lamports = 12_500_000u64;
+            let mut task_data = serialize_task(&task);
+            let mut ro_client_lamports = 2_000_000u64;
+            let mut ro_client_data = vec![];
+            let mut treasury_lamports = 5_000_000u64;
+            let mut treasury_data = vec![];
+
+            let prog_owner = crate::ID;
+            let task_info = AccountInfo::new(
+                &task_key,
+                false,
+                true,
+                &mut task_lamports,
+                &mut task_data,
+                &prog_owner,
+                false,
+                0,
+            );
+            let ro_client = AccountInfo::new(
+                &client_key,
+                false,
+                false,
+                &mut ro_client_lamports,
+                &mut ro_client_data,
+                &sys_owner,
+                false,
+                0,
+            );
+            let treasury_info = AccountInfo::new(
+                &treasury_key,
+                false,
+                true,
+                &mut treasury_lamports,
+                &mut treasury_data,
+                &sys_owner,
+                false,
+                0,
+            );
+
+            assert_eq!(
+                process_emergency_task(
+                    &task_info,
+                    &ro_client,
+                    Some(&treasury_info),
+                    ZERO_BYTE_RENT,
+                    0,
+                )
+                .unwrap_err(),
+                ShillbotError::InvalidPayoutTarget.into()
+            );
+        }
+    }
+
+    #[test]
+    fn p1_06_split_pair_end_handles_trailing_agent_state_and_fallback_treasury_orders() {
+        let program_id = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+        let task_key = Pubkey::new_unique();
+        let client_key = Pubkey::new_unique();
+        let agent_key = Pubkey::new_unique();
+        let treasury_key = Pubkey::new_unique();
+        let (agent_pda, bump) =
+            Pubkey::find_program_address(&[b"agent_state", agent_key.as_ref()], &program_id);
+
+        let task = sample_task(1, client_key, agent_key, TaskState::Claimed);
+        let agent_state = AgentState {
+            agent: agent_key,
+            claimed_count: 1,
+            total_completed: 0,
+            total_earned: 0,
+            total_score_sum: 0,
+            total_tasks_claimed: 1,
+            total_challenges_lost: 0,
+            last_strike_at: 0,
+            bump,
+        };
+
+        let mut tl1 = 10_000_000u64;
+        let mut td1 = serialize_task(&task);
+        let mut cl1 = 1_000_000u64;
+        let mut cd1 = vec![];
+        let mut trl1 = 5_000_000u64;
+        let mut trd1 = vec![];
+        let mut agl1 = 1_000_000u64;
+        let mut agd1 = serialize_agent_state(&agent_state);
+
+        // [task, client, treasury, agent_state] -> pair_end = 2
+        let order_a = vec![
+            AccountInfo::new(&task_key, false, true, &mut tl1, &mut td1, &program_id, false, 0),
+            AccountInfo::new(&client_key, false, false, &mut cl1, &mut cd1, &sys_owner, true, 0),
+            AccountInfo::new(&treasury_key, false, true, &mut trl1, &mut trd1, &sys_owner, false, 0),
+            AccountInfo::new(&agent_pda, false, true, &mut agl1, &mut agd1, &program_id, false, 0),
+        ];
+        assert_eq!(split_pair_end(&order_a, &program_id, &treasury_key).unwrap(), 2);
+
+        // [task, client, agent_state, treasury] -> pair_end = 2
+        let mut tl2 = 10_000_000u64;
+        let mut td2 = serialize_task(&task);
+        let mut cl2 = 1_000_000u64;
+        let mut cd2 = vec![];
+        let mut trl2 = 5_000_000u64;
+        let mut trd2 = vec![];
+        let mut agl2 = 1_000_000u64;
+        let mut agd2 = serialize_agent_state(&agent_state);
+        let order_b = vec![
+            AccountInfo::new(&task_key, false, true, &mut tl2, &mut td2, &program_id, false, 0),
+            AccountInfo::new(&client_key, false, false, &mut cl2, &mut cd2, &sys_owner, true, 0),
+            AccountInfo::new(&agent_pda, false, true, &mut agl2, &mut agd2, &program_id, false, 0),
+            AccountInfo::new(&treasury_key, false, true, &mut trl2, &mut trd2, &sys_owner, false, 0),
+        ];
+        assert_eq!(split_pair_end(&order_b, &program_id, &treasury_key).unwrap(), 2);
+
+        // [task, treasury] (treasury itself IS the task client) -> pair_end = 2
+        let mut tl3 = 10_000_000u64;
+        let mut td3 = serialize_task(&task);
+        let mut trl3 = 5_000_000u64;
+        let mut trd3 = vec![];
+        let order_c = vec![
+            AccountInfo::new(&task_key, false, true, &mut tl3, &mut td3, &program_id, false, 0),
+            AccountInfo::new(&treasury_key, false, true, &mut trl3, &mut trd3, &sys_owner, false, 0),
+        ];
+        assert_eq!(split_pair_end(&order_c, &program_id, &treasury_key).unwrap(), 2);
     }
 }

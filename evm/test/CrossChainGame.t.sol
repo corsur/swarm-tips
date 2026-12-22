@@ -52,6 +52,7 @@ contract CrossChainGameTest is Test {
     function setUp() public {
         // Realistic 2026 unix time so quote/deadline math never underflows
         // against Foundry's default block.timestamp of 1.
+        vm.chainId(84532);
         vm.warp(1_765_000_000);
         operatorSigner = vm.addr(operatorPk);
         localSession = vm.addr(localSessionPk);
@@ -1379,6 +1380,18 @@ contract CrossChainGameTest is Test {
 
         vm.store(address(game), keccak256(abi.encode(probeId, uint256(16))), bytes32(uint256(1)));
         assertTrue(game.mirrorLockClamped(probeId), "slot 16: mirrorLockClamped");
+
+        vm.store(address(game), keccak256(abi.encode(probeId, uint256(17))), bytes32(uint256(900)));
+        assertEq(game.matchSkewMarginSecs(probeId), 900, "slot 17: matchSkewMarginSecs");
+
+        vm.store(address(game), keccak256(abi.encode(probeId, uint256(18))), bytes32(uint256(1234)));
+        assertEq(game.matchShortfallWei(probeId), 1234, "slot 18: matchShortfallWei");
+
+        vm.store(address(game), keccak256(abi.encode(player, uint256(19))), bytes32(uint256(5678)));
+        assertEq(game.shortfallOwed(player), 5678, "slot 19: shortfallOwed");
+
+        vm.store(address(game), bytes32(uint256(20)), bytes32(uint256(9999)));
+        assertEq(game.totalShortfallWei(), 9999, "slot 20: totalShortfallWei");
     }
 
     /// Cross-chain clock-skew / late-supersede float-drain regression test:
@@ -1961,31 +1974,130 @@ contract CrossChainGameTest is Test {
         vm.expectRevert(CrossChainGame.PoolInsufficient.selector);
         game.lockTranche(certClamped, _sign(operatorPk, CertLib.matchLiveDigest(certClamped)));
 
+        // P0-06: Outside the exclusive mirror window (now <= fundDeadline - 2*SKEW),
+        // even operatorSigner MUST NOT clamp trancheWei (reverts PoolInsufficient).
+        vm.prank(operatorSigner);
+        vm.expectRevert(CrossChainGame.PoolInsufficient.selector);
+        game.lockTranche(certClamped, _sign(operatorPk, CertLib.matchLiveDigest(certClamped)));
+
+        // Warp into the exclusive mirror window (fundDeadline - 2*SKEW, fundDeadline].
+        (,,,,,,,,, uint64 fundDeadlineClamped,,,,,,,) = game.matches(idClamped);
+        vm.warp(fundDeadlineClamped - SKEW);
+
         uint256 totalPoolBefore = game.poolFree() + game.poolLocked();
+        vm.expectEmit(true, false, false, true, address(game));
+        emit CrossChainGame.MirrorLockClamped(idClamped, STAKE, partialFree);
         vm.prank(operatorSigner);
         game.lockTranche(certClamped, _sign(operatorPk, CertLib.matchLiveDigest(certClamped)));
         assertEq(uint8(_status(idClamped)), uint8(CrossChainGame.Status.Locked));
         assertTrue(game.mirrorLockClamped(idClamped), "clamped flag set");
+        assertEq(game.matchShortfallWei(idClamped), STAKE - partialFree, "shortfall recorded");
         (,,,,,,,, uint128 recordedTranche,,,,,,,,) = game.matches(idClamped);
         assertEq(recordedTranche, partialFree, "trancheWei clamped to available poolFree");
         assertEq(game.poolFree(), 0);
         assertEq(game.poolFree() + game.poolLocked(), totalPoolBefore, "pool total strictly conserved");
 
-        // Even with poolFree == 0, operator mirror-lock succeeds with trancheWei == 0 (blocking refundNoCert).
+        // Even with poolFree == 0, operator mirror-lock in exclusive window succeeds with trancheWei == 0.
+        vm.expectEmit(true, false, false, true, address(game));
+        emit CrossChainGame.MirrorLockClamped(idClampedZero, STAKE, 0);
         vm.prank(operatorSigner);
         game.lockTranche(certClampedZero, _sign(operatorPk, CertLib.matchLiveDigest(certClampedZero)));
         assertEq(uint8(_status(idClampedZero)), uint8(CrossChainGame.Status.Locked));
         assertTrue(game.mirrorLockClamped(idClampedZero));
+        assertEq(game.matchShortfallWei(idClampedZero), STAKE);
         (,,,,,,,, uint128 zeroTranche,,,,,,,,) = game.matches(idClampedZero);
         assertEq(zeroTranche, 0);
 
-        // Settling LoseAll (P2 wins when local is P1) on the clamped match succeeds with original cert
-        // (leg.tranche == STAKE >= m.trancheWei == partialFree) and reimburses pool cleanly!
+        // Settling LoseAll (P2 wins when local is P1) on the clamped match clears pending shortfall
+        // and reimburses pool cleanly!
         CertLib.OutcomeCert memory ocLose =
             _outcome(idClamped, CertLib.matchLiveDigest(certClamped), CertLib.HETERO_P2_WINS);
         game.settle(certClamped, ocLose, _liveSigs(certClamped), _ocSigs(ocLose));
         assertEq(uint8(_status(idClamped)), uint8(CrossChainGame.Status.Settled));
+        assertEq(game.matchShortfallWei(idClamped), 0, "LoseAll clears pending shortfall");
+        assertEq(game.totalShortfallWei(), 0, "no player shortfall realized on LoseAll");
         assertEq(game.poolFree(), partialFree + STAKE, "pool recovered clamped tranche + loser stake");
+
+        // Settling WinAll on idClampedZero (where trancheWei == 0, shortfall == STAKE) records
+        // player shortfall and blocks poolWithdraw until fully reimbursed via claimShortfall!
+        CertLib.OutcomeCert memory ocWin =
+            _outcome(idClampedZero, CertLib.matchLiveDigest(certClampedZero), CertLib.HETERO_P1_WINS);
+        game.settle(certClampedZero, ocWin, _liveSigs(certClampedZero), _ocSigs(ocWin));
+        assertEq(game.shortfallOwed(player), STAKE, "winner shortfall tracked on-chain");
+        assertEq(game.totalShortfallWei(), STAKE, "totalShortfallWei tracks aggregate owed");
+
+        // Operator CANNOT withdraw from poolFree while totalShortfallWei > 0!
+        vm.prank(owner);
+        vm.expectRevert(CrossChainGame.ShortfallOutstanding.selector);
+        game.poolWithdraw(1);
+
+        // Permissionless claimShortfall pays player exact STAKE from poolFree and unlocks poolWithdraw.
+        uint256 playerBalBefore = player.balance;
+        game.claimShortfall(player);
+        assertEq(player.balance - playerBalBefore, STAKE, "winner reimbursed exact shortfall");
+        assertEq(game.shortfallOwed(player), 0);
+        assertEq(game.totalShortfallWei(), 0);
+
+        vm.prank(owner);
+        game.poolWithdraw(1);
+    }
+
+    function test_P1_06_poolDepositRestrictedToOwnerOrOperator() public {
+        vm.deal(player, 1 ether);
+        vm.prank(player);
+        vm.expectRevert(CrossChainGame.UnauthorizedPoolFunder.selector);
+        game.poolDeposit{value: 0.1 ether}();
+
+        uint256 before = game.poolFree();
+        vm.deal(operatorSigner, 1 ether);
+        vm.prank(operatorSigner);
+        game.poolDeposit{value: 0.1 ether}();
+        assertEq(game.poolFree(), before + 0.1 ether, "operatorSigner may fund pool");
+
+        vm.prank(owner);
+        game.poolDeposit{value: 0.2 ether}();
+        assertEq(game.poolFree(), before + 0.3 ether, "owner may fund pool");
+    }
+
+    function test_P1_06_skewMarginSecsSnapshottedAtFundProtectsRefundNoCert() public {
+        bytes32 id = keccak256("p1-06-skew-snapshot");
+        _fund(id, true);
+        (,,,,,,,,, uint64 fundDeadline,,,,,,,) = game.matches(id);
+        assertEq(game.matchSkewMarginSecs(id), SKEW, "skew snapshotted at createMatch");
+
+        // Owner doubles live skewMarginSecs after match is funded.
+        vm.prank(owner);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 5 * SKEW, 2 * SKEW);
+
+        // Still blocked at fundDeadline + 2*SKEW (snapshotted), succeeds at +1 (unaffected by live 2*SKEW!).
+        vm.warp(uint256(fundDeadline) + 2 * uint256(SKEW));
+        vm.expectRevert(CrossChainGame.DeadlineNotReached.selector);
+        game.refundNoCert(id);
+
+        vm.warp(uint256(fundDeadline) + 2 * uint256(SKEW) + 1);
+        game.refundNoCert(id);
+        assertEq(uint8(_status(id)), uint8(CrossChainGame.Status.RefundedNoCert));
+    }
+
+    function test_P2_06_chainTaggedUpgradeableValidatesBlockChainId() public {
+        // block.chainid is 84532 in setUp; wrong chainTag MUST revert BadChainTag.
+        bytes memory badChainInit = abi.encodeCall(
+            CrossChainGame.initialize,
+            (
+                keccak256("eip155:1"),
+                owner,
+                operatorSigner,
+                treasury,
+                SPLIT_BPS,
+                STAKE,
+                MAX_TRANCHE,
+                DAILY_CAP,
+                CLAIM_WINDOW,
+                SKEW
+            )
+        );
+        vm.expectRevert(abi.encodeWithSignature("BadChainTag()"));
+        new ERC1967Proxy(address(impl), badChainInit);
     }
 }
 

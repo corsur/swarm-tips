@@ -20,6 +20,12 @@ pub const MIN_ADVANCE_LAMPORTS: u64 = 1_000_000;
 /// matching `programs/extension-registry/src/constants.rs::MIN_BOND_LAMPORTS`.
 pub const MIN_EXTENSION_BOND_LAMPORTS: u64 = 1_000_000;
 
+/// Minimum maturity window (24 hours = 86,400 seconds) that MUST elapse after
+/// `open_advance` (`opened_at`) before `mark_default` can be invoked (P2-03),
+/// preventing a malicious backer from emitting an instant same-block default
+/// smear before the recipient has a chance to earn and recoup.
+pub const MIN_DEFAULT_MATURITY_SECS: i64 = 86_400;
+
 /// Lifecycle state of an `extension-credit` `Advance` vault.
 ///
 /// On-chain, an existing `Advance` PDA is `Active` while `recouped_lamports < principal_lamports`
@@ -484,6 +490,16 @@ pub fn can_sweep_surplus_on_close(
         CreditabilityDisposition::RetainSubRentDust
         | CreditabilityDisposition::RedirectToFallback => true,
     }
+}
+
+/// Pure Aeneas-clean check that an advance has reached the minimum maturity
+/// window (`opened_at + MIN_DEFAULT_MATURITY_SECS`) before `mark_default`
+/// may be called (P2-03).
+pub fn is_default_mature(opened_at: i64, now: i64) -> Result<bool, ExtensionCreditCoreError> {
+    let matures_at = opened_at
+        .checked_add(MIN_DEFAULT_MATURITY_SECS)
+        .ok_or(ExtensionCreditCoreError::ArithmeticOverflow)?;
+    Ok(now >= matures_at)
 }
 
 #[cfg(test)]
@@ -982,5 +998,33 @@ mod tests {
             ZERO_BYTE_RENT,
             ZERO_BYTE_RENT
         ));
+    }
+
+    #[test]
+    fn p2_03_is_default_mature_enforces_24h_boundary_and_overflow_safety() {
+        let opened_at: i64 = 1_765_000_000;
+        assert_eq!(is_default_mature(opened_at, opened_at), Ok(false));
+        assert_eq!(
+            is_default_mature(
+                opened_at,
+                opened_at
+                    .checked_add(MIN_DEFAULT_MATURITY_SECS)
+                    .unwrap()
+                    .checked_sub(1)
+                    .unwrap()
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            is_default_mature(
+                opened_at,
+                opened_at.checked_add(MIN_DEFAULT_MATURITY_SECS).unwrap()
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            is_default_mature(i64::MAX, i64::MAX),
+            Err(ExtensionCreditCoreError::ArithmeticOverflow)
+        );
     }
 }

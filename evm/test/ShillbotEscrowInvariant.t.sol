@@ -303,7 +303,8 @@ contract Handler is Test {
                 challengeBondMultiplier: newBondMult,
                 bondSlashTreasuryBps: newSlashBps,
                 minEscrowWei: newMinEscrow,
-                maxEscrowWei: 100 ether
+                maxEscrowWei: 100 ether,
+                maxConcurrentClaims: 10
             })
         );
         activeAttesterPk = newPk;
@@ -374,7 +375,8 @@ contract ShillbotEscrowInvariantTest is Test {
                 challengeBondMultiplier: 2,
                 bondSlashTreasuryBps: 5000,
                 minEscrowWei: 0.001 ether,
-                maxEscrowWei: 100 ether
+                maxEscrowWei: 100 ether,
+                maxConcurrentClaims: 10
             })
         );
         handler = new Handler(esc, owner, treasury);
@@ -450,7 +452,8 @@ contract ShillbotEscrowPaymentFuzz is Test {
             challengeBondMultiplier: 2,
             bondSlashTreasuryBps: 5000,
             minEscrowWei: 0.001 ether,
-            maxEscrowWei: 100 ether
+            maxEscrowWei: 100 ether,
+                maxConcurrentClaims: 10
         });
     }
 

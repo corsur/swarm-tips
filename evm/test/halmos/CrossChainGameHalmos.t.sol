@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {CrossChainGame} from "../../src/CrossChainGame.sol";
 import {CertLib} from "../../src/CertLib.sol";
 import {ERC1967Proxy} from "../../lib/openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol";
@@ -10,7 +11,7 @@ import {ERC1967Proxy} from "../../lib/openzeppelin-contracts/contracts/proxy/ERC
 /// @notice Uses standard typed symbolic parameters and pre-signed concrete
 ///         digests (whose preimages exclude symbolic economic knobs like
 ///         `stakeWei` on `createMatch` and `treasurySplitBps` on `settle`) so
-///         both `halmos --contract 'Halmos$'` and Foundry (`forge test`) prove
+///         both `FOUNDRY_PROFILE=halmos halmos --contract 'Halmos$'` and Foundry (`forge test`) prove
 ///         conservation, double-claim impossibility, and winner payout caps.
 contract CrossChainGameHalmos is Test {
     CrossChainGame internal game;
@@ -23,7 +24,7 @@ contract CrossChainGameHalmos is Test {
     address internal constant TREASURY = address(0x2002);
     address internal constant PLAYER = address(0x2003);
 
-    bytes32 internal constant CHAIN_TAG = keccak256("eip155:84532");
+    bytes32 internal chainTag;
     bytes32 internal constant MATCH_ID = keccak256("halmos-xmatch-1");
     bytes32 internal constant R_MATCHUP = bytes32(uint256(0xE1));
     // Precomputed sha256(abi.encodePacked(R_MATCHUP)) to avoid Halmos 0.3's Z3
@@ -55,6 +56,7 @@ contract CrossChainGameHalmos is Test {
 
     function setUp() public {
         vm.warp(BASE_TS);
+        chainTag = keccak256(abi.encodePacked("eip155:", Strings.toString(block.chainid)));
         operatorSigner = vm.addr(OPERATOR_PK);
         localSession = vm.addr(LOCAL_PK);
         counterSession = vm.addr(COUNTER_PK);
@@ -63,7 +65,7 @@ contract CrossChainGameHalmos is Test {
         bytes memory init = abi.encodeCall(
             CrossChainGame.initialize,
             (
-                CHAIN_TAG,
+                chainTag,
                 OWNER,
                 operatorSigner,
                 TREASURY,
@@ -110,7 +112,7 @@ contract CrossChainGameHalmos is Test {
                 tranche: DEFAULT_TRANCHE
             }),
             legB: CertLib.Leg({
-                chainTag: CHAIN_TAG,
+                chainTag: chainTag,
                 contractId: bytes32(uint256(uint160(address(game)))),
                 player: bytes32(uint256(uint160(PLAYER))),
                 sessionKey: localSession,

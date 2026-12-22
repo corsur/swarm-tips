@@ -2,6 +2,7 @@ use crate::lexer::{
     extract_imports, forbidden_token, forbidden_token_with_line, has_unclosed_delimiters,
     import_allowed, is_allowed_open_directive_line, is_ident_continue_char,
     is_valid_lean_decl_ident, module_matches_root, reserved_namespace_violation,
+    reserved_qualified_declaration_violation,
     scan_lean_comments_closed, strip_lean_comments, PROOF_FORBIDDEN, PROOF_FORBIDDEN_TWO_STAGE,
     STATEMENT_FORBIDDEN,
 };
@@ -128,6 +129,18 @@ fn validate_request_sources(
                 "proof contains reserved or invalid `namespace {bad_ns}` on line {line_no}"
             )));
         }
+    }
+    if let Some((bad_decl, line_no)) = reserved_qualified_declaration_violation(&cleaned_full_stmt)
+    {
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement declares reserved symbol `{bad_decl}` on line {line_no} — malformed LeanProof campaign"
+        )));
+    }
+    if let Some((bad_decl, line_no)) = reserved_qualified_declaration_violation(&cleaned_full_proof)
+    {
+        return Err(ValidationReject::Fail(format!(
+            "proof declares reserved symbol `{bad_decl}` on line {line_no}"
+        )));
     }
     if find_declaration_signature(&cleaned_full_proof, &req.statement_def).is_some()
         || find_declaration_signature(&cleaned_full_proof, GUARD_THEOREM).is_some()
@@ -605,6 +618,11 @@ pub fn validate_and_compose_target_statement(
             "statement contains reserved or invalid `namespace {bad_ns}` on line {line_no} — malformed LeanProof campaign"
         ));
     }
+    if let Some((bad_decl, line_no)) = reserved_qualified_declaration_violation(&cleaned_full) {
+        return Err(format!(
+            "statement declares reserved symbol `{bad_decl}` on line {line_no} — malformed LeanProof campaign"
+        ));
+    }
 
     let (statement_imports, statement_body) = match mode {
         CheckMode::SelfContained => {
@@ -708,6 +726,11 @@ pub fn validate_lake_project_lean_file(
     if let Some((bad_ns, line_no)) = reserved_namespace_violation(&cleaned) {
         return Err(format!(
             "{rel_path}: proof contains reserved or invalid `namespace {bad_ns}` on line {line_no}"
+        ));
+    }
+    if let Some((bad_decl, line_no)) = reserved_qualified_declaration_violation(&cleaned) {
+        return Err(format!(
+            "{rel_path}: proof declares reserved symbol `{bad_decl}` on line {line_no}"
         ));
     }
     if find_declaration_signature(&cleaned, statement_def).is_some()

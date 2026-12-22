@@ -245,6 +245,7 @@ async function main(): Promise<void> {
     .remainingAccounts([
       { pubkey: taskPda, isWritable: true, isSigner: false },
       { pubkey: client.publicKey, isWritable: true, isSigner: false },
+      { pubkey: agentStatePda, isWritable: true, isSigner: false },
     ])
     .signers([client])
     .rpc({ commitment: "confirmed" });

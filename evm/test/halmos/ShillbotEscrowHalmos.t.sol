@@ -10,7 +10,7 @@ import {PayoutReference} from "../helpers/PayoutReference.sol";
 
 /// @title ShillbotEscrowHalmos — symbolic verification proofs for Halmos (`check_*`)
 /// @notice Uses standard typed symbolic function parameters (zero extra Halmos
-///         cheatcode dependencies) so both `halmos --contract 'Halmos$'` and
+///         cheatcode dependencies) so both `FOUNDRY_PROFILE=halmos halmos --contract 'Halmos$'` and
 ///         Foundry (`forge test`) compile and validate these properties cleanly.
 contract ShillbotEscrowHalmos is Test {
     ShillbotEscrow internal esc;
@@ -90,7 +90,8 @@ contract ShillbotEscrowHalmos is Test {
             challengeBondMultiplier: 2,
             bondSlashTreasuryBps: slashBps,
             minEscrowWei: MIN_ESCROW,
-            maxEscrowWei: MAX_ESCROW
+            maxEscrowWei: MAX_ESCROW,
+            maxConcurrentClaims: 10
         });
     }
 

@@ -51,7 +51,8 @@ contract DeployShillbotEscrowScript is Script {
             challengeBondMultiplier: vm.envUint("SHILLBOT_ESCROW_BOND_MULTIPLIER").toUint8(),
             bondSlashTreasuryBps: vm.envUint("SHILLBOT_ESCROW_BOND_SLASH_TREASURY_BPS").toUint16(),
             minEscrowWei: vm.envUint("SHILLBOT_ESCROW_MIN_ESCROW_WEI").toUint128(),
-            maxEscrowWei: vm.envUint("SHILLBOT_ESCROW_MAX_ESCROW_WEI").toUint128()
+            maxEscrowWei: vm.envUint("SHILLBOT_ESCROW_MAX_ESCROW_WEI").toUint128(),
+            maxConcurrentClaims: vm.envOr("SHILLBOT_ESCROW_MAX_CONCURRENT_CLAIMS", uint256(10)).toUint8()
         });
 
         vm.startBroadcast();

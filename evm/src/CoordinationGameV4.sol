@@ -518,7 +518,10 @@ contract CoordinationGameV4 is
     ///      opened without funding (or re-opened when the key is already funded).
     function _fundSession(address sessionKey, uint256 amount) private {
         if (amount == 0) return;
-        (bool ok,) = payable(sessionKey).call{value: amount}("");
+        bool ok;
+        assembly ("memory-safe") {
+            ok := call(gas(), sessionKey, amount, 0, 0, 0, 0)
+        }
         require(ok, "gas fund failed");
     }
 

@@ -5,11 +5,21 @@ use crate::events::AdvanceDefaulted;
 use crate::state::Advance;
 use crate::transfers::transfer_lamports;
 
+/// Enforces the minimum maturity window (`MIN_DEFAULT_MATURITY_SECS`) before a
+/// backer can declare default on an advance (P2-03).
+pub(crate) fn check_default_maturity(created_at: i64, now: i64) -> Result<()> {
+    let mature = extension_credit_core::is_default_mature(created_at, now)
+        .map_err(|err| error!(ExtensionCreditError::from(err)))?;
+    require!(mature, ExtensionCreditError::DefaultMaturityNotReached);
+    Ok(())
+}
+
 /// Backer marks a default: sweep routed earnings to itself (strictly less than
 /// outstanding principal), then close (the backer eats the unrecouped remainder;
 /// the rent returns to the backer). Rejected once fully recouped or when
 /// available balance already covers remaining principal (`SOL-02`) — use
-/// `route_and_recoup` + `close_advance`. CEI: checks → record (effect) → sweep
+/// `route_and_recoup` + `close_advance` — or before the minimum 24h maturity
+/// window has elapsed (`P2-03`). CEI: checks → record (effect) → sweep
 /// (interaction) → close at exit.
 pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     let advance_ai = ctx.accounts.advance.to_account_info();
@@ -21,6 +31,7 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
     let recipient = ctx.accounts.advance.recipient;
     let advance_lamports = ctx.accounts.advance.advance_lamports;
     let recouped_lamports = ctx.accounts.advance.recouped_lamports;
+    let created_at = ctx.accounts.advance.created_at;
 
     // Checks + split plan via Aeneas-extracted `extension-credit-core`,
     // cross-checked against `protocol-math` (enforces `available < outstanding`).
@@ -47,6 +58,10 @@ pub fn mark_default(ctx: Context<MarkDefault>) -> Result<()> {
             && plan.remaining_balance == split.remaining_balance,
         ExtensionCreditError::ArithmeticOverflow
     );
+
+    // Enforce minimum maturity window after `AlreadyFullyRecouped` / ownership checks (P2-03).
+    let now = Clock::get()?.unix_timestamp;
+    check_default_maturity(created_at, now)?;
 
     let to_backer = plan.to_backer;
 
@@ -99,6 +114,30 @@ mod tests {
     use super::*;
     use anchor_lang::solana_program::bpf_loader_upgradeable;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn p2_03_check_default_maturity_rejects_fresh_advance_and_allows_after_24h() {
+        let created_at: i64 = 1_765_000_000;
+        let maturity = crate::constants::MIN_DEFAULT_MATURITY_SECS;
+
+        assert_eq!(
+            check_default_maturity(created_at, created_at).unwrap_err(),
+            ExtensionCreditError::DefaultMaturityNotReached.into()
+        );
+        assert_eq!(
+            check_default_maturity(
+                created_at,
+                created_at
+                    .checked_add(maturity)
+                    .unwrap()
+                    .checked_sub(1)
+                    .unwrap()
+            )
+            .unwrap_err(),
+            ExtensionCreditError::DefaultMaturityNotReached.into()
+        );
+        assert!(check_default_maturity(created_at, created_at.checked_add(maturity).unwrap()).is_ok());
+    }
 
     #[test]
     fn f_p0_04_mark_default_try_accounts_accepts_executable_readonly_recipient() {
