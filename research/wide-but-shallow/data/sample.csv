@@ -26,7 +26,7 @@ num,family,scheme,proven
 258,math-bit,tail,False
 262,sql,tail,False
 269,topo-sort,relaxation,True
-270,bst,dp,True
+270,bst,bisection,True
 278,binary-search,bisection,True
 284,design,tail,False
 314,bfs,relaxation,True
@@ -49,7 +49,7 @@ num,family,scheme,proven
 647,string-other,fold,True
 670,greedy,tail,False
 719,binary-search,bisection,True
-736,string-other,fold,True
+736,string-other,dp,True
 759,merge-intervals,fold,True
 815,bfs,relaxation,True
 939,hashing,fold,True

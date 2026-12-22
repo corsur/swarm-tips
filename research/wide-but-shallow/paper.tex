@@ -36,21 +36,25 @@ Those ``patterns'' are really \textbf{four underlying ideas}: a single left-to-r
 pass (a \emph{fold}), divide-and-solve recursion (dynamic programming), spreading information across a graph
 until it settles, and binary search. To put a number on this without hand-waving, we take a
 \emph{pre-registered} random sample of 100 problems and, for each, prove with the Lean proof assistant that a
-standard accepted solution really is one of the four ideas. \textbf{71 of the 100 carry such a proof} (69
-machine-checked here, 2 citing existing formal proofs); the other 29 are a genuine ``tail'' that fits no
-single idea. Every classification was checked against the problem's published editorial. So about
-\textbf{three-quarters of interview problems reduce to four ideas}, each backed by a
-machine-checked proof, and the single pass is the most
+standard accepted solution really is one of the four ideas. \textbf{71 of the 100 are classified as one of the four ideas} (69
+building Lean~4 certificates here, 2 citing existing formal proofs); the other 29 are a genuine ``tail'' that fits no
+single idea. Under our hardened mechanical gate (\texttt{Gate.lean}, rejecting bare definitional \texttt{rfl}
+unfolding and requiring an explicit scheme predicate in \texttt{cls}), \textbf{45 of the 69 Lean certificates}
+strictly conform (47/100 including the 2 cited formalizations), while the remaining 24 prove problem-specific
+recurrence/helper identities (11 bare-\texttt{rfl} and 13 non-\texttt{rfl}) queued for explicit-predicate
+refactoring. Every classification was checked against the problem's published editorial. So about
+\textbf{three-quarters of interview problems reduce to four ideas}, and the single pass is the most
 common---many tricks taught as unrelated (prefix sums, the XOR trick, a hash ``seen set,'' reversing a list,
 the sliding window) are the \emph{same} pass, differing only in what running value they carry. Separately,
-the seven firms ask almost the same mix: on a $0$-to-$1$ scale of how differently
-they ask (bias-corrected Cram\'er's \V, where $0$ is identical), they score just $0.091$,
-above the $0.065$ that sampling noise alone would
-produce but far below ``moderate''---six of the seven are statistically indistinguishable, and only Uber
-stands out (it leans on graph problems). We describe which problems are \emph{commonly asked}, not how hard
-they are or whether company-specific drilling pays off. In short: interview problems are \emph{wide on the
-surface but shallow underneath}, and essentially one shared syllabus covers nearly every company. All derived
-data and proofs are released; the raw scrape is withheld per the platform's terms.
+the seven firms ask a largely similar mix: across unweighted top-200 lists ($n = 1{,}400$ entries over 548
+distinct problems, $df^* = 4$), uncorrected Cram\'er's \V\ is $0.112$ (vs.\ sampling-noise floor $0.065$) and
+Bergsma bias-corrected \V\ is $0.091$ (problem-clustered 95\% CI $[0.060, 0.122]$)---a \emph{small} effect
+under $df^*$-scaled Cohen cutoffs ($0.05/0.15/0.25$) bounded strictly below ``medium'' ($0.150$). After
+Benjamini--Hochberg FDR across all 21 firm pairs, only Uber differs significantly ($6/6$ pairs, $q \le 0.0086$),
+while all $15/15$ pairs among the other six firms are statistically indistinguishable ($q \ge 0.287$). We describe
+which problems are \emph{commonly asked}, not how hard they are or whether company-specific drilling pays off.
+All aggregated/anonymized contingency data and proofs are released; the raw per-problem scrape is withheld per
+the platform's terms.
 \end{abstract}
 
 \section{Two myths}
@@ -88,11 +92,14 @@ standard accepted solution really is one of the four ideas (Section~\ref{sec:lea
 the fraction of proofs that succeed. A rule written in advance (Appendix~\ref{sec:rule}) picks
 only which idea to attempt first --- it never decides whether a problem counts. The second
 question is the \emph{company} comparison: do firms ask different mixes? For this we count how
-often each firm asks problems of each idea --- a seven-by-four table with $n=1{,}400$
-asked-problem entries --- and measure how different the seven rows are
-(Section~\ref{sec:result}). The comparison is repeated over the finer twenty families as a
-robustness check, and every difference measure is bias-corrected~\cite{bergsma13} and reported
-with uncertainty.
+many problems of each idea (plus the tail) appear on each firm's top-200 list --- an unweighted
+(\texttt{weight = 1.0} per firm--problem appearance) seven-by-five table with $n=1{,}400$
+entries spanning 548 distinct problems in the pooled ``all'' window (769 distinct problems across
+all five recency windows) --- and measure how different the seven rows are
+(Section~\ref{sec:result}). The comparison is repeated over the finer twenty surface families as a
+robustness check; every difference measure is reported alongside raw \V\ vs.\ its pure-noise
+floor, Bergsma bias-corrected \V~\cite{bergsma13}, problem-clustered bootstrap uncertainty, and
+Benjamini--Hochberg FDR pairwise adjustment.
 
 \section{Result: four ideas, not dozens}
 \label{sec:result}
@@ -117,10 +124,11 @@ not a scheme & --- & & design, simulation, heaps, number theory, geometry, strin
 \bottomrule
 \end{tabular}
 \caption{\footnotesize The roughly twenty surface families collapse onto four recursion schemes. On a
-pre-registered sample of 100 problems, 71 are proven to be one of the four (69 machine-checked here, 2
-cited~\cite{afp_kruskal,afp_dfs}; both graph relaxation); 29 form the genuine tail. ``Formal test'' names
-the Lean predicate each certificate proves membership in. Full method and numbers:
-Sections~\ref{sec:result}--\ref{sec:lean}.}
+pre-registered sample of 100 problems, 71 are classified as one of the four (69 building Lean~4 certificates
+here, 2 cited~\cite{afp_kruskal,afp_dfs}; both graph relaxation); 29 form the genuine tail. Under the hardened
+\texttt{Gate.lean} check, 45/69 certificates instantiate the named Lean predicate explicitly in \texttt{cls},
+while 24/69 prove problem-specific recurrence/helper identities (11 bare-\texttt{rfl}, 13 non-\texttt{rfl};
+Section~\ref{sec:lean}).}
 \label{tab:schemes}
 \end{minipage}
 \end{table}
@@ -143,16 +151,21 @@ bookkeeping, not in the computation. The remaining quarter---bespoke data struct
 ad-hoc number theory---is a genuine tail we do not force into a scheme.
 
 \paragraph{One shared syllabus.} The same data dissolve the company myth. We score how differently the firms
-ask on a standard $0$-to-$1$ scale (bias-corrected Cram\'er's \V~\cite{cramer46,bergsma13}, where $0$ means
-identical and the usual cutoffs call $0.1$ ``small'' and $0.3$ ``moderate''). Across the four ideas the firms
-score just $\V = 0.091$ (95\% bootstrap interval $[0.06,0.12]$)---small, with the whole interval well below
-``moderate,'' so the difference is genuinely bounded, not merely undetected. We report the four-idea grouping because its $0.091$ stands clear of its $0.065$ chance level
-(the score sampling noise alone would produce); the finer twenty-family score falls
-\emph{below} its own, larger chance level ($0.064$ vs.\ $0.116$)---indistinguishable from
-identical---so the finer view, if anything, makes the firms look more alike. Comparing firms two at a time, the only real differences all involve
-\textbf{Uber}, which asks more graph problems and fewer single-pass ones (its largest
-gap, versus Google, is still only ``small''; Figure~\ref{fig:resid}); \textbf{the other six firms are
-statistically indistinguishable}. One caveat: we compare the \emph{mix of problem types}, not how hard the
+ask on a standard $0$-to-$1$ scale (Cram\'er's \V~\cite{cramer46} with Bergsma bias correction~\cite{bergsma13},
+where $0$ means identical and Cohen's $df^*$-scaled cutoffs $0.1/\sqrt{df^*}$, $0.3/\sqrt{df^*}$,
+$0.5/\sqrt{df^*}$ give $0.05$ ``small,'' $0.15$ ``medium,'' and $0.25$ ``large'' for the $7 \times 5$ scheme
+table with $df^* = 4$). Across the four ideas plus tail, uncorrected raw $\V = 0.112$ stands clear of the
+pure-noise expectation $0.065$ ($\chi^2 = 70.6$, $p = 1.8 \times 10^{-6}$), while Bergsma bias-corrected
+$\V = 0.091$ (null baseline $0.000$; problem-clustered 95\% bootstrap interval $[0.060, 0.122]$ over $M = 548$
+distinct problem clusters) is a \emph{small} effect whose entire interval stays strictly below the $df^* = 4$
+``medium'' threshold ($0.150$). Over the finer twenty-family grouping ($df^* = 6$, Cohen cutoffs
+$0.041/0.122/0.204$), raw $\V = 0.133$ similarly sits slightly above its noise floor $0.116$ ($p = 0.018$),
+with bias-corrected $\V = 0.064$ (likewise ``small,'' well below medium). Comparing firms two at a time
+($df^* = 1$, cutoffs $0.10/0.30/0.50$) with Benjamini--Hochberg FDR adjustment across all 21 pairs, the only
+significant differences all involve \textbf{Uber} ($6/6$ pairs, $q \le 0.0086$), which asks more graph problems
+and fewer single-pass ones (its largest gap, versus Google, has bias-corrected $\V = 0.288$, CI $[0.206,0.367]$,
+at the upper edge of ``small''; Figure~\ref{fig:resid}); \textbf{all $15/15$ pairs among the other six firms are
+statistically indistinguishable ($q \ge 0.287$)}. One caveat: we compare the \emph{mix of problem types}, not how hard the
 problems are or whether drilling for a specific company helps---our data cannot measure those. Within that
 scope, there is essentially one interview syllabus, and preparing differently per company is, for most firms,
 wasted effort.
@@ -182,12 +195,19 @@ example, ``this function is a single left-to-right pass''). Then, for each sampl
 it has the \emph{shape} of its idea, and it satisfies a property of the \emph{specific}
 problem---its actual grid, array, or condition. The second part gives the proof teeth: an
 abstract statement would certify the \emph{category}, not the problem. So every certificate is held to a mechanical standard: a released Lean program
-(\texttt{lake exe gate}) recomputes each verdict from the compiled proofs --- both theorems
-must be about the modelled solution itself; a kernel-checked evaluation of that solution on a
-concrete input (usually the problem's published example) must be present, which no abstract
-placeholder can supply; and only Lean's standard axioms may be used, ruling out unfinished
-proofs and compiler-trusted shortcuts. No human judgement decides whether a finished
-certificate counts.
+(\texttt{lake exe gate}, \texttt{proofs/Gate.lean}) recomputes each verdict from the compiled proofs --- both
+\texttt{cls} and \texttt{corr} must reference the modelled solution \texttt{sol}; \texttt{cls} must NOT be a
+bare definitional-unfolding \texttt{rfl} proof and must explicitly reference one of the five canonical scheme
+predicates (\texttt{IsFold}, \texttt{IsRightFold}, \texttt{Tree.fold}, \texttt{reachOp}, or
+\texttt{bisection\_threshold}); a closed kernel-checked ground test vector (\texttt{vec*}) about \texttt{sol}
+must be present; and only Lean's standard axioms may be used, ruling out unfinished proofs and compiler-trusted
+shortcuts. Auditing all 69 building sample certificates against this hardened gate splits them cleanly into
+\textbf{45/69 strictly conforming scheme-predicate certificates} (21 \texttt{IsFold}/\texttt{IsRightFold}, 10
+\texttt{Tree.fold}, 8 \texttt{reachOp}, 6 \texttt{bisection\_threshold}; 45/100 sample lower bound, 95\% Wilson
+$[36\%, 55\%]$, or 47/100 with the 2 AFP citations) and \textbf{24/69 non-conforming helper-identity
+certificates} (11 bare definitional-\texttt{rfl} \texttt{cls} proofs and 13 non-\texttt{rfl} problem-specific
+recurrence/helper identities that compile under standard axioms with valid \texttt{corr} and \texttt{vec*}
+but do not yet instantiate one of the five formal scheme predicates).
 
 Could ``streaming fold'' be so loose that everything qualifies? No, and that is itself a
 theorem: a function is a fold exactly when its answer on a longer input is determined by its
@@ -275,11 +295,13 @@ certify that an idea solves the problem
 that it is the only sensible description. \textbf{A single-sample estimate.} 71\% comes from one
 pre-registered sample, so the 95\% interval $[61\%,79\%]$, not the point value, is the honest summary; it
 errs low if anything, since the four ideas absorb some borderline ``greedy''/``simulation'' problems we left
-in the tail. \textbf{Window dependence.} The bias-corrected \V\ ranges from below its per-window chance
-level in short windows to $0.125$ at six months (still ``small''), so ``one shared syllabus''
-describes the pooled data, not every slice. \textbf{Two separate questions.} Coverage counts
-each distinct problem once; the company comparison weights by asking frequency. Both matter,
-and we keep them apart. \textbf{Shallow is not easy.} ``Same idea'' does not mean ``same difficulty''---two single-pass
+in the tail. \textbf{Window dependence.} At the scheme level ($df^* = 4$), raw \V\ sits below its noise floor in
+the sparse 30-day window ($0.112$ vs.\ $0.131$, bias-corrected $\V = 0.000$) and peaks at bias-corrected
+$\V = 0.125$ (problem-clustered 95\% CI $[0.092, 0.162]$, straddling the $df^* = 4$ medium cutoff $0.150$) at
+six months, so ``one shared syllabus'' describes the pooled data, not every slice. \textbf{Two separate
+questions.} Coverage counts each distinct problem once across the 769-problem union; the headline company
+comparison uses unweighted presence (\texttt{weight = 1.0}) in each firm's top-200 list (rank-weighted
+sensitivity requires local raw rankings). Both matter, and we keep them apart. \textbf{Shallow is not easy.} ``Same idea'' does not mean ``same difficulty''---two single-pass
 problems can differ hugely in how hard the running value is to find. We claim shallow \emph{structure}, not
 that the problems are easy.
 
@@ -297,8 +319,10 @@ All derived statistics, the pre-registration of the sampling seed
 (\texttt{PREREGISTRATION.md}, committed before the sample was drawn), the per-problem proof
 list from which the 71/100 re-derives, the editorial cross-check, and the complete Lean
 development are released at
-\url{https://github.com/corsur/swarm-tips/tree/main/research/wide-but-shallow}; the raw
-scrape alone is withheld under the platform's terms. The proofs build with
+\url{https://github.com/corsur/swarm-tips/tree/main/research/wide-but-shallow}; aggregated/anonymized company$\times$scheme contingency tables
+(\texttt{data/company\_scheme\_contingency.csv} and \texttt{data/company\_clusters\_anonymized.csv},
+with zero scraped problem IDs or rankings) are released so every statistical script runs out of the box;
+the raw per-problem scrape alone is withheld under the platform's terms. The proofs build with
 \texttt{lake build} with no gaps, \texttt{lake exe gate} recomputes every certificate
 verdict (Section~\ref{sec:lean}), and \texttt{\#print axioms} checks the standard-axioms
 claim. This paper was written by one human author

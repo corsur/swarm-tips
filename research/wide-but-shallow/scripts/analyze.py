@@ -70,17 +70,23 @@ def load_labels():
 def build_long(weight_scheme):
     raw = _raw_files()
     if not raw:
-        # Reproduce from the released derived table: frequencies.csv IS build_long('count') output
-        # (the raw per-company scrape is withheld per platform terms). Rank weighting needs the raw
-        # ranks/strata sizes, so it is unavailable in this mode; the headline uses count weighting.
-        freq = _find("frequencies.csv")
-        if not os.path.exists(freq):
-            raise SystemExit("No data/raw/*.json and no frequencies.csv to reproduce from.")
+        # Reproduce from local frequencies.csv if present, or fall back cleanly to the committed
+        # ToS-compliant anonymized cluster-contingency table (data/company_clusters_anonymized.csv,
+        # unweighted weight = 1.0, opaque shuffled cluster IDs with zero scraped problem IDs/ranks).
         if weight_scheme != "count":
-            raise SystemExit("rank-weighted reproduction needs data/raw; frequencies.csv covers the count weighting used for the headline.")
-        df = pd.read_csv(freq, dtype={"num": str})
-        df["weight"] = 1.0
-        return df
+            raise SystemExit("rank-weighted reproduction needs local data/raw; committed anonymized data covers the unweighted (weight=1.0) count mode used for the headline.")
+        freq = _find("frequencies.csv")
+        if os.path.exists(freq):
+            df = pd.read_csv(freq, dtype={"num": str})
+            df["weight"] = 1.0
+            return df
+        anon = _find("company_clusters_anonymized.csv")
+        if os.path.exists(anon):
+            df = pd.read_csv(anon, dtype={"cluster_id": str})
+            df["num"] = df["cluster_id"]
+            df["weight"] = 1.0
+            return df
+        raise SystemExit("No data/raw/*.json, frequencies.csv, or company_clusters_anonymized.csv found.")
     taxonomy = json.load(open(_find("taxonomy.json")))["families"]
     labels = load_labels()
     rows = []
@@ -158,9 +164,12 @@ def power_for_V(table, V=0.1, alpha=0.05):
     return float(1 - ncx2.cdf(crit, df, lam))
 
 
-def interp_V(v):
+def interp_V(v, df_star=1):
+    """Cohen (1988) Cramér's V magnitude bucket scaled by sqrt(df*) where df* = min(r-1, k-1)."""
+    d = float(np.sqrt(max(int(df_star), 1)))
+    s, m, l = 0.1 / d, 0.3 / d, 0.5 / d
     return ("negligible", "small", "moderate", "large")[
-        0 if v < .1 else 1 if v < .3 else 2 if v < .5 else 3]
+        0 if v < s else 1 if v < m else 2 if v < l else 3]
 
 
 # ---------- analyses ----------
@@ -181,11 +190,12 @@ def per_window(df, floor, n_perm, rng):
         asymp_p = chi2_contingency(tab.values)[1]
         pp = perm_pvalue(list(s.company), list(s.macro), list(s.weight), stat, n_perm, rng)
         pw = power_for_V(tab)
+        df_star = max(min(tab.shape[0] - 1, tab.shape[1] - 1), 1)
         out.append(dict(window=w, companies=len(keep), V=round(V, 3),
-                        size=interp_V(V), perm_p=pp, power_V0_1=round(pw, 2)))
+                        size=interp_V(V, df_star), perm_p=pp, power_V0_1=round(pw, 2)))
         print(f"\n[{w}]  companies={len(keep)}  N={int(tab.values.sum())}")
-        print(f"   chi2={stat:.1f} df={dof}  asymptotic_p={asymp_p:.2e}  permutation_p={pp:.4f}")
-        print(f"   Cramer's V = {V:.3f} ({interp_V(V)})   power(V=0.1)={pw:.2f}")
+        print(f"   chi2={stat:.1f} df={dof} (df*={df_star})  asymptotic_p={asymp_p:.2e}  permutation_p={pp:.4f}")
+        print(f"   Cramer's V = {V:.3f} ({interp_V(V, df_star)} at df*={df_star})   power(V=0.1)={pw:.2f}")
         if len(drop):
             print(f"   excluded (underpowered, <{floor}): {dict(drop)}")
     return pd.DataFrame(out)
@@ -248,7 +258,7 @@ def core_periphery(df, window, floor):
     s = sub[sub.company.isin(keep)]
     tab = s.pivot_table(index="company", columns="klass", values="weight", aggfunc="sum", fill_value=0)
     stat, p, dof, _ = chi2_contingency(tab.values)
-    share = (tab["core"] / tab.sum(1)).sort_values(ascending=False)
+    share = (tab["core"] / tab.sum(axis=1)).sort_values(ascending=False)
     print(f"   chi2={stat:.1f} df={dof} p={p:.2e}  ({'differ' if p < .05 else 'no difference'})")
     print("   algebraic-core share by company:")
     for c, v in share.items():
@@ -264,7 +274,7 @@ def pca_fig(df, window, floor, out):
     sizes = sub.groupby("company").num.nunique()
     keep = sizes[sizes >= floor].index.tolist()
     tab = contingency(sub[sub.company.isin(keep)])
-    prof = tab.div(tab.sum(1), axis=0).fillna(0)
+    prof = tab.div(tab.sum(axis=1), axis=0).fillna(0)
     if prof.shape[0] < 3:
         return
     xy = PCA(n_components=2).fit_transform(prof.values)
@@ -290,7 +300,8 @@ def main():
     rng = np.random.default_rng(args.seed)
 
     df = build_long(args.weight)
-    df.to_csv(os.path.join(HERE, "frequencies.csv"), index=False)
+    if _raw_files():
+        df.to_csv(os.path.join(args.out, "frequencies.csv"), index=False)
     print(f"weight={args.weight}  rows={len(df)}  problems={df.num.nunique()}  "
           f"companies={df.company.nunique()}  macro-families={df.macro.nunique()}")
 
@@ -299,7 +310,7 @@ def main():
     residuals_and_pairwise(df, args.window, args.floor, args.out)
     core_periphery(df, args.window, args.floor)
     pca_fig(df, args.window, args.floor, args.out)
-    print(f"\nfigures -> {args.out}/   tidy table -> frequencies.csv")
+    print(f"\nfigures -> {args.out}/")
 
 
 if __name__ == "__main__":

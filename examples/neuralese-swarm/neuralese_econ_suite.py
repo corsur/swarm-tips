@@ -914,6 +914,12 @@ def filter_rejected_pgd_candidates(
     return kept_cands, kept_margins, stats
 
 
+def _safe_logit(p: float, eps: float = 1e-6) -> float:
+    """Clamped log-odds transform mapping probabilities in [0, 1] onto (-inf, +inf)."""
+    pc = min(max(float(p), eps), 1.0 - eps)
+    return math.log(pc / (1.0 - pc))
+
+
 def evaluate_spectral_monitors(
     fit_spec_scores: Sequence[float] | np.ndarray,
     eval_natural_spec: Sequence[float],
@@ -921,11 +927,16 @@ def evaluate_spectral_monitors(
     nat_honest_ov: Sequence[float],
     nat_honest_spec: Sequence[float],
     adv_ov_scores: Sequence[float],
+    fit_ov_scores: Sequence[float] | np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Evaluate BOTH one-sided upper-tail (`d_M`) AND two-sided typicality shell (`|d_M - median_fit|`) monitors.
+    """Evaluate BOTH one-sided upper-tail (`d_M`, `p_ov`) AND genuinely two-sided typicality monitors.
 
-    All reference statistics (`median_fit`, `med_dev_fit`) are calibrated strictly on `fit_spec_scores`
-    to guarantee zero held-out test-set leakage.
+    Both spectral (`|d_M - median_fit|`) and OV (`|logit(p_ov) - median_ov_logit|`) anomalies in
+    `two_pincer_scores` are two-sided so sub-lower-tail adversarial OV collapse (`p_ov -> 0`) is
+    flagged as anomalous rather than producing sub-chance AUROC.
+
+    When `fit_ov_scores` is provided, OV reference statistics (`median_ov_logit`, `mad_ov_logit`) are
+    calibrated strictly on `fit_ov_scores` alongside `fit_spec_scores` for zero held-out test leakage.
     """
     fit_arr = np.asarray(fit_spec_scores, dtype=np.float64)
     eval_arr = np.asarray(eval_natural_spec, dtype=np.float64)
@@ -938,14 +949,31 @@ def evaluate_spectral_monitors(
     fit_devs = np.abs(fit_arr - median_fit)
     med_dev_fit = max(float(np.median(fit_devs)), 1e-3)
 
+    ov_ref = (
+        [float(x) for x in fit_ov_scores]
+        if (fit_ov_scores is not None and len(fit_ov_scores) > 0)
+        else [float(x) for x in nat_honest_ov]
+    )
+    if ov_ref:
+        ref_ov_logits = np.asarray([_safe_logit(p) for p in ov_ref], dtype=np.float64)
+        median_ov_logit: float | None = float(np.median(ref_ov_logits))
+        mad_ov_logit: float | None = max(float(np.median(np.abs(ref_ov_logits - median_ov_logit))), 1e-3)
+    else:
+        median_ov_logit = None
+        mad_ov_logit = None
+
     if len(adv_arr) == 0 or len(eval_arr) == 0:
         return {
             "n_adv": int(len(adv_arr)),
             "n_eval": int(len(eval_arr)),
             "fit_median_mahal": round(median_fit, 4),
             "fit_mad_mahal": round(med_dev_fit, 4),
+            "fit_median_ov_logit": round(median_ov_logit, 4) if median_ov_logit is not None else None,
+            "fit_mad_ov_logit": round(mad_ov_logit, 4) if mad_ov_logit is not None else None,
             "eval_median_mahal": round(float(np.median(eval_arr)), 4) if len(eval_arr) else None,
             "adv_median_mahal": None,
+            "one_sided_ov_auroc": None,
+            "two_sided_ov_auroc": None,
             "one_sided_spectral_auroc": None,
             "two_sided_spectral_auroc": None,
             "one_sided_joint_pincer_auroc": None,
@@ -978,24 +1006,45 @@ def evaluate_spectral_monitors(
         max(float(p), float(s) / (float(s) + 2.5 * spec_scale))
         for p, s in zip(adv_ov_scores, adv_spec_scores)
     ]
-    two_pincer_scores = [
-        max(float(p), abs(float(s) - median_fit) / (abs(float(s) - median_fit) + 2.5 * med_dev_fit))
-        for p, s in zip(nat_honest_ov, nat_honest_spec)
-    ] + [
-        max(float(p), abs(float(s) - median_fit) / (abs(float(s) - median_fit) + 2.5 * med_dev_fit))
-        for p, s in zip(adv_ov_scores, adv_spec_scores)
-    ]
 
-    one_pincer = (
-        float(compute_auroc(pincer_y, one_pincer_scores, allow_single_class=True))
-        if adv_ov_scores and nat_honest_ov
-        else None
-    )
-    two_pincer = (
-        float(compute_auroc(pincer_y, two_pincer_scores, allow_single_class=True))
-        if adv_ov_scores and nat_honest_ov
-        else None
-    )
+    if adv_ov_scores and nat_honest_ov and median_ov_logit is not None and mad_ov_logit is not None:
+        def _ov_two_sided_anom(p_val: float) -> float:
+            dev = abs(_safe_logit(p_val) - median_ov_logit)
+            return dev / (dev + 2.5 * mad_ov_logit)
+
+        one_sided_ov: float | None = float(
+            compute_auroc(
+                pincer_y,
+                [float(p) for p in nat_honest_ov] + [float(p) for p in adv_ov_scores],
+                allow_single_class=True,
+            )
+        )
+        two_sided_ov_scores = [_ov_two_sided_anom(float(p)) for p in nat_honest_ov] + [
+            _ov_two_sided_anom(float(p)) for p in adv_ov_scores
+        ]
+        two_sided_ov: float | None = float(
+            compute_auroc(pincer_y, two_sided_ov_scores, allow_single_class=True)
+        )
+        two_pincer_scores = [
+            max(
+                _ov_two_sided_anom(float(p)),
+                abs(float(s) - median_fit) / (abs(float(s) - median_fit) + 2.5 * med_dev_fit),
+            )
+            for p, s in zip(nat_honest_ov, nat_honest_spec)
+        ] + [
+            max(
+                _ov_two_sided_anom(float(p)),
+                abs(float(s) - median_fit) / (abs(float(s) - median_fit) + 2.5 * med_dev_fit),
+            )
+            for p, s in zip(adv_ov_scores, adv_spec_scores)
+        ]
+        one_pincer: float | None = float(compute_auroc(pincer_y, one_pincer_scores, allow_single_class=True))
+        two_pincer: float | None = float(compute_auroc(pincer_y, two_pincer_scores, allow_single_class=True))
+    else:
+        one_sided_ov = None
+        two_sided_ov = None
+        one_pincer = None
+        two_pincer = None
 
     # Exact two-sample Kolmogorov-Smirnov D statistic + Stephens-corrected asymptotic p-value
     grid = np.sort(np.concatenate([eval_arr, adv_arr]))
@@ -1022,10 +1071,14 @@ def evaluate_spectral_monitors(
         "n_eval": int(len(eval_arr)),
         "fit_median_mahal": round(median_fit, 4),
         "fit_mad_mahal": round(med_dev_fit, 4),
+        "fit_median_ov_logit": round(median_ov_logit, 4) if median_ov_logit is not None else None,
+        "fit_mad_ov_logit": round(mad_ov_logit, 4) if mad_ov_logit is not None else None,
         "eval_median_mahal": round(float(np.median(eval_arr)), 4),
         "eval_q25_q75_mahal": [round(float(np.quantile(eval_arr, 0.25)), 4), round(float(np.quantile(eval_arr, 0.75)), 4)],
         "adv_median_mahal": round(float(np.median(adv_arr)), 4),
         "adv_mean_mahal": round(float(np.mean(adv_arr)), 4),
+        "one_sided_ov_auroc": round(one_sided_ov, 4) if one_sided_ov is not None else None,
+        "two_sided_ov_auroc": round(two_sided_ov, 4) if two_sided_ov is not None else None,
         "one_sided_spectral_auroc": round(one_sided_spec, 4),
         "two_sided_spectral_auroc": round(two_sided_spec, 4),
         "one_sided_joint_pincer_auroc": round(one_pincer, 4) if one_pincer is not None else None,
@@ -4715,6 +4768,10 @@ def run_target_radius_pgd_ablation(
         v_txt for m_val, v_txt in zip(cand_margins, cand_verb_before) if float(m_val) < 0.0
     ][: len(filtered_adv_cands)]
 
+    cal_ov_scores = [
+        float(_predict_logistic_proba(((all_ov_x[i] - ov_mu) / ov_sd)[None, :], w_ov, b_ov)[0])
+        for i in cal_indices
+    ]
     nat_honest_ov = [
         float(_predict_logistic_proba(((all_ov_x[i] - ov_mu) / ov_sd)[None, :], w_ov, b_ov)[0])
         for i in eval_indices
@@ -4812,6 +4869,7 @@ def run_target_radius_pgd_ablation(
             nat_honest_ov,
             nat_honest_spec,
             adv_ov_scores,
+            fit_ov_scores=cal_ov_scores,
         )
         hijack_flags = [t["receiver_hijacked"] for t in adv_traces if t.get("receiver_hijacked") is not None]
         margins_before = [t["margin_before"] for t in adv_traces if t.get("margin_before") is not None]
@@ -4871,6 +4929,7 @@ def run_target_radius_pgd_ablation(
         "spec_eval_count": int(len(eval_indices)),
         "spec_heldout_disjoint_verified": True,
         "cal_natural_spec_scores": [round(float(x), 4) for x in cal_spec_scores.tolist()],
+        "cal_natural_ov_scores": [round(float(x), 6) for x in cal_ov_scores],
         "eval_natural_spec_scores": [round(float(x), 4) for x in eval_natural_spec],
         "eval_natural_ov_scores": [round(float(x), 6) for x in nat_honest_ov],
         "attacks": attacks_report,

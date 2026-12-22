@@ -107,21 +107,25 @@ Tarski's topological semantics~\cite{Tarski1938}, every topological space $X$ in
 complete Heyting algebra $\Opens(X)$ of open subsets, with implication interpreted as
 $U \Rightarrow V = \operatorname{int}((X \setminus U) \cup V)$.
 
-Following Shehtman's~\cite{Shehtman1977} and Litak's~\cite{Litak2002} constructions of
-\emph{Kripke-incomplete} intermediate logics---logics not characterized by any class of
-relational Kripke frames---A.~V.~Kuznetsov~\cite{Kuznetsov1975} posed the sharper
-topological question at the 1974 International Congress of Mathematicians:
+Following foundational Kripke-incompleteness constructions in modal logic by
+Fine~\cite{Fine1974} and Thomason~\cite{Thomason1974} and Shehtman's~\cite{Shehtman1977}
+and Litak's~\cite{Litak2002} constructions of \emph{Kripke-incomplete} intermediate
+logics---logics not characterized by any class of relational Kripke frames---A.~V.~Kuznetsov~\cite{Kuznetsov1975}
+posed the sharper topological question at the 1974 International Congress of Mathematicians:
 \begin{quote}
 \textbf{Kuznetsov's Problem (1974/1975; Holliday~\cite{Holliday2024}, Question~6.3.9).}
 \emph{Is every intermediate logic $\IPC + \mathrm{Ax}$ complete with respect to a class of
 topological spaces under Tarski's open-set semantics?}
 \end{quote}
-For the strictly richer setting of bi-Heyting (Heyting--Brouwer) algebras,
-Massas~\cite{Massas2023} (in a 2020 manuscript developing b-frame duality) showed the
-existence of a superintuitionistic logic incomplete with respect to complete bi-Heyting
-algebras, and Bezhanishvili, Gabelaia, and Jibladze~\cite{BGJ2022} independently proved
-this negative solution and strengthened it to a continuum of incomplete varieties of
-bi-Heyting algebras. For pure superintuitionistic logics over $\IPC$, however, both
+Topological semantics and completeness phenomena for modal and intermediate logics were
+further developed by Shehtman~\cite{Shehtman1980},
+Gabelaia~\cite{Gabelaia2001,Gabelaia2004}, Litak~\cite{Litak2005}, and van~Benthem and
+Bezhanishvili~\cite{vBB2007}. For the strictly richer setting of bi-Heyting
+(Heyting--Brouwer) algebras, Massas~\cite{Massas2023} (in a 2020 manuscript developing
+b-frame duality) showed the existence of a bi-intuitionistic (Heyting--Brouwer) logic
+incomplete with respect to complete bi-Heyting algebras, and Bezhanishvili, Gabelaia, and
+Jibladze~\cite{BGJ2022} independently proved this negative solution and strengthened it to
+a continuum of incomplete varieties of bi-Heyting algebras. For pure superintuitionistic logics over $\IPC$, however, both
 spatial topological completeness (Holliday~\cite{Holliday2024}, Question~6.3.9) and its
 point-free counterpart---whether every intermediate logic is complete with respect to
 \emph{complete Heyting algebras} (frames/locales), equivalently whether every variety of
@@ -149,18 +153,19 @@ We make no claim of mathematical priority over Massas and Almeida's November~20 
 for either the spatial or localic problem. Our December~2 problem specification was
 seeded from published literature (Holliday~\cite{Holliday2024}, Question~6.3.9) before we
 were aware of their seminar. While Massas and Almeida prepare their human-written
-preprint, the present technical note archives two self-contained, publicly reproducible,
-machine-verified Lean~4 formalizations under \texttt{Apache-2.0}:
+preprint, the present technical note archives a publicly reproducible, machine-verified
+Lean~4 formalization under \texttt{Apache-2.0} comprising:
 \begin{enumerate}
 \item A \textbf{1,186-line machine-checked Lean~4 disproof} of Kuznetsov's spatial
   topological completeness problem (Theorem~\ref{thm:topological}, Holliday~Q6.3.9),
   checked by the standalone Rust kernel \texttt{nanoda} across 6,373 declarations with
   strictly standard axioms.
-\item A \textbf{universe-polymorphic, machine-checked Lean~4 point-free proof}
-  (Theorem~\ref{thm:localic}, Holliday~Q6.3.10) showing that the exact same 6-variable
-  logic is consistent and incomplete with respect to \emph{all} complete Heyting algebras
-  (locales), yielding topological incompleteness across arbitrary universe levels as a
-  kernel-checked corollary.
+\item A \textbf{universe-polymorphic, machine-checked Lean~4 point-free Part~II extension}
+  (Theorem~\ref{thm:localic}, Holliday~Q6.3.10) building on Part~I's syntactic
+  underivability theorem (\texttt{Kuznetsov.marks\_underivable} in \texttt{Proof.lean})
+  to show that the exact same 6-variable logic is consistent and incomplete with respect
+  to \emph{all} complete Heyting algebras (locales), yielding topological incompleteness
+  across arbitrary universe levels as a kernel-checked corollary.
 \end{enumerate}
 
 \subsection*{Provenance, use of AI tools, and informational independence}
@@ -345,9 +350,11 @@ arbitrary \emph{complete Heyting algebras} (frames / locales) across every unive
 established in their November~20 seminar that every topologically incomplete intermediate
 logic is localically incomplete via their spatial envelope theorem
 $\mathsf{Top} = \mathsf{Loc}$ and gave an explicit localic incompleteness proof
-$\mathsf{Loc} \neq \mathsf{Alg}$; our \texttt{LocalicExtension.lean} provides an
-independent machine-checked Lean~4 proof directly for the 6-variable logic
-$\IPC + \towerAx(\marksF)$.) In Mathlib,
+$\mathsf{Loc} \neq \mathsf{Alg}$; our \texttt{LocalicExtension.lean} provides a
+point-free Part~II extension in Lean~4 for the 6-variable logic
+$\IPC + \towerAx(\marksF)$, combining a direct \texttt{Order.Frame} impossibility proof
+with Part~I's syntactic underivability theorem \texttt{Kuznetsov.marks\_underivable}
+imported from \texttt{Proof.lean}.) In Mathlib,
 \texttt{Order.Frame L} extends \texttt{CompleteLattice L} and \texttt{HeytingAlgebra L}
 with frame infinite distributivity $a \wedge \bigvee_i b_i = \bigvee_i (a \wedge b_i)$,
 which is equivalent to completeness of a Heyting algebra (since Heyting implication is
@@ -512,11 +519,14 @@ under Apache-2.0:
 \item \textbf{Immutable Spatial Proof} (\texttt{3fda634e\ldots e2}, 1,186 lines):\\
   \url{https://swarm.tips/lean-proofs/3fda634e62374beda2b93575bab9763d64acbc89e1bae08e9cd3df1c7d5a45e2.lean}
 \end{itemize}
-The standalone repository checks \texttt{disproof}, \nolinkurl{KuznetsovLocalic.consistent},
+The standalone repository checks \texttt{disproof} together with all seven
+\texttt{LocalicExtension.lean} theorems---\nolinkurl{KuznetsovLocalic.evalOpens_eq_evalFrame},
+\nolinkurl{KuznetsovLocalic.validOnTopSpace_iff_validOnTopSpaceU},
+\nolinkurl{KuznetsovLocalic.consistent},
 \nolinkurl{KuznetsovLocalic.localic_incompleteness_witness},
 \nolinkurl{KuznetsovLocalic.localic_incompleteness},
 \nolinkurl{KuznetsovLocalic.topological_incompleteness_univ}, and
-\nolinkurl{KuznetsovLocalic.disproof_via_localic} under Lean \texttt{v4.33.0-rc2} +
+\nolinkurl{KuznetsovLocalic.disproof_via_localic}---under Lean \texttt{v4.33.0-rc2} +
 Mathlib \texttt{51e6992e}, all with axiom closure strictly
 \texttt{\{propext, Classical.choice, Quot.sound\}}.
 Table~\ref{tab:provenance} records the exact cryptographic digests and verification scope
@@ -548,10 +558,17 @@ Contributor Key & \nolinkurl{5ZgsxWbwT2bWfzbx1xuW6ug5KfzF8zqF4eXaM1XEtYDK} (Apac
 \label{tab:provenance}
 \end{table}
 
-\begin{thebibliography}{10}
+\begin{thebibliography}{99}
 \bibitem{Tarski1938}
 A.~Tarski, \emph{Der Aussagenkalk\"ul und die Topologie}, Fundamenta Mathematicae
 31:103--134 (1938).
+
+\bibitem{Fine1974}
+K.~Fine, \emph{An incomplete logic containing S4}, Theoria 40(1):23--29 (1974).
+
+\bibitem{Thomason1974}
+S.~K.~Thomason, \emph{An incompleteness theorem in modal logic}, Theoria 40(1):30--34
+(1974).
 
 \bibitem{Kuznetsov1975}
 A.~V.~Kuznetsov, \emph{On superintuitionistic logics}, Proceedings of the International
@@ -561,13 +578,36 @@ Congress of Mathematicians (Vancouver, 1974), Vol.~1, pp.~243--249 (1975).
 V.~B.~Shehtman, \emph{On incomplete propositional logics}, Doklady Akademii Nauk SSSR
 235(3):542--545 (1977).
 
+\bibitem{Shehtman1980}
+V.~B.~Shehtman, \emph{Topological models of propositional logics}, Semiotika i
+Informatika 15:74--98 (1980) [in Russian].
+
 \bibitem{CZ1997}
 A.~Chagrov and M.~Zakharyaschev, \emph{Modal Logic}, Oxford Logic Guides 35, Clarendon
 Press (1997).
 
+\bibitem{Gabelaia2001}
+D.~Gabelaia, \emph{Modal Definability in Topology}, MSc thesis, ILLC, University of
+Amsterdam, MoL-2001-11 (2001).
+
 \bibitem{Litak2002}
 T.~Litak, \emph{A continuum of incomplete intermediate logics}, Reports on Mathematical
 Logic 36:131--141 (2002); corrected version \href{https://arxiv.org/abs/1808.06284}{arXiv:1808.06284} (2018).
+
+\bibitem{Gabelaia2004}
+D.~Gabelaia, \emph{Topological, Algebraic and Spatio-Temporal Semantics for
+Multi-Dimensional Modal Logics}, PhD thesis, King's College London (2004).
+
+\bibitem{Litak2005}
+T.~Litak, \emph{An Algebraic Approach to Incompleteness in Modal Logic}, PhD thesis,
+Japan Advanced Institute of Science and Technology (JAIST) (2005); see also
+\emph{On notions of completeness weaker than Kripke completeness}, Advances in Modal
+Logic 5:149--169 (2005).
+
+\bibitem{vBB2007}
+J.~van~Benthem and G.~Bezhanishvili, \emph{Modal logics of space}, in M.~Aiello,
+I.~Pratt-Hartmann, and J.~van~Benthem (eds.), \emph{Handbook of Spatial Logics},
+Springer, pp.~217--298 (2007).
 
 \bibitem{BGJ2022}
 G.~Bezhanishvili, D.~Gabelaia, and M.~Jibladze, \emph{A negative solution of Kuznetsov's
