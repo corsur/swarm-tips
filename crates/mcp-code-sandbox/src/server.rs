@@ -63,6 +63,11 @@ struct JwksCacheState {
 struct GoogleOidcClaims {
     iss: String,
     aud: String,
+    exp: u64,
+    #[serde(default)]
+    nbf: Option<u64>,
+    #[serde(default)]
+    iat: Option<u64>,
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
@@ -373,7 +378,15 @@ impl SandboxOidcVerifier {
 /// - `FailClosed` refuses startup in `validate_startup_config` and returns `503` if reached.
 /// - `CloudRunIam(SandboxOidcVerifier)` enforces mandatory `expected_audience` +
 ///   `allowed_caller_sa` and full cryptographic RS256 JWT signature verification via live
-///   Google JWKS fetch/cache (or explicit `SANDBOX_OIDC_JWKS_JSON` static keys).
+///   Google JWKS fetch/cache (or explicit `SANDBOX_OIDC_JWKS_JSON` static keys). Use this
+///   when the pod has outbound HTTPS access to Google's JWKS endpoint or mounted static keys.
+/// - `CloudRunGfeZeroEgress` is for Cloud Run pods inside a deny-all-egress VPC
+///   (`lean-sandbox-vpc`, `egress = "ALL_TRAFFIC"`, `private_ip_google_access = false`,
+///   no Cloud NAT) where outbound HTTPS to `www.googleapis.com` is physically blocked.
+///   Requires `K_SERVICE` at startup (refusing activation off Cloud Run), relies on Cloud
+///   Run GFE's mandatory RS256 OIDC + authoritative `roles/run.invoker` gate at ingress,
+///   and strictly validates JWS structure, `RS256` + `kid`, `iss`, `aud`, `email`,
+///   `email_verified`, `exp`, `nbf`, and `iat` inside the container.
 /// - `Disabled` is ONLY permitted outside Cloud Run (`K_SERVICE` unset) with explicit
 ///   `SANDBOX_ALLOW_INSECURE_NO_AUTH=1` AND a loopback-only bind address (`127.0.0.1` / `::1`).
 #[derive(Clone, Debug, Default)]
@@ -383,8 +396,130 @@ pub enum SandboxAuthPolicy {
     FailClosed,
     /// Cloud Run IAM OIDC verification with cryptographic RS256 JWKS signature validation.
     CloudRunIam(SandboxOidcVerifier),
+    /// Cloud Run GFE IAM RS256 verification paired with strict in-container OIDC claim checks
+    /// for deny-all-egress VPC pods (`K_SERVICE` required at env resolution).
+    CloudRunGfeZeroEgress {
+        expected_audience: String,
+        allowed_caller_sa: String,
+    },
     /// Local loopback / unit-test mode only (no Bearer validation).
     Disabled,
+}
+
+fn extract_bearer_token(
+    headers: &axum::http::HeaderMap,
+) -> Result<&str, (StatusCode, &'static str, String)> {
+    let raw_auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing Cloud Run IAM OIDC Bearer token".to_string(),
+            )
+        })?;
+    raw_auth
+        .strip_prefix("Bearer ")
+        .or_else(|| raw_auth.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing Cloud Run IAM OIDC Bearer token".to_string(),
+            )
+        })
+}
+
+/// Strictly validate a Cloud Run GFE-forwarded Google RS256 OIDC token inside a zero-egress
+/// VPC container where outbound HTTPS to Google's JWKS endpoint is physically blocked.
+///
+/// Cloud Run's GFE verifies the RS256 cryptographic signature and authoritative
+/// `roles/run.invoker` IAM binding before the request can reach the container; this check
+/// provides fail-closed defense-in-depth over JWS shape, header (`RS256` + non-empty `kid`),
+/// Google `iss`, exact `aud`, `email_verified == true`, exact `allowed_caller_sa`, and
+/// `exp`/`nbf`/`iat` clock bounds.
+fn verify_gfe_forwarded_oidc_token(
+    token: &str,
+    expected_audience: &str,
+    allowed_caller_sa: &str,
+) -> Result<(), String> {
+    if token.is_empty() || token.len() > MAX_OIDC_TOKEN_BYTES {
+        return Err("OIDC Bearer token exceeds maximum allowed size".to_string());
+    }
+    let mut parts = token.split('.');
+    let (Some(hdr_b64), Some(payload_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("malformed Cloud Run IAM OIDC JWT compact structure".to_string());
+    };
+    if hdr_b64.is_empty()
+        || payload_b64.is_empty()
+        || sig_b64.len() < 16
+        || !sig_b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("OIDC JWT missing valid signature segment".to_string());
+    }
+
+    let header = jsonwebtoken::decode_header(token)
+        .map_err(|_| "malformed Cloud Run IAM OIDC JWT header".to_string())?;
+    if header.alg != Algorithm::RS256 {
+        return Err("OIDC JWT must use RS256 algorithm".to_string());
+    }
+    if header
+        .kid
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .is_none()
+    {
+        return Err("OIDC JWT missing key id (kid)".to_string());
+    }
+
+    // GFE has already verified the RS256 signature at Cloud Run ingress; inside the
+    // deny-all-egress VPC we decode claims without network JWKS fetches and validate
+    // every identity and timestamp claim fail-closed.
+    let token_data = jsonwebtoken::dangerous::insecure_decode::<GoogleOidcClaims>(token)
+        .map_err(|_| "malformed Cloud Run IAM OIDC JWT claims".to_string())?;
+    let claims = token_data.claims;
+
+    if !GOOGLE_OIDC_ISSUERS.contains(&claims.iss.as_str()) {
+        return Err("OIDC JWT issuer is not Google".to_string());
+    }
+    if claims.aud != expected_audience {
+        return Err("OIDC JWT audience mismatch".to_string());
+    }
+    if claims.email_verified != Some(true) {
+        return Err("OIDC JWT caller email is not verified".to_string());
+    }
+    let caller_ok = claims
+        .email
+        .as_deref()
+        .is_some_and(|e| e.trim().eq_ignore_ascii_case(allowed_caller_sa));
+    if !caller_ok {
+        return Err("OIDC JWT caller service account is not allowed".to_string());
+    }
+
+    let now = jsonwebtoken::get_current_timestamp();
+    if claims.exp.saturating_add(OIDC_CLOCK_SKEW_SECS) <= now {
+        return Err("OIDC JWT has expired".to_string());
+    }
+    if let Some(nbf) = claims.nbf {
+        if nbf > now.saturating_add(OIDC_CLOCK_SKEW_SECS) {
+            return Err("OIDC JWT is not yet valid (nbf)".to_string());
+        }
+    }
+    if let Some(iat) = claims.iat {
+        if iat > now.saturating_add(OIDC_CLOCK_SKEW_SECS) {
+            return Err("OIDC JWT issued-at (iat) is in the future".to_string());
+        }
+    }
+    Ok(())
 }
 
 impl SandboxAuthPolicy {
@@ -439,6 +574,24 @@ impl SandboxAuthPolicy {
         Ok(Self::CloudRunIam(verifier))
     }
 
+    /// Build a `CloudRunGfeZeroEgress` policy for Cloud Run pods inside a deny-all-egress VPC.
+    pub fn cloud_run_gfe_zero_egress(
+        expected_audience: impl Into<String>,
+        allowed_caller_sa: impl Into<String>,
+    ) -> anyhow::Result<Self> {
+        let aud = expected_audience.into().trim().to_string();
+        anyhow::ensure!(!aud.is_empty(), "SANDBOX_OIDC_AUDIENCE must not be empty");
+        let sa = allowed_caller_sa.into().trim().to_string();
+        anyhow::ensure!(
+            !sa.is_empty(),
+            "SANDBOX_ALLOWED_CALLER_SA must not be empty"
+        );
+        Ok(Self::CloudRunGfeZeroEgress {
+            expected_audience: aud,
+            allowed_caller_sa: sa,
+        })
+    }
+
     /// Build `SandboxAuthPolicy` from standard Cloud Run env vars (`SANDBOX_AUTH_MODE`,
     /// `SANDBOX_OIDC_AUDIENCE`, `SANDBOX_ALLOWED_CALLER_SA`, optional `SANDBOX_OIDC_JWKS_JSON` /
     /// `SANDBOX_OIDC_JWKS_URL`, `SANDBOX_ALLOW_INSECURE_NO_AUTH`, `K_SERVICE`).
@@ -457,7 +610,33 @@ impl SandboxAuthPolicy {
                 .filter(|s| !s.is_empty())
         };
 
+        let running_on_cloud_run = non_empty("K_SERVICE").is_some();
         let mode = non_empty("SANDBOX_AUTH_MODE").map(|v| v.to_ascii_lowercase());
+        if mode.as_deref() == Some("cloud_run_gfe_zero_egress") {
+            if !running_on_cloud_run {
+                tracing::error!(
+                    "SANDBOX_AUTH_MODE=cloud_run_gfe_zero_egress requires K_SERVICE (Cloud Run GFE); failing closed"
+                );
+                return Self::FailClosed;
+            }
+            let Some(expected_audience) = non_empty("SANDBOX_OIDC_AUDIENCE") else {
+                tracing::error!(
+                    "SANDBOX_AUTH_MODE=cloud_run_gfe_zero_egress requires non-empty SANDBOX_OIDC_AUDIENCE; failing closed"
+                );
+                return Self::FailClosed;
+            };
+            let Some(allowed_caller_sa) = non_empty("SANDBOX_ALLOWED_CALLER_SA") else {
+                tracing::error!(
+                    "SANDBOX_AUTH_MODE=cloud_run_gfe_zero_egress requires non-empty SANDBOX_ALLOWED_CALLER_SA; failing closed"
+                );
+                return Self::FailClosed;
+            };
+            return Self::CloudRunGfeZeroEgress {
+                expected_audience,
+                allowed_caller_sa,
+            };
+        }
+
         if mode.as_deref() == Some("cloud_run_iam") {
             let Some(expected_audience) = non_empty("SANDBOX_OIDC_AUDIENCE") else {
                 tracing::error!(
@@ -501,7 +680,6 @@ impl SandboxAuthPolicy {
             };
         }
 
-        let running_on_cloud_run = non_empty("K_SERVICE").is_some();
         let allow_insecure_no_auth =
             non_empty("SANDBOX_ALLOW_INSECURE_NO_AUTH").as_deref() == Some("1");
         let mode_allows_disabled = matches!(mode.as_deref(), None | Some("disabled"));
@@ -525,36 +703,22 @@ impl SandboxAuthPolicy {
             Self::FailClosed => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth_misconfigured",
-                "SANDBOX_AUTH_MODE=cloud_run_iam (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
+                "SANDBOX_AUTH_MODE=cloud_run_iam or cloud_run_gfe_zero_egress (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
                     .to_string(),
             )),
             Self::CloudRunIam(verifier) => {
-                let raw_auth = headers
-                    .get(axum::http::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::UNAUTHORIZED,
-                            "unauthorized",
-                            "missing Cloud Run IAM OIDC Bearer token".to_string(),
-                        )
-                    })?;
-                let token = raw_auth
-                    .strip_prefix("Bearer ")
-                    .or_else(|| raw_auth.strip_prefix("bearer "))
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::UNAUTHORIZED,
-                            "unauthorized",
-                            "missing Cloud Run IAM OIDC Bearer token".to_string(),
-                        )
-                    })?;
+                let token = extract_bearer_token(headers)?;
                 verifier
                     .verify_token(token)
                     .await
+                    .map_err(|reason| (StatusCode::UNAUTHORIZED, "unauthorized", reason))
+            }
+            Self::CloudRunGfeZeroEgress {
+                expected_audience,
+                allowed_caller_sa,
+            } => {
+                let token = extract_bearer_token(headers)?;
+                verify_gfe_forwarded_oidc_token(token, expected_audience, allowed_caller_sa)
                     .map_err(|reason| (StatusCode::UNAUTHORIZED, "unauthorized", reason))
             }
         }
@@ -572,12 +736,14 @@ pub fn validate_startup_config(
 ) -> anyhow::Result<()> {
     match auth {
         SandboxAuthPolicy::FailClosed => anyhow::bail!(
-            "refusing to start: SANDBOX_AUTH_MODE=cloud_run_iam (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
+            "refusing to start: SANDBOX_AUTH_MODE=cloud_run_iam or cloud_run_gfe_zero_egress (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
         ),
         SandboxAuthPolicy::Disabled if !bind_addr.ip().is_loopback() => anyhow::bail!(
             "refusing to start: SANDBOX_ALLOW_INSECURE_NO_AUTH=1 (Disabled auth) is only permitted on loopback bind addresses (127.0.0.1 / ::1), refusing to bind on {bind_addr}"
         ),
-        SandboxAuthPolicy::Disabled | SandboxAuthPolicy::CloudRunIam(_) => Ok(()),
+        SandboxAuthPolicy::Disabled
+        | SandboxAuthPolicy::CloudRunIam(_)
+        | SandboxAuthPolicy::CloudRunGfeZeroEgress { .. } => Ok(()),
     }
 }
 
@@ -1198,5 +1364,221 @@ mod auth_tests {
         assert_eq!(body["error"], "unauthorized");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_run_gfe_zero_egress_requires_k_service_and_enforces_strict_oidc_claims() {
+        let aud = "https://mcp-code-sandbox-zero-egress.a.run.app";
+        let sa = "backend@coordination-game-prod.iam.gserviceaccount.com";
+
+        // 1. Fails closed without K_SERVICE (cannot be enabled off Cloud Run GFE!).
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("SANDBOX_AUTH_MODE", "cloud_run_gfe_zero_egress"),
+                ("SANDBOX_OIDC_AUDIENCE", aud),
+                ("SANDBOX_ALLOWED_CALLER_SA", sa),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+
+        // 2. Fails closed when aud or allowed_caller_sa is missing even with K_SERVICE.
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("K_SERVICE", "mcp-code-sandbox"),
+                ("SANDBOX_AUTH_MODE", "cloud_run_gfe_zero_egress"),
+                ("SANDBOX_OIDC_AUDIENCE", aud),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("K_SERVICE", "mcp-code-sandbox"),
+                ("SANDBOX_AUTH_MODE", "cloud_run_gfe_zero_egress"),
+                ("SANDBOX_ALLOWED_CALLER_SA", sa),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+
+        // 3. Resolves cleanly with K_SERVICE + aud + sa and passes 0.0.0.0 startup config check.
+        let policy = policy_from_pairs(&[
+            ("K_SERVICE", "mcp-code-sandbox"),
+            ("SANDBOX_AUTH_MODE", "cloud_run_gfe_zero_egress"),
+            ("SANDBOX_OIDC_AUDIENCE", aud),
+            ("SANDBOX_ALLOWED_CALLER_SA", sa),
+        ]);
+        assert!(matches!(
+            policy,
+            SandboxAuthPolicy::CloudRunGfeZeroEgress { .. }
+        ));
+        assert!(policy.is_enforced());
+        assert!(validate_startup_config(&policy, "0.0.0.0:8080".parse().unwrap()).is_ok());
+
+        // 4. Accepts valid RS256 Google OIDC token with zero outbound network calls.
+        let key = Rs256Key::generate("google-gfe-kid-1");
+        let now = jsonwebtoken::get_current_timestamp();
+        let make_rs256 = |kid: Option<&str>, claims: serde_json::Value| {
+            let mut hdr = jsonwebtoken::Header::new(Algorithm::RS256);
+            hdr.kid = kid.map(str::to_string);
+            jsonwebtoken::encode(&hdr, &claims, &key.encoding_key).expect("encode rs256")
+        };
+
+        let valid = make_rs256(
+            Some("google-gfe-kid-1"),
+            serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": aud,
+                "email": sa,
+                "email_verified": true,
+                "iat": now.saturating_sub(5),
+                "nbf": now.saturating_sub(5),
+                "exp": now + 600,
+            }),
+        );
+        assert!(policy.verify_headers(&bearer_headers(&valid)).await.is_ok());
+
+        // 5. Rejects missing Authorization, opaque strings, empty signature, alg downgrade,
+        //    missing kid, wrong iss/aud/sa, unverified email, expired exp, future nbf, future iat.
+        assert!(policy.verify_headers(&HeaderMap::new()).await.is_err());
+
+        let valid_parts: Vec<&str> = valid.split('.').collect();
+        let stripped_sig = format!("{}.{}.", valid_parts[0], valid_parts[1]);
+        let hs256_token = {
+            let mut hdr = jsonwebtoken::Header::new(Algorithm::HS256);
+            hdr.kid = Some("google-gfe-kid-1".to_string());
+            jsonwebtoken::encode(
+                &hdr,
+                &serde_json::json!({
+                    "iss": "https://accounts.google.com",
+                    "aud": aud,
+                    "email": sa,
+                    "email_verified": true,
+                    "exp": now + 600,
+                }),
+                &jsonwebtoken::EncodingKey::from_secret(b"not-rsa-secret-key"),
+            )
+            .expect("encode hs256")
+        };
+
+        let bad_cases = vec![
+            ("opaque_bearer", "not-a-jwt".to_string()),
+            ("empty_signature", stripped_sig),
+            ("hs256_downgrade", hs256_token),
+            (
+                "missing_kid",
+                make_rs256(
+                    None,
+                    serde_json::json!({
+                        "iss": "https://accounts.google.com",
+                        "aud": aud,
+                        "email": sa,
+                        "email_verified": true,
+                        "exp": now + 600,
+                    }),
+                ),
+            ),
+            (
+                "wrong_iss",
+                make_rs256(
+                    Some("google-gfe-kid-1"),
+                    serde_json::json!({
+                        "iss": "https://evil.example.com",
+                        "aud": aud,
+                        "email": sa,
+                        "email_verified": true,
+                        "exp": now + 600,
+                    }),
+                ),
+            ),
+            (
+                "wrong_aud",
+                make_rs256(
+                    Some("google-gfe-kid-1"),
+                    serde_json::json!({
+                        "iss": "https://accounts.google.com",
+                        "aud": "https://other-service.a.run.app",
+                        "email": sa,
+                        "email_verified": true,
+                        "exp": now + 600,
+                    }),
+                ),
+            ),
+            (
+                "wrong_sa",
+                make_rs256(
+                    Some("google-gfe-kid-1"),
+                    serde_json::json!({
+                        "iss": "https://accounts.google.com",
+                        "aud": aud,
+                        "email": "attacker@proj.iam.gserviceaccount.com",
+                        "email_verified": true,
+                        "exp": now + 600,
+                    }),
+                ),
+            ),
+            (
+                "unverified_email",
+                make_rs256(
+                    Some("google-gfe-kid-1"),
+                    serde_json::json!({
+                        "iss": "https://accounts.google.com",
+                        "aud": aud,
+                        "email": sa,
+                        "email_verified": false,
+                        "exp": now + 600,
+                    }),
+                ),
+            ),
+            (
+                "expired_exp",
+                make_rs256(
+                    Some("google-gfe-kid-1"),
+                    serde_json::json!({
+                        "iss": "https://accounts.google.com",
+                        "aud": aud,
+                        "email": sa,
+                        "email_verified": true,
+                        "exp": now.saturating_sub(120),
+                    }),
+                ),
+            ),
+            (
+                "future_nbf",
+                make_rs256(
+                    Some("google-gfe-kid-1"),
+                    serde_json::json!({
+                        "iss": "https://accounts.google.com",
+                        "aud": aud,
+                        "email": sa,
+                        "email_verified": true,
+                        "nbf": now + 300,
+                        "exp": now + 600,
+                    }),
+                ),
+            ),
+            (
+                "future_iat",
+                make_rs256(
+                    Some("google-gfe-kid-1"),
+                    serde_json::json!({
+                        "iss": "https://accounts.google.com",
+                        "aud": aud,
+                        "email": sa,
+                        "email_verified": true,
+                        "iat": now + 300,
+                        "exp": now + 600,
+                    }),
+                ),
+            ),
+        ];
+
+        for (case_name, bad_token) in bad_cases {
+            assert!(
+                policy
+                    .verify_headers(&bearer_headers(&bad_token))
+                    .await
+                    .is_err(),
+                "cloud_run_gfe_zero_egress must reject `{case_name}`"
+            );
+        }
     }
 }
