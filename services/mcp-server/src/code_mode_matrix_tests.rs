@@ -79,7 +79,22 @@ impl MatrixHarness {
         solana_rpc_url: &str,
         sandbox_url: Option<String>,
     ) -> Self {
-        Self::new_with_phase4(orchestrator_url, solana_rpc_url, sandbox_url, None)
+        Self::new_with_phase4_and_oidc(orchestrator_url, solana_rpc_url, sandbox_url, None, None)
+    }
+
+    fn new_with_sandbox_and_oidc(
+        orchestrator_url: &str,
+        solana_rpc_url: &str,
+        sandbox_url: Option<String>,
+        loopback_oidc_token: Option<String>,
+    ) -> Self {
+        Self::new_with_phase4_and_oidc(
+            orchestrator_url,
+            solana_rpc_url,
+            sandbox_url,
+            None,
+            loopback_oidc_token,
+        )
     }
 
     fn new_with_phase4(
@@ -87,6 +102,22 @@ impl MatrixHarness {
         solana_rpc_url: &str,
         sandbox_url: Option<String>,
         egress_cfg: Option<(String, Option<String>, String)>,
+    ) -> Self {
+        Self::new_with_phase4_and_oidc(
+            orchestrator_url,
+            solana_rpc_url,
+            sandbox_url,
+            egress_cfg,
+            None,
+        )
+    }
+
+    fn new_with_phase4_and_oidc(
+        orchestrator_url: &str,
+        solana_rpc_url: &str,
+        sandbox_url: Option<String>,
+        egress_cfg: Option<(String, Option<String>, String)>,
+        loopback_oidc_token: Option<String>,
     ) -> Self {
         let inbox = Arc::new(Inbox::new_for_test());
         let comms = Arc::new(crate::comms::CommsService::new_for_test(
@@ -100,6 +131,9 @@ impl MatrixHarness {
         };
         if let Some((egress_url, egress_tok, shillbot_key)) = egress_cfg {
             limiters = limiters.with_external_egress(egress_url, egress_tok, shillbot_key);
+        }
+        if let Some(tok) = loopback_oidc_token {
+            limiters = limiters.with_loopback_oidc_token(tok);
         }
         let shared = Arc::new(SharedState {
             orchestrator: crate::proxy::OrchestratorProxy::new(
@@ -3162,4 +3196,119 @@ async fn phase4_p4_h6_rest_external_fetch_http_61st_ip_rate_limit_and_64kib_cap(
 
     ledger_h.abort();
     eg_h.abort();
+}
+
+#[tokio::test]
+async fn execute_code_loopback_enforces_rs256_jwks_oidc_and_rejects_forged_tokens() {
+    use mcp_code_sandbox::engine::SandboxEngine;
+    use mcp_code_sandbox::server::{
+        build_router, AppState as SandboxAppState, SandboxAuthPolicy, DEFAULT_MAX_CONCURRENT_RUNS,
+    };
+    use swarm_testkit::oidc::TestOidcIdp;
+
+    let idp = TestOidcIdp::new("matrix-sandbox-kid-1")
+        .with_rotated_key("matrix-sandbox-kid-2")
+        .await;
+    let keys = SandboxAuthPolicy::parse_jwks_json(&idp.jwks_json()).expect("parse jwks");
+    let aud = "https://mcp-code-sandbox-test.a.run.app";
+    let sa = "backend@coordination-game-prod.iam.gserviceaccount.com";
+
+    let engine = SandboxEngine::new().expect("wasmtime engine init");
+    let sandbox_state = SandboxAppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS).with_auth_policy(
+        SandboxAuthPolicy::CloudRunIam {
+            expected_audience: Some(aud.to_string()),
+            allowed_caller_sa: Some(sa.to_string()),
+            static_keys: Some(Arc::new(keys)),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind authenticated loopback sandbox");
+    let addr = listener.local_addr().expect("sandbox local addr");
+    let sandbox_url = format!("http://{addr}");
+    let sandbox_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(sandbox_state)).await;
+    });
+
+    let build_harness_with_token = |token: Option<String>| {
+        MatrixHarness::new_with_sandbox_and_oidc(
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            Some(sandbox_url.clone()),
+            token,
+        )
+    };
+
+    let wallet = "So11111111111111111111111111111111111111112";
+    let parts = parts_for_caller(Some(wallet), "198.51.102.77", "mcp.swarm.tips");
+
+    // 1. Valid primary & rotated secondary RS256 JWKS tokens succeed end-to-end through Wasmtime.
+    for (label, tok) in [
+        ("primary_kid", idp.mint_valid(aud, sa)),
+        ("rotated_kid", idp.mint_with_secondary_key(aud, sa)),
+    ] {
+        let h = build_harness_with_token(Some(tok));
+        let ok = execute_code_script(
+            &h.mcp_swarm,
+            CodeExecuteRequest {
+                script: "return 40 + 2;".into(),
+                ..Default::default()
+            },
+            &parts,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("valid RS256 token `{label}` must succeed: {e:?}"));
+        assert!(ok.ok, "valid RS256 token `{label}` must succeed: {ok:?}");
+        assert_eq!(ok.value, Some(serde_json::json!(42)));
+    }
+
+    // 2. Missing bearer token fails closed (no execution).
+    let no_tok = build_harness_with_token(None);
+    let err = execute_code_script(
+        &no_tok.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 1;".into(),
+            ..Default::default()
+        },
+        &parts,
+    )
+    .await
+    .expect_err("missing OIDC token must be rejected by authenticated sandbox");
+    assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+
+    // 3. Every negative OIDC fixture ("Bearer test", tampered sig, expired, wrong aud/iss/SA,
+    //    unverified email, unknown kid, HS256 downgrade) fails closed with HTTP 401 from sandbox.
+    let http = reqwest::Client::new();
+    for (case_name, bad_token) in idp.negative_cases(aud, sa) {
+        let resp = http
+            .get(format!("{sandbox_url}/v1/run"))
+            .header("Authorization", format!("Bearer {bad_token}"))
+            .send()
+            .await
+            .expect("send negative auth request");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "sandbox /v1/run must return 401 for negative OIDC case `{case_name}`"
+        );
+
+        let bad_harness = build_harness_with_token(Some(bad_token));
+        let exec_err = execute_code_script(
+            &bad_harness.mcp_swarm,
+            CodeExecuteRequest {
+                script: "return 99;".into(),
+                ..Default::default()
+            },
+            &parts,
+        )
+        .await
+        .unwrap_err();
+        assert_ne!(
+            exec_err.0,
+            StatusCode::OK,
+            "mcp-server execute_code must fail closed for negative OIDC case `{case_name}`"
+        );
+    }
+
+    sandbox_handle.abort();
 }

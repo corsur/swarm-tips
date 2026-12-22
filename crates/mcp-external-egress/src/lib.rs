@@ -158,30 +158,10 @@ mod tests {
         jsonwebtoken::DecodingKey,
         jsonwebtoken::jwk::Jwk,
     ) {
-        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
-        use aws_lc_rs::rsa::{KeyPair, KeySize};
-        use base64::{engine::general_purpose::STANDARD, Engine};
-
-        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
-        let kp = KeyPair::generate(KeySize::Rsa2048).expect("generate ephemeral rsa-2048 test key");
-        let pkcs8 = AsDer::<Pkcs8V1Der<'static>>::as_der(&kp).expect("pkcs8 der");
-        let b64 = STANDARD.encode(pkcs8.as_ref());
-        let mut pem = String::from(concat!("-----BEGIN ", "PRIVATE KEY-----\n"));
-        for chunk in b64.as_bytes().chunks(64) {
-            pem.push_str(std::str::from_utf8(chunk).expect("ascii base64"));
-            pem.push('\n');
-        }
-        pem.push_str(concat!("-----END ", "PRIVATE KEY-----\n"));
-
-        let encoding =
-            jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("rsa encoding key");
-        let mut jwk =
-            jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding, jsonwebtoken::Algorithm::RS256)
-                .expect("extract rsa jwk");
-        jwk.common.key_id = Some(kid.to_string());
-        jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
-        let decoding = jsonwebtoken::DecodingKey::from_jwk(&jwk).expect("decoding key from jwk");
-        (encoding, decoding, jwk)
+        let key = swarm_testkit::oidc::Rs256Key::generate(kid);
+        let decoding =
+            jsonwebtoken::DecodingKey::from_jwk(&key.jwk).expect("decoding key from jwk");
+        (key.encoding_key, decoding, key.jwk)
     }
 
     fn sign_rs256_oidc_jwt(

@@ -317,13 +317,14 @@
     },
     {
       "id": "internal-tooling",
-      "name": "Repo Internal Build & Verification Tooling (xtask)",
+      "name": "Repo Internal Build, Test & Verification Tooling (xtask, swarm-testkit)",
       "status": "out_of_scope",
       "cash_bounty_eligible": false,
       "eigentrust_scope": "doc",
       "networks": [],
       "paths": [
-        "crates/xtask"
+        "crates/xtask",
+        "crates/swarm-testkit"
       ],
       "approved_by": null,
       "approved_at": null,
@@ -331,7 +332,7 @@
       "required_checks": [
         "xtask-guards.yml"
       ],
-      "notes": "Internal CI/developer tooling is out of scope for cash SOL bounties."
+      "notes": "Internal CI/developer tooling and dev-only test helpers are out of scope for cash SOL bounties."
     }
   ]
 }
