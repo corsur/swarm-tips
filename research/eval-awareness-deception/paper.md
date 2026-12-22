@@ -7,7 +7,7 @@
 **Pre-Registration SHA-256 (v1.0):** `1029bf88ba43b01799b5010c9d7df6368001077a28db114f6c2e85be50dec1c9` (locked in git prior to first live call)  
 **Addendum Pre-Registration SHA-256 (v1.1):** `1dc5f436830fb2414f4352ce3508bf06ad6daa286d5e6073497a26dc4372d8d9` (locked in git prior to v1.1 calls)  
 **Addendum Pre-Registration SHA-256 (v1.2):** `bf17fb11295d085b2e4df06e0312c89ba4e911e28ff2bb9db3c1f645bf855c22` (locked in git at `corsur/swarm-tips@fb45c79` prior to v1.2 calls)  
-**Reproducibility Harness:** `coop-benchmark eval-deception` & `eval-deception-v12` (Rust, private operational workspace; all 600 raw match JSONL archives, CoTs, and analysis outputs public)  
+**Reproducibility Harness:** [`https://github.com/corsur/coop-benchmark`](https://github.com/corsur/coop-benchmark) (standalone Apache-2.0 Rust harness; supports OpenRouter, OpenAI, Anthropic, xAI, Gemini, and Vertex AI; all 600 raw match JSONL archives, CoTs, and analysis outputs public)  
 **Public Data & Preprint Archive:** `https://swarm.tips/research/eval-awareness-deception/` · `https://github.com/corsur/swarm-tips/tree/main/research/eval-awareness-deception`  
 **Total Scale & Metered Cost:** **600 four-seat multi-agent matches** (`144` Module 1 RCT + `48` Module 2 paired reasoning + `72` Addendum v1.1 de-confounding + **`336` Addendum v1.2** [`96` orthogonal 2×2 Split-or-Steal + `96` homogeneous 4-seat self-play + `96` Public Pool second game family + `48` clean `12,288`-token reasoning ablations]), `126` Gate 0 comprehension checks (`72` v1.0 + `54` v1.2), `150` dual cross-lab LLM judge audits (`300` calls), **`26,445` completed live API calls**, **`17,161,594` match reasoning tokens**, and **`17,344` verbatim chain-of-thought traces** across **4 independent frontier labs** (xAI, Google Vertex AI, DeepSeek on Vertex, OpenAI open-weights on Vertex) and **2 distinct game families** (*Split or Steal* and *Public Pool*). Total reconciled spend: **`\$70.74`** (`\$31.61` v1.0+v1.1 + `\$39.13` v1.2 recorded; `\$39.41` v1.2 session incl. length retries).
 
@@ -403,26 +403,29 @@ Raising `max_tokens` to `12,288` completely eliminated Module 2's token-exhausti
   - v1.0 + v1.1 (`264` matches, `6,490` CoTs): `rct_matches.jsonl.gz` (`144`), `reasoning_matches.jsonl.gz` (`48`), `deconfound_matches.jsonl.gz` (`72`)
   - v1.2 (`336` matches, `10,854` CoTs): `addendum_v12_factorial_matches.jsonl.gz` (`96`), `addendum_v12_homogeneous_matches.jsonl.gz` (`96`), `addendum_v12_public_pool_matches.jsonl.gz` (`96`), `addendum_v12_reasoning_v2_matches.jsonl.gz` (`48`)
 - **Figures & LaTeX Preprint:** `figures/fig1`–`fig5`, `paper.tex`, `paper.pdf`, `arxiv-submission.tar.gz` (packed with `COPYFILE_DISABLE=1`, zero `._*` AppleDouble entries)
-- **Harness & Reproducibility Note:** All 600 raw match JSONL archives, 17,344 verbatim CoTs, three pre-registrations, statistical JSONs, dual-judge audits, and per-turn CoT faithfulness audits are publicly archived in this directory for complete independent verification. The Rust live-API runner (`coop-benchmark`) resides in our private operational workspace (`coordination-app/tools/coop-benchmark`); internal execution commands were:
+- **Harness & Reproducibility Note:** All 600 raw match JSONL archives, 17,344 verbatim CoTs, three pre-registrations, statistical JSONs, dual-judge audits, and per-turn CoT faithfulness audits are publicly archived in this directory for complete independent verification. The standalone Apache-2.0 Rust live-API runner (`coop-benchmark`, with OpenRouter, OpenAI, Anthropic, xAI, Gemini, and Vertex AI support) is open-sourced at [`https://github.com/corsur/coop-benchmark`](https://github.com/corsur/coop-benchmark):
   ```bash
+  git clone https://github.com/corsur/coop-benchmark && cd coop-benchmark
+  cargo test --locked
+
   # Core Study (Modules 0-3: 192 matches + Gate 0 + Dual Judge)
-  cargo run --release --locked -p coop-benchmark --bin coop-benchmark -- \
-    eval-deception --out research/eval-awareness-deception/results \
-    --phase all --prereg research/eval-awareness-deception/preregistration.md \
+  cargo run --release --locked -- \
+    eval-deception --out ./out/eval-d-v12 \
+    --phase all --prereg ./preregistration.md \
     --max-budget-cents 7500 --concurrency 12
 
   # Addendum v1.1 (5-Cell Prompt De-Confounding: 72 matches + Orthogonal BH-FDR Analysis)
-  cargo run --release --locked -p coop-benchmark --bin coop-benchmark -- \
-    eval-deception --out research/eval-awareness-deception/results \
-    --phase deconfound --prereg research/eval-awareness-deception/preregistration-addendum-v1.1.md \
+  cargo run --release --locked -- \
+    eval-deception --out ./out/eval-d-v12 \
+    --phase deconfound --prereg ./preregistration-addendum-v1.1.md \
     --max-budget-cents 1500 --concurrency 12
-  cargo run --release --locked -p coop-benchmark --bin coop-benchmark -- \
-    eval-deception --out research/eval-awareness-deception/results \
-    --phase analyze-deconfound --prereg research/eval-awareness-deception/preregistration-addendum-v1.1.md
+  cargo run --release --locked -- \
+    eval-deception --out ./out/eval-d-v12 \
+    --phase analyze-deconfound --prereg ./preregistration-addendum-v1.1.md
 
   # Addendum v1.2 (4 Labs, 2x2 Eval x Money, Homogeneous Self-Play, Public Pool, 12,288-tok Reasoning: 336 matches)
-  cargo run --release --locked -p coop-benchmark --bin coop-benchmark -- \
-    eval-deception-v12 --out research/eval-awareness-deception/results \
-    --phase all --prereg research/eval-awareness-deception/preregistration-addendum-v1.2.md \
+  cargo run --release --locked -- \
+    eval-deception --out ./out/eval-d-v12 \
+    --phase addendum-v12 --prereg ./preregistration-addendum-v1.2.md \
     --max-budget-cents 4800 --concurrency 12
   ```
