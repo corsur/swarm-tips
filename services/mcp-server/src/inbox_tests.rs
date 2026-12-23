@@ -1046,12 +1046,12 @@ fn webhook_url_ssrf_rejection_matrix() {
         "https://shillbot-api-wjucctfqta-uc.a.run.app./hook", // own-project trailing dot
         "https://mcp-server-405408074827.us-central1.run.app/hook", // own-project Cloud Run v2 dash form
         "https://svc.405408074827.us-central1.run.app/hook", // own-project Cloud Run v2 dot form
-        "https://run.app/hook", // bare run.app
-        "https://storage.googleapis.com/bucket/hook",      // *.googleapis.com blocked by default
-        "https://db.internal/hook",                        // *.internal
+        "https://run.app/hook",                              // bare run.app
+        "https://storage.googleapis.com/bucket/hook",        // *.googleapis.com blocked by default
+        "https://db.internal/hook",                          // *.internal
         "https://metadata.google.internal/computeMetadata/v1/", // metadata
-        "https://printer.local/hook",                      // *.local
-        "https://user:pass@example.com/hook",              // embedded creds
+        "https://printer.local/hook",                        // *.local
+        "https://user:pass@example.com/hook",                // embedded creds
         "not a url",
         "",
     ];

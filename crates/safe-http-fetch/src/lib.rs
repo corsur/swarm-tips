@@ -393,8 +393,7 @@ fn is_own_cloud_run_host_with(
         return true;
     }
     matches_cloud_run_project_number(before_run_app, DEFAULT_OWN_GCP_PROJECT_NUMBER)
-        || extra_project_number
-            .is_some_and(|p| matches_cloud_run_project_number(before_run_app, p))
+        || extra_project_number.is_some_and(|p| matches_cloud_run_project_number(before_run_app, p))
 }
 
 /// Returns `true` when `normalized_host` targets bare `run.app` or a Cloud Run service

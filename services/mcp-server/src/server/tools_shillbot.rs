@@ -2484,7 +2484,8 @@ mod tests {
             "verified challenge window hint must reflect mainnet 24h/15m/7d windows: {hint_text}"
         );
 
-        let submitted_hint = super::next_action_for_task_state("submitted", "c:1", "2026-12-30T00:00:00Z");
+        let submitted_hint =
+            super::next_action_for_task_state("submitted", "c:1", "2026-12-30T00:00:00Z");
         assert_eq!(
             submitted_hint["client_actions"],
             json!(["shillbot_approve_task", "shillbot_reject_task"])

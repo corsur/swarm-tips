@@ -9550,7 +9550,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safe_earn_loop_taint_split_allows_task_discovery_plus_submit_while_blocking_adversarial_and_social_mutations() {
+    async fn safe_earn_loop_taint_split_allows_task_discovery_plus_submit_while_blocking_adversarial_and_social_mutations(
+    ) {
         use axum::routing::{get, post};
         use axum::Json;
 
@@ -9713,11 +9714,17 @@ mod tests {
         .await
         .expect("safe earn loop completes");
         assert!(earn_loop.ok, "earn_loop={earn_loop:?}");
-        assert!(earn_loop.untrusted_data, "task catalog response must still flag untrusted_data");
+        assert!(
+            earn_loop.untrusted_data,
+            "task catalog response must still flag untrusted_data"
+        );
         let earn_val = earn_loop.value.expect("earn_loop value");
         assert_eq!(earn_val["listed"], serde_json::json!(true));
         assert_eq!(earn_val["details"], serde_json::json!(true));
-        assert_eq!(earn_val["submitted"]["attempt_id"], serde_json::json!("att_earn_1"));
+        assert_eq!(
+            earn_val["submitted"]["attempt_id"],
+            serde_json::json!("att_earn_1")
+        );
 
         // (b) agent_open_messages (adversarial untrusted) -> shillbot_submit_work MUST STILL FAIL!
         let inbox_to_submit = execute_code_script(
@@ -9893,14 +9900,17 @@ mod tests {
 
         let orch_app = axum::Router::new().route(
             "/tasks/{task_id}/reject",
-            post(|axum::extract::Path(task_id): axum::extract::Path<String>, Json(body): Json<serde_json::Value>| async move {
-                Json(serde_json::json!({
-                    "task_id": task_id,
-                    "recorded": true,
-                    "reason": body["reason"].as_str().unwrap_or(""),
-                    "rejected_at": "2026-12-22T18:30:00Z"
-                }))
-            }),
+            post(
+                |axum::extract::Path(task_id): axum::extract::Path<String>,
+                 Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "task_id": task_id,
+                        "recorded": true,
+                        "reason": body["reason"].as_str().unwrap_or(""),
+                        "rejected_at": "2026-12-22T18:30:00Z"
+                    }))
+                },
+            ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -9910,13 +9920,8 @@ mod tests {
             let _ = axum::serve(listener, orch_app).await;
         });
 
-        let (mcp, shared) = test_mcp_with_phase4(
-            None,
-            "http://127.0.0.1:9".into(),
-            "tok",
-            orch_url,
-            "key",
-        );
+        let (mcp, shared) =
+            test_mcp_with_phase4(None, "http://127.0.0.1:9".into(), "tok", orch_url, "key");
         let wallet = "Vote111111111111111111111111111111111111111";
         let caip = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wallet}");
         shared.inbox.seed_test_wallet_verification(&caip);

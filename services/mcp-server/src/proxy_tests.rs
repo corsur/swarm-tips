@@ -812,7 +812,12 @@ mod network_flow_tests {
         let proxy = OrchestratorProxy::new(server.uri(), server.uri())
             .authenticated("test-signed-session".into());
         let resp = proxy
-            .reject_task("c:t", "  Missing theorem proof step  ", "wallet1", Some("devnet"))
+            .reject_task(
+                "c:t",
+                "  Missing theorem proof step  ",
+                "wallet1",
+                Some("devnet"),
+            )
             .await
             .expect("reject_task ok");
         assert_eq!(resp.task_id, "c:t");
@@ -825,7 +830,9 @@ mod network_flow_tests {
         ));
         let long_reason = "x".repeat(2001);
         assert!(matches!(
-            proxy.reject_task("c:t", &long_reason, "wallet1", None).await,
+            proxy
+                .reject_task("c:t", &long_reason, "wallet1", None)
+                .await,
             Err(McpServiceError::InvalidInput(_))
         ));
     }
