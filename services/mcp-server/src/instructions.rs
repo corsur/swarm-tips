@@ -31,7 +31,7 @@ pub fn for_code_mode(surface: Surface) -> String {
          Auth: stateless `Authorization: Bearer <jwt>` via `/auth/{{challenge,verify}}` or `/auth/evm/{{challenge,verify}}` (`swarm auth token`; wallet tools live on `/mcp`).\n\
          Quotas: unproven (batch 5, 10/m) -> session_verified (batch 10, 20/m; exec RO 8, 10/m) -> wallet_verified (batch 15, 40/m; exec 15 + `allow_mutations` incl. safe earning tools, 20/m) -> reputable (batch 15, 60/m; exec 15, 30/m + exclusive reserved priority slot).\n\
          Egress & credits: `allow_external_egress: true` + `external_fetch` ({{provider_id, method, path, query}} or `POST /v1/code/external-fetch`) bills strictly from Bucket 2 `prepaid_x402_usdc` (funded `session_verified` Solana/EVM wallets qualify once balance > 0); Bucket 1 `proven_compute` is first-party only (`403 bucket_mismatch`).\n\
-         Taint guards: never mix private reads with `external_fetch`, and never mix untrusted reads (tasks/messages/`external_fetch`) with mutations in one run (`untrusted_taint_mutation_blocked`); split read and mutate. Zero JWTs enter the sandbox; keys stay local; untrusted_data=true on bodies.",
+         Taint guards: never mix private reads with `external_fetch`. Task-discovery reads allow safe earning mutations (`shillbot_submit_work`/`verify_task`/`finalize_task`) in one run while blocking other mutations & `external_fetch`; inbox/topic/adversarial reads & `external_fetch` block all mutations (`untrusted_taint_mutation_blocked`). Zero JWTs enter the sandbox; keys stay local; untrusted_data=true on bodies.",
         surface.host()
     )
 }

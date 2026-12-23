@@ -2691,7 +2691,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "[READ] (CLIENT) List tasks awaiting your review across all campaigns. Approve via shillbot_approve_task; to decline, do not approve and let permissionless expiry return escrow.",
+    "description": "[READ] (CLIENT) List tasks awaiting your review across all campaigns. Approve via shillbot_approve_task or record feedback via shillbot_reject_task (unapproved tasks refund via permissionless expiry).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -2904,6 +2904,41 @@
       "type": "object"
     },
     "name": "shillbot_preflight_task"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[STATE] (CLIENT) Record off-chain rejection feedback on a submitted task you funded (reason <=2000 chars; does not alter escrow — escrow returns via permissionless expiry). Queue: shillbot_list_pending_approval.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "network": {
+          "description": "Solana cluster: \"mainnet\" (default) or \"devnet\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Rejection feedback (1..=2000 chars).",
+          "type": "string"
+        },
+        "task_id": {
+          "description": "Task ID (`<campaign_id>:<task_uuid>`) from shillbot_list_pending_approval.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "shillbot_reject_task"
   },
   {
     "annotations": {

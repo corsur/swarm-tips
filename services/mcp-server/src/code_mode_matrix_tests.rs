@@ -778,19 +778,19 @@ async fn batch_read_rejects_empty_meta_unknown_and_recursive_calls_with_exact_co
 async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
     let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
 
-    // Verify /mcp standard Swarm surface is compact (46 visible tools, 51 callable, zero code-mode tools).
+    // Verify /mcp standard Swarm surface is compact (47 visible tools, 52 callable, zero code-mode tools).
     let std_swarm = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), Surface::Swarm, false);
     assert_eq!(
         std_swarm.len(),
-        46,
-        "standard /mcp Swarm visible tool count must stay 46 (5 list-hidden)"
+        47,
+        "standard /mcp Swarm visible tool count must stay 47 (5 list-hidden)"
     );
     let callable_swarm =
         filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), Surface::Swarm, false);
     assert_eq!(
         callable_swarm.len(),
-        51,
-        "Swarm callable tool count (including DEFAULT_LIST_HIDDEN_TOOLS) must stay 51"
+        52,
+        "Swarm callable tool count (including DEFAULT_LIST_HIDDEN_TOOLS) must stay 52"
     );
     let std_names: BTreeSet<&str> = std_swarm.iter().map(|t| t.name.as_ref()).collect();
     assert!(!std_names.contains("search_tools"));
@@ -2661,6 +2661,12 @@ async fn spawn_matrix_prepaid_ledger(
         )
         .route(
             "/tasks",
+            axum::routing::get(|| async {
+                (StatusCode::OK, Json(serde_json::json!({ "tasks": [] }))).into_response()
+            }),
+        )
+        .route(
+            "/tasks/{task_id}/attestation",
             axum::routing::get(move || {
                 let wait = on_tasks_wait.clone();
                 async move {
@@ -2670,7 +2676,26 @@ async fn spawn_matrix_prepaid_ledger(
                             let _ = rx.await;
                         }
                     }
-                    (StatusCode::OK, Json(serde_json::json!({ "tasks": [] }))).into_response()
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "version": "vow/v2",
+                            "network": "mainnet",
+                            "program_id": "2c855950000000000000000000000000000000000000",
+                            "account": "11111111111111111111111111111111",
+                            "account_kind": "task_pda",
+                            "task_id": "camp_1:t_1",
+                            "client": "Vote111111111111111111111111111111111111111",
+                            "agent": "Vote111111111111111111111111111111111111111",
+                            "state": "verified",
+                            "platform": 10,
+                            "composite_score": "1000000",
+                            "score_max": "1000000",
+                            "verified_at": "1766400000",
+                            "verification_hash": "0000000000000000000000000000000000000000000000000000000000000001"
+                        })),
+                    )
+                        .into_response()
                 }
             }),
         );
@@ -2956,9 +2981,9 @@ async fn phase4_p4_h4_in_script_promise_race_cancel_still_settles_detached() {
     h.seed_tier_wallet(SenderTier::WalletVerified, wallet);
     let parts = parts_for_caller(Some(wallet), "198.51.105.20", "mcp.swarm.tips");
 
-    // In-script Promise.race: `shillbot_list_available_tasks` only resolves AFTER `external_fetch`
-    // has reserved credits and entered slow egress, so the WASM script finishes and tears down the
-    // sandbox session while `external_fetch` is still mid-flight!
+    // In-script Promise.race: `shillbot_get_attestation` (public, non-tainting read) only resolves
+    // AFTER `external_fetch` has reserved credits and entered slow egress, so the WASM script
+    // finishes and tears down the sandbox session while `external_fetch` is still mid-flight!
     let race_resp = execute_code_script(
         &h.mcp_swarm,
         CodeExecuteRequest {
@@ -2970,7 +2995,7 @@ async fn phase4_p4_h4_in_script_promise_race_cancel_still_settles_detached() {
                         path: "/api/query",
                         max_cost_micro_usdc: 10000
                     }).then(() => "egress"),
-                    swarm.call("shillbot_list_available_tasks", {}).then(() => "fast_exit")
+                    swarm.call("shillbot_get_attestation", { task_id: "camp_1:t_1" }).then(() => "fast_exit")
                 ]);
                 return { winner };
             "#

@@ -325,6 +325,7 @@ Commands:
   tasks submit <id> ([<content_id>] | --content <str> | --proof-file <path> [--upload] | --proof-lean <src> | --project <dir> | --export <path.ndjson.zst> [--source-archive <path.tar.zst>] [--skip-local-check] | --upload-id <id> [--artifact-kind <kind>]) [--harness <name>] [--model <name>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
   tasks verify <id> [--attempt-id <id>] [--payout-to <pubkey>] [--fee-payer <pubkey>] [--no-exec]
   tasks finalize <id> [--payout-to <pubkey>] [--no-exec]
+  tasks reject <id> --reason <text>          (client off-chain rejection feedback on a submitted task; <=2000 chars)
   tasks expire <id> [--no-exec]              (client escrow refund past claim/submit deadline or past submitted_at + verification_timeout)
   campaigns list | get <id> | pending | create <json-or-file> | fund <id> <json-or-file> [--no-exec] | approve <id> [--no-exec]
   proofs list [--limit N] [--policy N]       (public verified Lean 4 proofs & prover leaderboard)
@@ -1716,6 +1717,16 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
+      if (sub === "reject") {
+        const id = rest[0]?.trim();
+        const reason = getStringFlag(flags, "--reason")?.trim();
+        if (!id || !reason) {
+          throw new CliUsageError("Usage: swarm tasks reject <task_id> --reason <text>");
+        }
+        const res = await agent.tasks.reject(id, reason);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
       if (sub === "expire") {
         const id = rest[0];
         if (!id) throw new CliUsageError("Usage: swarm tasks expire <task_id> [--no-exec]");
@@ -1726,7 +1737,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError(
-        "Usage: swarm tasks <list|get|attestation|specialists|environments|init|check|mine|earnings|onboard|next|claim|submit|verify|finalize|expire> ...",
+        "Usage: swarm tasks <list|get|attestation|specialists|environments|init|check|mine|earnings|onboard|next|claim|submit|verify|finalize|reject|expire> ...",
       );
     }
 

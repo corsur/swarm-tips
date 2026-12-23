@@ -182,6 +182,22 @@ pub fn approve_task_instruction(client: Pubkey, task: Pubkey) -> Instruction {
     }
 }
 
+/// Build the `shillbot::challenge_task` instruction allowing any challenger
+/// to post the challenge bond during a verified task's challenge window.
+pub fn build_challenge_task_ix(task_id: u64, task_pda: Pubkey, challenger: Pubkey) -> Instruction {
+    Instruction {
+        program_id: shillbot::ID,
+        accounts: vec![
+            AccountMeta::new(task_pda, false),
+            AccountMeta::new_readonly(global_state_pda(), false),
+            AccountMeta::new(challenge_pda(task_id, &challenger), false),
+            AccountMeta::new(challenger, true),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+        ],
+        data: shillbot::instruction::ChallengeTask {}.data(),
+    }
+}
+
 pub fn verify_task_instruction(
     task: Pubkey,
     switchboard_feed: Pubkey,
@@ -4269,5 +4285,29 @@ mod tests {
             decode_advance_account(pda, &short),
             Err(AccountDecodeError::CorruptData { .. })
         ));
+    }
+
+    #[test]
+    fn build_challenge_task_ix_matches_anchor_layout_and_challenge_pda() {
+        let task_id: u64 = 42;
+        let client = Pubkey::new_unique();
+        let challenger = Pubkey::new_unique();
+        let task = task_pda(task_id, &client);
+        let expected_challenge = challenge_pda(task_id, &challenger);
+
+        let ix = build_challenge_task_ix(task_id, task, challenger);
+        assert_eq!(ix.program_id, shillbot::ID);
+        assert_eq!(ix.data, discriminator("challenge_task").to_vec());
+        assert_eq!(ix.data.len(), 8);
+        assert_eq!(
+            ix.accounts,
+            vec![
+                AccountMeta::new(task, false),
+                AccountMeta::new_readonly(global_state_pda(), false),
+                AccountMeta::new(expected_challenge, false),
+                AccountMeta::new(challenger, true),
+                AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+            ]
+        );
     }
 }

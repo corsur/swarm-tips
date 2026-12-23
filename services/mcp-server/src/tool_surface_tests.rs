@@ -184,6 +184,7 @@ fn tool_name_manifest_is_exact() {
         "shillbot_list_sub_bounties",
         "shillbot_post_sublemma",
         "shillbot_preflight_task",
+        "shillbot_reject_task",
         "shillbot_sponsor_tx",
         "shillbot_submit_tx",
         "shillbot_submit_work",
@@ -214,6 +215,7 @@ fn tool_name_manifest_is_exact() {
         "shillbot_list_sub_bounties",
         "shillbot_post_sublemma",
         "shillbot_preflight_task",
+        "shillbot_reject_task",
         "shillbot_sponsor_tx",
         "shillbot_submit_tx",
         "shillbot_submit_work",
@@ -867,7 +869,7 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
             operation_id: "topics_report",
         },
     ),
-    // Shillbot Earn & Client (21)
+    // Shillbot Earn & Client (22)
     (
         "shillbot_approve_task",
         ToolParity::HttpEndpoint {
@@ -875,6 +877,15 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
             method: "POST",
             path: "/tasks/{task_id}/approve",
             operation_id: "shillbot_approve_task",
+        },
+    ),
+    (
+        "shillbot_reject_task",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "POST",
+            path: "/tasks/{task_id}/reject",
+            operation_id: "shillbot_reject_task",
         },
     ),
     (
@@ -1428,8 +1439,8 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
         "REST_PARITY_MANIFEST drift — missing: {missing:?}, extra: {extra:?}"
     );
     assert_eq!(
-        http_count, 59,
-        "expected 59 stateless HTTP tools (including 6 /v1/multiplayer/* tools, zero carveouts)"
+        http_count, 60,
+        "expected 60 stateless HTTP tools (including 6 /v1/multiplayer/* tools and shillbot_reject_task, zero carveouts)"
     );
     assert_eq!(stateful_count, 28, "expected 28 stateful Game tools");
 }

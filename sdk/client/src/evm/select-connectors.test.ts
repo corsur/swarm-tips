@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { selectConnectors } from "./wallet.js";
+import { selectConnectors } from "./index.js";
+import { selectConnectors as selectConnectorsDirect } from "./wallet.js";
 
 /**
  * Precedence guard for the connector set.
@@ -12,6 +13,9 @@ import { selectConnectors } from "./wallet.js";
  * modal empty.
  */
 describe("selectConnectors", () => {
+  it("is re-exported from the ./evm barrel entrypoint", () => {
+    expect(selectConnectors).toBe(selectConnectorsDirect);
+  });
   it("gives the E2E test connector absolute priority", () => {
     expect(selectConnectors("test", ["app1", "app2"], ["builtin"])).toEqual([
       "test",

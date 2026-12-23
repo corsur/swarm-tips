@@ -212,24 +212,9 @@ pub async fn initialize_with_dependencies(
     )
     .await;
 
-    let umami_base_url = if dependencies.offline_secrets {
-        None
-    } else {
-        std::env::var("UMAMI_BASE_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    let umami_tokens = if dependencies.offline_secrets {
-        None
-    } else {
-        config::load_optional_secret(&cfg.gcp_project_id, "umami-share-tokens").await
-    };
-    let traffic_stats_state = Arc::new(traffic_stats::TrafficStatsState::new(
+    let traffic_stats_state = Arc::new(traffic_stats::TrafficStatsState::funnel_only(
         rpc_client.clone(),
         cfg.gcp_project_id.clone(),
-        umami_base_url,
-        umami_tokens,
     ));
 
     let game_db = Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);

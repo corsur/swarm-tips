@@ -1040,12 +1040,13 @@ fn webhook_url_ssrf_rejection_matrix() {
         "https://[::ffff:10.0.0.1]/hook", // v4-mapped private
         "https://localhost/hook",         // loopback name
         "https://foo.localhost/hook",     // *.localhost
-        // S21-P1-03: block all `*.run.app` (both hash and deterministic project-number v2
-        // Cloud Run URLs) and `*.googleapis.com` by default to prevent Cloud Armor bypass.
+        // Block own-project Cloud Run URLs (legacy hash + v2 project-number), bare run.app,
+        // and `*.googleapis.com` while allowing third-party agents hosted on Cloud Run.
         "https://mcp-server-wjucctfqta-uc.a.run.app/hook", // own-project Cloud Run (hash)
         "https://shillbot-api-wjucctfqta-uc.a.run.app./hook", // own-project trailing dot
-        "https://mcp-server-405408074827.us-central1.run.app/hook", // Cloud Run v2 project-number
-        "https://my-external-agent-abc123-uc.a.run.app/hook", // *.run.app blocked by default
+        "https://mcp-server-405408074827.us-central1.run.app/hook", // own-project Cloud Run v2 dash form
+        "https://svc.405408074827.us-central1.run.app/hook", // own-project Cloud Run v2 dot form
+        "https://run.app/hook", // bare run.app
         "https://storage.googleapis.com/bucket/hook",      // *.googleapis.com blocked by default
         "https://db.internal/hook",                        // *.internal
         "https://metadata.google.internal/computeMetadata/v1/", // metadata
@@ -1063,6 +1064,8 @@ fn webhook_url_ssrf_rejection_matrix() {
     let accepted = [
         "https://example.com/hook",
         "https://agent.example.com/inbox/webhook?token=abc",
+        "https://my-external-agent-abc123-uc.a.run.app/hook", // third-party Cloud Run agent webhook
+        "https://external-service.run.app/webhook",
         "https://8.8.8.8/hook",     // public IP literal is fine
         "https://172.32.0.1/hook",  // just past the 172.16/12 block
         "https://100.128.0.1/hook", // just past CGNAT

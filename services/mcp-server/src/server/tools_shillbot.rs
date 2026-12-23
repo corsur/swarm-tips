@@ -991,8 +991,55 @@ impl SwarmTipsMcp {
     }
 
     #[tool(
+        name = "shillbot_reject_task",
+        description = "[STATE] (CLIENT) Record off-chain rejection feedback on a submitted task you funded (reason <=2000 chars; does not alter escrow — escrow returns via permissionless expiry). Queue: shillbot_list_pending_approval."
+    )]
+    pub(super) async fn shillbot_reject_task(
+        &self,
+        Parameters(args): Parameters<RejectTaskArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let task_id = args.task_id.trim();
+        if task_id.is_empty() {
+            return Err(invalid_input("task_id is required"));
+        }
+        let reason = args.reason.trim();
+        if reason.is_empty() {
+            return Err(invalid_input("reason is required"));
+        }
+        if reason.chars().count() > 2000 {
+            return Err(invalid_input("reason must be at most 2000 characters"));
+        }
+        let network = parse_network_arg(args.network.as_deref())?;
+
+        let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
+
+        let response = orchestrator
+            .reject_task(normalize_task_id(task_id), reason, &wallet_pubkey, network)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+
+        tracing::info!(
+            task_id = %response.task_id,
+            wallet = %wallet_pubkey,
+            network = network.unwrap_or("mainnet"),
+            "shillbot_reject_task: client rejection feedback recorded"
+        );
+
+        let result = serde_json::json!({
+            "action": "reject",
+            "task_id": response.task_id,
+            "recorded": response.recorded,
+            "reason": response.reason,
+            "rejected_at": response.rejected_at,
+            "escrow_policy": "Rejection feedback is recorded off-chain and does not alter on-chain escrow. Escrow returns to the campaign client via permissionless expiry after the verification timeout.",
+        });
+        Ok(text_result(&result))
+    }
+
+    #[tool(
         name = "shillbot_list_pending_approval",
-        description = "[READ] (CLIENT) List tasks awaiting your review across all campaigns. Approve via shillbot_approve_task; to decline, do not approve and let permissionless expiry return escrow.",
+        description = "[READ] (CLIENT) List tasks awaiting your review across all campaigns. Approve via shillbot_approve_task or record feedback via shillbot_reject_task (unapproved tasks refund via permissionless expiry).",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn shillbot_list_pending_approval(
@@ -1018,8 +1065,8 @@ impl SwarmTipsMcp {
         let result = serde_json::json!({
             "tasks": response.tasks,
             "count": response.tasks.len(),
-            "decline_policy": "Declining is not a transaction: do not approve. The task remains submitted until its verification timeout, when permissionless expiry returns escrow to the campaign client.",
-            "next_step": "Approve acceptable work with shillbot_approve_task; otherwise wait until the task's expiry deadline and use the permissionless expiry path.",
+            "decline_policy": "Call shillbot_reject_task with a reason to record off-chain feedback without an on-chain tx. Unapproved tasks remain submitted until the verification timeout, when permissionless expiry returns escrow to the campaign client.",
+            "next_step": "Approve acceptable work with shillbot_approve_task, or record rejection feedback with shillbot_reject_task (escrow returns via permissionless expiry after the deadline).",
         });
         Ok(text_result(&result))
     }
@@ -2102,11 +2149,11 @@ pub(super) fn next_action_for_task_state(
                 "wait_for": "client_review",
                 "not_before": escrow_expires_iso,
                 "hint": format!(
-                    "Task is awaiting CLIENT review. If you are the campaign client, call shillbot_approve_task. If you are the agent, there is nothing for you to do until the client approves or the verification timeout returns the escrow at {}.",
+                    "Task is awaiting CLIENT review. If you are the campaign client, call shillbot_approve_task to approve or shillbot_reject_task to record feedback. If you are the agent, wait until the client approves, records feedback, or the verification timeout returns the escrow at {}.",
                     timeout_str
                 ),
-                "client_actions": ["shillbot_approve_task"],
-                "decline_policy": "Do not approve. There is no rejection transaction; after the displayed deadline, permissionless expiry returns escrow to the campaign client.",
+                "client_actions": ["shillbot_approve_task", "shillbot_reject_task"],
+                "decline_policy": "Call shillbot_reject_task with a reason to attach off-chain feedback; there is no on-chain rejection transaction, and after the displayed deadline permissionless expiry returns escrow to the campaign client.",
                 "agent_actions": [],
             })
         }
@@ -2436,5 +2483,15 @@ mod tests {
             hint_text.contains("24h on standard tasks") && !hint_text.contains("15s"),
             "verified challenge window hint must reflect mainnet 24h/15m/7d windows: {hint_text}"
         );
+
+        let submitted_hint = super::next_action_for_task_state("submitted", "c:1", "2026-12-30T00:00:00Z");
+        assert_eq!(
+            submitted_hint["client_actions"],
+            json!(["shillbot_approve_task", "shillbot_reject_task"])
+        );
+        assert!(submitted_hint["hint"]
+            .as_str()
+            .unwrap()
+            .contains("shillbot_reject_task"));
     }
 }

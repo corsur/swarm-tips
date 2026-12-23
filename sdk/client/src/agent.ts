@@ -86,6 +86,8 @@ import {
   type ListProofsOptions,
   type PreflightTaskRequest,
   type PreflightTaskResponse,
+  type RejectTaskRequest,
+  type RejectTaskResponse,
   type PrepaidBalance,
   type PrepaidDepositRequest,
   type PrepaidInfoResponse,
@@ -653,6 +655,11 @@ export class SwarmAgent {
         expectedEvmCall?: ExpectedEvmCallOptions;
       },
     ) => Promise<ExecutedTaskResult>;
+    reject: (
+      id: string,
+      reason: string,
+      opts?: { network?: SwarmNetwork; token?: string | null },
+    ) => Promise<RejectTaskResponse>;
     buildExpire: (id: string) => Promise<PreparedTransactionResponse>;
     expireAndExecute: (
       id: string,
@@ -730,6 +737,11 @@ export class SwarmAgent {
       },
     ) => Promise<ExecutedTaskResult>;
     approve: (id: string) => Promise<PreparedTransactionResponse>;
+    reject: (
+      id: string,
+      reason: string,
+      opts?: { network?: SwarmNetwork; token?: string | null },
+    ) => Promise<RejectTaskResponse>;
     approveAndExecute: (
       id: string,
       opts?: {
@@ -1158,6 +1170,7 @@ export class SwarmAgent {
           expectedEvmCall: opts?.expectedEvmCall,
         });
       },
+      reject: (id, reason, opts) => self.shillbotClient.rejectTask(id, reason, opts),
       buildExpire: (id) => self.shillbotClient.buildExpire(id),
       async expireAndExecute(id, opts) {
         const prepared = await self.tasks.buildExpire(id);
@@ -1284,6 +1297,7 @@ export class SwarmAgent {
         });
       },
       approve: (id) => self.shillbotClient.approveTask(id),
+      reject: (id, reason, opts) => self.shillbotClient.rejectTask(id, reason, opts),
       async approveAndExecute(id, opts) {
         const prepared = await self.shillbotClient.approveTask(id);
         return self.executePreparedAction(id, "approve", prepared, {

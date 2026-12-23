@@ -65,8 +65,8 @@ pub struct TrafficStatsState {
     /// `None` when Umami is retired/unconfigured — `/internal/traffic-stats`
     /// serves funnel data only with zero outbound Umami polls or WARN noise.
     umami_base_url: Option<String>,
-    /// domain -> Umami share id, from the `umami-share-tokens` secret.
-    /// `None` when the secret is absent — web section degrades.
+    /// Optional domain -> Umami share id map when an explicit Umami instance is configured.
+    /// `None` in production (Umami is retired; funnel metrics serve without Secret Manager reads).
     share_tokens: Option<HashMap<String, String>>,
     monitoring_client: OnceCell<MonitoringApi>,
     cache: RwLock<Option<CachedStats>>,
@@ -74,6 +74,12 @@ pub struct TrafficStatsState {
 }
 
 impl TrafficStatsState {
+    /// Production constructor: Cloud Monitoring funnel metrics only, with Umami retired
+    /// and zero Secret Manager lookups.
+    pub fn funnel_only(http: reqwest::Client, gcp_project_id: String) -> Self {
+        Self::new(http, gcp_project_id, None, None)
+    }
+
     pub fn new(
         http: reqwest::Client,
         gcp_project_id: String,
@@ -770,6 +776,13 @@ mod tests {
         assert_eq!(web["retired"], true);
         assert_eq!(web["reason"], "umami_retired");
         assert_eq!(web["sites"], serde_json::json!([]));
+
+        let funnel_state =
+            TrafficStatsState::funnel_only(reqwest::Client::new(), "test-project".to_string());
+        let funnel_web = fetch_web_section(&funnel_state).await;
+        assert_eq!(funnel_web["available"], false);
+        assert_eq!(funnel_web["retired"], true);
+        assert_eq!(funnel_web["reason"], "umami_retired");
     }
 
     #[tokio::test]

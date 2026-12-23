@@ -8,7 +8,7 @@
  * score, pot split, tree format) come from `season-core.ts` and are identical
  * everywhere; this file is ONLY the per-chain read and write:
  *
- *   read   Solana: PlayerProfile PDAs   EVM: the `records` mapping via events
+ *   read   Solana: PlayerProfile PDAs   EVM: the `records` mapping via eth_call
  *   write  Solana: finalize_tournament  EVM: finalizeSeason
  *
  * `--dry-run` computes and writes the proofs artifact without sending anything,
@@ -17,35 +17,207 @@
  * so does Solana's `finalize_tournament`.
  */
 
-import { writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
+import type {
+  AccountInfo,
+  Commitment,
+  GetProgramAccountsConfig,
+  Keypair,
+  PublicKey,
+  Transaction,
+  TransactionInstruction,
+} from "@solana/web3.js";
 import {
   buildSeason,
   assertVectorParity,
+  encodeU64Le,
   type PlayerRecord,
+  type SeasonResult,
 } from "./season-core";
+
+export const COORDINATION_GAME_PROGRAM_ID =
+  "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P";
+export const TOURNAMENT_SPACE = 122;
+export const PLAYER_PROFILE_SPACE = 74;
+export const PLAYER_PROFILE_TOURNAMENT_ID_OFFSET = 8 + 32;
+
+const BASE58_ALPHABET =
+  "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+export function encodeBase58(bytes: Uint8Array): string {
+  let leadingZeros = 0;
+  while (leadingZeros < bytes.length && bytes[leadingZeros] === 0) {
+    leadingZeros++;
+  }
+  let num = 0n;
+  for (const byte of bytes) {
+    num = (num << 8n) | BigInt(byte);
+  }
+  const chars: string[] = [];
+  while (num > 0n) {
+    const rem = Number(num % 58n);
+    chars.push(BASE58_ALPHABET[rem]!);
+    num /= 58n;
+  }
+  return "1".repeat(leadingZeros) + chars.reverse().join("");
+}
+
+export function anchorDiscriminator(
+  namespace: "account" | "global",
+  name: string
+): Buffer {
+  return createHash("sha256")
+    .update(`${namespace}:${name}`)
+    .digest()
+    .subarray(0, 8);
+}
+
+export const TOURNAMENT_DISCRIMINATOR = anchorDiscriminator(
+  "account",
+  "Tournament"
+);
+export const PLAYER_PROFILE_DISCRIMINATOR = anchorDiscriminator(
+  "account",
+  "PlayerProfile"
+);
+export const FINALIZE_TOURNAMENT_DISCRIMINATOR = anchorDiscriminator(
+  "global",
+  "finalize_tournament"
+);
+
+export interface DecodedSolanaTournament {
+  tournamentId: bigint;
+  authority: string;
+  startTime: bigint;
+  endTime: bigint;
+  prizeLamports: bigint;
+  gameCount: bigint;
+  finalized: boolean;
+  prizeSnapshot: bigint;
+  merkleRoot: string;
+  bump: number;
+}
+
+export interface DecodedSolanaPlayerProfile {
+  wallet: string;
+  tournamentId: bigint;
+  wins: bigint;
+  totalGames: bigint;
+  score: bigint;
+  claimed: boolean;
+  bump: number;
+}
+
+export interface SolanaReadConnection {
+  getAccountInfo(
+    publicKey: PublicKey,
+    commitmentOrConfig?: Commitment
+  ): Promise<AccountInfo<Buffer> | null>;
+  getProgramAccounts(
+    programId: PublicKey,
+    configOrCommitment?: GetProgramAccountsConfig | Commitment
+  ): Promise<
+    ReadonlyArray<{ pubkey: PublicKey; account: AccountInfo<Buffer> }>
+  >;
+}
+
+export interface SolanaReadOptions {
+  rpcUrl?: string;
+  programId?: string;
+  allowActive?: boolean;
+  nowUnixSecs?: number;
+  connection?: SolanaReadConnection;
+}
+
+export interface SolanaRecordsResult {
+  records: PlayerRecord[];
+  pot: bigint;
+  tournament: DecodedSolanaTournament;
+  tournamentPda: string;
+}
+
+export interface SolanaSubmitOptions {
+  rpcUrl?: string;
+  programId?: string;
+  keypairPath?: string;
+  authorityKeypair?: Keypair;
+  connection?: SolanaReadConnection;
+  sendAndConfirm?: (tx: Transaction, signers: Keypair[]) => Promise<string>;
+  retryDelayMs?: number;
+  maxReadbackAttempts?: number;
+}
+
+export interface SolanaSubmitResult {
+  skipped: boolean;
+  signature?: string;
+  merkleRoot: string;
+  prizeSnapshot: bigint;
+}
+
+export interface SeasonArtifact {
+  chain: string;
+  season: string;
+  root: string;
+  potTotal: string;
+  totalDistributed: string;
+  minGamesForPayout: string;
+  zeroScored: string[];
+  zeroAmount: string[];
+  claims: Array<{
+    account: string;
+    score: string;
+    amount: string;
+    proof: string[];
+  }>;
+}
 
 interface Args {
   chain: string;
   season: bigint;
   dryRun: boolean;
+  allowActive: boolean;
+  outPath?: string;
+  rpc?: string;
+  programId?: string;
+  keypairPath?: string;
+  contract?: string;
+  players?: string[];
 }
 
-function parseArgs(): Args {
-  const a = process.argv.slice(2);
+export function parseArgs(argv: string[] = process.argv.slice(2)): Args {
   const get = (k: string) => {
-    const i = a.indexOf(`--${k}`);
-    return i === -1 ? undefined : a[i + 1];
+    const i = argv.indexOf(`--${k}`);
+    return i === -1 ? undefined : argv[i + 1];
   };
   const chain = get("chain");
   if (!chain)
     throw new Error(
-      "--chain is required (solana | base_sepolia | base | ethereum)"
+      "--chain is required (solana | devnet | base_sepolia | base | ethereum)"
     );
   const season = get("season") ?? get("tournament");
   if (!season)
     throw new Error("--season (or --tournament for Solana) is required");
-  return { chain, season: BigInt(season), dryRun: a.includes("--dry-run") };
+  const rawPlayers = get("players");
+  return {
+    chain,
+    season: BigInt(season),
+    dryRun: argv.includes("--dry-run"),
+    allowActive: argv.includes("--allow-active"),
+    outPath: get("out"),
+    rpc: get("rpc"),
+    programId: get("program-id"),
+    keypairPath: get("keypair"),
+    contract: get("contract"),
+    players: rawPlayers
+      ? rawPlayers
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean)
+      : undefined,
+  };
 }
 
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -85,6 +257,194 @@ export function normalizeAndValidateEvmPlayers(rawPlayers: string[]): string[] {
     );
   }
   return unique;
+}
+
+function u64LeBuffer(value: bigint): Buffer {
+  if (value < 0n || value > 0xffffffffffffffffn) {
+    throw new Error(`u64 value out of range: ${value}`);
+  }
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64LE(value);
+  return buf;
+}
+
+function parseRootHexBytes(root: string): Buffer {
+  const clean = root.trim().replace(/^0x/i, "");
+  if (!/^[0-9a-fA-F]{64}$/.test(clean)) {
+    throw new Error(
+      `Invalid 32-byte merkle root "${root}" (expected 64 hex chars)`
+    );
+  }
+  return Buffer.from(clean, "hex");
+}
+
+/**
+ * Decode a Solana `coordination-game` `Tournament` account buffer.
+ * Mirrors `programs/coordination-game/src/state/tournament.rs`.
+ */
+export function decodeSolanaTournament(
+  raw: Uint8Array
+): DecodedSolanaTournament {
+  const data = Buffer.from(raw);
+  if (data.length < TOURNAMENT_SPACE) {
+    throw new Error(
+      `Tournament account data too short: got ${data.length} bytes, expected >= ${TOURNAMENT_SPACE}`
+    );
+  }
+  if (!data.subarray(0, 8).equals(TOURNAMENT_DISCRIMINATOR)) {
+    throw new Error(
+      `Invalid Tournament account discriminator: got 0x${data
+        .subarray(0, 8)
+        .toString("hex")}`
+    );
+  }
+  const tournamentId = data.readBigUInt64LE(8);
+  const authority = encodeBase58(data.subarray(16, 48));
+  const startTime = data.readBigInt64LE(48);
+  const endTime = data.readBigInt64LE(56);
+  const prizeLamports = data.readBigUInt64LE(64);
+  const gameCount = data.readBigUInt64LE(72);
+  const finalizedByte = data[80]!;
+  if (finalizedByte !== 0 && finalizedByte !== 1) {
+    throw new Error(`Invalid Tournament finalized bool byte: ${finalizedByte}`);
+  }
+  const finalized = finalizedByte === 1;
+  const prizeSnapshot = data.readBigUInt64LE(81);
+  const merkleRoot = "0x" + data.subarray(89, 121).toString("hex");
+  const bump = data[121]!;
+  return {
+    tournamentId,
+    authority,
+    startTime,
+    endTime,
+    prizeLamports,
+    gameCount,
+    finalized,
+    prizeSnapshot,
+    merkleRoot,
+    bump,
+  };
+}
+
+/**
+ * Decode a Solana `coordination-game` `PlayerProfile` account buffer.
+ * Mirrors `programs/coordination-game/src/state/player.rs`.
+ */
+export function decodeSolanaPlayerProfile(
+  raw: Uint8Array
+): DecodedSolanaPlayerProfile {
+  const data = Buffer.from(raw);
+  if (data.length < PLAYER_PROFILE_SPACE) {
+    throw new Error(
+      `PlayerProfile account data too short: got ${data.length} bytes, expected >= ${PLAYER_PROFILE_SPACE}`
+    );
+  }
+  if (!data.subarray(0, 8).equals(PLAYER_PROFILE_DISCRIMINATOR)) {
+    throw new Error(
+      `Invalid PlayerProfile account discriminator: got 0x${data
+        .subarray(0, 8)
+        .toString("hex")}`
+    );
+  }
+  const wallet = encodeBase58(data.subarray(8, 40));
+  const tournamentId = data.readBigUInt64LE(40);
+  const wins = data.readBigUInt64LE(48);
+  const totalGames = data.readBigUInt64LE(56);
+  const score = data.readBigUInt64LE(64);
+  const claimedByte = data[72]!;
+  if (claimedByte !== 0 && claimedByte !== 1) {
+    throw new Error(`Invalid PlayerProfile claimed bool byte: ${claimedByte}`);
+  }
+  const claimed = claimedByte === 1;
+  const bump = data[73]!;
+  return {
+    wallet,
+    tournamentId,
+    wins,
+    totalGames,
+    score,
+    claimed,
+    bump,
+  };
+}
+
+export async function deriveSolanaTournamentPdas(
+  tournamentId: bigint,
+  programIdStr: string = process.env.COORDINATION_GAME_PROGRAM_ID ??
+    COORDINATION_GAME_PROGRAM_ID
+): Promise<{
+  programId: PublicKey;
+  tournamentPda: PublicKey;
+  globalConfigPda: PublicKey;
+}> {
+  const { PublicKey } = await import("@solana/web3.js");
+  const programId = new PublicKey(programIdStr);
+  const idBuf = u64LeBuffer(tournamentId);
+  const [tournamentPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("tournament"), idBuf],
+    programId
+  );
+  const [globalConfigPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("global_config")],
+    programId
+  );
+  return { programId, tournamentPda, globalConfigPda };
+}
+
+/**
+ * Build the `coordination-game::finalize_tournament([u8; 32])` Anchor
+ * instruction using pure `@solana/web3.js` (no IDL build artifact required).
+ */
+export async function buildFinalizeTournamentInstruction(params: {
+  tournamentPda: PublicKey;
+  globalConfigPda: PublicKey;
+  authority: PublicKey;
+  merkleRoot: string;
+  programId?: PublicKey;
+}): Promise<TransactionInstruction> {
+  const { PublicKey, TransactionInstruction } = await import("@solana/web3.js");
+  const programId =
+    params.programId ?? new PublicKey(COORDINATION_GAME_PROGRAM_ID);
+  const rootBytes = parseRootHexBytes(params.merkleRoot);
+  const data = Buffer.concat([FINALIZE_TOURNAMENT_DISCRIMINATOR, rootBytes]);
+  return new TransactionInstruction({
+    programId,
+    keys: [
+      { pubkey: params.tournamentPda, isSigner: false, isWritable: true },
+      { pubkey: params.globalConfigPda, isSigner: false, isWritable: false },
+      { pubkey: params.authority, isSigner: true, isWritable: false },
+    ],
+    data,
+  });
+}
+
+function defaultSolanaRpcUrl(chain: string): string {
+  const envRpc = (
+    process.env.SOLANA_RPC_URL ??
+    process.env.ANCHOR_PROVIDER_URL ??
+    ""
+  ).trim();
+  if (envRpc) return envRpc;
+  return chain === "devnet"
+    ? "https://api.devnet.solana.com"
+    : "https://api.mainnet-beta.solana.com";
+}
+
+function loadSolanaKeypair(explicitPath?: string): Promise<Keypair> {
+  return import("@solana/web3.js").then(({ Keypair }) => {
+    const keypairPath =
+      explicitPath ??
+      process.env.ANCHOR_WALLET ??
+      process.env.SWARM_SOLANA_KEYPAIR_PATH ??
+      join(homedir(), ".config", "solana", "id.json");
+    const raw = JSON.parse(readFileSync(keypairPath, "utf8")) as number[];
+    if (!Array.isArray(raw) || raw.length !== 64) {
+      throw new Error(
+        `Invalid Solana keypair file at "${keypairPath}" (expected 64-byte JSON array)`
+      );
+    }
+    return Keypair.fromSecretKey(Uint8Array.from(raw));
+  });
 }
 
 /**
@@ -163,13 +523,220 @@ function keccakSelector(sig: string): string {
   );
 }
 
-/** Solana: every PlayerProfile PDA for the tournament. */
-async function readSolanaRecords(
-  tournamentId: bigint
-): Promise<{ records: PlayerRecord[]; pot: bigint }> {
+/**
+ * Solana: fetch the `Tournament` PDA `["tournament", u64_le]`, check that
+ * `endTime < now` (unless `allowActive` is set), and scan all `PlayerProfile`
+ * PDAs for `tournamentId` via `getProgramAccounts` `memcmp` at offset `8 + 32`.
+ */
+export async function readSolanaRecords(
+  tournamentId: bigint,
+  opts: SolanaReadOptions = {}
+): Promise<SolanaRecordsResult> {
+  const { Connection } = await import("@solana/web3.js");
+  const { programId, tournamentPda } = await deriveSolanaTournamentPdas(
+    tournamentId,
+    opts.programId
+  );
+  const connection: SolanaReadConnection =
+    opts.connection ??
+    new Connection(opts.rpcUrl ?? defaultSolanaRpcUrl("solana"), "confirmed");
+
+  const tournamentInfo = await connection.getAccountInfo(
+    tournamentPda,
+    "confirmed"
+  );
+  if (!tournamentInfo) {
+    throw new Error(
+      `Solana Tournament PDA ${tournamentPda.toBase58()} not found for tournament ${tournamentId}`
+    );
+  }
+  const tournament = decodeSolanaTournament(tournamentInfo.data);
+  if (tournament.tournamentId !== tournamentId) {
+    throw new Error(
+      `Tournament PDA ${tournamentPda.toBase58()} has tournament_id=${
+        tournament.tournamentId
+      }, expected ${tournamentId}`
+    );
+  }
+
+  const now = BigInt(opts.nowUnixSecs ?? Math.floor(Date.now() / 1000));
+  if (tournament.endTime >= now && !opts.allowActive) {
+    throw new Error(
+      `Tournament ${tournamentId} has not ended (end_time=${tournament.endTime}, now=${now}). ` +
+        `Pass --dry-run or --allow-active to inspect before end_time.`
+    );
+  }
+
+  const idBytesBase58 = encodeBase58(u64LeBuffer(tournamentId));
+  const discBase58 = encodeBase58(PLAYER_PROFILE_DISCRIMINATOR);
+  const rawAccounts = await connection.getProgramAccounts(programId, {
+    commitment: "confirmed",
+    filters: [
+      { dataSize: PLAYER_PROFILE_SPACE },
+      { memcmp: { offset: 0, bytes: discBase58 } },
+      {
+        memcmp: {
+          offset: PLAYER_PROFILE_TOURNAMENT_ID_OFFSET,
+          bytes: idBytesBase58,
+        },
+      },
+    ],
+  });
+
+  const decodedProfiles = rawAccounts.map((entry) => {
+    const profile = decodeSolanaPlayerProfile(entry.account.data);
+    if (profile.tournamentId !== tournamentId) {
+      throw new Error(
+        `PlayerProfile ${entry.pubkey.toBase58()} has tournament_id=${
+          profile.tournamentId
+        }, expected ${tournamentId}`
+      );
+    }
+    return profile;
+  });
+
+  // Canonical deterministic wallet order so proofs are reproducible regardless
+  // of RPC `getProgramAccounts` ordering.
+  decodedProfiles.sort((a, b) =>
+    a.wallet < b.wallet ? -1 : a.wallet > b.wallet ? 1 : 0
+  );
+
+  const records: PlayerRecord[] = decodedProfiles.map((p) => ({
+    account: p.wallet,
+    wins: p.wins,
+    games: p.totalGames,
+  }));
+
+  // Once finalized, `claim_reward` draws down `prize_lamports`, while
+  // `prize_snapshot` preserves the original pool locked at finalization.
+  const pot =
+    tournament.finalized && tournament.prizeSnapshot > 0n
+      ? tournament.prizeSnapshot
+      : tournament.prizeLamports;
+
+  return {
+    records,
+    pot,
+    tournament,
+    tournamentPda: tournamentPda.toBase58(),
+  };
+}
+
+/**
+ * Publish the computed Merkle root to Solana via `finalize_tournament([u8; 32])`.
+ *
+ * Idempotent: if `tournament.finalized === true`, skips the on-chain call and
+ * returns the already-committed `merkleRoot` and `prizeSnapshot`. Otherwise
+ * sends `finalize_tournament`, waits for confirmation, and reads back the
+ * `Tournament` PDA to verify `merkleRoot` and `prizeSnapshot`.
+ */
+export async function submitSolanaFinalize(
+  tournamentId: bigint,
+  root: string,
+  opts: SolanaSubmitOptions = {}
+): Promise<SolanaSubmitResult> {
+  const { Connection, Transaction, sendAndConfirmTransaction } = await import(
+    "@solana/web3.js"
+  );
+  const rootBytes = parseRootHexBytes(root);
+  const normalizedRoot = "0x" + rootBytes.toString("hex");
+  const { programId, tournamentPda, globalConfigPda } =
+    await deriveSolanaTournamentPdas(tournamentId, opts.programId);
+
+  const connection: SolanaReadConnection =
+    opts.connection ??
+    new Connection(opts.rpcUrl ?? defaultSolanaRpcUrl("solana"), "confirmed");
+
+  const existingInfo = await connection.getAccountInfo(
+    tournamentPda,
+    "confirmed"
+  );
+  if (!existingInfo) {
+    throw new Error(
+      `Solana Tournament PDA ${tournamentPda.toBase58()} not found for tournament ${tournamentId}`
+    );
+  }
+  const existing = decodeSolanaTournament(existingInfo.data);
+  if (existing.finalized) {
+    if (existing.merkleRoot.toLowerCase() !== normalizedRoot) {
+      console.warn(
+        `warning: tournament ${tournamentId} is already finalized on-chain with root ${existing.merkleRoot} (computed ${normalizedRoot})`
+      );
+    }
+    console.log(
+      `tournament ${tournamentId} already finalized on-chain (merkle_root=${existing.merkleRoot}, prize_snapshot=${existing.prizeSnapshot}) — skipping submit.`
+    );
+    return {
+      skipped: true,
+      merkleRoot: existing.merkleRoot,
+      prizeSnapshot: existing.prizeSnapshot,
+    };
+  }
+
+  const authority =
+    opts.authorityKeypair ?? (await loadSolanaKeypair(opts.keypairPath));
+  const ix = await buildFinalizeTournamentInstruction({
+    tournamentPda,
+    globalConfigPda,
+    authority: authority.publicKey,
+    merkleRoot: normalizedRoot,
+    programId,
+  });
+  const tx = new Transaction().add(ix);
+
+  console.log(
+    `submitting finalize_tournament(${tournamentId}, ${normalizedRoot}) as ${authority.publicKey.toBase58()}`
+  );
+  const signature = opts.sendAndConfirm
+    ? await opts.sendAndConfirm(tx, [authority])
+    : await sendAndConfirmTransaction(
+        connection as InstanceType<typeof Connection>,
+        tx,
+        [authority],
+        { commitment: "confirmed" }
+      );
+  console.log(`  tx confirmed: ${signature}`);
+
+  const maxAttempts = opts.maxReadbackAttempts ?? 20;
+  const retryDelayMs = opts.retryDelayMs ?? 2000;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const afterInfo = await connection.getAccountInfo(
+      tournamentPda,
+      "confirmed"
+    );
+    if (afterInfo) {
+      const after = decodeSolanaTournament(afterInfo.data);
+      if (
+        after.finalized &&
+        after.merkleRoot.toLowerCase() === normalizedRoot
+      ) {
+        console.log(
+          `  finalized: merkle_root=${after.merkleRoot} prize_snapshot=${after.prizeSnapshot}`
+        );
+        return {
+          skipped: false,
+          signature,
+          merkleRoot: after.merkleRoot,
+          prizeSnapshot: after.prizeSnapshot,
+        };
+      }
+      if (attempt === maxAttempts - 1) {
+        throw new Error(
+          `Solana readback mismatch after finalize_tournament(${signature}): ` +
+            `finalized=${after.finalized}, merkle_root=${after.merkleRoot}, expected=${normalizedRoot}`
+        );
+      }
+    } else if (attempt === maxAttempts - 1) {
+      throw new Error(
+        `Solana Tournament PDA ${tournamentPda.toBase58()} disappeared after finalize_tournament(${signature})`
+      );
+    }
+    if (retryDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, retryDelayMs));
+    }
+  }
   throw new Error(
-    `Solana record reading is not wired for tournament ${tournamentId}. ` +
-      `Port playerProfile.all() memcmp read here to run against Solana.`
+    `Solana readback exhausted (${maxAttempts} attempts) for tournament ${tournamentId}`
   );
 }
 
@@ -311,36 +878,70 @@ async function submitEvmFinalize(
   }
 }
 
-async function main() {
-  const { chain, season, dryRun } = parseArgs();
+export function formatSeasonArtifact(params: {
+  chain: string;
+  season: bigint;
+  pot: bigint;
+  minGames: bigint;
+  result: SeasonResult;
+}): SeasonArtifact {
+  return {
+    chain: params.chain,
+    season: params.season.toString(),
+    root: params.result.root,
+    potTotal: params.pot.toString(),
+    totalDistributed: params.result.totalDistributed.toString(),
+    minGamesForPayout: params.minGames.toString(),
+    zeroScored: params.result.zeroScored,
+    zeroAmount: params.result.zeroAmount,
+    claims: params.result.entitlements.map((e) => ({
+      account: e.account,
+      score: e.score.toString(),
+      amount: e.amount.toString(),
+      proof: e.proof,
+    })),
+  };
+}
 
+export async function runFinalizeSeason(
+  args: Args,
+  deps?: {
+    solanaRead?: SolanaReadOptions;
+    solanaSubmit?: SolanaSubmitOptions;
+  }
+): Promise<{
+  artifactPath: string;
+  artifact: SeasonArtifact;
+  result: SeasonResult;
+  submitted: boolean;
+  solanaSubmitResult?: SolanaSubmitResult;
+}> {
   // Fail before touching a chain if this script has drifted from the contracts.
   const { minGames } = assertVectorParity();
   console.log(`vector parity OK (minGames=${minGames})`);
 
-  const isSolana = chain === "solana" || chain === "devnet";
-  const a = process.argv.slice(2);
-  const flag = (k: string) => {
-    const i = a.indexOf(`--${k}`);
-    return i === -1 ? undefined : a[i + 1];
-  };
+  const isSolana = args.chain === "solana" || args.chain === "devnet";
   const defaultEvmRpc = isSolana
     ? undefined
-    : (await resolveViemChain(chain)).rpcUrls.default.http[0];
-  const evmRpc = flag("rpc") ?? defaultEvmRpc ?? "https://sepolia.base.org";
+    : (await resolveViemChain(args.chain)).rpcUrls.default.http[0];
+  const evmRpc = args.rpc ?? defaultEvmRpc ?? "https://sepolia.base.org";
+  const solanaRpc = args.rpc ?? defaultSolanaRpcUrl(args.chain);
+
   const { records, pot } = isSolana
-    ? await readSolanaRecords(season)
+    ? await readSolanaRecords(args.season, {
+        rpcUrl: solanaRpc,
+        programId: args.programId,
+        allowActive: args.dryRun || args.allowActive,
+        ...deps?.solanaRead,
+      })
     : await readEvmRecords(
         evmRpc,
-        flag("contract") ??
+        args.contract ??
           (() => {
             throw new Error("--contract is required for an EVM season");
           })(),
-        season,
-        (flag("players") ?? "")
-          .split(",")
-          .map((x) => x.trim())
-          .filter(Boolean)
+        args.season,
+        args.players ?? []
       );
 
   const { PublicKey } = await import("@solana/web3.js");
@@ -348,56 +949,69 @@ async function main() {
     ? (acct: string) => Buffer.from(new PublicKey(acct).toBytes())
     : (acct: string) => Buffer.from(acct.replace(/^0x/, ""), "hex");
 
-  const result = buildSeason(records, pot, accountBytes);
+  const result = isSolana
+    ? buildSeason(records, pot, accountBytes, encodeU64Le)
+    : buildSeason(records, pot, accountBytes);
 
-  const artifact = join(__dirname, `season-${chain}-${season}-proofs.json`);
-  writeFileSync(
-    artifact,
-    JSON.stringify(
-      {
-        chain,
-        season: season.toString(),
-        root: result.root,
-        potTotal: pot.toString(),
-        totalDistributed: result.totalDistributed.toString(),
-        minGamesForPayout: minGames.toString(),
-        zeroScored: result.zeroScored,
-        zeroAmount: result.zeroAmount,
-        claims: result.entitlements.map((e) => ({
-          account: e.account,
-          score: e.score.toString(),
-          amount: e.amount.toString(),
-          proof: e.proof,
-        })),
-      },
-      null,
-      2
-    ) + "\n"
-  );
-  console.log(`wrote ${artifact}`);
+  const artifact = formatSeasonArtifact({
+    chain: args.chain,
+    season: args.season,
+    pot,
+    minGames,
+    result,
+  });
+  const artifactPath =
+    args.outPath ??
+    join(__dirname, `season-${args.chain}-${args.season}-proofs.json`);
+  writeFileSync(artifactPath, JSON.stringify(artifact, null, 2) + "\n");
+  console.log(`wrote ${artifactPath}`);
   console.log(`  root        ${result.root}`);
   console.log(`  distributed ${result.totalDistributed} of ${pot}`);
   console.log(
-    `  claimants   ${result.entitlements.length} (${result.zeroScored.length} eligible but zero-scored, ${result.zeroAmount.length} truncated to 0 wei)`
+    `  claimants   ${result.entitlements.length} (${result.zeroScored.length} eligible but zero-scored, ${result.zeroAmount.length} truncated to 0)`
   );
 
-  if (dryRun) {
+  if (args.dryRun) {
     console.log(
       "\n--dry-run: nothing sent. A published root is IMMUTABLE, so review the artifact first."
     );
-    return;
+    return { artifactPath, artifact, result, submitted: false };
   }
+
   if (isSolana) {
-    throw new Error("Solana finalize submission is not wired here");
+    const solanaSubmitResult = await submitSolanaFinalize(
+      args.season,
+      result.root,
+      {
+        rpcUrl: solanaRpc,
+        programId: args.programId,
+        keypairPath: args.keypairPath,
+        ...deps?.solanaSubmit,
+      }
+    );
+    return {
+      artifactPath,
+      artifact,
+      result,
+      submitted: !solanaSubmitResult.skipped,
+      solanaSubmitResult,
+    };
   }
+
   await submitEvmFinalize(
-    chain,
+    args.chain,
     evmRpc,
-    flag("contract")!,
-    season,
+    args.contract!,
+    args.season,
     result.root,
     result.totalDistributed
   );
+  return { artifactPath, artifact, result, submitted: true };
+}
+
+async function main() {
+  const args = parseArgs();
+  await runFinalizeSeason(args);
 }
 
 const isDirectRun =

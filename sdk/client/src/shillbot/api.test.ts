@@ -361,4 +361,51 @@ describe("ShillbotApiClient", () => {
       },
     ]);
   });
+
+  it("rejectTask validates taskId/reason and posts JSON { reason } with optional network & token", async () => {
+    const calls: Array<{ url: string; method?: string; auth: string | null; body: unknown }> = [];
+    const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method,
+        auth: new Headers(init?.headers).get("Authorization"),
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return new Response(
+        JSON.stringify({
+          task_id: "camp:t1",
+          recorded: true,
+          reason: "Deliverable missed CTA link",
+          rejected_at: "2026-12-22T18:00:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const api = new ShillbotApiClient({
+      baseUrl: "https://shill.test",
+      fetch: fetchImpl as typeof fetch,
+      getToken: () => "client-jwt",
+    });
+
+    const receipt = await api.rejectTask("camp:t1", "  Deliverable missed CTA link  ", {
+      network: "devnet",
+    });
+    expect(receipt).toEqual({
+      task_id: "camp:t1",
+      recorded: true,
+      reason: "Deliverable missed CTA link",
+      rejected_at: "2026-12-22T18:00:00Z",
+    });
+    expect(calls[0]).toEqual({
+      url: "https://shill.test/tasks/camp%3At1/reject?network=devnet",
+      method: "POST",
+      auth: "Bearer client-jwt",
+      body: { reason: "Deliverable missed CTA link" },
+    });
+
+    expect(() => api.rejectTask("  ", "reason")).toThrow(SwarmClientError);
+    expect(() => api.rejectTask("camp:t1", "   ")).toThrow(SwarmClientError);
+    expect(() => api.rejectTask("camp:t1", "a".repeat(2001))).toThrow(SwarmClientError);
+  });
 });

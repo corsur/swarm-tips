@@ -79,19 +79,41 @@ export function computeScore(wins: bigint, games: bigint): bigint {
   return (wins * wins) / games;
 }
 
+/** Encode an EVM uint256 amount as 32 big-endian bytes (`SeasonPot.leafFor`). */
+export function encodeU256Be(amount: bigint): Uint8Array {
+  if (amount < 0n) {
+    throw new Error(`amount must be non-negative (got ${amount})`);
+  }
+  const amt = Buffer.alloc(32);
+  Buffer.from(amount.toString(16).padStart(64, "0"), "hex").copy(amt);
+  return amt;
+}
+
+/**
+ * Encode a Solana u64 lamport amount as 8 little-endian bytes, matching
+ * `programs/coordination-game/src/instructions/claim_reward.rs::compute_leaf`.
+ */
+export function encodeU64Le(amount: bigint): Uint8Array {
+  if (amount < 0n || amount > 0xffffffffffffffffn) {
+    throw new Error(`Solana u64 amount out of range (got ${amount})`);
+  }
+  const amt = Buffer.alloc(8);
+  amt.writeBigUInt64LE(amount);
+  return amt;
+}
+
 /** leaf = keccak256(0x00 ‖ account ‖ amount). */
 export function leafFor(
   account: string,
   amount: bigint,
-  accountBytes: (a: string) => Uint8Array
+  accountBytes: (a: string) => Uint8Array,
+  amountBytes: (a: bigint) => Uint8Array = encodeU256Be
 ): Uint8Array {
-  const amt = Buffer.alloc(32);
-  Buffer.from(amount.toString(16).padStart(64, "0"), "hex").copy(amt);
   return keccak_256(
     Buffer.concat([
       Buffer.from([0x00]),
       Buffer.from(accountBytes(account)),
-      amt,
+      Buffer.from(amountBytes(amount)),
     ])
   );
 }
@@ -155,7 +177,8 @@ export function assertVectorParity(): { minGames: bigint } {
 export function buildSeason(
   records: PlayerRecord[],
   potTotal: bigint,
-  accountBytes: (a: string) => Uint8Array
+  accountBytes: (a: string) => Uint8Array,
+  amountBytes: (a: bigint) => Uint8Array = encodeU256Be
 ): SeasonResult {
   const { minGames } = assertVectorParity();
   if (potTotal < 0n) {
@@ -223,7 +246,9 @@ export function buildSeason(
     };
   }
 
-  const leaves = entries.map((e) => leafFor(e.account, e.amount, accountBytes));
+  const leaves = entries.map((e) =>
+    leafFor(e.account, e.amount, accountBytes, amountBytes)
+  );
   const levels: Uint8Array[][] = [leaves];
   while (levels[levels.length - 1].length > 1) {
     const cur = levels[levels.length - 1];

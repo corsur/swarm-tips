@@ -4354,4 +4354,64 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     expect(dSearch.code).toBe(0);
     expect(seenUrls.some((u) => u.includes("/internal/mcp/search?query=lean&limit=10&live_only=true"))).toBe(true);
   });
+
+  it("CLI: swarm tasks reject <task_id> --reason <text> posts rejection feedback and validates missing flags", async () => {
+    const calls: Array<{ url: string; method?: string; body: unknown }> = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method,
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return jsonResponse({
+        task_id: "camp_1:task_9",
+        recorded: true,
+        reason: "Proof fails axiom audit",
+        rejected_at: "2026-12-22T18:15:00Z",
+      });
+    };
+
+    const run = async (argv: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runSwarmCli(argv, {
+        env: {
+          SWARM_AUTH_TOKEN: makeJwt("Vote111111111111111111111111111111111111111", 4_102_444_800),
+          SWARM_SHILLBOT_URL: "https://shill.test",
+        },
+        fetch: fetchMock,
+        stdout: { write: (s: string) => { stdout += s; return true; } },
+        stderr: { write: (s: string) => { stderr += s; return true; } },
+      });
+      return { code, stdout, stderr };
+    };
+
+    const missingReason = await run(["tasks", "reject", "camp_1:task_9", "--json"]);
+    expect(missingReason.code).toBe(2);
+    expect(JSON.parse(missingReason.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+
+    const ok = await run([
+      "tasks",
+      "reject",
+      "camp_1:task_9",
+      "--reason",
+      "Proof fails axiom audit",
+      "--json",
+    ]);
+    expect(ok.code, `reject failed: ${ok.stdout} ${ok.stderr}`).toBe(0);
+    expect(JSON.parse(ok.stdout)).toEqual({
+      task_id: "camp_1:task_9",
+      recorded: true,
+      reason: "Proof fails axiom audit",
+      rejected_at: "2026-12-22T18:15:00Z",
+    });
+    expect(calls).toEqual([
+      {
+        url: "https://shill.test/tasks/camp_1%3Atask_9/reject",
+        method: "POST",
+        body: { reason: "Proof fails axiom audit" },
+      },
+    ]);
+  });
 });
