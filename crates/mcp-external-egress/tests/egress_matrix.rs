@@ -76,7 +76,6 @@ fn internal_domain_denylist_and_non_global_ip_cartesian_matrix() {
         "swarm.tips",
         "shillbot.org",
         "coordination.game",
-        "run.app",
         "internal",
         "googleapis.com",
         "google.internal",
@@ -168,6 +167,38 @@ fn internal_domain_denylist_and_non_global_ip_cartesian_matrix() {
             }
         }
     }
+
+    // Own-project Cloud Run hosts + bare/wildcard `run.app` MUST remain unconditionally blocked,
+    // while third-party `*.run.app` hosts are permitted (matching `agent-webhook-delivery.yaml`).
+    for own_cr_host in [
+        "run.app",
+        "RUN.APP",
+        "run.app.",
+        "run.app\u{3002}",
+        "*.run.app",
+        "shillbot-api-wjucctfqta-uc.a.run.app",
+        "SHILLBOT-API-WJUCCTFQTA-UC.A.RUN.APP.",
+        "mcp-server-405408074827.us-central1.run.app",
+        "svc.405408074827.us-central1.run.app",
+    ] {
+        assert!(
+            is_internal_domain_host(own_cr_host),
+            "is_internal_domain_host must flag own-project/bare Cloud Run host {own_cr_host:?}"
+        );
+        let spec_in_allow = minimal_spec(
+            "evil_own_cr",
+            vec![own_cr_host.to_string()],
+            "https://api.github.com",
+        );
+        assert!(
+            ProviderRegistry::from_specs(vec![spec_in_allow]).is_err(),
+            "ProviderRegistry must reject own-project/bare Cloud Run allowed_hosts={own_cr_host:?}"
+        );
+    }
+    assert!(
+        !is_internal_domain_host("my-agent-abc-uc.a.run.app"),
+        "third-party Cloud Run host must not be flagged as internal"
+    );
 
     // Sibling public domains with non-label-boundary suffix similarity must NOT false-positive.
     for public_sibling in [

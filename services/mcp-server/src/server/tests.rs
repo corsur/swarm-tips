@@ -402,7 +402,7 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
     let game = SwarmTipsMcp::game_router().list_all();
     let multiplayer = SwarmTipsMcp::multiplayer_router().list_all();
     let inbox = SwarmTipsMcp::inbox_router().list_all();
-    assert_eq!(shillbot.len(), 21, "shillbot router tool count");
+    assert_eq!(shillbot.len(), 22, "shillbot router tool count");
     assert_eq!(reputation.len(), 11, "reputation router tool count");
     assert_eq!(game.len(), 29, "game router tool count");
     assert_eq!(multiplayer.len(), 6, "multiplayer router tool count");
@@ -426,7 +426,7 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
 #[test]
 fn list_tools_filter_selects_each_product_surface() {
     let all = SwarmTipsMcp::tool_router().list_all();
-    assert_eq!(all.len(), 87, "declared tool count");
+    assert_eq!(all.len(), 88, "declared tool count");
     assert!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .iter()
@@ -441,11 +441,11 @@ fn list_tools_filter_selects_each_product_surface() {
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false).len(),
-        46
+        47
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false).len(),
-        25
+        26
     );
     // Updated from 36 -> 37 because Surface::Game now exposes the 6 free mp_* multiplayer tools.
     assert_eq!(
@@ -457,12 +457,12 @@ fn list_tools_filter_selects_each_product_surface() {
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false)
             .len(),
-        51
+        52
     );
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .len(),
-        26
+        27
     );
     assert_eq!(
         filter_callable_tools_for_surface(all, crate::surfaces::Surface::Game, false).len(),
@@ -475,11 +475,11 @@ fn testnet_flag_only_restores_the_gated_game_inventory() {
     let all = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, true).len(),
-        46
+        47
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, true).len(),
-        25
+        26
     );
     assert_eq!(
         filter_tools_for_surface(all, crate::surfaces::Surface::Game, true).len(),

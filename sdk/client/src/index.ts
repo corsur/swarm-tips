@@ -79,6 +79,8 @@ export {
   type ListProofsOptions,
   type PreflightTaskRequest,
   type PreflightTaskResponse,
+  type RejectTaskRequest,
+  type RejectTaskResponse,
   type PrepaidBalance,
   type PrepaidDepositRequest,
   type PrepaidInfoResponse,

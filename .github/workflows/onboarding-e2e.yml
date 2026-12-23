@@ -20,6 +20,7 @@ on:
       - "programs/extension-credit/**"
       - "programs/shillbot/**"
       - "scripts/e2e/zero-funds-onboarding-devnet.ts"
+      - "scripts/e2e/sponsored-claim-devnet.ts"
       - ".github/workflows/onboarding-e2e.yml"
   workflow_dispatch:
 
@@ -97,6 +98,24 @@ jobs:
           fi
           echo "::add-mask::$DEVNET_RPC"
           DEVNET_RPC="$DEVNET_RPC" pnpm exec tsx scripts/e2e/zero-funds-onboarding-devnet.ts
+        env:
+          GCP_PROJECT_ID: coordination-game-prod
+
+      - name: Run the sponsored claim e2e against devnet
+        run: |
+          set -euo pipefail
+          if [ ! -s ~/.config/solana/id.json ]; then
+            echo "::notice::SOLANA_DEPLOY_KEYPAIR not available; skipping sponsored-claim-devnet.ts."
+            exit 0
+          fi
+          DEVNET_RPC="$(gcloud secrets versions access latest --secret=solana-rpc-url-devnet 2>/dev/null || true)"
+          if [ -z "$DEVNET_RPC" ]; then
+            echo "::notice::solana-rpc-url-devnet secret unavailable; falling back to public devnet RPC."
+            DEVNET_RPC="https://api.devnet.solana.com"
+          else
+            echo "::add-mask::$DEVNET_RPC"
+          fi
+          DEVNET_RPC="$DEVNET_RPC" pnpm exec tsx scripts/e2e/sponsored-claim-devnet.ts
         env:
           GCP_PROJECT_ID: coordination-game-prod
 

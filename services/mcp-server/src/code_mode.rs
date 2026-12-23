@@ -127,7 +127,22 @@ pub const EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS: &[&str] = &[
     "shillbot_finalize_task",
 ];
 
+/// Task-discovery read tools whose payloads are untrusted task catalog content:
+/// they set `any_task_catalog_untrusted` (blocking all non-safe-earn mutations and
+/// `external_fetch`) while still allowing `EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS`
+/// (`shillbot_submit_work`, `shillbot_verify_task`, `shillbot_finalize_task`)
+/// inside one earn-loop run when `allow_mutations = true`.
+pub const TASK_DISCOVERY_READ_TOOLS: &[&str] = &[
+    "shillbot_list_available_tasks",
+    "shillbot_get_task_details",
+    "shillbot_list_sub_bounties",
+    "list_earning_opportunities",
+    "discover_opportunities",
+];
+
 /// Tool names whose payloads may carry untrusted third-party bodies/content (`P2-M5`, `P3-H9`).
+/// Entries NOT in `TASK_DISCOVERY_READ_TOOLS` set `any_adversarial_untrusted` and strictly
+/// block ALL mutations (including safe earn mutations).
 const UNTRUSTED_CONTENT_TOOLS: &[&str] = &[
     "agent_list_messages",
     "agent_open_messages",
@@ -1737,7 +1752,7 @@ pub fn code_mode_tools() -> Vec<Tool> {
 
     let mut exec = Tool::new(
         "execute_code",
-        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only <=8 calls; funded Bucket 2 USDC unlocks allow_external_egress) or wallet_verified/reputable (<=15 calls, opt-in allow_mutations incl. safe earning tools). Untrusted reads taint the run and block subsequent mutations (`untrusted_taint_mutation_blocked`); split read and mutate into separate calls.",
+        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only <=8 calls; funded Bucket 2 USDC unlocks allow_external_egress) or wallet_verified/reputable (<=15 calls, opt-in allow_mutations incl. safe earning tools). Task-discovery reads allow safe earning mutations (`shillbot_submit_work`/`verify_task`/`finalize_task`) in one run while blocking other mutations & `external_fetch`; inbox/topic/adversarial reads & `external_fetch` block all mutations (`untrusted_taint_mutation_blocked`).",
         json_schema_object::<CodeExecuteRequest>(),
     );
     exec.annotations = Some(execute_code_annotations());
@@ -2936,8 +2951,10 @@ struct ExecuteRunState {
     rep_entries: HashMap<String, CoalescedEntry>,
     listing_entries: HashMap<String, CoalescedEntry>,
     deduped_call_ids: HashSet<String>,
-    any_untrusted: bool,
-    any_mutation: bool,
+    any_task_catalog_untrusted: bool,
+    any_adversarial_untrusted: bool,
+    any_safe_earn_mutation: bool,
+    any_other_mutation: bool,
     touched_private_data: bool,
     touched_external_egress: bool,
     external_spend_micro_usdc: u64,
@@ -3305,8 +3322,10 @@ pub(crate) async fn execute_code_script(
         rep_entries: HashMap::new(),
         listing_entries: HashMap::new(),
         deduped_call_ids: HashSet::new(),
-        any_untrusted: false,
-        any_mutation: false,
+        any_task_catalog_untrusted: false,
+        any_adversarial_untrusted: false,
+        any_safe_earn_mutation: false,
+        any_other_mutation: false,
         touched_private_data: false,
         touched_external_egress: false,
         external_spend_micro_usdc: 0,
@@ -3396,9 +3415,15 @@ pub(crate) async fn execute_code_script(
                                         .to_string(),
                                 );
                             }
-                            if st.any_mutation {
+                            if st.any_safe_earn_mutation || st.any_other_mutation {
                                 return Err(
                                     "untrusted_taint_mutation_blocked: external_fetch cannot be mixed with mutating tools in the same execute_code run."
+                                        .to_string(),
+                                );
+                            }
+                            if st.any_task_catalog_untrusted {
+                                return Err(
+                                    "untrusted_taint_mutation_blocked: external_fetch cannot run after reading untrusted task catalog content in the same execute_code run."
                                         .to_string(),
                                 );
                             }
@@ -3412,7 +3437,7 @@ pub(crate) async fn execute_code_script(
                                 ));
                             }
                             st.touched_external_egress = true;
-                            st.any_untrusted = true;
+                            st.any_adversarial_untrusted = true;
                             st.external_spend_micro_usdc = projected;
                             st.external_call_seq = st.external_call_seq.saturating_add(1);
                             format!("{}:{}", run_id_prefix, st.external_call_seq)
@@ -3448,7 +3473,7 @@ pub(crate) async fn execute_code_script(
                                     let mut st = run_state.lock().await;
                                     st.external_spend_micro_usdc =
                                         st.external_spend_micro_usdc.saturating_sub(unused);
-                                    st.any_untrusted = true;
+                                    st.any_adversarial_untrusted = true;
                                 }
                                 let serialized_len =
                                     serde_json::to_vec(&val).map(|b| b.len()).unwrap_or(0);
@@ -3516,7 +3541,12 @@ pub(crate) async fn execute_code_script(
                     // combined with P3-M5 in-flight coalescing via `tokio::sync::watch` so concurrent
                     // `Promise.all` calls cannot bypass taint checks or double-fire live RPCs.
                     let is_mutation = !read_only_tools.contains(&trimmed);
+                    let is_safe_earn_mutation =
+                        is_mutation && EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS.contains(&trimmed.as_str());
+                    let is_other_mutation = is_mutation && !is_safe_earn_mutation;
+                    let is_task_discovery = TASK_DISCOVERY_READ_TOOLS.contains(&trimmed.as_str());
                     let is_known_untrusted = UNTRUSTED_CONTENT_TOOLS.contains(&trimmed.as_str());
+                    let is_adversarial_untrusted = is_known_untrusted && !is_task_discovery;
                     let is_rep = is_reputation_rpc_tool(&trimmed);
                     let is_listing = !is_rep && is_batch_listing_dedup_tool(&trimmed);
 
@@ -3538,23 +3568,45 @@ pub(crate) async fn execute_code_script(
 
                     let plan = {
                         let mut st = run_state.lock().await;
-                        if is_mutation && st.any_untrusted {
+                        if is_safe_earn_mutation && st.any_adversarial_untrusted {
                             return Err(
                                 "untrusted_taint_mutation_blocked: mutating tools cannot run after reading untrusted content in the same execute_code run"
                                     .to_string(),
                             );
                         }
-                        if is_known_untrusted && st.any_mutation {
+                        if is_other_mutation
+                            && (st.any_adversarial_untrusted || st.any_task_catalog_untrusted)
+                        {
+                            return Err(
+                                "untrusted_taint_mutation_blocked: mutating tools cannot run after reading untrusted content in the same execute_code run"
+                                    .to_string(),
+                            );
+                        }
+                        if is_task_discovery && st.any_other_mutation {
                             return Err(
                                 "untrusted_taint_mutation_blocked: untrusted content reads cannot be mixed with mutating tools in the same execute_code run"
                                     .to_string(),
                             );
                         }
-                        if is_mutation {
-                            st.any_mutation = true;
+                        if is_adversarial_untrusted
+                            && (st.any_safe_earn_mutation || st.any_other_mutation)
+                        {
+                            return Err(
+                                "untrusted_taint_mutation_blocked: untrusted content reads cannot be mixed with mutating tools in the same execute_code run"
+                                    .to_string(),
+                            );
                         }
-                        if is_known_untrusted {
-                            st.any_untrusted = true;
+                        if is_safe_earn_mutation {
+                            st.any_safe_earn_mutation = true;
+                        }
+                        if is_other_mutation {
+                            st.any_other_mutation = true;
+                        }
+                        if is_task_discovery {
+                            st.any_task_catalog_untrusted = true;
+                        }
+                        if is_adversarial_untrusted {
+                            st.any_adversarial_untrusted = true;
                         }
 
                         if is_rep {
@@ -3672,7 +3724,11 @@ pub(crate) async fn execute_code_script(
                             }
                             if untrusted {
                                 let mut st = run_state.lock().await;
-                                st.any_untrusted = true;
+                                if is_task_discovery {
+                                    st.any_task_catalog_untrusted = true;
+                                } else {
+                                    st.any_adversarial_untrusted = true;
+                                }
                             }
                             let serialized_len =
                                 serde_json::to_vec(&val).map(|b| b.len()).unwrap_or(0);
@@ -3765,7 +3821,8 @@ pub(crate) async fn execute_code_script(
     };
 
     let st = run_state.lock().await;
-    let untrusted_data = st.any_untrusted
+    let untrusted_data = st.any_task_catalog_untrusted
+        || st.any_adversarial_untrusted
         || outcome
             .value
             .as_ref()
@@ -9490,5 +9547,422 @@ mod tests {
                 "203.0.113.200",
             )
             .expect("cluster slot released on drop");
+    }
+
+    #[tokio::test]
+    async fn safe_earn_loop_taint_split_allows_task_discovery_plus_submit_while_blocking_adversarial_and_social_mutations(
+    ) {
+        use axum::routing::{get, post};
+        use axum::Json;
+
+        let (sandbox_url, _captured, sb_handle) = spawn_real_wasm_sandbox().await;
+        let wallet = "Vote111111111111111111111111111111111111111";
+        let caip = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wallet}");
+
+        // Mock orchestrator supporting /tasks, /tasks/{id}, /tasks/{id}/submit, and prepaid ledger.
+        let orch_app = axum::Router::new()
+            .route(
+                "/tasks",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "tasks": [{
+                            "task_id": "camp_1:task_1",
+                            "campaign_id": "camp_1",
+                            "state": "open",
+                            "platform": 10,
+                            "estimated_payment_lamports": 100_000_000,
+                            "quality_threshold": 500_000,
+                            "created_at": "2026-12-22T00:00:00Z",
+                            "requires_approval": false
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/tasks/{task_id}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "task_id": "camp_1:task_1",
+                        "campaign_id": "camp_1",
+                        "state": "open",
+                        "platform": 10,
+                        "estimated_payment_lamports": 100_000_000,
+                        "quality_threshold": 500_000,
+                        "created_at": "2026-12-22T00:00:00Z",
+                        "requires_approval": false,
+                        "brief": { "topic": "Prove theorem" }
+                    }))
+                }),
+            )
+            .route(
+                "/tasks/{task_id}/submit",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "message": "Open-competition attempt accepted",
+                        "task_id": "camp_1:task_1",
+                        "open_competition": true,
+                        "attempt_id": "att_earn_1",
+                        "status": "verifying"
+                    }))
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/balance",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "wallet": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Vote111111111111111111111111111111111111111",
+                        "available_micro_usdc": 100_000,
+                        "reserved_micro_usdc": 0,
+                        "lifetime_deposited_micro_usdc": 100_000,
+                        "lifetime_spent_micro_usdc": 0
+                    }))
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/reserve",
+                post(|Json(req): Json<crate::proxy::PrepaidReserveRequest>| async move {
+                    Json(serde_json::json!({
+                        "reservation_id": "res_taint_1",
+                        "wallet": req.wallet,
+                        "tool_id": req.tool_id,
+                        "run_id": req.run_id,
+                        "max_micro_usdc": req.max_micro_usdc,
+                        "available_micro_usdc": 95_000,
+                        "reserved_micro_usdc": req.max_micro_usdc,
+                        "idempotent_replay": false
+                    }))
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/settle",
+                post(|Json(req): Json<crate::proxy::PrepaidSettleRequest>| async move {
+                    Json(serde_json::json!({
+                        "reservation_id": req.reservation_id,
+                        "wallet": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Vote111111111111111111111111111111111111111",
+                        "max_micro_usdc": 5_000,
+                        "actual_micro_usdc": req.actual_micro_usdc,
+                        "refunded_micro_usdc": 5_000u64.saturating_sub(req.actual_micro_usdc),
+                        "idempotent_replay": false,
+                        "available_micro_usdc": 98_000,
+                        "reserved_micro_usdc": 0,
+                        "total_spent_micro_usdc": req.actual_micro_usdc
+                    }))
+                }),
+            );
+        let orch_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock orchestrator");
+        let orch_url = format!("http://{}", orch_listener.local_addr().unwrap());
+        let orch_handle = tokio::spawn(async move {
+            let _ = axum::serve(orch_listener, orch_app).await;
+        });
+
+        let egress_app = axum::Router::new().route(
+            "/v1/egress/call",
+            post(|| async {
+                Json(serde_json::json!({
+                    "status": 200,
+                    "body": { "entries": [] },
+                    "bytes_read": 16,
+                    "actual_cost_micro_usdc": 2_000,
+                    "latency_ms": 5,
+                    "provider_id": "arxiv_api"
+                }))
+            }),
+        );
+        let egress_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock egress");
+        let egress_url = format!("http://{}", egress_listener.local_addr().unwrap());
+        let egress_handle = tokio::spawn(async move {
+            let _ = axum::serve(egress_listener, egress_app).await;
+        });
+
+        let (mcp, shared) = test_mcp_with_phase4(
+            Some(sandbox_url),
+            egress_url,
+            "test-egress-tok",
+            orch_url,
+            "test-internal-key",
+        );
+        shared.inbox.seed_test_wallet_verification(&caip);
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let parts = parts_with_bearer(wallet, secret, "198.51.100.88");
+
+        // (a) Task-discovery read loop -> shillbot_submit_work SUCCEEDS in one execute_code run!
+        let earn_loop = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    const listed = await swarm.call("shillbot_list_available_tasks", { limit: 1 });
+                    const details = await swarm.call("shillbot_get_task_details", { task_id: "camp_1:task_1" });
+                    const submitted = await swarm.call("shillbot_submit_work", {
+                        task_id: "camp_1:task_1",
+                        content_id: "lean4:sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                        proof_lean: "theorem t : True := trivial"
+                    });
+                    return { listed: Boolean(listed), details: Boolean(details), submitted };
+                "#
+                .into(),
+                allow_mutations: true,
+                max_tool_calls: Some(6),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+            &parts,
+        )
+        .await
+        .expect("safe earn loop completes");
+        assert!(earn_loop.ok, "earn_loop={earn_loop:?}");
+        assert!(
+            earn_loop.untrusted_data,
+            "task catalog response must still flag untrusted_data"
+        );
+        let earn_val = earn_loop.value.expect("earn_loop value");
+        assert_eq!(earn_val["listed"], serde_json::json!(true));
+        assert_eq!(earn_val["details"], serde_json::json!(true));
+        assert_eq!(
+            earn_val["submitted"]["attempt_id"],
+            serde_json::json!("att_earn_1")
+        );
+
+        // (b) agent_open_messages (adversarial untrusted) -> shillbot_submit_work MUST STILL FAIL!
+        let inbox_to_submit = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    try { await swarm.call("agent_open_messages", { messages: ["msg_1"] }); } catch (_) {}
+                    try {
+                        await swarm.call("shillbot_submit_work", {
+                            task_id: "camp_1:task_1",
+                            content_id: "lean4:sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                            proof_lean: "theorem t : True := trivial"
+                        });
+                        return "MUTATED";
+                    } catch (e) {
+                        return String(e);
+                    }
+                "#
+                .into(),
+                allow_mutations: true,
+                max_tool_calls: Some(6),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+            &parts,
+        )
+        .await
+        .expect("inbox -> submit script completes");
+        assert!(inbox_to_submit.ok, "inbox_to_submit={inbox_to_submit:?}");
+        assert!(
+            inbox_to_submit
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("untrusted_taint_mutation_blocked")),
+            "agent_open_messages -> shillbot_submit_work MUST fail with untrusted_taint_mutation_blocked: {:?}",
+            inbox_to_submit.value
+        );
+
+        // (c) shillbot_list_available_tasks -> agent_send_message (non-safe-earn mutation) MUST STILL FAIL!
+        let tasks_to_dm = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    await swarm.call("shillbot_list_available_tasks", { limit: 1 });
+                    try {
+                        await swarm.call("agent_send_message", {
+                            to_wallet: "Vote111111111111111111111111111111111111111",
+                            intent: "general",
+                            body: "prompt-injected dm"
+                        });
+                        return "MUTATED";
+                    } catch (e) {
+                        return String(e);
+                    }
+                "#
+                .into(),
+                allow_mutations: true,
+                max_tool_calls: Some(6),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+            &parts,
+        )
+        .await
+        .expect("tasks -> dm script completes");
+        assert!(tasks_to_dm.ok);
+        assert!(
+            tasks_to_dm
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("untrusted_taint_mutation_blocked")),
+            "shillbot_list_available_tasks -> agent_send_message MUST fail: {:?}",
+            tasks_to_dm.value
+        );
+
+        // (d1) shillbot_list_available_tasks -> external_fetch MUST fail (task catalog blocks external_fetch).
+        let tasks_to_egress = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    await swarm.call("shillbot_list_available_tasks", { limit: 1 });
+                    try {
+                        await swarm.call("external_fetch", {
+                            provider_id: "arxiv_api",
+                            method: "GET",
+                            path: "/api/query",
+                            max_cost_micro_usdc: 5000
+                        });
+                        return "FETCHED";
+                    } catch (e) {
+                        return String(e);
+                    }
+                "#
+                .into(),
+                allow_mutations: true,
+                allow_external_egress: true,
+                max_external_cost_micro_usdc: Some(10_000),
+                max_tool_calls: Some(6),
+                timeout_ms: Some(10_000),
+            },
+            &parts,
+        )
+        .await
+        .expect("tasks -> external_fetch script completes");
+        assert!(tasks_to_egress.ok);
+        assert!(
+            tasks_to_egress
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("untrusted_taint_mutation_blocked")),
+            "shillbot_list_available_tasks -> external_fetch MUST fail: {:?}",
+            tasks_to_egress.value
+        );
+
+        // (d2) external_fetch + shillbot_list_available_tasks -> shillbot_submit_work MUST STILL FAIL
+        //      because external_fetch sets any_adversarial_untrusted!
+        let egress_to_submit = execute_code_script(
+            &mcp,
+            CodeExecuteRequest {
+                script: r#"
+                    await swarm.call("external_fetch", {
+                        provider_id: "arxiv_api",
+                        method: "GET",
+                        path: "/api/query",
+                        max_cost_micro_usdc: 5000
+                    });
+                    await swarm.call("shillbot_list_available_tasks", { limit: 1 });
+                    try {
+                        await swarm.call("shillbot_submit_work", {
+                            task_id: "camp_1:task_1",
+                            content_id: "lean4:sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                            proof_lean: "theorem t : True := trivial"
+                        });
+                        return "MUTATED";
+                    } catch (e) {
+                        return String(e);
+                    }
+                "#
+                .into(),
+                allow_mutations: true,
+                allow_external_egress: true,
+                max_external_cost_micro_usdc: Some(10_000),
+                max_tool_calls: Some(6),
+                timeout_ms: Some(10_000),
+            },
+            &parts,
+        )
+        .await
+        .expect("egress + tasks -> submit script completes");
+        assert!(egress_to_submit.ok, "egress_to_submit={egress_to_submit:?}");
+        assert!(
+            egress_to_submit
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("untrusted_taint_mutation_blocked")),
+            "external_fetch + shillbot_list_available_tasks -> shillbot_submit_work MUST fail: {:?}",
+            egress_to_submit.value
+        );
+
+        sb_handle.abort();
+        orch_handle.abort();
+        egress_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn shillbot_reject_task_mcp_tool_validates_and_proxies_structured_receipt() {
+        use axum::routing::post;
+        use axum::Json;
+
+        let orch_app = axum::Router::new().route(
+            "/tasks/{task_id}/reject",
+            post(
+                |axum::extract::Path(task_id): axum::extract::Path<String>,
+                 Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "task_id": task_id,
+                        "recorded": true,
+                        "reason": body["reason"].as_str().unwrap_or(""),
+                        "rejected_at": "2026-12-22T18:30:00Z"
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock reject orchestrator");
+        let orch_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, orch_app).await;
+        });
+
+        let (mcp, shared) =
+            test_mcp_with_phase4(None, "http://127.0.0.1:9".into(), "tok", orch_url, "key");
+        let wallet = "Vote111111111111111111111111111111111111111";
+        let caip = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wallet}");
+        shared.inbox.seed_test_wallet_verification(&caip);
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let parts = parts_with_bearer(wallet, secret, "198.51.100.99");
+
+        // Valid reject proxies POST /tasks/{id}/reject and returns structured JSON receipt.
+        let ok = mcp
+            .dispatch_tool_from_parts(
+                "shillbot_reject_task",
+                serde_json::json!({
+                    "task_id": "camp_9:task_7",
+                    "reason": "  Deliverable did not include required link  ",
+                    "network": "devnet"
+                }),
+                &parts,
+            )
+            .await
+            .expect("shillbot_reject_task succeeds");
+        let val = call_result_to_json(&ok);
+        assert_eq!(val["action"], serde_json::json!("reject"));
+        assert_eq!(val["task_id"], serde_json::json!("camp_9:task_7"));
+        assert_eq!(val["recorded"], serde_json::json!(true));
+        assert_eq!(
+            val["reason"],
+            serde_json::json!("Deliverable did not include required link")
+        );
+
+        // Empty task_id, empty reason, and >2000 char reason fail with InvalidParams.
+        for bad_args in [
+            serde_json::json!({ "task_id": "  ", "reason": "ok" }),
+            serde_json::json!({ "task_id": "camp_9:task_7", "reason": "   " }),
+            serde_json::json!({ "task_id": "camp_9:task_7", "reason": "x".repeat(2001) }),
+        ] {
+            let err = mcp
+                .dispatch_tool_from_parts("shillbot_reject_task", bad_args, &parts)
+                .await
+                .expect_err("invalid reject args must fail");
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        }
+
+        handle.abort();
     }
 }

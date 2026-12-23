@@ -43,7 +43,7 @@ pub(crate) const DISPATCHED_TOOL_NAMES: &[&str] = &[
     "list_related_servers",
     "query_agent_credit_web_score",
     "search_mcp_servers",
-    // Shillbot (21)
+    // Shillbot (22)
     "shillbot_approve_task",
     "shillbot_check_earnings",
     "shillbot_claim_task",
@@ -61,6 +61,7 @@ pub(crate) const DISPATCHED_TOOL_NAMES: &[&str] = &[
     "shillbot_onboard",
     "shillbot_post_sublemma",
     "shillbot_preflight_task",
+    "shillbot_reject_task",
     "shillbot_sponsor_tx",
     "shillbot_submit_tx",
     "shillbot_submit_work",
@@ -341,6 +342,13 @@ impl SwarmTipsMcp {
             }
             "shillbot_approve_task" => {
                 self.shillbot_approve_task(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "shillbot_reject_task" => {
+                self.shillbot_reject_task(
                     Parameters(parse_args(name, args)?),
                     Extension(parts.clone()),
                 )

@@ -69,6 +69,7 @@ const SHILLBOT_CLIENT_TOOLS: &[&str] = &[
     "shillbot_dm_subcontract",
     "shillbot_list_pending_approval",
     "shillbot_approve_task",
+    "shillbot_reject_task",
 ];
 
 const DISCOVERY_TOOLS: &[&str] = &[

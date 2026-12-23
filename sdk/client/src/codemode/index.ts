@@ -702,6 +702,14 @@ export function createCodeModeToolMap(
       }
       return shillbot.approveTask(taskId);
     });
+
+    register("shillbot_reject_task", "mutation", async (args) => {
+      const taskId = requireStringArg(args, ["task_id", "id"], "codemode.shillbot_reject_task");
+      const reason = requireStringArg(args, ["reason"], "codemode.shillbot_reject_task");
+      const rawNetwork = optionalStringArg(args, ["network"]);
+      const network = rawNetwork === "devnet" || rawNetwork === "mainnet" ? rawNetwork : undefined;
+      return shillbot.rejectTask(taskId, reason, network ? { network } : undefined);
+    });
   }
 
   if (bundle.inbox) {

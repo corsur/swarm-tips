@@ -8,7 +8,7 @@ export default defineConfig({
     hookTimeout: 1_000_000,
     fileParallelism: false,
     setupFiles: ["./tests/vitest.setup.ts"],
-    include: ["tests/**/*.ts"],
+    include: ["tests/**/*.ts", "scripts/**/*.test.ts"],
     exclude: [
       "tests/harness/**",
       "tests/helpers/**",

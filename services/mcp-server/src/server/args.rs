@@ -53,6 +53,16 @@ task_ref_args!(
     ApproveTaskArgs,
     "Task ID (`<campaign_id>:<task_uuid>`) from shillbot_list_pending_approval."
 );
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct RejectTaskArgs {
+    /// Task ID (`<campaign_id>:<task_uuid>`) from shillbot_list_pending_approval.
+    pub task_id: String,
+    /// Rejection feedback (1..=2000 chars).
+    pub reason: String,
+    #[schemars(description = NETWORK_ARG_DOC)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
 task_ref_args!(
     CompleteTaskArgs,
     "Task ID (`<campaign_id>:<task_uuid>`) to inspect next lifecycle action."

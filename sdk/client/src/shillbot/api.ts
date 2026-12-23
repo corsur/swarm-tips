@@ -103,6 +103,17 @@ export interface ConfirmTransactionRequest {
   task_pda?: string;
 }
 
+export interface RejectTaskRequest {
+  reason: string;
+}
+
+export interface RejectTaskResponse {
+  task_id: string;
+  recorded: boolean;
+  reason: string;
+  rejected_at: string;
+}
+
 export interface LeanEnvironmentInfo {
   lean_policy: number;
   lean_toolchain: string;
@@ -1309,6 +1320,41 @@ export class ShillbotApiClient {
   }
   approveTask(id: string) {
     return this.post<PreparedTransactionResponse>(`/tasks/${encodeURIComponent(id)}/approve`);
+  }
+  rejectTask(
+    taskId: string,
+    reason: string,
+    opts?: { network?: "mainnet" | "devnet"; token?: string | null },
+  ): Promise<RejectTaskResponse> {
+    const trimmedId = taskId.trim();
+    if (!trimmedId) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "shillbot.rejectTask",
+        message: "Task id is required",
+      });
+    }
+    const trimmedReason = reason.trim();
+    if (!trimmedReason) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "shillbot.rejectTask",
+        message: "Rejection reason is required",
+      });
+    }
+    if ([...trimmedReason].length > 2000) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "shillbot.rejectTask",
+        message: "Rejection reason must be at most 2000 characters",
+      });
+    }
+    const suffix = opts?.network ? `?network=${encodeURIComponent(opts.network)}` : "";
+    return this.http.post<RejectTaskResponse>(
+      `/tasks/${encodeURIComponent(trimmedId)}/reject${suffix}`,
+      { reason: trimmedReason } satisfies RejectTaskRequest,
+      opts?.token,
+    );
   }
   getVerificationData(id: string, network?: "mainnet" | "devnet", attemptId?: string) {
     const params: string[] = [];

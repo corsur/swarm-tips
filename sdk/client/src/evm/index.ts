@@ -10,6 +10,7 @@ export {
 } from "./tx.js";
 export {
   buildWagmiConfig,
+  selectConnectors,
   getEvmTestWalletKey,
   getEvmRpcOverride,
   type ChainWithRpcs,

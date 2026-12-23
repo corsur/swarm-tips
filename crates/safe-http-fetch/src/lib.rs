@@ -7,8 +7,9 @@
 //! Defends against:
 //! - Non-HTTPS downgrade (`http://`, `file://`, `ftp://`, `gopher://`)
 //! - Trailing-dot FQDN filter bypasses (`https://metadata.google.internal./`, `https://svc.run.app./`)
-//! - Internal Swarm/GCP domains (`swarm.tips`, `shillbot.org`, `coordination.game`, `*.run.app`,
-//!   `*.internal`, `*.googleapis.com`) including uppercase, trailing-dot, and IDNA variants
+//! - Internal Swarm/GCP domains (`swarm.tips`, `shillbot.org`, `coordination.game`, bare `run.app`
+//!   and own-project Cloud Run hosts, `*.internal`, `*.googleapis.com`) including uppercase,
+//!   trailing-dot, and IDNA variants
 //! - Cloud metadata (`169.254.169.254`, `metadata.google.internal`), loopback, RFC1918, CGNAT,
 //!   multicast, benchmarking, unique-local (`fc00::/7`), link-local (`fe80::/10`),
 //!   NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/32`),
@@ -51,7 +52,6 @@ pub const DEFAULT_FORBIDDEN_HOSTS: &[&str] = &[
     "coordination.game",
 ];
 pub const DEFAULT_FORBIDDEN_HOST_SUFFIXES: &[&str] = &[
-    ".run.app",
     ".googleapis.com",
     ".metadata.goog",
     ".internal",
@@ -73,7 +73,6 @@ pub const INTERNAL_DENYLIST_DOMAINS: &[&str] = &[
     "swarm.tips",
     "shillbot.org",
     "coordination.game",
-    "run.app",
     "internal",
     "googleapis.com",
     "metadata.goog",
@@ -94,7 +93,6 @@ const ALWAYS_FORBIDDEN_INTERNAL_DOMAINS: &[&str] = &[
     "swarm.tips",
     "shillbot.org",
     "coordination.game",
-    "run.app",
     "internal",
     "metadata.goog",
     "localhost",
@@ -335,11 +333,89 @@ pub fn host_matches_domain_or_subdomain(normalized_host: &str, domain: &str) -> 
             && normalized_host.as_bytes()[normalized_host.len() - domain.len() - 1] == b'.')
 }
 
+const DEFAULT_OWN_CLOUD_RUN_HASH: &str = "wjucctfqta";
+const DEFAULT_OWN_GCP_PROJECT_NUMBER: &str = "405408074827";
+
+fn matches_cloud_run_hash(before_run_app: &str, hash: &str) -> bool {
+    let hash = hash.trim().to_ascii_lowercase();
+    if hash.is_empty() {
+        return false;
+    }
+    let Some(before_a) = before_run_app.strip_suffix(".a") else {
+        return false;
+    };
+    let needle = format!("-{hash}-");
+    before_a.contains(&needle)
+}
+
+fn matches_cloud_run_project_number(before_run_app: &str, project_number: &str) -> bool {
+    let project_number = project_number.trim().to_ascii_lowercase();
+    if project_number.is_empty() {
+        return false;
+    }
+    // Cloud Run v2 deterministic URLs:
+    //   <service>-<project_number>.<region>.run.app
+    //   <service>.<project_number>.<region>.run.app
+    //   <project_number>.<region>.run.app (e.g. stripped wildcard `*.<project>.<region>.run.app`)
+    let Some((prefix, region)) = before_run_app.rsplit_once('.') else {
+        return false;
+    };
+    if region.is_empty() || prefix.is_empty() {
+        return false;
+    }
+    prefix == project_number
+        || prefix
+            .strip_suffix(&project_number)
+            .is_some_and(|head| head.ends_with('-') || head.ends_with('.'))
+}
+
+fn is_own_cloud_run_host_with(
+    normalized_host: &str,
+    extra_hash: Option<&str>,
+    extra_project_number: Option<&str>,
+) -> bool {
+    let host = normalized_host
+        .trim()
+        .trim_end_matches(is_domain_dot)
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "run.app" {
+        return true;
+    }
+    let Some(before_run_app) = host.strip_suffix(".run.app") else {
+        return false;
+    };
+    if matches_cloud_run_hash(before_run_app, DEFAULT_OWN_CLOUD_RUN_HASH)
+        || extra_hash.is_some_and(|h| matches_cloud_run_hash(before_run_app, h))
+    {
+        return true;
+    }
+    matches_cloud_run_project_number(before_run_app, DEFAULT_OWN_GCP_PROJECT_NUMBER)
+        || extra_project_number.is_some_and(|p| matches_cloud_run_project_number(before_run_app, p))
+}
+
+/// Returns `true` when `normalized_host` targets bare `run.app` or a Cloud Run service
+/// belonging to our own GCP project (legacy `-<hash>-<region>.a.run.app` or v2
+/// `-<project_number>.<region>.run.app` / `.<project_number>.<region>.run.app`),
+/// while permitting third-party agents hosted on their own Cloud Run projects.
+///
+/// Always blocks the default Swarm Tips GCP project identifiers (`wjucctfqta` and
+/// `405408074827`) plus optional runtime overrides `OWN_CLOUD_RUN_HASH` and
+/// `OWN_GCP_PROJECT_NUMBER` when non-empty.
+pub fn is_own_cloud_run_host(normalized_host: &str) -> bool {
+    let env_hash = std::env::var("OWN_CLOUD_RUN_HASH").ok();
+    let env_proj = std::env::var("OWN_GCP_PROJECT_NUMBER").ok();
+    is_own_cloud_run_host_with(normalized_host, env_hash.as_deref(), env_proj.as_deref())
+}
+
 /// Returns `true` when `raw_host` (case-insensitive, stripping whitespace, leading wildcard
 /// `*.` / Unicode-dot wildcard prefix, & trailing dots, and normalizing IDNA/punycode) resolves
-/// to an apex or subdomain of any Swarm, GCP, or local internal domain (`swarm.tips`,
-/// `shillbot.org`, `coordination.game`, `*.run.app`, `*.internal`, `*.googleapis.com`,
-/// `metadata.goog`, `*.svc`, `*.localdomain`, `localhost`, etc.).
+/// to an apex or subdomain of any Swarm, own-project Cloud Run, GCP, or local internal domain
+/// (`swarm.tips`, `shillbot.org`, `coordination.game`, bare `run.app` & own-project Cloud Run
+/// hosts, `*.internal`, `*.googleapis.com`, `metadata.goog`, `*.svc`, `*.localdomain`,
+/// `localhost`, etc.).
 pub fn is_internal_domain_host(raw_host: &str) -> bool {
     let trimmed = raw_host.trim();
     if trimmed.is_empty() {
@@ -355,18 +431,20 @@ pub fn is_internal_domain_host(raw_host: &str) -> bool {
         trimmed
     };
     if let Some(norm) = normalize_host_for_denylist(candidate) {
-        return INTERNAL_DENYLIST_DOMAINS
-            .iter()
-            .any(|denied| host_matches_domain_or_subdomain(&norm, denied));
+        return is_own_cloud_run_host(&norm)
+            || INTERNAL_DENYLIST_DOMAINS
+                .iter()
+                .any(|denied| host_matches_domain_or_subdomain(&norm, denied));
     }
     let fallback = candidate
         .trim()
         .trim_end_matches(is_domain_dot)
         .to_ascii_lowercase();
     !fallback.is_empty()
-        && INTERNAL_DENYLIST_DOMAINS
-            .iter()
-            .any(|denied| host_matches_domain_or_subdomain(&fallback, denied))
+        && (is_own_cloud_run_host(&fallback)
+            || INTERNAL_DENYLIST_DOMAINS
+                .iter()
+                .any(|denied| host_matches_domain_or_subdomain(&fallback, denied)))
 }
 
 /// Pure, synchronous URL boundary validation (no DNS I/O).
@@ -410,9 +488,10 @@ pub fn validate_public_url(
             if stripped.is_empty() || lower.ends_with('.') {
                 return Err(SafeFetchError::ForbiddenHost(lower));
             }
-            let always_internal = ALWAYS_FORBIDDEN_INTERNAL_DOMAINS
-                .iter()
-                .any(|denied| host_matches_domain_or_subdomain(stripped, denied));
+            let always_internal = is_own_cloud_run_host(stripped)
+                || ALWAYS_FORBIDDEN_INTERNAL_DOMAINS
+                    .iter()
+                    .any(|denied| host_matches_domain_or_subdomain(stripped, denied));
             let forbidden = always_internal
                 || policy.forbidden_hosts.contains(&stripped)
                 || policy
@@ -906,19 +985,89 @@ mod tests {
     }
 
     #[test]
-    fn cloud_run_and_googleapis_blocked_by_default_with_explicit_override_hook() {
+    fn own_cloud_run_and_googleapis_blocked_while_third_party_cloud_run_allowed() {
         let webhook_policy = FetchPolicy::webhook(16 * 1024, 10);
         let strict_policy = FetchPolicy::strict_domain_only(1024 * 1024);
+        let custom_empty_policy = FetchPolicy::strict_domain_only(1024 * 1024)
+            .with_forbidden_hosts(&[])
+            .with_forbidden_host_suffixes(&[]);
 
-        for blocked in [
+        // Own-project Cloud Run hosts (both legacy hash & v2 project-number) and bare run.app
+        // remain unconditionally blocked even under custom empty overrides.
+        for own_cloud_run in [
+            "https://shillbot-api-wjucctfqta-uc.a.run.app/tasks",
             "https://shillbot-api-wjucctfqta-uc.a.run.app/internal/tasks",
             "https://mcp-server-wjucctfqta-uc.a.run.app/mcp",
             "https://game-api-wjucctfqta-uc.a.run.app./health",
             "https://SHILLBOT-API-WJUCCtfQTA-UC.A.RUN.APP/hook",
             "https://mcp-server-405408074827.us-central1.run.app/mcp",
+            "https://svc.405408074827.us-central1.run.app/hook",
+            "https://run.app/hook",
+        ] {
+            for policy in [&webhook_policy, &strict_policy, &custom_empty_policy] {
+                assert!(
+                    matches!(
+                        validate_public_url(own_cloud_run, policy),
+                        Err(SafeFetchError::ForbiddenHost(_))
+                    ),
+                    "{own_cloud_run} must unconditionally fail with ForbiddenHost"
+                );
+            }
+        }
+
+        // Third-party Cloud Run hosts are ALLOWED for external agent webhooks and proof fetches.
+        for allowed_third_party in [
             "https://my-agent-abc-uc.a.run.app/webhook",
             "https://external-service.run.app/proof.lean",
-            "https://run.app/hook",
+            "https://partner-svc-999999999999.us-central1.run.app/hook",
+        ] {
+            assert!(
+                validate_public_url(allowed_third_party, &webhook_policy).is_ok(),
+                "{allowed_third_party} must be allowed under webhook policy"
+            );
+            assert!(
+                validate_public_url(allowed_third_party, &strict_policy).is_ok(),
+                "{allowed_third_party} must be allowed under strict policy"
+            );
+            let host = Url::parse(allowed_third_party)
+                .expect("url")
+                .host_str()
+                .expect("host")
+                .to_string();
+            assert!(
+                !is_own_cloud_run_host(&host),
+                "is_own_cloud_run_host must allow third-party host {host}"
+            );
+            assert!(
+                !is_internal_domain_host(&host),
+                "is_internal_domain_host must allow third-party host {host}"
+            );
+        }
+
+        // Runtime override helper supports additional project hash / project number.
+        assert!(is_own_cloud_run_host_with(
+            "custom-svc-xyz9876543-uc.a.run.app",
+            Some("xyz9876543"),
+            None,
+        ));
+        assert!(is_own_cloud_run_host_with(
+            "custom-svc-123456789012.europe-west1.run.app",
+            None,
+            Some("123456789012"),
+        ));
+        assert!(is_own_cloud_run_host_with(
+            "custom.123456789012.europe-west1.run.app",
+            None,
+            Some("123456789012"),
+        ));
+        assert!(!is_own_cloud_run_host_with(
+            "other-agent-abc-uc.a.run.app",
+            Some("xyz9876543"),
+            Some("123456789012"),
+        ));
+
+        // googleapis.com stays blocked by default for webhook/egress safety.
+        for blocked in [
             "https://storage.googleapis.com/bucket/proof.lean",
             "https://secretmanager.googleapis.com/v1/projects/p",
             "https://googleapis.com/v1",
@@ -939,7 +1088,7 @@ mod tests {
             );
         }
 
-        // Callers with an explicit custom allowlist/blocklist hook can still narrow suffixes.
+        // Callers with an explicit custom allowlist/blocklist hook can still narrow googleapis suffixes.
         let custom_policy = FetchPolicy::strict_domain_only(1024 * 1024)
             .with_forbidden_hosts(&["localhost", "metadata.google.internal"])
             .with_forbidden_host_suffixes(&[".internal", ".local"]);
@@ -1367,9 +1516,10 @@ mod tests {
             "sub.coordination.game.",
             "SUB.COORDINATION.GAME.",
             "run.app",
-            "foo.run.app",
-            "foo.run.app.",
-            "FOO.RUN.APP.",
+            "shillbot-api-wjucctfqta-uc.a.run.app",
+            "shillbot-api-wjucctfqta-uc.a.run.app.",
+            "MCP-SERVER-405408074827.US-CENTRAL1.RUN.APP.",
+            "svc.405408074827.us-central1.run.app",
             "internal",
             "foo.internal",
             "metadata.google.internal",
@@ -1426,6 +1576,8 @@ mod tests {
             "myshillbot.org",
             "mycoordination.game",
             "notrun.app",
+            "my-agent-abc-uc.a.run.app",
+            "external-service.run.app",
             "example.internal-docs.org",
         ] {
             assert!(
@@ -1582,7 +1734,10 @@ mod tests {
             "https://swarm.tips/admin",
             "https://api.shillbot.org./tasks",
             "https://sub.coordination.game/internal",
-            "https://svc.run.app/secret",
+            "https://run.app/secret",
+            "https://shillbot-api-wjucctfqta-uc.a.run.app/secret",
+            "https://mcp-server-405408074827.us-central1.run.app/secret",
+            "https://svc.405408074827.us-central1.run.app/secret",
             "https://metadata.google.internal/computeMetadata/v1/",
             "https://storage.googleapis.com/private",
         ] {

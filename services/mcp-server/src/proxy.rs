@@ -415,6 +415,15 @@ pub struct PreflightTaskParams<'a> {
     pub network: Option<&'a str>,
 }
 
+/// Mirrors `shillbot-api::models::task::RejectTaskResponse` (`POST /tasks/{task_id}/reject`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RejectTaskResponse {
+    pub task_id: String,
+    pub recorded: bool,
+    pub reason: String,
+    pub rejected_at: String,
+}
+
 /// Mirrors `shillbot-api::models::task::ConfirmTaskResponse`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConfirmTaskResponse {
@@ -1441,6 +1450,59 @@ impl OrchestratorProxy {
         }
 
         Ok(parsed)
+    }
+
+    /// Record structured client rejection feedback on a `Submitted` review-gated task
+    /// (`POST /tasks/{task_id}/reject`). Off-chain only; does not alter on-chain escrow.
+    pub async fn reject_task(
+        &self,
+        task_id: &str,
+        reason: &str,
+        wallet_pubkey: &str,
+        network: Option<&str>,
+    ) -> Result<RejectTaskResponse, McpServiceError> {
+        if task_id.is_empty() {
+            return Err(McpServiceError::InvalidInput(
+                "task_id must not be empty".to_string(),
+            ));
+        }
+        let encoded_task_id = require_path_segment(task_id, "task_id")?;
+        if wallet_pubkey.is_empty() {
+            return Err(McpServiceError::InvalidInput(
+                "wallet_pubkey must not be empty".to_string(),
+            ));
+        }
+        let trimmed_reason = reason.trim();
+        if trimmed_reason.is_empty() {
+            return Err(McpServiceError::InvalidInput(
+                "reason must not be empty".to_string(),
+            ));
+        }
+        if trimmed_reason.chars().count() > 2000 {
+            return Err(McpServiceError::InvalidInput(
+                "reason must be at most 2000 characters".to_string(),
+            ));
+        }
+
+        let qs = network_query_suffix(network);
+        let url = format!("{}/tasks/{encoded_task_id}/reject{qs}", self.base_url);
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.access_token)
+            .json(&serde_json::json!({ "reason": trimmed_reason }))
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::error!(service = "mcp-server", error = %e, task_id = %task_id, "orchestrator reject_task failed");
+                McpServiceError::OrchestratorError(format!("request failed: {e}"))
+            })?;
+
+        let response = require_success(response, "reject_task", task_id).await?;
+
+        response.json().await.map_err(|e| {
+            McpServiceError::OrchestratorError(format!("invalid reject_task response: {e}"))
+        })
     }
 
     /// VOW v1: fetch the portable attestation tuple for a Verified or

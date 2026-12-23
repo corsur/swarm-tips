@@ -637,7 +637,19 @@ mod tests {
             ("*.swarm.tips", "https://api.swarm.tips"),
             ("api.shillbot.org", "https://api.shillbot.org"),
             ("sub.coordination.game", "https://sub.coordination.game"),
-            ("svc.run.app", "https://svc.run.app"),
+            ("run.app", "https://run.app"),
+            (
+                "shillbot-api-wjucctfqta-uc.a.run.app",
+                "https://shillbot-api-wjucctfqta-uc.a.run.app",
+            ),
+            (
+                "mcp-server-405408074827.us-central1.run.app",
+                "https://mcp-server-405408074827.us-central1.run.app",
+            ),
+            (
+                "svc.405408074827.us-central1.run.app",
+                "https://svc.405408074827.us-central1.run.app",
+            ),
             (
                 "metadata.google.internal",
                 "https://metadata.google.internal",

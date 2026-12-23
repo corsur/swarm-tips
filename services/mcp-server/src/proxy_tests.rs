@@ -791,6 +791,53 @@ mod network_flow_tests {
     }
 
     #[tokio::test]
+    async fn reject_task_posts_reason_forwards_devnet_and_validates_inputs() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/tasks/c:t/reject"))
+            .and(query_param("network", "devnet"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "reason": "Missing theorem proof step"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "task_id": "c:t",
+                "recorded": true,
+                "reason": "Missing theorem proof step",
+                "rejected_at": "2026-12-22T18:00:00Z",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let proxy = OrchestratorProxy::new(server.uri(), server.uri())
+            .authenticated("test-signed-session".into());
+        let resp = proxy
+            .reject_task(
+                "c:t",
+                "  Missing theorem proof step  ",
+                "wallet1",
+                Some("devnet"),
+            )
+            .await
+            .expect("reject_task ok");
+        assert_eq!(resp.task_id, "c:t");
+        assert!(resp.recorded);
+        assert_eq!(resp.reason, "Missing theorem proof step");
+
+        assert!(matches!(
+            proxy.reject_task("c:t", "   ", "wallet1", None).await,
+            Err(McpServiceError::InvalidInput(_))
+        ));
+        let long_reason = "x".repeat(2001);
+        assert!(matches!(
+            proxy
+                .reject_task("c:t", &long_reason, "wallet1", None)
+                .await,
+            Err(McpServiceError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn list_pending_approval_forwards_devnet_query() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
