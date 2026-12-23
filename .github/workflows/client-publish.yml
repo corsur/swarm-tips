@@ -272,11 +272,11 @@ jobs:
 
       - name: Notify coordination-app of published @swarm-tips/client
         env:
-          DISPATCH_TOKEN: ${{ secrets.COORDINATION_APP_DISPATCH_TOKEN }}
+          DISPATCH_TOKEN: ${{ secrets.COORDINATION_APP_DISPATCH_TOKEN || secrets.GH_PAT_PACKAGES }}
         run: |
           set -euo pipefail
           if [ -z "${DISPATCH_TOKEN:-}" ]; then
-            echo "::notice::COORDINATION_APP_DISPATCH_TOKEN not set; skipping coordination-app repository_dispatch."
+            echo "::notice::Neither COORDINATION_APP_DISPATCH_TOKEN nor GH_PAT_PACKAGES is set; skipping coordination-app repository_dispatch."
             exit 0
           fi
           package_version="$(node --input-type=module -e "import pkg from './sdk/client/package.json' with { type: 'json' }; process.stdout.write(pkg.version)")"

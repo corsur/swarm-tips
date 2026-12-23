@@ -223,11 +223,11 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - name: Enforce mainnet non-dry-run & require PROMOTE_BOT_TOKEN secret
+      - name: Enforce mainnet non-dry-run & require promotion bot token
         env:
           EFFECTIVE_NETWORK: ${{ needs.fetch-and-stage.outputs.effective_network }}
           EFFECTIVE_DRY_RUN: ${{ needs.fetch-and-stage.outputs.effective_dry_run }}
-          PROMOTE_BOT_TOKEN: ${{ secrets.PROMOTE_BOT_TOKEN }}
+          PROMOTE_BOT_TOKEN: ${{ secrets.PROMOTE_BOT_TOKEN || secrets.GH_PAT_PACKAGES }}
         run: |
           set -euo pipefail
           if [ "${EFFECTIVE_NETWORK}" != "mainnet" ] || [ "${EFFECTIVE_DRY_RUN}" = "true" ]; then
@@ -235,7 +235,7 @@ jobs:
             exit 1
           fi
           if [ -z "${PROMOTE_BOT_TOKEN:-}" ]; then
-            echo "::error::PROMOTE_BOT_TOKEN secret must be configured so promotion PRs trigger required status checks and auto-merge."
+            echo "::error::PROMOTE_BOT_TOKEN (or GH_PAT_PACKAGES) secret must be configured so promotion PRs trigger required status checks and auto-merge."
             exit 1
           fi
 
@@ -243,7 +243,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.PROMOTE_BOT_TOKEN }}
+          token: ${{ secrets.PROMOTE_BOT_TOKEN || secrets.GH_PAT_PACKAGES }}
 
       - name: Download trusted staged candidates from fetch-and-stage
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -297,7 +297,7 @@ jobs:
 
       - name: Open or update single canonical promotion PR and enable auto-merge
         env:
-          GH_TOKEN: ${{ secrets.PROMOTE_BOT_TOKEN }}
+          GH_TOKEN: ${{ secrets.PROMOTE_BOT_TOKEN || secrets.GH_PAT_PACKAGES }}
         run: |
           set -euo pipefail
           if git diff --quiet -- proofs/SwarmProofs/registry.json proofs/SwarmProofs/rejected-candidates.json && \
@@ -355,12 +355,12 @@ jobs:
     steps:
       - name: Dispatch swarm-proofs-promoted to coordination-app on main merge
         env:
-          DISPATCH_TOKEN: ${{ secrets.COORDINATION_APP_DISPATCH_TOKEN }}
+          DISPATCH_TOKEN: ${{ secrets.COORDINATION_APP_DISPATCH_TOKEN || secrets.GH_PAT_PACKAGES }}
           SWARM_PROOFS_REV: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ -z "${DISPATCH_TOKEN:-}" ]; then
-            echo "::error::COORDINATION_APP_DISPATCH_TOKEN is required when SWARM_PROOFS_RUNNER_DISPATCH_ENABLED=true."
+            echo "::error::COORDINATION_APP_DISPATCH_TOKEN (or GH_PAT_PACKAGES) is required when SWARM_PROOFS_RUNNER_DISPATCH_ENABLED=true."
             exit 1
           fi
           PAYLOAD="$(jq -nc --arg rev "$SWARM_PROOFS_REV" '{event_type: "swarm-proofs-promoted", client_payload: {swarm_proofs_rev: $rev}}')"
