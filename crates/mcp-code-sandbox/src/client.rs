@@ -28,8 +28,15 @@ use crate::protocol::{
     SandboxToHostFrame, StartRequest, ToolResultFrame, HARD_MAX_SCRIPT_BYTES, MAX_WS_MESSAGE_BYTES,
 };
 
-/// Grace period added on top of `limits.wall_clock_ms` for client-side WS timeout.
-const CLIENT_TIMEOUT_GRACE_MS: u64 = 2_000;
+/// Cold-start WebSocket handshake + `Start` frame timeout (`20s`).
+///
+/// Covers Cloud Run Gen2 scale-to-zero cold starts (`~12.5s` observed) while remaining
+/// well inside `crate::auth::MAX_TIMESTAMP_SKEW_SECS` (`60s`). Kept strictly separate
+/// from the post-connect script wall-clock timer so container boot time neither eats
+/// into nor extends user script execution.
+pub const WS_CONNECT_TIMEOUT_MS: u64 = 20_000;
+/// Grace period added on top of `limits.wall_clock_ms` for post-connect client-side WS timeout.
+pub const CLIENT_TIMEOUT_GRACE_MS: u64 = 2_000;
 /// Maximum rejected `CallTool` frames tolerated before aborting a misbehaving sandbox (`P3-H5`).
 const MAX_REJECTED_CALL_FRAMES: usize = 4;
 /// Maximum non-text control frames (Ping/Pong) tolerated before aborting (`P3-M4`).
@@ -195,15 +202,38 @@ impl SandboxClient {
         endpoint_url: &str,
         bearer_id_token: Option<&str>,
         signing_key: Option<&ed25519_dalek::SigningKey>,
-        mut start: StartRequest,
+        start: StartRequest,
         on_tool_call: F,
     ) -> Result<SandboxRunOutcome>
     where
         F: Fn(String, String, Value) -> Fut + Sync,
         Fut: Future<Output = Result<Value, String>> + Send,
     {
-        let started = Instant::now();
+        Self::run_with_timeouts(
+            endpoint_url,
+            bearer_id_token,
+            signing_key,
+            start,
+            Duration::from_millis(WS_CONNECT_TIMEOUT_MS),
+            Duration::from_millis(CLIENT_TIMEOUT_GRACE_MS),
+            on_tool_call,
+        )
+        .await
+    }
 
+    async fn run_with_timeouts<F, Fut>(
+        endpoint_url: &str,
+        bearer_id_token: Option<&str>,
+        signing_key: Option<&ed25519_dalek::SigningKey>,
+        mut start: StartRequest,
+        connect_timeout: Duration,
+        client_timeout_grace: Duration,
+        on_tool_call: F,
+    ) -> Result<SandboxRunOutcome>
+    where
+        F: Fn(String, String, Value) -> Fut + Sync,
+        Fut: Future<Output = Result<Value, String>> + Send,
+    {
         if start.script.is_empty() {
             return Ok(SandboxRunOutcome {
                 ok: false,
@@ -287,13 +317,64 @@ impl SandboxClient {
             )?;
         }
 
+        // P3-H5: Enforce strict 256 KiB tungstenite frame/message cap so a compromised sandbox
+        // cannot OOM `combined-api` with tungstenite's default 64 MiB frame buffer.
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+        ws_cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+
+        let allowed_set: HashSet<String> = start.available_tools.iter().cloned().collect();
+        let start_json =
+            serde_json::to_string(&start).context("failed to serialize Start frame")?;
+
+        // Phase 1: Establish WebSocket upgrade and dispatch the `Start` frame under a
+        // dedicated `connect_timeout` so Cloud Run scale-to-zero cold starts (~12.5s)
+        // never fail short-budget scripts as `wall_clock_timeout`, and connect failures
+        // surface strictly as `Err(...)` transport errors (never burning user quota/credit).
+        let ws_stream = tokio::time::timeout(connect_timeout, async {
+            let (mut ws_stream, _resp) =
+                tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
+                    .await
+                    .map_err(|e| match e {
+                        tokio_tungstenite::tungstenite::Error::Http(resp) => anyhow!(
+                            "sandbox WebSocket upgrade rejected with HTTP {}",
+                            resp.status().as_u16()
+                        ),
+                        other => {
+                            anyhow!("failed to connect to mcp-code-sandbox WebSocket: {other}")
+                        }
+                    })?;
+            ws_stream
+                .send(Message::Text(start_json.into()))
+                .await
+                .context("failed to send Start frame to sandbox")?;
+            Ok::<_, anyhow::Error>(ws_stream)
+        })
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "timed out connecting to mcp-code-sandbox WebSocket after {}ms",
+                connect_timeout.as_millis()
+            )
+        })??;
+
+        // Phase 2: Start the strict post-connect script wall-clock timer ONLY after the
+        // WebSocket handshake has completed and `Start` has been sent so cold starts can
+        // never reduce or extend user script execution beyond `wall_clock_ms + grace`.
+        let started = Instant::now();
         let overall_timeout =
-            Duration::from_millis(limits.wall_clock_ms.saturating_add(CLIENT_TIMEOUT_GRACE_MS));
+            Duration::from_millis(limits.wall_clock_ms).saturating_add(client_timeout_grace);
         let audit = Arc::new(Mutex::new(SharedSessionAudit::default()));
 
         let result = tokio::time::timeout(
             overall_timeout,
-            Self::drive_ws_session(req, start, limits, &on_tool_call, Arc::clone(&audit)),
+            Self::drive_ws_session(
+                ws_stream,
+                allowed_set,
+                limits,
+                &on_tool_call,
+                Arc::clone(&audit),
+            ),
         )
         .await;
 
@@ -335,8 +416,10 @@ impl SandboxClient {
     }
 
     async fn drive_ws_session<F, Fut>(
-        req: http::Request<()>,
-        start: StartRequest,
+        ws_stream: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        allowed_set: HashSet<String>,
         limits: crate::protocol::SandboxRunLimits,
         on_tool_call: &F,
         audit: Arc<Mutex<SharedSessionAudit>>,
@@ -345,32 +428,7 @@ impl SandboxClient {
         F: Fn(String, String, Value) -> Fut + Sync,
         Fut: Future<Output = Result<Value, String>> + Send,
     {
-        // P3-H5: Enforce strict 256 KiB tungstenite frame/message cap so a compromised sandbox
-        // cannot OOM `combined-api` with tungstenite's default 64 MiB frame buffer.
-        let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
-        ws_cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
-
-        let (ws_stream, _resp) =
-            tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
-                .await
-                .map_err(|e| match e {
-                    tokio_tungstenite::tungstenite::Error::Http(resp) => anyhow!(
-                        "sandbox WebSocket upgrade rejected with HTTP {}",
-                        resp.status().as_u16()
-                    ),
-                    other => anyhow!("failed to connect to mcp-code-sandbox WebSocket: {other}"),
-                })?;
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-        let allowed_set: HashSet<String> = start.available_tools.iter().cloned().collect();
-
-        let start_json =
-            serde_json::to_string(&start).context("failed to serialize Start frame")?;
-        ws_tx
-            .send(Message::Text(start_json.into()))
-            .await
-            .context("failed to send Start frame to sandbox")?;
 
         type PendingToolFut<'a> =
             Pin<Box<dyn Future<Output = (String, String, u64, Result<Value, String>)> + Send + 'a>>;
@@ -668,5 +726,151 @@ mod tests {
             err.to_string().contains("cleartext"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn cold_start_connect_delay_does_not_eat_script_wall_clock_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // Simulate Cloud Run scale-to-zero cold start longer than the script's own
+            // `wall_clock_ms + grace` budget (`300ms > 150ms`).
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _start = ws.next().await.expect("start frame").unwrap();
+            let done = serde_json::json!({
+                "op": "done",
+                "ok": true,
+                "value": { "cold_start_ok": true },
+                "fuel_consumed": 1234,
+                "elapsed_ms": 12,
+                "tool_calls_made": 0
+            });
+            ws.send(Message::Text(done.to_string().into()))
+                .await
+                .unwrap();
+        });
+
+        let req = StartRequest {
+            op: Some("start".to_string()),
+            script: "return { cold_start_ok: true };".to_string(),
+            limits: crate::protocol::SandboxRunLimits {
+                wall_clock_ms: 120,
+                ..crate::protocol::SandboxRunLimits::default()
+            },
+            available_tools: vec![],
+        };
+        let outcome = SandboxClient::run_with_timeouts(
+            &format!("http://{addr}"),
+            None,
+            None,
+            req,
+            Duration::from_millis(2_000),
+            Duration::from_millis(30),
+            |_, _, _| async { Ok(Value::Null) },
+        )
+        .await
+        .expect("cold-start connect delay within connect_timeout must succeed");
+        assert!(outcome.ok, "unexpected failure outcome: {outcome:?}");
+        assert_eq!(
+            outcome.value,
+            Some(serde_json::json!({ "cold_start_ok": true }))
+        );
+        assert_eq!(outcome.elapsed_ms, 12);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_connect_stalled_script_still_enforces_strict_wall_clock_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _start = ws.next().await.expect("start frame").unwrap();
+            // Script stalls after Start; server never sends Done.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let t0 = Instant::now();
+        let req = StartRequest {
+            op: Some("start".to_string()),
+            script: "while (true) {}".to_string(),
+            limits: crate::protocol::SandboxRunLimits {
+                wall_clock_ms: 120,
+                ..crate::protocol::SandboxRunLimits::default()
+            },
+            available_tools: vec![],
+        };
+        let outcome = SandboxClient::run_with_timeouts(
+            &format!("http://{addr}"),
+            None,
+            None,
+            req,
+            Duration::from_millis(2_000),
+            Duration::from_millis(40),
+            |_, _, _| async { Ok(Value::Null) },
+        )
+        .await
+        .expect("post-connect stall returns structured wall_clock_timeout outcome");
+        let total = t0.elapsed();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.error.as_deref(), Some("wall_clock_timeout"));
+        // Post-connect script execution timer started after the 200ms cold start and
+        // fired at ~160ms (never stretched to the 2000ms connect budget).
+        assert!(
+            outcome.elapsed_ms >= 140 && outcome.elapsed_ms < 500,
+            "post-connect elapsed_ms should track script budget only, got {}ms",
+            outcome.elapsed_ms
+        );
+        assert!(
+            total >= Duration::from_millis(340) && total < Duration::from_millis(900),
+            "total duration should be connect (~200ms) + script (~160ms), got {total:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_returns_transport_error_not_wall_clock_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_tcp, _) = listener.accept().await.unwrap();
+            // Hold TCP socket open without completing HTTP 101 WS upgrade.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let t0 = Instant::now();
+        let req = StartRequest {
+            op: Some("start".to_string()),
+            script: "return 1;".to_string(),
+            limits: crate::protocol::SandboxRunLimits {
+                wall_clock_ms: 3_000,
+                ..crate::protocol::SandboxRunLimits::default()
+            },
+            available_tools: vec![],
+        };
+        let err = SandboxClient::run_with_timeouts(
+            &format!("http://{addr}"),
+            None,
+            None,
+            req,
+            Duration::from_millis(150),
+            Duration::from_millis(2_000),
+            |_, _, _| async { Ok(Value::Null) },
+        )
+        .await
+        .expect_err("hung WS upgrade must return transport Err so quota/credits are refunded");
+        assert!(
+            err.to_string().contains("timed out connecting"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(1_000),
+            "connect timeout should fire at ~150ms, not wait for script timeout"
+        );
+        server.abort();
     }
 }

@@ -121,6 +121,33 @@ impl RateLimiter {
         self.check_at(key, Instant::now())
     }
 
+    /// Check and record one request for `key`, returning the exact recorded `Instant`
+    /// so callers can undo the token via [`Self::release_entry`] if a downstream
+    /// transport/connect error aborts before execution begins.
+    pub fn check_stamped(&self, key: &str) -> Result<Instant, u64> {
+        let now = Instant::now();
+        self.check_at(key, now).map(|()| now)
+    }
+
+    /// Undo one previously recorded entry for `key` (exact timestamp match when
+    /// present, otherwise popping the newest entry). Safe no-op if evicted.
+    pub fn release_entry(&self, key: &str, stamp: Instant) {
+        let mut map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(deque) = map.get_mut(key) {
+            if let Some(pos) = deque.iter().rposition(|&ts| ts == stamp) {
+                deque.remove(pos);
+            } else {
+                deque.pop_back();
+            }
+            if deque.is_empty() {
+                map.remove(key);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn bucket_count(&self) -> usize {
         self.buckets
@@ -802,5 +829,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s1.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn check_stamped_and_release_entry_restores_capacity_and_cleans_empty_bucket() {
+        let limiter = RateLimiter::new(2, Duration::from_secs(60));
+        let t1 = limiter.check_stamped("k").expect("1st slot");
+        let t2 = limiter.check_stamped("k").expect("2nd slot");
+        assert!(limiter.check_stamped("k").is_err(), "bucket full");
+
+        limiter.release_entry("k", t1);
+        let t3 = limiter
+            .check_stamped("k")
+            .expect("slot restored after release");
+        assert!(limiter.check_stamped("k").is_err(), "bucket full again");
+
+        limiter.release_entry("k", t2);
+        limiter.release_entry("k", t3);
+        assert_eq!(limiter.bucket_count(), 0, "empty bucket removed");
     }
 }
