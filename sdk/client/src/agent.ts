@@ -142,6 +142,7 @@ import {
   CodeModeClient,
   createCodeModeToolMap,
   getCodeModeDts,
+  runTools,
   searchSwarmTools,
   triageByTrust,
   vetSpecialists,
@@ -152,12 +153,18 @@ import {
   type CodeExecuteResponse,
   type CodeExternalFetchRequest,
   type CodeExternalFetchResponse,
+  type CodeExternalProvidersResponse,
+  type CodeMcpCallRequest,
+  type CodeMcpCallResponse,
   type CodeModeSurface,
   type CodeModeToolMap,
   type CodeModeToolSearchResult,
   type CodeSearchRequest,
   type CodeSearchResponse,
   type CreateCodeModeToolMapOptions,
+  type RunToolsExecutionContext,
+  type RunToolsRequest,
+  type RunToolsResponse,
   type SearchSwarmToolsOptions,
   type TriageByTrustOptions,
   type TriageByTrustResult,
@@ -889,11 +896,33 @@ export class SwarmAgent {
     dts: (surface?: CodeModeSurface | "all") => string;
     search: (query: string, opts?: SearchSwarmToolsOptions) => CodeModeToolSearchResult[];
     remoteSearch: (req?: CodeSearchRequest) => Promise<CodeSearchResponse>;
+    listExternalProviders: () => Promise<CodeExternalProvidersResponse>;
     batchRead: (
       callsOrRequest: readonly BatchReadCall[] | CodeBatchReadRequest,
     ) => Promise<CodeBatchReadResponse>;
     execute: (req: CodeExecuteRequest) => Promise<CodeExecuteResponse>;
-    externalFetch: (req: CodeExternalFetchRequest) => Promise<CodeExternalFetchResponse>;
+    externalFetch: (
+      req: CodeExternalFetchRequest,
+      paymentSignature?: string,
+    ) => Promise<CodeExternalFetchResponse>;
+    externalFetchAndPay: (
+      req: CodeExternalFetchRequest,
+      opts?: X402AutoPayOptions,
+    ) => Promise<CodeExternalFetchResponse & { payment_signed?: SignedX402Payment }>;
+    mcpCall: (
+      req: CodeMcpCallRequest,
+      paymentSignature?: string,
+    ) => Promise<CodeMcpCallResponse>;
+    mcpCallAndPay: (
+      req: CodeMcpCallRequest,
+      opts?: X402AutoPayOptions,
+    ) => Promise<CodeMcpCallResponse & { payment_signed?: SignedX402Payment }>;
+    listMcpVendors: <T = Record<string, unknown>>() => Promise<T>;
+    registerMcpVendor: <T = Record<string, unknown>>(
+      req: Record<string, unknown>,
+      opts?: { dryRun?: boolean },
+    ) => Promise<T>;
+    runTools: (req: RunToolsRequest, ctx: RunToolsExecutionContext) => Promise<RunToolsResponse>;
     createToolMap: (opts?: CreateCodeModeToolMapOptions) => CodeModeToolMap;
     triageByTrust: (opts?: TriageByTrustOptions) => Promise<TriageByTrustResult>;
     vetSpecialists: (opts?: VetSpecialistsOptions) => Promise<VetSpecialistsResult>;
@@ -1411,9 +1440,68 @@ export class SwarmAgent {
       dts: (surface) => getCodeModeDts(surface),
       search: (query, opts) => searchSwarmTools(query, opts),
       remoteSearch: (req) => self.codeModeClient.search(req),
+      listExternalProviders: () => self.codeModeClient.listExternalProviders(),
       batchRead: (callsOrReq) => self.codeModeClient.batchRead(callsOrReq),
       execute: (req) => self.codeModeClient.execute(req),
-      externalFetch: (req) => self.codeModeClient.externalFetch(req),
+      externalFetch: (req, paymentSignature) =>
+        self.codeModeClient.externalFetch(req, paymentSignature),
+      async externalFetchAndPay(req, opts = {}) {
+        try {
+          return await self.codeModeClient.externalFetch(req);
+        } catch (err) {
+          if (
+            !(err instanceof SwarmClientError) ||
+            err.status !== 402 ||
+            !err.paymentRequired
+          ) {
+            throw err;
+          }
+          const signed = await self.x402.signPayment({
+            paymentRequired: err.paymentRequired,
+            signer: opts.signer,
+            maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
+            network: opts.network,
+            solanaRpcUrl: opts.solanaRpcUrl,
+            recentBlockhash: opts.recentBlockhash,
+            nonce: opts.nonce,
+            nowSecs: opts.nowSecs,
+            operation: "codemode.externalFetchAndPay",
+          });
+          const res = await self.codeModeClient.externalFetch(req, signed.paymentSignature);
+          return { ...res, payment_signed: signed };
+        }
+      },
+      mcpCall: (req, paymentSignature) =>
+        self.codeModeClient.mcpCall(req, paymentSignature),
+      async mcpCallAndPay(req, opts = {}) {
+        try {
+          return await self.codeModeClient.mcpCall(req);
+        } catch (err) {
+          if (
+            !(err instanceof SwarmClientError) ||
+            err.status !== 402 ||
+            !err.paymentRequired
+          ) {
+            throw err;
+          }
+          const signed = await self.x402.signPayment({
+            paymentRequired: err.paymentRequired,
+            signer: opts.signer,
+            maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
+            network: opts.network,
+            solanaRpcUrl: opts.solanaRpcUrl,
+            recentBlockhash: opts.recentBlockhash,
+            nonce: opts.nonce,
+            nowSecs: opts.nowSecs,
+            operation: "codemode.mcpCallAndPay",
+          });
+          const res = await self.codeModeClient.mcpCall(req, signed.paymentSignature);
+          return { ...res, payment_signed: signed };
+        }
+      },
+      listMcpVendors: () => self.shillbotClient.listMcpVendors(),
+      registerMcpVendor: (req, opts) => self.shillbotClient.registerMcpVendor(req, opts),
+      runTools: (req, ctx) => runTools(req, ctx),
       createToolMap: (opts) =>
         createCodeModeToolMap(
           {

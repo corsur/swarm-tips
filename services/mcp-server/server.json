@@ -32,7 +32,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@swarm-tips/client",
-      "version": "0.4.56",
+      "version": "0.4.57",
       "runtimeHint": "npx",
       "transport": {
         "type": "streamable-http",

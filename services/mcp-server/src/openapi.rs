@@ -1683,7 +1683,9 @@ impl Modify for SwarmSecurityAddon {
         crate::code_mode::code_search_http,
         crate::code_mode::code_batch_read_http,
         crate::code_mode::code_execute_http,
+        crate::code_mode::code_mode_gateway::code_external_providers_http,
         crate::code_mode::code_external_fetch_http,
+        crate::code_mode::code_mode_gateway::code_mcp_call_http,
     ),
     components(
         schemas(
@@ -1763,8 +1765,12 @@ impl Modify for SwarmSecurityAddon {
             crate::code_mode::CodeExecuteRequest,
             crate::code_mode::CodeExecuteTraceEntry,
             crate::code_mode::CodeExecuteResponse,
+            crate::code_mode::CodeExternalProviderEntry,
+            crate::code_mode::CodeExternalProvidersResponse,
             crate::code_mode::CodeExternalFetchRequest,
             crate::code_mode::CodeExternalFetchResponse,
+            crate::code_mode::CodeMcpCallRequest,
+            crate::code_mode::CodeMcpCallResponse,
         )
     ),
     tags(
@@ -2354,5 +2360,14 @@ mod tests {
             "operations referencing tags missing from root tags:\n{}",
             undeclared_tags.join("\n")
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_mcp_openapi_to_env_path() {
+        let out_path = std::env::var("DUMP_OPENAPI_OUT")
+            .expect("set DUMP_OPENAPI_OUT to write mcp-server OpenAPI JSON");
+        let json = openapi_spec().to_pretty_json().expect("serialize OpenAPI");
+        std::fs::write(&out_path, format!("{json}\n")).expect("write OpenAPI JSON");
     }
 }

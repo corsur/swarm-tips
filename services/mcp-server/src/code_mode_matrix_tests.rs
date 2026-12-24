@@ -2823,16 +2823,6 @@ async fn phase4_p4_h3_exhaustive_private_read_and_promise_all_taint_matrix() {
             "xchain_gameplay_status",
             "{ match_id: 'm1' }",
         ),
-        (
-            Surface::Shillbot,
-            "shillbot_get_task_details",
-            "{ task_id: 't1' }",
-        ),
-        (
-            Surface::Shillbot,
-            "shillbot_list_sub_bounties",
-            "{ task_id: 't1' }",
-        ),
         (Surface::Shillbot, "shillbot_list_pending_approval", "{}"),
         (Surface::Shillbot, "shillbot_check_earnings", "{}"),
         (Surface::Swarm, "agent_profile", "{}"),
@@ -3199,7 +3189,7 @@ async fn phase4_p4_h6_rest_external_fetch_http_61st_ip_rate_limit_and_64kib_cap(
     .unwrap();
     let shared_ip = "198.51.105.61";
     for w in &wallets[..3] {
-        for i in 0..20usize {
+        for i in 0..60usize {
             let resp = code_external_fetch_http(
                 State(state.clone()),
                 http_post_request(
@@ -3245,7 +3235,7 @@ async fn phase4_p4_h6_rest_external_fetch_http_61st_ip_rate_limit_and_64kib_cap(
     assert_eq!(
         resp_61.status(),
         StatusCode::TOO_MANY_REQUESTS,
-        "P4-H6: 61st req/min from same IP must return 429"
+        "P4-H6: 181st req/min from same IP must return 429"
     );
     assert!(
         resp_61

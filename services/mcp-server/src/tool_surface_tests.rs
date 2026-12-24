@@ -1761,6 +1761,7 @@ fn code_mode_tools_have_rest_parity_in_live_openapi() {
             "/v1/code/external-fetch",
             "code_external_fetch",
         ),
+        ("mcp_call", "/v1/code/mcp-call", "code_mcp_call"),
     ] {
         let post = paths
             .get(path)
@@ -1772,14 +1773,26 @@ fn code_mode_tools_have_rest_parity_in_live_openapi() {
             "operationId mismatch for {tool_name}"
         );
     }
+    let providers_get = paths
+        .get("/v1/code/external-providers")
+        .and_then(|p| p.get("get"))
+        .expect("missing GET /v1/code/external-providers");
+    assert_eq!(
+        providers_get["operationId"].as_str(),
+        Some("code_external_providers")
+    );
     let schemas = doc["components"]["schemas"]
         .as_object()
         .expect("schemas object");
     for schema_name in [
         "CodeModeCallerLimits",
         "CodeModeTierQuota",
+        "CodeExternalProviderEntry",
+        "CodeExternalProvidersResponse",
         "CodeExternalFetchRequest",
         "CodeExternalFetchResponse",
+        "CodeMcpCallRequest",
+        "CodeMcpCallResponse",
     ] {
         assert!(
             schemas.contains_key(schema_name),
