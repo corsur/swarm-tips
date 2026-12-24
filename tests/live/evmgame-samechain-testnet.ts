@@ -43,6 +43,7 @@ const ZERO32 = `0x${"00".repeat(32)}` as Hex;
 const ABI = parseAbi([
   "function commitGuess(bytes32 gameId, bytes32 commitment)",
   "function revealGuess(bytes32 gameId, bytes32 r, bytes32 rMatchup)",
+  "function withdrawable(address) view returns (uint256)",
   "function games(bytes32) view returns (uint8 status, address player1, address player2, uint8 p1Guess, uint8 p2Guess, uint8 firstCommitter, uint8 matchupType, uint128 stakeWei, bytes32 matchupCommitment, bytes32 p1Commit, bytes32 p2Commit, uint64 activatedAt, uint64 firstCommitAt, uint64 bothCommitAt)",
 ]);
 
@@ -58,7 +59,7 @@ const api = async (path: string, init?: RequestInit, bearer?: string) => {
     "Content-Type": "application/json",
   };
   if (bearer) headers["Authorization"] = `Bearer ${bearer}`;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const res = await fetch(`${GAME_API}${path}`, {
       ...init,
       headers: {
@@ -68,11 +69,8 @@ const api = async (path: string, init?: RequestInit, bearer?: string) => {
     });
     if (res.ok) return res.json();
     const text = await res.text();
-    const transientGfe =
-      (res.status === 403 && text.includes("<!doctype html>")) ||
-      res.status === 502 ||
-      res.status === 504;
-    if (transientGfe && attempt < 3) {
+    const transientUpstream = res.status === 502 || res.status === 504;
+    if (transientUpstream && attempt < 2) {
       await new Promise((r) => setTimeout(r, 2500));
       continue;
     }
@@ -107,6 +105,16 @@ const join = (wallet: string, bearer: string) =>
   );
 const status = (wallet: string, bearer: string) =>
   api(`/internal/evmgame/status?wallet=${wallet}`, undefined, bearer);
+const leave = (wallet: string, bearer: string) =>
+  api(
+    "/internal/evmgame/leave",
+    {
+      method: "POST",
+      body: JSON.stringify({ wallet, chain: CHAIN, tournament_id: TOURNAMENT }),
+    },
+    bearer
+  ).catch(() => {});
+
 const committed = (game_id: string, wallet: string, bearer: string) =>
   api(
     "/internal/evmgame/committed",
@@ -145,7 +153,13 @@ async function untilStatus(
       functionName: "games",
       args: [gameId],
     })) as unknown as unknown[];
-    if (Number(g[0]) >= min) return;
+    const st = Number(g[0]);
+    if (st === 6) {
+      throw new Error(
+        `game ${gameId} was CANCELLED (status=6) while waiting for ${label}`
+      );
+    }
+    if (st >= min) return;
     await new Promise((r) => setTimeout(r, 3000));
   }
   throw new Error(`timed out waiting for game status >= ${min} (${label})`);
@@ -192,146 +206,198 @@ async function main() {
     await new Promise((r) => setTimeout(r, 5000));
   }
 
-  // 1) Pair: A queues (waiting), B joins (matched); game-api randomizes P1/P2 seats.
-  // If a prior aborted run left an orphan in queue 1, A's first join drains it and
-  // B becomes the new waiter — re-joining A then pairs A and B cleanly.
-  const aFirst = await join(aAcct.address, aToken);
-  let bRes = await join(bAcct.address, bToken);
-  if (aFirst.status === "matched" && bRes.status === "waiting") {
-    bRes = await join(aAcct.address, aToken);
-  }
-  if (bRes.status !== "matched")
-    throw new Error(`Expected A+B matched, got ${bRes.status}`);
-  const [aView, bView] = await Promise.all([
-    status(aAcct.address, aToken),
-    status(bAcct.address, bToken),
-  ]);
-  if (aView.status !== "matched" || bView.status !== "matched") {
-    throw new Error(
-      `Expected both status views matched, got a=${aView.status} b=${bView.status}`
+  try {
+    // 1) Pair: A queues (waiting), B joins (matched); game-api randomizes P1/P2 seats.
+    const aFirst = await join(aAcct.address, aToken);
+    const bRes = await join(bAcct.address, bToken);
+    if (bRes.status !== "matched")
+      throw new Error(
+        `Expected A+B matched (aFirst=${aFirst.status}), got ${bRes.status}`
+      );
+    const [aView, bView] = await Promise.all([
+      status(aAcct.address, aToken),
+      status(bAcct.address, bToken),
+    ]);
+    if (aView.status !== "matched" || bView.status !== "matched") {
+      throw new Error(
+        `Expected both status views matched, got a=${aView.status} b=${bView.status}`
+      );
+    }
+    const match = aView.match;
+    const contract = match.contract as Address;
+    const gameId = match.game_id as Hex;
+    const aIsCreator = aView.my_role === "creator";
+    const creatorAcct = aIsCreator ? aAcct : bAcct;
+    const joinerAcct = aIsCreator ? bAcct : aAcct;
+    const creatorW = aIsCreator ? aw : bw;
+    const joinerW = aIsCreator ? bw : aw;
+    const creatorToken = aIsCreator ? aToken : bToken;
+    const joinerToken = aIsCreator ? bToken : aToken;
+    const cc = (aIsCreator ? aView : bView).match.create_call;
+    const jc = (aIsCreator ? bView : aView).match.join_call;
+    console.log(
+      `matched: game ${gameId} on ${contract}, stake ${match.stake_base_units} wei (creator=${creatorAcct.address})`
     );
-  }
-  const match = aView.match;
-  const contract = match.contract as Address;
-  const gameId = match.game_id as Hex;
-  const aIsCreator = aView.my_role === "creator";
-  const creatorAcct = aIsCreator ? aAcct : bAcct;
-  const joinerAcct = aIsCreator ? bAcct : aAcct;
-  const creatorW = aIsCreator ? aw : bw;
-  const joinerW = aIsCreator ? bw : aw;
-  const creatorToken = aIsCreator ? aToken : bToken;
-  const joinerToken = aIsCreator ? bToken : aToken;
-  const cc = (aIsCreator ? aView : bView).match.create_call;
-  const jc = (aIsCreator ? bView : aView).match.join_call;
-  console.log(
-    `matched: game ${gameId} on ${contract}, stake ${match.stake_base_units} wei (creator=${creatorAcct.address})`
-  );
 
-  // 2) Creator submits createGame (operator-attested) — THE v-normalization proof.
-  const createHash = await creatorW.sendTransaction({
-    to: cc.to as Address,
-    data: cc.data as Hex,
-    value: BigInt(cc.value_wei),
-  });
-  const createRcpt = await pub.waitForTransactionReceipt({ hash: createHash });
-  if (createRcpt.status !== "success")
-    throw new Error(
-      `createGame REVERTED (${createHash}) — v-normalization broken`
-    );
-  console.log(
-    `✅ createGame accepted on-chain (operator sig verified): ${createHash}`
-  );
-  await untilStatus(pub, contract, gameId, 1, "pending");
-
-  // 3) Joiner submits joinGame.
-  const joinHash = await joinerW.sendTransaction({
-    to: jc.to as Address,
-    data: jc.data as Hex,
-    value: BigInt(jc.value_wei),
-  });
-  if (
-    (await pub.waitForTransactionReceipt({ hash: joinHash })).status !==
-    "success"
-  )
-    throw new Error("joinGame reverted");
-  console.log(`✅ joinGame accepted: ${joinHash}`);
-  await untilStatus(pub, contract, gameId, 2, "active");
-
-  // 4) Commit (creator first -> firstCommitter=1), then notify game-api.
-  const cSec = await commitSecret(1);
-  const jSec = await commitSecret(0);
-  const send = (w: typeof aw, fn: string, args: unknown[]) =>
-    w.sendTransaction({
-      to: contract,
-      data: encodeFunctionData({
-        abi: ABI,
-        functionName: fn as never,
-        args: args as never,
-      }),
+    // 2) Creator submits createGame (operator-attested) — THE v-normalization proof.
+    const createHash = await creatorW.sendTransaction({
+      to: cc.to as Address,
+      data: cc.data as Hex,
+      value: BigInt(cc.value_wei),
     });
-  await pub.waitForTransactionReceipt({
-    hash: await send(creatorW, "commitGuess", [gameId, cSec.commitment]),
-  });
-  await untilStatus(pub, contract, gameId, 3, "committing");
-  await pub.waitForTransactionReceipt({
-    hash: await send(joinerW, "commitGuess", [gameId, jSec.commitment]),
-  });
-  await committed(gameId, creatorAcct.address, creatorToken);
-  const bComm = await committed(gameId, joinerAcct.address, joinerToken);
-  if (!bComm.both_committed || !bComm.r_matchup)
-    throw new Error("expected both_committed + r_matchup");
-  await untilStatus(pub, contract, gameId, 4, "revealing"); // both committed -> Revealing
-  console.log(`✅ both committed; r_matchup released`);
+    const createRcpt = await pub.waitForTransactionReceipt({
+      hash: createHash,
+    });
+    if (createRcpt.status !== "success")
+      throw new Error(
+        `createGame REVERTED (${createHash}) — v-normalization broken`
+      );
+    console.log(
+      `✅ createGame accepted on-chain (operator sig verified): ${createHash}`
+    );
+    await untilStatus(pub, contract, gameId, 1, "pending");
 
-  // 5) Reveal: creator first WITH r_matchup; joiner with the zero sentinel.
-  await pub.waitForTransactionReceipt({
-    hash: await send(creatorW, "revealGuess", [
-      gameId,
-      cSec.r,
-      bComm.r_matchup as Hex,
-    ]),
-  });
-  // Joiner's reveal takes the second-revealer path; wait until creator's reveal has bound
-  // matchupType on-chain so joiner's estimateGas doesn't hit the first-revealer check.
-  for (let i = 0; i < 30; i++) {
+    // 3) Joiner submits joinGame.
+    const joinHash = await joinerW.sendTransaction({
+      to: jc.to as Address,
+      data: jc.data as Hex,
+      value: BigInt(jc.value_wei),
+    });
+    if (
+      (await pub.waitForTransactionReceipt({ hash: joinHash })).status !==
+      "success"
+    )
+      throw new Error("joinGame reverted");
+    console.log(`✅ joinGame accepted: ${joinHash}`);
+    await untilStatus(pub, contract, gameId, 2, "active");
+
+    const creatorWithdrawableBefore = (await pub.readContract({
+      address: contract,
+      abi: ABI,
+      functionName: "withdrawable",
+      args: [creatorAcct.address],
+    })) as bigint;
+    const joinerWithdrawableBefore = (await pub.readContract({
+      address: contract,
+      abi: ABI,
+      functionName: "withdrawable",
+      args: [joinerAcct.address],
+    })) as bigint;
+
+    // 4) Commit (creator first -> firstCommitter=1), then notify game-api.
+    const cSec = await commitSecret(1);
+    const jSec = await commitSecret(0);
+    const send = (w: typeof aw, fn: string, args: unknown[], gas?: bigint) =>
+      w.sendTransaction({
+        to: contract,
+        data: encodeFunctionData({
+          abi: ABI,
+          functionName: fn as never,
+          args: args as never,
+        }),
+        ...(gas ? { gas } : {}),
+      });
+    const cCommitRcpt = await pub.waitForTransactionReceipt({
+      hash: await send(creatorW, "commitGuess", [gameId, cSec.commitment]),
+    });
+    if (cCommitRcpt.status !== "success")
+      throw new Error("creator commitGuess reverted");
+    await untilStatus(pub, contract, gameId, 3, "committing");
+    const jCommitRcpt = await pub.waitForTransactionReceipt({
+      hash: await send(joinerW, "commitGuess", [gameId, jSec.commitment]),
+    });
+    if (jCommitRcpt.status !== "success")
+      throw new Error("joiner commitGuess reverted");
+    await committed(gameId, creatorAcct.address, creatorToken);
+    const bComm = await committed(gameId, joinerAcct.address, joinerToken);
+    if (!bComm.both_committed || !bComm.r_matchup)
+      throw new Error("expected both_committed + r_matchup");
+    await untilStatus(pub, contract, gameId, 4, "revealing"); // both committed -> Revealing
+    console.log(`✅ both committed; r_matchup released`);
+
+    // 5) Reveal: creator first WITH r_matchup; joiner with the zero sentinel.
+    const cRevealRcpt = await pub.waitForTransactionReceipt({
+      hash: await send(
+        creatorW,
+        "revealGuess",
+        [gameId, cSec.r, bComm.r_matchup as Hex],
+        350_000n
+      ),
+    });
+    if (cRevealRcpt.status !== "success")
+      throw new Error("creator revealGuess reverted");
+    const jRevealRcpt = await pub.waitForTransactionReceipt({
+      hash: await send(
+        joinerW,
+        "revealGuess",
+        [gameId, jSec.r, ZERO32],
+        350_000n
+      ),
+    });
+    if (jRevealRcpt.status !== "success")
+      throw new Error("joiner revealGuess reverted");
+
+    // 6) Wait for resolution (strictly status === 5) and cross-check outcome + withdrawable deltas.
+    await untilStatus(pub, contract, gameId, 5, "resolved");
     const g = (await pub.readContract({
       address: contract,
       abi: ABI,
       functionName: "games",
       args: [gameId],
     })) as unknown as unknown[];
-    if (Number(g[6]) !== 255) break; // matchupType bound
-    await new Promise((r) => setTimeout(r, 3000));
+    const [finalStatus, , , p1Guess, p2Guess, firstCommitter, matchupType] =
+      g.map(Number) as number[];
+    if (finalStatus !== 5) {
+      throw new Error(`expected Resolved (5), got status=${finalStatus}`);
+    }
+    if (p1Guess !== 1 || p2Guess !== 0) {
+      throw new Error(
+        `unexpected guesses on-chain: p1=${p1Guess}, p2=${p2Guess}`
+      );
+    }
+    const expected = deriveTerminalOutcome({
+      stepCount: 4,
+      matchupType,
+      p1Guess,
+      p2Guess,
+      firstCommitter,
+    });
+    const creatorDelta =
+      ((await pub.readContract({
+        address: contract,
+        abi: ABI,
+        functionName: "withdrawable",
+        args: [creatorAcct.address],
+      })) as bigint) - creatorWithdrawableBefore;
+    const joinerDelta =
+      ((await pub.readContract({
+        address: contract,
+        abi: ABI,
+        functionName: "withdrawable",
+        args: [joinerAcct.address],
+      })) as bigint) - joinerWithdrawableBefore;
+    const stakeWei = BigInt(cc.value_wei);
+    if (
+      creatorDelta < 0n ||
+      joinerDelta < 0n ||
+      creatorDelta + joinerDelta > 2n * stakeWei
+    ) {
+      throw new Error(
+        `invalid withdrawable deltas: creator=${creatorDelta} joiner=${joinerDelta} stake=${stakeWei}`
+      );
+    }
+    console.log(
+      `✅ game RESOLVED on-chain: p1Guess=${p1Guess} p2Guess=${p2Guess} matchupType=${matchupType} firstCommitter=${firstCommitter} → ${OutcomeKind[expected]} (creatorDelta=${creatorDelta}, joinerDelta=${joinerDelta})`
+    );
+    console.log(
+      `\nPASS — same-chain EVM end-to-end on ${CHAIN}; operator-sig v-normalization confirmed live; resolved per the canonical payoff matrix.`
+    );
+  } finally {
+    await Promise.all([
+      leave(aAcct.address, aToken),
+      leave(bAcct.address, bToken),
+    ]);
   }
-  await pub.waitForTransactionReceipt({
-    hash: await send(joinerW, "revealGuess", [gameId, jSec.r, ZERO32]),
-  });
-
-  // 6) Wait for resolution (lag-robust) and cross-check the on-chain outcome
-  //    against the canonical oracle.
-  await untilStatus(pub, contract, gameId, 5, "resolved");
-  const g = (await pub.readContract({
-    address: contract,
-    abi: ABI,
-    functionName: "games",
-    args: [gameId],
-  })) as unknown as unknown[];
-  const [, , , p1Guess, p2Guess, firstCommitter, matchupType] = g.map(
-    Number
-  ) as number[];
-  const expected = deriveTerminalOutcome({
-    stepCount: 4,
-    matchupType,
-    p1Guess,
-    p2Guess,
-    firstCommitter,
-  });
-  console.log(
-    `✅ game RESOLVED on-chain: p1Guess=${p1Guess} p2Guess=${p2Guess} matchupType=${matchupType} firstCommitter=${firstCommitter} → ${OutcomeKind[expected]}`
-  );
-  console.log(
-    `\nPASS — same-chain EVM end-to-end on ${CHAIN}; operator-sig v-normalization confirmed live; resolved per the canonical payoff matrix.`
-  );
 }
 
 main().catch((e) => {

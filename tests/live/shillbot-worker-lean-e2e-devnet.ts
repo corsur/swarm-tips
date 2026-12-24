@@ -287,27 +287,12 @@ async function main(): Promise<void> {
   }
   console.log(`proof artifact OK:\n---\n${proof.trim()}\n---`);
 
-  // 5) Attestation + finalize. Reaching a terminal state is NOT the pass
-  //    condition — the payment is.
-  //
-  //    This block used to `break` on verified/finalized and then print PASS
-  //    unconditionally, whatever the terminal state or the amount. That makes a
-  //    REJECTED proof indistinguishable from an accepted one: the attester
-  //    scores `if outcome.passed { MAX_SCORE } else { 0 }`, a 0 refunds the
-  //    client, and the task still reaches `finalized` — so the script exited 0
-  //    printing PASS over a proof that never compiled. The statement here is
-  //    provable by the worker's first ladder tactic, so a zero payment is a
-  //    real regression, never an expected outcome.
-  // The mirror updates `state` BEFORE it backfills composite_score /
-  // payment_amount: on 2026-08-14 the attester ACCEPTED this cell's proof
-  // (score=1000000 on-chain) while a single read here saw
-  // {state: verified, score: 0} and called it rejected. A rejected proof and
-  // a lagging mirror are indistinguishable on one read, so poll until the
-  // verdict SETTLES (leanVerdict "accepted") or the deadline expires — an
-  // actually-rejected proof stays unsettled forever and still fails below.
+  // 5) Attestation + finalize. `shillbot-attester` persists `payment_amount` and
+  //    `composite_score` into `tasks/{id}` atomically on `verified`, so fail
+  //    immediately if a terminal read reports missing/zero payment or score != MAX_SCORE.
   const verifyDeadline = Date.now() + 8 * 60 * 1000;
   let verdict = leanVerdict(task as never);
-  while (Date.now() < verifyDeadline && verdict !== "accepted") {
+  while (Date.now() < verifyDeadline && verdict === "pending") {
     task = await api("GET", `/tasks/${taskId}?network=devnet`, clientToken);
     const s = String(task.state ?? "?");
     if (s !== last) {
@@ -315,7 +300,7 @@ async function main(): Promise<void> {
       last = s;
     }
     verdict = leanVerdict(task as never);
-    if (verdict !== "accepted") await sleep(15_000);
+    if (verdict === "pending") await sleep(15_000);
   }
 
   const finalState = String(task.state ?? "?");
@@ -330,10 +315,11 @@ async function main(): Promise<void> {
   const payment = Number(task.payment_amount ?? 0);
   if (verdict !== "accepted") {
     throw new Error(
-      `FAIL: proof was REJECTED (or settlement never mirrored within the window) — ` +
-        `score=${score} payment=${payment} (state=${finalState}). The lifecycle ` +
-        `completing is not success; a rejected proof scores 0 and refunds the ` +
-        `client while still reaching ${finalState}.`
+      `FAIL: proof REJECTED or torn verified mirror — ` +
+        `score=${String(task.composite_score)} payment=${String(
+          task.payment_amount
+        )} (state=${finalState}). ` +
+        `Expected composite_score=1000000 and non-null payment_amount > 0.`
     );
   }
 

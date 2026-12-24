@@ -1154,7 +1154,11 @@ impl SwarmTipsMcp {
         // on the code instead of substring-matching the message.
         McpError::invalid_params(
             msg.to_string(),
-            Some(serde_json::json!({ "reason": reason })),
+            Some(serde_json::json!({
+                "error": reason,
+                "error_code": reason,
+                "reason": reason,
+            })),
         )
     }
 

@@ -21,21 +21,30 @@
  *   ESCROW_ADDR=0x… npx tsx tests/live/shillbot-escrow-testnet.ts
  */
 import { readFileSync } from "fs";
+import { createHash } from "crypto";
 import {
   createPublicClient,
   createWalletClient,
   http,
   encodeAbiParameters,
+  encodeFunctionData,
   keccak256,
   parseAbi,
   parseEventLogs,
-  getContract,
   type Hex,
   type Address,
   type PublicClient,
+  type TransactionReceipt,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { baseSepolia } from "viem/chains";
+import {
+  pinnedGameReader,
+  sendConfirmedTx,
+  type FallbackReader,
+  type PinnedReader,
+  type TxSender,
+} from "@swarm-tips/client/evm";
 
 const RPC = process.env.RPC_URL ?? "https://sepolia.base.org";
 const ESCROW = (process.env.ESCROW_ADDR ??
@@ -93,7 +102,25 @@ async function waitTaskState(
   return last;
 }
 const sha256Hex = (s: string): Hex =>
-  `0x${require("crypto").createHash("sha256").update(s).digest("hex")}` as Hex;
+  `0x${createHash("sha256").update(s).digest("hex")}` as Hex;
+
+async function waitBlockTimestampAfter(
+  pub: PublicClient,
+  targetUnixTs: bigint,
+  timeoutMs = 150_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (let i = 0; i < 150; i++) {
+    const block = await pub.getBlock({ blockTag: "latest" });
+    if (block.timestamp > targetUnixTs) return;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out waiting for block.timestamp > ${targetUnixTs} (last: ${block.timestamp})`
+      );
+    }
+    await sleep(2_000);
+  }
+}
 
 const ABI = parseAbi([
   "struct Task { address client; address worker; uint8 state; uint8 verificationKind; bool requiresApproval; uint128 escrowWei; bytes32 statementCommitment; bytes32 policyId; bytes32 contentIdHash; bytes32 artifactHash; uint64 deadline; uint64 submittedAt; uint64 verifiedAt; uint64 challengeDeadline; uint64 resolutionDeadline; uint32 challengeWindowSecs; uint32 disputeWindowSecs; uint32 verificationTimeoutSecs; uint128 paymentWei; uint128 feeWei; address challenger; uint128 bondWei; }",
@@ -104,6 +131,7 @@ const ABI = parseAbi([
   "function finalizeTask(uint64 id)",
   "function withdraw()",
   "function withdrawable(address) view returns (uint256)",
+  "function treasury() view returns (address)",
   "function nextTaskId() view returns (uint64)",
   "function getTask(uint64 id) view returns (Task)",
   "event TaskCreated(uint64 indexed taskId, address indexed client, uint128 escrowWei, uint64 deadline, uint8 verificationKind)",
@@ -150,10 +178,16 @@ function attestationDigest(
 
 async function main(): Promise<void> {
   const client = privateKeyToAccount(loadKey("xchain-testnet"));
-  const worker = privateKeyToAccount(loadKey("evmgame-player-a"));
+  const worker = privateKeyToAccount(
+    loadKey(process.env.WORKER_KEY ?? "evmgame-player-a")
+  );
   const attester = privateKeyToAccount(loadKey("evmgame-player-b"));
 
   const pub = createPublicClient({ chain: baseSepolia, transport: http(RPC) });
+  const pinned = pinnedGameReader(baseSepolia, [
+    RPC,
+  ]) as unknown as PinnedReader;
+  const fallbackReader = pub as unknown as FallbackReader;
   const clientW = createWalletClient({
     account: client,
     chain: baseSepolia,
@@ -165,30 +199,67 @@ async function main(): Promise<void> {
     transport: http(RPC),
   });
 
+  const sendCall = async (
+    wallet: typeof clientW,
+    functionName:
+      | "createTask"
+      | "claimTask"
+      | "submitWork"
+      | "verifyTaskAttested"
+      | "finalizeTask"
+      | "withdraw",
+    args: readonly unknown[],
+    value = 0n
+  ): Promise<TransactionReceipt> => {
+    const data = encodeFunctionData({
+      abi: ABI,
+      functionName: functionName as never,
+      args: args as never,
+    });
+    return sendConfirmedTx(
+      wallet as unknown as TxSender,
+      pinned,
+      baseSepolia,
+      { to: ESCROW, data, value },
+      `shillbot-escrow.${functionName}`,
+      undefined,
+      fallbackReader
+    );
+  };
+
+  const treasury = (await pub.readContract({
+    address: ESCROW,
+    abi: ABI,
+    functionName: "treasury",
+  })) as Address;
   console.log(`escrow contract: ${ESCROW}`);
   console.log(`client:   ${client.address}`);
   console.log(`worker:   ${worker.address}`);
   console.log(`attester: ${attester.address}`);
+  console.log(`treasury: ${treasury}`);
+
+  if (treasury.toLowerCase() === worker.address.toLowerCase()) {
+    throw new Error(
+      `Refusing to run with treasury === worker (${worker.address}): overlapping treasury hides fee vs payout accounting bugs. Set WORKER_KEY to a distinct funded key or update contract treasury.`
+    );
+  }
 
   const escrowWei = 100_000n; // 0.0000000000001 ETH — dust; testnet
   const statement = `theorem_${Date.now()}`;
   const statementCommitment = sha256Hex(statement);
   const artifactHash = sha256Hex("Proof.lean:" + statement);
 
-  // createTask (kind=1) with escrow. The real task id comes from THIS tx's
-  // TaskCreated event, not a pre-read of nextTaskId() — the counter is global
-  // and a concurrent createTask (parallel session / the matrix suite share
-  // these keys) would advance it between the read and our create, leaving us
-  // claiming someone else's already-claimed task (InvalidStatus / 0xf525e320).
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 86_400);
-  let hash = await clientW.writeContract({
-    address: ESCROW,
-    abi: ABI,
-    functionName: "createTask",
-    args: [statementCommitment, POLICY_ID, KIND_DETERMINISTIC, deadline, false],
-    value: escrowWei,
-  });
-  const createRcpt = await pub.waitForTransactionReceipt({ hash });
+  const createRcpt = await sendCall(
+    clientW,
+    "createTask",
+    [statementCommitment, POLICY_ID, KIND_DETERMINISTIC, deadline, false],
+    escrowWei
+  );
+  check(
+    createRcpt.status === "success",
+    "createTask receipt.status === success"
+  );
   const created = parseEventLogs({
     abi: ABI,
     eventName: "TaskCreated",
@@ -201,10 +272,6 @@ async function main(): Promise<void> {
   if (!created) throw new Error("createTask emitted no TaskCreated for client");
   const taskId = created.args.taskId as bigint;
   console.log(`\n=== attested lifecycle (task ${taskId}) ===`);
-  // Gate on the created task being VISIBLE, not on state==0: a not-yet-propagated
-  // task on a lagging RPC replica also reads as an all-zero struct (state 0,
-  // kind 0, escrow 0), so state==0 can't distinguish "Open" from "not there yet".
-  // Poll until the escrow (set at creation) is visible.
   let task = (await pub.readContract({
     address: ESCROW,
     abi: ABI,
@@ -216,6 +283,7 @@ async function main(): Promise<void> {
     escrowWei: bigint;
     paymentWei: bigint;
     feeWei: bigint;
+    challengeDeadline: bigint;
   };
   for (let i = 0; i < 45 && task.escrowWei === 0n; i++) {
     await sleep(1_000);
@@ -232,24 +300,21 @@ async function main(): Promise<void> {
   );
 
   // claimTask (worker, arms-length) + submitWork.
-  hash = await workerW.writeContract({
-    address: ESCROW,
-    abi: ABI,
-    functionName: "claimTask",
-    args: [taskId],
-  });
-  await pub.waitForTransactionReceipt({ hash });
+  const claimRcpt = await sendCall(workerW, "claimTask", [taskId]);
+  check(claimRcpt.status === "success", "claimTask receipt.status === success");
   check(
     (await waitTaskState(pub, taskId, 1)) === 1,
     "claimTask accepted — state = Claimed"
   );
-  hash = await workerW.writeContract({
-    address: ESCROW,
-    abi: ABI,
-    functionName: "submitWork",
-    args: [taskId, sha256Hex("content-id"), artifactHash],
-  });
-  await pub.waitForTransactionReceipt({ hash });
+  const submitRcpt = await sendCall(workerW, "submitWork", [
+    taskId,
+    sha256Hex("content-id"),
+    artifactHash,
+  ]);
+  check(
+    submitRcpt.status === "success",
+    "submitWork receipt.status === success"
+  );
   check(
     (await waitTaskState(pub, taskId, 2)) === 2,
     "submitWork accepted — state = Submitted"
@@ -263,56 +328,118 @@ async function main(): Promise<void> {
     MAX_SCORE
   );
   const sig = await attester.sign({ hash: digest });
-  hash = await clientW.writeContract({
-    address: ESCROW,
-    abi: ABI,
-    functionName: "verifyTaskAttested",
-    args: [taskId, MAX_SCORE, sig],
-  });
-  await pub.waitForTransactionReceipt({ hash });
+  const verifyRcpt = await sendCall(clientW, "verifyTaskAttested", [
+    taskId,
+    MAX_SCORE,
+    sig,
+  ]);
+  check(
+    verifyRcpt.status === "success",
+    "verifyTaskAttested receipt.status === success"
+  );
   await waitTaskState(pub, taskId, 3); // Verified — ensure propagation before the read
   task = (await pub.readContract({
     address: ESCROW,
     abi: ABI,
     functionName: "getTask",
     args: [taskId],
-  })) as {
-    state: number;
-    verificationKind: number;
-    paymentWei: bigint;
-    feeWei: bigint;
-  };
+  })) as typeof task;
   check(
     task.state === 3,
     "state = Verified (attester signature accepted on-chain)"
   );
   const payment = task.paymentWei;
+  const expectedFee = (escrowWei * 1000n) / 10_000n;
   check(
-    payment === escrowWei - (escrowWei * 1000n) / 10_000n,
+    payment === escrowWei - expectedFee,
     `payment pinned = escrow − fee (${payment})`
   );
+  check(task.feeWei === expectedFee, `fee pinned = ${expectedFee}`);
 
-  // Wait past the 60s challenge window, then finalize + withdraw.
-  console.log("  … waiting out the 60s challenge window");
-  await sleep(65_000);
-  hash = await clientW.writeContract({
-    address: ESCROW,
-    abi: ABI,
-    functionName: "finalizeTask",
-    args: [taskId],
-  });
-  await pub.waitForTransactionReceipt({ hash });
-  check(
-    (await waitTaskState(pub, taskId, 4)) === 4,
-    "finalizeTask accepted — state = Finalized"
+  // Wait for chain block.timestamp > task.challengeDeadline, then finalize + withdraw.
+  console.log(
+    `  … waiting for block.timestamp > challengeDeadline (${task.challengeDeadline})`
   );
-  const wd = await pub.readContract({
+  await waitBlockTimestampAfter(pub, task.challengeDeadline);
+
+  const workerWdBefore = (await pub.readContract({
     address: ESCROW,
     abi: ABI,
     functionName: "withdrawable",
     args: [worker.address],
-  });
-  check(wd >= payment, `worker withdrawable ≥ pinned payment (${wd})`);
+  })) as bigint;
+  const treasuryWdBefore = (await pub.readContract({
+    address: ESCROW,
+    abi: ABI,
+    functionName: "withdrawable",
+    args: [treasury],
+  })) as bigint;
+
+  const finalizeRcpt = await sendCall(clientW, "finalizeTask", [taskId]);
+  check(
+    finalizeRcpt.status === "success",
+    "finalizeTask receipt.status === success"
+  );
+  check(
+    (await waitTaskState(pub, taskId, 4)) === 4,
+    "finalizeTask accepted — state = Finalized"
+  );
+  const workerWdAfter = (await pub.readContract({
+    address: ESCROW,
+    abi: ABI,
+    functionName: "withdrawable",
+    args: [worker.address],
+  })) as bigint;
+  const treasuryWdAfter = (await pub.readContract({
+    address: ESCROW,
+    abi: ABI,
+    functionName: "withdrawable",
+    args: [treasury],
+  })) as bigint;
+  check(
+    workerWdAfter - workerWdBefore === payment,
+    `worker withdrawable delta === exact pinned payment (${
+      workerWdAfter - workerWdBefore
+    } === ${payment})`
+  );
+  check(
+    treasuryWdAfter - treasuryWdBefore === expectedFee,
+    `treasury withdrawable delta === exact pinned fee (${
+      treasuryWdAfter - treasuryWdBefore
+    } === ${expectedFee})`
+  );
+
+  // Pull-payment withdraw(): verify worker ETH balance delta accounts for gas.
+  const ethBefore = await pub.getBalance({ address: worker.address });
+  const withdrawRcpt = await sendCall(workerW, "withdraw", []);
+  check(
+    withdrawRcpt.status === "success",
+    "withdraw receipt.status === success"
+  );
+  const ethAfter = await pub.getBalance({ address: worker.address });
+  const wdRemaining = (await pub.readContract({
+    address: ESCROW,
+    abi: ABI,
+    functionName: "withdrawable",
+    args: [worker.address],
+  })) as bigint;
+  check(
+    wdRemaining === 0n,
+    `worker withdrawable drained to 0n (got ${wdRemaining})`
+  );
+  // On Base L2 receipts may carry an additional L1 data fee; check exact upper bound & non-negative transfer.
+  const l2Gas = withdrawRcpt.gasUsed * withdrawRcpt.effectiveGasPrice;
+  const l1Fee =
+    typeof (withdrawRcpt as unknown as { l1Fee?: bigint }).l1Fee === "bigint"
+      ? (withdrawRcpt as unknown as { l1Fee: bigint }).l1Fee
+      : 0n;
+  const expectedEthDelta = workerWdAfter - l2Gas - l1Fee;
+  check(
+    ethAfter - ethBefore === expectedEthDelta,
+    `worker ETH delta (${
+      ethAfter - ethBefore
+    }) === withdrawable (${workerWdAfter}) − gas (${l2Gas + l1Fee})`
+  );
 
   console.log(
     `\n${failures === 0 ? "PASS" : "FAIL"} — ${failures} check(s) failed`

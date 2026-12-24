@@ -322,18 +322,15 @@ async function verifyTask(
   _bankrunContext: Awaited<ReturnType<typeof startAnchor>>
 ): Promise<void> {
   const verificationHash = Array.from({ length: 32 }, (_, i) => i + 1);
-  const ix = await program.methods
+  await program.methods
     .verifyTask(compositeScore, verificationHash)
     .accountsPartial({
       task: taskPdaAddr,
       globalState: globalPda,
       switchboardFeed: authority.publicKey,
     })
-    .instruction();
-  ix.keys[2].isSigner = true;
-  await program.provider.sendAndConfirm!(new Transaction().add(ix), [
-    authority,
-  ]);
+    .signers([authority])
+    .rpc();
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +697,8 @@ describe("shillbot-lifecycle (bankrun)", () => {
         context,
         challenger.publicKey
       );
+      const taskPdaBalBefore = await getBalance(context, setup.taskPda);
+      const challPdaBalBefore = await getBalance(context, challPda);
 
       await program.methods
         .resolveChallenge(false) // challenger_won = false => agent wins
@@ -756,26 +755,28 @@ describe("shillbot-lifecycle (bankrun)", () => {
         "Treasury should receive fee + other half of slashed bond"
       );
 
-      // Client receives: remainder of escrow + task rent (from close)
+      // Client receives: exact remainder of escrow + exact closed task rent
+      const taskRent = Number(taskPdaBalBefore) - ESCROW_LAMPORTS.toNumber();
       const clientBalAfter = await getBalance(context, client.publicKey);
       const clientDelta = Number(clientBalAfter) - Number(clientBalBefore);
-      assert.isTrue(
-        clientDelta >= expectedRemainder,
-        "Client should receive at least the escrow remainder (plus rent from closure)"
+      assert.equal(
+        clientDelta,
+        expectedRemainder + taskRent,
+        "Client should receive exact escrow remainder + closed task rent"
       );
 
-      // Challenger gets nothing from escrow; challenge account rent returned by close
+      // Challenger gets 0 bond back (full bond slashed) and exact closed challenge rent
+      const challengeRent = Number(challPdaBalBefore) - bondLamports;
       const challengerBalAfter = await getBalance(
         context,
         challenger.publicKey
       );
       const challengerDelta =
         Number(challengerBalAfter) - Number(challengerBalBefore);
-      // Challenger only gets back the challenge account rent (from `close = challenger`)
-      // but the bond itself is slashed. So delta should be small (just rent).
-      assert.isTrue(
-        challengerDelta < bondLamports,
-        "Challenger should NOT receive the full bond back"
+      assert.equal(
+        challengerDelta,
+        challengeRent,
+        "Challenger should receive ONLY closed challenge rent (0 bond returned)"
       );
     });
   });

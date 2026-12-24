@@ -20,6 +20,7 @@ import { runSwarmCli } from "../src/cli/swarm.js";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = resolve(TEST_DIR, "../src");
+const hasZstd = spawnSync("zstd", ["--version"]).status === 0;
 
 const FORBIDDEN_WEB3_SPECIFIERS = [
   "@solana/web3.js",
@@ -164,9 +165,7 @@ describe("Local streaming lean4export pre-upload validator", () => {
     }
   });
 
-  it("validates real zstd-compressed export when zstd binary is available", async () => {
-    const hasZstd = spawnSync("zstd", ["--version"]).status === 0;
-    if (!hasZstd) return;
+  it.skipIf(!hasZstd)("validates real zstd-compressed export when zstd binary is available", async () => {
     const dir = mkdtempSync(join(tmpdir(), "swarm-zstd-check-"));
     try {
       const rawPath = join(dir, "proof.ndjson");
@@ -360,9 +359,7 @@ describe("Canonical HTTP error envelope, /ws-ticket, Multiplayer, Shorts, Webhoo
     expect(stderrBuf.join("")).toBe("");
   });
 
-  it("MED-19: validateLocalLeanExport passes -- to zstd for dash-prefixed filenames and terminates cleanly on large corrupt streams", async () => {
-    const hasZstd = spawnSync("zstd", ["--version"]).status === 0;
-    if (!hasZstd) return;
+  it.skipIf(!hasZstd)("MED-19: validateLocalLeanExport passes -- to zstd for dash-prefixed filenames and terminates cleanly on large corrupt streams", async () => {
     const dir = mkdtempSync(join(tmpdir(), "swarm-zstd-med19-"));
     try {
       // 1. Filename starting with '-' MUST NOT be parsed as a zstd option flag

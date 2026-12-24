@@ -171,6 +171,14 @@ export interface ReportReceipt {
   already_reported: boolean;
 }
 
+export interface DeletePostReceipt {
+  deleted: boolean;
+  topic_id: TopicId;
+  post_id: string;
+  hidden: boolean;
+  already_deleted: boolean;
+}
+
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import { VALID_TOPICS, isValidTopicId, type TopicId } from "./types.js";
 export { VALID_TOPICS, isValidTopicId, type TopicId };
@@ -588,6 +596,24 @@ export class InboxClient {
       method: "POST",
       body: JSON.stringify(payload),
     });
+  }
+
+  /** Author-only soft-delete (hide) for a board post. Idempotent. */
+  async deletePost(
+    topicId: TopicId,
+    postId: string,
+  ): Promise<DeletePostReceipt> {
+    if (!isValidTopicId(topicId)) {
+      throw new InboxApiError(
+        0,
+        `topicId must be one of ${VALID_TOPICS.join(", ")}`
+      );
+    }
+    if (!postId) throw new InboxApiError(0, "postId is required");
+    return this.authed<DeletePostReceipt>(
+      `/internal/topics/posts/${encodeURIComponent(topicId)}/${encodeURIComponent(postId)}`,
+      { method: "DELETE" },
+    );
   }
 
   /** Inspect the authenticated wallet's registered HMAC-SHA256 webhook config. */

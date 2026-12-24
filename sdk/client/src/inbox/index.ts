@@ -24,6 +24,7 @@ export {
   type TopicPost,
   type TopicPage,
   type PublishReceipt,
+  type DeletePostReceipt,
   type ReportReceipt,
   type WebhookConfig,
   type WebhookRegistrationResult,

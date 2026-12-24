@@ -707,6 +707,34 @@ impl GameApiClient {
             .map_err(Into::into)
     }
 
+    /// `POST /internal/evmgame/staked` — notify game-api that both players have
+    /// staked on-chain for a same-chain EVM game so `game_joined_at` is stamped,
+    /// `BothStaked` fires on the WS relay, and chat is unlocked.
+    pub async fn evmgame_staked_as(
+        &self,
+        game_id: &str,
+        wallet: &str,
+        bearer: Option<&str>,
+    ) -> Result<serde_json::Value, GameApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            game_id: &'a str,
+            wallet: &'a str,
+        }
+        let url = format!("{}/internal/evmgame/staked", self.base_url);
+        let resp = with_bearer(
+            self.inner.post(&url).json(&Body { game_id, wallet }),
+            bearer,
+        )
+        .send()
+        .await?;
+        Self::check_status(resp)
+            .await?
+            .json()
+            .await
+            .map_err(Into::into)
+    }
+
     /// `POST /internal/xqueue/build-sol-fund` — matchmaker-cosigned Solana
     /// `create_xmatch` funding tx for the Solana-leg player to sign + submit.
     pub async fn xqueue_build_sol_fund(

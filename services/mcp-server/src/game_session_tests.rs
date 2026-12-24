@@ -302,6 +302,7 @@ fn match_status_serialization() {
         unsigned_tx: None,
         action: None,
         matchmaker_signature: None,
+        matchmaker_pubkey: None,
         blockhash: None,
     };
     let json = serde_json::to_string(&status).expect("serialize");

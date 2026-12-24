@@ -276,7 +276,7 @@ describe("session-key delegation", () => {
     );
     const forged = generateMatchupCommit(GUESS_DIFF_TEAM as 0 | 1);
 
-    let reverted = false;
+    let forgeErr: unknown;
     try {
       await program.methods
         .createGameSession(STAKE, forged.commitment as any)
@@ -295,13 +295,14 @@ describe("session-key delegation", () => {
         })
         .signers([p1SessionKey, fakeMatchmaker])
         .rpc();
-    } catch (_e) {
-      reverted = true;
+    } catch (e: unknown) {
+      forgeErr = e;
     }
-    assert.isTrue(
-      reverted,
+    assert.isDefined(
+      forgeErr,
       "create_game_session must reject a co-signer that is not the matchmaker"
     );
+    assert.match(String(forgeErr), /NotMatchmaker|ConstraintHasOne|2001/);
   });
 
   it("deposit_stake_session: same flow for player 2", async () => {

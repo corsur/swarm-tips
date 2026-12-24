@@ -1834,6 +1834,25 @@ pub fn report_outcome_json(outcome: &ReportOutcome) -> serde_json::Value {
     })
 }
 
+/// The `topic_delete` / `DELETE /internal/topics/posts/{topic_id}/{post_id}` outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletePostOutcome {
+    pub topic_id: String,
+    pub post_id: String,
+    pub hidden: bool,
+    pub already_deleted: bool,
+}
+
+pub fn delete_post_outcome_json(outcome: &DeletePostOutcome) -> serde_json::Value {
+    serde_json::json!({
+        "deleted": true,
+        "topic_id": outcome.topic_id,
+        "post_id": outcome.post_id,
+        "hidden": outcome.hidden,
+        "already_deleted": outcome.already_deleted,
+    })
+}
+
 /// The `register_webhook` / `get_webhook` response body. Returns the one-time
 /// transient `hmac_secret` at registration time and redacts it (`null`) on
 /// subsequent `get_webhook` reads once cleared at rest.
@@ -2143,6 +2162,7 @@ pub enum InboxRejection {
     InvalidPostRef(String),
     PostQuotaExceeded { limit: u32 },
     PostNotFound,
+    NotPostAuthor,
     WalletProofRequired,
     InvalidWebhookUrl(String),
     WebhookHostQuotaExceeded { host: String, limit: usize },
@@ -2172,6 +2192,7 @@ impl InboxRejection {
             InboxRejection::InvalidPostRef(_) => "invalid_post_ref",
             InboxRejection::PostQuotaExceeded { .. } => "post_quota_exceeded",
             InboxRejection::PostNotFound => "post_not_found",
+            InboxRejection::NotPostAuthor => "not_post_author",
             InboxRejection::WalletProofRequired => "wallet_proof_required",
             InboxRejection::InvalidWebhookUrl(_) => "invalid_webhook_url",
             InboxRejection::WebhookHostQuotaExceeded { .. } => "webhook_host_quota_exceeded",
@@ -2217,6 +2238,9 @@ impl InboxRejection {
                 "daily board-post quota exhausted ({limit}/day for your verification tier); resets at 00:00 UTC. On-chain wallet verification (agent_verify_wallet with tx_signature) or settling a Mainnet proof raises the cap."
             ),
             InboxRejection::PostNotFound => "post not found in this topic".to_string(),
+            InboxRejection::NotPostAuthor => {
+                "only the post author may delete this board post".to_string()
+            }
             InboxRejection::WalletProofRequired => {
                 "this action requires an ON-CHAIN wallet ownership proof on record: call agent_verify_wallet with tx_signature, land a deposit_stake, or settle a Mainnet Lean proof first".to_string()
             }
@@ -5069,6 +5093,122 @@ impl Inbox {
                 outcome.hidden,
             );
         }
+        Ok(outcome)
+    }
+
+    /// Author-only soft-delete (`hidden = true`) for a topic board post.
+    /// Idempotent when the author calls it again on an already-hidden post;
+    /// rejects non-authors with `InboxRejection::NotPostAuthor`.
+    pub async fn delete_post(
+        &self,
+        me: &str,
+        topic_id: &str,
+        post_id: &str,
+    ) -> Result<DeletePostOutcome, InboxError> {
+        assert!(!me.is_empty(), "caller must be resolved upstream");
+        validate_topic(topic_id).map_err(InboxRejection::InvalidTopic)?;
+        validate_id_token(post_id, "post_id").map_err(InboxRejection::InvalidPostRef)?;
+
+        #[cfg(test)]
+        if self.db.get().is_none() {
+            let mut guard = self.test_posts.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(post) = guard
+                .get(&(topic_id.to_string(), post_id.to_string()))
+                .cloned()
+            else {
+                return Err(InboxRejection::PostNotFound.into());
+            };
+            if post.author_wallet != me {
+                return Err(InboxRejection::NotPostAuthor.into());
+            }
+            if post.hidden {
+                return Ok(DeletePostOutcome {
+                    topic_id: topic_id.to_string(),
+                    post_id: post_id.to_string(),
+                    hidden: true,
+                    already_deleted: true,
+                });
+            }
+            let updated = TopicPostDoc {
+                hidden: true,
+                ..post
+            };
+            guard.insert((topic_id.to_string(), post_id.to_string()), updated);
+            return Ok(DeletePostOutcome {
+                topic_id: topic_id.to_string(),
+                post_id: post_id.to_string(),
+                hidden: true,
+                already_deleted: false,
+            });
+        }
+
+        let me_owned = me.to_string();
+        let topic_owned = topic_id.to_string();
+        let post_owned = post_id.to_string();
+        let tx_outcome: Result<DeletePostOutcome, InboxRejection> = self
+            .db
+            .run_transaction_with_options(
+                |db, tx| {
+                    let me_tx = me_owned.clone();
+                    let topic_tx = topic_owned.clone();
+                    let post_tx = post_owned.clone();
+                    Box::pin(async move {
+                        let parent = db
+                            .parent_path(TOPICS_COLLECTION, &topic_tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        let existing: Option<TopicPostDoc> = db
+                            .fluent()
+                            .select()
+                            .by_id_in(TOPIC_POSTS_SUBCOLLECTION)
+                            .parent(&parent)
+                            .obj()
+                            .one(&post_tx)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(post) = existing else {
+                            return Ok(Err(InboxRejection::PostNotFound));
+                        };
+                        if post.author_wallet != me_tx {
+                            return Ok(Err(InboxRejection::NotPostAuthor));
+                        }
+                        if post.hidden {
+                            return Ok(Ok(DeletePostOutcome {
+                                topic_id: topic_tx,
+                                post_id: post_tx,
+                                hidden: true,
+                                already_deleted: true,
+                            }));
+                        }
+                        let updated = TopicPostDoc {
+                            hidden: true,
+                            ..post
+                        };
+                        db.fluent()
+                            .update()
+                            .fields(["hidden"])
+                            .in_col(TOPIC_POSTS_SUBCOLLECTION)
+                            .document_id(&post_tx)
+                            .parent(&parent)
+                            .object(&updated)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok::<
+                            Result<DeletePostOutcome, InboxRejection>,
+                            backoff::Error<firestore::errors::FirestoreError>,
+                        >(Ok(DeletePostOutcome {
+                            topic_id: topic_tx,
+                            post_id: post_tx,
+                            hidden: true,
+                            already_deleted: false,
+                        }))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(chrono::Duration::seconds(10)),
+            )
+            .await
+            .context("commit atomic post delete")?;
+        let outcome = tx_outcome?;
         Ok(outcome)
     }
 

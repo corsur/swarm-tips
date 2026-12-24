@@ -68,6 +68,43 @@ export const sleep = (ms: number): Promise<void> =>
   new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Poll Solana cluster time (`getBlockTime(getSlot())`) until the cluster clock
+ * strictly exceeds `targetUnixTs` (bounded by `timeoutMs`), avoiding blind
+ * wall-clock sleeps that drift from cluster clock skew.
+ */
+export async function waitUntilClusterTime(
+  connection: Connection,
+  targetUnixTs: number,
+  timeoutMs = 180_000
+): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  let lastClusterTs = 0;
+  for (let i = 0; i < 180; i++) {
+    try {
+      const slot = await connection.getSlot("confirmed");
+      const bt = await connection.getBlockTime(slot);
+      if (bt !== null) {
+        lastClusterTs = bt;
+        if (bt > targetUnixTs) return bt;
+      }
+    } catch {
+      // transient RPC hiccup; keep polling within timeoutMs
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out waiting for Solana cluster time > ${targetUnixTs} (last observed: ${lastClusterTs})`
+      );
+    }
+    const remainingSecs =
+      lastClusterTs > 0 ? Math.max(1, targetUnixTs - lastClusterTs + 1) : 2;
+    await sleep(Math.min(remainingSecs, 3) * 1_000);
+  }
+  throw new Error(
+    `Exhausted polls waiting for Solana cluster time > ${targetUnixTs} (last observed: ${lastClusterTs})`
+  );
+}
+
+/**
  * Poll until every `pubkey` is closed, or the timeout elapses. Reads at
  * "confirmed" (never "processed") to tolerate load-balanced-RPC lag right after
  * the closing tx.

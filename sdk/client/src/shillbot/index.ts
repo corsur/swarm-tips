@@ -167,6 +167,132 @@ export function buildRouteAndRecoupInstruction(accounts: {
   }) as unknown as TransactionInstruction;
 }
 
+export function requestUnbondDiscriminator(): Buffer {
+  return Buffer.from(sha256.arrayBuffer("global:request_unbond")).subarray(0, 8);
+}
+
+export function withdrawExtensionDiscriminator(): Buffer {
+  return Buffer.from(sha256.arrayBuffer("global:withdraw_extension")).subarray(0, 8);
+}
+
+export function closeAdvanceDiscriminator(): Buffer {
+  return Buffer.from(sha256.arrayBuffer("global:close_advance")).subarray(0, 8);
+}
+
+export function markDefaultDiscriminator(): Buffer {
+  return Buffer.from(sha256.arrayBuffer("global:mark_default")).subarray(0, 8);
+}
+
+export function buildSubmitExtensionInstruction(input: {
+  extender: PublicKey | string;
+  recipient: PublicKey | string;
+  extensionType?: number;
+  bondLamports: bigint;
+}): TransactionInstruction {
+  const extPda = extensionPda(input.extender, input.recipient);
+  const data = Buffer.alloc(8 + 1 + 8);
+  submitExtensionDiscriminator().copy(data, 0);
+  data.writeUInt8(input.extensionType ?? 0, 8);
+  data.writeBigUInt64LE(input.bondLamports, 9);
+  return createTransactionInstruction({
+    programId: asSolanaPublicKey(EXTENSION_REGISTRY_PROGRAM_ID),
+    keys: [
+      { pubkey: asSolanaPublicKey(extPda), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(input.extender), isSigner: true, isWritable: true },
+      { pubkey: asSolanaPublicKey(input.recipient), isSigner: false, isWritable: false },
+      { pubkey: asSolanaPublicKey("11111111111111111111111111111111"), isSigner: false, isWritable: false },
+    ],
+    data,
+  }) as unknown as TransactionInstruction;
+}
+
+export function buildRequestUnbondInstruction(accounts: {
+  extender: PublicKey | string;
+  recipient: PublicKey | string;
+}): TransactionInstruction {
+  const extPda = extensionPda(accounts.extender, accounts.recipient);
+  return createTransactionInstruction({
+    programId: asSolanaPublicKey(EXTENSION_REGISTRY_PROGRAM_ID),
+    keys: [
+      { pubkey: asSolanaPublicKey(extPda), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.extender), isSigner: true, isWritable: false },
+      { pubkey: asSolanaPublicKey(accounts.recipient), isSigner: false, isWritable: false },
+    ],
+    data: requestUnbondDiscriminator(),
+  }) as unknown as TransactionInstruction;
+}
+
+export function buildWithdrawExtensionInstruction(accounts: {
+  extender: PublicKey | string;
+  recipient: PublicKey | string;
+}): TransactionInstruction {
+  const extPda = extensionPda(accounts.extender, accounts.recipient);
+  return createTransactionInstruction({
+    programId: asSolanaPublicKey(EXTENSION_REGISTRY_PROGRAM_ID),
+    keys: [
+      { pubkey: asSolanaPublicKey(extPda), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.extender), isSigner: true, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.recipient), isSigner: false, isWritable: false },
+    ],
+    data: withdrawExtensionDiscriminator(),
+  }) as unknown as TransactionInstruction;
+}
+
+export function buildOpenAdvanceInstruction(input: {
+  backer: PublicKey | string;
+  recipient: PublicKey | string;
+  advanceLamports: bigint;
+}): TransactionInstruction {
+  const advPda = advancePda(input.backer, input.recipient);
+  const extPda = extensionPda(input.backer, input.recipient);
+  const data = Buffer.alloc(8 + 8);
+  openAdvanceDiscriminator().copy(data, 0);
+  data.writeBigUInt64LE(input.advanceLamports, 8);
+  return createTransactionInstruction({
+    programId: asSolanaPublicKey(EXTENSION_CREDIT_PROGRAM_ID),
+    keys: [
+      { pubkey: asSolanaPublicKey(advPda), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(extPda), isSigner: false, isWritable: false },
+      { pubkey: asSolanaPublicKey(input.backer), isSigner: true, isWritable: true },
+      { pubkey: asSolanaPublicKey(input.recipient), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey("11111111111111111111111111111111"), isSigner: false, isWritable: false },
+    ],
+    data,
+  }) as unknown as TransactionInstruction;
+}
+
+export function buildCloseAdvanceInstruction(accounts: {
+  backer: PublicKey | string;
+  recipient: PublicKey | string;
+}): TransactionInstruction {
+  const advPda = advancePda(accounts.backer, accounts.recipient);
+  return createTransactionInstruction({
+    programId: asSolanaPublicKey(EXTENSION_CREDIT_PROGRAM_ID),
+    keys: [
+      { pubkey: asSolanaPublicKey(advPda), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.backer), isSigner: true, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.recipient), isSigner: false, isWritable: false },
+    ],
+    data: closeAdvanceDiscriminator(),
+  }) as unknown as TransactionInstruction;
+}
+
+export function buildMarkDefaultInstruction(accounts: {
+  backer: PublicKey | string;
+  recipient: PublicKey | string;
+}): TransactionInstruction {
+  const advPda = advancePda(accounts.backer, accounts.recipient);
+  return createTransactionInstruction({
+    programId: asSolanaPublicKey(EXTENSION_CREDIT_PROGRAM_ID),
+    keys: [
+      { pubkey: asSolanaPublicKey(advPda), isSigner: false, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.backer), isSigner: true, isWritable: true },
+      { pubkey: asSolanaPublicKey(accounts.recipient), isSigner: false, isWritable: false },
+    ],
+    data: markDefaultDiscriminator(),
+  }) as unknown as TransactionInstruction;
+}
+
 export type Action =
   | "create"
   | "claim"

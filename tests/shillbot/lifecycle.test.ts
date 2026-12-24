@@ -236,15 +236,19 @@ describe("shillbot - lifecycle", () => {
       assert.equal(b.taskId.toString(), nonceB.toString());
 
       // Reusing nonceA for the same client must fail (PDA already initialized).
-      let reuseFailed = false;
+      let reuseErr: unknown;
       try {
         await mk(nonceA);
-      } catch {
-        reuseFailed = true;
+      } catch (e: unknown) {
+        reuseErr = e;
       }
-      assert.isTrue(
-        reuseFailed,
+      assert.isDefined(
+        reuseErr,
         "reusing a nonce for the same client must be rejected"
+      );
+      assert.match(
+        String(reuseErr),
+        /already in use|custom program error: 0x0|Allocate: account Address/i
       );
     });
 
@@ -580,9 +584,9 @@ describe("shillbot - lifecycle", () => {
         assert.isTrue(
           errStr.includes("NotTaskAgent") ||
             errStr.includes("AccountNotInitialized") ||
-            errStr.includes("account does not exist") ||
-            errStr.includes("Error"),
-          `Expected NotTaskAgent or account error, got: ${errStr}`
+            errStr.includes("3012") ||
+            errStr.includes("account does not exist"),
+          `Expected NotTaskAgent or AccountNotInitialized, got: ${errStr}`
         );
       }
     });
@@ -720,24 +724,18 @@ describe("shillbot - lifecycle", () => {
         // assert.fail above throws AssertionError — re-throw it so the
         // no-rejection path cannot satisfy this catch's substring assert.
         if (e?.name === "AssertionError") throw e;
-        // ScoreOutOfBounds, AttestationStale, or Switchboard errors
         const errStr = e.toString();
         assert.isTrue(
           errStr.includes("ScoreOutOfBounds") ||
-            errStr.includes("AttestationStale") ||
-            errStr.includes("SwitchboardFeedMismatch") ||
-            errStr.includes("SwitchboardFeedNotConfigured"),
-          `Expected score/staleness/switchboard error, got: ${errStr}`
+            errStr.includes("AttestationStale"),
+          `Expected ScoreOutOfBounds or AttestationStale, got: ${errStr}`
         );
       }
     });
 
     it("verify_task is rejected by staleness check on local validator (expected)", async () => {
       // On a local validator without clock warping, the staleness check
-      // will reject because clock.unix_timestamp is not within
-      // [submitted_at + 6 days, submitted_at + 8 days].
-      // This test documents that the instruction is correctly wired up
-      // and the staleness check is enforced.
+      // MUST reject because clock.unix_timestamp is before submitted_at + attestation_delay.
       const dummyHash3 = Array.from({ length: 32 }, (_, i) => i + 1);
       try {
         await program.methods
@@ -745,21 +743,17 @@ describe("shillbot - lifecycle", () => {
           .accountsPartial({
             task: taskPdaForVerify,
             globalState: globalPda,
-            switchboardFeed: authority.publicKey, // placeholder — no real Switchboard on local validator
+            switchboardFeed: authority.publicKey,
           })
           .rpc();
-        // If this succeeds (unlikely without clock warp), verify state
-        const task = await program.account.task.fetch(taskPdaForVerify);
-        assert.deepEqual(task.state, { verified: {} });
-        assert.equal(task.compositeScore.toString(), "800000");
+        assert.fail("Expected AttestationStale error before attestation delay");
       } catch (e: any) {
-        // Expected: AttestationStale or Switchboard errors on local validator
+        if (e?.name === "AssertionError") throw e;
         const errStr = e.toString();
-        assert.isTrue(
-          errStr.includes("AttestationStale") ||
-            errStr.includes("SwitchboardFeedMismatch") ||
-            errStr.includes("SwitchboardFeedNotConfigured"),
-          `Expected staleness/switchboard error, got: ${errStr}`
+        assert.include(
+          errStr,
+          "AttestationStale",
+          `Expected AttestationStale error, got: ${errStr}`
         );
       }
     });

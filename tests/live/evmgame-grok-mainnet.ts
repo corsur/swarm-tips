@@ -43,6 +43,7 @@ const GROK_EVM = "0xf70D421719cd3843415Ed57C6F7AB6F671089D15".toLowerCase();
 const ABI = parseAbi([
   "function commitGuess(bytes32 gameId, bytes32 commitment)",
   "function revealGuess(bytes32 gameId, bytes32 r, bytes32 rMatchup)",
+  "function withdrawable(address) view returns (uint256)",
   "function games(bytes32) view returns (uint8 status, address player1, address player2, uint8 p1Guess, uint8 p2Guess, uint8 firstCommitter, uint8 matchupType, uint128 stakeWei, bytes32 matchupCommitment, bytes32 p1Commit, bytes32 p2Commit, uint64 activatedAt, uint64 firstCommitAt, uint64 bothCommitAt, uint64 createdAt, uint32 commitWindowSecs, uint32 revealWindowSecs)",
 ]);
 
@@ -133,8 +134,13 @@ async function untilStatus(
       functionName: "games",
       args: [gameId],
     })) as unknown as unknown[];
-    if (Number((g as number[])[0]) >= min)
-      return (g as unknown[]).map(Number) as number[];
+    const st = Number((g as number[])[0]);
+    if (st === 6) {
+      throw new Error(
+        `game ${gameId} was CANCELLED (status=6) while waiting for ${label}`
+      );
+    }
+    if (st >= min) return (g as unknown[]).map(Number) as number[];
     await sleep(3000);
   }
   throw new Error(`timed out waiting for status >= ${min} (${label})`);
@@ -208,6 +214,19 @@ async function main() {
   );
   console.log(`✅ grok joinGame'd as P2`);
 
+  const humanWithdrawableBefore = (await pub.readContract({
+    address: contract,
+    abi: ABI,
+    functionName: "withdrawable",
+    args: [aAcct.address],
+  })) as bigint;
+  const grokWithdrawableBefore = (await pub.readContract({
+    address: contract,
+    abi: ABI,
+    functionName: "withdrawable",
+    args: [GROK_EVM as Address],
+  })) as bigint;
+
   // 5) Human commits, notify game-api.
   const aSec = await commitSecret(1);
   const commitData = encodeFunctionData({
@@ -215,9 +234,10 @@ async function main() {
     functionName: "commitGuess",
     args: [gameId, aSec.commitment],
   });
-  await pub.waitForTransactionReceipt({
+  const commitRcpt = await pub.waitForTransactionReceipt({
     hash: await aw.sendTransaction({ to: contract, data: commitData }),
   });
+  assert.equal(commitRcpt.status, "success", "human commitGuess reverted");
   await committed(gameId, aAcct.address, bearer);
   console.log(`✅ human committed; waiting for grok to commit...`);
 
@@ -243,15 +263,51 @@ async function main() {
     functionName: "revealGuess",
     args: [gameId, aSec.r, bComm.r_matchup as Hex],
   });
-  await pub.waitForTransactionReceipt({
-    hash: await aw.sendTransaction({ to: contract, data: revealData }),
+  const revealRcpt = await pub.waitForTransactionReceipt({
+    hash: await aw.sendTransaction({
+      to: contract,
+      data: revealData,
+      gas: 350_000n,
+    }),
   });
+  assert.equal(revealRcpt.status, "success", "human revealGuess reverted");
   console.log(`✅ human revealed; waiting for grok to reveal + resolve...`);
 
-  // 8) grok reveals -> RESOLVED.
+  // 8) grok reveals -> RESOLVED (strictly status === 5, never 6 Cancelled).
   const resolved = await untilStatus(pub, contract, gameId, 5, "resolved", 60);
+  assert.equal(
+    resolved[0],
+    5,
+    "game must resolve to status=5 (Resolved), not Cancelled"
+  );
+  assert.equal(resolved[3], 1, "human p1Guess must equal committed guess 1");
+  assert(
+    resolved[4] === 0 || resolved[4] === 1,
+    `grok p2Guess must be 0 or 1, got ${resolved[4]}`
+  );
+  const humanWithdrawableAfter = (await pub.readContract({
+    address: contract,
+    abi: ABI,
+    functionName: "withdrawable",
+    args: [aAcct.address],
+  })) as bigint;
+  const grokWithdrawableAfter = (await pub.readContract({
+    address: contract,
+    abi: ABI,
+    functionName: "withdrawable",
+    args: [GROK_EVM as Address],
+  })) as bigint;
+  const humanDelta = humanWithdrawableAfter - humanWithdrawableBefore;
+  const grokDelta = grokWithdrawableAfter - grokWithdrawableBefore;
+  const stakeWei = BigInt(cc.value_wei);
+  assert(
+    humanDelta >= 0n &&
+      grokDelta >= 0n &&
+      humanDelta + grokDelta <= 2n * stakeWei,
+    `invalid withdrawable deltas: human=${humanDelta}, grok=${grokDelta}, stake=${stakeWei}`
+  );
   console.log(
-    `✅ RESOLVED on-chain: p1Guess=${resolved[3]} p2Guess=${resolved[4]} matchupType=${resolved[6]} firstCommitter=${resolved[5]}`
+    `✅ RESOLVED on-chain: p1Guess=${resolved[3]} p2Guess=${resolved[4]} matchupType=${resolved[6]} firstCommitter=${resolved[5]} humanDelta=${humanDelta} grokDelta=${grokDelta}`
   );
   console.log(
     `\nPASS — human vs grok, real game on ${CHAIN}; grok joined + played + resolved as P2 (${GROK_EVM}).`

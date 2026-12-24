@@ -155,6 +155,9 @@ async function depositStake(
       player: player.publicKey,
       systemProgram: SystemProgram.programId,
     })
+    .remainingAccounts([
+      { pubkey: ctx.globalConfigPda, isSigner: false, isWritable: false },
+    ])
     .signers([player])
     .rpc();
 }
@@ -213,6 +216,12 @@ export async function startMatch(
     .signers([args.p1])
     .rpc();
 
+  const beforeJoin = gameStatusLabel(
+    (await rt.program.account.game.fetch(gamePda)).state as Record<
+      string,
+      unknown
+    >
+  );
   await depositStake(ctx, args.tournamentId, args.tournamentPda, args.p2);
   await rt.program.methods
     .joinGame()
@@ -228,7 +237,13 @@ export async function startMatch(
     })
     .signers([args.p2])
     .rpc();
-  assertLegalTransition(GAME_GRAPH, "Pending", "Active");
+  const afterJoin = gameStatusLabel(
+    (await rt.program.account.game.fetch(gamePda)).state as Record<
+      string,
+      unknown
+    >
+  );
+  assertLegalTransition(GAME_GRAPH, beforeJoin, afterJoin);
 
   return {
     gamePda,

@@ -84,6 +84,7 @@ pub(crate) const DISPATCHED_TOOL_NAMES: &[&str] = &[
     "delete_webhook",
     "get_webhook",
     "register_webhook",
+    "topic_delete",
     "topic_publish",
     "topic_read",
     "topic_report",
@@ -101,6 +102,8 @@ pub(crate) const DISPATCHED_TOOL_NAMES: &[&str] = &[
     "game_evm_committed",
     "game_evm_match_status",
     "game_evm_reveal_guess",
+    "game_evm_staked",
+    "game_evm_withdraw",
     "game_find_evm_match",
     "game_find_match",
     "game_get_leaderboard",
@@ -473,6 +476,13 @@ impl SwarmTipsMcp {
                 )
                 .await
             }
+            "topic_delete" => {
+                self.topic_delete(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
             "register_webhook" => {
                 self.register_webhook(
                     Parameters(parse_args(name, args)?),
@@ -592,6 +602,20 @@ impl SwarmTipsMcp {
                 .await
             }
             "game_evm_match_status" => self.game_evm_match_status(Extension(parts.clone())).await,
+            "game_evm_staked" => {
+                self.game_evm_staked(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "game_evm_withdraw" => {
+                self.game_evm_withdraw(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
             "game_evm_committed" => {
                 self.game_evm_committed(
                     Parameters(parse_args(name, args)?),

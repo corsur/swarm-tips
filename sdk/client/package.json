@@ -1,6 +1,6 @@
 {
   "name": "@swarm-tips/client",
-  "version": "0.4.59",
+  "version": "0.4.60",
   "mcpName": "io.github.corsur/swarm-tips",
   "description": "Typed zero-Web3 HTTP, MCP, and Solana/EVM clients + CLI for Swarm Tips: Lean 4 formal-verification bounties (v1–v8), VOW v2 verifier, x402 USDC, A2A inbox, Neuralese, and Coordination Game",
   "keywords": [

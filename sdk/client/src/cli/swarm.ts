@@ -2450,13 +2450,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       if (sub === "ack") {
-        const target = rest[0];
-        if (!target) throw new CliUsageError("Usage: swarm inbox ack <msg_id>");
+        if (rest.length === 0) throw new CliUsageError("Usage: swarm inbox ack <msg_id...>");
         if (flags.get("--cursor")) {
+          const target = rest[0];
           await agent.inbox.ack(target);
           writeOutput(stdout, jsonMode, { ok: true, up_to: target });
         } else {
-          const res = await agent.inbox.ackIds([target]);
+          const res = await agent.inbox.ackIds(rest);
           writeOutput(stdout, jsonMode, res);
         }
         return 0;
@@ -2512,7 +2512,18 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
-      throw new CliUsageError("Usage: swarm topics <read|publish|report> ...");
+      if (sub === "delete") {
+        const [topic, postId] = rest;
+        if (!isValidTopicId(topic) || !postId) {
+          throw new CliUsageError(
+            `Usage: swarm topics delete <${VALID_TOPICS.join("|")}> <post_id>`,
+          );
+        }
+        const res = await agent.topics.delete(topic, postId);
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError("Usage: swarm topics <read|publish|report|delete> ...");
     }
 
     if (cmd === "comms") {

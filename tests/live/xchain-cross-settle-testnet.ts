@@ -662,8 +662,8 @@ function ocForAbi(o: OutcomeCert) {
       const xmatch = await (program.account as any).xChainMatch.fetch(
         xmatchPda
       );
-      // XChainStatus::Settled — the enum's Settled variant.
-      expect(Object.keys(xmatch.status)[0].toLowerCase()).to.contain("settled");
+      // XChainStatus::Settled — exact variant check (never substring matching).
+      expect(Object.keys(xmatch.status)[0].toLowerCase()).to.equal("settled");
     });
   }
 );

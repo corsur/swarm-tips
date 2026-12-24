@@ -534,18 +534,15 @@ export async function verifyTaskOracle(
 ): Promise<void> {
   const before = await statusOf(ctx, task);
   const verificationHash = Array.from({ length: 32 }, (_, i) => i + 1);
-  const ix = await ctx.rt.program.methods
+  await ctx.rt.program.methods
     .verifyTask(new BN(score), verificationHash as never)
     .accountsPartial({
       task,
       globalState: ctx.globalPda,
       switchboardFeed: oracle.publicKey,
     })
-    .instruction();
-  ix.keys[2].isSigner = true;
-  await ctx.rt.program.provider.sendAndConfirm!(new Transaction().add(ix), [
-    oracle,
-  ]);
+    .signers([oracle])
+    .rpc();
   assertLegalTransition(
     TASK_GRAPH,
     before,
@@ -782,6 +779,14 @@ export interface PayoutParties {
   agent: PublicKey;
   /** Only for challenge-resolution cells; omit for the plain finalize path. */
   challenger?: PublicKey;
+  /** Optional challenge PDA so rent return on bond slash is asserted exactly. */
+  challengePda?: PublicKey;
+  /** Optional client pubkey to assert escrow refund + task rent. */
+  client?: PublicKey;
+  /** Optional task PDA so task rent return on close is accounted for. */
+  taskPda?: PublicKey;
+  /** Optional treasury pubkey (isolated networks / bankrun) to assert exact fee+slash delta. */
+  treasury?: PublicKey;
 }
 
 /**
@@ -789,16 +794,15 @@ export interface PayoutParties {
  *
  * The agent delta is EXACT: the agent neither signs the terminal transaction
  * nor receives the closed account's rent, so nothing else perturbs its balance.
- * The challenger is a floor (`>=`) because it may also be the payer.
- *
- * Lifted verbatim in behaviour from scripts/e2e/matrix-devnet.ts, where it was
- * module-private and therefore unavailable to the five other cells that needed
- * exactly this.
+ * When `challenger` is supplied, both the bond-return path (> 0n) and the
+ * bond-slash path (=== 0n, receiving only closed Challenge PDA rent) are
+ * asserted — never silently skipped when expected.challengerLamports === 0n.
  */
 export async function assertTerminalPayout(
   readBalance: BalanceReader,
   parties: PayoutParties,
-  expected: Pick<TaskPayout, "agentLamports" | "challengerLamports">,
+  expected: Pick<TaskPayout, "agentLamports" | "challengerLamports"> &
+    Partial<Pick<TaskPayout, "clientLamports" | "treasuryLamports">>,
   label: string,
   check: (ok: boolean, msg: string) => void,
   action: () => Promise<void>
@@ -806,6 +810,13 @@ export async function assertTerminalPayout(
   const agentBefore = await readBalance(parties.agent);
   const challengerBefore = parties.challenger
     ? await readBalance(parties.challenger)
+    : 0n;
+  const challengePdaBefore = parties.challengePda
+    ? await readBalance(parties.challengePda)
+    : 0n;
+  const clientBefore = parties.client ? await readBalance(parties.client) : 0n;
+  const treasuryBefore = parties.treasury
+    ? await readBalance(parties.treasury)
     : 0n;
 
   await action();
@@ -816,12 +827,43 @@ export async function assertTerminalPayout(
     `${label}: agent delta ${agentDelta} == oracle ${expected.agentLamports}`
   );
 
-  if (expected.challengerLamports > 0n && parties.challenger) {
+  if (parties.challenger) {
     const challengerDelta =
       (await readBalance(parties.challenger)) - challengerBefore;
+    if (expected.challengerLamports > 0n) {
+      check(
+        challengerDelta >= expected.challengerLamports,
+        `${label}: challenger delta ${challengerDelta} >= bond ${expected.challengerLamports}`
+      );
+    } else if (parties.challengePda && challengePdaBefore > 0n) {
+      // Bond slashed: challenger gets back ONLY the Challenge PDA rent (strictly < challengePdaBefore which held bond + rent).
+      check(
+        challengerDelta >= 0n && challengerDelta < challengePdaBefore,
+        `${label}: challenger bond slashed (delta ${challengerDelta} < pre-close PDA ${challengePdaBefore})`
+      );
+    } else {
+      // No challenge PDA was closed (plain finalize/expire) — challenger delta must be exactly 0.
+      check(
+        challengerDelta === 0n,
+        `${label}: challenger delta ${challengerDelta} === 0n`
+      );
+    }
+  }
+
+  if (parties.treasury && expected.treasuryLamports !== undefined) {
+    const treasuryDelta =
+      (await readBalance(parties.treasury)) - treasuryBefore;
     check(
-      challengerDelta >= expected.challengerLamports,
-      `${label}: challenger delta ${challengerDelta} >= bond ${expected.challengerLamports}`
+      treasuryDelta === expected.treasuryLamports,
+      `${label}: treasury delta ${treasuryDelta} == oracle ${expected.treasuryLamports}`
+    );
+  }
+
+  if (parties.client && expected.clientLamports !== undefined) {
+    const clientDelta = (await readBalance(parties.client)) - clientBefore;
+    check(
+      clientDelta >= expected.clientLamports,
+      `${label}: client delta ${clientDelta} >= oracle ${expected.clientLamports}`
     );
   }
 }

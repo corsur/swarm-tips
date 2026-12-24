@@ -327,11 +327,36 @@ describe("shillbot-guards (bankrun, discrete)", () => {
         assert.equal(vowFetched.verificationKind, 1);
         assert.equal(vowFetched.attestationDelayOverride, 60);
         assert.equal(vowFetched.challengeWindowOverride, 900);
+
+        // Mainnet (`devnet_enabled = false`): non-OnChainAction platforms MUST
+        // keep the 3600s floor on both overrides.
+        await expectErr(
+          createTask(ctx, client, {
+            escrowLamports: ESCROW,
+            platform: 0,
+            verificationKind: 0,
+            requiresApproval: false,
+            attestationDelayOverride: 60,
+          }),
+          /TimingOverrideOutOfBounds/
+        );
+        await expectErr(
+          createTask(ctx, client, {
+            escrowLamports: ESCROW,
+            platform: 0,
+            verificationKind: 0,
+            requiresApproval: false,
+            challengeWindowOverride: 900,
+          }),
+          /TimingOverrideOutOfBounds/
+        );
       } finally {
         await setDevnetEnabled(ctx, true);
       }
 
-      // Devnet mode (`devnet_enabled = true`): legacy kind=0 also permitted.
+      // Devnet mode (`devnet_enabled = true`): legacy kind=0 also permitted,
+      // and per-task timing overrides >= 1s are permitted on non-OnChainAction
+      // platforms so devnet E2E never has to wait out mainnet windows.
       const { task } = await createTask(ctx, client, {
         escrowLamports: ESCROW,
         platform: ONCHAIN_ACTION_PLATFORM,
@@ -345,27 +370,19 @@ describe("shillbot-guards (bankrun, discrete)", () => {
       assert.equal(fetched.attestationDelayOverride, 60);
       assert.equal(fetched.challengeWindowOverride, 900);
 
-      // Non-OnChainAction platforms MUST keep the 3600s floor on both overrides.
-      await expectErr(
-        createTask(ctx, client, {
-          escrowLamports: ESCROW,
-          platform: 0,
-          verificationKind: 0,
-          requiresApproval: false,
-          attestationDelayOverride: 60,
-        }),
-        /TimingOverrideOutOfBounds/
+      const { task: fastDevnetTask } = await createTask(ctx, client, {
+        escrowLamports: ESCROW,
+        platform: 0,
+        verificationKind: 0,
+        requiresApproval: false,
+        attestationDelayOverride: 1,
+        challengeWindowOverride: 1,
+      });
+      const fastFetched = await ctx.rt.program.account.task.fetch(
+        fastDevnetTask
       );
-      await expectErr(
-        createTask(ctx, client, {
-          escrowLamports: ESCROW,
-          platform: 0,
-          verificationKind: 0,
-          requiresApproval: false,
-          challengeWindowOverride: 900,
-        }),
-        /TimingOverrideOutOfBounds/
-      );
+      assert.equal(fastFetched.attestationDelayOverride, 1);
+      assert.equal(fastFetched.challengeWindowOverride, 1);
 
       await expectErr(
         createTask(ctx, client, {
@@ -777,7 +794,6 @@ describe("shillbot-guards (bankrun, discrete)", () => {
           },
         ])
         .instruction();
-      reopenIx.keys[2].isSigner = true;
       const reopenTx = new Transaction().add(reopenIx);
       reopenTx.feePayer = ctx.authority.publicKey;
       reopenTx.recentBlockhash =
@@ -964,7 +980,6 @@ describe("shillbot-guards (bankrun, discrete)", () => {
           switchboardFeed: imposter.publicKey,
         })
         .instruction();
-      badIx.keys[2].isSigner = true;
       await expectErr(
         ctx.rt.program.provider.sendAndConfirm!(new Transaction().add(badIx), [
           imposter,

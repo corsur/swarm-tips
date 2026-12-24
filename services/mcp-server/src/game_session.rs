@@ -257,9 +257,20 @@ pub struct MatchStatus {
     /// Matchmaker's cosignature (base64, for create_game multi-sig assembly).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matchmaker_signature: Option<String>,
+    /// Matchmaker's pubkey (base58) corresponding to `matchmaker_signature`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matchmaker_pubkey: Option<String>,
     /// Blockhash used for the unsigned transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blockhash: Option<String>,
+}
+
+/// Outcome of `build_reveal_tx`: waiting for opponent, unsigned reveal tx ready,
+/// or game already terminal on-chain (`Resolved` / `Cancelled`).
+pub enum RevealTxOutcome {
+    Waiting,
+    Ready(game_chain::client::UnsignedTx),
+    AlreadyTerminal(String),
 }
 
 /// Game result from on-chain state.
@@ -537,6 +548,7 @@ fn match_status_matched(game_id: Option<u64>, role: Option<u8>) -> MatchStatus {
         unsigned_tx: None,
         action: None,
         matchmaker_signature: None,
+        matchmaker_pubkey: None,
         blockhash: None,
     };
     debug_assert!(status.unsigned_tx.is_none(), "matched must not carry a tx");
@@ -553,6 +565,7 @@ fn match_status_in_game(game_id: Option<u64>, role: Option<u8>) -> MatchStatus {
         unsigned_tx: None,
         action: None,
         matchmaker_signature: None,
+        matchmaker_pubkey: None,
         blockhash: None,
     };
     debug_assert!(status.unsigned_tx.is_none(), "in_game must not carry a tx");
@@ -568,6 +581,7 @@ fn match_status_queued() -> MatchStatus {
         unsigned_tx: None,
         action: None,
         matchmaker_signature: None,
+        matchmaker_pubkey: None,
         blockhash: None,
     };
     debug_assert!(status.game_id.is_none(), "queued must have no game_id");
@@ -2083,8 +2097,26 @@ impl GameSessionManager {
         let network = session.lock().await.network.clone();
         if !session_id.is_empty() {
             let api_client = self.api_client()?.with_network(network);
-            if let Err(e) = api_client.post_games_committed(&jwt, &session_id).await {
-                tracing::warn!(wallet = %wallet, error = %e, "post_games_committed failed (non-fatal)");
+            let mut last_err = None;
+            for delay_ms in [0u64, 250, 750] {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                match api_client.post_games_committed(&jwt, &session_id).await {
+                    Ok(_) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(wallet = %wallet, delay_ms, error = %e, "post_games_committed attempt failed");
+                        last_err = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = last_err {
+                anyhow::bail!(
+                    "commit landed on-chain but notifying game-api (/games/committed) failed: {e}"
+                );
             }
         }
         tracing::info!(wallet = %wallet, "committed guess on-chain");
@@ -2469,10 +2501,26 @@ impl GameSessionManager {
                 .await;
         }
 
-        // Player 2: wait for game_ready, then join.
+        // Player 2: wait for game_ready, then join. Reconcile from Firestore
+        // when missing locally because the WS listener that received `game_ready`
+        // may live on a different Cloud Run instance (`sessionAffinity: false`).
         if s.game_ready.is_none() {
+            let w = s.wallet.clone();
+            drop(s);
+            if let Ok(Some(persisted)) = self.load_persisted_session(&w).await {
+                let mut guard = session.lock().await;
+                guard.game_ready = guard.game_ready.or(persisted.game_ready);
+            }
+            s = session.lock().await;
+        }
+        if s.game_ready.is_none() {
+            let w = s.wallet.clone();
             drop(s);
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+            if let Ok(Some(persisted)) = self.load_persisted_session(&w).await {
+                let mut guard = session.lock().await;
+                guard.game_ready = guard.game_ready.or(persisted.game_ready);
+            }
             s = session.lock().await;
         }
 
@@ -2504,7 +2552,7 @@ impl GameSessionManager {
             !commitment_hex.is_empty(),
             "commitment_hex must be non-empty for P1"
         );
-        let (unsigned, matchmaker_sig, game_id) = self
+        let (unsigned, matchmaker_sig, matchmaker_pubkey, game_id) = self
             .build_create_game_tx(wallet, tournament_id, commitment_hex, jwt)
             .await?;
 
@@ -2519,6 +2567,7 @@ impl GameSessionManager {
             unsigned_tx: Some(unsigned.transaction_b64),
             action: Some("create_game".to_string()),
             matchmaker_signature: Some(matchmaker_sig),
+            matchmaker_pubkey: Some(matchmaker_pubkey),
             blockhash: Some(unsigned.blockhash),
         })
     }
@@ -2550,6 +2599,30 @@ impl GameSessionManager {
         };
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
         let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
+
+        // Gate join_game tx construction on the on-chain Game PDA actually
+        // existing in `Pending` state so P2 never receives a doomed-to-revert
+        // `join_game` (`InvalidGameState / 0x1770`) while P1's `create_game`
+        // is still propagating across RPC nodes.
+        match tx_builder.read_game_freshest(game_id).await? {
+            Some(g) if g.state == game_chain::GameState::Pending => {}
+            Some(g) if g.state == game_chain::GameState::Active => {
+                let mut s = session.lock().await;
+                s.game_id = Some(game_id);
+                s.state = GameSessionState::InGame;
+                return Ok(match_status_in_game(Some(game_id), Some(1)));
+            }
+            _ => {
+                tracing::info!(
+                    wallet = %wallet,
+                    game_id,
+                    "P2 check_match: Game PDA not yet visible as Pending on-chain; polling again"
+                );
+                return Ok(match_status_matched(Some(game_id), Some(1)));
+            }
+        }
+
+        let matchmaker_pubkey = read_matchmaker_pubkey(&tx_builder).await?.to_string();
         let unsigned = tx_builder.build_join_game(game_id, tournament_id).await?;
 
         // join_game now requires the matchmaker as a co-signer; fetch the
@@ -2577,6 +2650,7 @@ impl GameSessionManager {
             unsigned_tx: Some(unsigned.transaction_b64),
             action: Some("join_game".to_string()),
             matchmaker_signature: Some(cosign_resp.signature),
+            matchmaker_pubkey: Some(matchmaker_pubkey),
             blockhash: Some(unsigned.blockhash),
         })
     }
@@ -2685,10 +2759,7 @@ impl GameSessionManager {
     ///
     /// Returns `None` if still waiting for the opponent to commit.
     /// Returns `Some(UnsignedTx)` when ready — agent signs and submits via `game_submit_tx`.
-    pub async fn build_reveal_tx(
-        &self,
-        wallet: &str,
-    ) -> Result<Option<game_chain::client::UnsignedTx>> {
+    pub async fn build_reveal_tx(&self, wallet: &str) -> Result<RevealTxOutcome> {
         let session = self
             .sessions
             .read()
@@ -2699,7 +2770,7 @@ impl GameSessionManager {
 
         let reveal_inputs = match self.load_reveal_inputs(&session).await? {
             Some(inputs) => inputs,
-            None => return Ok(None), // still waiting for opponent
+            None => return Ok(RevealTxOutcome::Waiting), // still waiting for opponent
         };
         let RevealInputs {
             game_id,
@@ -2724,21 +2795,41 @@ impl GameSessionManager {
         // and be rejected with RMatchupMismatch (6032) on arrival. Because the
         // retry re-reads at the same stale commitment, it fails again; live this
         // cost 17-18 minutes per homogeneous cell.
-        let game = tx_builder
-            .read_game_freshest(game_id)
-            .await?
-            .context("game account not found")?;
+        let Some(game) = tx_builder.read_game_freshest(game_id).await? else {
+            // Game PDA already closed (post-resolution close_game): treat as Resolved.
+            let mut s = session.lock().await;
+            s.state = GameSessionState::Resolved;
+            s.commit_preimage = None;
+            return Ok(RevealTxOutcome::AlreadyTerminal("Resolved".to_string()));
+        };
 
-        // If the game is no longer in Revealing state (opponent revealed first,
-        // or timeout resolved it), skip building a stale transaction.
+        // If the game is already terminal (`Resolved` or `Cancelled`), tell the
+        // caller explicitly instead of pretending it is `"waiting"`.
+        if matches!(
+            game.state,
+            game_chain::GameState::Resolved | game_chain::GameState::Cancelled
+        ) {
+            let state_str = format!("{:?}", game.state);
+            tracing::info!(
+                wallet = %wallet,
+                game_id,
+                state = %state_str,
+                "game already terminal; returning AlreadyTerminal instead of waiting"
+            );
+            let mut s = session.lock().await;
+            s.state = GameSessionState::Resolved;
+            s.commit_preimage = None;
+            return Ok(RevealTxOutcome::AlreadyTerminal(state_str));
+        }
+
         if game.state != game_chain::GameState::Revealing {
             tracing::info!(
                 wallet = %wallet,
                 game_id,
                 state = ?game.state,
-                "game not in Revealing state, skipping reveal tx"
+                "game not yet in Revealing state, waiting"
             );
-            return Ok(None);
+            return Ok(RevealTxOutcome::Waiting);
         }
 
         // The on-chain reveal_guess program requires that ONLY the first
@@ -2771,7 +2862,7 @@ impl GameSessionManager {
             .await?;
 
         tracing::info!(wallet = %wallet, game_id, "built unsigned reveal_guess tx");
-        Ok(Some(unsigned))
+        Ok(RevealTxOutcome::Ready(unsigned))
     }
 
     /// Drain the inputs needed to build the reveal_guess transaction from
@@ -2822,7 +2913,9 @@ impl GameSessionManager {
                 }
                 Err(error) => {
                     tracing::warn!(%error, %session_id, "reveal-data fallback poll failed");
-                    return Ok(None);
+                    return Err(anyhow::anyhow!(
+                        "reveal-data check (/games/both-committed) failed: {error}"
+                    ));
                 }
             }
         };
@@ -2847,24 +2940,40 @@ impl GameSessionManager {
             .context("no session for wallet")?
             .clone();
 
-        let (game_id, network) = {
+        let (game_id, network, session_state) = {
             let s = session.lock().await;
-            (s.game_id.context("no active game")?, s.network.clone())
+            (
+                s.game_id.context("no active game")?,
+                s.network.clone(),
+                s.state,
+            )
         };
 
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
         let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
-        // FRESHEST, like the reveal and broadcast paths. An agent calls this
-        // immediately after its own reveal to learn the outcome, and at
-        // `confirmed` the account can read as absent for a slot or two — which
-        // surfaces as the flat lie "game account not found" for a game that
-        // demonstrably exists. Live: the cross-surface metamorphic cell failed
-        // exactly this way and passed on retry, so the only thing separating a
-        // clean run from a red one was timing.
-        let game = tx_builder
-            .read_game_freshest(game_id)
-            .await?
-            .context("game account not found")?;
+        // FRESHEST, like the reveal and broadcast paths. If the Game PDA was
+        // already closed by `close_game` after resolution, return `Resolved`
+        // cleanly instead of a misleading "game account not found" tool error.
+        let Some(game) = tx_builder.read_game_freshest(game_id).await? else {
+            let is_resolved = session_state == GameSessionState::Resolved
+                || self
+                    .load_persisted_session(wallet)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.state == GameSessionState::Resolved.as_str());
+            if is_resolved {
+                self.close_ws(wallet).await;
+                return Ok(GameResult {
+                    status: "ok".to_string(),
+                    game_id,
+                    p1_guess: 0,
+                    p2_guess: 0,
+                    state: "Resolved".to_string(),
+                });
+            }
+            anyhow::bail!("game account not found");
+        };
 
         let state = format!("{:?}", game.state);
         if matches!(state.as_str(), "Resolved" | "Cancelled") {
@@ -2898,7 +3007,7 @@ impl GameSessionManager {
         tournament_id: u64,
         commitment_hex: &str,
         jwt: &str,
-    ) -> Result<(game_chain::client::UnsignedTx, String, u64)> {
+    ) -> Result<(game_chain::client::UnsignedTx, String, String, u64)> {
         let commitment_bytes = hex::decode(commitment_hex).context("invalid hex commitment")?;
         let matchup_commitment: [u8; 32] = commitment_bytes.try_into().map_err(|v: Vec<u8>| {
             anyhow::anyhow!("commitment must be 32 bytes, got {}", v.len())
@@ -2975,7 +3084,12 @@ impl GameSessionManager {
             "P1 create_game tx built with matchmaker cosign"
         );
 
-        Ok((unsigned, cosign_resp.signature, game_id))
+        Ok((
+            unsigned,
+            cosign_resp.signature,
+            matchmaker.to_string(),
+            game_id,
+        ))
     }
 
     // -- internal helpers --

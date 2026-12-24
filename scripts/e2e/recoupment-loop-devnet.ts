@@ -543,16 +543,15 @@ async function main(): Promise<void> {
       `submit failed across ${gameIds.length} candidate game(s); last error: ${lastSubmitErr}`
     );
   const sSig = await signSendConfirm(connection, sTx, agent);
-  let submitted = false;
-  for (let i = 0; i < 5 && !submitted; i++) {
-    if (i > 0) await new Promise((r) => setTimeout(r, 3000));
-    const cf = await api(`/tasks/${taskId}/confirm`, bearer, {
-      tx_signature: sSig,
-      action: "submit",
-    });
-    if (cf.ok) submitted = true;
+  const cf = await api(`/tasks/${taskId}/confirm`, bearer, {
+    tx_signature: sSig,
+    action: "submit",
+  });
+  if (!cf.ok) {
+    throw new Error(
+      `submit-confirm failed: HTTP ${cf.status} ${await cf.text()}`
+    );
   }
-  if (!submitted) throw new Error("submit-confirm failed");
   const agentBeforeSettlement = await bal(agent.publicKey);
   console.log(
     "  submitted; agent now does NOTHING — protocol verifies + finalizes"
@@ -583,82 +582,38 @@ async function main(): Promise<void> {
     "task finalized by the protocol crank (agent idle)"
   );
 
-  // --- 6 & 7. Verify escrow routing + backer-first recoupment + surplus to agent. ---
-  // `shillbot-verifier`'s `run-finalize` now bundles `[finalize_task, route_and_recoup]`
-  // atomically when `payout_to` is an `Advance` PDA, so by the time `state == finalized`
-  // `advance.recouped_lamports == ADVANCE` and `agent` already holds `payment - ADVANCE`.
+  // --- 6 & 7. Verify atomic escrow routing + backer-first recoupment + surplus. ---
+  // `shillbot-verifier` bundles `[finalize_task, route_and_recoup]` in one atomic
+  // transaction when `payout_to` is an active `Advance` PDA, so immediately upon
+  // observing `state === "finalized"`, `recouped_lamports === ADVANCE`, the agent
+  // already holds `paymentAmount - ADVANCE`, and the vault is drained to rentFloor.
   const outstanding = ADVANCE.toNumber();
   const postFinalizeAdvance = await credit.account.advance.fetch(advance);
   const autoRecouped = postFinalizeAdvance.recoupedLamports.toNumber();
   const vaultAfterFinalize = await bal(advance);
+  const expectedSurplus = paymentAmount - outstanding;
+  const actualSurplus = (await bal(agent.publicKey)) - agentBeforeSettlement;
 
-  if (autoRecouped >= outstanding && paymentAmount > outstanding) {
-    const expectedSurplus = paymentAmount - outstanding;
-    const actualSurplus = (await bal(agent.publicKey)) - agentBeforeSettlement;
-    check(
-      autoRecouped === outstanding,
-      `finalize + atomic route_and_recoup recouped full advance (${autoRecouped} lamports)`
-    );
-    check(
-      actualSurplus === expectedSurplus,
-      `agent received exact routed surplus (${actualSurplus} == ${expectedSurplus})`
-    );
-    check(
-      outstanding + actualSurplus === paymentAmount,
-      "all routed earnings distributed (conservation)"
-    );
-    check(
-      Math.abs(vaultAfterFinalize - rentFloor) < 100,
-      "vault drained to the rent floor"
-    );
-  } else {
-    const routedIn = vaultAfterFinalize - vaultAfterOpen;
-    check(
-      routedIn > 0,
-      `finalize routed the escrow into the advance vault (+${routedIn} lamports)`
-    );
-    let vaultBal = vaultAfterFinalize;
-    if (vaultBal - rentFloor < outstanding) {
-      const shortfall = outstanding - (vaultBal - rentFloor);
-      await provider.sendAndConfirm(
-        new Transaction().add(
-          SystemProgram.transfer({
-            fromPubkey: root.publicKey,
-            toPubkey: advance,
-            lamports: shortfall,
-          })
-        )
-      );
-      vaultBal = await bal(advance);
-      console.log(
-        `  (no real settlement — topped up ${shortfall} lamports to recoup+close the advance; circular)`
-      );
-    }
-    const available = vaultBal - rentFloor;
-    const toBacker = Math.min(available, outstanding);
-    const toRecipient = available - toBacker;
-    const agentBeforeRoute = await bal(agent.publicKey);
-    await credit.methods
-      .routeAndRecoup()
-      .accountsPartial({
-        advance,
-        backer: root.publicKey,
-        recipient: agent.publicKey,
-      })
-      .rpc({ commitment: "confirmed" });
-    check(
-      (await bal(agent.publicKey)) - agentBeforeRoute === toRecipient,
-      `agent received exactly the routed surplus (${toRecipient})`
-    );
-    check(
-      toBacker + toRecipient === available,
-      "all routed earnings distributed (conservation)"
-    );
-    check(
-      Math.abs((await bal(advance)) - rentFloor) < 100,
-      "vault drained to the rent floor"
-    );
-  }
+  check(
+    paymentAmount > outstanding,
+    `real settlement payment (${paymentAmount}) exceeds advance (${outstanding})`
+  );
+  check(
+    autoRecouped === outstanding,
+    `atomic [finalize_task, route_and_recoup] recouped full advance (${autoRecouped} == ${outstanding})`
+  );
+  check(
+    actualSurplus === expectedSurplus,
+    `agent received exact routed surplus (${actualSurplus} == ${expectedSurplus})`
+  );
+  check(
+    outstanding + actualSurplus === paymentAmount,
+    "all routed earnings distributed (conservation)"
+  );
+  check(
+    vaultAfterFinalize === rentFloor,
+    `vault drained to exact rent floor (${vaultAfterFinalize} == ${rentFloor})`
+  );
 
   // --- 8. close the fully-recouped advance (rent back to the backer). ---
   await credit.methods

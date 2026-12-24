@@ -36,8 +36,7 @@
  *       --secret=solana-rpc-url-devnet --project coordination-game-prod)" \
  *   npx tsx tests/live/shillbot-attester-v2-e2e-testnet.ts   (exit 0 = pass)
  */
-import { createPrivateKey, sign as cryptoSign } from "node:crypto";
-import { BN, utils } from "@coral-xyz/anchor";
+import { BN } from "@coral-xyz/anchor";
 import {
   Connection,
   Keypair,
@@ -46,12 +45,18 @@ import {
   VersionedTransaction,
 } from "@solana/web3.js";
 import {
+  WalletTokenManager,
+  fromSolanaKeypair,
+  verifyBuiltTransaction,
+} from "@swarm-tips/client";
+import {
   connectDevnet,
   devnetCtx,
   Checker,
   withChallengeWindow,
   ensureFunded,
   sleep,
+  waitUntilClusterTime,
   DevnetHarness,
 } from "../../scripts/e2e/devnet-harness";
 import {
@@ -87,46 +92,26 @@ const FAIL_PROOF_URL = process.env.FAIL_PROOF_URL ?? `${RAW_BASE}/v2-fail.lean`;
 
 // --- REST + signing helpers -------------------------------------------------
 
-function signEd25519Nonce(secretKey: Uint8Array, nonce: string): string {
-  const secret = Buffer.from(secretKey).subarray(0, 32);
-  const derPrivPrefix = Buffer.from("302e020100300506032b657004220420", "hex");
-  const privKey = createPrivateKey({
-    key: Buffer.concat([derPrivPrefix, secret]),
-    format: "der",
-    type: "pkcs8",
-  });
-  const sig = cryptoSign(null, Buffer.from(nonce, "utf8"), privKey);
-  return utils.bytes.bs58.encode(sig);
-}
-
-const tokenCache = new Map<string, string>();
+const tokenManagers = new Map<string, WalletTokenManager>();
 async function getAuthToken(wallet: Keypair): Promise<string> {
   const pubkey = wallet.publicKey.toBase58();
-  if (tokenCache.has(pubkey)) return tokenCache.get(pubkey)!;
+  let mgr = tokenManagers.get(pubkey);
+  if (!mgr) {
+    mgr = new WalletTokenManager({ signer: fromSolanaKeypair(wallet) });
+    tokenManagers.set(pubkey, mgr);
+  }
+  return mgr.authenticate();
+}
 
-  const challengeRes = await fetch(
-    "https://api.coordination.game/auth/challenge",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ wallet: pubkey }),
-    }
-  );
-  if (!challengeRes.ok)
-    throw new Error(`auth challenge failed: ${await challengeRes.text()}`);
-  const { nonce } = (await challengeRes.json()) as { nonce: string };
-
-  const signature = signEd25519Nonce(wallet.secretKey, nonce);
-  const verifyRes = await fetch("https://api.coordination.game/auth/verify", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ wallet: pubkey, nonce, signature }),
-  });
-  if (!verifyRes.ok)
-    throw new Error(`auth verify failed: ${await verifyRes.text()}`);
-  const { token } = (await verifyRes.json()) as { token: string };
-  tokenCache.set(pubkey, token);
-  return token;
+class ApiHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly bodyText: string,
+    public readonly bodyJson: Record<string, unknown> | null,
+    message: string
+  ) {
+    super(message);
+  }
 }
 
 async function api(
@@ -144,7 +129,20 @@ async function api(
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}: ${text}`);
+  if (!res.ok) {
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+    throw new ApiHttpError(
+      res.status,
+      text,
+      parsed,
+      `${method} ${path} -> ${res.status}: ${text}`
+    );
+  }
   return text ? (JSON.parse(text) as Record<string, unknown>) : {};
 }
 
@@ -189,63 +187,32 @@ async function broadcast(conn: Connection, signedB64: string): Promise<string> {
   throw new Error(`tx ${sig} not confirmed within 90s`);
 }
 
-/** On-chain Task.state byte offset (layout pinned in shillbot-attester/solana.rs). */
-const TASK_STATE_OFFSET = 80;
-const STATE_SUBMITTED = 2;
-const STATE_VERIFIED = 3;
-
-/** The deployed attester reads Task accounts at FINALIZED commitment and requires
- *  state Submitted(2). Wait for the finalized state before triggering run-attest. */
-async function awaitFinalizedSubmitted(
-  conn: Connection,
-  key: PublicKey,
-  label: string
-): Promise<void> {
-  const MAX_ATTEMPTS = 60; // ~180s at 3s cadence
-  for (let i = 0; i < MAX_ATTEMPTS; i++) {
-    const acc = await conn.getAccountInfo(key, "finalized");
-    if (acc !== null && acc.data[TASK_STATE_OFFSET] === STATE_SUBMITTED) return;
-    await sleep(3000);
-  }
-  throw new Error(
-    `${label} not finalized in Submitted state after ${MAX_ATTEMPTS} polls`
-  );
-}
-
-/** Mathlib attest is ASYNC end to end: a mathlib proof elaborates in ~90s, but
- *  the GCP LB backend timeout 504s the synchronous client at ~30s while the
- *  attester keeps running and lands verify_task_attested SERVER-SIDE. (This is
- *  also the real production trigger — a Google Workflow, not a waiting client.)
- *  So we tolerate the run-attest response and poll the on-chain task to Verified. */
-async function awaitVerified(
-  conn: Connection,
-  key: PublicKey,
-  label: string
-): Promise<void> {
-  // Generous: the runner elaborates ~90s, but concurrent checks queue behind
-  // the per-pod concurrency cap, so a busy runner can push a single attest well
-  // past 90s. 8min covers the mathlib cap + queueing.
-  const MAX_ATTEMPTS = 160; // ~480s at 3s cadence
-  for (let i = 0; i < MAX_ATTEMPTS; i++) {
-    const acc = await conn.getAccountInfo(key, "confirmed");
-    if (acc !== null && acc.data[TASK_STATE_OFFSET] === STATE_VERIFIED) return;
-    await sleep(3000);
-  }
-  throw new Error(`${label} not Verified after ${MAX_ATTEMPTS} polls`);
-}
-
-/** build (orchestrator) → sign → broadcast → confirm (orchestrator). */
+/** build (orchestrator) → verifyBuiltTransaction → sign → broadcast → confirm. */
 async function buildSignConfirm(
   conn: Connection,
   bearer: string,
   signer: Keypair,
   built: Record<string, unknown>,
   taskId: string,
-  action: string,
+  action: "create" | "verify",
   taskPda?: string
 ): Promise<void> {
   const unsigned = built.transaction as string;
   if (!unsigned) throw new Error(`${action}: no transaction in response`);
+  verifyBuiltTransaction(
+    unsigned,
+    {
+      action,
+      network: "devnet",
+      wallet: signer.publicKey.toBase58(),
+      feePayer: signer.publicKey.toBase58(),
+      taskPda,
+      ...(action === "create"
+        ? { escrowLamports: BigInt(ESCROW.toString()) }
+        : {}),
+    },
+    `shillbot-attester-v2-e2e.${action}`
+  );
   const sig = await broadcast(conn, signBase64(unsigned, signer));
   await api("POST", `/tasks/${taskId}/confirm?network=devnet`, bearer, {
     tx_signature: sig,
@@ -301,20 +268,25 @@ async function runLifecycle(
       { content_id: uniqueProofUrl }
     );
   } catch (e) {
-    if (expectedScore === 0 && /400/.test(String(e))) {
+    if (
+      expectedScore === 0 &&
+      e instanceof ApiHttpError &&
+      e.status === 400 &&
+      /forbidden|sorry|vacuit|theorem proof/i.test(e.bodyText)
+    ) {
       chk.check(
         true,
-        `forbidden-token Mathlib proof rejected synchronously at submit (HTTP 400)`
+        `forbidden-token Mathlib proof rejected synchronously at submit with exact Lean precheck reason`
       );
-      // Also exercise the full off-chain Lean v2 Mathlib runner failure path
-      // with a syntactically clean proof that fails type-checking.
+      // Use targeted Mathlib import (never umbrella `import Mathlib`) so the
+      // runner finishes fast with a real Lean type error rather than timing out.
       submit = await api(
         "POST",
         `/tasks/${taskId}/submit?network=devnet`,
         agentToken,
         {
           proof_lean:
-            "import Mathlib\ntheorem proof : statementProp := by exact Nat.zero_lt_one",
+            "import Mathlib.Tactic.NormNum.Prime\ntheorem proof : statementProp := by exact Nat.zero_lt_one",
         }
       );
     } else {
@@ -365,6 +337,16 @@ async function runLifecycle(
     chk.check(
       attemptStatus === "failed",
       `rejected Mathlib proof marked failed off-chain (got ${attemptStatus})`
+    );
+    chk.check(
+      !/timed out|wall-clock|heartbeat|killed/i.test(attemptDetail) &&
+        /type mismatch|unsolved goals|application type mismatch|sorry|forbidden|failed|expected/i.test(
+          attemptDetail
+        ),
+      `attemptDetail reports a real Lean kernel/type error, not a runner timeout (${attemptDetail.slice(
+        0,
+        120
+      )})`
     );
     const onChainOpen = await h.program.account.task.fetch(taskKey);
     chk.check(
@@ -444,7 +426,10 @@ async function runLifecycle(
     `on-chain payment_amount == oracle agentLamports (${expected.agentLamports})`
   );
 
-  await sleep((DEMO_WINDOW + 4) * 1000);
+  await waitUntilClusterTime(
+    conn,
+    (verified.challengeDeadline as BN).toNumber()
+  );
   const agentBefore = await conn.getBalance(h.agent.publicKey, "confirmed");
   await finalizeTask(ctx, taskKey, h.agent.publicKey, h.authority.publicKey);
   const closed = await conn.getAccountInfo(taskKey, "confirmed");

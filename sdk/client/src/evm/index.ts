@@ -16,3 +16,10 @@ export {
   type ChainWithRpcs,
   type WagmiConfigOpts,
 } from "./wallet.js";
+export {
+  pinnedGameReader,
+  sendConfirmedTx,
+  type FallbackReader,
+  type PinnedReader,
+  type TxSender,
+} from "../coordination-game/evm/transactions.js";

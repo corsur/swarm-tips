@@ -404,9 +404,9 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
     let inbox = SwarmTipsMcp::inbox_router().list_all();
     assert_eq!(shillbot.len(), 22, "shillbot router tool count");
     assert_eq!(reputation.len(), 11, "reputation router tool count");
-    assert_eq!(game.len(), 29, "game router tool count");
+    assert_eq!(game.len(), 31, "game router tool count");
     assert_eq!(multiplayer.len(), 6, "multiplayer router tool count");
-    assert_eq!(inbox.len(), 20, "inbox router tool count");
+    assert_eq!(inbox.len(), 21, "inbox router tool count");
 
     let combined = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
@@ -426,7 +426,7 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
 #[test]
 fn list_tools_filter_selects_each_product_surface() {
     let all = SwarmTipsMcp::tool_router().list_all();
-    assert_eq!(all.len(), 88, "declared tool count");
+    assert_eq!(all.len(), 91, "declared tool count");
     assert!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .iter()
@@ -447,17 +447,17 @@ fn list_tools_filter_selects_each_product_surface() {
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false).len(),
         26
     );
-    // Updated from 36 -> 37 because Surface::Game now exposes the 6 free mp_* multiplayer tools.
+    // Updated from 37 -> 39 because Surface::Game now exposes game_evm_staked & game_evm_withdraw.
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Game, false).len(),
-        37
+        39
     );
 
     // List-hidden tools stay callable by name and discoverable in Code Mode.
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false)
             .len(),
-        52
+        53
     );
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
@@ -466,7 +466,7 @@ fn list_tools_filter_selects_each_product_surface() {
     );
     assert_eq!(
         filter_callable_tools_for_surface(all, crate::surfaces::Surface::Game, false).len(),
-        37
+        39
     );
 }
 
@@ -483,7 +483,7 @@ fn testnet_flag_only_restores_the_gated_game_inventory() {
     );
     assert_eq!(
         filter_tools_for_surface(all, crate::surfaces::Surface::Game, true).len(),
-        37
+        39
     );
 }
 
@@ -550,7 +550,7 @@ fn hidden_list_is_exactly_the_19_testnet_tools_and_all_exist() {
         "all 19 xchain_* and game_evm_* tools are now Gate::Public on Mainnet"
     );
     let promoted = crate::capabilities::XCHAIN_AND_EVM_GAME_TOOLS;
-    assert_eq!(promoted.len(), 19, "14 xchain + 5 EVM-game");
+    assert_eq!(promoted.len(), 21, "14 xchain + 7 EVM-game");
     let xchain = promoted.iter().filter(|n| n.starts_with("xchain_")).count();
     assert_eq!(xchain, 14);
     let router = SwarmTipsMcp::tool_router();

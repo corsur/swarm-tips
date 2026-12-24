@@ -381,6 +381,20 @@ impl GameApiProxy {
             .map_err(map_game_api_error)
     }
 
+    /// Authenticated variant of `evmgame_staked` carrying a wallet-scoped
+    /// internal service token for `game-api`.
+    pub async fn evmgame_staked_as(
+        &self,
+        game_id: &str,
+        wallet: &crate::session_binding::VerifiedWallet,
+    ) -> Result<serde_json::Value, McpServiceError> {
+        let bearer = self.internal_bearer(wallet);
+        self.client
+            .evmgame_staked_as(game_id, wallet.as_str(), bearer.as_deref())
+            .await
+            .map_err(map_game_api_error)
+    }
+
     /// Get the matchmaker-cosigned Solana create_xmatch funding tx.
     pub async fn xqueue_build_sol_fund(
         &self,

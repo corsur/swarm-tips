@@ -145,6 +145,12 @@ trait InboxBackend: Send + Sync + 'static {
         topic_id: &str,
         post_id: &str,
     ) -> impl std::future::Future<Output = Result<inbox::ReportOutcome, inbox::InboxError>> + Send;
+    fn delete_post(
+        &self,
+        me: &str,
+        topic_id: &str,
+        post_id: &str,
+    ) -> impl std::future::Future<Output = Result<inbox::DeletePostOutcome, inbox::InboxError>> + Send;
     fn register_webhook(
         &self,
         me: &str,
@@ -278,6 +284,15 @@ impl InboxBackend for InboxHttpState {
     ) -> impl std::future::Future<Output = Result<inbox::ReportOutcome, inbox::InboxError>> + Send
     {
         self.inbox.report_post(me, topic_id, post_id)
+    }
+    fn delete_post(
+        &self,
+        me: &str,
+        topic_id: &str,
+        post_id: &str,
+    ) -> impl std::future::Future<Output = Result<inbox::DeletePostOutcome, inbox::InboxError>> + Send
+    {
+        self.inbox.delete_post(me, topic_id, post_id)
     }
     fn register_webhook(
         &self,
@@ -1493,6 +1508,23 @@ async fn handle_topic_report<B: InboxBackend>(
     }
 }
 
+async fn handle_topic_delete<B: InboxBackend>(
+    state: &B,
+    headers: &axum::http::HeaderMap,
+    topic_id: &str,
+    post_id: &str,
+) -> axum::response::Response {
+    let prov = provenance_from_headers(headers);
+    let me = match require_verified_mailbox(state, headers).await {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    match state.delete_post(&me, topic_id, post_id).await {
+        Ok(outcome) => json_ok(inbox::delete_post_outcome_json(&outcome)),
+        Err(e) => inbox_error_response(e, None, Some(topic_id), &prov),
+    }
+}
+
 // -- Webhook twins (/internal/inbox/webhook + the workflow callback) --
 
 async fn handle_webhook_register<B: InboxBackend>(
@@ -2081,6 +2113,24 @@ fn topics_report_handler_with<B: InboxBackend>(state: Arc<B>) -> axum::routing::
 
 pub fn topics_report_handler(state: Arc<InboxHttpState>) -> axum::routing::MethodRouter {
     topics_report_handler_with(state)
+}
+
+fn topics_delete_handler_with<B: InboxBackend>(state: Arc<B>) -> axum::routing::MethodRouter {
+    axum::routing::delete(
+        move |headers: axum::http::HeaderMap,
+              axum::extract::Path((topic_id, post_id)): axum::extract::Path<(String, String)>| {
+            let state = state.clone();
+            async move { handle_topic_delete(state.as_ref(), &headers, &topic_id, &post_id).await }
+        },
+    )
+    .options(|| async { preflight_response() })
+    .layer(axum::middleware::from_fn(
+        crate::request_errors::observe_http,
+    ))
+}
+
+pub fn topics_delete_handler(state: Arc<InboxHttpState>) -> axum::routing::MethodRouter {
+    topics_delete_handler_with(state)
 }
 
 /// One route, three methods: POST registers (body {url}), GET reads,
@@ -3073,6 +3123,19 @@ mod bearer_and_mute_router_tests {
                 reported_count: 1,
                 hidden: false,
                 already_reported: false,
+            })
+        }
+        async fn delete_post(
+            &self,
+            _me: &str,
+            topic_id: &str,
+            post_id: &str,
+        ) -> Result<inbox::DeletePostOutcome, inbox::InboxError> {
+            Ok(inbox::DeletePostOutcome {
+                topic_id: topic_id.to_string(),
+                post_id: post_id.to_string(),
+                hidden: true,
+                already_deleted: false,
             })
         }
         async fn register_webhook(

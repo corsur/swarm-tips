@@ -229,6 +229,8 @@ fn tool_name_manifest_is_exact() {
         "game_evm_committed",
         "game_evm_match_status",
         "game_evm_reveal_guess",
+        "game_evm_staked",
+        "game_evm_withdraw",
         "game_find_evm_match",
         "game_find_match",
         "game_get_leaderboard",
@@ -869,6 +871,15 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
             operation_id: "topics_report",
         },
     ),
+    (
+        "topic_delete",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "DELETE",
+            path: "/internal/topics/posts/{topic_id}/{post_id}",
+            operation_id: "topics_delete",
+        },
+    ),
     // Shillbot Earn & Client (22)
     (
         "shillbot_approve_task",
@@ -1125,6 +1136,20 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
     ),
     (
         "game_evm_reveal_guess",
+        ToolParity::ClientStateful {
+            surface: STATEFUL_GAME_SURFACE,
+            reason: STATEFUL_GAME_REASON,
+        },
+    ),
+    (
+        "game_evm_staked",
+        ToolParity::ClientStateful {
+            surface: STATEFUL_GAME_SURFACE,
+            reason: STATEFUL_GAME_REASON,
+        },
+    ),
+    (
+        "game_evm_withdraw",
         ToolParity::ClientStateful {
             surface: STATEFUL_GAME_SURFACE,
             reason: STATEFUL_GAME_REASON,
@@ -1439,10 +1464,13 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
         "REST_PARITY_MANIFEST drift — missing: {missing:?}, extra: {extra:?}"
     );
     assert_eq!(
-        http_count, 60,
-        "expected 60 stateless HTTP tools (including 6 /v1/multiplayer/* tools and shillbot_reject_task, zero carveouts)"
+        http_count, 61,
+        "expected 61 stateless HTTP tools (including 6 /v1/multiplayer/* tools, shillbot_reject_task, and topic_delete, zero carveouts)"
     );
-    assert_eq!(stateful_count, 28, "expected 28 stateful Game tools");
+    assert_eq!(
+        stateful_count, 30,
+        "expected 30 stateful Game tools (including game_evm_staked and game_evm_withdraw)"
+    );
 }
 
 #[test]

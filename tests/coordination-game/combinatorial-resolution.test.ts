@@ -18,6 +18,7 @@ import {
   Commit,
   generateCommit,
   depositStake,
+  escrowPda,
   createGameOnChain,
   joinGameOnChain,
   ensureConfigInitialized,
@@ -38,7 +39,8 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
 
   const STAKE_L = BigInt(STAKE.toString());
   const TREASURY_SPLIT_BPS = 5000;
-  const FEE_MARGIN = 10_000_000; // 0.01 SOL
+  // Tight tx-fee ceiling once newly-created PlayerProfile rent is subtracted explicitly.
+  const FEE_MARGIN = 100_000; // 0.0001 SOL (max ~20 localnet signatures)
 
   before(async () => {
     for (const player of [player1, player2]) {
@@ -160,25 +162,74 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
     const tournament = await program.account.tournament.fetch(tPda);
     const prizeDelta =
       BigInt(tournament.prizeLamports.toString()) - prizeBefore;
+    const gameInfo = await provider.connection.getAccountInfo(gPda);
+    assert.isNotNull(gameInfo, "resolved game account must exist");
+    const gameMinRent =
+      await provider.connection.getMinimumBalanceForRentExemption(
+        gameInfo!.data.length
+      );
+    assert.equal(
+      gameInfo!.lamports,
+      gameMinRent,
+      "resolved game PDA must hold exact rent-exempt minimum (zero stranded stake)"
+    );
+    const [p1Escrow] = escrowPda(program.programId, tId, player1.publicKey);
+    const [p2Escrow] = escrowPda(program.programId, tId, player2.publicKey);
+    const p1EscrowInfo = await provider.connection.getAccountInfo(p1Escrow);
+    const p2EscrowInfo = await provider.connection.getAccountInfo(p2Escrow);
+    assert.isNotNull(p1EscrowInfo, "p1 escrow account must exist");
+    assert.isNotNull(p2EscrowInfo, "p2 escrow account must exist");
+    const p1EscrowMinRent =
+      await provider.connection.getMinimumBalanceForRentExemption(
+        p1EscrowInfo!.data.length
+      );
+    const p2EscrowMinRent =
+      await provider.connection.getMinimumBalanceForRentExemption(
+        p2EscrowInfo!.data.length
+      );
+    assert.equal(
+      p1EscrowInfo!.lamports,
+      p1EscrowMinRent,
+      "consumed p1 escrow PDA must hold exact rent-exempt minimum (zero stranded stake)"
+    );
+    assert.equal(
+      p2EscrowInfo!.lamports,
+      p2EscrowMinRent,
+      "consumed p2 escrow PDA must hold exact rent-exempt minimum (zero stranded stake)"
+    );
+    const p1ProfileInfo = await provider.connection.getAccountInfo(p1Profile);
+    const p2ProfileInfo = await provider.connection.getAccountInfo(p2Profile);
+    const p1ProfileRent = p1ProfileInfo?.lamports ?? 0;
+    const p2ProfileRent = p2ProfileInfo?.lamports ?? 0;
     return {
       resolvedGame,
       prizeDelta,
       p1Delta:
-        (await provider.connection.getBalance(player1.publicKey)) - p1Before,
+        (await provider.connection.getBalance(player1.publicKey)) -
+        p1Before +
+        p1ProfileRent +
+        p1EscrowMinRent +
+        gameMinRent,
       p2Delta:
-        (await provider.connection.getBalance(player2.publicKey)) - p2Before,
+        (await provider.connection.getBalance(player2.publicKey)) -
+        p2Before +
+        p2ProfileRent +
+        p2EscrowMinRent,
     };
   }
 
   function assertNetDirection(delta: number, net: bigint, label: string) {
-    if (net > 0n) {
-      assert.isAbove(delta, 0, `${label} should net gain`);
-    } else if (net < 0n) {
-      assert.isBelow(delta, 0, `${label} should net lose`);
-    } else {
-      assert.isAtMost(delta, 0, `${label} break-even (<= 0 after fees)`);
-      assert.isAtLeast(delta, -FEE_MARGIN, `${label} fees within margin`);
-    }
+    const expected = Number(net);
+    assert.isAtMost(
+      delta,
+      expected,
+      `${label} net delta (${delta}) cannot exceed oracle (${expected})`
+    );
+    assert.isAtLeast(
+      delta,
+      expected - FEE_MARGIN,
+      `${label} net delta (${delta}) must match oracle (${expected}) within tx fees (${FEE_MARGIN})`
+    );
   }
 
   const CELLS: Array<{
