@@ -2026,9 +2026,7 @@ pub fn skill_md_redirect_handler() -> axum::routing::MethodRouter {
     axum::routing::get(|| async {
         axum::response::Redirect::permanent("https://swarm.tips/SKILL.md")
     })
-    .head(|| async {
-        axum::response::Redirect::permanent("https://swarm.tips/SKILL.md")
-    })
+    .head(|| async { axum::response::Redirect::permanent("https://swarm.tips/SKILL.md") })
 }
 
 pub fn glama_manifest_json() -> serde_json::Value {
@@ -2266,7 +2264,10 @@ mod tests {
                 "/.well-known/mcp/server-card.json",
                 well_known_mcp_server_card_handler(),
             )
-            .route("/.well-known/mcp.json", well_known_mcp_server_card_handler());
+            .route(
+                "/.well-known/mcp.json",
+                well_known_mcp_server_card_handler(),
+            );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

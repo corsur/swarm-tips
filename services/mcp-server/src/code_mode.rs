@@ -6378,8 +6378,9 @@ mod tests {
         let resp_blocked = execute_code_script(
             &mcp,
             CodeExecuteRequest {
-                script: r#"await swarm.call("topic_publish", { topic_id: "town-square", body: "hi" });"#
-                    .into(),
+                script:
+                    r#"await swarm.call("topic_publish", { topic_id: "town-square", body: "hi" });"#
+                        .into(),
                 allow_mutations: true,
                 allow_external_egress: false,
                 max_external_cost_micro_usdc: None,

@@ -1935,15 +1935,18 @@ async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_t
     let sv_blocked = execute_code_script(
         &h.mcp_swarm,
         CodeExecuteRequest {
-            script: r#"await swarm.call("topic_publish", { topic_id: "town-square", body: "hi" });"#
-                .into(),
+            script:
+                r#"await swarm.call("topic_publish", { topic_id: "town-square", body: "hi" });"#
+                    .into(),
             allow_mutations: true,
             ..Default::default()
         },
         &sv_parts,
     )
     .await
-    .expect("SessionVerified safe-earn mode returns structured per-tool block for non-earn mutation");
+    .expect(
+        "SessionVerified safe-earn mode returns structured per-tool block for non-earn mutation",
+    );
     assert!(!sv_blocked.ok);
     assert!(
         sv_blocked
@@ -1954,7 +1957,10 @@ async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_t
         "expected mutations_not_allowed in message, got: {:?}",
         sv_blocked.message
     );
-    assert_eq!(sv_blocked.limits.next_tier.as_deref(), Some("wallet_verified"));
+    assert_eq!(
+        sv_blocked.limits.next_tier.as_deref(),
+        Some("wallet_verified")
+    );
 
     // 3. Adversarial traps through real Wasmtime QuickJS-NG via execute_code_script.
     for (script, expected_err) in [
