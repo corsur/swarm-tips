@@ -2,7 +2,7 @@
 
 **Swarm Tips Research** (`https://swarm.tips/research/neuralese-behavioral-econ/`)  
 **Date:** December 19, 2026 *(v2.1 — Panel-Hardened Full Replication + Two-Sided Typicality Shell Evasion Ablation; supersedes v1.0 archive of December 15, 2026)*  
-**Zenodo DOI (v2.1.0):** [`10.5281/zenodo.25442243`](https://doi.org/10.5281/zenodo.25442243)  
+**Zenodo DOI (v2.2.0):** [`10.5281/zenodo.25584222`](https://doi.org/10.5281/zenodo.25584222)  
 **Study ID:** `swarm-neuralese-behavioral-econ-2026-12-17-v2`  
 **Pre-Registration SHA-256 Locks:**  
 - v1.0 (`preregistration.md`): `e324cbc53050e4a7f30e3891a4fc61db72c661296491652f2c3e264d086dec32`  

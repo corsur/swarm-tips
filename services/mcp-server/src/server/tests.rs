@@ -3814,3 +3814,736 @@ async fn resolve_wallet_never_leaks_other_wallet_from_game_sessions_regression_4
     let no_header_parts = http::Request::builder().body(()).unwrap().into_parts().0;
     assert_eq!(mcp.resolve_wallet(Some(&no_header_parts)).await, None);
 }
+
+#[test]
+fn ghsa_xhgq_3m43_hxhj_effective_network_is_mainnet_truth_table() {
+    let cases: &[(Option<&str>, &str, bool)] = &[
+        (None, "mainnet", true),
+        (None, "mainnet-beta", true),
+        (Some("mainnet"), "mainnet", true),
+        (Some("mainnet-beta"), "mainnet", true),
+        (Some("mainnet"), "mainnet-beta", true),
+        (Some("mainnet-beta"), "mainnet-beta", true),
+        (Some("devnet"), "mainnet", false),
+        (Some("devnet"), "mainnet-beta", false),
+        (Some("testnet"), "mainnet", false),
+        (None, "devnet", false),
+        (Some("mainnet"), "devnet", false),
+        (Some("mainnet-beta"), "devnet", false),
+        (Some("devnet"), "devnet", false),
+        (None, "testnet", false),
+        (Some("mainnet"), "testnet", false),
+        (None, "", false),
+    ];
+    for &(parsed_network, server_default, expected) in cases {
+        assert_eq!(
+            effective_network_is_mainnet(parsed_network, server_default),
+            expected,
+            "effective_network_is_mainnet({parsed_network:?}, {server_default:?}) must be {expected}"
+        );
+    }
+    assert!(should_record_mainnet_wallet_verification(
+        "memo_tx", "mainnet"
+    ));
+    assert!(!should_record_mainnet_wallet_verification(
+        "memo_tx", "devnet"
+    ));
+    assert!(!should_record_mainnet_wallet_verification(
+        "signed_nonce",
+        "mainnet"
+    ));
+}
+
+#[tokio::test]
+async fn ghsa_xhgq_3m43_hxhj_piggyback_stake_verification_gates_mainnet_only_and_rejects_unknown_network(
+) {
+    let wallet = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+    let expected_caip10 = crate::inbox::mailbox_address(wallet).expect("valid solana mailbox");
+    let session_binding = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    session_binding
+        .bind("sess-devnet-stake", wallet)
+        .await
+        .expect("bind devnet session");
+    session_binding
+        .bind("sess-mainnet-stake", wallet)
+        .await
+        .expect("bind mainnet session");
+
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        ),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        solana_rpc_url: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::new(
+            GameSessionManager::new_for_test(
+                "http://127.0.0.1:9".into(),
+                "http://127.0.0.1:9".into(),
+            )
+            .with_default_network("mainnet".into()),
+        ),
+        session_binding: Arc::clone(&session_binding),
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox: Arc::clone(&inbox),
+        comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: None,
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
+
+    let devnet_parts = http::Request::builder()
+        .header(MCP_SESSION_ID_HEADER, "sess-devnet-stake")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let mainnet_parts = http::Request::builder()
+        .header(MCP_SESSION_ID_HEADER, "sess-mainnet-stake")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let devnet_result = serde_json::json!({
+        "tx_signature": "5DevnetStakeSig11111111111111111111111111111",
+        "status": "submitted"
+    });
+    let mainnet_result = serde_json::json!({
+        "tx_signature": "5MainnetStakeSig1111111111111111111111111111",
+        "status": "submitted"
+    });
+
+    // 1. Non-mainnet deposit_stake marks session verified (SessionVerified)
+    //    but MUST NOT write inbox_wallet_verifications.
+    let devnet_writes = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let devnet_writes_cb = Arc::clone(&devnet_writes);
+    mcp.piggyback_stake_verification_with(
+        wallet,
+        &devnet_result,
+        Some(&devnet_parts),
+        false,
+        move |caip10, proof_sig| {
+            let writes = Arc::clone(&devnet_writes_cb);
+            async move {
+                writes.lock().unwrap().push((caip10, proof_sig));
+                Ok(true)
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        session_binding
+            .resolve_verified("sess-devnet-stake")
+            .await
+            .as_ref()
+            .map(|w| w.as_str()),
+        Some(wallet),
+        "non-mainnet deposit_stake must still grant SessionVerified"
+    );
+    assert!(
+        devnet_writes.lock().unwrap().is_empty(),
+        "non-mainnet deposit_stake must NEVER persist inbox_wallet_verifications"
+    );
+    assert!(
+        !inbox.has_onchain_wallet_proof(&expected_caip10).await,
+        "non-mainnet deposit_stake must not mint Mainnet WalletVerified proof"
+    );
+    // Also exercise the top-level piggyback_stake_verification wrapper directly.
+    mcp.piggyback_stake_verification(wallet, &devnet_result, Some(&devnet_parts), false)
+        .await;
+    assert!(!inbox.has_onchain_wallet_proof(&expected_caip10).await);
+
+    // 2. Mainnet deposit_stake marks session verified AND writes inbox_wallet_verifications.
+    let mainnet_writes = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let mainnet_writes_cb = Arc::clone(&mainnet_writes);
+    mcp.piggyback_stake_verification_with(
+        wallet,
+        &mainnet_result,
+        Some(&mainnet_parts),
+        true,
+        move |caip10, proof_sig| {
+            let writes = Arc::clone(&mainnet_writes_cb);
+            async move {
+                writes.lock().unwrap().push((caip10, proof_sig));
+                Ok(true)
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        session_binding
+            .resolve_verified("sess-mainnet-stake")
+            .await
+            .as_ref()
+            .map(|w| w.as_str()),
+        Some(wallet),
+        "mainnet deposit_stake must mark session verified"
+    );
+    assert_eq!(
+        mainnet_writes.lock().unwrap().as_slice(),
+        &[(
+            expected_caip10.clone(),
+            "5MainnetStakeSig1111111111111111111111111111".to_string()
+        )],
+        "mainnet deposit_stake must persist inbox_wallet_verifications with stake_tx proof"
+    );
+
+    // 3. Unknown network token in game_submit_tx fails closed upfront with -32602.
+    for bad_net in ["testnet", "sepolia", "mainnet2"] {
+        let err = mcp
+            .game_submit_tx(
+                Parameters(GameSubmitTxArgs {
+                    signed_transaction: "AQID".into(),
+                    action: "deposit_stake".into(),
+                    network: Some(bad_net.into()),
+                }),
+                Extension(devnet_parts.clone()),
+            )
+            .await
+            .expect_err("unknown network token must fail closed");
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "bad network `{bad_net}` must return -32602 INVALID_PARAMS"
+        );
+        assert!(
+            err.message
+                .contains("network must be 'mainnet' or 'devnet'"),
+            "unexpected error for `{bad_net}`: {}",
+            err.message
+        );
+    }
+
+    // 4. Belt-and-suspenders: devnet-configured server skips durable Mainnet
+    //    proof persistence in finalize_wallet_verification while marking session verified.
+    let devnet_session_binding = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    devnet_session_binding
+        .bind("sess-devnet-memo", wallet)
+        .await
+        .expect("bind devnet memo session");
+    let devnet_inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let devnet_comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&devnet_inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let devnet_shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        ),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        solana_rpc_url: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::new(
+            GameSessionManager::new_for_test(
+                "http://127.0.0.1:9".into(),
+                "http://127.0.0.1:9".into(),
+            )
+            .with_default_network("devnet".into()),
+        ),
+        session_binding: Arc::clone(&devnet_session_binding),
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox: Arc::clone(&devnet_inbox),
+        comms: devnet_comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: None,
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+    });
+    let devnet_mcp = SwarmTipsMcp::new(devnet_shared, crate::surfaces::Surface::Game);
+    let devnet_memo_parts = http::Request::builder()
+        .header(MCP_SESSION_ID_HEADER, "sess-devnet-memo")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    devnet_mcp
+        .finalize_wallet_verification(
+            Some(&devnet_memo_parts),
+            wallet,
+            "memo_tx",
+            "5DevnetMemoSig",
+            "jwt-devnet",
+            "agent_verify_wallet",
+        )
+        .await
+        .expect("devnet session finalize succeeds");
+    assert_eq!(
+        devnet_session_binding
+            .resolve_verified("sess-devnet-memo")
+            .await
+            .as_ref()
+            .map(|w| w.as_str()),
+        Some(wallet)
+    );
+    assert!(!effective_network_is_mainnet(
+        None,
+        devnet_mcp.state.game_sessions.default_network()
+    ));
+    assert!(
+        !devnet_inbox
+            .has_onchain_wallet_proof(&expected_caip10)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn p0_01_ofac_staked_geo_fence_blocks_ofac_allows_us_gb_de_and_propagates_region() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let parts_with_region = |region: Option<&str>, bearer: Option<&str>| {
+        let mut builder = http::Request::builder();
+        if let Some(r) = region {
+            builder = builder.header(CLIENT_REGION_HEADER, r);
+        }
+        if let Some(tok) = bearer {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        builder.body(()).unwrap().into_parts().0
+    };
+
+    // 1. Pure geo helper blocks all 5 OFAC regions (case-insensitive, trimmed,
+    //    comma-separated, or multi-header) and keeps US/GB/DE open on MCP.
+    for blocked in [
+        "KP", "IR", "SY", "CU", "RU", "  kp  ", "ir", "US, RU", "de,cu",
+    ] {
+        let p = parts_with_region(Some(blocked), None);
+        let err = enforce_mcp_staked_geo(Some(&p))
+            .expect_err(&format!("OFAC region `{blocked}` must be blocked"));
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("geo_blocked"), "got: {}", err.message);
+        let data = err.data.expect("geo_blocked data");
+        assert_eq!(data["error"], "geo_blocked");
+        assert_eq!(data["reason"], "geo_blocked");
+        assert_eq!(data["retryable"], false);
+    }
+    let multi_hdr = http::Request::builder()
+        .header(CLIENT_REGION_HEADER, "US")
+        .header(CLIENT_REGION_HEADER, "ir")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    assert_eq!(
+        enforce_mcp_staked_geo(Some(&multi_hdr))
+            .expect_err("multi-header containing OFAC code must block")
+            .data
+            .unwrap()["error"],
+        "geo_blocked"
+    );
+
+    for (raw, expected) in [
+        (Some("US"), Some("US")),
+        (Some("GB"), Some("GB")),
+        (Some("DE"), Some("DE")),
+        (Some("  us  "), Some("US")),
+        (Some("gb"), Some("GB")),
+        (None, None),
+        (Some("   "), None),
+    ] {
+        let p = parts_with_region(raw, None);
+        assert_eq!(
+            enforce_mcp_staked_geo(Some(&p))
+                .unwrap_or_else(|e| panic!("region `{raw:?}` must pass MCP OFAC geo check: {e:?}"))
+                .as_deref(),
+            expected
+        );
+    }
+
+    // 2. End-to-end tool checks across game_find_match, game_find_evm_match,
+    //    xchain_find_match, and Solana join_queue_after_stake_with_region.
+    let game_api = MockServer::start().await;
+    let rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "result": { "context": { "slot": 1 }, "value": 1_000_000_000u64 },
+            "id": 1
+        })))
+        .mount(&rpc)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/internal/evmgame/join"))
+        .and(header("x-client-region", "US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "waiting"
+        })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/internal/evmgame/join"))
+        .and(header("x-client-region", "GB"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "waiting"
+        })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/internal/xqueue/join"))
+        .and(header("x-client-region", "DE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "waiting",
+            "poll_handle": "h-de-1"
+        })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/queue/leave"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/queue/join"))
+        .and(header("x-client-region", "US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "matched": false,
+            "session_id": null,
+            "cohort_name": null
+        })))
+        .expect(1)
+        .mount(&game_api)
+        .await;
+
+    let secret = "test-p0-01-geo-secret";
+    let evm_wallet = crate::session_binding::VerifiedWallet::new_for_test(
+        "eip155:8453:0x996213ed4099707059b8b5d7489fff23dac9770d",
+    );
+    let evm_bearer = crate::jwt::mint_user_jwt(&evm_wallet, secret).expect("mint evm jwt");
+    let sol_wallet =
+        solana_sdk::signer::Signer::pubkey(&solana_sdk::signature::Keypair::new()).to_string();
+    let sol_verified = crate::session_binding::VerifiedWallet::new_for_test(&sol_wallet);
+    let sol_bearer = crate::jwt::mint_user_jwt(&sol_verified, secret).expect("mint sol jwt");
+
+    let game_sessions = Arc::new(
+        GameSessionManager::new_for_test(game_api.uri(), rpc.uri())
+            .with_internal_jwt_secret(Some(secret.into())),
+    );
+    game_sessions
+        .register_wallet_with_verification(&sol_wallet, true)
+        .await
+        .expect("register sol wallet");
+
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        ),
+        game_api: GameApiProxy::new(game_api.uri())
+            .expect("game_api proxy")
+            .with_internal_jwt_secret(Some(secret.into())),
+        solana_rpc_url: rpc.uri(),
+        solana_rpc_url_mainnet: rpc.uri(),
+        solana_rpc_url_devnet: rpc.uri(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::clone(&game_sessions),
+        session_binding: Arc::new(
+            McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.into())),
+        ),
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: Some(secret.into()),
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
+
+    // KP, IR, RU are rejected immediately across all 3 staked find_match tools.
+    for blocked in ["KP", "IR", "RU"] {
+        let gfm_err = mcp
+            .game_find_match(
+                Parameters(GameFindMatchArgs {
+                    tournament_id: Some(3),
+                    network: None,
+                }),
+                Extension(parts_with_region(Some(blocked), Some(&sol_bearer))),
+            )
+            .await
+            .expect_err("game_find_match must reject OFAC region");
+        assert_eq!(gfm_err.data.as_ref().unwrap()["error"], "geo_blocked");
+
+        let evm_err = mcp
+            .game_find_evm_match(
+                Parameters(EvmFindMatchArgs {
+                    tournament_id: Some(3),
+                }),
+                Extension(parts_with_region(Some(blocked), Some(&evm_bearer))),
+            )
+            .await
+            .expect_err("game_find_evm_match must reject OFAC region");
+        assert_eq!(evm_err.data.as_ref().unwrap()["error"], "geo_blocked");
+
+        let xq_err = mcp
+            .xchain_find_match(
+                Parameters(XchainFindMatchArgs {
+                    session_key: "0x1111111111111111111111111111111111111111".into(),
+                    tournament_id: Some(3),
+                }),
+                Extension(parts_with_region(Some(blocked), Some(&sol_bearer))),
+            )
+            .await
+            .expect_err("xchain_find_match must reject OFAC region");
+        assert_eq!(xq_err.data.as_ref().unwrap()["error"], "geo_blocked");
+    }
+
+    // US, GB, DE pass and propagate X-Client-Region to game-api.
+    let evm_us = mcp
+        .game_find_evm_match(
+            Parameters(EvmFindMatchArgs {
+                tournament_id: Some(3),
+            }),
+            Extension(parts_with_region(Some("US"), Some(&evm_bearer))),
+        )
+        .await
+        .expect("US must pass MCP game_find_evm_match");
+    assert_eq!(evm_us.structured_content.unwrap()["status"], "waiting");
+
+    let evm_gb = mcp
+        .game_find_evm_match(
+            Parameters(EvmFindMatchArgs {
+                tournament_id: Some(3),
+            }),
+            Extension(parts_with_region(Some("GB"), Some(&evm_bearer))),
+        )
+        .await
+        .expect("GB must pass MCP game_find_evm_match");
+    assert_eq!(evm_gb.structured_content.unwrap()["status"], "waiting");
+
+    let xq_de = mcp
+        .xchain_find_match(
+            Parameters(XchainFindMatchArgs {
+                session_key: "0x1111111111111111111111111111111111111111".into(),
+                tournament_id: Some(3),
+            }),
+            Extension(parts_with_region(Some("DE"), Some(&sol_bearer))),
+        )
+        .await
+        .expect("DE must pass MCP xchain_find_match");
+    assert_eq!(xq_de.structured_content.unwrap()["status"], "waiting");
+
+    // Solana game_find_match lets US pass the geo check (reaches wallet auth, not geo_blocked).
+    let gfm_us_err = mcp
+        .game_find_match(
+            Parameters(GameFindMatchArgs {
+                tournament_id: Some(3),
+                network: None,
+            }),
+            Extension(parts_with_region(Some("US"), None)),
+        )
+        .await
+        .expect_err("unauthenticated session still requires wallet");
+    assert!(
+        !gfm_us_err.message.contains("geo_blocked"),
+        "US must pass geo gate on game_find_match, got: {}",
+        gfm_us_err.message
+    );
+
+    // Solana post-stake queue join propagates X-Client-Region to POST /queue/join.
+    game_sessions
+        .join_queue_after_stake_with_region(&sol_wallet, "user-jwt", 3, Some("US"))
+        .await
+        .expect("join_queue_after_stake_with_region must propagate X-Client-Region");
+}
+
+#[tokio::test]
+async fn p2_08_upstream_404_403_409_map_to_semantic_errors_not_internal_reconcile_first() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // 1. Direct unit check of classify_upstream_http_error + to_mcp_error + decorate.
+    for (err, msg, expected_status, expected_code) in [
+        (
+            McpServiceError::OrchestratorError(
+                "status 404 Not Found: {\"error\":\"not_found\"}".to_string(),
+            ),
+            "status 404 Not Found: {\"error\":\"not_found\"}",
+            404,
+            "not_found",
+        ),
+        (
+            McpServiceError::OrchestratorError(
+                "status 403 Forbidden: {\"error\":\"forbidden\"}".to_string(),
+            ),
+            "status 403 Forbidden: {\"error\":\"forbidden\"}",
+            403,
+            "forbidden",
+        ),
+        (
+            McpServiceError::OrchestratorError(
+                "status 409 Conflict: {\"error\":\"conflict\"}".to_string(),
+            ),
+            "status 409 Conflict: {\"error\":\"conflict\"}",
+            409,
+            "conflict",
+        ),
+        (
+            McpServiceError::GameApiError("game-api returned 404 Not Found: missing".to_string()),
+            "game-api returned 404 Not Found: missing",
+            404,
+            "not_found",
+        ),
+    ] {
+        assert_eq!(
+            crate::proxy::classify_upstream_http_error(msg),
+            Some((expected_status, expected_code))
+        );
+        let mapped = to_mcp_error(&err);
+        assert_eq!(mapped.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        let ctx = crate::request_errors::ErrorContext::new("shillbot_reject_task", "mcp", false);
+        let decorated = crate::request_errors::decorate(mapped, &ctx);
+        let data = decorated.data.expect("decorated data");
+        assert_eq!(data["error_code"], expected_code);
+        assert_eq!(data["reason"], expected_code);
+        assert_eq!(data["http_status"], expected_status);
+        assert_eq!(data["retry"], "after_correction");
+    }
+
+    // 500 still maps to internal_error + reconcile_first for write ops.
+    let err_500 = to_mcp_error(&McpServiceError::OrchestratorError(
+        "status 500 Internal Server Error: boom".to_string(),
+    ));
+    assert_eq!(err_500.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    let ctx_500 = crate::request_errors::ErrorContext::new("shillbot_reject_task", "mcp", false);
+    let dec_500 = crate::request_errors::decorate(err_500, &ctx_500);
+    let data_500 = dec_500.data.expect("500 data");
+    assert_eq!(data_500["error_code"], "internal_error");
+    assert_eq!(data_500["retry"], "reconcile_first");
+
+    // 2. End-to-end shillbot_reject_task dispatch against wiremock returning 404, 403, 409.
+    let orch = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:missing/reject"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(
+            serde_json::json!({ "error": "not_found", "message": "task not found" }),
+        ))
+        .expect(1)
+        .mount(&orch)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:foreign/reject"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(
+            serde_json::json!({ "error": "forbidden", "message": "not task client" }),
+        ))
+        .expect(1)
+        .mount(&orch)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:settled/reject"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(
+            serde_json::json!({ "error": "conflict", "message": "task not in submitted state" }),
+        ))
+        .expect(1)
+        .mount(&orch)
+        .await;
+
+    let secret = "test-p2-08-reject-secret";
+    let client_wallet = crate::session_binding::VerifiedWallet::new_for_test(
+        "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY",
+    );
+    let bearer = crate::jwt::mint_user_jwt(&client_wallet, secret).expect("mint jwt");
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(orch.uri(), orch.uri()),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        solana_rpc_url: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::new(GameSessionManager::new_for_test(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        )),
+        session_binding: Arc::new(
+            McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.into())),
+        ),
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: Some(secret.into()),
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Shillbot);
+    let parts = http::Request::builder()
+        .header(http::header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+
+    for (task_id, expected_code, expected_status) in [
+        ("camp:missing", "not_found", 404),
+        ("camp:foreign", "forbidden", 403),
+        ("camp:settled", "conflict", 409),
+    ] {
+        let err = mcp
+            .dispatch_tool_from_parts(
+                "shillbot_reject_task",
+                serde_json::json!({
+                    "task_id": task_id,
+                    "reason": "Missing verification artifact"
+                }),
+                &parts,
+            )
+            .await
+            .expect_err("upstream 4xx must surface as structured error");
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{task_id} must return -32602 INVALID_PARAMS"
+        );
+        let data = err.data.expect("decorated error data");
+        assert_eq!(data["error_code"], expected_code, "{task_id}");
+        assert_eq!(data["reason"], expected_code, "{task_id}");
+        assert_eq!(data["http_status"], expected_status, "{task_id}");
+        assert_eq!(
+            data["retry"], "after_correction",
+            "{task_id} must not collapse into reconcile_first"
+        );
+    }
+}

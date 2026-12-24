@@ -11,21 +11,34 @@ from __future__ import annotations
 
 import argparse
 import base64
+import email.utils
 import json
 import os
+import random
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .verify import verify_vow
 
 
+DEFAULT_SOLANA_MAINNET_RPC = "https://api.mainnet-beta.solana.com"
+FALLBACK_SOLANA_MAINNET_RPC = "https://solana-rpc.publicnode.com"
+
 _DEFAULT_RPC = {
-    "mainnet": "https://api.mainnet-beta.solana.com",
+    "mainnet": DEFAULT_SOLANA_MAINNET_RPC,
     "devnet": "https://api.devnet.solana.com",
 }
+
+_RETRYABLE_RPC_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_MAX_RPC_ATTEMPTS = 4
+_RPC_BACKOFF_BASE_SECONDS = 0.2
+_RPC_BACKOFF_MAX_SECONDS = 4.0
+_RPC_RETRY_AFTER_MAX_SECONDS = 10.0
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -133,92 +146,205 @@ def main() -> int:
 MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
+def _normalize_rpc_url_key(url: str) -> str:
+    return url.strip().rstrip("/").lower()
+
+
+def _get_header_ci(headers: Any, name: str) -> Optional[str]:
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None:
+            return str(val)
+        lower = name.lower()
+        val = headers.get(lower)
+        if val is not None:
+            return str(val)
+        if hasattr(headers, "items"):
+            for k, v in headers.items():
+                if isinstance(k, str) and k.lower() == lower:
+                    return str(v)
+    return None
+
+
+def _parse_retry_after_seconds(
+    header_value: Optional[str], *, now_ts: Optional[float] = None
+) -> Optional[float]:
+    if not header_value:
+        return None
+    trimmed = header_value.strip()
+    if not trimmed:
+        return None
+    try:
+        secs = float(trimmed)
+        if secs >= 0 and secs != float("inf") and secs == secs:
+            return min(_RPC_RETRY_AFTER_MAX_SECONDS, secs)
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(trimmed)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ref = time.time() if now_ts is None else now_ts
+        delta = max(0.0, dt.timestamp() - ref)
+        return min(_RPC_RETRY_AFTER_MAX_SECONDS, delta)
+    except Exception:
+        return None
+
+
+def _compute_rpc_retry_delay_seconds(
+    attempt: int,
+    retry_after_header: Optional[str],
+    random_fn: Callable[[], float],
+) -> float:
+    retry_after = _parse_retry_after_seconds(retry_after_header)
+    if retry_after is not None:
+        return retry_after
+    exp_secs = min(_RPC_BACKOFF_MAX_SECONDS, _RPC_BACKOFF_BASE_SECONDS * (2**attempt))
+    rand_val = min(1.0, max(0.0, float(random_fn())))
+    return exp_secs * (0.5 + 0.5 * rand_val)
+
+
 def _post_rpc_json(
     rpc_url: str,
     body: dict,
     *,
     max_bytes: int = MAX_RPC_RESPONSE_BYTES,
+    _sleep: Optional[Callable[[float], None]] = None,
+    _random: Optional[Callable[[], float]] = None,
+    _on_endpoint_switch: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    parsed = urllib.parse.urlparse(rpc_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise RuntimeError(f"RPC endpoint {rpc_url!r} must use http:// or https://")
+    sleep_fn = time.sleep if _sleep is None else _sleep
+    random_fn = random.random if _random is None else _random
+    active_url = rpc_url.strip()
+    encoded_body = json.dumps(body).encode("utf-8")
 
-    req = urllib.request.Request(
-        rpc_url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        resp = _RPC_OPENER.open(req, timeout=15)
-    except urllib.error.HTTPError as exc:
-        if 300 <= exc.code < 400:
-            raise RuntimeError(
-                f"RPC endpoint {rpc_url} attempted HTTP {exc.code} redirect (disallowed)"
-            ) from exc
-        raise RuntimeError(
-            f"RPC HTTP {exc.code} error from {rpc_url}: {exc.reason}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(
-            f"RPC request to {rpc_url} failed: {exc.reason}"
-        ) from exc
+    for attempt in range(_MAX_RPC_ATTEMPTS):
+        parsed = urllib.parse.urlparse(active_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise RuntimeError(f"RPC endpoint {active_url!r} must use http:// or https://")
 
-    try:
-        status = getattr(resp, "status", None)
-        if status is None:
-            status = getattr(resp, "status_code", 200)
-        if 300 <= status < 400:
-            raise RuntimeError(
-                f"RPC endpoint {rpc_url} attempted HTTP {status} redirect (disallowed)"
-            )
-        if status >= 400:
-            raise RuntimeError(f"RPC HTTP {status} error from {rpc_url}")
-
-        headers = getattr(resp, "headers", None)
-        if headers is not None and hasattr(headers, "get"):
-            raw_cl = headers.get("Content-Length") or headers.get("content-length")
-            if raw_cl is not None:
-                try:
-                    cl_val = int(raw_cl)
-                except ValueError:
-                    cl_val = None
-                if cl_val is not None and cl_val > max_bytes:
-                    raise RuntimeError(
-                        f"RPC response from {rpc_url} exceeds {max_bytes} byte limit"
-                    )
-
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = resp.read(65_536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise RuntimeError(
-                    f"RPC response from {rpc_url} exceeds {max_bytes} byte limit"
-                )
-            chunks.append(chunk)
-        raw_bytes = b"".join(chunks)
-        try:
-            payload = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
-                f"Malformed JSON-RPC response from {rpc_url}: {exc}"
-            ) from exc
-    finally:
-        if hasattr(resp, "close"):
-            resp.close()
-
-    if not isinstance(payload, dict):
-        raise RuntimeError(
-            f"Malformed JSON-RPC response from {rpc_url}: expected JSON object"
+        req = urllib.request.Request(
+            active_url,
+            data=encoded_body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
         )
-    return payload
+        try:
+            resp = _RPC_OPENER.open(req, timeout=15)
+        except urllib.error.HTTPError as exc:
+            status_code = exc.code
+            retry_after_hdr = _get_header_ci(getattr(exc, "headers", None), "Retry-After")
+            if getattr(exc, "fp", None) is not None:
+                try:
+                    exc.fp.close()
+                except Exception:
+                    pass
+            if 300 <= status_code < 400:
+                raise RuntimeError(
+                    f"RPC endpoint {active_url} attempted HTTP {status_code} redirect (disallowed)"
+                ) from exc
+            if status_code in _RETRYABLE_RPC_HTTP_STATUSES and attempt + 1 < _MAX_RPC_ATTEMPTS:
+                if (
+                    status_code == 429
+                    and _normalize_rpc_url_key(active_url) == DEFAULT_SOLANA_MAINNET_RPC
+                ):
+                    active_url = FALLBACK_SOLANA_MAINNET_RPC
+                    if _on_endpoint_switch is not None:
+                        _on_endpoint_switch(active_url)
+                    continue
+                delay_secs = _compute_rpc_retry_delay_seconds(attempt, retry_after_hdr, random_fn)
+                if delay_secs > 0:
+                    sleep_fn(delay_secs)
+                continue
+            raise RuntimeError(
+                f"RPC HTTP {status_code} error from {active_url}: {exc.reason}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(
+                f"RPC request to {active_url} failed: {exc.reason}"
+            ) from exc
+
+        retry_next = False
+        retry_delay = 0.0
+        try:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = getattr(resp, "status_code", 200)
+            headers = getattr(resp, "headers", None)
+            if 300 <= status < 400:
+                raise RuntimeError(
+                    f"RPC endpoint {active_url} attempted HTTP {status} redirect (disallowed)"
+                )
+            if status in _RETRYABLE_RPC_HTTP_STATUSES and attempt + 1 < _MAX_RPC_ATTEMPTS:
+                retry_next = True
+                if (
+                    status == 429
+                    and _normalize_rpc_url_key(active_url) == DEFAULT_SOLANA_MAINNET_RPC
+                ):
+                    active_url = FALLBACK_SOLANA_MAINNET_RPC
+                    if _on_endpoint_switch is not None:
+                        _on_endpoint_switch(active_url)
+                else:
+                    retry_after_hdr = _get_header_ci(headers, "Retry-After")
+                    retry_delay = _compute_rpc_retry_delay_seconds(
+                        attempt, retry_after_hdr, random_fn
+                    )
+            elif status >= 400:
+                raise RuntimeError(f"RPC HTTP {status} error from {active_url}")
+            else:
+                if headers is not None and hasattr(headers, "get"):
+                    raw_cl = _get_header_ci(headers, "Content-Length")
+                    if raw_cl is not None:
+                        try:
+                            cl_val = int(raw_cl)
+                        except ValueError:
+                            cl_val = None
+                        if cl_val is not None and cl_val > max_bytes:
+                            raise RuntimeError(
+                                f"RPC response from {active_url} exceeds {max_bytes} byte limit"
+                            )
+
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(65_536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeError(
+                            f"RPC response from {active_url} exceeds {max_bytes} byte limit"
+                        )
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+                try:
+                    payload = json.loads(raw_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError(
+                        f"Malformed JSON-RPC response from {active_url}: {exc}"
+                    ) from exc
+        finally:
+            if hasattr(resp, "close"):
+                resp.close()
+
+        if retry_next:
+            if retry_delay > 0:
+                sleep_fn(retry_delay)
+            continue
+
+        if not isinstance(payload, dict):
+            raise RuntimeError(
+                f"Malformed JSON-RPC response from {active_url}: expected JSON object"
+            )
+        return payload
+
+    raise RuntimeError(f"RPC request to {active_url} exhausted {_MAX_RPC_ATTEMPTS} attempts")
 
 
 def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_RESPONSE_BYTES):
@@ -231,6 +357,18 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
     * ``fetch.get_signatures_for_address(address, before=..., until=..., limit=..., commitment=...)``
     * ``fetch.get_first_available_block()`` (``getFirstAvailableBlock``)
     """
+    active_url = [rpc_url]
+
+    def _on_switch(new_url: str) -> None:
+        active_url[0] = new_url
+
+    def _post(body: dict) -> dict:
+        return _post_rpc_json(
+            active_url[0],
+            body,
+            max_bytes=max_response_bytes,
+            _on_endpoint_switch=_on_switch,
+        )
 
     def fetch(account_b58: str) -> Optional[Tuple[str, bytes]]:
         body = {
@@ -242,18 +380,18 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
                 {"encoding": "base64", "commitment": "confirmed"},
             ],
         }
-        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
+        payload = _post(body)
         if "error" in payload or "result" not in payload:
-            raise RuntimeError(f"RPC error from {rpc_url}: {payload.get('error')}")
+            raise RuntimeError(f"RPC error from {active_url[0]}: {payload.get('error')}")
         result = payload["result"]
         if not isinstance(result, dict) or "value" not in result:
-            raise RuntimeError(f"Malformed getAccountInfo result from {rpc_url}")
+            raise RuntimeError(f"Malformed getAccountInfo result from {active_url[0]}")
         value = result["value"]
         if value is None:
             return None
         if not isinstance(value, dict):
             raise RuntimeError(
-                f"Malformed non-null getAccountInfo value from {rpc_url}: expected object"
+                f"Malformed non-null getAccountInfo value from {active_url[0]}: expected object"
             )
         owner = value.get("owner")
         data_field = value.get("data")
@@ -265,17 +403,17 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
             or not isinstance(data_field[0], str)
         ):
             raise RuntimeError(
-                f"Malformed non-null getAccountInfo value from {rpc_url}: missing owner or base64 data"
+                f"Malformed non-null getAccountInfo value from {active_url[0]}: missing owner or base64 data"
             )
         if len(data_field) >= 2 and data_field[1] != "base64":
             raise RuntimeError(
-                f"Unexpected getAccountInfo data encoding from {rpc_url}: {data_field[1]!r}"
+                f"Unexpected getAccountInfo data encoding from {active_url[0]}: {data_field[1]!r}"
             )
         try:
             data = base64.b64decode(data_field[0], validate=True)
         except Exception as exc:
             raise RuntimeError(
-                f"Malformed base64 account data from {rpc_url}: {exc}"
+                f"Malformed base64 account data from {active_url[0]}: {exc}"
             ) from exc
         return (owner, data)
 
@@ -285,10 +423,10 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
             "id": 1,
             "method": "getGenesisHash",
         }
-        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
+        payload = _post(body)
         if "error" in payload or not isinstance(payload.get("result"), str):
             raise RuntimeError(
-                f"RPC error from {rpc_url} (getGenesisHash): {payload.get('error')}"
+                f"RPC error from {active_url[0]} (getGenesisHash): {payload.get('error')}"
             )
         return payload["result"]
 
@@ -306,16 +444,16 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
                 },
             ],
         }
-        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
+        payload = _post(body)
         if "error" in payload or "result" not in payload:
             raise RuntimeError(
-                f"RPC error from {rpc_url} (getTransaction): {payload.get('error')}"
+                f"RPC error from {active_url[0]} (getTransaction): {payload.get('error')}"
             )
         result = payload["result"]
         if result is None:
             return None
         if not isinstance(result, dict):
-            raise RuntimeError(f"Malformed getTransaction result from {rpc_url}")
+            raise RuntimeError(f"Malformed getTransaction result from {active_url[0]}")
         return result
 
     def get_signatures_for_address(
@@ -337,10 +475,10 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
             "method": "getSignaturesForAddress",
             "params": [address, opts],
         }
-        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
+        payload = _post(body)
         if "error" in payload or not isinstance(payload.get("result"), list):
             raise RuntimeError(
-                f"RPC error from {rpc_url} (getSignaturesForAddress): {payload.get('error')}"
+                f"RPC error from {active_url[0]} (getSignaturesForAddress): {payload.get('error')}"
             )
         return payload["result"]
 
@@ -350,10 +488,10 @@ def make_solana_rpc_fetcher(rpc_url: str, *, max_response_bytes: int = MAX_RPC_R
             "id": 1,
             "method": "getFirstAvailableBlock",
         }
-        payload = _post_rpc_json(rpc_url, body, max_bytes=max_response_bytes)
+        payload = _post(body)
         if "error" in payload or not isinstance(payload.get("result"), int):
             raise RuntimeError(
-                f"RPC error from {rpc_url} (getFirstAvailableBlock): {payload.get('error')}"
+                f"RPC error from {active_url[0]} (getFirstAvailableBlock): {payload.get('error')}"
             )
         return payload["result"]
 

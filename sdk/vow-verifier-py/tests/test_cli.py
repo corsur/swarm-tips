@@ -367,3 +367,133 @@ def test_med_21_malformed_non_null_account_value_raises_instead_of_account_close
     monkeypatch.setattr("sys.argv", ["vow-verify", str(att_file)])
     assert main() == 2
     assert "account_closed" not in capsys.readouterr().out
+
+
+def test_p1_03_retry_after_and_exponential_backoff_on_429_and_5xx(monkeypatch):
+    sleeps: list[float] = []
+    urls: list[str] = []
+    responses = [
+        ("err", 429, {"Retry-After": "2"}),
+        ("err", 502, {}),
+        ("err", 504, {}),
+        ("ok", 200, {"jsonrpc": "2.0", "id": 1, "result": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"}),
+    ]
+    idx = [0]
+
+    def fake_open(req, timeout=None):
+        urls.append(req.full_url)
+        kind, status, data = responses[idx[0]]
+        idx[0] += 1
+        if kind == "err":
+            raise urllib.error.HTTPError(req.full_url, status, f"HTTP {status}", hdrs=data, fp=None)
+        return _FakeResponse(data, status=status)
+
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", fake_open)
+    monkeypatch.setattr(cli_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(cli_mod.random, "random", lambda: 1.0)
+
+    fetch = make_solana_rpc_fetcher("https://custom-rpc.example")
+    assert fetch.get_genesis_hash() == "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+    assert urls == ["https://custom-rpc.example"] * 4
+    # Attempt 0: Retry-After=2.0s; Attempt 1: 0.2 * 2^1 * 1.0 = 0.4s; Attempt 2: 0.2 * 2^2 * 1.0 = 0.8s
+    assert sleeps == pytest.approx([2.0, 0.4, 0.8])
+
+
+def test_p1_03_retry_after_http_date_and_clamp_and_max_4_attempts(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import email.utils
+
+    sleeps: list[float] = []
+    future_hdr = email.utils.format_datetime(datetime.now(timezone.utc) + timedelta(seconds=3))
+    responses = [
+        (429, {"Retry-After": future_hdr}),
+        (429, {"Retry-After": "99999"}),
+        (503, {}),
+        (503, {}),
+    ]
+    idx = [0]
+
+    def fake_open(req, timeout=None):
+        status, hdrs = responses[idx[0]]
+        idx[0] += 1
+        raise urllib.error.HTTPError(req.full_url, status, f"HTTP {status}", hdrs=hdrs, fp=None)
+
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", fake_open)
+    monkeypatch.setattr(cli_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(cli_mod.random, "random", lambda: 0.0)
+
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        cli_mod._post_rpc_json("https://custom-rpc.example", {"jsonrpc": "2.0", "id": 1, "method": "getGenesisHash"})
+    assert idx[0] == 4
+    assert len(sleeps) == 3
+    assert 0.5 <= sleeps[0] <= 4.0
+    assert sleeps[1] == pytest.approx(10.0)
+    assert sleeps[2] == pytest.approx(0.4)  # 0.2 * 2^2 * 0.5
+
+
+def test_p1_03_mainnet_default_429_fails_over_to_publicnode_and_sticks(monkeypatch):
+    sleeps: list[float] = []
+    urls: list[str] = []
+    mainnet_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+
+    def fake_open(req, timeout=None):
+        urls.append(req.full_url)
+        if req.full_url.startswith(cli_mod.DEFAULT_SOLANA_MAINNET_RPC):
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", hdrs={"Retry-After": "5"}, fp=None
+            )
+        assert req.full_url == cli_mod.FALLBACK_SOLANA_MAINNET_RPC
+        return _FakeResponse({"jsonrpc": "2.0", "id": 1, "result": mainnet_hash})
+
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", fake_open)
+    monkeypatch.setattr(cli_mod.time, "sleep", lambda s: sleeps.append(s))
+
+    fetch = make_solana_rpc_fetcher(f"{cli_mod.DEFAULT_SOLANA_MAINNET_RPC}/")
+    assert fetch.get_genesis_hash() == mainnet_hash
+    # Subsequent call sticks to publicnode directly without re-hitting rate-limited primary
+    assert fetch.get_genesis_hash() == mainnet_hash
+    assert urls == [
+        f"{cli_mod.DEFAULT_SOLANA_MAINNET_RPC}/",
+        cli_mod.FALLBACK_SOLANA_MAINNET_RPC,
+        cli_mod.FALLBACK_SOLANA_MAINNET_RPC,
+    ]
+    assert sleeps == []
+
+
+def test_p1_03_devnet_and_non_retryable_400_do_not_fail_over_or_retry(monkeypatch):
+    sleeps: list[float] = []
+    urls: list[str] = []
+    devnet_hash = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+    call = [0]
+
+    def fake_devnet_open(req, timeout=None):
+        urls.append(req.full_url)
+        call[0] += 1
+        if call[0] == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", hdrs={"Retry-After": "1"}, fp=None
+            )
+        return _FakeResponse({"jsonrpc": "2.0", "id": 1, "result": devnet_hash})
+
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", fake_devnet_open)
+    monkeypatch.setattr(cli_mod.time, "sleep", lambda s: sleeps.append(s))
+
+    fetch = make_solana_rpc_fetcher("https://api.devnet.solana.com")
+    assert fetch.get_genesis_hash() == devnet_hash
+    assert urls == ["https://api.devnet.solana.com", "https://api.devnet.solana.com"]
+    assert sleeps == pytest.approx([1.0])
+
+    # Non-retryable HTTP 400 fails on attempt 1 with zero sleeps
+    bad_calls = [0]
+    bad_sleeps: list[float] = []
+
+    def fake_400(req, timeout=None):
+        bad_calls[0] += 1
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", hdrs={}, fp=None)
+
+    monkeypatch.setattr(cli_mod._RPC_OPENER, "open", fake_400)
+    monkeypatch.setattr(cli_mod.time, "sleep", lambda s: bad_sleeps.append(s))
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        make_solana_rpc_fetcher("https://custom-rpc.example")("acct")
+    assert bad_calls[0] == 1
+    assert bad_sleeps == []

@@ -263,6 +263,12 @@ const EXTERNAL_EGRESS_SCRIPT_MAX_RESPONSE_BYTES: usize = 116 * 1024;
 const EXTERNAL_EGRESS_REST_TIMEOUT_SECS: u64 = 20;
 /// HTTP timeout for in-script `external_fetch` egress calls (`10s`, strictly `< 15s` script cap) (`P4-H4`).
 const EXTERNAL_EGRESS_SCRIPT_TIMEOUT_SECS: u64 = 10;
+/// Safety margin subtracted from `channel.egress_timeout()` when forwarding `timeout_ms`
+/// to `mcp-external-egress` so upstream timeouts return structured `504` envelopes before
+/// `mcp-server`'s HTTP client times out and triggers fail-safe settlement (Track 1D Bug #1).
+const EXTERNAL_EGRESS_UPSTREAM_TIMEOUT_HEADROOM_MS: u64 = 2_000;
+/// Maximum accepted length of optional `idempotency_key` on external fetch requests (bytes).
+const MAX_EXTERNAL_IDEMPOTENCY_KEY_BYTES: usize = 128;
 /// Widened retry backoff schedule inside detached settle/refund tasks (`P4-H4`).
 const PREPAID_SETTLE_RETRY_BACKOFFS_MS: [u64; 5] = [0, 100, 300, 1_000, 2_500];
 /// Max simultaneous active `external_fetch` calls per `WalletVerified` wallet (`P4-H6`).
@@ -675,6 +681,10 @@ pub struct CodeExternalFetchRequest {
     /// Passing Bucket 1 (`"proven_compute"`) returns `403 bucket_mismatch`.
     #[serde(default)]
     pub bucket: Option<String>,
+    /// Optional idempotency key (`1..=128` chars) forwarded to `mcp-external-egress` for bounded
+    /// 5-minute replay protection preventing double-billing on retries after `504` timeouts.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 /// Response returned by `POST /v1/code/external-fetch` and `swarm.call("external_fetch", ...)`.
@@ -859,6 +869,8 @@ pub struct CodeModeRateLimiters {
     active_egress_by_wallet: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     egress_global_slots: Arc<Semaphore>,
     sandbox_url: Option<String>,
+    sandbox_ed25519_signing_key: Option<Arc<ed25519_dalek::SigningKey>>,
+    sandbox_ed25519_signing_key_err: Option<String>,
     egress_url: Option<String>,
     egress_internal_token: Option<String>,
     shillbot_internal_api_key: Option<String>,
@@ -910,17 +922,51 @@ impl CodeModeRateLimiters {
         let resolved_shillbot_key = clean_opt(shillbot_internal_api_key)
             .or_else(|| env_non_empty("SHILLBOT_INTERNAL_API_KEY"))
             .or_else(|| env_non_empty("SHILLBOT_API_KEY"));
-        Self::with_config(
+        let mut limiters = Self::with_config(
             sandbox_url,
             egress_url,
             resolved_egress_token,
             resolved_shillbot_key,
-        )
+        );
+        if let Some(raw_seed) =
+            env_non_empty(mcp_code_sandbox::auth::ENV_SANDBOX_CALLER_ED25519_SEED)
+        {
+            limiters = limiters.with_sandbox_ed25519_seed(raw_seed);
+        }
+        limiters
     }
 
     pub fn with_sandbox_url(mut self, url: impl Into<String>) -> Self {
         let trimmed = url.into().trim().to_string();
         self.sandbox_url = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Configure the 32-byte hex or base64 Ed25519 seed (`SANDBOX_CALLER_ED25519_SEED`)
+    /// used to sign outbound `mcp-code-sandbox` requests (`P1-01`).
+    pub fn with_sandbox_ed25519_seed(mut self, seed: impl Into<String>) -> Self {
+        let raw = seed.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.sandbox_ed25519_signing_key = None;
+            self.sandbox_ed25519_signing_key_err = None;
+        } else {
+            match mcp_code_sandbox::auth::parse_ed25519_signing_key(trimmed) {
+                Ok(sk) => {
+                    self.sandbox_ed25519_signing_key = Some(Arc::new(sk));
+                    self.sandbox_ed25519_signing_key_err = None;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        service = "mcp-server",
+                        error = %err,
+                        "invalid SANDBOX_CALLER_ED25519_SEED; sandbox signing will fail closed"
+                    );
+                    self.sandbox_ed25519_signing_key = None;
+                    self.sandbox_ed25519_signing_key_err = Some(err);
+                }
+            }
+        }
         self
     }
 
@@ -1001,6 +1047,8 @@ impl CodeModeRateLimiters {
             active_egress_by_wallet: Arc::new(std::sync::Mutex::new(HashMap::new())),
             egress_global_slots: Arc::new(Semaphore::new(MAX_EXTERNAL_EGRESS_CONCURRENT_GLOBAL)),
             sandbox_url,
+            sandbox_ed25519_signing_key: None,
+            sandbox_ed25519_signing_key_err: None,
             egress_url,
             egress_internal_token,
             shillbot_internal_api_key,
@@ -1015,6 +1063,15 @@ impl CodeModeRateLimiters {
 
     pub fn sandbox_url(&self) -> Option<&str> {
         self.sandbox_url.as_deref()
+    }
+
+    pub fn sandbox_ed25519_signing_key(
+        &self,
+    ) -> Result<Option<Arc<ed25519_dalek::SigningKey>>, &str> {
+        if let Some(ref err) = self.sandbox_ed25519_signing_key_err {
+            return Err(err.as_str());
+        }
+        Ok(self.sandbox_ed25519_signing_key.clone())
     }
 
     pub fn egress_url(&self) -> Option<&str> {
@@ -1950,6 +2007,7 @@ pub fn render_surface_dts(surface: Surface, show_testnet: bool) -> String {
     out.push_str("  headers?: Record<string, string>;\n");
     out.push_str("  max_cost_micro_usdc?: number;\n");
     out.push_str("  bucket?: \"prepaid_x402_usdc\";\n");
+    out.push_str("  idempotency_key?: string;\n");
     out.push_str("}\n");
     out.push_str("export interface CodeExternalFetchResponse {\n");
     out.push_str("  ok: boolean;\n");
@@ -3338,15 +3396,38 @@ pub(crate) async fn execute_code_script(
     let parts_arc = Arc::new(parts.clone());
     let mcp_clone = mcp.clone();
 
+    let sandbox_signing_key = match mcp.code_mode_limiters().sandbox_ed25519_signing_key() {
+        Ok(k) => k,
+        Err(err_msg) => {
+            tracing::error!(
+                service = "mcp-server",
+                error = %err_msg,
+                "invalid sandbox Ed25519 signing seed configuration"
+            );
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                CodeModeQuotaError::from_tier(
+                    tier,
+                    "sandbox_auth_misconfigured",
+                    "Sandbox request signing is misconfigured on this instance.".to_string(),
+                    false,
+                    0,
+                    None,
+                ),
+            ));
+        }
+    };
+
     let outer_timeout =
         Duration::from_millis(wall_clock_ms.saturating_add(SANDBOX_OUTER_TIMEOUT_MARGIN_MS));
     let run_state_cb = Arc::clone(&run_state);
 
     let sandbox_res = tokio::time::timeout(
         outer_timeout,
-        SandboxClient::run_with_id(
+        SandboxClient::run_with_id_and_signing_key(
             &sandbox_url,
             oidc_token.as_deref(),
+            sandbox_signing_key.as_deref(),
             start_req,
             move |call_id: String, tool_name: String, args_val: serde_json::Value| {
                 let run_state = Arc::clone(&run_state_cb);
@@ -4172,6 +4253,16 @@ impl ExternalFetchChannel {
             Self::InScript => Duration::from_secs(EXTERNAL_EGRESS_SCRIPT_TIMEOUT_SECS),
         }
     }
+
+    pub(crate) const fn upstream_timeout_ms(self) -> u64 {
+        let client_ms = self.egress_timeout().as_millis() as u64;
+        let candidate = client_ms.saturating_sub(EXTERNAL_EGRESS_UPSTREAM_TIMEOUT_HEADROOM_MS);
+        if candidate < 1_000 {
+            1_000
+        } else {
+            candidate
+        }
+    }
 }
 
 type ExternalFetchInternalResult =
@@ -4232,6 +4323,13 @@ fn sanitized_egress_error_message(code: &str, status: StatusCode, refunded: bool
         }
         "response_too_large" => "Upstream provider response exceeded maximum allowed size",
         "upstream_timeout" => "Upstream external provider timed out",
+        "upstream_rate_limited" => "Upstream external provider rate-limited the request",
+        "upstream_auth_error" => "Upstream external provider rejected authentication",
+        "upstream_server_error" => "Upstream external provider returned a server error",
+        "provider_circuit_open" => "External provider circuit breaker is temporarily open",
+        "idempotency_conflict" => {
+            "idempotency_key was already used with a different request payload"
+        }
         "upstream_dns_error" | "upstream_error" => "Upstream external provider request failed",
         "invalid_request" | "invalid_url" => "External egress request was invalid",
         "provider_not_configured" | "provider_unconfigured" | "auth_misconfigured" => {
@@ -4764,6 +4862,35 @@ pub(crate) async fn execute_external_fetch_with_identity(
         ));
     }
 
+    let validated_idempotency_key: Option<String> = match req.idempotency_key.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_EXTERNAL_IDEMPOTENCY_KEY_BYTES
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Box::new(CodeModeQuotaError::with_recovery(
+                        tier,
+                        "invalid_request",
+                        format!(
+                            "idempotency_key must be 1..={MAX_EXTERNAL_IDEMPOTENCY_KEY_BYTES} non-control characters"
+                        ),
+                        false,
+                        MAX_EXTERNAL_IDEMPOTENCY_KEY_BYTES,
+                        None,
+                        "Pass a non-empty printable ASCII/UTF-8 `idempotency_key` (<= 128 bytes) or omit it.",
+                        None,
+                    )),
+                    0,
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+
     // 4. Require configured isolated egress URL & internal prepaid ledger key (fail closed,
     //    sanitized messages without leaking secret env-var names — `P4-M7`).
     let Some(egress_url) = mcp.code_mode_limiters().egress_url().map(str::to_string) else {
@@ -4872,7 +4999,8 @@ pub(crate) async fn execute_external_fetch_with_identity(
         .egress_internal_token()
         .map(str::to_string);
     let call_url = format!("{}/v1/egress/call", egress_url.trim_end_matches('/'));
-    let outbound_payload = serde_json::json!({
+    let has_idempotency_key = validated_idempotency_key.is_some();
+    let mut outbound_payload = serde_json::json!({
         "provider_id": provider_id,
         "method": method,
         "path": path,
@@ -4881,7 +5009,17 @@ pub(crate) async fn execute_external_fetch_with_identity(
         "headers": req.headers,
         "max_cost_micro_usdc": max_cost_micro_usdc,
         "max_response_bytes": channel.max_response_bytes(),
+        "timeout_ms": channel.upstream_timeout_ms(),
+        "caller_id": wallet,
     });
+    if let (Some(obj), Some(idem_key)) =
+        (outbound_payload.as_object_mut(), validated_idempotency_key)
+    {
+        obj.insert(
+            "idempotency_key".to_string(),
+            serde_json::Value::String(idem_key),
+        );
+    }
     let mcp_task = mcp.clone();
     let (tx, rx) = tokio::sync::oneshot::channel::<ExternalFetchInternalResult>();
 
@@ -4891,6 +5029,8 @@ pub(crate) async fn execute_external_fetch_with_identity(
             egress_url,
             call_url,
             provider_id,
+            method,
+            has_idempotency_key,
             outbound_payload,
             explicit_token,
             shillbot_key,
@@ -4934,6 +5074,8 @@ async fn run_detached_egress_and_settlement(
     egress_url: String,
     call_url: String,
     provider_id: String,
+    method: String,
+    has_idempotency_key: bool,
     outbound_payload: serde_json::Value,
     explicit_token: Option<String>,
     shillbot_key: String,
@@ -5034,17 +5176,20 @@ async fn run_detached_egress_and_settlement(
                     "transport_failure_after_dispatch",
                 )
                 .await;
-                let (status, code, msg) = if err.is_timeout() {
+                let (status, code, msg, retryable) = if err.is_timeout() {
+                    let retryable = method != "POST" || has_idempotency_key;
                     (
                         StatusCode::GATEWAY_TIMEOUT,
                         "egress_timeout",
                         "External egress request timed out after dispatch.",
+                        retryable,
                     )
                 } else {
                     (
                         StatusCode::BAD_GATEWAY,
                         "egress_transport_error",
                         "External egress request failed after dispatch.",
+                        true,
                     )
                 };
                 return Err((
@@ -5053,9 +5198,9 @@ async fn run_detached_egress_and_settlement(
                         tier,
                         code,
                         msg.to_string(),
-                        true,
+                        retryable,
                         0,
-                        Some(2),
+                        retryable.then_some(2),
                     )),
                     max_cost_micro_usdc,
                 ));
@@ -5157,13 +5302,21 @@ async fn run_detached_egress_and_settlement(
             .and_then(|v| v.as_u64());
         let is_non_json_gfe_403 = egress_status == StatusCode::FORBIDDEN && parsed.is_none();
 
-        // P4-H5: ONLY refund 100% when egress explicitly reports `upstream_dispatched == Some(false)`
-        // (or Cloud Run GFE/auth middleware rejected with 401 / non-JSON 403 before dispatch).
-        // Whenever `upstream_dispatched == Some(true)` or status is 502/504/unknown, SETTLE!
-        let should_refund = match upstream_dispatched {
-            Some(false) => true,
-            Some(true) => false,
-            None => egress_status == StatusCode::UNAUTHORIZED || is_non_json_gfe_403,
+        // P4-H5 / Track 1D Bug #1:
+        // 1. Check `error_actual_cost == Some(0)` FIRST (before `upstream_dispatched == Some(true)`)
+        //    so non-billed upstream `401/403/429/5xx` errors and open circuit breakers refund 100%
+        //    instead of settling `max_cost_micro_usdc`!
+        // 2. Otherwise refund when `upstream_dispatched == Some(false)` (or Cloud Run GFE/auth
+        //    rejected with 401 / non-JSON 403 before dispatch).
+        // 3. Otherwise (dispatched with non-zero/absent cost, or unknown 502/504) SETTLE!
+        let should_refund = if error_actual_cost == Some(0) {
+            true
+        } else {
+            match upstream_dispatched {
+                Some(false) => true,
+                Some(true) => false,
+                None => egress_status == StatusCode::UNAUTHORIZED || is_non_json_gfe_403,
+            }
         };
 
         let charged = if should_refund {
@@ -7942,6 +8095,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &sess_parts,
         )
@@ -7961,6 +8115,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: Some("proven_compute".into()),
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -7982,6 +8137,7 @@ mod tests {
                 headers: bad_headers,
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -8001,6 +8157,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -8021,6 +8178,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(10_000),
                 bucket: Some(BUCKET_PREPAID_X402_USDC.into()),
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -8055,6 +8213,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(8_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -8081,6 +8240,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(50_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -8522,6 +8682,7 @@ mod tests {
             ExternalFetchChannel::InScript.egress_timeout(),
             Duration::from_secs(10)
         );
+        assert_eq!(ExternalFetchChannel::InScript.upstream_timeout_ms(), 8_000);
         assert!(
             ExternalFetchChannel::InScript.egress_timeout().as_millis()
                 < u128::from(HARD_MAX_WALL_CLOCK_MS)
@@ -8530,6 +8691,7 @@ mod tests {
             ExternalFetchChannel::Rest.egress_timeout(),
             Duration::from_secs(20)
         );
+        assert_eq!(ExternalFetchChannel::Rest.upstream_timeout_ms(), 18_000);
         assert_eq!(
             PREPAID_SETTLE_RETRY_BACKOFFS_MS,
             [0, 100, 300, 1_000, 2_500]
@@ -8604,6 +8766,7 @@ mod tests {
                     headers: BTreeMap::new(),
                     max_cost_micro_usdc: Some(10_000),
                     bucket: None,
+                    idempotency_key: None,
                 },
                 &wv_parts,
             );
@@ -8719,6 +8882,7 @@ mod tests {
             headers: BTreeMap::new(),
             max_cost_micro_usdc: Some(max_cost),
             bucket: None,
+            idempotency_key: None,
         };
 
         // 1. 502 { response_too_large, upstream_dispatched: true, actual_cost: 10_000 } -> SETTLE (NOT refund)!
@@ -9072,6 +9236,7 @@ mod tests {
                 headers: BTreeMap::from([("X-Shillbot-Admin".into(), "1".into())]),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -9092,6 +9257,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -9113,6 +9279,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -9138,6 +9305,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &wv_parts,
         )
@@ -9170,6 +9338,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &unconf_parts,
         )
@@ -9204,6 +9373,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &no_key_parts,
         )
@@ -9239,6 +9409,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &dead_ledger_parts,
         )
@@ -9329,6 +9500,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: None,
+                idempotency_key: None,
             },
             &unfunded_parts,
         )
@@ -9351,6 +9523,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 max_cost_micro_usdc: Some(5_000),
                 bucket: Some(BUCKET_PREPAID_X402_USDC.into()),
+                idempotency_key: None,
             },
             &evm_parts,
         )

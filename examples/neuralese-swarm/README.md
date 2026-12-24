@@ -98,7 +98,7 @@ uv run --directory examples/neuralese-swarm --extra bench neuralese coop-suite \
   --out-dir /tmp/coop_latent_suite
 
 # Behavioral-economics & v2.1 two-sided typicality shell-evasion replication (`--mode gate0-screen` / `--mode tier1-econ`):
-# Reproduces the published v2.0/v2.1 study (Zenodo 10.5281/zenodo.25442243; study docs in coordination-app `research/neuralese-behavioral-econ/`):
+# Reproduces the published v2.0/v2.1/v2.2 study (Zenodo 10.5281/zenodo.25584222; all versions 10.5281/zenodo.25225661):
 uv run --directory examples/neuralese-swarm --extra bench python3 neuralese_econ_suite.py --help
 ```
 

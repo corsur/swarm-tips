@@ -2,16 +2,11 @@ name: Reputation E2E (devnet)
 
 # Automated, SOL-FREE end-to-end test of the reputation / credit-web path. This
 # is the AGENT-facing e2e: agents consume swarm.tips through the MCP server, so
-# it boots the real mcp-server pointed at devnet and drives the /mcp transport
-# (not a browser), asserting READ-ONLY against the permanent dogfood extension
-# on devnet. It creates no on-chain state and spends NO SOL — safe to run on
-# every push. The write path (submit/attest/default + bond conservation) is
-# covered by the program's free localnet anchor tests.
-#
-# Requires (repo settings): vars.GCP_WORKLOAD_IDENTITY_PROVIDER /
-# vars.GCP_SERVICE_ACCOUNT — so the mcp-server boots its Firestore client via
-# ADC at startup (the reputation tools themselves read devnet directly). No
-# wallet/secret needed; nothing is signed.
+# it boots the real mcp-server pointed at devnet + a hermetic local Docker
+# Firestore emulator and drives the /mcp transport (not a browser), asserting
+# READ-ONLY against the permanent dogfood extension on devnet and seeded
+# EigenTrust / catalog fixtures in the emulator. Zero GCP credentials or
+# production Firestore permissions are required, and NO SOL is spent.
 
 on:
   push:
@@ -38,17 +33,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Authenticate to GCP
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-
-      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -65,7 +51,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Run the MCP reputation e2e (boots devnet server, drives /mcp read-only, tears down)
+      - name: Run the MCP reputation e2e (boots devnet server + Firestore emulator, drives /mcp read-only, tears down)
         run: bash scripts/e2e/run-mcp-reputation-devnet.sh
         env:
-          GCP_PROJECT_ID: coordination-game-prod
+          USE_FIRESTORE_EMULATOR: "1"
+          GCP_PROJECT_ID: demo-swarm-reputation-e2e

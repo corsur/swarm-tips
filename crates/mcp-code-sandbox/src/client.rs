@@ -164,9 +164,37 @@ impl SandboxClient {
 
     /// Execute `start`, passing `(call_id, tool_name, args)` into `on_tool_call` so callers can
     /// correlate per-call metadata (such as deduplication tags) strictly by `call_id` (`P3-L3`).
+    ///
+    /// Automatically attaches `X-Sandbox-Timestamp` and `X-Sandbox-Signature` headers when
+    /// `SANDBOX_CALLER_ED25519_SEED` is configured in the environment.
     pub async fn run_with_id<F, Fut>(
         endpoint_url: &str,
         bearer_id_token: Option<&str>,
+        start: StartRequest,
+        on_tool_call: F,
+    ) -> Result<SandboxRunOutcome>
+    where
+        F: Fn(String, String, Value) -> Fut + Sync,
+        Fut: Future<Output = Result<Value, String>> + Send,
+    {
+        let env_signing_key = crate::auth::signing_key_from_env().map_err(anyhow::Error::msg)?;
+        Self::run_with_id_and_signing_key(
+            endpoint_url,
+            bearer_id_token,
+            env_signing_key.as_ref(),
+            start,
+            on_tool_call,
+        )
+        .await
+    }
+
+    /// Execute `start` with an explicit optional Ed25519 caller signing key (`P1-01`),
+    /// attaching `X-Sandbox-Timestamp` and `X-Sandbox-Signature` alongside any Cloud Run IAM
+    /// `Authorization: Bearer` OIDC token.
+    pub async fn run_with_id_and_signing_key<F, Fut>(
+        endpoint_url: &str,
+        bearer_id_token: Option<&str>,
+        signing_key: Option<&ed25519_dalek::SigningKey>,
         mut start: StartRequest,
         on_tool_call: F,
     ) -> Result<SandboxRunOutcome>
@@ -238,6 +266,25 @@ impl SandboxClient {
                 .context("invalid bearer_id_token header value")?;
             value.set_sensitive(true);
             req.headers_mut().insert(AUTHORIZATION, value);
+        }
+
+        if let Some(sk) = signing_key {
+            let method = req.method().as_str().to_string();
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("/")
+                .to_string();
+            let ts = crate::auth::current_unix_secs();
+            crate::auth::attach_signature_headers(
+                req.headers_mut(),
+                sk,
+                &method,
+                &path_and_query,
+                &[],
+                ts,
+            )?;
         }
 
         let overall_timeout =

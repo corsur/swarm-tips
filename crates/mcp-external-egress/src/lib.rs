@@ -24,15 +24,18 @@ pub mod router;
 pub use registry::{
     compute_request_cost_micro_usdc, default_provider_specs, validate_relative_path, AuthInjection,
     ExternalToolSpec, PathBuildError, ProviderRegistry, RegisteredProvider, RegistryError,
-    SecretStore, MAX_EGRESS_REDIRECTS, MAX_EGRESS_REQ_BYTES, MAX_EGRESS_RESP_BYTES,
-    MAX_QUERY_PARAMS, MAX_TAVILY_EXTRACT_URLS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    SecretStore, DEFAULT_PROVIDER_MAX_CONCURRENT, MAX_EGRESS_REDIRECTS, MAX_EGRESS_REQ_BYTES,
+    MAX_EGRESS_RESP_BYTES, MAX_PROVIDER_MAX_CONCURRENT, MAX_QUERY_PARAMS, MAX_TAVILY_EXTRACT_URLS,
+    MAX_TIMEOUT_MS, MIN_PROVIDER_MAX_CONCURRENT, MIN_TIMEOUT_MS,
 };
 pub use router::{
     build_router, resolve_max_concurrent_calls, resolve_max_concurrent_calls_from,
     EgressAuthConfig, EgressCallRequest, EgressCallResponse, EgressState, ErrorEnvelope,
-    HealthResponse, OidcVerifierConfig, ALLOWED_CALLER_HEADERS, DEFAULT_MAX_CONCURRENT_CALLS,
-    EGRESS_USER_AGENT, GOOGLE_OIDC_JWKS_URL, MAX_CALLER_HEADERS, MAX_CONCURRENT_CALLS,
-    MAX_HTTP_ENVELOPE_BYTES, MIN_CONCURRENT_CALLS, SERVICE_NAME,
+    HealthResponse, OidcVerifierConfig, ALLOWED_CALLER_HEADERS, CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+    CIRCUIT_BREAKER_OPEN_DURATION, DEFAULT_MAX_CONCURRENT_CALLS, EGRESS_USER_AGENT,
+    GOOGLE_OIDC_JWKS_URL, IDEMPOTENCY_CACHE_MAX_ENTRIES, IDEMPOTENCY_CACHE_TTL, MAX_CALLER_HEADERS,
+    MAX_CALLER_ID_BYTES, MAX_CONCURRENT_CALLS, MAX_HTTP_ENVELOPE_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
+    MIN_CONCURRENT_CALLS, SERVICE_NAME,
 };
 
 fn resolve_bind_addr() -> Result<std::net::SocketAddr, String> {
@@ -83,10 +86,16 @@ pub async fn run_server_from_env() -> Result<(), String> {
 
     let registry = ProviderRegistry::default_registry()
         .map_err(|err| format!("failed to validate default external provider registry: {err}"))?;
-    let max_concurrent_calls = resolve_max_concurrent_calls();
+    let explicit_max_concurrent = std::env::var("EGRESS_MAX_CONCURRENT_CALLS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|raw| resolve_max_concurrent_calls_from(Some(&raw)));
     let providers = registry.provider_ids();
-    let state = EgressState::new(registry, SecretStore::from_process_env(), auth.clone())
-        .with_max_concurrent_calls(max_concurrent_calls);
+    let mut state = EgressState::new(registry, SecretStore::from_process_env(), auth.clone());
+    if let Some(max_concurrent) = explicit_max_concurrent {
+        state = state.with_max_concurrent_calls(max_concurrent);
+    }
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
@@ -96,7 +105,7 @@ pub async fn run_server_from_env() -> Result<(), String> {
     tracing::info!(
         %bind_addr,
         ?auth,
-        max_concurrent_calls,
+        per_provider_max_concurrent_override = ?explicit_max_concurrent,
         provider_count = providers.len(),
         ?providers,
         "mcp-external-egress listening"
@@ -148,6 +157,7 @@ mod tests {
                 name: "X-Provider-Token".to_string(),
             }),
             max_redirects: 3,
+            max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
         }
     }
 
@@ -675,6 +685,7 @@ mod tests {
                 auth_required: false,
                 auth_injection: None,
                 max_redirects: 0,
+                max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
             };
             assert!(
                 ProviderRegistry::from_specs(vec![spec]).is_err(),
@@ -697,6 +708,7 @@ mod tests {
             auth_required: false,
             auth_injection: None,
             max_redirects: 0,
+            max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
         };
         assert!(matches!(
             ProviderRegistry::from_specs(vec![mismatched]),
@@ -1049,6 +1061,7 @@ mod tests {
             auth_required: false,
             auth_injection: Some(AuthInjection::Bearer),
             max_redirects: 3,
+            max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
         };
         let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(vec![spec], mock_port)
             .expect("registry");
@@ -1699,12 +1712,13 @@ mod tests {
         let mock = MockServer::start().await;
         let mock_port = mock.address().port();
 
-        // Upstream reflects active secret in both JSON error body and plain text body.
+        // Upstream reflects active secret in both JSON error body (400) and plain text body (404),
+        // AND in non-billed upstream 401/500 responses (which map to 502 $0 without leaking secret!).
         Mock::given(method("GET"))
             .and(path("/v1/echo-json"))
             .and(header("x-provider-token", "srv-secret-trimmed"))
-            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-                "upstream_error": "rejected key srv-secret-trimmed for quota"
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "upstream_error": "rejected key srv-secret-trimmed for bad query"
             })))
             .mount(&mock)
             .await;
@@ -1713,9 +1727,18 @@ mod tests {
             .and(path("/v1/echo-text"))
             .and(header("x-provider-token", "srv-secret-trimmed"))
             .respond_with(
-                ResponseTemplate::new(500)
-                    .set_body_string("upstream debug dump: token=srv-secret-trimmed failed"),
+                ResponseTemplate::new(404)
+                    .set_body_string("upstream debug dump: token=srv-secret-trimmed missing"),
             )
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/echo-401"))
+            .and(header("x-provider-token", "srv-secret-trimmed"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "upstream_error": "invalid token srv-secret-trimmed"
+            })))
             .mount(&mock)
             .await;
 
@@ -1743,7 +1766,7 @@ mod tests {
         assert!(!json_body.body.get().contains("srv-secret-trimmed"));
         assert_eq!(
             json_body.body_as_value().unwrap(),
-            serde_json::json!({ "upstream_error": "rejected key [REDACTED] for quota" })
+            serde_json::json!({ "upstream_error": "rejected key [REDACTED] for bad query" })
         );
 
         let text_resp = client
@@ -1761,8 +1784,24 @@ mod tests {
         assert!(!text_body.body.get().contains("srv-secret-trimmed"));
         assert_eq!(
             text_body.body_as_value().unwrap(),
-            serde_json::Value::String("upstream debug dump: token=[REDACTED] failed".to_string())
+            serde_json::Value::String("upstream debug dump: token=[REDACTED] missing".to_string())
         );
+
+        let auth_fail_resp = client
+            .post(format!("{egress_url}/v1/egress/call"))
+            .json(&serde_json::json!({
+                "provider_id": "mock_provider",
+                "method": "GET",
+                "path": "/v1/echo-401"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_fail_resp.status(), 502);
+        let auth_fail_env: ErrorEnvelope = auth_fail_resp.json().await.unwrap();
+        assert!(!auth_fail_env.message.contains("srv-secret-trimmed"));
+        assert!(auth_fail_env.upstream_dispatched);
+        assert_eq!(auth_fail_env.actual_cost_micro_usdc, Some(0));
 
         handle.abort();
     }

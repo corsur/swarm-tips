@@ -218,12 +218,27 @@ impl GameApiProxy {
     }
 
     /// Join the cross-chain queue (proxies game-api's internal endpoint).
+    #[cfg(test)]
     pub async fn xqueue_join(
         &self,
         wallet: &crate::session_binding::VerifiedWallet,
         chain: &str,
         session_key: &str,
         tournament_id: u64,
+    ) -> Result<game_api_client::XQueueResponse, McpServiceError> {
+        self.xqueue_join_with_region(wallet, chain, session_key, tournament_id, None)
+            .await
+    }
+
+    /// Join the cross-chain queue while propagating the caller's edge
+    /// `X-Client-Region` header (when present) to `game-api`.
+    pub async fn xqueue_join_with_region(
+        &self,
+        wallet: &crate::session_binding::VerifiedWallet,
+        chain: &str,
+        session_key: &str,
+        tournament_id: u64,
+        client_region: Option<&str>,
     ) -> Result<game_api_client::XQueueResponse, McpServiceError> {
         let request = game_api_client::XQueueJoinRequest {
             wallet: wallet.as_str(),
@@ -237,6 +252,22 @@ impl GameApiProxy {
             is_internal: Some(false),
         };
         let bearer = self.internal_bearer(wallet);
+        if let Some(region) = client_region.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut req = self
+                .http_client
+                .post(self.mp_url("/internal/xqueue/join"))
+                .header("X-Client-Region", region)
+                .json(&request);
+            if let Some(token) = bearer.as_deref() {
+                req = req.bearer_auth(token);
+            }
+            let val = self.send_multiplayer_json("xqueue_join", req).await?;
+            return serde_json::from_value(val).map_err(|err| {
+                McpServiceError::GameApiError(format!(
+                    "invalid JSON from game-api xqueue_join: {err}"
+                ))
+            });
+        }
         self.client
             .xqueue_join_as(&request, bearer.as_deref())
             .await
@@ -270,11 +301,25 @@ impl GameApiProxy {
 
     /// Join the same-chain EVM (EVM-vs-EVM) queue (proxies game-api's internal
     /// endpoint). No session key — same-chain gameplay is on-chain.
+    #[cfg(test)]
     pub async fn evmgame_join(
         &self,
         wallet: &crate::session_binding::VerifiedWallet,
         chain: &str,
         tournament_id: u64,
+    ) -> Result<game_api_client::XQueueResponse, McpServiceError> {
+        self.evmgame_join_with_region(wallet, chain, tournament_id, None)
+            .await
+    }
+
+    /// Join the same-chain EVM queue while propagating the caller's edge
+    /// `X-Client-Region` header (when present) to `game-api`.
+    pub async fn evmgame_join_with_region(
+        &self,
+        wallet: &crate::session_binding::VerifiedWallet,
+        chain: &str,
+        tournament_id: u64,
+        client_region: Option<&str>,
     ) -> Result<game_api_client::XQueueResponse, McpServiceError> {
         let request = game_api_client::EvmGameJoinRequest {
             wallet: wallet.as_str(),
@@ -288,6 +333,22 @@ impl GameApiProxy {
             is_internal: false,
         };
         let bearer = self.internal_bearer(wallet);
+        if let Some(region) = client_region.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut req = self
+                .http_client
+                .post(self.mp_url("/internal/evmgame/join"))
+                .header("X-Client-Region", region)
+                .json(&request);
+            if let Some(token) = bearer.as_deref() {
+                req = req.bearer_auth(token);
+            }
+            let val = self.send_multiplayer_json("evmgame_join", req).await?;
+            return serde_json::from_value(val).map_err(|err| {
+                McpServiceError::GameApiError(format!(
+                    "invalid JSON from game-api evmgame_join: {err}"
+                ))
+            });
+        }
         self.client
             .evmgame_join_as(&request, bearer.as_deref())
             .await
@@ -1982,5 +2043,47 @@ mod tests {
             }
             other => panic!("expected GameApiError, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn staked_join_proxies_propagate_x_client_region_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/internal/xqueue/join"))
+            .and(wiremock::matchers::header("x-client-region", "DE"))
+            .and(wiremock::matchers::header_exists("authorization"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "waiting" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/internal/evmgame/join"))
+            .and(wiremock::matchers::header("x-client-region", "US"))
+            .and(wiremock::matchers::header_exists("authorization"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "waiting" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let p = proxy(&server).with_internal_jwt_secret(Some("test-region-secret".to_string()));
+        let sol = crate::session_binding::VerifiedWallet::new_for_test("So1Wallet");
+        let xq = p
+            .xqueue_join_with_region(
+                &sol,
+                "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+                "0x1111111111111111111111111111111111111111",
+                3,
+                Some("DE"),
+            )
+            .await
+            .expect("xqueue_join_with_region ok");
+        assert_eq!(xq.status, "waiting");
+
+        let evm = crate::session_binding::VerifiedWallet::new_for_test("0xabc");
+        let ej = p
+            .evmgame_join_with_region(&evm, "eip155:8453", 3, Some("US"))
+            .await
+            .expect("evmgame_join_with_region ok");
+        assert_eq!(ej.status, "waiting");
     }
 }

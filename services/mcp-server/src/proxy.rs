@@ -32,6 +32,30 @@ fn network_query_suffix(network: Option<&str>) -> String {
 
 const MAX_ERROR_BODY_BYTES: usize = 65_536;
 
+/// Classify an upstream HTTP client error embedded in an orchestrator or
+/// game-api error message (`"status 404 Not Found: ..."`, `"status 403: ..."`,
+/// `"game-api returned 409 Conflict: ..."`) into its canonical MCP semantic
+/// code (`not_found`, `forbidden`, `conflict`) so caller-fixable 4xx outcomes
+/// do not collapse into `internal_error` (`reconcile_first`).
+pub(crate) fn classify_upstream_http_error(msg: &str) -> Option<(u16, &'static str)> {
+    let trimmed = msg.trim_start();
+    let rest = trimmed
+        .strip_prefix("status ")
+        .or_else(|| trimmed.strip_prefix("game-api returned "))?;
+    let status_code: u16 = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| s.len() == 3)?
+        .parse()
+        .ok()?;
+    match status_code {
+        403 => Some((403, "forbidden")),
+        404 => Some((404, "not_found")),
+        409 => Some((409, "conflict")),
+        _ => None,
+    }
+}
+
 fn require_path_segment(value: &str, field: &str) -> Result<String, McpServiceError> {
     chain_core::SafePathSegment::parse(value)
         .map(|seg| seg.as_str().to_owned())

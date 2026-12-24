@@ -20,9 +20,20 @@ pub const MAX_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_QUERY_PARAMS: usize = 64;
 /// Hard cap on redirect hops allowed for any registered provider.
 pub const MAX_EGRESS_REDIRECTS: usize = 5;
+/// Default per-provider concurrency bulkhead (`max_concurrent`) so one slow/throttled
+/// provider can never starve other providers (Track 1D Bug #3).
+pub const DEFAULT_PROVIDER_MAX_CONCURRENT: usize = 8;
+/// Minimum allowed per-provider concurrency bulkhead.
+pub const MIN_PROVIDER_MAX_CONCURRENT: usize = 1;
+/// Maximum allowed per-provider concurrency bulkhead.
+pub const MAX_PROVIDER_MAX_CONCURRENT: usize = 128;
 
 fn default_max_redirects() -> usize {
     DEFAULT_MAX_REDIRECTS
+}
+
+fn default_max_concurrent() -> usize {
+    DEFAULT_PROVIDER_MAX_CONCURRENT
 }
 
 /// How a server-side provider API key (`auth_env_var`) is injected onto outbound provider requests.
@@ -67,6 +78,10 @@ pub struct ExternalToolSpec {
     /// Maximum validated redirect hops for this provider (clamped to `<= 5`).
     #[serde(default = "default_max_redirects")]
     pub max_redirects: usize,
+    /// Per-provider concurrency bulkhead (default `8`, clamped to `1..=128`) so one slow or
+    /// throttled provider can never starve other providers.
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -286,6 +301,12 @@ impl RegisteredProvider {
 
     pub fn effective_timeout(&self) -> Duration {
         Duration::from_millis(self.spec.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS))
+    }
+
+    pub fn effective_max_concurrent(&self) -> usize {
+        self.spec
+            .max_concurrent
+            .clamp(MIN_PROVIDER_MAX_CONCURRENT, MAX_PROVIDER_MAX_CONCURRENT)
     }
 
     pub fn allows_method(&self, method: &str) -> bool {
@@ -583,10 +604,19 @@ impl ProviderRegistry {
                     reason: "timeout_ms must be > 0".to_string(),
                 });
             }
+            if spec.max_concurrent == 0 {
+                return Err(RegistryError::InvalidBounds {
+                    provider_id: spec.provider_id,
+                    reason: "max_concurrent must be > 0".to_string(),
+                });
+            }
             spec.max_req_bytes = spec.max_req_bytes.min(MAX_EGRESS_REQ_BYTES);
             spec.max_resp_bytes = spec.max_resp_bytes.min(MAX_EGRESS_RESP_BYTES);
             spec.timeout_ms = spec.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
             spec.max_redirects = spec.max_redirects.min(MAX_EGRESS_REDIRECTS);
+            spec.max_concurrent = spec
+                .max_concurrent
+                .clamp(MIN_PROVIDER_MAX_CONCURRENT, MAX_PROVIDER_MAX_CONCURRENT);
 
             // Validate auth_env_var and custom header name if configured.
             if spec.auth_required && spec.auth_env_var.is_none() {
@@ -799,6 +829,7 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
                 name: "X-Subscription-Token".to_string(),
             }),
             max_redirects: 0,
+            max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
         },
         ExternalToolSpec {
             provider_id: "tavily_search".to_string(),
@@ -815,6 +846,7 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             auth_required: true,
             auth_injection: Some(AuthInjection::Bearer),
             max_redirects: 0,
+            max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
         },
         ExternalToolSpec {
             provider_id: "coingecko_simple".to_string(),
@@ -832,6 +864,7 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
                 name: "x-cg-demo-api-key".to_string(),
             }),
             max_redirects: 0,
+            max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
         },
         ExternalToolSpec {
             provider_id: "github_public_api".to_string(),
@@ -852,6 +885,7 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             auth_required: false,
             auth_injection: Some(AuthInjection::Bearer),
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
         },
         ExternalToolSpec {
             provider_id: "arxiv_api".to_string(),
@@ -867,6 +901,7 @@ pub fn default_provider_specs() -> Vec<ExternalToolSpec> {
             auth_required: false,
             auth_injection: None,
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
         },
     ]
 }

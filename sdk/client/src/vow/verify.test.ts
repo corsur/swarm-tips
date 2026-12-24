@@ -1003,6 +1003,7 @@ function makeWireTxResponse(args: {
     data: Uint8Array;
   }>;
   logMessages: string[];
+  innerInstructions?: unknown;
   err?: unknown;
   version?: "legacy" | "v0";
 }) {
@@ -1021,6 +1022,9 @@ function makeWireTxResponse(args: {
       err: args.err ?? null,
       logMessages: args.logMessages,
       loadedAddresses: { writable: [], readonly: [] },
+      ...(args.innerInstructions !== undefined
+        ? { innerInstructions: args.innerInstructions }
+        : {}),
     },
   };
 }
@@ -1042,8 +1046,23 @@ function makeStandardVerifyTx(opts?: {
   const verificationHash = opts?.verificationHash ?? V2_CERT_DIGEST;
   const attesterIsSigner = opts?.attesterSigner ?? true;
 
+  const instructions: Array<{
+    programId: string;
+    keys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+    data: Uint8Array;
+  }> = [];
   const logs: string[] = [];
   if (opts?.m2WorkSubmitted) {
+    instructions.push({
+      programId: SHILLBOT_PROGRAM_ID,
+      keys: [
+        { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+        { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+        { pubkey: V2_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+        { pubkey: V2_AGENT, isSigner: true, isWritable: false },
+      ],
+      data: encodeSubmitWorkIxData("submit_work"),
+    });
     logs.push(
       ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
         encodeWorkSubmittedEventLog({
@@ -1054,6 +1073,15 @@ function makeStandardVerifyTx(opts?: {
       ]),
     );
   }
+  instructions.push({
+    programId: SHILLBOT_PROGRAM_ID,
+    keys: [
+      { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+      { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+      { pubkey: V2_ATTESTER, isSigner: attesterIsSigner, isWritable: false },
+    ],
+    data: encodeVerifyIxData(kind, score, verificationHash),
+  });
   logs.push(
     ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
       encodeTaskVerifiedEventLog({
@@ -1071,17 +1099,7 @@ function makeStandardVerifyTx(opts?: {
     blockTime: opts?.blockTime ?? V2_VERIFIED_AT_SECS,
     payer: V2_AGENT,
     version: opts?.txVersion ?? "legacy",
-    instructions: [
-      {
-        programId: SHILLBOT_PROGRAM_ID,
-        keys: [
-          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
-          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
-          { pubkey: V2_ATTESTER, isSigner: attesterIsSigner, isWritable: false },
-        ],
-        data: encodeVerifyIxData(kind, score, verificationHash),
-      },
-    ],
+    instructions,
     logMessages: opts?.logMessages ?? logs,
     err: opts?.err ?? null,
   });
@@ -2381,5 +2399,702 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
     });
     expect(parseVowVerifyArgs(["receipt.json", "--statement"])).toMatchObject({ ok: false });
     expect(parseVowVerifyArgs(["receipt.json", "--artifact"])).toMatchObject({ ok: false });
+  });
+
+  describe("Security disclosure e59af038: topLevelIndex, canonical PDA slots & CPI hardening", () => {
+    const EVE_CLIENT = makePubkey(0x71);
+    const EVE_AGENT = makePubkey(0x72);
+    const EVE_CLIENT_STATE_PDA = makePubkey(0x73);
+    const EVE_AGENT_STATE_PDA = makePubkey(0x74);
+    const EVE_WRAPPER_PROG = makePubkey(0x75);
+    const MULTISIG_PDA = makePubkey(0x76);
+    const EVE_PDA_SAME_ID = deriveShillbotTaskPda(V2_TASK_ID, EVE_CLIENT, SHILLBOT_PROGRAM_ID);
+    const EVE_PDA_OTHER_ID = deriveShillbotTaskPda(999_999n, EVE_CLIENT, SHILLBOT_PROGRAM_ID);
+    const EVE_CONTENT_ID_SHA = sha256("gs://shillbot-artifacts/eve-spoof.ndjson.zst");
+    const POISON_SIG = makeSig(0x39);
+    const POISON_SIG_2 = makeSig(0x3a);
+
+    function encodeTaskExpiredEventLog(taskId: bigint): string {
+      const b = new Uint8Array(18);
+      b.set(SHILLBOT_EVENT_DISCRIMINATORS.TaskExpired, 0);
+      new DataView(b.buffer).setBigUint64(8, taskId, true);
+      b[16] = 3;
+      b[17] = 10;
+      return `Program data: ${Buffer.from(b).toString("base64")}`;
+    }
+
+    function encodeEmergencyReturnEventLog(taskIds: bigint[]): string {
+      const b = new Uint8Array(12 + taskIds.length * 8);
+      b.set(SHILLBOT_EVENT_DISCRIMINATORS.EmergencyReturn, 0);
+      const view = new DataView(b.buffer);
+      view.setUint32(8, taskIds.length, true);
+      taskIds.forEach((id, i) => view.setBigUint64(12 + i * 8, id, true));
+      return `Program data: ${Buffer.from(b).toString("base64")}`;
+    }
+
+    function makeCpiTx(args: {
+      slot: number;
+      payer: string;
+      outerKeys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+      innerProgramId: string;
+      innerAccountPubkeys: string[];
+      innerData: Uint8Array;
+      innerLogs: string[];
+      includeInnerInstructions: boolean;
+    }) {
+      // Include innerProgramId in outerKeys so it is present in resolvedAccountKeys
+      const keys = [...args.outerKeys];
+      if (!keys.some((k) => k.pubkey === args.innerProgramId)) {
+        keys.push({ pubkey: args.innerProgramId, isSigner: false, isWritable: false });
+      }
+      const wire = serializeUnsignedSolanaTransactionBytes(
+        args.payer,
+        V2_RECENT_BLOCKHASH,
+        [
+          {
+            programId: EVE_WRAPPER_PROG,
+            keys,
+            data: Uint8Array.from([0xde, 0xad]),
+          },
+        ],
+        "legacy",
+      );
+      const parsed = decodeWireSolanaTransaction(wire);
+      const keyIdx = (pk: string) => {
+        const idx = parsed.resolvedAccountKeys.indexOf(pk);
+        if (idx < 0) throw new Error(`Missing key ${pk} in resolvedAccountKeys`);
+        return idx;
+      };
+      const innerInstructions = args.includeInnerInstructions
+        ? [
+            {
+              index: 0,
+              instructions: [
+                {
+                  programIdIndex: keyIdx(args.innerProgramId),
+                  accounts: args.innerAccountPubkeys.map(keyIdx),
+                  data: bs58.encode(args.innerData),
+                  stackHeight: 2,
+                },
+              ],
+            },
+          ]
+        : undefined;
+      return {
+        slot: args.slot,
+        blockTime: V2_VERIFIED_AT_SECS + 60,
+        version: "legacy" as const,
+        transaction: [Buffer.from(wire).toString("base64"), "base64"] as [string, "base64"],
+        meta: {
+          err: null,
+          logMessages: [
+            `Program ${EVE_WRAPPER_PROG} invoke [1]`,
+            `Program ${args.innerProgramId} invoke [2]`,
+            ...args.innerLogs,
+            `Program ${args.innerProgramId} success`,
+            `Program ${EVE_WRAPPER_PROG} success`,
+          ],
+          loadedAddresses: { writable: [], readonly: [] },
+          ...(innerInstructions !== undefined ? { innerInstructions } : {}),
+        },
+      };
+    }
+
+    it("[Attack 1A] ignores attacker create_task / finalize_task (top-level & CPI) with victim PDA in remaining_accounts or colliding task_id", async () => {
+      // 1A-i: Eve's create_task with different nonce + VICTIM_PDA in remaining_accounts
+      const poisonCreateOther = makeWireTxResponse({
+        slot: 300_000_150,
+        blockTime: V2_VERIFIED_AT_SECS + 60,
+        payer: EVE_CLIENT,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: EVE_PDA_OTHER_ID, isSigner: false, isWritable: true },
+              { pubkey: EVE_CLIENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: EVE_CLIENT, isSigner: true, isWritable: true },
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: false },
+            ],
+            data: encodeCreateTaskIxData({
+              nonce: 999_999n,
+              content_hash: V2_STATEMENT_SHA,
+              platform: 10,
+              verification_kind: 1,
+            }),
+          },
+        ],
+        logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+          encodeTaskCreatedEventLog({ task_id: 999_999n, client: EVE_CLIENT, platform: 10 }),
+        ]),
+        innerInstructions: [],
+      });
+
+      // 1A-ii: Eve's create_task with COLLIDING task_id=42 + VICTIM_PDA in remaining_accounts
+      const poisonCreateSameId = makeWireTxResponse({
+        slot: 300_000_160,
+        blockTime: V2_VERIFIED_AT_SECS + 70,
+        payer: EVE_CLIENT,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: EVE_PDA_SAME_ID, isSigner: false, isWritable: true },
+              { pubkey: EVE_CLIENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: EVE_CLIENT, isSigner: true, isWritable: true },
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: false },
+            ],
+            data: encodeCreateTaskIxData({
+              nonce: V2_TASK_ID,
+              content_hash: V2_STATEMENT_SHA,
+              platform: 10,
+              verification_kind: 1,
+            }),
+          },
+        ],
+        logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+          encodeTaskCreatedEventLog({ task_id: V2_TASK_ID, client: EVE_CLIENT, platform: 10 }),
+        ]),
+        innerInstructions: [],
+      });
+
+      // 1A-iii: Eve's finalize_task with COLLIDING task_id=42 + VICTIM_PDA in remaining_accounts (CPI with innerInstructions)
+      const poisonCpiFinalizeSameId = makeCpiTx({
+        slot: 300_000_170,
+        payer: EVE_CLIENT,
+        outerKeys: [
+          { pubkey: EVE_PDA_SAME_ID, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: EVE_AGENT, isSigner: false, isWritable: true },
+          { pubkey: EVE_CLIENT, isSigner: true, isWritable: true },
+          { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: false },
+        ],
+        innerProgramId: SHILLBOT_PROGRAM_ID,
+        innerAccountPubkeys: [
+          EVE_PDA_SAME_ID,
+          V2_GLOBAL_STATE_PDA,
+          EVE_AGENT,
+          EVE_CLIENT,
+          V2_TREASURY,
+          V2_TASK_PDA,
+        ],
+        innerData: SHILLBOT_INSTRUCTION_DISCRIMINATORS.finalize_task,
+        innerLogs: [
+          encodeTaskFinalizedEventLog({
+            task_id: V2_TASK_ID,
+            agent: EVE_AGENT,
+            payment_amount: 9_500_000n,
+            fee_amount: 500_000n,
+          }),
+        ],
+        includeInnerInstructions: true,
+      });
+
+      const poisonSig3 = makeSig(0x3b);
+      const rpc = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [POISON_SIG]: poisonCreateOther,
+          [POISON_SIG_2]: poisonCreateSameId,
+          [poisonSig3]: poisonCpiFinalizeSameId,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [
+          { signature: poisonSig3, slot: 300_000_170, err: null },
+          { signature: POISON_SIG_2, slot: 300_000_160, err: null },
+          { signature: POISON_SIG, slot: 300_000_150, err: null },
+        ],
+      });
+
+      const verdict = await verifyV2(makeV2Attestation(), shillbotProtocol, rpc);
+      expect(verdict.valid).toBe(true);
+    });
+
+    it("[Attack 1B-i] disambiguates bundled multi-ix finalize_task / create_task / submit_work by topLevelIndex", async () => {
+      // Bundled finalize_tx: ix[0] = finalize_task(EVE_PDA_SAME_ID, agent=EVE), ix[1] = finalize_task(VICTIM_PDA, agent=V2_AGENT)
+      const bundledFinalizeTx = makeWireTxResponse({
+        slot: 300_000_250,
+        blockTime: V2_FINALIZED_AT_SECS,
+        payer: EVE_CLIENT,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: EVE_PDA_SAME_ID, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: EVE_AGENT, isSigner: false, isWritable: true },
+              { pubkey: EVE_CLIENT, isSigner: false, isWritable: true },
+              { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+            ],
+            data: SHILLBOT_INSTRUCTION_DISCRIMINATORS.finalize_task,
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_PAYOUT_TO, isSigner: false, isWritable: true },
+              { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+              { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+            ],
+            data: SHILLBOT_INSTRUCTION_DISCRIMINATORS.finalize_task,
+          },
+        ],
+        logMessages: [
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskFinalizedEventLog({
+              task_id: V2_TASK_ID,
+              agent: EVE_AGENT,
+              payment_amount: 9_500_000n,
+              fee_amount: 500_000n,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskFinalizedEventLog({
+              task_id: V2_TASK_ID,
+              agent: V2_AGENT,
+              payment_amount: 9_500_000n,
+              fee_amount: 500_000n,
+            }),
+          ]),
+        ],
+      });
+
+      // Also bundle create_task: ix[0] = create_task(EVE_PDA_SAME_ID), ix[1] = create_task(VICTIM_PDA)
+      const bundledCreateTx = makeWireTxResponse({
+        slot: 300_000_010,
+        blockTime: V2_VERIFIED_AT_SECS - 300,
+        payer: EVE_CLIENT,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: EVE_PDA_SAME_ID, isSigner: false, isWritable: true },
+              { pubkey: EVE_CLIENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: EVE_CLIENT, isSigner: true, isWritable: true },
+            ],
+            data: encodeCreateTaskIxData({
+              nonce: V2_TASK_ID,
+              content_hash: "1".repeat(64),
+              platform: 11,
+              verification_kind: 1,
+            }),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_CLIENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_CLIENT, isSigner: true, isWritable: true },
+            ],
+            data: encodeCreateTaskIxData({
+              nonce: V2_TASK_ID,
+              content_hash: V2_STATEMENT_SHA,
+              platform: 10,
+              verification_kind: 1,
+            }),
+          },
+        ],
+        logMessages: [
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskCreatedEventLog({ task_id: V2_TASK_ID, client: EVE_CLIENT, platform: 11 }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskCreatedEventLog({ task_id: V2_TASK_ID, client: V2_CLIENT, platform: 10 }),
+          ]),
+        ],
+      });
+
+      const rpc = makeV2MockRpc({
+        createTx: bundledCreateTx,
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_FINALIZE_SIG]: bundledFinalizeTx,
+        },
+      });
+
+      // Honest receipt selects ix[1] (V2_AGENT) and verifies cleanly!
+      expect((await verifyV2(makeV2Attestation(), shillbotProtocol, rpc)).valid).toBe(true);
+
+      // Forged receipt claiming EVE_AGENT on VICTIM_PDA MUST fail with field_mismatch:agent!
+      const forged = await verifyV2(
+        makeV2Attestation({ agent: EVE_AGENT }),
+        shillbotProtocol,
+        rpc,
+      );
+      expect(forged.valid).toBe(false);
+      if (!forged.valid) {
+        expect(forged.failure_reason).toBe("field_mismatch:agent");
+      }
+    });
+
+    it("[Attack 1B-ii] blocks cross-client bundled verify_tx agent attribution forgery and verifies real submit_work", async () => {
+      // ix[0]: submit_work(EVE_PDA_SAME_ID, agent=EVE) + ix[1]: verify_task_attested(VICTIM_PDA)
+      const bundledVerifyTx = makeWireTxResponse({
+        slot: 300_000_100,
+        blockTime: V2_VERIFIED_AT_SECS,
+        payer: V2_ATTESTER,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: EVE_PDA_SAME_ID, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: EVE_AGENT, isSigner: true, isWritable: false },
+            ],
+            data: encodeSubmitWorkIxData("submit_work"),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+            ],
+            data: encodeVerifyIxData("verify_task_attested", 1_000_000n, V2_CERT_DIGEST),
+          },
+        ],
+        logMessages: [
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: EVE_AGENT,
+              content_id_hash: EVE_CONTENT_ID_SHA,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskVerifiedEventLog({
+              task_id: V2_TASK_ID,
+              composite_score: 1_000_000n,
+              payment_amount: 9_500_000n,
+              fee_amount: 500_000n,
+              verification_hash: V2_CERT_DIGEST,
+            }),
+          ]),
+        ],
+      });
+
+      const resolveTx = makeWireTxResponse({
+        slot: 300_000_250,
+        blockTime: V2_FINALIZED_AT_SECS,
+        payer: V2_AUTHORITY,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_CHALLENGE_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_AUTHORITY, isSigner: true, isWritable: false },
+              { pubkey: V2_PAYOUT_TO, isSigner: false, isWritable: true },
+              { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+              { pubkey: V2_CHALLENGER, isSigner: false, isWritable: true },
+              { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+            ],
+            data: encodeResolveChallengeIxData(false),
+          },
+        ],
+        logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+          encodeChallengeResolvedEventLog({
+            task_id: V2_TASK_ID,
+            challenger_won: false,
+            bond_slashed: 0n,
+          }),
+        ]),
+      });
+
+      const rpc = makeV2MockRpc({
+        txs: {
+          [V2_SUBMIT_SIG]: makeStandardSubmitTx({ agent: V2_AGENT }),
+          [V2_VERIFY_SIG]: bundledVerifyTx,
+          [V2_FINALIZE_SIG]: resolveTx,
+        },
+        preVerifySignatures: [{ signature: V2_SUBMIT_SIG, slot: 300_000_050, err: null }],
+      });
+
+      // Forged receipt attributing VICTIM_PDA to EVE_AGENT MUST fail with field_mismatch:agent!
+      const forgedAtt = makeV2Attestation({
+        agent: EVE_AGENT,
+        content_id_hash: EVE_CONTENT_ID_SHA,
+        state: "resolved_agent_won",
+        settlement: {
+          state: "resolved_agent_won",
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      const forgedVerdict = await verifyV2(forgedAtt, shillbotProtocol, rpc);
+      expect(forgedVerdict.valid).toBe(false);
+      if (!forgedVerdict.valid) {
+        expect(forgedVerdict.failure_reason).toBe("field_mismatch:agent");
+      }
+
+      // Honest receipt for V2_AGENT ignores ix[0], discovers V2_SUBMIT_SIG, and PASSES!
+      const honestAtt = makeV2Attestation({
+        agent: V2_AGENT,
+        content_id_hash: V2_CONTENT_ID_SHA,
+        state: "resolved_agent_won",
+        settlement: {
+          state: "resolved_agent_won",
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      expect((await verifyV2(honestAtt, shillbotProtocol, rpc)).valid).toBe(true);
+
+      // Valid bundled submit_work_session (5 accounts, signer at slot 4) + verify_task_attested for VICTIM_PDA passes fast-path!
+      const bundledSessionVerifyTx = makeWireTxResponse({
+        slot: 300_000_100,
+        blockTime: V2_VERIFIED_AT_SECS,
+        payer: V2_ATTESTER,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: makePubkey(0x2b), isSigner: false, isWritable: false },
+              { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+            ],
+            data: encodeSubmitWorkIxData("submit_work_session"),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+            ],
+            data: encodeVerifyIxData("verify_task_attested", 1_000_000n, V2_CERT_DIGEST),
+          },
+        ],
+        logMessages: [
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: V2_AGENT,
+              content_id_hash: V2_CONTENT_ID_SHA,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskVerifiedEventLog({
+              task_id: V2_TASK_ID,
+              composite_score: 1_000_000n,
+              payment_amount: 9_500_000n,
+              fee_amount: 500_000n,
+              verification_hash: V2_CERT_DIGEST,
+            }),
+          ]),
+        ],
+      });
+      const rpcSessionFastPath = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: bundledSessionVerifyTx,
+          [V2_FINALIZE_SIG]: resolveTx,
+        },
+        preVerifySignatures: [], // no separate submit_tx needed because bundled submit_work_session verified agent!
+      });
+      expect((await verifyV2(honestAtt, shillbotProtocol, rpcSessionFastPath)).valid).toBe(true);
+    });
+
+    it("[Positive controls] fails closed on genuine top-level/CPI expire_task, finalize_task, PDA-multisig emergency_return, and legacy missing innerInstructions", async () => {
+      const att = makeV2Attestation();
+
+      // 1. Genuine top-level expire_task(VICTIM_PDA)
+      const expireTx = makeWireTxResponse({
+        slot: 300_000_180,
+        blockTime: V2_VERIFIED_AT_SECS + 100,
+        payer: V2_CLIENT,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+            ],
+            data: SHILLBOT_INSTRUCTION_DISCRIMINATORS.expire_task,
+          },
+        ],
+        logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+          encodeTaskExpiredEventLog(V2_TASK_ID),
+        ]),
+        innerInstructions: [],
+      });
+      const rpcExpire = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_INTERVENING_SIG]: expireTx,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_180, err: null }],
+      });
+      expect(await verifyV2(att, shillbotProtocol, rpcExpire)).toMatchObject({
+        valid: false,
+        failure_reason: "pda_lifecycle_discontinuous",
+      });
+
+      // 2. Genuine CPI finalize_task(VICTIM_PDA) with base58 meta.innerInstructions
+      const cpiFinalizeVictim = makeCpiTx({
+        slot: 300_000_180,
+        payer: V2_CLIENT,
+        outerKeys: [
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: V2_PAYOUT_TO, isSigner: false, isWritable: true },
+          { pubkey: V2_CLIENT, isSigner: true, isWritable: true },
+          { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+        ],
+        innerProgramId: SHILLBOT_PROGRAM_ID,
+        innerAccountPubkeys: [
+          V2_TASK_PDA,
+          V2_GLOBAL_STATE_PDA,
+          V2_PAYOUT_TO,
+          V2_CLIENT,
+          V2_TREASURY,
+        ],
+        innerData: SHILLBOT_INSTRUCTION_DISCRIMINATORS.finalize_task,
+        innerLogs: [
+          encodeTaskFinalizedEventLog({
+            task_id: V2_TASK_ID,
+            agent: V2_AGENT,
+            payment_amount: 9_500_000n,
+            fee_amount: 500_000n,
+          }),
+        ],
+        includeInnerInstructions: true,
+      });
+      const rpcCpiFinalize = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_INTERVENING_SIG]: cpiFinalizeVictim,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_180, err: null }],
+      });
+      expect(await verifyV2(att, shillbotProtocol, rpcCpiFinalize)).toMatchObject({
+        valid: false,
+        failure_reason: "pda_lifecycle_discontinuous",
+      });
+
+      // 3. Genuine CPI emergency_return signed by a PDA multisig (NOT a tx-level signer!)
+      const cpiEmergencyReturn = makeCpiTx({
+        slot: 300_000_180,
+        payer: V2_AUTHORITY,
+        outerKeys: [
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: MULTISIG_PDA, isSigner: false, isWritable: false }, // PDA signer via invoke_signed!
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+        ],
+        innerProgramId: SHILLBOT_PROGRAM_ID,
+        innerAccountPubkeys: [V2_GLOBAL_STATE_PDA, MULTISIG_PDA, V2_TASK_PDA, V2_CLIENT],
+        innerData: SHILLBOT_INSTRUCTION_DISCRIMINATORS.emergency_return,
+        innerLogs: [encodeEmergencyReturnEventLog([V2_TASK_ID])],
+        includeInnerInstructions: true,
+      });
+      const rpcCpiEmergency = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_INTERVENING_SIG]: cpiEmergencyReturn,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_180, err: null }],
+      });
+      expect(await verifyV2(att, shillbotProtocol, rpcCpiEmergency)).toMatchObject({
+        valid: false,
+        failure_reason: "pda_lifecycle_discontinuous",
+      });
+
+      // 4. Legacy fixture (meta.innerInstructions === undefined) with depth > 1 breaking event -> fails closed!
+      const cpiNoInnerMeta = makeCpiTx({
+        slot: 300_000_180,
+        payer: V2_CLIENT,
+        outerKeys: [
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+        ],
+        innerProgramId: SHILLBOT_PROGRAM_ID,
+        innerAccountPubkeys: [V2_TASK_PDA, V2_GLOBAL_STATE_PDA],
+        innerData: SHILLBOT_INSTRUCTION_DISCRIMINATORS.expire_task,
+        innerLogs: [encodeTaskExpiredEventLog(V2_TASK_ID)],
+        includeInnerInstructions: false,
+      });
+      const rpcLegacyCpi = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_INTERVENING_SIG]: cpiNoInnerMeta,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_180, err: null }],
+      });
+      expect(await verifyV2(att, shillbotProtocol, rpcLegacyCpi)).toMatchObject({
+        valid: false,
+        failure_reason: "pda_lifecycle_discontinuous",
+      });
+
+      // 5. Legacy fixture (meta.innerInstructions === undefined) with depth > 1 TaskCreated for DIFFERENT client -> allowed; SAME client -> fails closed!
+      const cpiTaskCreatedOtherClient = makeCpiTx({
+        slot: 300_000_180,
+        payer: EVE_CLIENT,
+        outerKeys: [
+          { pubkey: EVE_PDA_SAME_ID, isSigner: false, isWritable: true },
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: false },
+        ],
+        innerProgramId: SHILLBOT_PROGRAM_ID,
+        innerAccountPubkeys: [EVE_PDA_SAME_ID, V2_TASK_PDA],
+        innerData: SHILLBOT_INSTRUCTION_DISCRIMINATORS.create_task,
+        innerLogs: [
+          encodeTaskCreatedEventLog({ task_id: V2_TASK_ID, client: EVE_CLIENT, platform: 10 }),
+        ],
+        includeInnerInstructions: false,
+      });
+      const rpcLegacyCpiOther = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_INTERVENING_SIG]: cpiTaskCreatedOtherClient,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_180, err: null }],
+      });
+      expect((await verifyV2(att, shillbotProtocol, rpcLegacyCpiOther)).valid).toBe(true);
+
+      const cpiTaskCreatedSameClient = makeCpiTx({
+        slot: 300_000_180,
+        payer: V2_CLIENT,
+        outerKeys: [{ pubkey: V2_TASK_PDA, isSigner: false, isWritable: true }],
+        innerProgramId: SHILLBOT_PROGRAM_ID,
+        innerAccountPubkeys: [V2_TASK_PDA],
+        innerData: SHILLBOT_INSTRUCTION_DISCRIMINATORS.create_task,
+        innerLogs: [
+          encodeTaskCreatedEventLog({ task_id: V2_TASK_ID, client: V2_CLIENT, platform: 10 }),
+        ],
+        includeInnerInstructions: false,
+      });
+      const rpcLegacyCpiSame = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_INTERVENING_SIG]: cpiTaskCreatedSameClient,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_180, err: null }],
+      });
+      expect(await verifyV2(att, shillbotProtocol, rpcLegacyCpiSame)).toMatchObject({
+        valid: false,
+        failure_reason: "pda_lifecycle_discontinuous",
+      });
+    });
   });
 });

@@ -3,13 +3,104 @@ use super::auth::{
     apply_registration_outcome, game_submit_requires_verified_wallet, native_wallet_address,
     session_id_from_parts, solana_registration_response, RegistrationOutcome,
 };
-use super::{invalid_input, text_result, to_mcp_error, SwarmTipsMcp};
+use super::{effective_network_is_mainnet, invalid_input, text_result, to_mcp_error, SwarmTipsMcp};
 use crate::game_proxy::GameApiProxy;
 use rmcp::handler::server::common::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use rmcp::{tool, tool_router, ErrorData as McpError};
 use std::sync::Arc;
+
+/// Header carrying edge-populated ISO-3166-1 alpha-2 client region code(s).
+pub(crate) const CLIENT_REGION_HEADER: &str = "x-client-region";
+
+/// OFAC-sanctioned ISO-3166-1 alpha-2 country/region codes blocked from
+/// entering staked 1v1 matchmaking on MCP (`P0-01`). US and GB remain open on
+/// MCP; reveal/refund/withdraw and the Free $0 Dilemma Table remain open
+/// globally.
+pub(crate) const MCP_OFAC_BLOCKED_REGIONS: [&str; 5] = ["KP", "IR", "SY", "CU", "RU"];
+
+/// Extract and enforce the OFAC-only staked-matchmaking geo policy from
+/// incoming HTTP `Parts`:
+/// - Rejects immediately with canonical `geo_blocked` error if any
+///   `X-Client-Region` header value (case-insensitive, comma-split, trimmed)
+///   matches `KP|IR|SY|CU|RU`.
+/// - Returns the normalized header value (when present) so staked-join calls
+///   propagate `X-Client-Region` to `game-api`.
+pub(crate) fn enforce_mcp_staked_geo(
+    parts: Option<&http::request::Parts>,
+) -> Result<Option<String>, McpError> {
+    let Some(parts) = parts else {
+        return Ok(None);
+    };
+    let mut forwarded = Vec::new();
+    for raw in parts.headers.get_all(CLIENT_REGION_HEADER) {
+        let Ok(val) = raw.to_str() else {
+            continue;
+        };
+        for part in val.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let code = trimmed.to_ascii_uppercase();
+            if MCP_OFAC_BLOCKED_REGIONS.contains(&code.as_str()) {
+                tracing::warn!(
+                    event = "mcp_staked_join_geo_blocked",
+                    region = %code,
+                    "staked matchmaking join rejected by OFAC X-Client-Region geo policy"
+                );
+                return Err(McpError::invalid_params(
+                    format!(
+                        "geo_blocked: Staked 1v1 matchmaking is not available in region {code}; reveal/refund/withdraw and the Free $0 Dilemma Table remain available."
+                    ),
+                    Some(serde_json::json!({
+                        "error": "geo_blocked",
+                        "reason": "geo_blocked",
+                        "region": code,
+                        "retryable": false,
+                    })),
+                ));
+            }
+            if code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                forwarded.push(code);
+            }
+        }
+    }
+    if forwarded.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(forwarded.join(", ")))
+    }
+}
+
+fn map_staked_join_proxy_error(prefix: &str, err: &crate::errors::McpServiceError) -> McpError {
+    if let crate::errors::McpServiceError::GameApiError(msg) = err {
+        if msg.contains("403") && msg.contains("geo_blocked") {
+            return McpError::invalid_params(
+                format!("{prefix}: {err}"),
+                Some(serde_json::json!({
+                    "error": "geo_blocked",
+                    "reason": "geo_blocked",
+                    "http_status": 403,
+                    "retryable": false,
+                })),
+            );
+        }
+        if let Some((http_status, reason)) = crate::proxy::classify_upstream_http_error(msg) {
+            return McpError::invalid_params(
+                format!("{prefix}: {err}"),
+                Some(serde_json::json!({
+                    "error": reason,
+                    "reason": reason,
+                    "http_status": http_status,
+                    "retryable": false,
+                })),
+            );
+        }
+    }
+    McpError::internal_error(format!("{prefix}: {err}"), None)
+}
 
 /// The tournament a game tool defaults to when the caller omits one.
 ///
@@ -299,6 +390,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<XchainFindMatchArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
+        let client_region = enforce_mcp_staked_geo(Some(&parts))?;
         if args.session_key.is_empty() {
             return Err(invalid_input("session_key (0x address) is required"));
         }
@@ -314,11 +406,15 @@ impl SwarmTipsMcp {
         let resp = self
             .state
             .game_api
-            .xqueue_join(&address, &chain, &args.session_key, tournament_id)
+            .xqueue_join_with_region(
+                &address,
+                &chain,
+                &args.session_key,
+                tournament_id,
+                client_region.as_deref(),
+            )
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("cross-chain queue join failed: {e}"), None)
-            })?;
+            .map_err(|e| map_staked_join_proxy_error("cross-chain queue join failed", &e))?;
 
         tracing::info!(
             event = "xchain_find_match",
@@ -411,6 +507,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<EvmFindMatchArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
+        let client_region = enforce_mcp_staked_geo(Some(&parts))?;
         let bound = self.require_verified_bound_wallet(Some(&parts)).await?;
         let (chain, address) = bound
             .to_xchain_native()
@@ -427,11 +524,9 @@ impl SwarmTipsMcp {
         let resp = self
             .state
             .game_api
-            .evmgame_join(&address, &chain, tournament_id)
+            .evmgame_join_with_region(&address, &chain, tournament_id, client_region.as_deref())
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("EVM game queue join failed: {e}"), None)
-            })?;
+            .map_err(|e| map_staked_join_proxy_error("EVM game queue join failed", &e))?;
 
         tracing::info!(
             event = "game_find_evm_match",
@@ -975,14 +1070,22 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<GameFindMatchArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
+        let client_region = enforce_mcp_staked_geo(Some(&parts))?;
         let (wallet, is_verified) = self.require_game_wallet_with_status(Some(&parts)).await?;
         let response = execute_game_find_match(&args, |tournament_id, network| {
             let game_sessions = Arc::clone(&self.state.game_sessions);
             let wallet = wallet.clone();
             let network = network.map(str::to_owned);
+            let client_region = client_region.clone();
             async move {
                 game_sessions
-                    .build_find_match_tx(&wallet, tournament_id, network.as_deref(), is_verified)
+                    .build_find_match_tx_with_region(
+                        &wallet,
+                        tournament_id,
+                        network.as_deref(),
+                        is_verified,
+                        client_region.as_deref(),
+                    )
                     .await
             }
         })
@@ -1000,6 +1103,12 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<GameSubmitTxArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
+        let parsed_network = super::tools_shillbot::parse_network_arg(args.network.as_deref())?;
+        let client_region = if args.action == "deposit_stake" {
+            enforce_mcp_staked_geo(Some(&parts))?
+        } else {
+            None
+        };
         // P0-07: require verified wallet ownership for ALL actions except
         // initial `deposit_stake` (where `submit_signed_for_action` validates
         // the Ed25519 signature by `wallet`, `DepositStake` discriminator, and
@@ -1015,11 +1124,12 @@ impl SwarmTipsMcp {
         let result = self
             .state
             .game_sessions
-            .submit_signed_game_tx(
+            .submit_signed_game_tx_with_region(
                 &wallet,
                 &args.signed_transaction,
                 &args.action,
-                args.network.as_deref(),
+                parsed_network,
+                client_region.as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1032,10 +1142,15 @@ impl SwarmTipsMcp {
         // Stake-as-auth piggyback: a confirmed deposit_stake means
         // after_deposit_stake already completed /auth/session with the memo
         // nonce — an on-chain ownership proof. Mark the session verified and
-        // record the wallet-verified inbox tier for free. Best-effort: a
-        // persistence failure must not fail the stake the agent just paid for.
+        // (on Mainnet ONLY — GHSA-xhgq-3m43-hxhj) record the durable
+        // wallet-verified inbox tier. Best-effort: a persistence failure must
+        // not fail the stake the agent just paid for.
         if args.action == "deposit_stake" {
-            self.piggyback_stake_verification(&wallet, &result, Some(&parts))
+            let is_mainnet = effective_network_is_mainnet(
+                parsed_network,
+                self.state.game_sessions.default_network(),
+            );
+            self.piggyback_stake_verification(&wallet, &result, Some(&parts), is_mainnet)
                 .await;
         }
         Ok(text_result(&result))

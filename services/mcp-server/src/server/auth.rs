@@ -10,6 +10,30 @@ use rmcp::ErrorData as McpError;
 /// identifier on every request after `initialize`. Lowercase per HTTP/2 norms.
 pub(super) const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 
+/// Returns `true` iff both the parsed per-call network token and the server's
+/// configured default network resolve to Solana Mainnet (`GHSA-xhgq-3m43-hxhj`).
+/// Non-mainnet (`devnet`, `testnet`, etc.) transactions must never persist
+/// durable Mainnet `inbox_wallet_verifications` proofs.
+pub(crate) fn effective_network_is_mainnet(
+    parsed_network: Option<&str>,
+    server_default_network: &str,
+) -> bool {
+    matches!(
+        parsed_network,
+        None | Some("mainnet") | Some("mainnet-beta")
+    ) && matches!(server_default_network, "mainnet" | "mainnet-beta")
+}
+
+/// Belt-and-suspenders predicate for durable Mainnet `inbox_wallet_verifications`
+/// persistence in `finalize_wallet_verification`: only on-chain proof methods
+/// (`memo_tx` / `stake_tx`) on a Mainnet-configured server qualify.
+pub(super) fn should_record_mainnet_wallet_verification(
+    method: &str,
+    server_default_network: &str,
+) -> bool {
+    method != "signed_nonce" && effective_network_is_mainnet(None, server_default_network)
+}
+
 /// Pull the streamable HTTP session ID out of the request parts so the
 /// session-binding lookup has something to key on. Returns `None` for
 /// pre-initialize requests or any caller that omits the header.
@@ -952,27 +976,40 @@ impl SwarmTipsMcp {
                 )
             })?;
         if method != "signed_nonce" {
-            match crate::inbox::mailbox_address(bound_wallet) {
-                Ok(caip10) => {
-                    // Non-fatal: the session verification above succeeded; a
-                    // doc-write failure only delays the tier upgrade and the
-                    // next on-chain proof retries it.
-                    if let Err(e) = self
-                        .state
-                        .inbox
-                        .record_wallet_verification(&caip10, method, proof_sig)
-                        .await
-                    {
-                        tracing::warn!(
-                            wallet = %caip10,
-                            method,
-                            error = %e,
-                            "wallet verification doc write failed (tier upgrade delayed)"
-                        );
+            if !should_record_mainnet_wallet_verification(
+                method,
+                self.state.game_sessions.default_network(),
+            ) {
+                tracing::info!(
+                    event = "wallet_verification_non_mainnet_session_only",
+                    method,
+                    via,
+                    wallet = %bound_wallet,
+                    "skipping mainnet WalletVerified persistence for non-mainnet server default"
+                );
+            } else {
+                match crate::inbox::mailbox_address(bound_wallet) {
+                    Ok(caip10) => {
+                        // Non-fatal: the session verification above succeeded; a
+                        // doc-write failure only delays the tier upgrade and the
+                        // next on-chain proof retries it.
+                        if let Err(e) = self
+                            .state
+                            .inbox
+                            .record_wallet_verification(&caip10, method, proof_sig)
+                            .await
+                        {
+                            tracing::warn!(
+                                wallet = %caip10,
+                                method,
+                                error = %e,
+                                "wallet verification doc write failed (tier upgrade delayed)"
+                            );
+                        }
                     }
-                }
-                Err(e) => {
-                    tracing::warn!(wallet = %bound_wallet, error = %e, "verified wallet is not mailbox-addressable");
+                    Err(e) => {
+                        tracing::warn!(wallet = %bound_wallet, error = %e, "verified wallet is not mailbox-addressable");
+                    }
                 }
             }
         }
@@ -1011,12 +1048,44 @@ impl SwarmTipsMcp {
     /// Stake-as-auth piggyback after a confirmed deposit_stake (the
     /// /auth/session inside after_deposit_stake succeeded, which is an
     /// on-chain ownership proof). Best-effort by design.
+    ///
+    /// Session-level verification (`SessionVerified`) always applies, while
+    /// durable Mainnet `inbox_wallet_verifications` persistence is strictly
+    /// gated behind `is_mainnet` (`GHSA-xhgq-3m43-hxhj`) so free Devnet
+    /// faucet stakes can never mint Mainnet `SenderTier::WalletVerified`.
     pub(super) async fn piggyback_stake_verification(
         &self,
         wallet: &str,
         result: &serde_json::Value,
         parts: Option<&http::request::Parts>,
+        is_mainnet: bool,
     ) {
+        let inbox = std::sync::Arc::clone(&self.state.inbox);
+        self.piggyback_stake_verification_with(
+            wallet,
+            result,
+            parts,
+            is_mainnet,
+            move |caip10, proof_sig| async move {
+                inbox
+                    .record_wallet_verification(&caip10, "stake_tx", &proof_sig)
+                    .await
+            },
+        )
+        .await;
+    }
+
+    pub(super) async fn piggyback_stake_verification_with<F, Fut>(
+        &self,
+        wallet: &str,
+        result: &serde_json::Value,
+        parts: Option<&http::request::Parts>,
+        is_mainnet: bool,
+        record_wallet_verification: F,
+    ) where
+        F: FnOnce(String, String) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
         let proof_sig = result
             .get("tx_signature")
             .and_then(|v| v.as_str())
@@ -1035,14 +1104,17 @@ impl SwarmTipsMcp {
                 );
             }
         }
+        if !is_mainnet {
+            tracing::info!(
+                event = "stake_piggyback_non_mainnet_session_only",
+                wallet = %wallet,
+                "skipping mainnet WalletVerified persistence for non-mainnet deposit_stake"
+            );
+            return;
+        }
         match crate::inbox::mailbox_address(wallet) {
             Ok(caip10) => {
-                match self
-                    .state
-                    .inbox
-                    .record_wallet_verification(&caip10, "stake_tx", proof_sig)
-                    .await
-                {
+                match record_wallet_verification(caip10.clone(), proof_sig.to_string()).await {
                     Ok(true) => tracing::info!(
                         event = "agent_wallet_verified",
                         method = "stake_tx",

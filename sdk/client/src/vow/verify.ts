@@ -37,6 +37,7 @@ import {
   decodeVerifyTaskInstruction,
   decodeWorkSubmittedEvent,
   parseProgramLogEvents,
+  type LifecycleBreakingInstructionKind,
   type TaskVerifiedEvent,
 } from "./events.js";
 import {
@@ -1248,11 +1249,104 @@ async function verifyV2LivePda(
   return null;
 }
 
+type ParsedWireInstruction = ParsedWireSolanaTx["instructions"][number];
+
 interface NormalizedSolanaTx {
   readonly slot: number;
   readonly blockTime: number | null;
   readonly meta: SolanaTransactionMeta | null;
   readonly parsed: ParsedWireSolanaTx;
+  /**
+   * Parsed `meta.innerInstructions` keyed by `topLevelIndex` (`0..N-1`), resolved
+   * against `parsed.resolvedAccountKeys` with base58 instruction data decoded.
+   * - Non-null `Map` (possibly empty) when `meta.innerInstructions` was an array (incl. `[]`).
+   * - `null` when `meta.innerInstructions` was omitted (`undefined`/`null`, e.g. legacy fixtures).
+   */
+  readonly innerInstructionsByTopLevel: ReadonlyMap<number, readonly ParsedWireInstruction[]> | null;
+}
+
+function parseInnerInstructions(
+  rawInner: unknown,
+  resolvedAccountKeys: readonly string[],
+): Map<number, ParsedWireInstruction[]> | null {
+  if (!Array.isArray(rawInner)) {
+    return null;
+  }
+  const byTopLevel = new Map<number, ParsedWireInstruction[]>();
+  for (const group of rawInner) {
+    if (typeof group !== "object" || group === null) {
+      return null;
+    }
+    const g = group as Record<string, unknown>;
+    const topLevelIdx = g.index;
+    if (
+      typeof topLevelIdx !== "number" ||
+      !Number.isInteger(topLevelIdx) ||
+      topLevelIdx < 0
+    ) {
+      return null;
+    }
+    const rawIxs = g.instructions;
+    if (!Array.isArray(rawIxs)) {
+      return null;
+    }
+    const list = byTopLevel.get(topLevelIdx) ?? [];
+    for (const rawIx of rawIxs) {
+      if (typeof rawIx !== "object" || rawIx === null) {
+        return null;
+      }
+      const ixObj = rawIx as Record<string, unknown>;
+      const programIdIndex = ixObj.programIdIndex;
+      if (
+        typeof programIdIndex !== "number" ||
+        !Number.isInteger(programIdIndex) ||
+        programIdIndex < 0 ||
+        programIdIndex >= resolvedAccountKeys.length
+      ) {
+        return null;
+      }
+      const rawAccts = ixObj.accounts;
+      if (!Array.isArray(rawAccts)) {
+        return null;
+      }
+      const accountKeyIndexes: number[] = [];
+      const accounts: string[] = [];
+      for (const acctIdx of rawAccts) {
+        if (
+          typeof acctIdx !== "number" ||
+          !Number.isInteger(acctIdx) ||
+          acctIdx < 0 ||
+          acctIdx >= resolvedAccountKeys.length
+        ) {
+          return null;
+        }
+        accountKeyIndexes.push(acctIdx);
+        accounts.push(resolvedAccountKeys[acctIdx]);
+      }
+      let dataBytes: Uint8Array;
+      if (typeof ixObj.data === "string") {
+        try {
+          dataBytes = bs58.decode(ixObj.data);
+        } catch {
+          return null;
+        }
+      } else if (ixObj.data instanceof Uint8Array) {
+        dataBytes = new Uint8Array(ixObj.data);
+      } else {
+        return null;
+      }
+      list.push({
+        programIdIndex,
+        program_id: resolvedAccountKeys[programIdIndex],
+        accountKeyIndexes,
+        accounts,
+        data: dataBytes,
+        data_base64: Buffer.from(dataBytes).toString("base64"),
+      });
+    }
+    byTopLevel.set(topLevelIdx, list);
+  }
+  return byTopLevel;
 }
 
 function encodeShortVecLenLocal(len: number): number[] {
@@ -1364,7 +1458,17 @@ function normalizeFetchedTransaction(raw: unknown): NormalizedSolanaTx | null {
     return null;
   }
 
-  return { slot, blockTime, meta, parsed };
+  let innerInstructionsByTopLevel: Map<number, ParsedWireInstruction[]> | null = null;
+  const rawInner = rawMeta?.innerInstructions;
+  if (rawInner !== undefined && rawInner !== null) {
+    const parsedInner = parseInnerInstructions(rawInner, parsed.resolvedAccountKeys);
+    if (parsedInner === null) {
+      return null;
+    }
+    innerInstructionsByTopLevel = parsedInner;
+  }
+
+  return { slot, blockTime, meta, parsed, innerInstructionsByTopLevel };
 }
 
 async function fetchTxOrPruned(
@@ -1423,20 +1527,23 @@ function validateVerifyTransaction(
     a.verification_kind === 1 ? "verify_task_attested" : "verify_task";
 
   let matchedIx: ParsedWireSolanaTx["instructions"][number] | null = null;
+  let matchedIxIndex = -1;
   let decodedIx: ReturnType<typeof decodeVerifyTaskInstruction> = null;
 
-  for (const ix of tx.parsed.instructions) {
+  for (let ixIdx = 0; ixIdx < tx.parsed.instructions.length; ixIdx++) {
+    const ix = tx.parsed.instructions[ixIdx];
     if (ix.program_id !== a.program_id) continue;
     const dec = decodeVerifyTaskInstruction(ix.data);
     if (!dec || dec.kind !== expectedIxKind) continue;
     if (ix.accounts.length >= 3 && ix.accounts[0] === a.account) {
       matchedIx = ix;
+      matchedIxIndex = ixIdx;
       decodedIx = dec;
       break;
     }
   }
 
-  if (!matchedIx || !decodedIx) {
+  if (!matchedIx || !decodedIx || matchedIxIndex < 0) {
     return { ok: false, reason: "instruction_not_found" };
   }
 
@@ -1476,16 +1583,19 @@ function validateVerifyTransaction(
     return { ok: false, reason: "field_mismatch:verification_hash" };
   }
 
-  // Parse SVM invoke-stack-scoped logs and require depth-1 TaskVerified from pinned program_id.
+  // Parse SVM invoke-stack-scoped logs and require depth-1 TaskVerified from matchedIxIndex.
   const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
   if (!logRes.ok) {
     return { ok: false, reason: "logs_truncated" };
   }
 
-  const depth1Events = logRes.events.filter(
-    (ev) => ev.depth === 1 && ev.programId === a.program_id,
+  const verifyDepth1Events = logRes.events.filter(
+    (ev) =>
+      ev.depth === 1 &&
+      ev.programId === a.program_id &&
+      ev.topLevelIndex === matchedIxIndex,
   );
-  const taskVerifiedEvents = depth1Events
+  const taskVerifiedEvents = verifyDepth1Events
     .map((ev) => decodeTaskVerifiedEvent(ev.data))
     .filter((ev): ev is TaskVerifiedEvent => ev !== null);
 
@@ -1528,16 +1638,53 @@ function validateVerifyTransaction(
     return { ok: false, reason: "field_mismatch:verified_at" };
   }
 
-  // M2 single-tx bundle check: if WorkSubmitted for this task_id is present at depth 1, verify agent + content_id_hash.
+  // M2 single-tx bundle check: require a top-level submit_work / submit_work_session
+  // instruction targeting a.account & globalStatePda with valid signer at subIxIdx < matchedIxIndex,
+  // and bind WorkSubmitted strictly to ev.topLevelIndex === subIxIdx.
   let workSubmittedVerifiedAgent = false;
-  const workSubmittedEvents = depth1Events
-    .map((ev) => decodeWorkSubmittedEvent(ev.data))
-    .filter(
-      (ev): ev is NonNullable<ReturnType<typeof decodeWorkSubmittedEvent>> =>
-        ev !== null && ev.task_id === expectedTaskId,
+  let subIxIdx = -1;
+  for (let i = matchedIxIndex - 1; i >= 0; i--) {
+    const ix = tx.parsed.instructions[i];
+    if (ix.program_id !== a.program_id) continue;
+    const subDec = decodeSubmitWorkInstruction(ix.data);
+    if (!subDec) continue;
+    const minAccounts = subDec.kind === "submit_work_session" ? 5 : 4;
+    if (ix.accounts.length < minAccounts) continue;
+    if (ix.accounts[0] !== a.account || ix.accounts[1] !== globalStatePda) continue;
+    const signerPos = subDec.kind === "submit_work_session" ? 4 : 3;
+    const signerKeyIdx = ix.accountKeyIndexes[signerPos];
+    if (
+      signerKeyIdx === undefined ||
+      signerKeyIdx >= tx.parsed.header.numRequiredSignatures
+    ) {
+      continue;
+    }
+    subIxIdx = i;
+    break;
+  }
+
+  if (subIxIdx >= 0) {
+    const submitDepth1Events = logRes.events.filter(
+      (ev) =>
+        ev.depth === 1 &&
+        ev.programId === a.program_id &&
+        ev.topLevelIndex === subIxIdx,
     );
-  if (workSubmittedEvents.length > 0) {
-    const ws = workSubmittedEvents[0];
+    const workSubmittedEvents = submitDepth1Events
+      .map((ev) => decodeWorkSubmittedEvent(ev.data))
+      .filter(
+        (ev): ev is NonNullable<ReturnType<typeof decodeWorkSubmittedEvent>> =>
+          ev !== null,
+      );
+    if (workSubmittedEvents.length === 0) {
+      return { ok: false, reason: "event_not_found" };
+    }
+    const ws =
+      workSubmittedEvents.find((ev) => ev.task_id === expectedTaskId) ??
+      workSubmittedEvents[0];
+    if (ws.task_id !== expectedTaskId) {
+      return { ok: false, reason: "field_mismatch:task_id" };
+    }
     if (ws.agent !== a.agent) {
       return { ok: false, reason: "field_mismatch:agent" };
     }
@@ -1570,13 +1717,10 @@ function validateFinalizeTransaction(
   if (!logRes.ok) {
     return { ok: false, reason: "logs_truncated" };
   }
-  const depth1Events = logRes.events.filter(
-    (ev) => ev.depth === 1 && ev.programId === a.program_id,
-  );
   const expectedTaskId = BigInt(a.task_id);
 
   if (a.settlement.state === "finalized") {
-    const finIx = tx.parsed.instructions.find(
+    const finIxIndex = tx.parsed.instructions.findIndex(
       (ix) =>
         ix.program_id === a.program_id &&
         ix.data.length === 8 &&
@@ -1584,9 +1728,10 @@ function validateFinalizeTransaction(
         ix.accounts.length >= 5 &&
         ix.accounts[0] === a.account,
     );
-    if (!finIx) {
+    if (finIxIndex < 0) {
       return { ok: false, reason: "instruction_not_found" };
     }
+    const finIx = tx.parsed.instructions[finIxIndex];
     if (finIx.accounts[1] !== globalStatePda) {
       return { ok: false, reason: "instruction_not_found" };
     }
@@ -1594,7 +1739,13 @@ function validateFinalizeTransaction(
       return { ok: false, reason: "field_mismatch:client" };
     }
 
-    const finEvents = depth1Events
+    const finEvents = logRes.events
+      .filter(
+        (ev) =>
+          ev.depth === 1 &&
+          ev.programId === a.program_id &&
+          ev.topLevelIndex === finIxIndex,
+      )
       .map((ev) => decodeTaskFinalizedEvent(ev.data))
       .filter(
         (ev): ev is NonNullable<ReturnType<typeof decodeTaskFinalizedEvent>> =>
@@ -1632,28 +1783,30 @@ function validateFinalizeTransaction(
       return { ok: false, reason: "field_mismatch:fee_amount" };
     }
   } else if (a.settlement.state === "resolved_agent_won") {
-    const rcIx = tx.parsed.instructions.find(
+    const rcIxIndex = tx.parsed.instructions.findIndex(
       (ix) =>
         ix.program_id === a.program_id &&
         ix.accounts.length >= 8 &&
         ix.accounts[0] === a.account &&
         decodeResolveChallengeInstruction(ix.data) !== null,
     );
-    const rcdIx = !rcIx
-      ? tx.parsed.instructions.find(
-          (ix) =>
-            ix.program_id === a.program_id &&
-            ix.data.length === 8 &&
-            bytesEqual(
-              ix.data,
-              SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge_default,
-            ) &&
-            ix.accounts.length >= 7 &&
-            ix.accounts[0] === a.account,
-        )
-      : undefined;
+    const rcdIxIndex =
+      rcIxIndex < 0
+        ? tx.parsed.instructions.findIndex(
+            (ix) =>
+              ix.program_id === a.program_id &&
+              ix.data.length === 8 &&
+              bytesEqual(
+                ix.data,
+                SHILLBOT_INSTRUCTION_DISCRIMINATORS.resolve_challenge_default,
+              ) &&
+              ix.accounts.length >= 7 &&
+              ix.accounts[0] === a.account,
+          )
+        : -1;
 
-    if (rcIx) {
+    if (rcIxIndex >= 0) {
+      const rcIx = tx.parsed.instructions[rcIxIndex];
       const dec = decodeResolveChallengeInstruction(rcIx.data)!;
       if (dec.challenger_won) {
         return { ok: false, reason: "state_invalid" };
@@ -1677,7 +1830,13 @@ function validateFinalizeTransaction(
         return { ok: false, reason: "event_not_found" };
       }
 
-      const rcEvents = depth1Events
+      const rcEvents = logRes.events
+        .filter(
+          (ev) =>
+            ev.depth === 1 &&
+            ev.programId === a.program_id &&
+            ev.topLevelIndex === rcIxIndex,
+        )
         .map((ev) => decodeChallengeResolvedEvent(ev.data))
         .filter(
           (ev): ev is NonNullable<ReturnType<typeof decodeChallengeResolvedEvent>> =>
@@ -1694,7 +1853,8 @@ function validateFinalizeTransaction(
       if (rcEv.challenger_won) {
         return { ok: false, reason: "state_invalid" };
       }
-    } else if (rcdIx) {
+    } else if (rcdIxIndex >= 0) {
+      const rcdIx = tx.parsed.instructions[rcdIxIndex];
       if (rcdIx.accounts[2] !== globalStatePda) {
         return { ok: false, reason: "instruction_not_found" };
       }
@@ -1707,7 +1867,13 @@ function validateFinalizeTransaction(
         return { ok: false, reason: "event_not_found" };
       }
 
-      const rcdEvents = depth1Events
+      const rcdEvents = logRes.events
+        .filter(
+          (ev) =>
+            ev.depth === 1 &&
+            ev.programId === a.program_id &&
+            ev.topLevelIndex === rcdIxIndex,
+        )
         .map((ev) => decodeChallengeDefaultResolvedEvent(ev.data))
         .filter(
           (
@@ -1809,18 +1975,21 @@ function validateCreateTransaction(
   }
 
   let matchedIx: ParsedWireSolanaTx["instructions"][number] | null = null;
+  let matchedIxIndex = -1;
   let decodedIx: ReturnType<typeof decodeCreateTaskInstruction> = null;
-  for (const ix of tx.parsed.instructions) {
+  for (let ixIdx = 0; ixIdx < tx.parsed.instructions.length; ixIdx++) {
+    const ix = tx.parsed.instructions[ixIdx];
     if (ix.program_id !== a.program_id) continue;
     const dec = decodeCreateTaskInstruction(ix.data);
     if (!dec) continue;
     if (ix.accounts.length >= 4 && ix.accounts[1] === a.account) {
       matchedIx = ix;
+      matchedIxIndex = ixIdx;
       decodedIx = dec;
       break;
     }
   }
-  if (!matchedIx || !decodedIx) {
+  if (!matchedIx || !decodedIx || matchedIxIndex < 0) {
     return { ok: false, reason: "instruction_not_found" };
   }
 
@@ -1864,7 +2033,10 @@ function validateCreateTransaction(
     return { ok: false, reason: "logs_truncated" };
   }
   const depth1Events = logRes.events.filter(
-    (ev) => ev.depth === 1 && ev.programId === a.program_id,
+    (ev) =>
+      ev.depth === 1 &&
+      ev.programId === a.program_id &&
+      ev.topLevelIndex === matchedIxIndex,
   );
   const createdEvents = depth1Events
     .map((ev) => decodeTaskCreatedEvent(ev.data))
@@ -1902,19 +2074,22 @@ function validateSubmitTransaction(
   }
 
   let matchedIx: ParsedWireSolanaTx["instructions"][number] | null = null;
+  let matchedIxIndex = -1;
   let decodedIx: ReturnType<typeof decodeSubmitWorkInstruction> = null;
-  for (const ix of tx.parsed.instructions) {
+  for (let ixIdx = 0; ixIdx < tx.parsed.instructions.length; ixIdx++) {
+    const ix = tx.parsed.instructions[ixIdx];
     if (ix.program_id !== a.program_id) continue;
     const dec = decodeSubmitWorkInstruction(ix.data);
     if (!dec) continue;
     const minAccounts = dec.kind === "submit_work_session" ? 5 : 4;
     if (ix.accounts.length >= minAccounts && ix.accounts[0] === a.account) {
       matchedIx = ix;
+      matchedIxIndex = ixIdx;
       decodedIx = dec;
       break;
     }
   }
-  if (!matchedIx || !decodedIx) {
+  if (!matchedIx || !decodedIx || matchedIxIndex < 0) {
     return { ok: false, reason: "instruction_not_found" };
   }
   if (matchedIx.accounts[1] !== globalStatePda) {
@@ -1935,7 +2110,10 @@ function validateSubmitTransaction(
   }
   const expectedTaskId = BigInt(a.task_id);
   const depth1Events = logRes.events.filter(
-    (ev) => ev.depth === 1 && ev.programId === a.program_id,
+    (ev) =>
+      ev.depth === 1 &&
+      ev.programId === a.program_id &&
+      ev.topLevelIndex === matchedIxIndex,
   );
   const wsEvents = depth1Events
     .map((ev) => decodeWorkSubmittedEvent(ev.data))
@@ -1964,35 +2142,115 @@ function validateSubmitTransaction(
   return { ok: true };
 }
 
+function instructionTargetsTaskPda(
+  breakingKind: LifecycleBreakingInstructionKind,
+  ix: ParsedWireInstruction,
+  taskAccount: string,
+  globalStatePda: string,
+): boolean {
+  switch (breakingKind) {
+    case "create_task":
+      return ix.accounts.length >= 4 && ix.accounts[1] === taskAccount;
+    case "finalize_task":
+      return ix.accounts.length >= 5 && ix.accounts[0] === taskAccount;
+    case "expire_task":
+      return ix.accounts.length >= 3 && ix.accounts[0] === taskAccount;
+    case "resolve_challenge":
+      return ix.accounts.length >= 8 && ix.accounts[0] === taskAccount;
+    case "resolve_challenge_default":
+      return ix.accounts.length >= 7 && ix.accounts[0] === taskAccount;
+    case "emergency_return":
+      return (
+        ix.accounts.length >= 4 &&
+        ix.accounts[0] === globalStatePda &&
+        ix.accounts.slice(2).includes(taskAccount)
+      );
+  }
+}
+
 function checkProgramTxForLifecycleBreak(
   tx: NormalizedSolanaTx,
   a: VowV2Attestation,
   expectedTaskId: bigint,
+  globalStatePda: string,
   ignoreCreateTask = false,
 ): FailureReason | null {
-  for (const ix of tx.parsed.instructions) {
+  const breakingTopLevelIndexes = new Set<number>();
+
+  for (let ixIdx = 0; ixIdx < tx.parsed.instructions.length; ixIdx++) {
+    const ix = tx.parsed.instructions[ixIdx];
     if (ix.program_id !== a.program_id) continue;
     const breaking = classifyLifecycleBreakingInstruction(ix.data);
     if (breaking === null) continue;
     if (ignoreCreateTask && breaking === "create_task") continue;
-    if (ix.accounts.includes(a.account)) {
-      return "pda_lifecycle_discontinuous";
+    if (instructionTargetsTaskPda(breaking, ix, a.account, globalStatePda)) {
+      breakingTopLevelIndexes.add(ixIdx);
     }
+  }
+
+  if (tx.innerInstructionsByTopLevel !== null) {
+    for (const [topLevelIdx, innerIxs] of tx.innerInstructionsByTopLevel.entries()) {
+      for (const innerIx of innerIxs) {
+        if (innerIx.program_id !== a.program_id) continue;
+        const breaking = classifyLifecycleBreakingInstruction(innerIx.data);
+        if (breaking === null) continue;
+        if (ignoreCreateTask && breaking === "create_task") continue;
+        if (instructionTargetsTaskPda(breaking, innerIx, a.account, globalStatePda)) {
+          breakingTopLevelIndexes.add(topLevelIdx);
+        }
+      }
+    }
+  }
+
+  if (breakingTopLevelIndexes.size > 0) {
+    return "pda_lifecycle_discontinuous";
   }
 
   const midLogs = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
   if (!midLogs.ok) {
     return "logs_truncated";
   }
+
+  const hasInnerInstructions = tx.innerInstructionsByTopLevel !== null;
   for (const ev of midLogs.events) {
-    if (
-      (!ignoreCreateTask && decodeTaskCreatedEvent(ev.data)?.task_id === expectedTaskId) ||
-      decodeTaskFinalizedEvent(ev.data)?.task_id === expectedTaskId ||
-      decodeChallengeResolvedEvent(ev.data)?.task_id === expectedTaskId ||
-      decodeChallengeDefaultResolvedEvent(ev.data)?.task_id === expectedTaskId ||
-      decodeTaskExpiredEvent(ev.data)?.task_id === expectedTaskId ||
-      decodeEmergencyReturnEvent(ev.data)?.task_ids.includes(expectedTaskId)
-    ) {
+    if (ev.programId !== a.program_id) continue;
+
+    const tc = decodeTaskCreatedEvent(ev.data);
+    const tf = tc ? null : decodeTaskFinalizedEvent(ev.data);
+    const rc = tc || tf ? null : decodeChallengeResolvedEvent(ev.data);
+    const rcd = tc || tf || rc ? null : decodeChallengeDefaultResolvedEvent(ev.data);
+    const te = tc || tf || rc || rcd ? null : decodeTaskExpiredEvent(ev.data);
+    const er = tc || tf || rc || rcd || te ? null : decodeEmergencyReturnEvent(ev.data);
+
+    const isBreakingTaskCreated =
+      !ignoreCreateTask &&
+      tc !== null &&
+      tc.task_id === expectedTaskId &&
+      tc.client === a.client;
+
+    const isOtherBreakingEvent =
+      (tf !== null && tf.task_id === expectedTaskId) ||
+      (rc !== null && rc.task_id === expectedTaskId) ||
+      (rcd !== null && rcd.task_id === expectedTaskId) ||
+      (te !== null && te.task_id === expectedTaskId) ||
+      (er !== null && er.task_ids.includes(expectedTaskId));
+
+    if (!isBreakingTaskCreated && !isOtherBreakingEvent) {
+      continue;
+    }
+
+    if (ev.depth === 1) {
+      if (breakingTopLevelIndexes.has(ev.topLevelIndex) || isBreakingTaskCreated) {
+        return "pda_lifecycle_discontinuous";
+      }
+    } else if (hasInnerInstructions) {
+      if (breakingTopLevelIndexes.has(ev.topLevelIndex) || isBreakingTaskCreated) {
+        return "pda_lifecycle_discontinuous";
+      }
+    } else {
+      // Legacy fixture / stripped RPC without meta.innerInstructions: fail closed
+      // on non-TaskCreated breaking CPI events matching expectedTaskId, and on
+      // TaskCreated matching expectedTaskId && client === a.client.
       return "pda_lifecycle_discontinuous";
     }
   }
@@ -2210,7 +2468,7 @@ async function verifyV2FinalizedTxAnchored(
         verifySig,
         createSig,
         (sig, midTx) => {
-          const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, false);
+          const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, globalStatePda, false);
           if (breakReason !== null) {
             return { action: "fail", reason: breakReason };
           }
@@ -2275,7 +2533,7 @@ async function verifyV2FinalizedTxAnchored(
             return { action: "stop" };
           }
 
-          const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, false);
+          const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, globalStatePda, false);
           if (breakReason !== null) {
             return { action: "fail", reason: breakReason };
           }
@@ -2344,7 +2602,7 @@ async function verifyV2FinalizedTxAnchored(
     finalizeSig,
     verifySig,
     (_sig, midTx) => {
-      const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, false);
+      const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, globalStatePda, false);
       if (breakReason !== null) {
         return { action: "fail", reason: breakReason };
       }

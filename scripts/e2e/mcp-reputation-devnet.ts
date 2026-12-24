@@ -336,9 +336,10 @@ async function main(): Promise<void> {
       ranking_signals: { bm25_score: number; final_score: number };
     }[];
   };
+  const minCorpusSize = process.env.FIRESTORE_EMULATOR_HOST ? 1 : 1000;
   check(
-    search.corpus_size > 1000,
-    `ingested catalog behind search (corpus ${search.corpus_size})`
+    search.corpus_size >= minCorpusSize,
+    `ingested catalog behind search (corpus ${search.corpus_size}, min ${minCorpusSize})`
   );
   check(search.returned >= 1, "capability query returns hits");
   check(

@@ -1,7 +1,7 @@
 # Universal Neuralese × Agent Behavioral Economics (v2.1 — Audit-Hardened Tier-1 Replication & Two-Sided Shell Evasion Proof)
 
 **Swarm Tips Research** (`https://swarm.tips/research/neuralese-behavioral-econ/`)  
-**Paper:** [*The Monitorability–Welfare Frontier of Latent Agent Communication*](paper.md) ([PDF](paper.pdf)) · **Zenodo DOI (v2.1.0):** [`10.5281/zenodo.25442243`](https://doi.org/10.5281/zenodo.25442243) *(all versions: [`10.5281/zenodo.25225661`](https://doi.org/10.5281/zenodo.25225661))*  
+**Paper:** [*The Monitorability–Welfare Frontier of Latent Agent Communication*](paper.md) ([PDF](paper.pdf)) · **Zenodo DOI (v2.2.0):** [`10.5281/zenodo.25584222`](https://doi.org/10.5281/zenodo.25584222) *(all versions: [`10.5281/zenodo.25225661`](https://doi.org/10.5281/zenodo.25225661))*  
 **Study ID:** `swarm-neuralese-behavioral-econ-2026-12-17-v2` · **Pre-Registration v2.0 SHA-256:** `b6ed11849ef8e5d3f824b485238ca47dd4184cdfba5492497c60d8ce79dd7cf2` · **Code:** [`corsur/swarm-tips@c18569c`](https://github.com/corsur/swarm-tips/tree/c18569c/examples/neuralese-swarm) / [`aa61a9d`](https://github.com/corsur/swarm-tips/tree/aa61a9d/examples/neuralese-swarm) (`92/92` unit tests green)
 
 ## Executive Summary (v2.1 Full Replication)
