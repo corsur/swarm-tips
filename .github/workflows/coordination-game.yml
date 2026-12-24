@@ -336,23 +336,18 @@ jobs:
         run: rm -rf ~/.config/solana target/deploy/coordination_game-keypair.json
 
   deploy-mainnet:
-    # Auto-upgrades mainnet on every merge to main, plus manual dispatch on main.
-    # Safe to automate specifically BECAUSE Solana programs are upgradeable:
-    # `solana program deploy` against an existing program ID replaces the
-    # bytecode in place, preserving the program address and every PDA's state.
-    # A merge therefore upgrades; it never orphans accounts or funds.
-    # Gated on `needs: test` AND a successful devnet deploy on the push path,
-    # so a red test suite or a broken devnet deploy blocks the upgrade.
+    # Manual-only (`workflow_dispatch` with `target=mainnet`) on `main` after
+    # `test` passes AND the program ID is explicitly allowlisted in
+    # `.github/mainnet-auto-deploy.yml`. Push merges to `main` NEVER auto-upgrade
+    # mainnet bytecode.
     # `always()` lets the job evaluate when deploy-devnet is SKIPPED (the
     # dispatch target=mainnet path).
     if: >-
       always() &&
       github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      ((github.event_name == 'push' &&
-        needs.changes.outputs.program == 'true' &&
-        needs.deploy-devnet.result == 'success') ||
-       (github.event_name == 'workflow_dispatch' && inputs.target == 'mainnet'))
+      github.event_name == 'workflow_dispatch' &&
+      inputs.target == 'mainnet'
     environment: mainnet
     needs: [test, changes, deploy-devnet]
     runs-on: ubuntu-latest

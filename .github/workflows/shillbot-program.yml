@@ -292,22 +292,20 @@ jobs:
         run: rm -rf ~/.config/solana target/deploy/shillbot-keypair.json
 
   deploy-mainnet:
-    # Automatic after a successful devnet deploy on push (allowlisted in
-    # .github/mainnet-auto-deploy.yml); dispatch target=mainnet also allowed on main.
-    # Solana programs are upgradeable, so this swaps bytecode in place and
-    # preserves all PDA state. Premium RPC from GCP Secret Manager; fails loud,
-    # never falls back to the public endpoint (a685cdf silent failure).
+    # Manual-only (`workflow_dispatch` with `target=mainnet`) on `main` after
+    # `test` passes AND the program ID is explicitly allowlisted in
+    # `.github/mainnet-auto-deploy.yml`. Push merges to `main` NEVER auto-upgrade
+    # mainnet bytecode. Premium RPC from GCP Secret Manager; fails loud, never
+    # falls back to the public endpoint (a685cdf silent failure).
     needs: [test, changes, deploy-devnet]
     # `always()` so the job evaluates when deploy-devnet is SKIPPED (dispatch
-    # target=mainnet); the push path requires devnet SUCCESS.
+    # target=mainnet).
     if: >-
       always() &&
       github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      ((github.event_name == 'push' &&
-        needs.changes.outputs.program == 'true' &&
-        needs.deploy-devnet.result == 'success') ||
-       (github.event_name == 'workflow_dispatch' && inputs.target == 'mainnet'))
+      github.event_name == 'workflow_dispatch' &&
+      inputs.target == 'mainnet'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: mainnet
