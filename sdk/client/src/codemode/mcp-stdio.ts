@@ -8,6 +8,7 @@ import {
   searchSwarmTools,
 } from "./index.js";
 import { runTools, type RunToolsRequest, type RunToolsStep } from "./dag.js";
+import { CLIENT_VERSION } from "../version.js";
 
 /** Estimated schema tokens replaced by the 2-tool local Code Mode surface (88 tools -> 2 tools). */
 export const FULL_MCP_SCHEMA_ESTIMATED_TOKENS = 22_500;
@@ -205,7 +206,7 @@ export class LocalCodeModeMcpServer {
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "swarm-tips-code-local",
-            version: this.opts.serverVersion ?? "0.4.56",
+            version: this.opts.serverVersion ?? CLIENT_VERSION,
           },
           instructions:
             "Swarm Tips Local Code Mode (Swarm Tips Research / @swarmtips): 2 tools (~800 tok) replace 88 tools (~22.5k tok). Call search_tools first, then batch/chain calls via run_tools.",
