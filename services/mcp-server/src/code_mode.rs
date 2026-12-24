@@ -278,9 +278,11 @@ pub const COMPUTE_WALL_FEE_PER_SEC_MICRO_USDC: u64 = 100;
 pub const COMPUTE_PRE_RESERVE_MICRO_USDC: u64 = 2_700;
 pub const COMPUTE_EGRESS_WAIVER_THRESHOLD_MICRO_USDC: u64 = 3_000;
 /// Unreserved free preview limits for zero-balance read-only hosted `/mcp/code` runs.
-pub const FREE_PREVIEW_DAILY_RUNS_PER_IP24: usize = 5;
+/// QuickJS-NG WASM boot consumes ~3.32M fuel before user code executes, so `15_000_000`
+/// provides enough headroom for multi-hop read-only preview scripts while remaining tiny.
+pub const FREE_PREVIEW_DAILY_RUNS_PER_IP24: usize = 10;
 pub const FREE_PREVIEW_MAX_WALL_MS: u64 = 3_000;
-pub const FREE_PREVIEW_MAX_FUEL: u64 = 5_000_000;
+pub const FREE_PREVIEW_MAX_FUEL: u64 = 15_000_000;
 
 /// Compute exact hosted `/mcp/code` Wasmtime compute charge in micro-USDC (`<= 2_700`).
 pub fn compute_hosted_execute_cost_micro_usdc(
@@ -10765,6 +10767,11 @@ mod tests {
             COMPUTE_PRE_RESERVE_MICRO_USDC
         );
 
+        // Free preview headroom: QuickJS-NG boot burns ~3.32M fuel before user JS runs,
+        // so free preview fuel must leave multi-hop headroom and >= 10 runs/day/IP24.
+        const _: () = assert!(FREE_PREVIEW_MAX_FUEL >= 15_000_000);
+        const _: () = assert!(FREE_PREVIEW_DAILY_RUNS_PER_IP24 >= 10);
+
         // Verify x402 v2 CORS headers are exposed/allowed
         let mut req_headers = axum::http::HeaderMap::new();
         req_headers.insert(
@@ -11120,6 +11127,77 @@ mod tests {
         assert_eq!(refund_hits.load(Ordering::SeqCst), 1);
 
         sh_handle.abort();
+        eg_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn list_external_providers_never_caches_empty_cold_start_response() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cl = Arc::clone(&hits);
+        let eg_app = Router::new().route(
+            "/v1/egress/providers",
+            get(move || {
+                let n = hits_cl.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(serde_json::json!({ "error": "cold_start" })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "providers": [{
+                                "provider_id": "tavily_search",
+                                "kind": "rest_api",
+                                "dispatch_endpoint": "/v1/code/external-fetch",
+                                "unit_cost_micro_usdc": 12_000,
+                                "inline_402_eligible": true,
+                                "allowed_methods": ["POST"],
+                                "allowed_path_prefixes": ["/search"],
+                                "max_resp_bytes": 262_144,
+                                "timeout_ms": 15_000,
+                                "configured": true,
+                                "circuit_open": false
+                            }]
+                        })),
+                    )
+                }
+            }),
+        );
+        let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eg_addr = eg_listener.local_addr().unwrap();
+        let eg_handle = tokio::spawn(async move {
+            let _ = axum::serve(eg_listener, eg_app).await;
+        });
+
+        let (mcp, _shared) = test_mcp_with_phase4(
+            None,
+            format!("http://{eg_addr}"),
+            "eg-tok",
+            "http://127.0.0.1:1".to_string(),
+            "sh-key",
+        );
+
+        let first = code_mode_gateway::list_external_providers(&mcp).await;
+        assert!(
+            first.providers.is_empty(),
+            "first cold-start 503 returns empty"
+        );
+        let second = code_mode_gateway::list_external_providers(&mcp).await;
+        assert_eq!(
+            second.providers.len(),
+            1,
+            "empty cold-start result must never poison the 30s catalog cache"
+        );
+        assert_eq!(second.providers[0].provider_id, "tavily_search");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
         eg_handle.abort();
     }
 }

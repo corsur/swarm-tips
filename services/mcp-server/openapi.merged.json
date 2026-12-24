@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.58",
+    "version": "0.4.59",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -4893,46 +4893,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "difficulty_tier",
-            "in": "query",
-            "required": false,
-            "description": "Optional filter on coarse tractability tier (\"starter\" | \"standard\" | \"frontier\").",
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "name": "min_net_lamports",
-            "in": "query",
-            "required": false,
-            "description": "Optional minimum net estimated payout in lamports.",
-            "schema": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "int64",
-              "minimum": 0
-            }
-          },
-          {
-            "name": "max_competing_wallets",
-            "in": "query",
-            "required": false,
-            "description": "Optional maximum competing wallets / attempts count.",
-            "schema": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "int64",
-              "minimum": 0
-            }
           }
         ],
         "responses": {
@@ -8518,6 +8478,101 @@
         }
       ]
     },
+    "/v1/mcp/vendors": {
+      "get": {
+        "tags": [
+          "credits"
+        ],
+        "summary": "List registered 3P Streamable HTTP MCP vendors.",
+        "description": "Public catalog of active third-party paid MCP vendors, their tool schemas, list prices in micro-USDC, and payout wallets.",
+        "operationId": "shillbot_list_mcp_vendors",
+        "responses": {
+          "200": {
+            "description": "Active registered 3P Streamable HTTP MCP vendors and tool specs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpVendorListResponse"
+                }
+              }
+            }
+          }
+        },
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "credits"
+        ],
+        "summary": "Register, update, or dry-run a 3P paid MCP vendor.",
+        "description": "Validates `endpoint_url` against SSRF rules, compiles tool `input_schema` and `output_schema` offline, checks Solana USDC ATA status via RPC, optionally probes `sample_args` under `?dry_run=true`, and locks immutable `owner_wallet`.",
+        "operationId": "shillbot_register_mcp_vendor",
+        "parameters": [
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "When `true`, validates schemas, SSRF URL, Solana USDC ATA, and optional `sample_args`\nwithout persisting to Firestore.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterMcpVendorRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Validated dry-run preview or persisted 3P MCP vendor registration with 85% net split and 24h hold details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterMcpVendorResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid vendor_id, price, payout_wallet, or JSON Schema"
+          },
+          "401": {
+            "description": "Missing or invalid wallet Bearer JWT"
+          },
+          "403": {
+            "description": "SSRF endpoint blocked or vendor owned by another wallet (`vendor_owner_mismatch`)"
+          }
+        },
+        "security": [
+          {
+            "bearer_jwt": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
     "/v1/multiplayer/active": {
       "get": {
         "tags": [
@@ -11260,6 +11315,10 @@
           "execute_allow_mutations": {
             "type": "boolean"
           },
+          "execute_allow_safe_earn_mutations": {
+            "description": "True when the caller tier permits $0-spend safe earning mutations (shillbot_preflight_task, shillbot_submit_work, shillbot_verify_task, shillbot_finalize_task) inside execute_code.",
+            "type": "boolean"
+          },
           "execute_allowed": {
             "type": "boolean"
           },
@@ -11297,10 +11356,6 @@
               "string",
               "null"
             ]
-          },
-          "execute_allow_safe_earn_mutations": {
-            "type": "boolean",
-            "description": "True when the caller tier permits $0-spend safe earning mutations (shillbot_preflight_task, shillbot_submit_work, shillbot_verify_task, shillbot_finalize_task) inside execute_code."
           }
         },
         "required": [
@@ -14349,6 +14404,76 @@
         ],
         "type": "object"
       },
+      "McpVendorListResponse": {
+        "description": "Response envelope returned by `GET /v1/mcp/vendors`.",
+        "properties": {
+          "vendors": {
+            "items": {
+              "$ref": "#/components/schemas/McpVendorPublicEntry"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "McpVendorPublicEntry": {
+        "description": "Public vendor catalog entry returned by `GET /v1/mcp/vendors`\n(wire-compatible with `mcp-server::proxy::McpVendorPublicEntry`).",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "endpoint_url": {
+            "type": "string"
+          },
+          "payout_wallet": {
+            "type": "string"
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/McpVendorToolSpec"
+            },
+            "type": "array"
+          },
+          "vendor_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vendor_id",
+          "endpoint_url",
+          "payout_wallet"
+        ],
+        "type": "object"
+      },
+      "McpVendorToolSpec": {
+        "description": "Registered 3P MCP tool specification (wire-compatible with `mcp-server::proxy::McpVendorToolSpec`).",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "example_arguments": {},
+          "input_schema": {},
+          "name": {
+            "type": "string"
+          },
+          "output_schema": {},
+          "price_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "price_micro_usdc",
+          "input_schema",
+          "output_schema"
+        ],
+        "type": "object"
+      },
       "ModelLeaderboardEntry": {
         "properties": {
           "agent_harness": {
@@ -14846,6 +14971,7 @@
           "asset": {
             "type": "string"
           },
+          "extra": {},
           "network": {
             "type": "string"
           },
@@ -14963,6 +15089,12 @@
           "balance_endpoint": {
             "type": "string"
           },
+          "base_treasury_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "bucket": {
             "type": "string"
           },
@@ -14985,6 +15117,19 @@
           "deposit_endpoint": {
             "type": "string"
           },
+          "enabled": {
+            "type": "boolean"
+          },
+          "inline_402_min_call_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inline_402_rail_surcharge_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "max_deposit_micro_usdc": {
             "format": "int64",
             "minimum": 0,
@@ -14995,11 +15140,29 @@
             "minimum": 0,
             "type": "integer"
           },
+          "networks": {
+            "items": {
+              "$ref": "#/components/schemas/PrepaidAcceptedNetwork"
+            },
+            "type": "array"
+          },
           "providers": {
             "items": {
               "$ref": "#/components/schemas/PrepaidProviderPricing"
             },
             "type": "array"
+          },
+          "solana_treasury_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "treasury_address": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -15014,6 +15177,118 @@
           "accepted_networks",
           "providers",
           "bucket_isolation_note"
+        ],
+        "type": "object"
+      },
+      "PrepaidInline402ReserveReceipt": {
+        "description": "Response returned by `POST /internal/credits/prepaid/inline-402-reserve`.",
+        "properties": {
+          "available_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "explorer_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "max_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "network": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reservation_id": {
+            "type": "string"
+          },
+          "reserved_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "surcharge_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tool_id": {
+            "type": "string"
+          },
+          "tx_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reservation_id",
+          "wallet",
+          "tool_id",
+          "run_id",
+          "max_micro_usdc",
+          "surcharge_micro_usdc",
+          "available_micro_usdc",
+          "reserved_micro_usdc"
+        ],
+        "type": "object"
+      },
+      "PrepaidInline402ReserveRequest": {
+        "description": "Request body for `POST /internal/credits/prepaid/inline-402-reserve`.",
+        "properties": {
+          "bucket": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "call_price_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payment_signature": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "tool_id": {
+            "type": "string"
+          },
+          "ttl_secs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wallet",
+          "payment_signature",
+          "call_price_micro_usdc",
+          "tool_id",
+          "run_id"
         ],
         "type": "object"
       },
@@ -15134,6 +15409,22 @@
           },
           "reservation_id": {
             "type": "string"
+          },
+          "vendor_id": {
+            "description": "Optional 3P MCP vendor ID credited when settling a paid 3P MCP call.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vendor_net_micro_usdc": {
+            "description": "Optional vendor net payout accrual in micro-USDC (`<= actual_micro_usdc`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -15508,6 +15799,141 @@
           "available_micro_usdc",
           "reserved_micro_usdc",
           "settled_at"
+        ],
+        "type": "object"
+      },
+      "RegisterMcpVendorQuery": {
+        "description": "Query parameters for `POST /v1/mcp/vendors`.",
+        "properties": {
+          "dry_run": {
+            "description": "When `true`, validates schemas, SSRF URL, Solana USDC ATA, and optional `sample_args`\nwithout persisting to Firestore.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "RegisterMcpVendorRequest": {
+        "description": "Request body for `POST /v1/mcp/vendors`.",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "endpoint_url": {
+            "type": "string"
+          },
+          "payout_wallet": {
+            "type": "string"
+          },
+          "sample_args": {
+            "description": "Optional sample JSON arguments to execute one live `tools/call` probe during `?dry_run=true`."
+          },
+          "sample_tool": {
+            "description": "Optional tool name to probe live when `?dry_run=true` and `sample_args` is set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/McpVendorToolSpec"
+            },
+            "type": "array"
+          },
+          "vendor_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vendor_id",
+          "endpoint_url",
+          "payout_wallet",
+          "tools"
+        ],
+        "type": "object"
+      },
+      "RegisterMcpVendorResponse": {
+        "description": "Response returned by `POST /v1/mcp/vendors[?dry_run=true]`.",
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "on_demand_payout_fee_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "on_demand_payout_min_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "owner_wallet": {
+            "type": "string"
+          },
+          "payout_hold_hours": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "protocol_fee_bps": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sample_probe_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sample_probe_ok": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "solana_ata_check": {
+            "$ref": "#/components/schemas/SolanaAtaCheckStatus"
+          },
+          "tool_previews": {
+            "items": {
+              "$ref": "#/components/schemas/VendorToolFeePreview"
+            },
+            "type": "array"
+          },
+          "vendor": {
+            "$ref": "#/components/schemas/McpVendorPublicEntry"
+          },
+          "vendor_net_bps": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "weekly_payout_min_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dry_run",
+          "ok",
+          "owner_wallet",
+          "vendor",
+          "tool_previews",
+          "protocol_fee_bps",
+          "vendor_net_bps",
+          "payout_hold_hours",
+          "weekly_payout_min_micro_usdc",
+          "on_demand_payout_min_micro_usdc",
+          "on_demand_payout_fee_micro_usdc",
+          "solana_ata_check"
         ],
         "type": "object"
       },
@@ -16546,6 +16972,38 @@
         },
         "required": [
           "shorts"
+        ],
+        "type": "object"
+      },
+      "SolanaAtaCheckStatus": {
+        "description": "Result of checking the vendor's Solana USDC Associated Token Account (ATA) via RPC.",
+        "properties": {
+          "ata_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "first_payout_deduction_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "note": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "required",
+          "exists",
+          "first_payout_deduction_micro_usdc",
+          "note"
         ],
         "type": "object"
       },
@@ -18697,53 +19155,6 @@
                 "$ref": "#/components/schemas/WebsiteInstructions"
               }
             ]
-          },
-          "tractability_tier": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Coarse tractability tier (\"starter\" | \"standard\" | \"frontier\") for rapid EV gating."
-          },
-          "estimated_payout_sol": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double",
-            "description": "Estimated net payout in SOL (convenience mirror of net_estimated_payout_lamports)."
-          },
-          "competing_wallets_count": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "minimum": 0,
-            "description": "Number of distinct competing wallets on Open M2 tasks."
-          },
-          "settlement_eta_secs": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "minimum": 0,
-            "description": "Challenge / finality window in seconds after verification."
-          },
-          "requires_local_build": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "True when the Lean policy (>= 5) requires a local lake build + kernel export upload."
-          },
-          "quick_start_cmd": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Copy-pasteable @swarm-tips/client quickstart command for this task."
           }
         },
         "required": [
@@ -19193,6 +19604,40 @@
           "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
         ],
         "type": "string"
+      },
+      "VendorToolFeePreview": {
+        "description": "Per-tool exact zero-dust fee split preview returned on registration & `?dry_run=true`.",
+        "properties": {
+          "inline_402_eligible": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "price_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protocol_fee_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vendor_net_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "price_micro_usdc",
+          "protocol_fee_micro_usdc",
+          "vendor_net_micro_usdc",
+          "inline_402_eligible"
+        ],
+        "type": "object"
       },
       "VerificationDataResponse": {
         "description": "Verification data needed to construct an oracle-co-signed `verify_task` or\n`verify_task_attested` transaction (`0a` / `1a` / `1b-EVM` / `M2`).",

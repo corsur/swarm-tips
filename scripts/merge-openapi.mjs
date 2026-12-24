@@ -192,6 +192,7 @@ const mcpSpecPath = args.mcp;
 const shillbotSpecPath = args.shillbot;
 const gameSpecPath = args.game;
 const updateMcpPath = args["update-mcp"];
+const updateShillbotPath = args["update-shillbot"];
 const sanitizeExisting = Boolean(args["sanitize-existing"]);
 const strictDocs = Boolean(args["strict-docs"]);
 const mcpOutPath = resolve(swarmTipsRoot, "services/mcp-server/openapi.merged.json");
@@ -202,23 +203,42 @@ let mergedDoc;
 let seenOperationCount = 0;
 let removedInternalOps = 0;
 
-if (updateMcpPath && !shillbotSpecPath && !gameSpecPath) {
+if ((updateMcpPath || updateShillbotPath) && !shillbotSpecPath && !gameSpecPath) {
   const existing = JSON.parse(readFileSync(mcpOutPath, "utf8"));
-  const freshMcp = JSON.parse(readFileSync(updateMcpPath, "utf8"));
-  const mcpServer = {
-    url: "https://mcp.swarm.tips",
-    description: "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder",
-  };
+  const isMcp = Boolean(updateMcpPath);
+  const freshDoc = JSON.parse(readFileSync(isMcp ? updateMcpPath : updateShillbotPath, "utf8"));
+  const targetServer = isMcp
+    ? {
+        url: "https://mcp.swarm.tips",
+        description: "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder",
+      }
+    : {
+        url: "https://api.shillbot.org",
+        description: "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator",
+      };
+  const targetPrefix = isMcp ? "Mcp" : "Shillbot";
   const nextPaths = {};
   for (const [pathKey, item] of Object.entries(existing.paths ?? {})) {
     const firstServerUrl = item?.servers?.[0]?.url;
-    if (firstServerUrl !== mcpServer.url) {
+    if (firstServerUrl !== targetServer.url) {
       nextPaths[pathKey] = deepClone(item);
     }
   }
-  const emptyRename = new Map();
-  for (const [pathKey, rawItem] of Object.entries(freshMcp.paths ?? {})) {
-    const item = rewriteRefsAndSecurity(deepClone(rawItem), emptyRename);
+  const existingSchemas = existing.components?.schemas ?? {};
+  const nextSchemas = { ...existingSchemas };
+  const renameMap = new Map();
+  for (const [name, schema] of Object.entries(freshDoc.components?.schemas ?? {})) {
+    const prefixed = `${targetPrefix}${name}`;
+    if (existingSchemas[prefixed]) {
+      renameMap.set(name, prefixed);
+    }
+  }
+  for (const [name, schema] of Object.entries(freshDoc.components?.schemas ?? {})) {
+    const finalName = renameMap.get(name) ?? name;
+    nextSchemas[finalName] = sortDeep(rewriteRefsAndSecurity(deepClone(schema), renameMap));
+  }
+  for (const [pathKey, rawItem] of Object.entries(freshDoc.paths ?? {})) {
+    const item = rewriteRefsAndSecurity(deepClone(rawItem), renameMap);
     let keptMethods = 0;
     for (const method of HTTP_METHODS) {
       if (item[method] && typeof item[method] === "object") {
@@ -227,18 +247,21 @@ if (updateMcpPath && !shillbotSpecPath && !gameSpecPath) {
           removedInternalOps += 1;
           continue;
         }
-        item[method].servers = [mcpServer];
+        item[method].servers = [targetServer];
         keptMethods += 1;
       }
     }
     if (keptMethods > 0) {
-      item.servers = [mcpServer];
+      item.servers = [targetServer];
       nextPaths[pathKey] = item;
     }
   }
-  const nextSchemas = { ...(existing.components?.schemas ?? {}) };
-  for (const [name, schema] of Object.entries(freshMcp.components?.schemas ?? {})) {
-    nextSchemas[name] = sortDeep(rewriteRefsAndSecurity(deepClone(schema), emptyRename));
+  const mergedTags = new Map();
+  for (const t of existing.tags ?? []) {
+    if (t?.name) mergedTags.set(t.name, t);
+  }
+  for (const t of freshDoc.tags ?? []) {
+    if (t?.name && !mergedTags.has(t.name)) mergedTags.set(t.name, t);
   }
   const { paths: sanitizedPaths, removedOps } = pruneInternalAuthRoutes(nextPaths);
   removedInternalOps += removedOps;
@@ -259,6 +282,7 @@ if (updateMcpPath && !shillbotSpecPath && !gameSpecPath) {
       ...existing.info,
       version: sdkVersion,
     },
+    tags: [...mergedTags.values()],
     paths: sortedPaths,
     components: {
       ...(existing.components ?? {}),

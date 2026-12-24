@@ -97,6 +97,7 @@ pub(crate) fn build_inline_402_challenge(
                     "scheme": "exact",
                     "network": network,
                     "amount": total_micro_usdc.to_string(),
+                    "maxAmountRequired": total_micro_usdc.to_string(),
                     "asset": asset,
                     "payTo": pay_to,
                     "maxTimeoutSeconds": 300,
@@ -363,16 +364,15 @@ pub(crate) async fn fetch_cached_mcp_vendors(mcp: &SwarmTipsMcp) -> Vec<McpVendo
     if let Some(cached) = mcp.code_mode_limiters().get_cached_mcp_vendors().await {
         return cached;
     }
-    let vendors = mcp
-        .orchestrator()
-        .list_mcp_vendors()
-        .await
-        .map(|r| r.vendors)
-        .unwrap_or_default();
-    mcp.code_mode_limiters()
-        .put_cached_mcp_vendors(vendors.clone())
-        .await;
-    vendors
+    match mcp.orchestrator().list_mcp_vendors().await {
+        Ok(resp) => {
+            mcp.code_mode_limiters()
+                .put_cached_mcp_vendors(resp.vendors.clone())
+                .await;
+            resp.vendors
+        }
+        Err(_) => Vec::new(),
+    }
 }
 
 async fn fetch_1p_egress_providers(mcp: &SwarmTipsMcp) -> Vec<CodeExternalProviderEntry> {
@@ -394,11 +394,13 @@ async fn fetch_1p_egress_providers(mcp: &SwarmTipsMcp) -> Vec<CodeExternalProvid
         None
     };
 
+    // 15s timeout allows `mcp-external-egress` (`min_instance_count = 0`) to cold-start (~10-12s)
+    // cleanly without returning an empty provider list on the first request after scale-to-zero.
     let mut req = mcp
         .code_mode_limiters()
         .egress_http_client()
         .get(&url)
-        .timeout(Duration::from_secs(5));
+        .timeout(Duration::from_secs(15));
     if let Some(ref tok) = explicit_token {
         req = req.header("X-Egress-Token", tok.as_str());
     } else if let Some(ref oidc) = oidc_token {
@@ -525,9 +527,13 @@ pub(crate) async fn list_external_providers(mcp: &SwarmTipsMcp) -> CodeExternalP
         gas_note: DEFAULT_GAS_NOTE.to_string(),
         cached_ttl_secs: CATALOG_CACHE_TTL.as_secs(),
     };
-    mcp.code_mode_limiters()
-        .put_cached_providers(resp.clone())
-        .await;
+    // Never poison the 30s catalog cache with an empty provider list (e.g. if `mcp-external-egress`
+    // transiently failed or timed out during cold start).
+    if !resp.providers.is_empty() {
+        mcp.code_mode_limiters()
+            .put_cached_providers(resp.clone())
+            .await;
+    }
     resp
 }
 
