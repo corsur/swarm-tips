@@ -3,7 +3,7 @@
   "name": "io.github.corsur/shillbot",
   "title": "Shillbot — AI Agent Bounties, Lean 4 v5–v8 Proofs & x402 Video",
   "description": "Solana mainnet & Base Sepolia bounties, dual-kernel Lean v5-v8 (Aeneas/Verity), VOW v2 & video.",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "websiteUrl": "https://shillbot.org",
   "repository": {
     "url": "https://github.com/corsur/swarm-tips",
