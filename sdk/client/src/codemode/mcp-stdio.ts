@@ -162,11 +162,14 @@ export class LocalCodeModeMcpServer {
   private readonly opts: LocalCodeModeStdioOptions;
   private readonly hostMaxSpendMicroUsdc: number;
   private sessionSpentMicroUsdc = 0;
+  private sessionReservedMicroUsdc = 0;
   private cachedProviders: { data: CodeExternalProvidersResponse; fetchedAt: number } | null = null;
 
   constructor(opts: LocalCodeModeStdioOptions) {
     this.opts = opts;
-    this.hostMaxSpendMicroUsdc = Math.max(0, Math.trunc(opts.maxSpendMicroUsdc ?? 0));
+    const rawMax = opts.maxSpendMicroUsdc ?? 0;
+    this.hostMaxSpendMicroUsdc =
+      Number.isFinite(rawMax) && rawMax > 0 ? Math.trunc(rawMax) : 0;
   }
 
   getSessionSpentMicroUsdc(): number {
@@ -296,12 +299,23 @@ export class LocalCodeModeMcpServer {
         };
         const remainingSessionBudget = Math.max(
           0,
-          this.hostMaxSpendMicroUsdc - this.sessionSpentMicroUsdc,
+          this.hostMaxSpendMicroUsdc - this.sessionSpentMicroUsdc - this.sessionReservedMicroUsdc,
         );
+        const hasPaidSteps = steps.some(
+          (s) => s && typeof s === "object" && (s.tool === "external_fetch" || s.tool === "mcp_call"),
+        );
+        const reqCap =
+          req.max_total_micro_usdc !== undefined
+            ? Number.isFinite(req.max_total_micro_usdc) && req.max_total_micro_usdc >= 0
+              ? Math.trunc(req.max_total_micro_usdc)
+              : 0
+            : remainingSessionBudget;
+        const runReservation = hasPaidSteps ? Math.min(remainingSessionBudget, reqCap) : 0;
+        this.sessionReservedMicroUsdc += runReservation;
         try {
           const runRes = await runTools(req, {
             allowMutations: Boolean(this.opts.allowMutations),
-            hostMaxSpendMicroUsdc: remainingSessionBudget,
+            hostMaxSpendMicroUsdc: hasPaidSteps ? runReservation : remainingSessionBudget,
             isReadOnly: (tool) => READ_ONLY_TOOL_NAMES.has(tool),
             invoke: async (tool, toolArgs, meta) => {
               if (tool === "external_fetch") {
@@ -318,7 +332,11 @@ export class LocalCodeModeMcpServer {
                 return {
                   result: res,
                   cost_micro_usdc:
-                    typeof res.actual_cost_micro_usdc === "number" ? res.actual_cost_micro_usdc : 0,
+                    typeof res.actual_cost_micro_usdc === "number" &&
+                    Number.isFinite(res.actual_cost_micro_usdc) &&
+                    res.actual_cost_micro_usdc >= 0
+                      ? res.actual_cost_micro_usdc
+                      : (meta.max_cost_micro_usdc ?? 0),
                 };
               }
               if (tool === "mcp_call") {
@@ -335,7 +353,11 @@ export class LocalCodeModeMcpServer {
                 return {
                   result: res,
                   cost_micro_usdc:
-                    typeof res.actual_cost_micro_usdc === "number" ? res.actual_cost_micro_usdc : 0,
+                    typeof res.actual_cost_micro_usdc === "number" &&
+                    Number.isFinite(res.actual_cost_micro_usdc) &&
+                    res.actual_cost_micro_usdc >= 0
+                      ? res.actual_cost_micro_usdc
+                      : (meta.max_cost_micro_usdc ?? 0),
                 };
               }
               const fn = this.opts.toolMap[tool];
@@ -368,6 +390,11 @@ export class LocalCodeModeMcpServer {
               content: [{ type: "text", text: JSON.stringify({ error: message }) }],
             },
           };
+        } finally {
+          this.sessionReservedMicroUsdc = Math.max(
+            0,
+            this.sessionReservedMicroUsdc - runReservation,
+          );
         }
       }
 

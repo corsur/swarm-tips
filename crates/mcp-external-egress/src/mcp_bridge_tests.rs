@@ -223,6 +223,10 @@ async fn mcp_bridge_interop_json_and_single_frame_sse_and_rejects_multi_sse() {
     assert_eq!(r1_replay.status(), 200);
     let body1_replay: EgressMcpCallResponse = r1_replay.json().await.unwrap();
     assert!(body1_replay.idempotent_replay);
+    assert_eq!(body1_replay.actual_cost_micro_usdc, 0);
+    assert_eq!(body1_replay.protocol_fee_micro_usdc, 0);
+    assert_eq!(body1_replay.vendor_net_micro_usdc, 0);
+    assert_eq!(body1_replay.latency_ms, 0);
 
     // Single-frame SSE succeeds cleanly
     let sse_req = serde_json::json!({

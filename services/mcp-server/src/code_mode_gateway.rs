@@ -1198,6 +1198,65 @@ async fn run_detached_mcp_call_and_settlement(
         }
     };
 
+    // Idempotent replay short-circuit: egress served a cached response from an earlier
+    // already-settled execution for this `(caller_id, vendor_id, tool_name, idempotency_key)`.
+    // Refund 100% of this retry's reservation so the buyer is never double-billed and the
+    // vendor never receives duplicate accrual (also runs before cost_overrun so a price
+    // decrease between the original call and replay cannot trigger a spurious charge).
+    if upstream.idempotent_replay {
+        let refunded_avail = refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
+        let refunded_micro = if refunded_avail.is_some() {
+            call_price
+        } else {
+            0
+        };
+        let response = CodeMcpCallResponse {
+            ok: true,
+            vendor_id: upstream.vendor_id,
+            tool_name: upstream.tool_name,
+            result: upstream.result,
+            bytes_read: upstream.bytes_read,
+            latency_ms: upstream.latency_ms,
+            reservation_id,
+            reserved_micro_usdc: call_price,
+            actual_cost_micro_usdc: 0,
+            protocol_fee_micro_usdc: 0,
+            vendor_net_micro_usdc: 0,
+            refunded_micro_usdc: refunded_micro,
+            available_micro_usdc: refunded_avail.unwrap_or(0),
+            bucket: BUCKET_PREPAID_X402_USDC.to_string(),
+            caller_tier: quota_for_tier(tier).tier.to_string(),
+            vendor_payout_wallet,
+            explorer_url: inline_explorer_url,
+            idempotent_replay: true,
+            untrusted_data: true,
+        };
+        if matches!(channel, ExternalFetchChannel::Rest) {
+            let serialized_len = serde_json::to_vec(&response)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX);
+            if serialized_len > MAX_BATCH_RESPONSE_BYTES {
+                let mut qerr = CodeModeQuotaError::from_tier(
+                    tier,
+                    "egress_response_too_large",
+                    "3P MCP response exceeded the 64 KiB REST cap.".to_string(),
+                    false,
+                    MAX_BATCH_RESPONSE_BYTES,
+                    None,
+                );
+                attach_refund_proof(
+                    &mut qerr,
+                    is_inline_402,
+                    call_price,
+                    refunded_avail,
+                    response.explorer_url.as_deref(),
+                );
+                return Err((StatusCode::BAD_GATEWAY, Box::new(qerr), 0));
+            }
+        }
+        return Ok(response);
+    }
+
     if upstream.actual_cost_micro_usdc > call_price
         || upstream.vendor_net_micro_usdc > upstream.actual_cost_micro_usdc
     {
