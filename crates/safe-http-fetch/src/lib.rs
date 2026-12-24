@@ -643,8 +643,9 @@ pub mod reqwest_client {
         SafeFetchError,
     };
     pub use crate::external::reqwest_ext::{
-        safe_get_with_policy, safe_post_with_policy, safe_request_with_policy,
-        safe_request_with_policy_tracked,
+        safe_get_with_policy, safe_post_mcp_json_or_single_sse_tracked, safe_post_with_policy,
+        safe_request_with_policy, safe_request_with_policy_tracked, McpFetchError,
+        McpStreamBodyMode, SafeMcpResponse,
     };
     use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING};
     use std::future::Future;

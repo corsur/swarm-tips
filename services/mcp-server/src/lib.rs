@@ -1194,6 +1194,8 @@ fn build_router(
     let code_search_state = code_http_state.clone();
     let code_batch_state = code_http_state.clone();
     let code_execute_state = code_http_state.clone();
+    let code_providers_state = code_http_state.clone();
+    let code_mcp_call_state = code_http_state.clone();
     router
         .route(
             "/v1/code/search",
@@ -1208,8 +1210,17 @@ fn build_router(
             axum::routing::post(code_mode::code_execute_http).with_state(code_execute_state),
         )
         .route(
+            "/v1/code/external-providers",
+            axum::routing::get(code_mode::code_external_providers_http)
+                .with_state(code_providers_state),
+        )
+        .route(
             "/v1/code/external-fetch",
             axum::routing::post(code_mode::code_external_fetch_http).with_state(code_http_state),
+        )
+        .route(
+            "/v1/code/mcp-call",
+            axum::routing::post(code_mode::code_mcp_call_http).with_state(code_mcp_call_state),
         )
         .route(
             "/mcp",
@@ -1734,12 +1745,12 @@ pub(crate) fn attach_mcp_cors_headers(
         resp_headers.insert(
             axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
             axum::http::HeaderValue::from_static(
-                "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, last-event-id",
+                "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, last-event-id, x-payment, payment-signature",
             ),
         );
         resp_headers.insert(
             axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            axum::http::HeaderValue::from_static("mcp-session-id"),
+            axum::http::HeaderValue::from_static("mcp-session-id, payment-required"),
         );
     }
 }
@@ -4452,12 +4463,14 @@ mod readiness_tests {
             .unwrap_or("");
         assert!(allow_headers.contains("mcp-session-id"));
         assert!(allow_headers.contains("mcp-protocol-version"));
+        assert!(allow_headers.contains("payment-signature"));
+        assert!(allow_headers.contains("x-payment"));
         assert_eq!(
             preflight
                 .headers()
                 .get("access-control-expose-headers")
                 .and_then(|v| v.to_str().ok()),
-            Some("mcp-session-id")
+            Some("mcp-session-id, payment-required")
         );
         assert_eq!(
             preflight
@@ -4491,7 +4504,7 @@ mod readiness_tests {
                 .headers()
                 .get("access-control-expose-headers")
                 .and_then(|v| v.to_str().ok()),
-            Some("mcp-session-id")
+            Some("mcp-session-id, payment-required")
         );
         assert!(post_ok.headers().contains_key("mcp-session-id"));
 

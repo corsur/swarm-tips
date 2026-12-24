@@ -1895,6 +1895,96 @@ impl OrchestratorProxy {
         })
     }
 
+    /// Inspect public Prepaid USDC configuration (`GET /v1/credits/prepaid/info`) for
+    /// treasury addresses, gas notes, and x402 v2 challenge generation.
+    pub async fn get_prepaid_info(&self) -> Result<PrepaidPublicInfoResponse, PrepaidApiError> {
+        let url = format!("{}/v1/credits/prepaid/info", self.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| PrepaidApiError {
+                status: 502,
+                code: "prepaid_info_unreachable".to_string(),
+                message: format!("Prepaid info service unreachable: {e}"),
+                retryable: true,
+            })?;
+        let status = response.status();
+        let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|_| PrepaidApiError {
+                status: 502,
+                code: "prepaid_info_read_error".to_string(),
+                message: "Prepaid info response unreadable.".to_string(),
+                retryable: true,
+            })?;
+        if !status.is_success() {
+            return Err(PrepaidApiError {
+                status: status.as_u16(),
+                code: "prepaid_info_unavailable".to_string(),
+                message: "Unable to load Prepaid USDC configuration.".to_string(),
+                retryable: status.is_server_error() || status.as_u16() == 429,
+            });
+        }
+        serde_json::from_str(&body).map_err(|_| PrepaidApiError {
+            status: 502,
+            code: "prepaid_info_invalid_response".to_string(),
+            message: "Prepaid info response was invalid JSON.".to_string(),
+            retryable: false,
+        })
+    }
+
+    /// Fetch active registered 3P Streamable HTTP MCP vendors (`GET /v1/mcp/vendors`).
+    pub async fn list_mcp_vendors(&self) -> Result<McpVendorListResponse, PrepaidApiError> {
+        let url = format!("{}/v1/mcp/vendors", self.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| PrepaidApiError {
+                status: 502,
+                code: "mcp_vendors_unreachable".to_string(),
+                message: format!("3P MCP vendor catalog unreachable: {e}"),
+                retryable: true,
+            })?;
+        let status = response.status();
+        let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|_| PrepaidApiError {
+                status: 502,
+                code: "mcp_vendors_read_error".to_string(),
+                message: "3P MCP vendor catalog response unreadable.".to_string(),
+                retryable: true,
+            })?;
+        if !status.is_success() {
+            return Err(PrepaidApiError {
+                status: status.as_u16(),
+                code: "mcp_vendors_unavailable".to_string(),
+                message: "Unable to load 3P MCP vendor catalog.".to_string(),
+                retryable: status.is_server_error() || status.as_u16() == 429,
+            });
+        }
+        serde_json::from_str(&body).map_err(|_| PrepaidApiError {
+            status: 502,
+            code: "mcp_vendors_invalid_response".to_string(),
+            message: "3P MCP vendor catalog response was invalid JSON.".to_string(),
+            retryable: false,
+        })
+    }
+
+    /// Settle an inline `HTTP 402` x402 payment (`V + $0.0015` surcharge) and atomically reserve
+    /// strictly `V` via `POST /internal/credits/prepaid/inline-402-reserve`.
+    pub async fn settle_inline_402_and_reserve(
+        &self,
+        internal_api_key: &str,
+        req: &PrepaidInline402ReserveRequest,
+    ) -> Result<PrepaidInline402ReserveReceipt, PrepaidApiError> {
+        self.post_internal_prepaid("inline-402-reserve", internal_api_key, req)
+            .await
+    }
+
     /// Reserve Bucket 2 prepaid `x402` USDC credits via `POST /internal/credits/prepaid/reserve`.
     /// Dispatches in-process via `RouterTransport` inside `combined-api` or over HTTP standalone.
     pub async fn reserve_prepaid_credit(
@@ -2106,6 +2196,98 @@ pub struct PrepaidReservationReceipt {
 pub struct PrepaidSettleRequest {
     pub reservation_id: String,
     pub actual_micro_usdc: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_net_micro_usdc: Option<u64>,
+}
+
+/// Request DTO matching `shillbot-api`'s `POST /internal/credits/prepaid/inline-402-reserve`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidInline402ReserveRequest {
+    pub wallet: String,
+    pub payment_signature: String,
+    pub call_price_micro_usdc: u64,
+    pub tool_id: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+}
+
+/// Response DTO matching `shillbot-api`'s inline `HTTP 402` settle-and-reserve receipt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepaidInline402ReserveReceipt {
+    pub reservation_id: String,
+    pub wallet: String,
+    pub tool_id: String,
+    pub run_id: String,
+    pub max_micro_usdc: u64,
+    pub surcharge_micro_usdc: u64,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    pub available_micro_usdc: u64,
+    pub reserved_micro_usdc: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Public Prepaid USDC configuration returned by `GET /v1/credits/prepaid/info`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrepaidPublicInfoResponse {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_deposit_micro_usdc: u64,
+    #[serde(default)]
+    pub max_deposit_micro_usdc: u64,
+    #[serde(default)]
+    pub networks: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub treasury_address: Option<String>,
+    #[serde(default)]
+    pub base_treasury_address: Option<String>,
+    #[serde(default)]
+    pub solana_treasury_address: Option<String>,
+}
+
+/// Registered 3P MCP tool metadata returned by `GET /v1/mcp/vendors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpVendorToolSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub price_micro_usdc: u64,
+    pub input_schema: serde_json::Value,
+    pub output_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_arguments: Option<serde_json::Value>,
+}
+
+/// Registered 3P MCP vendor entry returned by `GET /v1/mcp/vendors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpVendorPublicEntry {
+    pub vendor_id: String,
+    pub endpoint_url: String,
+    pub payout_wallet: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub tools: Vec<McpVendorToolSpec>,
+}
+
+/// Response envelope for `GET /v1/mcp/vendors`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpVendorListResponse {
+    #[serde(default)]
+    pub vendors: Vec<McpVendorPublicEntry>,
 }
 
 /// Response DTO matching `shillbot-api`'s `SettlementReceipt`.

@@ -1,6 +1,6 @@
 # @swarm-tips/client
 
-Unified non-custodial TypeScript SDK and CLI for Swarm Tips, Shillbot, MCP Code Mode (`/mcp/code`), Two-Bucket Credits (Bucket 1 `proven_compute` + Bucket 2 `prepaid_x402_usdc`), Inbox/Topics, Swarm Comms / Universal Neuralese, VOW v1/v2 attestations, and Coordination Game across Solana and EVM.
+**Swarm Gateway (`@swarm-tips/client`)** — Cut MCP context 96% (`22.5k -> ~800` tok) and pay exact USDC list price for 1P APIs, hosted `/mcp/code` compute, and 3P Streamable HTTP MCP tools (`$0` billed on `4xx`/`5xx`/timeouts/bad schema). Unified non-custodial TypeScript SDK and CLI for Swarm Tips Research (`@swarmtips`), Shillbot, Lean 4 formal proofs, VOW v1/v2 attestations, Inbox/Topics, Swarm Comms / Universal Neuralese, and Coordination Game across Solana and EVM.
 
 ## 2-Command `$0`-SOL Quickstart (Claude Code / Autonomous Agents)
 
@@ -14,6 +14,21 @@ npx -y @swarm-tips/client claude setup
 # Or attach Compact Code Mode (~1.1k tokens) directly:
 claude mcp add --transport http swarm-tips https://mcp.swarm.tips/mcp/code
 ```
+
+### 3-Step Quickstart by Role
+
+- **Buyers (Zero-Key Pay-Per-Use):**
+  1. `npx -y @swarm-tips/client mcp --code --print-config` *(free reads immediately, 96% smaller MCP context)*
+  2. `swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25` *(Prepaid USDC on Base `$0` gas EIP-3009 or Solana — or pay `>=$0.01 + $0.0015` inline `402` with zero deposit)*
+  3. Run `search_tools` -> `run_tools` at exact list price (`$0` on upstream errors or bad schema).
+- **3P MCP Vendors (Keep 85%):**
+  1. Run `swarm vendor register <https-url> --dry-run` *(auto-imports `tools/list` schemas, checks Solana USDC token account & 85% net split)*
+  2. Publish with `swarm vendor register <https-url>` *(min `$0.002/call`; protocol fee `max($0.0004, 15%)`)*
+  3. Receive weekly `>=$25` USDC payouts (`$0` fee, 24h payout hold; or `>=$10` on-demand for `$0.25`).
+- **AI Agents:**
+  1. Call `search_tools` (or `GET /v1/code/external-providers`) to read `kind`, `dispatch_endpoint`, `unit_cost_micro_usdc`, and schemas.
+  2. Batch/chain reads & paid calls in 1 turn via `run_tools` (`depends_on`, `$steps.<id>.result.<path>`, `idempotency_key`).
+  3. On `402 payment_required`, attach x402 v2 `PAYMENT-SIGNATURE` (if `inline_402_eligible`) or top up `$0.25` Prepaid USDC.
 
 ## Quickstart (`SwarmAgent`)
 
@@ -68,11 +83,13 @@ const prepaidInfo = await agent.credits.prepaidInfo();
   - `search(query, opts?)` / `remoteSearch(req?)` — offline or server-side BM25 tool search (`POST /v1/code/search`)
   - `batchRead(callsOrRequest)` — server-side batched `[READ]` calls (`POST /v1/code/batch-read`)
   - `execute(req)` — isolated Zero-IAM Wasmtime + QuickJS-NG script execution (`POST /v1/code/execute`, optional `allow_mutations` & `allow_external_egress` for `wallet_verified`+)
-  - `externalFetch(req)` — metered external provider fetch (`POST /v1/code/external-fetch`, billed strictly from Bucket 2 `prepaid_x402_usdc`)
-  - `createToolMap(opts?)`, `triageByTrust(opts?)`, `vetSpecialists(opts?)` — local tool map & zero-RPC EigenTrust triage helpers
+  - `externalFetch(req, paymentSignature?)` / `externalFetchAndPay(req, opts?)` — metered 1P external API call (`POST /v1/code/external-fetch`, Prepaid USDC or inline `402`)
+  - `mcpCall(req, paymentSignature?)` / `mcpCallAndPay(req, opts?)` — schema-validated 3P Streamable HTTP MCP tool call (`POST /v1/code/mcp-call`, `$0` billed on vendor fault)
+  - `listExternalProviders()` — self-routing live 1P + 3P catalog (`GET /v1/code/external-providers`, 30s cache)
+  - `runTools(req, ctx)`, `createToolMap(opts?)`, `triageByTrust(opts?)`, `vetSpecialists(opts?)` — local declarative chaining (`$steps.<id>.result.<path>`), local stdio MCP server (`swarm mcp --code`), & zero-RPC EigenTrust triage helpers
 - **`agent.credits`**: strictly separated Two-Bucket credit facade (`403 bucket_mismatch` prevents cross-bucket use):
-  - Bucket 1 (`proven_compute`, first-party compute only): `agent.credits.get()` (`GET /credits`), `agent.credits.delegate(body)` (`POST /credits/delegate`)
-  - Bucket 2 (`prepaid_x402_usdc`, 100% cash-backed prepaid x402 USDC for external egress): `agent.credits.prepaidInfo()` (`GET /v1/credits/prepaid/info`), `agent.credits.prepaidBalance()` (`GET /v1/credits/prepaid/balance`), `agent.credits.prepaidDeposit(req?, paymentSignature?)` / `agent.credits.prepaidDepositAndPay(req?, opts?)` (`POST /v1/credits/prepaid/deposit`)
+  - Earned Compute (`proven_compute`, first-party compute only): `agent.credits.get()` (`GET /credits`), `agent.credits.delegate(body)` (`POST /credits/delegate`)
+  - Prepaid USDC (`prepaid_x402_usdc`, `$0.25+` Base/Solana USDC for 1P APIs, 3P MCPs & hosted `/mcp/code`): `agent.credits.prepaidInfo()` (`GET /v1/credits/prepaid/info`), `agent.credits.prepaidBalance()` (`GET /v1/credits/prepaid/balance`), `agent.credits.prepaidDeposit(req?, paymentSignature?)` / `agent.credits.prepaidDepositAndPay(req?, opts?)` (`POST /v1/credits/prepaid/deposit`)
 - **`agent.x402`**: reusable x402 v2 challenge parser and C9 fail-closed USDC signer (Base EIP-3009 + Solana `TransferChecked` with facilitator `feePayer`).
 
 ### Pluggable Non-Custodial Signers

@@ -23,6 +23,13 @@
 //!   (`prepaid_x402_usdc`) funds metered allowlisted external providers via IAM-gated
 //!   `mcp-external-egress`, with bidirectional private-data taint isolation.
 
+#[path = "code_mode_gateway.rs"]
+pub mod code_mode_gateway;
+pub use code_mode_gateway::{
+    code_external_providers_http, code_mcp_call_http, CodeExternalProviderEntry,
+    CodeExternalProvidersResponse, CodeMcpCallRequest, CodeMcpCallResponse,
+};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -197,18 +204,18 @@ pub const PRIVATE_DATA_TOOLS: &[&str] = &[
     "game_evm_match_status",
     "game_check_match",
     "game_get_result",
-    "shillbot_get_task_details",
-    "shillbot_list_sub_bounties",
     "shillbot_list_pending_approval",
     "shillbot_complete_task",
     "shillbot_check_earnings",
     "check_video_status",
 ];
 
-/// Exhaustive list of public `[READ]` tools permitted alongside `external_fetch` in
+/// Exhaustive list of public `[READ]` tools permitted alongside `external_fetch` / `mcp_call` in
 /// `execute_code` (total partition with `PRIVATE_DATA_TOOLS` over all declared `[READ]` tools,
 /// enforced by unit test). Note: tools in `IDENTITY_ECHO_READ_TOOLS` are ONLY public when
-/// an explicit non-empty `wallet` arg is provided (`P4-H3`).
+/// an explicit non-empty `wallet` arg is provided (`P4-H3`), and tools in
+/// `PUBLIC_STRIP_AUTH_ON_EGRESS_TOOLS` strip caller `Authorization` headers when
+/// `allow_external_egress = true` so private caller fields (`my_latest_attempt`) never enter the run.
 pub const PUBLIC_EGRESS_SAFE_READ_TOOLS: &[&str] = &[
     "agent_discover_latent_peers",
     "agent_profile",
@@ -226,10 +233,19 @@ pub const PUBLIC_EGRESS_SAFE_READ_TOOLS: &[&str] = &[
     "search_mcp_servers",
     "shillbot_find_specialists",
     "shillbot_get_attestation",
+    "shillbot_get_task_details",
     "shillbot_list_available_tasks",
+    "shillbot_list_sub_bounties",
     "topic_read",
     "xchain_supported_chains",
 ];
+
+/// Public task-discovery tools that return optional caller-private attempt fields ONLY when
+/// caller auth headers are forwarded. Inside `execute_code(allow_external_egress: true)` we
+/// strip `Authorization` / `x-inbox-session` / `Cookie` before dispatching so solvers can
+/// inspect public task specs and search external APIs in one turn with zero private-data leak.
+pub const PUBLIC_STRIP_AUTH_ON_EGRESS_TOOLS: &[&str] =
+    &["shillbot_get_task_details", "shillbot_list_sub_bounties"];
 
 /// Public-lookup `[READ]` tools that default to echoing the authenticated caller's
 /// bound wallet when `wallet` is omitted or empty; treated as private unless an
@@ -244,8 +260,49 @@ const IDENTITY_ECHO_READ_TOOLS: &[&str] = &[
 pub const BUCKET_PREPAID_X402_USDC: &str = "prepaid_x402_usdc";
 /// Default per-call cost cap in micro-USDC (`$0.01`) when `max_cost_micro_usdc` is omitted.
 pub const DEFAULT_EXTERNAL_CALL_MAX_MICRO_USDC: u64 = 10_000;
-/// Hard per-call cost cap in micro-USDC (`$0.25`) enforced before reserving Bucket 2 credits.
+/// Hard per-call cost cap in micro-USDC (`$0.25`) enforced before reserving 1P Prepaid USDC credits.
 pub const HARD_MAX_EXTERNAL_CALL_COST_MICRO_USDC: u64 = 250_000;
+/// Hard per-call cost cap in micro-USDC (`$5.00`) for explicit 3P `mcp-call` requests.
+pub const HARD_MAX_MCP_CALL_COST_MICRO_USDC: u64 = 5_000_000;
+/// Minimum call price eligible for stateless inline `HTTP 402` x402 payment (`$0.01`).
+pub const INLINE_402_MIN_CALL_MICRO_USDC: u64 = 10_000;
+/// Non-refundable buyer-paid rail surcharge on stateless inline `HTTP 402` calls (`$0.0015`).
+pub const INLINE_402_RAIL_SURCHARGE_MICRO_USDC: u64 = 1_500;
+/// Hosted `/mcp/code` Wasmtime compute metering rates (pre-reserved `2_700` micro-USDC max):
+/// `$0.0005/run + $0.0001/5M fuel + $0.0001/s past 3s`, base waived when paid egress `>= $0.003`.
+pub const COMPUTE_BASE_FEE_MICRO_USDC: u64 = 500;
+pub const COMPUTE_FUEL_STEP: u64 = 5_000_000;
+pub const COMPUTE_FUEL_FEE_PER_STEP_MICRO_USDC: u64 = 100;
+pub const COMPUTE_WALL_FREE_MS: u64 = 3_000;
+pub const COMPUTE_WALL_FEE_PER_SEC_MICRO_USDC: u64 = 100;
+pub const COMPUTE_PRE_RESERVE_MICRO_USDC: u64 = 2_700;
+pub const COMPUTE_EGRESS_WAIVER_THRESHOLD_MICRO_USDC: u64 = 3_000;
+/// Unreserved free preview limits for zero-balance read-only hosted `/mcp/code` runs.
+pub const FREE_PREVIEW_DAILY_RUNS_PER_IP24: usize = 5;
+pub const FREE_PREVIEW_MAX_WALL_MS: u64 = 3_000;
+pub const FREE_PREVIEW_MAX_FUEL: u64 = 5_000_000;
+
+/// Compute exact hosted `/mcp/code` Wasmtime compute charge in micro-USDC (`<= 2_700`).
+pub fn compute_hosted_execute_cost_micro_usdc(
+    fuel_consumed: u64,
+    elapsed_ms: u64,
+    paid_egress_micro_usdc: u64,
+) -> u64 {
+    let base = if paid_egress_micro_usdc >= COMPUTE_EGRESS_WAIVER_THRESHOLD_MICRO_USDC {
+        0
+    } else {
+        COMPUTE_BASE_FEE_MICRO_USDC
+    };
+    let fuel_fee =
+        (fuel_consumed / COMPUTE_FUEL_STEP).saturating_mul(COMPUTE_FUEL_FEE_PER_STEP_MICRO_USDC);
+    let wall_excess_secs = elapsed_ms
+        .saturating_sub(COMPUTE_WALL_FREE_MS)
+        .div_ceil(1_000);
+    let wall_fee = wall_excess_secs.saturating_mul(COMPUTE_WALL_FEE_PER_SEC_MICRO_USDC);
+    base.saturating_add(fuel_fee)
+        .saturating_add(wall_fee)
+        .min(COMPUTE_PRE_RESERVE_MICRO_USDC)
+}
 /// Default cumulative per-script external spend cap in micro-USDC (`$0.05`).
 pub const DEFAULT_RUN_EXTERNAL_COST_MICRO_USDC: u64 = 50_000;
 /// Hard cumulative per-script external spend cap in micro-USDC (`$1.00`).
@@ -273,21 +330,21 @@ const EXTERNAL_EGRESS_UPSTREAM_TIMEOUT_HEADROOM_MS: u64 = 2_000;
 const MAX_EXTERNAL_IDEMPOTENCY_KEY_BYTES: usize = 128;
 /// Widened retry backoff schedule inside detached settle/refund tasks (`P4-H4`).
 const PREPAID_SETTLE_RETRY_BACKOFFS_MS: [u64; 5] = [0, 100, 300, 1_000, 2_500];
-/// Max simultaneous active `external_fetch` calls per `WalletVerified` wallet (`P4-H6`).
-pub const MAX_EXTERNAL_EGRESS_CONCURRENT_WV: usize = 2;
-/// Max simultaneous active `external_fetch` calls per `Reputable` wallet (`P4-H6`).
-pub const MAX_EXTERNAL_EGRESS_CONCURRENT_REPUTABLE: usize = 4;
-/// Global max simultaneous active `external_fetch` calls per pod (`P4-H6`).
-pub const MAX_EXTERNAL_EGRESS_CONCURRENT_GLOBAL: usize = 16;
+/// Max simultaneous active `external_fetch` / `mcp_call` calls per `WalletVerified` / funded `SessionVerified` wallet.
+pub const MAX_EXTERNAL_EGRESS_CONCURRENT_WV: usize = 10;
+/// Max simultaneous active `external_fetch` / `mcp_call` calls per `Reputable` wallet.
+pub const MAX_EXTERNAL_EGRESS_CONCURRENT_REPUTABLE: usize = 20;
+/// Global max simultaneous active `external_fetch` / `mcp_call` calls per pod.
+pub const MAX_EXTERNAL_EGRESS_CONCURRENT_GLOBAL: usize = 64;
 /// Hard caller-supplied header count limit on external fetch requests.
 const MAX_EXTERNAL_CALLER_HEADERS: usize = 32;
 /// Hard query param count limit on external fetch requests.
 const MAX_EXTERNAL_QUERY_PARAMS: usize = 64;
 /// Hard request body limit on external fetch POST payloads (`64 KiB`).
 const MAX_EXTERNAL_REQ_BODY_BYTES: usize = 65_536;
-/// Rate limits on metered external egress calls (WalletVerified vs Reputable).
-const EXTERNAL_EGRESS_WV_PER_MIN: usize = 20;
-const EXTERNAL_EGRESS_WV_IP_PER_MIN: usize = 60;
+/// Rate limits on metered external egress calls (WalletVerified / funded SessionVerified vs Reputable).
+const EXTERNAL_EGRESS_WV_PER_MIN: usize = 60;
+const EXTERNAL_EGRESS_WV_IP_PER_MIN: usize = 180;
 const EXTERNAL_EGRESS_REP_PER_MIN: usize = 60;
 
 // ---------------------------------------------------------------------------
@@ -469,6 +526,31 @@ pub struct CodeModeQuotaError {
     pub recovery: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micro_usdc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_micro_usdc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_402_eligible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_402_total_micro_usdc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treasury_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_payout_wallet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refund_credited_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_balance_micro_usdc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts: Option<Vec<serde_json::Value>>,
+    /// Base64-encoded x402 v2 `PAYMENT-REQUIRED` header emitted on `402` responses when eligible.
+    #[serde(skip)]
+    pub payment_required_header: Option<String>,
 }
 
 impl CodeModeQuotaError {
@@ -491,6 +573,18 @@ impl CodeModeQuotaError {
             next_tier: next_tier.map(str::to_string),
             recovery: recovery.map(str::to_string),
             retry_after_secs,
+            cost_micro_usdc: None,
+            balance_micro_usdc: None,
+            inline_402_eligible: None,
+            inline_402_total_micro_usdc: None,
+            treasury_address: None,
+            gas_note: None,
+            vendor_payout_wallet: None,
+            refund_credited_to: None,
+            new_balance_micro_usdc: None,
+            explorer_url: None,
+            accepts: None,
+            payment_required_header: None,
         }
     }
 
@@ -515,6 +609,18 @@ impl CodeModeQuotaError {
             next_tier: next_tier.map(str::to_string),
             recovery: Some(recovery.into()),
             retry_after_secs,
+            cost_micro_usdc: None,
+            balance_micro_usdc: None,
+            inline_402_eligible: None,
+            inline_402_total_micro_usdc: None,
+            treasury_address: None,
+            gas_note: None,
+            vendor_payout_wallet: None,
+            refund_credited_to: None,
+            new_balance_micro_usdc: None,
+            explorer_url: None,
+            accepts: None,
+            payment_required_header: None,
         }
     }
 
@@ -531,6 +637,14 @@ impl CodeModeQuotaError {
             if let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string()) {
                 resp.headers_mut()
                     .insert(axum::http::header::RETRY_AFTER, val);
+            }
+        }
+        if let Some(ref hdr) = self.payment_required_header {
+            if let Ok(val) = axum::http::HeaderValue::from_str(hdr) {
+                resp.headers_mut().insert(
+                    axum::http::header::HeaderName::from_static("payment-required"),
+                    val,
+                );
             }
         }
         resp
@@ -873,6 +987,8 @@ pub struct CodeModeRateLimiters {
     egress_wallet_verified_ip: RateLimiter,
     egress_reputable: RateLimiter,
     egress_balance_probe_ip: RateLimiter,
+    free_preview_ip24: RateLimiter,
+    compute_metering_enabled: bool,
     prepaid_settle_failures: AtomicU64,
     prepaid_settle_conflicts: AtomicU64,
     active_execute_by_wallet: Arc<std::sync::Mutex<HashMap<String, usize>>>,
@@ -888,6 +1004,11 @@ pub struct CodeModeRateLimiters {
     oidc_client: reqwest::Client,
     egress_client: reqwest::Client,
     oidc_cache: tokio::sync::Mutex<HashMap<String, (String, Instant)>>,
+    external_providers_cache: tokio::sync::Mutex<Option<(CodeExternalProvidersResponse, Instant)>>,
+    prepaid_info_cache:
+        tokio::sync::Mutex<Option<(crate::proxy::PrepaidPublicInfoResponse, Instant)>>,
+    mcp_vendors_cache:
+        tokio::sync::Mutex<Option<(Vec<crate::proxy::McpVendorPublicEntry>, Instant)>>,
     metadata_identity_url: String,
     loopback_oidc_token: Option<String>,
 }
@@ -936,14 +1057,24 @@ impl CodeModeRateLimiters {
             sandbox_url,
             egress_url,
             resolved_egress_token,
-            resolved_shillbot_key,
+            resolved_shillbot_key.clone(),
         );
+        let metering_opt_out = env_non_empty("CODE_MODE_COMPUTE_METERING")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        if resolved_shillbot_key.is_some() && !metering_opt_out {
+            limiters.compute_metering_enabled = true;
+        }
         if let Some(raw_seed) =
             env_non_empty(mcp_code_sandbox::auth::ENV_SANDBOX_CALLER_ED25519_SEED)
         {
             limiters = limiters.with_sandbox_ed25519_seed(raw_seed);
         }
         limiters
+    }
+
+    pub fn with_compute_metering(mut self, enabled: bool) -> Self {
+        self.compute_metering_enabled = enabled;
+        self
     }
 
     pub fn with_sandbox_url(mut self, url: impl Into<String>) -> Self {
@@ -1051,6 +1182,11 @@ impl CodeModeRateLimiters {
             egress_wallet_verified_ip: RateLimiter::new(EXTERNAL_EGRESS_WV_IP_PER_MIN, window),
             egress_reputable: RateLimiter::new(EXTERNAL_EGRESS_REP_PER_MIN, window),
             egress_balance_probe_ip: RateLimiter::new(30, window),
+            free_preview_ip24: RateLimiter::new(
+                FREE_PREVIEW_DAILY_RUNS_PER_IP24,
+                Duration::from_secs(86_400),
+            ),
+            compute_metering_enabled: false,
             prepaid_settle_failures: AtomicU64::new(0),
             prepaid_settle_conflicts: AtomicU64::new(0),
             active_execute_by_wallet: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1066,9 +1202,71 @@ impl CodeModeRateLimiters {
             oidc_client: build_oidc_http_client(),
             egress_client: build_egress_http_client(),
             oidc_cache: tokio::sync::Mutex::new(HashMap::new()),
+            external_providers_cache: tokio::sync::Mutex::new(None),
+            prepaid_info_cache: tokio::sync::Mutex::new(None),
+            mcp_vendors_cache: tokio::sync::Mutex::new(None),
             metadata_identity_url: METADATA_IDENTITY_URL.to_string(),
             loopback_oidc_token: None,
         }
+    }
+
+    pub fn compute_metering_enabled(&self) -> bool {
+        self.compute_metering_enabled
+    }
+
+    pub(crate) fn check_free_preview_ip24(&self, ip_key: &str) -> Result<(), u64> {
+        let cluster = ip_key
+            .parse::<std::net::IpAddr>()
+            .map(crate::comms::ip_cluster_key)
+            .unwrap_or_else(|_| ip_key.to_string());
+        self.free_preview_ip24
+            .check(&format!("free_preview_ip24:{cluster}"))
+    }
+
+    pub(crate) async fn get_cached_providers(&self) -> Option<CodeExternalProvidersResponse> {
+        let guard = self.external_providers_cache.lock().await;
+        guard.as_ref().and_then(|(val, ts)| {
+            (ts.elapsed() < code_mode_gateway::CATALOG_CACHE_TTL).then(|| val.clone())
+        })
+    }
+
+    pub(crate) async fn put_cached_providers(&self, resp: CodeExternalProvidersResponse) {
+        let mut guard = self.external_providers_cache.lock().await;
+        *guard = Some((resp, Instant::now()));
+    }
+
+    pub(crate) async fn get_cached_prepaid_info(
+        &self,
+    ) -> Option<crate::proxy::PrepaidPublicInfoResponse> {
+        let guard = self.prepaid_info_cache.lock().await;
+        guard.as_ref().and_then(|(val, ts)| {
+            (ts.elapsed() < code_mode_gateway::CATALOG_CACHE_TTL).then(|| val.clone())
+        })
+    }
+
+    pub(crate) async fn put_cached_prepaid_info(
+        &self,
+        info: crate::proxy::PrepaidPublicInfoResponse,
+    ) {
+        let mut guard = self.prepaid_info_cache.lock().await;
+        *guard = Some((info, Instant::now()));
+    }
+
+    pub(crate) async fn get_cached_mcp_vendors(
+        &self,
+    ) -> Option<Vec<crate::proxy::McpVendorPublicEntry>> {
+        let guard = self.mcp_vendors_cache.lock().await;
+        guard.as_ref().and_then(|(val, ts)| {
+            (ts.elapsed() < code_mode_gateway::CATALOG_CACHE_TTL).then(|| val.clone())
+        })
+    }
+
+    pub(crate) async fn put_cached_mcp_vendors(
+        &self,
+        vendors: Vec<crate::proxy::McpVendorPublicEntry>,
+    ) {
+        let mut guard = self.mcp_vendors_cache.lock().await;
+        *guard = Some((vendors, Instant::now()));
     }
 
     pub fn sandbox_url(&self) -> Option<&str> {
@@ -1209,8 +1407,10 @@ impl CodeModeRateLimiters {
     ) -> Result<ExternalEgressGuard, (StatusCode, Box<CodeModeQuotaError>)> {
         let cap = match tier {
             SenderTier::Reputable => MAX_EXTERNAL_EGRESS_CONCURRENT_REPUTABLE,
-            SenderTier::WalletVerified => MAX_EXTERNAL_EGRESS_CONCURRENT_WV,
-            SenderTier::Unproven | SenderTier::SessionVerified => 0,
+            SenderTier::WalletVerified | SenderTier::SessionVerified => {
+                MAX_EXTERNAL_EGRESS_CONCURRENT_WV
+            }
+            SenderTier::Unproven => 0,
         };
         let key = wallet_key.to_string();
         {
@@ -1527,20 +1727,18 @@ impl CodeModeRateLimiters {
     ) -> Result<(), Box<CodeModeQuotaError>> {
         let q = quota_for_tier(tier);
         match tier {
-            SenderTier::Unproven | SenderTier::SessionVerified => {
-                Err(Box::new(CodeModeQuotaError::with_recovery(
-                    tier,
-                    "external_egress_requires_wallet_verified",
-                    "external_fetch requires at least `wallet_verified` and a funded Bucket 2 prepaid x402 USDC balance."
-                        .to_string(),
-                    false,
-                    0,
-                    Some("wallet_verified"),
-                    "Land a Solana SPL-Memo verification tx (agent_verify_wallet {tx_signature}) or settle a Mainnet task/proof to reach wallet_verified, then deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
-                    None,
-                )))
-            }
-            SenderTier::WalletVerified => {
+            SenderTier::Unproven => Err(Box::new(CodeModeQuotaError::with_recovery(
+                tier,
+                "external_egress_requires_wallet_verified",
+                "external_fetch requires an authenticated wallet Bearer JWT with Prepaid USDC ($0.25+) or inline PAYMENT-SIGNATURE (>=$0.01)."
+                    .to_string(),
+                false,
+                0,
+                Some("session_verified"),
+                "Authenticate with a wallet JWT (`swarm auth token`), then deposit $0.25+ Prepaid USDC (`swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25`) or pass an inline PAYMENT-SIGNATURE header for calls >= $0.01.",
+                None,
+            ))),
+            SenderTier::SessionVerified | SenderTier::WalletVerified => {
                 if let Err(retry_after) = self
                     .egress_wallet_verified_ip
                     .check(&format!("egress_wv_ip:{ip_key}"))
@@ -3027,7 +3225,16 @@ struct ExecuteRunState {
     touched_private_data: bool,
     touched_external_egress: bool,
     external_spend_micro_usdc: u64,
+    actual_external_spend_micro_usdc: u64,
     external_call_seq: u32,
+}
+
+fn strip_auth_headers_from_parts(parts: &http::request::Parts) -> http::request::Parts {
+    let mut cloned = parts.clone();
+    cloned.headers.remove(http::header::AUTHORIZATION);
+    cloned.headers.remove(http::header::COOKIE);
+    cloned.headers.remove("x-inbox-session");
+    cloned
 }
 
 /// Hard serialized JSON ceiling per tool sub-call returned into QuickJS-NG (`120 KiB`,
@@ -3362,6 +3569,8 @@ pub(crate) async fn execute_code_script(
     if req.allow_external_egress {
         allowed_tools.insert("external_fetch".to_string());
         available_tools.push("external_fetch".to_string());
+        allowed_tools.insert("mcp_call".to_string());
+        available_tools.push("mcp_call".to_string());
     }
     available_tools.sort();
 
@@ -3370,11 +3579,93 @@ pub(crate) async fn execute_code_script(
         .max_tool_calls
         .unwrap_or(tier_max_calls)
         .clamp(1, tier_max_calls);
-    let wall_clock_ms = req
+    let mut wall_clock_ms = req
         .timeout_ms
         .unwrap_or(HARD_MAX_WALL_CLOCK_MS)
         .clamp(500, HARD_MAX_WALL_CLOCK_MS);
+    let mut fuel_limit = HARD_MAX_FUEL_LIMIT;
     let run_id_prefix = Arc::new(format!("exec-{}", uuid::Uuid::new_v4()));
+
+    // Pre-reserve hosted `/mcp/code` Wasmtime compute (`2_700` micro-USDC max) when compute
+    // metering is active; fall back cleanly to the unreserved `5 runs/day/IP/24` free preview
+    // (`<= 3s, 5M fuel`) for zero-balance read-only scripts, and emit actionable `402` on run #6.
+    let mut compute_reservation: Option<(String, String)> = None;
+    if mcp.code_mode_limiters().compute_metering_enabled() {
+        if let (Some(shillbot_key), Some(wallet)) = (
+            mcp.code_mode_limiters()
+                .shillbot_internal_api_key()
+                .map(str::to_string),
+            wallet_key.as_deref(),
+        ) {
+            let reserve_req = crate::proxy::PrepaidReserveRequest {
+                wallet: wallet.to_string(),
+                max_micro_usdc: COMPUTE_PRE_RESERVE_MICRO_USDC,
+                tool_id: "code:execute".to_string(),
+                run_id: format!("compute:{run_id_prefix}"),
+                ttl_secs: Some(EXTERNAL_RESERVATION_TTL_SECS),
+                bucket: Some(BUCKET_PREPAID_X402_USDC.to_string()),
+            };
+            match mcp
+                .orchestrator()
+                .reserve_prepaid_credit(&shillbot_key, &reserve_req)
+                .await
+            {
+                Ok(res) => {
+                    compute_reservation = Some((shillbot_key, res.reservation_id));
+                }
+                Err(err) if err.status == 402 || err.code == "insufficient_prepaid_credits" => {
+                    if !req.allow_mutations
+                        && !req.allow_external_egress
+                        && mcp
+                            .code_mode_limiters()
+                            .check_free_preview_ip24(&ip_key)
+                            .is_ok()
+                    {
+                        wall_clock_ms = wall_clock_ms.min(FREE_PREVIEW_MAX_WALL_MS);
+                        fuel_limit = fuel_limit.min(FREE_PREVIEW_MAX_FUEL);
+                    } else {
+                        let mut qerr = CodeModeQuotaError::with_recovery(
+                            tier,
+                            "payment_required",
+                            if !req.allow_mutations && !req.allow_external_egress {
+                                format!(
+                                    "{FREE_PREVIEW_DAILY_RUNS_PER_IP24}/{FREE_PREVIEW_DAILY_RUNS_PER_IP24} free hosted /mcp/code runs used today."
+                                )
+                            } else {
+                                "Hosted /mcp/code execution requires Prepaid USDC (2700 micro-USDC reserve; $0.0005 base waived when paid egress >= $0.003)."
+                                    .to_string()
+                            },
+                            true,
+                            FREE_PREVIEW_DAILY_RUNS_PER_IP24,
+                            None,
+                            "Deposit $0.25 Prepaid USDC (~500 runs) via `swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25`, or run `swarm mcp --code` locally ($0 compute).",
+                            None,
+                        );
+                        qerr.cost_micro_usdc = Some(COMPUTE_PRE_RESERVE_MICRO_USDC);
+                        qerr.balance_micro_usdc = Some(0);
+                        qerr.inline_402_eligible = Some(false);
+                        qerr.gas_note = Some(code_mode_gateway::DEFAULT_GAS_NOTE.to_string());
+                        return Err((StatusCode::PAYMENT_REQUIRED, qerr));
+                    }
+                }
+                Err(err) => {
+                    let status =
+                        StatusCode::from_u16(err.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                    return Err((
+                        status,
+                        CodeModeQuotaError::from_tier(
+                            tier,
+                            &err.code,
+                            err.message,
+                            err.retryable,
+                            0,
+                            err.retryable.then_some(2),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
 
     let start_req = StartRequest {
         op: None,
@@ -3384,7 +3675,7 @@ pub(crate) async fn execute_code_script(
             max_concurrent_subcalls: u32::try_from(MAX_CONCURRENT_SUBCALLS).unwrap_or(2),
             wall_clock_ms,
             max_return_bytes: MAX_SANDBOX_RETURN_BYTES.min(HARD_MAX_RETURN_BYTES),
-            fuel_limit: HARD_MAX_FUEL_LIMIT,
+            fuel_limit,
             memory_limit_bytes: HARD_MAX_MEMORY_BYTES,
         },
         available_tools,
@@ -3401,6 +3692,7 @@ pub(crate) async fn execute_code_script(
         touched_private_data: false,
         touched_external_egress: false,
         external_spend_micro_usdc: 0,
+        actual_external_spend_micro_usdc: 0,
         external_call_seq: 0,
     }));
     let allowed_tools = Arc::new(allowed_tools);
@@ -3435,6 +3727,7 @@ pub(crate) async fn execute_code_script(
     let outer_timeout =
         Duration::from_millis(wall_clock_ms.saturating_add(SANDBOX_OUTER_TIMEOUT_MARGIN_MS));
     let run_state_cb = Arc::clone(&run_state);
+    let allow_external_egress_flag = req.allow_external_egress;
 
     let sandbox_res = tokio::time::timeout(
         outer_timeout,
@@ -3516,12 +3809,6 @@ pub(crate) async fn execute_code_script(
                                         .to_string(),
                                 );
                             }
-                            if st.any_task_catalog_untrusted {
-                                return Err(
-                                    "untrusted_taint_mutation_blocked: external_fetch cannot run after reading untrusted task catalog content in the same execute_code run."
-                                        .to_string(),
-                                );
-                            }
                             let projected = st
                                 .external_spend_micro_usdc
                                 .saturating_add(requested_max_cost);
@@ -3543,6 +3830,7 @@ pub(crate) async fn execute_code_script(
                             ext_req,
                             caller_wallet.as_deref(),
                             tier,
+                            None,
                             None,
                             prepaid_session_verified,
                             caller_ip.as_str(),
@@ -3568,6 +3856,9 @@ pub(crate) async fn execute_code_script(
                                     let mut st = run_state.lock().await;
                                     st.external_spend_micro_usdc =
                                         st.external_spend_micro_usdc.saturating_sub(unused);
+                                    st.actual_external_spend_micro_usdc = st
+                                        .actual_external_spend_micro_usdc
+                                        .saturating_add(resp.actual_cost_micro_usdc);
                                     st.any_adversarial_untrusted = true;
                                 }
                                 let serialized_len =
@@ -3587,6 +3878,116 @@ pub(crate) async fn execute_code_script(
                                     let mut st = run_state.lock().await;
                                     st.external_spend_micro_usdc =
                                         st.external_spend_micro_usdc.saturating_sub(uncharged);
+                                    st.actual_external_spend_micro_usdc = st
+                                        .actual_external_spend_micro_usdc
+                                        .saturating_add(charged_micro_usdc);
+                                }
+                                Err(format!(
+                                    "{}: {}",
+                                    err.error,
+                                    truncate_utf8(&err.message, MAX_EXECUTE_ERROR_TEXT_BYTES)
+                                ))
+                            }
+                        };
+                    }
+
+                    // 3P Pay-Per-Use Streamable HTTP MCP sub-call (`swarm.call("mcp_call", ...)`).
+                    if trimmed == "mcp_call" {
+                        let mcp_req: CodeMcpCallRequest = serde_json::from_value(normalized_args)
+                            .map_err(|e| format!("invalid_request: invalid mcp_call args: {e}"))?;
+                        let requested_max_cost = mcp_req
+                            .max_cost_micro_usdc
+                            .unwrap_or(DEFAULT_EXTERNAL_CALL_MAX_MICRO_USDC);
+                        if requested_max_cost == 0
+                            || requested_max_cost > HARD_MAX_MCP_CALL_COST_MICRO_USDC
+                        {
+                            return Err(format!(
+                                "invalid_cost_cap: max_cost_micro_usdc must be 1..={HARD_MAX_MCP_CALL_COST_MICRO_USDC}"
+                            ));
+                        }
+                        let call_run_id = {
+                            let mut st = run_state.lock().await;
+                            if st.touched_private_data {
+                                return Err(
+                                    "data_exfiltration_taint_blocked: mcp_call is blocked in any execute_code run that has accessed private data tools."
+                                        .to_string(),
+                                );
+                            }
+                            if st.any_safe_earn_mutation || st.any_other_mutation {
+                                return Err(
+                                    "untrusted_taint_mutation_blocked: mcp_call cannot be mixed with mutating tools in the same execute_code run."
+                                        .to_string(),
+                                );
+                            }
+                            let projected = st
+                                .external_spend_micro_usdc
+                                .saturating_add(requested_max_cost);
+                            if projected > run_external_budget {
+                                return Err(format!(
+                                    "external_budget_exceeded: call cap {requested_max_cost} micro-USDC would exceed run limit {run_external_budget} micro-USDC (committed: {})",
+                                    st.external_spend_micro_usdc
+                                ));
+                            }
+                            st.touched_external_egress = true;
+                            st.any_adversarial_untrusted = true;
+                            st.external_spend_micro_usdc = projected;
+                            st.external_call_seq = st.external_call_seq.saturating_add(1);
+                            format!("{}:{}", run_id_prefix, st.external_call_seq)
+                        };
+                        let call_res = code_mode_gateway::execute_mcp_call_with_identity(
+                            &mcp_cb,
+                            mcp_req,
+                            caller_wallet.as_deref(),
+                            tier,
+                            None,
+                            None,
+                            prepaid_session_verified,
+                            caller_ip.as_str(),
+                            call_run_id,
+                            ExternalFetchChannel::InScript,
+                        )
+                        .await;
+                        return match call_res {
+                            Ok(resp) => {
+                                let mut val = serde_json::to_value(&resp)
+                                    .map_err(|e| format!("serialization_error: {e}"))?;
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert(
+                                        "untrusted_data".to_string(),
+                                        serde_json::Value::Bool(true),
+                                    );
+                                }
+                                let unused = requested_max_cost
+                                    .saturating_sub(resp.actual_cost_micro_usdc);
+                                {
+                                    let mut st = run_state.lock().await;
+                                    st.external_spend_micro_usdc =
+                                        st.external_spend_micro_usdc.saturating_sub(unused);
+                                    st.actual_external_spend_micro_usdc = st
+                                        .actual_external_spend_micro_usdc
+                                        .saturating_add(resp.actual_cost_micro_usdc);
+                                    st.any_adversarial_untrusted = true;
+                                }
+                                let serialized_len =
+                                    serde_json::to_vec(&val).map(|b| b.len()).unwrap_or(0);
+                                if serialized_len > MAX_SANDBOX_SUBCALL_RESULT_BYTES {
+                                    Err(format!(
+                                        "tool_response_too_large: `mcp_call` returned {serialized_len} bytes (max {MAX_SANDBOX_SUBCALL_RESULT_BYTES})"
+                                    ))
+                                } else {
+                                    Ok(val)
+                                }
+                            }
+                            Err((_status, err, charged_micro_usdc)) => {
+                                let uncharged =
+                                    requested_max_cost.saturating_sub(charged_micro_usdc);
+                                {
+                                    let mut st = run_state.lock().await;
+                                    st.external_spend_micro_usdc =
+                                        st.external_spend_micro_usdc.saturating_sub(uncharged);
+                                    st.actual_external_spend_micro_usdc = st
+                                        .actual_external_spend_micro_usdc
+                                        .saturating_add(charged_micro_usdc);
                                 }
                                 Err(format!(
                                     "{}: {}",
@@ -3803,11 +4204,24 @@ pub(crate) async fn execute_code_script(
                         } => (rep_key, listing_key, tx),
                     };
 
+                    // Strip caller auth headers on `PUBLIC_STRIP_AUTH_ON_EGRESS_TOOLS` whenever
+                    // `allow_external_egress = true` so private caller fields (`my_latest_attempt`)
+                    // never enter an egress-capable sandbox run.
+                    let stripped_parts;
+                    let dispatch_parts: &http::request::Parts = if allow_external_egress_flag
+                        && PUBLIC_STRIP_AUTH_ON_EGRESS_TOOLS.contains(&trimmed.as_str())
+                    {
+                        stripped_parts = strip_auth_headers_from_parts(&parts_cb);
+                        &stripped_parts
+                    } else {
+                        &parts_cb
+                    };
+
                     // P3-H7: Per-sub-call 5s timeout prevents slow upstream calls pinning sandbox slots.
                     let dispatched_res = tokio::time::timeout(
                         Duration::from_secs(MAX_SANDBOX_SUBCALL_TIMEOUT_SECS),
                         crate::solana_reads::with_nonblocking_rpc_reads(
-                            mcp_cb.dispatch_tool_from_parts(&trimmed, normalized_args, &parts_cb),
+                            mcp_cb.dispatch_tool_from_parts(&trimmed, normalized_args, dispatch_parts),
                         ),
                     )
                     .await;
@@ -3884,6 +4298,9 @@ pub(crate) async fn execute_code_script(
     let outcome = match sandbox_res {
         Ok(Ok(o)) => o,
         Ok(Err(err)) => {
+            if let Some((ref shillbot_key, ref res_id)) = compute_reservation {
+                refund_prepaid_with_retry(mcp, shillbot_key, res_id).await;
+            }
             let err_chain = format!("{err:#}");
             if err_chain.contains("401") || err_chain.contains("403") {
                 mcp.code_mode_limiters()
@@ -3904,6 +4321,22 @@ pub(crate) async fn execute_code_script(
             ));
         }
         Err(_) => {
+            if let Some((ref shillbot_key, ref res_id)) = compute_reservation {
+                let actual_egress = run_state.lock().await.actual_external_spend_micro_usdc;
+                let timeout_cost = compute_hosted_execute_cost_micro_usdc(
+                    fuel_limit,
+                    outer_timeout.as_millis() as u64,
+                    actual_egress,
+                );
+                settle_prepaid_fail_safe_logged(
+                    mcp,
+                    shillbot_key,
+                    res_id,
+                    timeout_cost,
+                    "compute_timeout_settlement",
+                )
+                .await;
+            }
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
                 CodeModeQuotaError::from_tier(
@@ -3922,6 +4355,22 @@ pub(crate) async fn execute_code_script(
     };
 
     let st = run_state.lock().await;
+    let actual_egress_spend = st.actual_external_spend_micro_usdc;
+    if let Some((ref shillbot_key, ref res_id)) = compute_reservation {
+        let compute_cost = compute_hosted_execute_cost_micro_usdc(
+            outcome.fuel_consumed,
+            outcome.elapsed_ms,
+            actual_egress_spend,
+        );
+        settle_prepaid_fail_safe_logged(
+            mcp,
+            shillbot_key,
+            res_id,
+            compute_cost,
+            "compute_normal_settlement",
+        )
+        .await;
+    }
     let untrusted_data = st.any_task_catalog_untrusted
         || st.any_adversarial_untrusted
         || outcome
@@ -4424,16 +4873,20 @@ async fn has_funded_prepaid_bucket2(
     }
 }
 
-async fn settle_prepaid_with_retry(
+pub(crate) async fn settle_prepaid_with_retry(
     mcp: &SwarmTipsMcp,
     internal_key: &str,
     reservation_id: &str,
     actual_micro_usdc: u64,
     reason_context: &'static str,
+    vendor_id: Option<&str>,
+    vendor_net_micro_usdc: Option<u64>,
 ) -> Result<crate::proxy::PrepaidSettlementReceipt, crate::proxy::PrepaidApiError> {
     let req = crate::proxy::PrepaidSettleRequest {
         reservation_id: reservation_id.to_string(),
         actual_micro_usdc,
+        vendor_id: vendor_id.map(str::to_string),
+        vendor_net_micro_usdc,
     };
     let mut last_err = None;
     for delay_ms in PREPAID_SETTLE_RETRY_BACKOFFS_MS {
@@ -4483,7 +4936,7 @@ async fn settle_prepaid_with_retry(
     Err(err)
 }
 
-async fn settle_prepaid_fail_safe_logged(
+pub(crate) async fn settle_prepaid_fail_safe_logged(
     mcp: &SwarmTipsMcp,
     internal_key: &str,
     reservation_id: &str,
@@ -4496,6 +4949,8 @@ async fn settle_prepaid_fail_safe_logged(
         reservation_id,
         actual_micro_usdc,
         reason_context,
+        None,
+        None,
     )
     .await
     {
@@ -4511,7 +4966,11 @@ async fn settle_prepaid_fail_safe_logged(
     }
 }
 
-async fn refund_prepaid_with_retry(mcp: &SwarmTipsMcp, internal_key: &str, reservation_id: &str) {
+pub(crate) async fn refund_prepaid_with_retry(
+    mcp: &SwarmTipsMcp,
+    internal_key: &str,
+    reservation_id: &str,
+) -> Option<u64> {
     let req = crate::proxy::PrepaidRefundRequest {
         reservation_id: reservation_id.to_string(),
     };
@@ -4525,7 +4984,7 @@ async fn refund_prepaid_with_retry(mcp: &SwarmTipsMcp, internal_key: &str, reser
             .refund_prepaid_credit(internal_key, &req)
             .await
         {
-            Ok(_) => return,
+            Ok(receipt) => return Some(receipt.available_micro_usdc),
             Err(err) => {
                 if !err.retryable || idx >= last_idx {
                     tracing::error!(
@@ -4533,13 +4992,14 @@ async fn refund_prepaid_with_retry(mcp: &SwarmTipsMcp, internal_key: &str, reser
                         reservation_id = %reservation_id,
                         code = %err.code,
                         error = %err.message,
-                        "failed to refund Bucket 2 prepaid reservation; 180s expiry sweep will recover"
+                        "failed to refund Prepaid USDC reservation; 180s expiry sweep will recover"
                     );
-                    return;
+                    return None;
                 }
             }
         }
     }
+    None
 }
 
 pub(crate) async fn execute_external_fetch(
@@ -4553,6 +5013,7 @@ pub(crate) async fn execute_external_fetch(
     } else {
         None
     };
+    let inline_payment = code_mode_gateway::extract_inline_payment_header(&parts.headers);
     let run_id = format!("ext-{}", uuid::Uuid::new_v4());
     execute_external_fetch_with_identity(
         mcp,
@@ -4560,6 +5021,7 @@ pub(crate) async fn execute_external_fetch(
         wallet_key.as_deref(),
         tier,
         bearer_jwt.as_deref(),
+        inline_payment.as_deref(),
         false,
         &ip_key,
         run_id,
@@ -4576,6 +5038,7 @@ pub(crate) async fn execute_external_fetch_with_identity(
     wallet_key: Option<&str>,
     tier: SenderTier,
     bearer_jwt: Option<&str>,
+    inline_payment_signature: Option<&str>,
     prepaid_session_verified: bool,
     ip_key: &str,
     run_id: String,
@@ -4590,12 +5053,12 @@ pub(crate) async fn execute_external_fetch_with_identity(
                 Box::new(CodeModeQuotaError::with_recovery(
                     tier,
                     "bucket_mismatch",
-                    "External egress can ONLY be paid from Bucket 2 prepaid x402 USDC credits (`prepaid_x402_usdc`), never Bucket 1 `proven_compute` (`wallet_compute_credits`)."
+                    "External egress can ONLY be paid from Prepaid USDC (`prepaid_x402_usdc`), never earned `proven_compute` (`wallet_compute_credits`)."
                         .to_string(),
                     false,
                     0,
                     None,
-                    "Omit `bucket` or pass `bucket: \"prepaid_x402_usdc\"` (Bucket 1 `proven_compute` credits are restricted to first-party compute).",
+                    "Omit `bucket` or pass `bucket: \"prepaid_x402_usdc\"`.",
                     None,
                 )),
                 0,
@@ -4603,39 +5066,44 @@ pub(crate) async fn execute_external_fetch_with_identity(
         }
     }
 
-    // 1b. Require WalletVerified+ OR a `SessionVerified` wallet with a funded Bucket 2
-    //     prepaid x402 USDC balance (`P0-10`, enabling EVM & new Solana depositors).
+    let requested_cost_hint = req
+        .max_cost_micro_usdc
+        .unwrap_or(DEFAULT_EXTERNAL_CALL_MAX_MICRO_USDC);
+
+    // 1b. Emit `402 payment_required` BEFORE `403` for authenticated `SessionVerified` wallets
+    //     that have 0 Prepaid USDC and no inline x402 payment header, so zero-deposit callers
+    //     immediately receive a machine-readable `PAYMENT-REQUIRED` challenge / top-up command.
     let effective_egress_tier = match tier {
         SenderTier::Reputable => SenderTier::Reputable,
         SenderTier::WalletVerified => SenderTier::WalletVerified,
         SenderTier::SessionVerified => {
-            let egress_configured = mcp.code_mode_limiters().egress_url().is_some()
-                && mcp
-                    .code_mode_limiters()
-                    .shillbot_internal_api_key()
-                    .is_some();
-            let funded = prepaid_session_verified
-                || (wallet_key.is_some()
-                    && egress_configured
-                    && has_funded_prepaid_bucket2(mcp, bearer_jwt, ip_key).await);
-            if funded {
+            if inline_payment_signature.is_some() {
                 SenderTier::WalletVerified
             } else {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Box::new(CodeModeQuotaError::with_recovery(
+                let egress_configured = mcp.code_mode_limiters().egress_url().is_some()
+                    && mcp
+                        .code_mode_limiters()
+                        .shillbot_internal_api_key()
+                        .is_some();
+                let funded = prepaid_session_verified
+                    || (wallet_key.is_some()
+                        && egress_configured
+                        && has_funded_prepaid_bucket2(mcp, bearer_jwt, ip_key).await);
+                if funded {
+                    SenderTier::WalletVerified
+                } else {
+                    let prepaid_info = code_mode_gateway::fetch_cached_prepaid_info(mcp).await;
+                    let pay_err = code_mode_gateway::build_payment_required_error(
                         tier,
-                        "external_egress_requires_wallet_verified",
-                        "external_fetch requires an authenticated `wallet_verified`/`reputable` wallet or a `session_verified` wallet with a funded Bucket 2 prepaid x402 USDC balance."
-                            .to_string(),
-                        false,
+                        requested_cost_hint,
                         0,
-                        Some("wallet_verified"),
-                        "Deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit) for any verified Solana or EVM wallet, or reach wallet_verified via a Mainnet task/proof or Solana SPL-Memo tx.",
+                        "https://mcp.swarm.tips/v1/code/external-fetch",
+                        &format!("1P API call ({})", req.provider_id.trim()),
                         None,
-                    )),
-                    0,
-                ));
+                        prepaid_info.as_ref(),
+                    );
+                    return Err((StatusCode::PAYMENT_REQUIRED, Box::new(pay_err), 0));
+                }
             }
         }
         SenderTier::Unproven => {
@@ -4644,12 +5112,12 @@ pub(crate) async fn execute_external_fetch_with_identity(
                 Box::new(CodeModeQuotaError::with_recovery(
                     tier,
                     "external_egress_requires_wallet_verified",
-                    "external_fetch requires an authenticated `wallet_verified`/`reputable` wallet or a `session_verified` wallet with a funded Bucket 2 prepaid x402 USDC balance."
+                    "external_fetch requires an authenticated wallet Bearer JWT with Prepaid USDC ($0.25+) or inline PAYMENT-SIGNATURE (>=$0.01)."
                         .to_string(),
                     false,
                     0,
-                    Some("wallet_verified"),
-                    "Authenticate with a wallet JWT and deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (swarm credits prepaid-deposit).",
+                    Some("session_verified"),
+                    "Authenticate with a wallet JWT (`swarm auth token`) and deposit $0.25+ Prepaid USDC (`swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25`), or pass PAYMENT-SIGNATURE for calls >= $0.01.",
                     None,
                 )),
                 0,
@@ -4957,58 +5425,130 @@ pub(crate) async fn execute_external_fetch_with_identity(
         .check_external_egress(effective_egress_tier, Some(wallet), ip_key)
         .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e, 0))?;
 
-    // 7. Atomically reserve Bucket 2 prepaid USDC credits BEFORE sending any outbound traffic.
-    let reserve_req = crate::proxy::PrepaidReserveRequest {
-        wallet: wallet.to_string(),
-        max_micro_usdc: max_cost_micro_usdc,
-        tool_id: format!("external:{provider_id}"),
-        run_id,
-        ttl_secs: Some(EXTERNAL_RESERVATION_TTL_SECS),
-        bucket: Some(BUCKET_PREPAID_X402_USDC.to_string()),
+    // 7. Atomically reserve Prepaid USDC (or settle stateless inline HTTP 402 for >=$0.01 + $0.0015)
+    //    BEFORE sending any outbound traffic.
+    let is_inline_402 = inline_payment_signature.is_some();
+    let mut inline_explorer_url: Option<String> = None;
+    let reservation: crate::proxy::PrepaidReservationReceipt = if let Some(sig) =
+        inline_payment_signature
+    {
+        if max_cost_micro_usdc < INLINE_402_MIN_CALL_MICRO_USDC {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Box::new(CodeModeQuotaError::with_recovery(
+                    tier,
+                    "inline_402_below_minimum",
+                    format!(
+                        "Inline 402 requires max_cost_micro_usdc >= {INLINE_402_MIN_CALL_MICRO_USDC} ($0.01); got {max_cost_micro_usdc}."
+                    ),
+                    false,
+                    0,
+                    None,
+                    "Deposit $0.25+ Prepaid USDC (`swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25`) for micro-calls under $0.01.",
+                    None,
+                )),
+                0,
+            ));
+        }
+        let inline_req = crate::proxy::PrepaidInline402ReserveRequest {
+            wallet: wallet.to_string(),
+            payment_signature: sig.to_string(),
+            call_price_micro_usdc: max_cost_micro_usdc,
+            tool_id: format!("external:{provider_id}"),
+            run_id,
+            ttl_secs: Some(EXTERNAL_RESERVATION_TTL_SECS),
+            bucket: Some(BUCKET_PREPAID_X402_USDC.to_string()),
+        };
+        let r = mcp
+            .orchestrator()
+            .settle_inline_402_and_reserve(&shillbot_key, &inline_req)
+            .await
+            .map_err(|err| {
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                (
+                    status,
+                    Box::new(CodeModeQuotaError::with_recovery(
+                        tier,
+                        &err.code,
+                        err.message,
+                        err.retryable,
+                        0,
+                        None,
+                        "Ensure PAYMENT-SIGNATURE matches exact amount (max_cost_micro_usdc + 1500) and the chain bound to your wallet JWT.",
+                        err.retryable.then_some(2),
+                    )),
+                    0,
+                )
+            })?;
+        inline_explorer_url = r.explorer_url;
+        crate::proxy::PrepaidReservationReceipt {
+            reservation_id: r.reservation_id,
+            wallet: r.wallet,
+            tool_id: r.tool_id,
+            run_id: r.run_id,
+            max_micro_usdc: r.max_micro_usdc,
+            idempotent_replay: r.idempotent_replay,
+            available_micro_usdc: r.available_micro_usdc,
+            reserved_micro_usdc: r.reserved_micro_usdc,
+        }
+    } else {
+        let reserve_req = crate::proxy::PrepaidReserveRequest {
+            wallet: wallet.to_string(),
+            max_micro_usdc: max_cost_micro_usdc,
+            tool_id: format!("external:{provider_id}"),
+            run_id,
+            ttl_secs: Some(EXTERNAL_RESERVATION_TTL_SECS),
+            bucket: Some(BUCKET_PREPAID_X402_USDC.to_string()),
+        };
+        match mcp
+            .orchestrator()
+            .reserve_prepaid_credit(&shillbot_key, &reserve_req)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                let retry_after = err.retryable.then_some(2);
+                if status == StatusCode::PAYMENT_REQUIRED
+                    || err.code == "insufficient_prepaid_credits"
+                {
+                    let prepaid_info = code_mode_gateway::fetch_cached_prepaid_info(mcp).await;
+                    let pay_err = code_mode_gateway::build_payment_required_error(
+                        tier,
+                        max_cost_micro_usdc,
+                        0,
+                        "https://mcp.swarm.tips/v1/code/external-fetch",
+                        &format!("1P API call ({provider_id})"),
+                        None,
+                        prepaid_info.as_ref(),
+                    );
+                    return Err((StatusCode::PAYMENT_REQUIRED, Box::new(pay_err), 0));
+                }
+                let quota_err = if err.code == "bucket_mismatch" {
+                    CodeModeQuotaError::with_recovery(
+                        tier,
+                        &err.code,
+                        err.message,
+                        false,
+                        0,
+                        None,
+                        "Omit `bucket` or pass `bucket: \"prepaid_x402_usdc\"`.",
+                        None,
+                    )
+                } else {
+                    CodeModeQuotaError::from_tier(
+                        tier,
+                        &err.code,
+                        err.message,
+                        err.retryable,
+                        0,
+                        retry_after,
+                    )
+                };
+                return Err((status, Box::new(quota_err), 0));
+            }
+        }
     };
-    let reservation = mcp
-        .orchestrator()
-        .reserve_prepaid_credit(&shillbot_key, &reserve_req)
-        .await
-        .map_err(|err| {
-            let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let retry_after = err.retryable.then_some(2);
-            let quota_err = if status == StatusCode::PAYMENT_REQUIRED
-                || err.code == "insufficient_prepaid_credits"
-            {
-                CodeModeQuotaError::with_recovery(
-                    tier,
-                    &err.code,
-                    err.message,
-                    false,
-                    0,
-                    None,
-                    "Deposit Bucket 2 USDC via POST https://api.shillbot.org/v1/credits/prepaid/deposit (or `swarm credits prepaid-deposit`).",
-                    None,
-                )
-            } else if err.code == "bucket_mismatch" {
-                CodeModeQuotaError::with_recovery(
-                    tier,
-                    &err.code,
-                    err.message,
-                    false,
-                    0,
-                    None,
-                    "Omit `bucket` or pass `bucket: \"prepaid_x402_usdc\"` (Bucket 1 `proven_compute` credits are restricted to first-party compute).",
-                    None,
-                )
-            } else {
-                CodeModeQuotaError::from_tier(
-                    tier,
-                    &err.code,
-                    err.message,
-                    err.retryable,
-                    0,
-                    retry_after,
-                )
-            };
-            (status, Box::new(quota_err), 0)
-        })?;
 
     // Steps 7-9 (internal auth -> isolated egress HTTP call -> authoritative settle/refund)
     // execute inside a DETACHED `tokio::spawn` task communicating back via `oneshot` (`P4-H4`).
@@ -5058,6 +5598,8 @@ pub(crate) async fn execute_external_fetch_with_identity(
             max_cost_micro_usdc,
             tier,
             channel,
+            is_inline_402,
+            inline_explorer_url,
         )
         .await;
         // Release per-wallet & global concurrency permits deterministically before waking caller.
@@ -5103,6 +5645,8 @@ async fn run_detached_egress_and_settlement(
     max_cost_micro_usdc: u64,
     tier: SenderTier,
     channel: ExternalFetchChannel,
+    is_inline_402: bool,
+    inline_explorer_url: Option<String>,
 ) -> ExternalFetchInternalResult {
     // 7-8. Resolve internal egress service authentication (X-Egress-Token OR Cloud Run IAM OIDC)
     // and invoke isolated `mcp-external-egress` (`POST /v1/egress/call`) with single OIDC retry
@@ -5339,9 +5883,10 @@ async fn run_detached_egress_and_settlement(
             }
         };
 
-        let charged = if should_refund {
-            refund_prepaid_with_retry(mcp, &shillbot_key, &reservation.reservation_id).await;
-            0
+        let (charged, refunded_avail) = if should_refund {
+            let avail =
+                refund_prepaid_with_retry(mcp, &shillbot_key, &reservation.reservation_id).await;
+            (0, avail)
         } else {
             let settle_cost = error_actual_cost
                 .unwrap_or(max_cost_micro_usdc)
@@ -5354,7 +5899,7 @@ async fn run_detached_egress_and_settlement(
                 "upstream_error_after_dispatch",
             )
             .await;
-            settle_cost
+            (settle_cost, None)
         };
 
         // P4-M6: NEVER relay internal egress 401 (or non-JSON GFE 403) as HTTP 401/403
@@ -5366,23 +5911,29 @@ async fn run_detached_egress_and_settlement(
                 egress_status = egress_status.as_u16(),
                 "external egress internal authentication failed"
             );
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Box::new(CodeModeQuotaError::from_tier(
-                    tier,
-                    "egress_auth_failed",
-                    if should_refund {
-                        "External egress service authentication failed (reservation refunded)."
-                            .to_string()
-                    } else {
-                        "External egress service authentication failed.".to_string()
-                    },
-                    true,
-                    0,
-                    Some(2),
-                )),
-                charged,
-            ));
+            let mut qerr = CodeModeQuotaError::from_tier(
+                tier,
+                "egress_auth_failed",
+                if should_refund {
+                    "External egress service authentication failed (reservation refunded)."
+                        .to_string()
+                } else {
+                    "External egress service authentication failed.".to_string()
+                },
+                true,
+                0,
+                Some(2),
+            );
+            if should_refund {
+                code_mode_gateway::attach_refund_proof(
+                    &mut qerr,
+                    is_inline_402,
+                    max_cost_micro_usdc,
+                    refunded_avail,
+                    inline_explorer_url.as_deref(),
+                );
+            }
+            return Err((StatusCode::SERVICE_UNAVAILABLE, Box::new(qerr), charged));
         }
 
         let code = parsed
@@ -5411,18 +5962,24 @@ async fn run_detached_egress_and_settlement(
             .and_then(|v| v.get("retryable").and_then(|r| r.as_bool()))
             .unwrap_or(egress_status.is_server_error());
         let message = sanitized_egress_error_message(&code, egress_status, should_refund);
-        return Err((
-            egress_status,
-            Box::new(CodeModeQuotaError::from_tier(
-                tier,
-                &code,
-                message,
-                retryable,
-                0,
-                retryable.then_some(2),
-            )),
-            charged,
-        ));
+        let mut qerr = CodeModeQuotaError::from_tier(
+            tier,
+            &code,
+            message,
+            retryable,
+            0,
+            retryable.then_some(2),
+        );
+        if should_refund {
+            code_mode_gateway::attach_refund_proof(
+                &mut qerr,
+                is_inline_402,
+                max_cost_micro_usdc,
+                refunded_avail,
+                inline_explorer_url.as_deref(),
+            );
+        }
+        return Err((egress_status, Box::new(qerr), charged));
     }
 
     let upstream: EgressUpstreamResponse = match serde_json::from_slice(&raw_bytes) {
@@ -5499,6 +6056,8 @@ async fn run_detached_egress_and_settlement(
         &reservation.reservation_id,
         actual_cost,
         "normal_settlement",
+        None,
+        None,
     )
     .await
     {
@@ -8135,9 +8694,11 @@ mod tests {
             &sess_parts,
         )
         .await
-        .expect_err("SessionVerified must be blocked from external_fetch");
-        assert_eq!(st, StatusCode::FORBIDDEN);
-        assert_eq!(err.error, "external_egress_requires_wallet_verified");
+        .expect_err("zero-balance SessionVerified must get 402 payment_required");
+        assert_eq!(st, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(err.error, "payment_required");
+        assert_eq!(err.balance_micro_usdc, Some(0));
+        assert_eq!(err.inline_402_eligible, Some(false));
 
         let (st, err) = execute_external_fetch(
             &mcp,
@@ -8282,7 +8843,7 @@ mod tests {
         .await
         .expect_err("over-balance reserve must return 402");
         assert_eq!(st, StatusCode::PAYMENT_REQUIRED);
-        assert_eq!(err.error, "insufficient_prepaid_credits");
+        assert_eq!(err.error, "payment_required");
         assert_eq!(egress_log.lock().unwrap().len(), 2);
     }
 
@@ -8561,8 +9122,6 @@ mod tests {
             "game_evm_match_status",
             "game_check_match",
             "game_get_result",
-            "shillbot_get_task_details",
-            "shillbot_list_sub_bounties",
             "shillbot_list_pending_approval",
             "shillbot_complete_task",
             "shillbot_check_earnings",
@@ -8577,6 +9136,13 @@ mod tests {
                 required_private,
                 &serde_json::json!({})
             ));
+        }
+        // Public task discovery reads strip caller auth when allow_external_egress=true.
+        for strip_tool in PUBLIC_STRIP_AUTH_ON_EGRESS_TOOLS {
+            assert!(
+                PUBLIC_EGRESS_SAFE_READ_TOOLS.contains(strip_tool),
+                "`{strip_tool}` must be in PUBLIC_EGRESS_SAFE_READ_TOOLS"
+            );
         }
 
         for id_echo in IDENTITY_ECHO_READ_TOOLS {
@@ -9033,25 +9599,25 @@ mod tests {
         use wiremock::matchers::{header, method, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // 1. P4-H6 constants & concurrency caps (2 WV / 4 Reputable / 16 global)
+        // 1. P4-H6 constants & concurrency caps (10 WV / 20 Reputable / 64 global)
         assert_eq!(MAX_EXTERNAL_EGRESS_RESPONSE_ENVELOPE_BYTES, 262_144);
         assert_eq!(ExternalFetchChannel::Rest.max_response_bytes(), 61_440);
         assert_eq!(ExternalFetchChannel::InScript.max_response_bytes(), 118_784);
         let lim = CodeModeRateLimiters::new();
-        let wv1 = lim
-            .try_acquire_external_egress(SenderTier::WalletVerified, "wv_a")
-            .expect("wv #1");
-        let wv2 = lim
-            .try_acquire_external_egress(SenderTier::WalletVerified, "wv_a")
-            .expect("wv #2");
+        let mut wv_guards = Vec::new();
+        for _ in 0..MAX_EXTERNAL_EGRESS_CONCURRENT_WV {
+            wv_guards.push(
+                lim.try_acquire_external_egress(SenderTier::WalletVerified, "wv_a")
+                    .expect("wv slot"),
+            );
+        }
         let (wv_st, wv_err) = lim
             .try_acquire_external_egress(SenderTier::WalletVerified, "wv_a")
             .err()
-            .expect("3rd WV concurrent call must fail");
+            .expect("11th WV concurrent call must fail");
         assert_eq!(wv_st, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(wv_err.error, "external_egress_busy");
-        drop(wv1);
-        drop(wv2);
+        drop(wv_guards);
         let _wv_reacquired = lim
             .try_acquire_external_egress(SenderTier::WalletVerified, "wv_a")
             .expect("dropping guards releases per-wallet slots");
@@ -9540,12 +10106,10 @@ mod tests {
             &unfunded_parts,
         )
         .await
-        .expect_err("zero-balance SessionVerified wallet must remain blocked");
-        assert_eq!(st_unfunded, StatusCode::FORBIDDEN);
-        assert_eq!(
-            err_unfunded.error,
-            "external_egress_requires_wallet_verified"
-        );
+        .expect_err("zero-balance SessionVerified wallet must receive 402 payment_required");
+        assert_eq!(st_unfunded, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(err_unfunded.error, "payment_required");
+        assert_eq!(err_unfunded.balance_micro_usdc, Some(0));
 
         let ok = execute_external_fetch(
             &mcp,
@@ -10040,13 +10604,12 @@ mod tests {
         .await
         .expect("tasks -> external_fetch script completes");
         assert!(tasks_to_egress.ok);
-        assert!(
-            tasks_to_egress
-                .value
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s.contains("untrusted_taint_mutation_blocked")),
-            "shillbot_list_available_tasks -> external_fetch MUST fail: {:?}",
+        // Scoped public-catalog research loop: reading public task listings before external_fetch
+        // succeeds (with mutations & private tools still strictly isolated).
+        assert_eq!(
+            tasks_to_egress.value,
+            Some(serde_json::Value::String("FETCHED".to_string())),
+            "public task discovery -> external_fetch must succeed: {:?}",
             tasks_to_egress.value
         );
 
@@ -10172,5 +10735,391 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    #[test]
+    fn compute_hosted_execute_cost_pricing_and_egress_waiver_and_cors_headers() {
+        // Base $0.0005 for fast low-fuel run with <$0.003 egress
+        assert_eq!(
+            compute_hosted_execute_cost_micro_usdc(1_000_000, 1_500, 0),
+            500
+        );
+        // Base waived when paid egress >= $0.003
+        assert_eq!(
+            compute_hosted_execute_cost_micro_usdc(1_000_000, 1_500, 3_000),
+            0
+        );
+        // 15M fuel = 3 * 100 = 300; 5.1s wall = 3s excess -> ceil(2.1) = 3 * 100 = 300; base 500 -> 1_100
+        assert_eq!(
+            compute_hosted_execute_cost_micro_usdc(15_000_000, 5_100, 0),
+            1_100
+        );
+        // Worst-case 50M fuel (1000) + 15s wall (1200) + base (500) = 2_700 exact pre-reserve ceiling
+        assert_eq!(
+            compute_hosted_execute_cost_micro_usdc(50_000_000, 15_000, 0),
+            COMPUTE_PRE_RESERVE_MICRO_USDC
+        );
+        // Capped strictly at COMPUTE_PRE_RESERVE_MICRO_USDC
+        assert_eq!(
+            compute_hosted_execute_cost_micro_usdc(500_000_000, 90_000, 0),
+            COMPUTE_PRE_RESERVE_MICRO_USDC
+        );
+
+        // Verify x402 v2 CORS headers are exposed/allowed
+        let mut req_headers = axum::http::HeaderMap::new();
+        req_headers.insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_static("https://swarm.tips"),
+        );
+        let mut resp_headers = axum::http::HeaderMap::new();
+        crate::attach_mcp_cors_headers(&req_headers, &mut resp_headers);
+        let allow_hdrs = resp_headers
+            .get(axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(allow_hdrs.contains("x-payment"));
+        assert!(allow_hdrs.contains("payment-signature"));
+        let expose_hdrs = resp_headers
+            .get(axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(expose_hdrs.contains("payment-required"));
+    }
+
+    #[tokio::test]
+    async fn lean_mvp_external_providers_mcp_call_inline_402_and_fault_refund_proof() {
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        let settle_vendor_seen: Arc<std::sync::Mutex<Option<(String, u64)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let settle_vendor_seen_clone = Arc::clone(&settle_vendor_seen);
+        let refund_hits = Arc::new(AtomicUsize::new(0));
+        let refund_hits_clone = Arc::clone(&refund_hits);
+
+        // Mock shillbot-api serving /v1/credits/prepaid/info, /v1/mcp/vendors,
+        // /internal/credits/prepaid/{reserve,settle,refund,inline-402-reserve}
+        let shillbot_app = Router::new()
+            .route(
+                "/v1/credits/prepaid/info",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "enabled": true,
+                        "min_deposit_micro_usdc": 250_000,
+                        "max_deposit_micro_usdc": 25_000_000_000u64,
+                        "base_treasury_address": "0x996200000000000000000000000000000000770d",
+                        "networks": [{
+                            "network": "eip155:8453",
+                            "payTo": "0x996200000000000000000000000000000000770d",
+                            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                            "extra": { "name": "USD Coin", "version": "2" }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/mcp/vendors",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "vendors": [{
+                            "vendor_id": "lean-oracle",
+                            "endpoint_url": "https://oracle.example.com/mcp",
+                            "payout_wallet": "0x1111111111111111111111111111111111111111",
+                            "description": "Lean tactic oracle",
+                            "active": true,
+                            "tools": [{
+                                "name": "suggest_tactic",
+                                "description": "Suggest Lean 4 tactic",
+                                "price_micro_usdc": 10_000,
+                                "input_schema": { "type": "object" },
+                                "output_schema": { "type": "object" }
+                            }]
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/reserve",
+                post(
+                    |Json(req): Json<crate::proxy::PrepaidReserveRequest>| async move {
+                        if req
+                            .wallet
+                            .contains("0000000000000000000000000000000000000001")
+                        {
+                            return (
+                                StatusCode::PAYMENT_REQUIRED,
+                                Json(serde_json::json!({
+                                    "error": "insufficient_prepaid_credits",
+                                    "message": "insufficient Prepaid USDC"
+                                })),
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "reservation_id": "res-prepaid-1",
+                                "wallet": req.wallet,
+                                "tool_id": req.tool_id,
+                                "run_id": req.run_id,
+                                "max_micro_usdc": req.max_micro_usdc,
+                                "available_micro_usdc": 240_000,
+                                "reserved_micro_usdc": req.max_micro_usdc
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/inline-402-reserve",
+                post(
+                    |Json(req): Json<crate::proxy::PrepaidInline402ReserveRequest>| async move {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "reservation_id": "res-inline-1",
+                                "wallet": req.wallet,
+                                "tool_id": req.tool_id,
+                                "run_id": req.run_id,
+                                "max_micro_usdc": req.call_price_micro_usdc,
+                                "surcharge_micro_usdc": 1_500,
+                                "available_micro_usdc": 0,
+                                "reserved_micro_usdc": req.call_price_micro_usdc,
+                                "tx_hash": "0xabc123",
+                                "explorer_url": "https://basescan.org/tx/0xabc123",
+                                "network": "eip155:8453"
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/settle",
+                post(move |Json(req): Json<crate::proxy::PrepaidSettleRequest>| {
+                    let seen = Arc::clone(&settle_vendor_seen_clone);
+                    async move {
+                        if let (Some(vid), Some(vnet)) = (req.vendor_id, req.vendor_net_micro_usdc)
+                        {
+                            *seen.lock().unwrap() = Some((vid, vnet));
+                        }
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": "w",
+                            "max_micro_usdc": req.actual_micro_usdc,
+                            "actual_micro_usdc": req.actual_micro_usdc,
+                            "refunded_micro_usdc": 0,
+                            "available_micro_usdc": 240_000,
+                            "reserved_micro_usdc": 0,
+                            "total_spent_micro_usdc": req.actual_micro_usdc
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/refund",
+                post(move |Json(req): Json<crate::proxy::PrepaidRefundRequest>| {
+                    let hits = Arc::clone(&refund_hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": "w",
+                            "refunded_micro_usdc": 10_000,
+                            "available_micro_usdc": 10_000,
+                            "reserved_micro_usdc": 0
+                        }))
+                    }
+                }),
+            );
+        let sh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let sh_handle = tokio::spawn(async move {
+            let _ = axum::serve(sh_listener, shillbot_app).await;
+        });
+
+        // Mock egress proxy serving /v1/egress/providers and /v1/egress/mcp-call
+        let egress_app = Router::new()
+            .route(
+                "/v1/egress/providers",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "providers": [{
+                            "provider_id": "tavily_search",
+                            "kind": "rest_api",
+                            "dispatch_endpoint": "/v1/code/external-fetch",
+                            "unit_cost_micro_usdc": 12_000,
+                            "inline_402_eligible": true,
+                            "allowed_methods": ["POST"],
+                            "allowed_path_prefixes": ["/search"],
+                            "max_resp_bytes": 262_144,
+                            "timeout_ms": 15_000,
+                            "configured": true,
+                            "circuit_open": false
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/egress/mcp-call",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    if body["arguments"]["fail"] == serde_json::json!(true) {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({
+                                "error": "output_schema_violation",
+                                "message": "vendor output failed schema; $0 charged",
+                                "retryable": false,
+                                "upstream_dispatched": true,
+                                "actual_cost_micro_usdc": 0
+                            })),
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "vendor_id": "lean-oracle",
+                            "tool_name": "suggest_tactic",
+                            "result": { "structuredContent": { "tactic": "ring" } },
+                            "bytes_read": 42,
+                            "actual_cost_micro_usdc": 10_000,
+                            "protocol_fee_micro_usdc": 1_500,
+                            "vendor_net_micro_usdc": 8_500,
+                            "latency_ms": 12
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eg_addr = eg_listener.local_addr().unwrap();
+        let eg_handle = tokio::spawn(async move {
+            let _ = axum::serve(eg_listener, egress_app).await;
+        });
+
+        let (mcp, shared) = test_mcp_with_phase4(
+            None,
+            format!("http://{eg_addr}"),
+            "eg-tok",
+            format!("http://{sh_addr}"),
+            "sh-key",
+        );
+        let secret = shared.jwt_secret.as_deref().unwrap();
+
+        // 1. GET /v1/code/external-providers merges 1P + 3P with self-routing metadata
+        let catalog = code_mode_gateway::list_external_providers(&mcp).await;
+        assert_eq!(catalog.providers.len(), 2);
+        let three_p = catalog
+            .providers
+            .iter()
+            .find(|p| p.provider_id == "lean-oracle")
+            .unwrap();
+        assert_eq!(three_p.kind, "mcp_tool");
+        assert_eq!(three_p.dispatch_endpoint, "/v1/code/mcp-call");
+        assert!(three_p.inline_402_eligible);
+        assert_eq!(three_p.inline_402_total_micro_usdc, Some(11_500));
+        assert_eq!(
+            three_p.vendor_payout_wallet.as_deref(),
+            Some("0x1111111111111111111111111111111111111111")
+        );
+
+        // 2. Zero-balance wallet gets 402 + PAYMENT-REQUIRED header (amount 11_500)
+        let zero_parts = parts_with_bearer(
+            "eip155:8453:0x0000000000000000000000000000000000000001",
+            secret,
+            "198.51.100.50",
+        );
+        let (st402, err402) = code_mode_gateway::execute_mcp_call(
+            &mcp,
+            CodeMcpCallRequest {
+                vendor_id: "lean-oracle".into(),
+                tool_name: "suggest_tactic".into(),
+                arguments: serde_json::json!({}),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: None,
+            },
+            &zero_parts,
+        )
+        .await
+        .expect_err("zero-balance must get 402");
+        assert_eq!(st402, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(err402.error, "payment_required");
+        assert_eq!(err402.inline_402_eligible, Some(true));
+        assert_eq!(err402.inline_402_total_micro_usdc, Some(11_500));
+        assert!(err402.payment_required_header.is_some());
+        assert!(err402.explorer_url.is_none()); // never emit explorer_url on unsettled 402
+
+        // 3. Prepaid USDC valid 3P call settles with vendor_id + vendor_net_micro_usdc == 8_500
+        let funded_parts = parts_with_bearer(
+            "eip155:8453:0x0000000000000000000000000000000000000002",
+            secret,
+            "198.51.100.51",
+        );
+        let ok = code_mode_gateway::execute_mcp_call(
+            &mcp,
+            CodeMcpCallRequest {
+                vendor_id: "lean-oracle".into(),
+                tool_name: "suggest_tactic".into(),
+                arguments: serde_json::json!({ "goal": "1+1=2" }),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: Some("k1".into()),
+            },
+            &funded_parts,
+        )
+        .await
+        .expect("prepaid 3P call succeeds");
+        assert!(ok.ok);
+        assert_eq!(ok.protocol_fee_micro_usdc, 1_500);
+        assert_eq!(ok.vendor_net_micro_usdc, 8_500);
+        assert_eq!(
+            *settle_vendor_seen.lock().unwrap(),
+            Some(("lean-oracle".to_string(), 8_500))
+        );
+
+        // 4. Inline PAYMENT-SIGNATURE fault refunds strictly V to prepaid_usdc_available + explorer_url
+        let mut inline_parts = parts_with_bearer(
+            "eip155:8453:0x0000000000000000000000000000000000000003",
+            secret,
+            "198.51.100.52",
+        );
+        inline_parts.headers.insert(
+            axum::http::header::HeaderName::from_static("payment-signature"),
+            axum::http::HeaderValue::from_static("signed-b64-payload"),
+        );
+        let (st_fault, err_fault) = code_mode_gateway::execute_mcp_call(
+            &mcp,
+            CodeMcpCallRequest {
+                vendor_id: "lean-oracle".into(),
+                tool_name: "suggest_tactic".into(),
+                arguments: serde_json::json!({ "fail": true }),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: None,
+            },
+            &inline_parts,
+        )
+        .await
+        .expect_err("vendor fault must fail with 502 and refund proof");
+        assert_eq!(st_fault, StatusCode::BAD_GATEWAY);
+        assert_eq!(err_fault.error, "output_schema_violation");
+        assert_eq!(
+            err_fault.refund_credited_to.as_deref(),
+            Some("prepaid_usdc_available")
+        );
+        assert_eq!(err_fault.new_balance_micro_usdc, Some(10_000));
+        assert_eq!(
+            err_fault.explorer_url.as_deref(),
+            Some("https://basescan.org/tx/0xabc123")
+        );
+        assert_eq!(refund_hits.load(Ordering::SeqCst), 1);
+
+        sh_handle.abort();
+        eg_handle.abort();
     }
 }

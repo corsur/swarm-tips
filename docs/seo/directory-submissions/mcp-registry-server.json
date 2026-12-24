@@ -3,7 +3,7 @@
   "name": "io.github.corsur/swarm-tips",
   "title": "Swarm Tips — Lean 4 Verification, Open Benchmarks & Read-First MCP",
   "description": "Read-first Lean 4 proofs, $0 AI benchmarks, /mcp/code sandbox & non-custodial A2A/Solana escrow.",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "websiteUrl": "https://swarm.tips",
   "repository": {
     "url": "https://github.com/corsur/swarm-tips",
@@ -35,7 +35,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@swarm-tips/client",
-      "version": "0.4.57",
+      "version": "0.4.58",
       "runtimeHint": "npx",
       "transport": {
         "type": "streamable-http",

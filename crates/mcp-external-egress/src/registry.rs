@@ -27,6 +27,59 @@ pub const DEFAULT_PROVIDER_MAX_CONCURRENT: usize = 8;
 pub const MIN_PROVIDER_MAX_CONCURRENT: usize = 1;
 /// Maximum allowed per-provider concurrency bulkhead.
 pub const MAX_PROVIDER_MAX_CONCURRENT: usize = 128;
+/// Minimum list price for any registered 3P paid MCP tool (`$0.002`).
+pub const MIN_3P_VENDOR_PRICE_MICRO_USDC: u64 = 2_000;
+/// Maximum per-call list price for a 3P paid MCP tool (`$5.00`).
+pub const MAX_3P_VENDOR_PRICE_MICRO_USDC: u64 = 5_000_000;
+/// Minimum protocol gateway fee deducted from 3P vendor list price (`$0.0004`).
+pub const MIN_3P_GATEWAY_FEE_MICRO_USDC: u64 = 400;
+/// Protocol take rate on 3P MCP calls in basis points (`15%`).
+pub const THREE_P_TAKE_RATE_BPS: u128 = 1_500;
+/// Minimum call price eligible for stateless inline `HTTP 402` x402 payment (`$0.01`).
+pub const INLINE_402_MIN_CALL_MICRO_USDC: u64 = 10_000;
+/// Non-refundable buyer-paid rail surcharge on stateless inline `HTTP 402` calls (`$0.0015`).
+pub const INLINE_402_RAIL_SURCHARGE_MICRO_USDC: u64 = 1_500;
+
+/// Compute exact zero-dust integer split for a 3P MCP call:
+/// `protocol_fee = max(400, ceil(15% * vendor_price))`, `vendor_net = vendor_price - protocol_fee`.
+/// Invariant: `protocol_fee + vendor_net == vendor_price` with `0` rounding dust.
+pub fn compute_3p_fee_split(vendor_price: u64) -> Result<(u64, u64), &'static str> {
+    if vendor_price < MIN_3P_VENDOR_PRICE_MICRO_USDC {
+        return Err("vendor_price_micro_usdc must be >= 2000 ($0.002)");
+    }
+    if vendor_price > MAX_3P_VENDOR_PRICE_MICRO_USDC {
+        return Err("vendor_price_micro_usdc must be <= 5000000 ($5.00)");
+    }
+    let pct_fee = ((vendor_price as u128) * THREE_P_TAKE_RATE_BPS).div_ceil(10_000) as u64;
+    let protocol_fee = pct_fee.max(MIN_3P_GATEWAY_FEE_MICRO_USDC);
+    let vendor_net = vendor_price
+        .checked_sub(protocol_fee)
+        .ok_or("protocol_fee exceeds vendor_price")?;
+    Ok((protocol_fee, vendor_net))
+}
+
+/// Public self-routing catalog entry returned by `GET /v1/egress/providers`
+/// and forwarded through `GET /v1/code/external-providers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPublicCatalogEntry {
+    pub provider_id: String,
+    /// `"rest_api"` for 1P REST providers, `"mcp_tool"` for 3P paid MCP tools.
+    pub kind: String,
+    /// Canonical gateway route to invoke this provider (`"/v1/code/external-fetch"` or `"/v1/code/mcp-call"`).
+    pub dispatch_endpoint: String,
+    pub unit_cost_micro_usdc: u64,
+    pub inline_402_eligible: bool,
+    pub allowed_methods: Vec<String>,
+    pub allowed_path_prefixes: Vec<String>,
+    pub max_resp_bytes: usize,
+    pub timeout_ms: u64,
+    pub configured: bool,
+    pub circuit_open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub example_call: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor_payout_wallet: Option<String>,
+}
 
 fn default_max_redirects() -> usize {
     DEFAULT_MAX_REDIRECTS
@@ -307,6 +360,76 @@ impl RegisteredProvider {
         self.spec
             .max_concurrent
             .clamp(MIN_PROVIDER_MAX_CONCURRENT, MAX_PROVIDER_MAX_CONCURRENT)
+    }
+
+    pub fn is_configured(&self, secrets: &SecretStore) -> bool {
+        if !self.spec.auth_required {
+            return true;
+        }
+        self.spec
+            .auth_env_var
+            .as_deref()
+            .and_then(|var| secrets.get(var))
+            .is_some()
+    }
+
+    pub fn to_public_catalog_entry(
+        &self,
+        secrets: &SecretStore,
+        circuit_open: bool,
+    ) -> ProviderPublicCatalogEntry {
+        let example_call = match self.spec.provider_id.as_str() {
+            "brave_search" => Some(serde_json::json!({
+                "provider_id": "brave_search",
+                "method": "GET",
+                "path": "/res/v1/web/search",
+                "query": { "q": "lean4 mathlib" },
+                "max_cost_micro_usdc": self.spec.unit_cost_micro_usdc
+            })),
+            "tavily_search" => Some(serde_json::json!({
+                "provider_id": "tavily_search",
+                "method": "POST",
+                "path": "/search",
+                "body": { "query": "lean4 formal verification", "search_depth": "basic" },
+                "max_cost_micro_usdc": self.spec.unit_cost_micro_usdc
+            })),
+            "coingecko_simple" => Some(serde_json::json!({
+                "provider_id": "coingecko_simple",
+                "method": "GET",
+                "path": "/api/v3/simple/price",
+                "query": { "ids": "solana", "vs_currencies": "usd" },
+                "max_cost_micro_usdc": self.spec.unit_cost_micro_usdc
+            })),
+            "github_public_api" => Some(serde_json::json!({
+                "provider_id": "github_public_api",
+                "method": "GET",
+                "path": "/repos/leanprover-community/mathlib4",
+                "max_cost_micro_usdc": self.spec.unit_cost_micro_usdc
+            })),
+            "arxiv_api" => Some(serde_json::json!({
+                "provider_id": "arxiv_api",
+                "method": "GET",
+                "path": "/api/query",
+                "query": { "search_query": "all:lean4", "max_results": "3" },
+                "max_cost_micro_usdc": self.spec.unit_cost_micro_usdc
+            })),
+            _ => None,
+        };
+        ProviderPublicCatalogEntry {
+            provider_id: self.spec.provider_id.clone(),
+            kind: "rest_api".to_string(),
+            dispatch_endpoint: "/v1/code/external-fetch".to_string(),
+            unit_cost_micro_usdc: self.spec.unit_cost_micro_usdc,
+            inline_402_eligible: self.spec.unit_cost_micro_usdc >= INLINE_402_MIN_CALL_MICRO_USDC,
+            allowed_methods: self.spec.allowed_methods.clone(),
+            allowed_path_prefixes: self.spec.allowed_path_prefixes.clone(),
+            max_resp_bytes: self.effective_max_resp_bytes(),
+            timeout_ms: self.effective_timeout().as_millis() as u64,
+            configured: self.is_configured(secrets),
+            circuit_open,
+            example_call,
+            vendor_payout_wallet: None,
+        }
     }
 
     pub fn allows_method(&self, method: &str) -> bool {

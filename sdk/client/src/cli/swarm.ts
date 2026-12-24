@@ -48,6 +48,7 @@ export interface CliIo {
   stdout?: { write: (chunk: string) => boolean; isTTY?: boolean };
   stderr?: { write: (chunk: string) => boolean };
   stdin?: () => string | Promise<string>;
+  stdinStream?: AsyncIterable<string | Buffer>;
   env?: Record<string, string | undefined>;
   fetch?: typeof fetch;
   cwd?: string;
@@ -62,6 +63,7 @@ export interface ParsedCliArgs {
 const BOOLEAN_FLAGS = new Set([
   "--json",
   "--yes",
+  "-y",
   "--help",
   "-h",
   "--version",
@@ -86,6 +88,10 @@ const BOOLEAN_FLAGS = new Set([
   "--ephemeral",
   "--wait",
   "--live-only",
+  "--code",
+  "--report",
+  "--print-config",
+  "--dry-run",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -370,11 +376,15 @@ ${workspaceFvLines}  inbox list [--status pending|all] [--limit N] [--page-curso
   games availability | leaderboard [--tournament N] [--limit N] | stats
   code search <query> [--surface swarm|shillbot|game|all] [--read-only] [--limit N] [--remote]  (offline or server-side BM25 MCP tool search)
   code dts [--surface swarm|shillbot|game|all]                                                  (emit ambient TypeScript Code Mode bindings)
+  code providers                                                                                 (list live 1P APIs & 3P paid MCP tools with prices & schemas)
   code batch-read --calls '<json>' | --file <path> | -                                          (server-side batched [READ] tool calls via POST /v1/code/batch-read)
   code exec --script '<js>' | --file <path> | - [--allow-mutations] [--allow-external-egress] [--max-external-cost N] [--max-calls N]
-  code external-fetch --provider <id> --path </...> [--method GET|POST] [--query '<json>'] [--body '<json>'] [--max-cost N]
+  code external-fetch --provider <id> --path </...> [--method GET|POST] [--query '<json>'] [--body '<json>'] [--max-cost N] [--auto-pay --max-spend-usdc <N>]
+  code mcp-call --vendor <id> --tool <name> [--args '<json>'] [--max-cost N] [--auto-pay --max-spend-usdc <N>]
   code triage [--min-trust <0..1>] [--platform N] [--max-policy N] [--open-competition] [--limit N]  (zero-RPC trust-ranked opportunity triage)
-  credits info | balance | prepaid-balance | prepaid-deposit [--payment-signature <sig>] [--auto-pay --max-spend-usdc <N>] [--chain <caip2>] [--amount-micro-usdc N]
+  mcp --code [--max-spend-usdc <N>] [--allow-mutations] [--report] [--print-config]             (local 2-tool stdio MCP server: 96% smaller context)
+  vendor register <https-url> [--vendor-id <id>] [--payout-wallet <addr>] [--price-micro-usdc N] [--dry-run] [--sample-args '<json>']
+  credits info | balance | prepaid-balance | prepaid-deposit [--payment-signature <sig>] [--auto-pay --max-spend-usdc <N>] [--chain <caip2>] [--amount-usdc <N> | --amount-micro-usdc N] [--yes]
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
   vow-verify <file-or-url> [--rpc <url>] [--statement <file>] [--artifact <file>]
@@ -534,10 +544,35 @@ ${workspaceOptions}  --help, -h         Show this help text
 `;
 }
 
+const MCP_HELP_TEXT = `swarm mcp v${CLIENT_VERSION} — Local Zero-Dep Code Mode stdio MCP Server (Swarm Tips Research / @swarmtips)
+
+Usage:
+  swarm mcp --code [--max-spend-usdc <N>] [--allow-mutations] [--report] [--print-config]
+      Starts a local JSON-RPC 2.0 stdio MCP server exposing 2 tools (~800 tok vs 88 tools / ~22.5k tok):
+        - search_tools: offline BM25 over 88 Swarm tools + live paid 1P/3P catalog
+        - run_tools: local parallel/chained execution ($steps.<id>.result.<path>) + paid 1P/3P gateway calls
+
+      Fail-closed defaults: --max-spend-usdc defaults to 0; --allow-mutations defaults to false.
+      Pass --print-config to emit copy-pasteable mcpServers JSON for Claude Code / Cursor.
+`;
+
+const VENDOR_HELP_TEXT = `swarm vendor v${CLIENT_VERSION} — Register & Test 3P Paid Streamable HTTP MCP Servers
+
+Usage:
+  swarm vendor register <https-url> [--vendor-id <id>] [--payout-wallet <addr>] [--price-micro-usdc N] [--dry-run] [--sample-args '<json>'] [--description <text>] [--json]
+      Calls the MCP server's tools/list (Accept: application/json, text/event-stream), extracts inputSchema/outputSchema,
+      and runs POST /v1/mcp/vendors (?dry_run=true with --dry-run) to check schemas, Solana USDC token account (ATA),
+      85% vendor net split (min $0.0004 fee), and 24h payout hold before publishing.
+`;
+
 function getCommandHelp(cmd: string | undefined, inWorkspace: boolean): string | undefined {
   switch (cmd) {
     case "code":
       return CODE_HELP_TEXT;
+    case "mcp":
+      return MCP_HELP_TEXT;
+    case "vendor":
+      return VENDOR_HELP_TEXT;
     case "fv":
       return getFvHelpText(inWorkspace);
     case "credits":
@@ -837,10 +872,23 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
 
     const [cmd, sub, ...rest] = positionals;
 
+    // Fast zero-network MCP IDE config snippet (`swarm mcp --code --print-config`)
+    if (cmd === "mcp" && Boolean(flags.get("--print-config"))) {
+      const { buildLocalCodeModePrintConfig } = await import("../codemode/mcp-stdio.js");
+      const snippet = buildLocalCodeModePrintConfig({
+        maxSpendUsdc: getStringFlag(flags, "--max-spend-usdc"),
+        allowMutations: Boolean(flags.get("--allow-mutations")),
+        report: Boolean(flags.get("--report")),
+      });
+      stdout.write(`${JSON.stringify(snippet, null, 2)}\n`);
+      return 0;
+    }
+
     // Bare group or `<group> help` returns dedicated group help without loading keyfiles or network modules
     if (
       (!sub || sub === "help") &&
       (cmd === "code" ||
+        cmd === "vendor" ||
         cmd === "fv" ||
         cmd === "credits" ||
         cmd === "shorts" ||
@@ -1300,6 +1348,173 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       maxX402SpendMicroUsdc,
       fetch: io.fetch,
     });
+
+    if (cmd === "mcp") {
+      if (!flags.get("--code")) {
+        throw new CliUsageError(
+          "Usage: swarm mcp --code [--max-spend-usdc <N>] [--allow-mutations] [--report] [--print-config]",
+        );
+      }
+      const { serveLocalCodeModeStdio } = await import("../codemode/mcp-stdio.js");
+      const rawSurface = (getStringFlag(flags, "--surface") ?? "all").trim().toLowerCase();
+      const surface = (
+        rawSurface === "swarm" || rawSurface === "shillbot" || rawSurface === "game"
+          ? rawSurface
+          : "all"
+      ) as CodeModeSurface | "all";
+      const allowMutations = Boolean(flags.get("--allow-mutations"));
+      const maxSpendMicro = maxX402SpendMicroUsdc !== undefined ? Number(maxX402SpendMicroUsdc) : 0;
+      const toolMap = agent.codemode.createToolMap({
+        allowMutations,
+        allowSpend: false,
+      });
+      const executableMap: Record<string, (args?: Record<string, unknown>) => Promise<unknown>> = {};
+      for (const [k, v] of Object.entries(toolMap)) {
+        executableMap[k] = (a) => v.execute(a ?? {});
+      }
+      const stdinStream: AsyncIterable<string | Buffer> =
+        io.stdinStream ??
+        (io.stdin
+          ? (async function* () {
+              const txt = await io.stdin!();
+              if (txt) yield txt;
+            })()
+          : process.stdin);
+      return await serveLocalCodeModeStdio(
+        {
+          toolMap: executableMap,
+          codeModeClient: agent.codemode.api,
+          externalFetchExecutor:
+            maxSpendMicro > 0 && signer
+              ? (req) =>
+                  agent.codemode.externalFetchAndPay(req, {
+                    maxAmountMicroUsdc: BigInt(req.max_cost_micro_usdc ?? maxSpendMicro),
+                  })
+              : undefined,
+          mcpCallExecutor:
+            maxSpendMicro > 0 && signer
+              ? (req) =>
+                  agent.codemode.mcpCallAndPay(req, {
+                    maxAmountMicroUsdc: BigInt(req.max_cost_micro_usdc ?? maxSpendMicro),
+                  })
+              : undefined,
+          maxSpendMicroUsdc: maxSpendMicro,
+          allowMutations,
+          surface,
+          report: Boolean(flags.get("--report")),
+          serverVersion: CLIENT_VERSION,
+        },
+        { stdin: stdinStream, stdout, stderr },
+      );
+    }
+
+    if (cmd === "vendor") {
+      if (sub === "register") {
+        const endpointUrl = rest[0]?.trim();
+        if (!endpointUrl || !/^https?:\/\//i.test(endpointUrl)) {
+          throw new CliUsageError(
+            "Usage: swarm vendor register <https-url> [--vendor-id <id>] [--payout-wallet <addr>] [--price-micro-usdc N] [--dry-run] [--sample-args '<json>'] [--description <text>] [--json]",
+          );
+        }
+        const fetchFn = io.fetch ?? globalThis.fetch;
+        const toolsResp = await fetchFn(endpointUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "1",
+            method: "tools/list",
+            params: {},
+          }),
+        });
+        if (!toolsResp.ok) {
+          throw new SwarmClientError({
+            code: "HTTP_ERROR",
+            operation: "vendor.register.toolsList",
+            status: toolsResp.status,
+            message: `Vendor endpoint returned HTTP ${toolsResp.status} on tools/list`,
+          });
+        }
+        const rawText = await toolsResp.text();
+        const ct = (toolsResp.headers.get("content-type") ?? "").toLowerCase();
+        let rpcPayloadText = rawText;
+        if (ct.includes("text/event-stream")) {
+          const dataLines = rawText
+            .replace(/\r\n/g, "\n")
+            .split("\n\n")[0]!
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => l.slice(5).trimStart());
+          rpcPayloadText = dataLines.join("\n");
+        }
+        const rpcJson = JSON.parse(rpcPayloadText) as {
+          result?: { tools?: Array<Record<string, unknown>> };
+        };
+        const discoveredTools = rpcJson?.result?.tools ?? [];
+        if (!Array.isArray(discoveredTools) || discoveredTools.length === 0) {
+          throw new CliUsageError(
+            "Vendor tools/list returned 0 tools; expose at least 1 tool with inputSchema/outputSchema.",
+          );
+        }
+        const defaultPrice = getIntFlag(flags, "--price-micro-usdc") ?? 10_000;
+        const rawSampleArgs = getStringFlag(flags, "--sample-args");
+        let sampleArgs: unknown = undefined;
+        if (rawSampleArgs !== undefined) {
+          try {
+            sampleArgs = JSON.parse(rawSampleArgs);
+          } catch (err) {
+            throw new CliUsageError(
+              `Invalid JSON for --sample-args: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        const derivedHost = new URL(endpointUrl).hostname.replace(/[^a-z0-9-]/gi, "-").toLowerCase();
+        const vendorId = (getStringFlag(flags, "--vendor-id")?.trim() || derivedHost).slice(0, 64);
+        const payoutWallet =
+          getStringFlag(flags, "--payout-wallet")?.trim() ||
+          signer?.address ||
+          agent.auth.walletAddress;
+        if (!payoutWallet) {
+          throw new CliUsageError(
+            "Provide --payout-wallet <Base-or-Solana-address> or configure a wallet signer.",
+          );
+        }
+        const tools = discoveredTools.map((t) => ({
+          name: String(t.name ?? ""),
+          description: typeof t.description === "string" ? t.description : "",
+          price_micro_usdc: defaultPrice,
+          input_schema:
+            t.inputSchema && typeof t.inputSchema === "object"
+              ? t.inputSchema
+              : { type: "object" },
+          output_schema:
+            t.outputSchema && typeof t.outputSchema === "object"
+              ? t.outputSchema
+              : { type: "object" },
+          ...(sampleArgs !== undefined ? { example_arguments: sampleArgs } : {}),
+        }));
+        const dryRun = Boolean(flags.get("--dry-run"));
+        const res = await agent.codemode.registerMcpVendor(
+          {
+            vendor_id: vendorId,
+            endpoint_url: endpointUrl,
+            payout_wallet: payoutWallet,
+            description: getStringFlag(flags, "--description")?.trim() ?? "",
+            tools,
+            ...(sampleArgs !== undefined ? { sample_args: sampleArgs } : {}),
+          },
+          { dryRun },
+        );
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError(
+        "Usage: swarm vendor register <https-url> [--vendor-id <id>] [--payout-wallet <addr>] [--price-micro-usdc N] [--dry-run] [--sample-args '<json>'] [--json]",
+      );
+    }
 
     if (cmd === "onboard") {
       if (!signer && !agent.auth.walletAddress && !env.SWARM_AUTH_TOKEN) {
@@ -2756,7 +2971,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             );
           }
         }
-        const res = await agent.codemode.externalFetch({
+        const autoPayExt = Boolean(flags.get("--auto-pay"));
+        if (autoPayExt && maxX402SpendMicroUsdc === undefined) {
+          throw new CliUsageError(
+            "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
+          );
+        }
+        const extReq = {
           provider_id: providerId,
           method,
           path: reqPath,
@@ -2765,7 +2986,69 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           headers: parseJsonObjectFlag("--headers"),
           max_cost_micro_usdc: getIntFlag(flags, "--max-cost"),
           bucket: getStringFlag(flags, "--bucket")?.trim(),
-        });
+          idempotency_key: getStringFlag(flags, "--idempotency-key")?.trim(),
+        };
+        const res = autoPayExt
+          ? await agent.codemode.externalFetchAndPay(extReq, {
+              maxAmountMicroUsdc: maxX402SpendMicroUsdc,
+            })
+          : await agent.codemode.externalFetch(
+              extReq,
+              getStringFlag(flags, "--payment-signature")?.trim(),
+            );
+        writeOutput(stdout, jsonMode, res);
+        return res.ok ? 0 : 1;
+      }
+      if (sub === "providers") {
+        const res = await agent.codemode.listExternalProviders();
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      if (sub === "mcp-call") {
+        const vendorId = getStringFlag(flags, "--vendor")?.trim();
+        const toolName = getStringFlag(flags, "--tool")?.trim();
+        if (!vendorId || !toolName) {
+          throw new CliUsageError(
+            "Usage: swarm code mcp-call --vendor <id> --tool <name> [--args '<json>'] [--max-cost N] [--idempotency-key K] [--auto-pay --max-spend-usdc <N>] [--json]",
+          );
+        }
+        let parsedArgs: Record<string, unknown> = {};
+        const rawArgs = getStringFlag(flags, "--args");
+        if (rawArgs !== undefined) {
+          try {
+            const p = JSON.parse(rawArgs);
+            if (!p || typeof p !== "object" || Array.isArray(p)) {
+              throw new Error("expected JSON object");
+            }
+            parsedArgs = p as Record<string, unknown>;
+          } catch (err) {
+            throw new CliUsageError(
+              `Invalid JSON for --args: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        const autoPayMcp = Boolean(flags.get("--auto-pay"));
+        if (autoPayMcp && maxX402SpendMicroUsdc === undefined) {
+          throw new CliUsageError(
+            "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
+          );
+        }
+        const mcpReq = {
+          vendor_id: vendorId,
+          tool_name: toolName,
+          arguments: parsedArgs,
+          max_cost_micro_usdc: getIntFlag(flags, "--max-cost"),
+          bucket: getStringFlag(flags, "--bucket")?.trim(),
+          idempotency_key: getStringFlag(flags, "--idempotency-key")?.trim(),
+        };
+        const res = autoPayMcp
+          ? await agent.codemode.mcpCallAndPay(mcpReq, {
+              maxAmountMicroUsdc: maxX402SpendMicroUsdc,
+            })
+          : await agent.codemode.mcpCall(
+              mcpReq,
+              getStringFlag(flags, "--payment-signature")?.trim(),
+            );
         writeOutput(stdout, jsonMode, res);
         return res.ok ? 0 : 1;
       }
@@ -2818,6 +3101,26 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const paymentSignature = getStringFlag(flags, "--payment-signature")?.trim();
         const usdcChain = getStringFlag(flags, "--chain")?.trim();
         const autoPay = Boolean(flags.get("--auto-pay"));
+        const rawAmountUsdc = getStringFlag(flags, "--amount-usdc")?.trim();
+        const rawAmountMicro = getIntFlag(flags, "--amount-micro-usdc");
+        if (rawAmountUsdc !== undefined && rawAmountMicro !== undefined) {
+          throw new CliUsageError("Specify either --amount-usdc or --amount-micro-usdc, not both.");
+        }
+        let amountMicroUsdc: number | undefined = rawAmountMicro;
+        if (rawAmountUsdc !== undefined) {
+          const { parseUsdcToMicroUsdc } = await import("../x402/parse.js");
+          try {
+            const parsedMicro = parseUsdcToMicroUsdc(rawAmountUsdc);
+            if (parsedMicro <= 0n || parsedMicro > BigInt(Number.MAX_SAFE_INTEGER)) {
+              throw new Error("amount must be > 0");
+            }
+            amountMicroUsdc = Number(parsedMicro);
+          } catch (err) {
+            throw new CliUsageError(
+              `Invalid --amount-usdc "${rawAmountUsdc}": ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
         if (autoPay && paymentSignature) {
           throw new CliUsageError(
             "Specify either --auto-pay or --payment-signature, not both.",
@@ -2830,9 +3133,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         }
         const depositReq = {
           ...(usdcChain ? { network: usdcChain } : {}),
-          ...(getIntFlag(flags, "--amount-micro-usdc") !== undefined
-            ? { amount_micro_usdc: getIntFlag(flags, "--amount-micro-usdc") }
-            : {}),
+          ...(amountMicroUsdc !== undefined ? { amount_micro_usdc: amountMicroUsdc } : {}),
           ...(getStringFlag(flags, "--payment-nonce")?.trim()
             ? { payment_nonce: getStringFlag(flags, "--payment-nonce")?.trim() }
             : {}),
@@ -2840,6 +3141,36 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             ? { bucket: getStringFlag(flags, "--bucket")?.trim() }
             : {}),
         };
+        const skipPrompt = Boolean(flags.get("--yes")) || Boolean(flags.get("-y"));
+        if (autoPay && !skipPrompt && !jsonMode && stdout.isTTY !== false) {
+          const previewAmt = ((amountMicroUsdc ?? 250_000) / 1_000_000).toFixed(2);
+          const capUsd = (Number(maxX402SpendMicroUsdc ?? 0n) / 1_000_000).toFixed(2);
+          let payToLabel = "Swarm Tips Treasury";
+          try {
+            const info = await agent.credits.prepaidInfo();
+            const addr =
+              (info as unknown as Record<string, unknown>).base_treasury_address ??
+              (info as unknown as Record<string, unknown>).treasury_address;
+            if (typeof addr === "string" && addr.length > 10) {
+              payToLabel = `${addr.slice(0, 6)}...${addr.slice(-4)}`;
+            }
+          } catch {
+            // Non-fatal preview enrichment
+          }
+          const chainLabel = usdcChain || (signer?.chain === "evm" ? "Base" : "Solana");
+          const gasLabel =
+            chainLabel.toLowerCase().includes("base") || chainLabel.startsWith("eip155:")
+              ? "$0 gas EIP-3009"
+              : "SPL transfer";
+          stderr.write(
+            `Send $${previewAmt} USDC on ${chainLabel} -> ${payToLabel} (${gasLabel}) | Cap $${capUsd} [y/N] `,
+          );
+          const answer = (await readStdinText(io)).trim().toLowerCase();
+          if (answer !== "y" && answer !== "yes") {
+            stderr.write("Cancelled before signing.\n");
+            return 1;
+          }
+        }
         const res = autoPay
           ? await agent.credits.prepaidDepositAndPay(depositReq, {
               ...(usdcChain ? { network: usdcChain } : {}),
@@ -2850,7 +3181,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError(
-        "Usage: swarm credits <info|balance|prepaid-balance|prepaid-deposit> [--payment-signature <sig>] [--auto-pay --max-spend-usdc <N>] [--chain <caip2>] [--amount-micro-usdc N] [--json]",
+        "Usage: swarm credits <info|balance|prepaid-balance|prepaid-deposit> [--payment-signature <sig>] [--auto-pay --max-spend-usdc <N>] [--chain <caip2>] [--amount-usdc <N> | --amount-micro-usdc N] [--yes] [--json]",
       );
     }
 

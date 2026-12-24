@@ -18,24 +18,36 @@
 
 #[cfg(test)]
 mod egress_matrix_tests;
+pub mod mcp_bridge;
+#[cfg(test)]
+mod mcp_bridge_tests;
 pub mod registry;
 pub mod router;
 
+pub use mcp_bridge::{
+    EgressMcpCallRequest, EgressMcpCallResponse, DEFAULT_3P_VENDOR_MAX_CONCURRENT,
+    MAX_3P_MCP_REQUEST_BYTES, MAX_3P_MCP_RESPONSE_BYTES, MAX_3P_MCP_TIMEOUT_MS,
+    VENDOR_CIRCUIT_BREAKER_FAILURE_THRESHOLD, VENDOR_CIRCUIT_BREAKER_OPEN_DURATION,
+};
 pub use registry::{
-    compute_request_cost_micro_usdc, default_provider_specs, validate_relative_path, AuthInjection,
-    ExternalToolSpec, PathBuildError, ProviderRegistry, RegisteredProvider, RegistryError,
-    SecretStore, DEFAULT_PROVIDER_MAX_CONCURRENT, MAX_EGRESS_REDIRECTS, MAX_EGRESS_REQ_BYTES,
-    MAX_EGRESS_RESP_BYTES, MAX_PROVIDER_MAX_CONCURRENT, MAX_QUERY_PARAMS, MAX_TAVILY_EXTRACT_URLS,
-    MAX_TIMEOUT_MS, MIN_PROVIDER_MAX_CONCURRENT, MIN_TIMEOUT_MS,
+    compute_3p_fee_split, compute_request_cost_micro_usdc, default_provider_specs,
+    validate_relative_path, AuthInjection, ExternalToolSpec, PathBuildError,
+    ProviderPublicCatalogEntry, ProviderRegistry, RegisteredProvider, RegistryError, SecretStore,
+    DEFAULT_PROVIDER_MAX_CONCURRENT, INLINE_402_MIN_CALL_MICRO_USDC,
+    INLINE_402_RAIL_SURCHARGE_MICRO_USDC, MAX_3P_VENDOR_PRICE_MICRO_USDC, MAX_EGRESS_REDIRECTS,
+    MAX_EGRESS_REQ_BYTES, MAX_EGRESS_RESP_BYTES, MAX_PROVIDER_MAX_CONCURRENT, MAX_QUERY_PARAMS,
+    MAX_TAVILY_EXTRACT_URLS, MAX_TIMEOUT_MS, MIN_3P_GATEWAY_FEE_MICRO_USDC,
+    MIN_3P_VENDOR_PRICE_MICRO_USDC, MIN_PROVIDER_MAX_CONCURRENT, MIN_TIMEOUT_MS,
+    THREE_P_TAKE_RATE_BPS,
 };
 pub use router::{
     build_router, resolve_max_concurrent_calls, resolve_max_concurrent_calls_from,
-    EgressAuthConfig, EgressCallRequest, EgressCallResponse, EgressState, ErrorEnvelope,
-    HealthResponse, OidcVerifierConfig, ALLOWED_CALLER_HEADERS, CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-    CIRCUIT_BREAKER_OPEN_DURATION, DEFAULT_MAX_CONCURRENT_CALLS, EGRESS_USER_AGENT,
-    GOOGLE_OIDC_JWKS_URL, IDEMPOTENCY_CACHE_MAX_ENTRIES, IDEMPOTENCY_CACHE_TTL, MAX_CALLER_HEADERS,
-    MAX_CALLER_ID_BYTES, MAX_CONCURRENT_CALLS, MAX_HTTP_ENVELOPE_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
-    MIN_CONCURRENT_CALLS, SERVICE_NAME,
+    EgressAuthConfig, EgressCallRequest, EgressCallResponse, EgressProvidersResponse, EgressState,
+    ErrorEnvelope, HealthResponse, OidcVerifierConfig, ALLOWED_CALLER_HEADERS,
+    CIRCUIT_BREAKER_FAILURE_THRESHOLD, CIRCUIT_BREAKER_OPEN_DURATION, DEFAULT_MAX_CONCURRENT_CALLS,
+    EGRESS_USER_AGENT, GOOGLE_OIDC_JWKS_URL, IDEMPOTENCY_CACHE_MAX_ENTRIES, IDEMPOTENCY_CACHE_TTL,
+    MAX_CALLER_HEADERS, MAX_CALLER_ID_BYTES, MAX_CONCURRENT_CALLS, MAX_HTTP_ENVELOPE_BYTES,
+    MAX_IDEMPOTENCY_KEY_BYTES, MIN_CONCURRENT_CALLS, SERVICE_NAME,
 };
 
 fn resolve_bind_addr() -> Result<std::net::SocketAddr, String> {
