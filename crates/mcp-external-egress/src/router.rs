@@ -592,6 +592,7 @@ struct IdempotencyCacheEntry {
     body_json: String,
     bytes_read: usize,
     provider_id: String,
+    original_cost_micro_usdc: u64,
     inserted_at: Instant,
     last_accessed: Instant,
 }
@@ -605,6 +606,7 @@ impl IdempotencyCacheEntry {
             body,
             bytes_read: self.bytes_read,
             actual_cost_micro_usdc: 0,
+            original_cost_micro_usdc: Some(self.original_cost_micro_usdc),
             latency_ms: 0,
             provider_id: self.provider_id.clone(),
             idempotent_replay: true,
@@ -650,7 +652,13 @@ struct IdempotencyLeaderGuard {
 }
 
 impl IdempotencyLeaderGuard {
-    fn complete(mut self, status: u16, body_json: String, bytes_read: usize) {
+    fn complete(
+        mut self,
+        status: u16,
+        body_json: String,
+        bytes_read: usize,
+        original_cost_micro_usdc: u64,
+    ) {
         self.completed = true;
         let tx = self.tx.take();
         let now = Instant::now();
@@ -660,6 +668,7 @@ impl IdempotencyLeaderGuard {
             body_json,
             bytes_read,
             provider_id: self.key.1.clone(),
+            original_cost_micro_usdc,
             inserted_at: now,
             last_accessed: now,
         };
@@ -1063,6 +1072,10 @@ pub struct EgressCallResponse {
     pub body: Box<RawValue>,
     pub bytes_read: usize,
     pub actual_cost_micro_usdc: u64,
+    /// Original billed provider cost cached on the leader execution (populated ONLY on
+    /// `idempotent_replay: true` so gateway `#90-H2` recovery can settle unsettled replays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_cost_micro_usdc: Option<u64>,
     pub latency_ms: u64,
     pub provider_id: String,
     /// `true` when returned from the bounded idempotency cache without re-dispatching upstream.
@@ -2007,7 +2020,12 @@ async fn egress_call_handler(
     let body = bytes_to_raw_json_body(redacted_body);
 
     if let Some(guard) = idempotency_guard.take() {
-        guard.complete(resp.status, body.get().to_string(), bytes_read);
+        guard.complete(
+            resp.status,
+            body.get().to_string(),
+            bytes_read,
+            effective_cost_micro_usdc,
+        );
     }
 
     (
@@ -2017,6 +2035,7 @@ async fn egress_call_handler(
             body,
             bytes_read,
             actual_cost_micro_usdc: effective_cost_micro_usdc,
+            original_cost_micro_usdc: None,
             latency_ms,
             provider_id: provider.spec.provider_id.clone(),
             idempotent_replay: false,

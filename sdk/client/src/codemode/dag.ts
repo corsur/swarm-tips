@@ -69,6 +69,7 @@ const MAX_DAG_STEPS = 32;
 const FORBIDDEN_PATH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_INTERPOLATED_STRING_BYTES = 262_144; // 256 KiB per string
 const MAX_INTERPOLATED_TOTAL_BYTES = 1_048_576; // 1 MiB per step
+const MAX_INTERPOLATED_NODES = 50_000;
 const UTF8_ENCODER = new TextEncoder();
 const STEP_REF_EXACT =
   /^\$steps\.([a-zA-Z0-9_-]+)\.result((?:\.[a-zA-Z0-9_.\[\]-]+|\[\d+\][a-zA-Z0-9_.\[\]-]*))?$/;
@@ -120,15 +121,100 @@ function readDotPath(root: unknown, dotPath?: string): unknown {
   return cur;
 }
 
+function sanitizeInterpolatedValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+  nodeBudget: { count: number } = { count: 0 },
+): unknown {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  nodeBudget.count += 1;
+  if (nodeBudget.count > MAX_INTERPOLATED_NODES) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "codemode.runTools",
+      message: `Interpolated value exceeds maximum node count (${MAX_INTERPOLATED_NODES})`,
+    });
+  }
+  if (seen.has(value)) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "codemode.runTools",
+      message: "Circular reference detected in interpolated step result",
+    });
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeInterpolatedValue(item, seen, nodeBudget));
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      if (FORBIDDEN_PATH_KEYS.has(key)) {
+        continue;
+      }
+      out[key] = sanitizeInterpolatedValue(
+        (value as Record<string, unknown>)[key],
+        seen,
+        nodeBudget,
+      );
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function safeSerializeValue(value: unknown): string {
+  try {
+    const json = JSON.stringify(value, (_key, v) =>
+      typeof v === "bigint" ? v.toString() : v,
+    );
+    if (json === undefined) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.runTools",
+        message: "Interpolated value is not JSON-serializable",
+      });
+    }
+    return json;
+  } catch (err) {
+    if (err instanceof SwarmClientError) throw err;
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "codemode.runTools",
+      message: `Interpolated value could not be serialized: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+}
+
 function estimateSerializedBytes(value: unknown): number {
   if (typeof value === "string") return utf8ByteLength(value);
   if (value === undefined || value === null) return 0;
-  try {
-    const json = JSON.stringify(value);
-    return json ? utf8ByteLength(json) : 0;
-  } catch {
+  return utf8ByteLength(safeSerializeValue(value));
+}
+
+function parsePaymentSignedMicroUsdc(err: unknown): number {
+  if (!err || typeof err !== "object" || !("payment_signed" in err)) {
     return 0;
   }
+  const ps = (err as { payment_signed?: unknown }).payment_signed;
+  if (ps === undefined) return 0;
+  if (ps === null || typeof ps !== "object") return Number.MAX_SAFE_INTEGER;
+  const raw = (ps as { amountMicroUsdc?: unknown }).amountMicroUsdc;
+  if (raw === undefined) return Number.MAX_SAFE_INTEGER;
+  if (typeof raw === "bigint") {
+    return raw < 0n || raw > BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number.MAX_SAFE_INTEGER
+      : Number(raw);
+  }
+  if (typeof raw === "number") {
+    return !Number.isFinite(raw) || raw < 0 || raw > Number.MAX_SAFE_INTEGER
+      ? Number.MAX_SAFE_INTEGER
+      : Math.trunc(raw);
+  }
+  return Number.MAX_SAFE_INTEGER;
 }
 
 function resolveInterpolations(
@@ -149,7 +235,8 @@ function resolveInterpolations(
           message: `Step reference "$steps.${stepId}.result" refers to an unknown or incomplete step (add "${stepId}" to depends_on).`,
         });
       }
-      const resolved = readDotPath(resultsById.get(stepId), dotPath);
+      const rawResolved = readDotPath(resultsById.get(stepId), dotPath);
+      const resolved = sanitizeInterpolatedValue(rawResolved);
       const bytes = estimateSerializedBytes(resolved);
       if (typeof resolved === "string" && bytes > MAX_INTERPOLATED_STRING_BYTES) {
         throw new SwarmClientError({
@@ -205,13 +292,13 @@ function resolveInterpolations(
             message: `Step reference "$steps.${stepId}.result" refers to an unknown or incomplete step (add "${stepId}" to depends_on).`,
           });
         }
-        const resolved = readDotPath(resultsById.get(stepId), dotPath);
+        const resolved = sanitizeInterpolatedValue(readDotPath(resultsById.get(stepId), dotPath));
         const piece =
           resolved === undefined || resolved === null
             ? ""
             : typeof resolved === "string"
               ? resolved
-              : JSON.stringify(resolved);
+              : safeSerializeValue(resolved);
         const pieceBytes = utf8ByteLength(piece);
         outBytes += pieceBytes;
         budget.totalBytes += pieceBytes;
@@ -622,15 +709,17 @@ export async function runTools(
           };
         } catch (err) {
           // Fail-closed spend accounting: if a paid invocation threw (e.g., network drop
-          // after server settlement, or projection failure after invoke returned), count
-          // its known or worst-case reserved cap toward totalSpent so later layers cannot
-          // exceed `effectiveBudgetCap`.
-          const failedCost =
+          // after inline-402 signing or server settlement, or projection failure after invoke
+          // returned), count max(known/reserved cap, signed payment amount) toward totalSpent
+          // so later layers cannot exceed `effectiveBudgetCap` or omit the +1,500 surcharge.
+          const baseFailedCost =
             knownCost !== undefined
               ? knownCost
               : paid
                 ? Math.max(0, Math.trunc(stepMaxCost ?? 0))
                 : 0;
+          const signedOnErr = parsePaymentSignedMicroUsdc(err);
+          const failedCost = Math.max(baseFailedCost, signedOnErr);
           return {
             outcome: {
               id: step.id,
@@ -648,7 +737,7 @@ export async function runTools(
 
     for (const { outcome, abortRun } of layerResults) {
       outcomesById.set(outcome.id, outcome);
-      totalSpent += outcome.cost_micro_usdc;
+      totalSpent = Math.min(Number.MAX_SAFE_INTEGER, totalSpent + outcome.cost_micro_usdc);
       if (outcome.ok) {
         resultsById.set(outcome.id, outcome.result);
       }

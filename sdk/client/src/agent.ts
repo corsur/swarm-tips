@@ -1476,8 +1476,19 @@ export class SwarmAgent {
             nowSecs: opts.nowSecs,
             operation: "codemode.externalFetchAndPay",
           });
-          const res = await self.codeModeClient.externalFetch(req, signed.paymentSignature);
-          return { ...res, payment_signed: signed };
+          try {
+            const res = await self.codeModeClient.externalFetch(req, signed.paymentSignature);
+            return { ...res, payment_signed: signed };
+          } catch (postSignErr) {
+            if (postSignErr && typeof postSignErr === "object") {
+              (
+                postSignErr as {
+                  payment_signed?: { amountMicroUsdc?: bigint | number };
+                }
+              ).payment_signed = signed;
+            }
+            throw postSignErr;
+          }
         }
       },
       mcpCall: (req, paymentSignature) =>
@@ -1504,8 +1515,19 @@ export class SwarmAgent {
             nowSecs: opts.nowSecs,
             operation: "codemode.mcpCallAndPay",
           });
-          const res = await self.codeModeClient.mcpCall(req, signed.paymentSignature);
-          return { ...res, payment_signed: signed };
+          try {
+            const res = await self.codeModeClient.mcpCall(req, signed.paymentSignature);
+            return { ...res, payment_signed: signed };
+          } catch (postSignErr) {
+            if (postSignErr && typeof postSignErr === "object") {
+              (
+                postSignErr as {
+                  payment_signed?: { amountMicroUsdc?: bigint | number };
+                }
+              ).payment_signed = signed;
+            }
+            throw postSignErr;
+          }
         }
       },
       listMcpVendors: () => self.shillbotClient.listMcpVendors(),

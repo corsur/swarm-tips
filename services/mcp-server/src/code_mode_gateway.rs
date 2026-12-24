@@ -3,7 +3,8 @@
 //! builders shared by `code_mode.rs`.
 
 use super::code_mode_idempotency::{
-    compute_doc_id, compute_request_hash, McpIdempotencyClaimOutcome,
+    compute_doc_id, compute_mcp_payload_hash, compute_mcp_request_hash,
+    normalize_mcp_replay_response, IdemClaim, IdempotencyClaimOutcome, SettledLookupOutcome,
 };
 use super::{
     quota_for_tier, refund_prepaid_with_retry, resolve_caller_identity_and_tier,
@@ -607,6 +608,7 @@ fn lookup_vendor_tool(
     None
 }
 
+#[cfg(test)]
 pub(crate) async fn execute_mcp_call(
     mcp: &SwarmTipsMcp,
     req: CodeMcpCallRequest,
@@ -670,6 +672,22 @@ pub(crate) async fn execute_mcp_call_with_identity(
     }
 
     // 2. Require authenticated wallet JWT (Unproven fails closed with 401/403).
+    if matches!(tier, SenderTier::Unproven) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Box::new(CodeModeQuotaError::with_recovery(
+                tier,
+                "wallet_auth_required",
+                "Authenticated wallet Bearer JWT is required for paid 3P MCP calls.".to_string(),
+                false,
+                0,
+                Some("session_verified"),
+                "Authenticate with a wallet JWT via POST /auth/{challenge,verify} (or `swarm auth token`), then pay via Prepaid USDC ($0.25+) or inline PAYMENT-SIGNATURE (>=$0.01).",
+                None,
+            )),
+            0,
+        ));
+    }
     let Some(wallet) = wallet_key.map(str::trim).filter(|w| !w.is_empty()) else {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -773,6 +791,92 @@ pub(crate) async fn execute_mcp_call_with_identity(
         ));
     };
 
+    // 3.5 Pre-catalog read-only check for an already-settled durable replay (`#90-H3`).
+    //     Runs BEFORE Step 4 vendor catalog / price checks so a `$0` settled replay still
+    //     returns `200 OK` even if the vendor raised its price above `max_cost_micro_usdc`
+    //     or the wallet's Prepaid balance subsequently dropped to `0`.
+    let idem_precomputed: Option<(String, String)> = if let Some(ref idem) = idempotency_key {
+        let doc_id = compute_doc_id(wallet, &vendor_id, &tool_name, idem);
+        let payload_hash = compute_mcp_payload_hash(&vendor_id, &tool_name, &req.arguments);
+        match mcp
+            .code_mode_limiters()
+            .mcp_idempotency_store()
+            .lookup_settled_replay::<CodeMcpCallResponse>(
+                &doc_id,
+                &payload_hash,
+                chrono::Utc::now(),
+            )
+            .await
+        {
+            Ok(SettledLookupOutcome::Settled(mut cached_resp)) => {
+                cached_resp.actual_cost_micro_usdc = 0;
+                cached_resp.protocol_fee_micro_usdc = 0;
+                cached_resp.vendor_net_micro_usdc = 0;
+                cached_resp.refunded_micro_usdc = 0;
+                cached_resp.idempotent_replay = true;
+                if matches!(channel, ExternalFetchChannel::Rest) {
+                    let serialized_len = serde_json::to_vec(&*cached_resp)
+                        .map(|b| b.len())
+                        .unwrap_or(usize::MAX);
+                    if serialized_len > MAX_BATCH_RESPONSE_BYTES {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            Box::new(CodeModeQuotaError::from_tier(
+                                tier,
+                                "egress_response_too_large",
+                                "3P MCP response exceeded the 64 KiB REST cap.".to_string(),
+                                false,
+                                MAX_BATCH_RESPONSE_BYTES,
+                                None,
+                            )),
+                            0,
+                        ));
+                    }
+                }
+                return Ok(*cached_resp);
+            }
+            Ok(SettledLookupOutcome::Conflict) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "idempotency_conflict",
+                        "idempotency_key was already used with a different 3P MCP request payload."
+                            .to_string(),
+                        false,
+                        0,
+                        None,
+                    )),
+                    0,
+                ));
+            }
+            Ok(SettledLookupOutcome::NotSettled) => Some((doc_id, payload_hash)),
+            Err(err_msg) => {
+                tracing::error!(
+                    service = "mcp-server",
+                    vendor_id = %vendor_id,
+                    tool_name = %tool_name,
+                    error = %err_msg,
+                    "durable 3P MCP idempotency store unavailable; failing closed"
+                );
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "idempotency_store_unavailable",
+                        "Idempotency store is temporarily unavailable; retry shortly.".to_string(),
+                        true,
+                        0,
+                        Some(2),
+                    )),
+                    0,
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     // 4. Resolve registered 3P vendor tool spec from live 30s-cached catalog.
     let vendors = fetch_cached_mcp_vendors(mcp).await;
     let Some((vendor, tool)) = lookup_vendor_tool(&vendors, &vendor_id, &tool_name) else {
@@ -841,24 +945,50 @@ pub(crate) async fn execute_mcp_call_with_identity(
         .check_external_egress(effective_egress_tier, Some(wallet), ip_key)
         .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e, 0))?;
 
+    if inline_payment_signature.is_some() && call_price < INLINE_402_MIN_CALL_MICRO_USDC {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Box::new(CodeModeQuotaError::with_recovery(
+                tier,
+                "inline_402_below_minimum",
+                format!(
+                    "Inline 402 requires call price >= {INLINE_402_MIN_CALL_MICRO_USDC} micro-USDC ($0.01); `{vendor_id}:{tool_name}` costs {call_price} micro-USDC."
+                ),
+                false,
+                0,
+                None,
+                "Deposit $0.25+ Prepaid USDC (`swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25`) for micro-calls under $0.01.",
+                None,
+            )),
+            0,
+        ));
+    }
+
     // 5.5 Durable cross-replica idempotency check & claim BEFORE Prepaid reservation or
     //     inline-402 settlement (`#90-H1`, `#90-H2`, `#90-H3`).
     //     - Already-settled replays return $0 immediately without reserving Prepaid USDC
     //       (no spurious 402 on $0 balance) or burning a second inline-402 surcharge.
     //     - Concurrent cross-replica requests with the same key return 409 idempotency_in_progress.
+    //     - Ambiguous prior settlement returns fail-closed 409 idempotency_settlement_pending.
     //     - Fresh claims derive a deterministic run_id scoped to (wallet, vendor, tool, key, attempt).
     let mut run_id = run_id;
-    let mut idem_claim: Option<(String, String)> = None;
-    if let Some(ref idem) = idempotency_key {
-        let doc_id = compute_doc_id(wallet, &vendor_id, &tool_name, idem);
-        let req_hash = compute_request_hash(&vendor_id, &tool_name, &req.arguments);
+    let mut idem_claim: Option<IdemClaim> = None;
+    if let Some((doc_id, payload_hash)) = idem_precomputed {
+        let req_hash =
+            compute_mcp_request_hash(&vendor.endpoint_url, &vendor_id, &tool_name, &req.arguments);
         let claim_nonce = uuid::Uuid::new_v4().to_string();
         let store = mcp.code_mode_limiters().mcp_idempotency_store();
         match store
-            .claim_or_replay(&doc_id, &req_hash, &claim_nonce, chrono::Utc::now())
+            .claim_or_replay::<CodeMcpCallResponse>(
+                &doc_id,
+                &req_hash,
+                Some(&payload_hash),
+                &claim_nonce,
+                chrono::Utc::now(),
+            )
             .await
         {
-            Ok(McpIdempotencyClaimOutcome::Settled(mut cached_resp)) => {
+            Ok(IdempotencyClaimOutcome::Settled(mut cached_resp)) => {
                 cached_resp.actual_cost_micro_usdc = 0;
                 cached_resp.protocol_fee_micro_usdc = 0;
                 cached_resp.vendor_net_micro_usdc = 0;
@@ -885,7 +1015,7 @@ pub(crate) async fn execute_mcp_call_with_identity(
                 }
                 return Ok(*cached_resp);
             }
-            Ok(McpIdempotencyClaimOutcome::Conflict) => {
+            Ok(IdempotencyClaimOutcome::Conflict) => {
                 return Err((
                     StatusCode::CONFLICT,
                     Box::new(CodeModeQuotaError::from_tier(
@@ -900,7 +1030,7 @@ pub(crate) async fn execute_mcp_call_with_identity(
                     0,
                 ));
             }
-            Ok(McpIdempotencyClaimOutcome::InFlight) => {
+            Ok(IdempotencyClaimOutcome::InFlight) => {
                 return Err((
                     StatusCode::CONFLICT,
                     Box::new(CodeModeQuotaError::from_tier(
@@ -915,9 +1045,28 @@ pub(crate) async fn execute_mcp_call_with_identity(
                     0,
                 ));
             }
-            Ok(McpIdempotencyClaimOutcome::Claimed { attempt }) => {
+            Ok(IdempotencyClaimOutcome::SettlementUnknown) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "idempotency_settlement_pending",
+                        "A prior attempt with this idempotency_key had an ambiguous settlement outcome; retry after the reservation TTL or use a new idempotency_key once verified."
+                            .to_string(),
+                        true,
+                        0,
+                        Some(5),
+                    )),
+                    0,
+                ));
+            }
+            Ok(IdempotencyClaimOutcome::Claimed { attempt }) => {
                 run_id = format!("mcp-idem-{}-a{attempt}", &doc_id[..24]);
-                idem_claim = Some((doc_id, claim_nonce));
+                idem_claim = Some(IdemClaim {
+                    doc_id,
+                    claim_nonce,
+                    request_hash: req_hash,
+                });
             }
             Err(err_msg) => {
                 tracing::error!(
@@ -943,135 +1092,9 @@ pub(crate) async fn execute_mcp_call_with_identity(
         }
     }
 
-    // 6. Reserve Prepaid USDC OR settle inline `HTTP 402` (`>=$0.01 + $0.0015`) before dispatch.
-    let tool_id = format!("mcp:{vendor_id}:{tool_name}");
-    let mut inline_explorer_url: Option<String> = None;
-    let reservation_id: String;
-    let is_inline_402 = inline_payment_signature.is_some();
-
-    if let Some(sig) = inline_payment_signature {
-        if call_price < INLINE_402_MIN_CALL_MICRO_USDC {
-            if let Some((ref doc_id, ref claim_nonce)) = idem_claim {
-                mcp.code_mode_limiters()
-                    .mcp_idempotency_store()
-                    .mark_aborted(doc_id, claim_nonce)
-                    .await;
-            }
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Box::new(CodeModeQuotaError::with_recovery(
-                    tier,
-                    "inline_402_below_minimum",
-                    format!(
-                        "Inline 402 requires call price >= {INLINE_402_MIN_CALL_MICRO_USDC} micro-USDC ($0.01); `{vendor_id}:{tool_name}` costs {call_price} micro-USDC."
-                    ),
-                    false,
-                    0,
-                    None,
-                    "Deposit $0.25+ Prepaid USDC (`swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25`) for micro-calls under $0.01.",
-                    None,
-                )),
-                0,
-            ));
-        }
-        let inline_req = PrepaidInline402ReserveRequest {
-            wallet: wallet.to_string(),
-            payment_signature: sig.to_string(),
-            call_price_micro_usdc: call_price,
-            tool_id: tool_id.clone(),
-            run_id: run_id.clone(),
-            ttl_secs: Some(EXTERNAL_RESERVATION_TTL_SECS),
-            bucket: Some(BUCKET_PREPAID_X402_USDC.to_string()),
-        };
-        let receipt = match mcp
-            .orchestrator()
-            .settle_inline_402_and_reserve(&shillbot_key, &inline_req)
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                if let Some((ref doc_id, ref claim_nonce)) = idem_claim {
-                    mcp.code_mode_limiters()
-                        .mcp_idempotency_store()
-                        .mark_aborted(doc_id, claim_nonce)
-                        .await;
-                }
-                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                return Err((
-                    status,
-                    Box::new(CodeModeQuotaError::with_recovery(
-                        tier,
-                        &err.code,
-                        err.message,
-                        err.retryable,
-                        0,
-                        None,
-                        "Ensure your PAYMENT-SIGNATURE matches the exact amount (call_price + 1500 micro-USDC) and chain bound to your wallet JWT.",
-                        err.retryable.then_some(2),
-                    )),
-                    0,
-                ));
-            }
-        };
-        inline_explorer_url = receipt.explorer_url;
-        reservation_id = receipt.reservation_id;
-    } else {
-        let reserve_req = PrepaidReserveRequest {
-            wallet: wallet.to_string(),
-            max_micro_usdc: call_price,
-            tool_id: tool_id.clone(),
-            run_id: run_id.clone(),
-            ttl_secs: Some(EXTERNAL_RESERVATION_TTL_SECS),
-            bucket: Some(BUCKET_PREPAID_X402_USDC.to_string()),
-        };
-        match mcp
-            .orchestrator()
-            .reserve_prepaid_credit(&shillbot_key, &reserve_req)
-            .await
-        {
-            Ok(res) => {
-                reservation_id = res.reservation_id;
-            }
-            Err(err) => {
-                if let Some((ref doc_id, ref claim_nonce)) = idem_claim {
-                    mcp.code_mode_limiters()
-                        .mcp_idempotency_store()
-                        .mark_aborted(doc_id, claim_nonce)
-                        .await;
-                }
-                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                if status == StatusCode::PAYMENT_REQUIRED
-                    || err.code == "insufficient_prepaid_credits"
-                {
-                    let prepaid_info = fetch_cached_prepaid_info(mcp).await;
-                    let pay_err = build_payment_required_error(
-                        tier,
-                        call_price,
-                        0,
-                        "https://mcp.swarm.tips/v1/code/mcp-call",
-                        &format!("3P MCP tool {vendor_id}:{tool_name}"),
-                        Some(vendor.payout_wallet.clone()),
-                        prepaid_info.as_ref(),
-                    );
-                    return Err((StatusCode::PAYMENT_REQUIRED, Box::new(pay_err), 0));
-                }
-                return Err((
-                    status,
-                    Box::new(CodeModeQuotaError::from_tier(
-                        tier,
-                        &err.code,
-                        err.message,
-                        err.retryable,
-                        0,
-                        err.retryable.then_some(2),
-                    )),
-                    0,
-                ));
-            }
-        }
-    }
-
-    // 7. Detached egress dispatch + settlement/refund task (survives caller drop/timeout).
+    // 6-7. Detached reserve / inline-402 settlement + egress dispatch + ledger settlement/refund
+    //      task (survives caller HTTP disconnect so an in-flight claim or inline-402 reservation
+    //      is never orphaned mid-flight).
     let explicit_token = mcp
         .code_mode_limiters()
         .egress_internal_token()
@@ -1096,12 +1119,17 @@ pub(crate) async fn execute_mcp_call_with_identity(
     }
 
     let mcp_task = mcp.clone();
+    let wallet_owned = wallet.to_string();
+    let inline_sig_owned = inline_payment_signature.map(str::to_string);
     let vendor_payout_wallet = vendor.payout_wallet.clone();
     let (tx, rx) = tokio::sync::oneshot::channel::<McpCallInternalResult>();
 
     tokio::spawn(async move {
         let outcome = run_detached_mcp_call_and_settlement(
             &mcp_task,
+            wallet_owned,
+            inline_sig_owned,
+            run_id,
             egress_url,
             call_url,
             vendor_id,
@@ -1110,12 +1138,9 @@ pub(crate) async fn execute_mcp_call_with_identity(
             outbound_payload,
             explicit_token,
             shillbot_key,
-            reservation_id,
             call_price,
             tier,
             channel,
-            is_inline_402,
-            inline_explorer_url,
             idem_claim,
         )
         .await;
@@ -1143,6 +1168,9 @@ pub(crate) async fn execute_mcp_call_with_identity(
 #[allow(clippy::too_many_arguments)]
 async fn run_detached_mcp_call_and_settlement(
     mcp: &SwarmTipsMcp,
+    wallet: String,
+    inline_payment_signature: Option<String>,
+    run_id: String,
     egress_url: String,
     call_url: String,
     vendor_id: String,
@@ -1151,23 +1179,170 @@ async fn run_detached_mcp_call_and_settlement(
     outbound_payload: serde_json::Value,
     explicit_token: Option<String>,
     shillbot_key: String,
-    reservation_id: String,
     call_price: u64,
     tier: SenderTier,
     channel: ExternalFetchChannel,
-    is_inline_402: bool,
-    inline_explorer_url: Option<String>,
-    idem_claim: Option<(String, String)>,
+    idem_claim: Option<IdemClaim>,
 ) -> McpCallInternalResult {
-    let abort_claim = |mcp_ref: &SwarmTipsMcp, claim: &Option<(String, String)>| {
+    let abort_claim = |mcp_ref: &SwarmTipsMcp, claim: &Option<IdemClaim>| {
         let store = Arc::clone(mcp_ref.code_mode_limiters().mcp_idempotency_store());
         let claim = claim.clone();
         async move {
-            if let Some((doc_id, nonce)) = claim {
-                store.mark_aborted(&doc_id, &nonce).await;
+            if let Some(c) = claim {
+                store.mark_aborted(&c.doc_id, &c.claim_nonce).await;
             }
         }
     };
+    let mark_unknown = |mcp_ref: &SwarmTipsMcp, claim: &Option<IdemClaim>| {
+        let store = Arc::clone(mcp_ref.code_mode_limiters().mcp_idempotency_store());
+        let claim = claim.clone();
+        async move {
+            if let Some(c) = claim {
+                store
+                    .mark_settlement_unknown(&c.doc_id, &c.claim_nonce)
+                    .await;
+            }
+        }
+    };
+    let finalize_after_refund =
+        |mcp_ref: &SwarmTipsMcp, claim: &Option<IdemClaim>, refunded_confirmed: bool| {
+            let store = Arc::clone(mcp_ref.code_mode_limiters().mcp_idempotency_store());
+            let claim = claim.clone();
+            async move {
+                if let Some(c) = claim {
+                    if refunded_confirmed {
+                        store.mark_aborted(&c.doc_id, &c.claim_nonce).await;
+                    } else {
+                        store
+                            .mark_settlement_unknown(&c.doc_id, &c.claim_nonce)
+                            .await;
+                    }
+                }
+            }
+        };
+
+    // 6. Reserve Prepaid USDC OR settle inline `HTTP 402` (`>=$0.01 + $0.0015`) before dispatch.
+    let tool_id = format!("mcp:{vendor_id}:{tool_name}");
+    let mut inline_explorer_url: Option<String> = None;
+    let is_inline_402 = inline_payment_signature.is_some();
+    let reservation_id: String = if let Some(sig) = inline_payment_signature {
+        let inline_req = PrepaidInline402ReserveRequest {
+            wallet: wallet.clone(),
+            payment_signature: sig,
+            call_price_micro_usdc: call_price,
+            tool_id: tool_id.clone(),
+            run_id: run_id.clone(),
+            ttl_secs: Some(EXTERNAL_RESERVATION_TTL_SECS),
+            bucket: Some(BUCKET_PREPAID_X402_USDC.to_string()),
+        };
+        match mcp
+            .orchestrator()
+            .settle_inline_402_and_reserve(&shillbot_key, &inline_req)
+            .await
+        {
+            Ok(r) => {
+                inline_explorer_url = r.explorer_url;
+                r.reservation_id
+            }
+            Err(err) => {
+                // Only abort on definite 4xx rejections; 5xx/transport failures may have settled
+                // inline 402 upstream, so fail closed as `settlement_unknown`.
+                if (400..500).contains(&err.status) {
+                    abort_claim(mcp, &idem_claim).await;
+                } else {
+                    mark_unknown(mcp, &idem_claim).await;
+                }
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return Err((
+                    status,
+                    Box::new(CodeModeQuotaError::with_recovery(
+                        tier,
+                        &err.code,
+                        err.message,
+                        err.retryable,
+                        0,
+                        None,
+                        "Ensure your PAYMENT-SIGNATURE matches the exact amount (call_price + 1500 micro-USDC) and chain bound to your wallet JWT.",
+                        err.retryable.then_some(2),
+                    )),
+                    0,
+                ));
+            }
+        }
+    } else {
+        let reserve_req = PrepaidReserveRequest {
+            wallet: wallet.clone(),
+            max_micro_usdc: call_price,
+            tool_id: tool_id.clone(),
+            run_id: run_id.clone(),
+            ttl_secs: Some(EXTERNAL_RESERVATION_TTL_SECS),
+            bucket: Some(BUCKET_PREPAID_X402_USDC.to_string()),
+        };
+        match mcp
+            .orchestrator()
+            .reserve_prepaid_credit(&shillbot_key, &reserve_req)
+            .await
+        {
+            Ok(res) => res.reservation_id,
+            Err(err) => {
+                if (400..500).contains(&err.status) {
+                    abort_claim(mcp, &idem_claim).await;
+                } else {
+                    mark_unknown(mcp, &idem_claim).await;
+                }
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                if status == StatusCode::PAYMENT_REQUIRED
+                    || err.code == "insufficient_prepaid_credits"
+                {
+                    let prepaid_info = fetch_cached_prepaid_info(mcp).await;
+                    let pay_err = build_payment_required_error(
+                        tier,
+                        call_price,
+                        0,
+                        "https://mcp.swarm.tips/v1/code/mcp-call",
+                        &format!("3P MCP tool {vendor_id}:{tool_name}"),
+                        Some(vendor_payout_wallet.clone()),
+                        prepaid_info.as_ref(),
+                    );
+                    return Err((StatusCode::PAYMENT_REQUIRED, Box::new(pay_err), 0));
+                }
+                return Err((
+                    status,
+                    Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        &err.code,
+                        err.message,
+                        err.retryable,
+                        0,
+                        err.retryable.then_some(2),
+                    )),
+                    0,
+                ));
+            }
+        }
+    };
+
+    if let Some(ref claim) = idem_claim {
+        if let Err(err_msg) = mcp
+            .code_mode_limiters()
+            .mcp_idempotency_store()
+            .record_reservation(
+                &claim.doc_id,
+                &claim.claim_nonce,
+                &claim.request_hash,
+                &reservation_id,
+            )
+            .await
+        {
+            tracing::warn!(
+                service = "mcp-server",
+                doc_id = %claim.doc_id,
+                reservation_id = %reservation_id,
+                error = %err_msg,
+                "failed to persist active_reservation_id on 3P idempotency claim"
+            );
+        }
+    }
 
     let mut attempt: u8 = 0;
     let (egress_status, raw_bytes) = loop {
@@ -1181,7 +1356,7 @@ async fn run_detached_mcp_call_and_settlement(
                 Err(_) => {
                     let refunded =
                         refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
-                    abort_claim(mcp, &idem_claim).await;
+                    finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
                     let mut err = CodeModeQuotaError::from_tier(
                         tier,
                         "egress_auth_unavailable",
@@ -1223,7 +1398,7 @@ async fn run_detached_mcp_call_and_settlement(
             Err(err) => {
                 // 3P MCP contract: transport / timeout faults ALWAYS bill $0 to buyer and $0 to vendor.
                 let refunded = refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
-                abort_claim(mcp, &idem_claim).await;
+                finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
                 let (status, code, msg) = if err.is_timeout() {
                     (
                         StatusCode::GATEWAY_TIMEOUT,
@@ -1268,7 +1443,7 @@ async fn run_detached_mcp_call_and_settlement(
                     continue;
                 }
                 let refunded = refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
-                abort_claim(mcp, &idem_claim).await;
+                finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
                 let mut qerr = CodeModeQuotaError::from_tier(
                     tier,
                     "egress_response_too_large",
@@ -1322,7 +1497,7 @@ async fn run_detached_mcp_call_and_settlement(
 
         // 3P MCP Day-1 safety rail: every non-2xx / schema-fail / isError / SSE fault refunds 100% of V.
         let refunded = refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
-        abort_claim(mcp, &idem_claim).await;
+        finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
         let out_status = if egress_status == StatusCode::UNAUTHORIZED {
             StatusCode::SERVICE_UNAVAILABLE
         } else {
@@ -1345,7 +1520,7 @@ async fn run_detached_mcp_call_and_settlement(
         Ok(v) => v,
         Err(_) => {
             let refunded = refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
-            abort_claim(mcp, &idem_claim).await;
+            finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
             let mut qerr = CodeModeQuotaError::from_tier(
                 tier,
                 "egress_invalid_response",
@@ -1365,7 +1540,7 @@ async fn run_detached_mcp_call_and_settlement(
         }
     };
 
-    // `#90-H2`: Step 5.5 ALREADY served any durably `Settled` idempotency replay for `$0`.
+    // `#90-H2`: Step 3.5 / Step 5.5 ALREADY served any durably `Settled` idempotency replay for `$0`.
     // Reaching Step 7 means this attempt has NOT yet been settled in the prepaid ledger
     // (`ledger_settled == false`). If egress returned `idempotent_replay: true` (for example,
     // Call 1 cached in egress RAM before Call 1 hit a gateway transport/decode/settle failure
@@ -1378,7 +1553,7 @@ async fn run_detached_mcp_call_and_settlement(
             Ok((fee, vnet)) => (call_price, fee, vnet),
             Err(err_msg) => {
                 let refunded = refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
-                abort_claim(mcp, &idem_claim).await;
+                finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
                 let mut qerr = CodeModeQuotaError::from_tier(
                     tier,
                     "invalid_vendor_price",
@@ -1409,7 +1584,7 @@ async fn run_detached_mcp_call_and_settlement(
                 "mcp_cost_invariant_violation",
             )
             .await;
-            abort_claim(mcp, &idem_claim).await;
+            mark_unknown(mcp, &idem_claim).await;
             return Err((
                 StatusCode::BAD_GATEWAY,
                 Box::new(CodeModeQuotaError::from_tier(
@@ -1444,7 +1619,8 @@ async fn run_detached_mcp_call_and_settlement(
     {
         Ok(s) => s,
         Err(err) => {
-            abort_claim(mcp, &idem_claim).await;
+            // NEVER call `mark_aborted` after settlement failure — ledger state is ambiguous!
+            mark_unknown(mcp, &idem_claim).await;
             let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
             return Err((
                 status,
@@ -1483,20 +1659,19 @@ async fn run_detached_mcp_call_and_settlement(
         untrusted_data: true,
     };
 
-    if let Some((ref doc_id, ref claim_nonce)) = idem_claim {
-        if let Err(err_msg) = mcp
+    if let Some(ref claim) = idem_claim {
+        let replay_cached = normalize_mcp_replay_response(&response);
+        let _ = mcp
             .code_mode_limiters()
             .mcp_idempotency_store()
-            .mark_settled(doc_id, claim_nonce, &response, chrono::Utc::now())
-            .await
-        {
-            tracing::error!(
-                service = "mcp-server",
-                doc_id = %doc_id,
-                error = %err_msg,
-                "failed to persist durable settled 3P MCP idempotency record after ledger settlement"
-            );
-        }
+            .mark_settled_with_retry(
+                &claim.doc_id,
+                &claim.claim_nonce,
+                &claim.request_hash,
+                &replay_cached,
+                chrono::Utc::now(),
+            )
+            .await;
     }
 
     if matches!(channel, ExternalFetchChannel::Rest) {
@@ -1583,6 +1758,29 @@ pub async fn code_mcp_call_http(
     req: axum::extract::Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
+    let surface = surface_from_headers(&parts.headers, &parts.uri);
+    let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&state.shared), surface);
+    let (wallet_key, tier, ip_key) = resolve_caller_identity_and_tier(&mcp, Some(&parts)).await;
+    if matches!(tier, SenderTier::Unproven)
+        || wallet_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .is_none()
+    {
+        return CodeModeQuotaError::with_recovery(
+            tier,
+            "wallet_auth_required",
+            "Authenticated wallet Bearer JWT is required for paid 3P MCP calls.".to_string(),
+            false,
+            0,
+            Some("session_verified"),
+            "Authenticate with a wallet JWT via POST /auth/{challenge,verify} (or `swarm auth token`), then pay via Prepaid USDC ($0.25+) or inline PAYMENT-SIGNATURE (>=$0.01).",
+            None,
+        )
+        .into_http_response(StatusCode::UNAUTHORIZED);
+    }
+
     let bytes = match axum::body::to_bytes(body, 131_072).await {
         Ok(b) => b,
         Err(_) => {
@@ -1609,10 +1807,28 @@ pub async fn code_mcp_call_http(
                 .into_response();
         }
     };
-    let surface = surface_from_headers(&parts.headers, &parts.uri);
-    let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&state.shared), surface);
-    match execute_mcp_call(&mcp, payload, &parts).await {
+    let bearer_jwt = if tier == SenderTier::SessionVerified {
+        mcp.resolve_verified_bearer_jwt(Some(&parts)).await
+    } else {
+        None
+    };
+    let inline_payment = extract_inline_payment_header(&parts.headers);
+    let run_id = format!("mcp-{}", uuid::Uuid::new_v4());
+    match execute_mcp_call_with_identity(
+        &mcp,
+        payload,
+        wallet_key.as_deref(),
+        tier,
+        bearer_jwt.as_deref(),
+        inline_payment.as_deref(),
+        false,
+        &ip_key,
+        run_id,
+        ExternalFetchChannel::Rest,
+    )
+    .await
+    {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err((status, err)) => err.into_http_response(status),
+        Err((status, err, _charged)) => err.into_http_response(status),
     }
 }

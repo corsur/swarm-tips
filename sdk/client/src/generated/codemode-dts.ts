@@ -1079,8 +1079,8 @@ export const CODEMODE_TOOLS: readonly CodeModeToolDescriptor[] = [
     name: "shillbot_reject_task",
     description:
       "[STATE] (CLIENT) Record off-chain rejection feedback on a submitted task you funded (reason <=2000 chars; does not alter escrow — escrow returns via permissionless expiry). Queue: shillbot_list_pending_approval.",
-    category: "shillbot_earn",
-    economics: "earn",
+    category: "shillbot_client",
+    economics: "free",
     surfaces: ["swarm", "shillbot"],
     readOnly: false,
     destructive: false,

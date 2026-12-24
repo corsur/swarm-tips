@@ -1990,8 +1990,15 @@ export class CodeModeClient {
         err.paymentRequired,
         "codemode.externalFetchAndPay",
       );
-      const res = await this.externalFetch(request, signed.paymentSignature);
-      return { ...res, payment_signed: signed };
+      try {
+        const res = await this.externalFetch(request, signed.paymentSignature);
+        return { ...res, payment_signed: signed };
+      } catch (postSignErr) {
+        if (postSignErr && typeof postSignErr === "object") {
+          (postSignErr as { payment_signed?: CodeModeSignedPaymentResult }).payment_signed = signed;
+        }
+        throw postSignErr;
+      }
     }
   }
 
@@ -2062,8 +2069,15 @@ export class CodeModeClient {
         err.paymentRequired,
         "codemode.mcpCallAndPay",
       );
-      const res = await this.mcpCall(request, signed.paymentSignature);
-      return { ...res, payment_signed: signed };
+      try {
+        const res = await this.mcpCall(request, signed.paymentSignature);
+        return { ...res, payment_signed: signed };
+      } catch (postSignErr) {
+        if (postSignErr && typeof postSignErr === "object") {
+          (postSignErr as { payment_signed?: CodeModeSignedPaymentResult }).payment_signed = signed;
+        }
+        throw postSignErr;
+      }
     }
   }
 }

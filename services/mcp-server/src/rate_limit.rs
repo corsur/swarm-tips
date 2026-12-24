@@ -321,7 +321,11 @@ fn uses_read_or_rpc_bucket(method: &Method, path: &str) -> bool {
 }
 
 fn is_comms_room_message_write(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path.starts_with("/v1/comms/rooms/") && path.ends_with("/messages")
+    *method == Method::POST
+        && path
+            .strip_prefix("/v1/comms/rooms/")
+            .and_then(|rest| rest.strip_suffix("/messages"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/') && id != "." && id != "..")
 }
 
 /// Axum middleware enforcing C8 bounded rate limits across public HTTP routes.
@@ -864,6 +868,26 @@ mod tests {
         assert!(is_comms_room_message_write(
             &Method::POST,
             "/v1/comms/rooms/r1/messages"
+        ));
+        assert!(is_comms_room_message_write(
+            &Method::POST,
+            "/v1/comms/rooms/room-1/messages"
+        ));
+        assert!(!is_comms_room_message_write(
+            &Method::POST,
+            "/v1/comms/rooms/a/b/messages"
+        ));
+        assert!(!is_comms_room_message_write(
+            &Method::POST,
+            "/v1/comms/rooms//messages"
+        ));
+        assert!(!is_comms_room_message_write(
+            &Method::POST,
+            "/v1/comms/rooms/../messages"
+        ));
+        assert!(!is_comms_room_message_write(
+            &Method::POST,
+            "/v1/comms/rooms/./messages"
         ));
         assert!(!is_comms_room_message_write(
             &Method::POST,

@@ -297,6 +297,9 @@ const EXTENSION_MISS_NEG_TTL: Duration = Duration::from_secs(30);
 const MAX_MISS_NEG_ENTRIES: usize = 4_096;
 /// Hard cap on per-`(rpc_url, agent)` miss singleflight locks (`#86-H1` OOM guard).
 const MAX_MISS_INFLIGHT: usize = 1_024;
+/// Dedicated concurrency ceiling for unauthenticated miss-fallback PDA probes so random-pubkey
+/// floods can never starve all 8 global `SOLANA_RPC_READS_SEMAPHORE` permits (`#86-H1`).
+const EXTENSION_MISS_FALLBACK_MAX_CONCURRENT: usize = 2;
 
 struct ExtensionCacheEntry {
     fetched_at: Instant,
@@ -314,6 +317,15 @@ static EXTENSION_INFLIGHT: OnceLock<
 static EXTENSION_MISS_NEG_CACHE: OnceLock<RwLock<HashMap<(String, String), Instant>>> =
     OnceLock::new();
 static EXTENSION_MISS_INFLIGHT: OnceLock<MissInflightMap> = OnceLock::new();
+static EXTENSION_MISS_FALLBACK_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn miss_fallback_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    EXTENSION_MISS_FALLBACK_SEMAPHORE.get_or_init(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            EXTENSION_MISS_FALLBACK_MAX_CONCURRENT,
+        ))
+    })
+}
 
 fn inflight_lock_for(rpc_url: &str) -> Arc<tokio::sync::Mutex<()>> {
     let locks = EXTENSION_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -699,6 +711,13 @@ pub async fn try_agent_web_position_typed(
             return Ok((None, 0));
         }
 
+        // Dedicated non-blocking semaphore (`2` permits) so unauthenticated random-pubkey
+        // miss floods fail fast (`Ok((None, 0))`) instead of starving all global RPC permits.
+        let Ok(_miss_fallback_permit) = Arc::clone(miss_fallback_semaphore()).try_acquire_owned()
+        else {
+            return Ok((None, 0));
+        };
+
         // Targeted single-PDA miss fallback: if this agent was freshly onboarded
         // while the 5-minute extension graph cache was warm, probe the direct
         // Extension PDAs from the root, delegates, and onboarding sponsors
@@ -718,14 +737,19 @@ pub async fn try_agent_web_position_typed(
             extenders.insert(direct.recipient.clone());
         }
         let mut discovered = Vec::new();
+        let mut all_probes_ok = true;
         for extender in extenders {
             if extender == agent {
                 continue;
             }
-            if let Ok(Some(edge)) =
-                crate::solana_reads::read_single_extension(client, rpc_url, &extender, agent).await
+            match crate::solana_reads::read_single_extension(client, rpc_url, &extender, agent)
+                .await
             {
-                discovered.push(edge);
+                Ok(Some(edge)) => discovered.push(edge),
+                Ok(None) => {}
+                Err(_) => {
+                    all_probes_ok = false;
+                }
             }
         }
         if !discovered.is_empty() {
@@ -770,7 +794,9 @@ pub async fn try_agent_web_position_typed(
             });
             return Ok((pos, new_received));
         }
-        record_miss_neg(rpc_url, agent, Instant::now());
+        if all_probes_ok {
+            record_miss_neg(rpc_url, agent, Instant::now());
+        }
         return Ok((None, 0));
     }
     if extensions.is_empty() || received == 0 {
@@ -1292,8 +1318,14 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(raw)
     }
 
+    fn miss_fallback_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[tokio::test]
     async fn miss_fallback_negative_cache_suppresses_repeat_rpc_probes_within_ttl() {
+        let _guard = miss_fallback_test_lock().lock().await;
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1343,6 +1375,7 @@ mod tests {
 
     #[tokio::test]
     async fn miss_fallback_singleflight_coalesces_concurrent_probes_for_same_agent() {
+        let _guard = miss_fallback_test_lock().lock().await;
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1390,6 +1423,7 @@ mod tests {
 
     #[tokio::test]
     async fn miss_fallback_live_map_merge_preserves_concurrently_inserted_edges() {
+        let _guard = miss_fallback_test_lock().lock().await;
         use axum::routing::post;
         use axum::Router;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1505,6 +1539,105 @@ mod tests {
         );
 
         handle.abort();
+        clear_extension_cache_for_url_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn miss_fallback_rpc_error_does_not_poison_negative_cache() {
+        let _guard = miss_fallback_test_lock().lock().await;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        clear_extension_cache_for_url_for_test(&uri);
+        seed_warm_extension_cache(&uri, Duration::from_secs(10), vec![]);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let agent = solana_sdk::pubkey::Pubkey::new_from_array([93; 32]).to_string();
+
+        let (p1, c1) = try_agent_web_position_typed(&client, &uri, &agent)
+            .await
+            .expect("transient 503 miss probe returns Ok((None, 0))");
+        assert_eq!((p1, c1), (None, 0));
+        assert!(
+            !is_miss_neg_cached(&uri, &agent, Instant::now()),
+            "transient RPC error MUST NOT poison the 30s negative-miss cache"
+        );
+        let hits_first = server.received_requests().await.unwrap().len();
+        assert!(hits_first > 0);
+
+        // Second lookup MUST still probe rather than being suppressed by negative cache!
+        let _ = try_agent_web_position_typed(&client, &uri, &agent)
+            .await
+            .unwrap();
+        let hits_second = server.received_requests().await.unwrap().len();
+        assert!(
+            hits_second > hits_first,
+            "lookup after RPC error must not be suppressed by negative cache"
+        );
+
+        clear_extension_cache_for_url_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn miss_fallback_semaphore_fails_fast_when_permits_saturated() {
+        let _guard = miss_fallback_test_lock().lock().await;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "value": null } }),
+            ))
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        clear_extension_cache_for_url_for_test(&uri);
+        seed_warm_extension_cache(&uri, Duration::from_secs(10), vec![]);
+
+        // Occupy all 2 permits of the dedicated miss-fallback semaphore.
+        let p1 = Arc::clone(miss_fallback_semaphore())
+            .acquire_owned()
+            .await
+            .unwrap();
+        let p2 = Arc::clone(miss_fallback_semaphore())
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let flood_agent = solana_sdk::pubkey::Pubkey::new_from_array([94; 32]).to_string();
+
+        let res = try_agent_web_position_typed(&client, &uri, &flood_agent)
+            .await
+            .expect("saturated miss fallback fails fast with Ok((None, 0))");
+        assert_eq!(res, (None, 0));
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            0,
+            "3rd concurrent unknown-wallet probe must fail fast with 0 RPC calls when semaphore is saturated"
+        );
+        assert!(
+            !is_miss_neg_cached(&uri, &flood_agent, Instant::now()),
+            "semaphore-shed lookup must not poison negative cache"
+        );
+
+        drop(p1);
+        drop(p2);
         clear_extension_cache_for_url_for_test(&uri);
     }
 }
