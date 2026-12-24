@@ -208,15 +208,51 @@ async function mcpReachable(): Promise<boolean> {
   );
   c.check(!g.paused, "protocol not paused");
   const minEscrow = (g.minEscrowLamports as BN).toNumber();
+  const challengeWindow = (g.challengeWindowSeconds as BN).toNumber();
+  const disputeWindow = (g.disputeResolutionWindowSeconds as BN).toNumber();
+  const devnetEnabled = Boolean(g.devnetEnabled);
+  const securityFloors = JSON.parse(
+    readFileSync(
+      join(__dirname, "..", "..", "policies", "security-floors.json"),
+      "utf8"
+    )
+  ).mainnet_shillbot_global_state;
+
+  c.check(
+    !securityFloors.require_devnet_enabled_false || devnetEnabled === false,
+    "GlobalState.devnet_enabled == false on mainnet",
+    `devnet_enabled=${devnetEnabled}`
+  );
+  c.check(
+    g.authority.toBase58() === securityFloors.expected_authority,
+    "GlobalState.authority matches pinned mainnet authority",
+    `${g.authority.toBase58()} (expected ${securityFloors.expected_authority})`
+  );
+  c.check(
+    challengeWindow >= securityFloors.min_global_challenge_window_seconds,
+    `GlobalState.challenge_window_seconds >= ${securityFloors.min_global_challenge_window_seconds}s`,
+    `${challengeWindow}s (tasks with challenge_window_override=0 inherit this value)`
+  );
+  c.check(
+    delay >= securityFloors.min_global_attestation_delay_seconds,
+    `GlobalState.attestation_delay_seconds >= ${securityFloors.min_global_attestation_delay_seconds}s`,
+    `${delay}s`
+  );
+  c.check(
+    vtimeout >= securityFloors.min_global_verification_timeout_seconds,
+    `GlobalState.verification_timeout_seconds >= ${securityFloors.min_global_verification_timeout_seconds}s`,
+    `${vtimeout}s`
+  );
+  c.check(
+    disputeWindow >= securityFloors.min_global_dispute_resolution_window_seconds,
+    `GlobalState.dispute_resolution_window_seconds >= ${securityFloors.min_global_dispute_resolution_window_seconds}s`,
+    `${disputeWindow}s (0 disables permissionless resolve_challenge_default liveness)`
+  );
   console.log(
     `  · min_escrow_lamports = ${minEscrow} (${minEscrow / 1e9} SOL)`
   );
   console.log(
-    `  · attestation_delay = ${(
-      g.attestationDelaySeconds as BN
-    ).toString()}s | challenge_window = ${(
-      g.challengeWindowSeconds as BN
-    ).toString()}s\n`
+    `  · attestation_delay = ${delay}s | challenge_window = ${challengeWindow}s | dispute_resolution_window = ${disputeWindow}s | devnet_enabled = ${devnetEnabled}\n`
   );
 
   console.log(
