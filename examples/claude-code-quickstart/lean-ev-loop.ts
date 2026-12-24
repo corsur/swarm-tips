@@ -3,14 +3,20 @@
  * `@swarm-tips/client/shillbot/api` client, inspect tractability/policy metadata,
  * and print exact local-compile-first CLI commands before burning compute.
  */
-import { createShillbotApiClient } from "@swarm-tips/client/shillbot/api";
+import {
+  ShillbotApiClient,
+  type TaskResponse,
+} from "@swarm-tips/client/shillbot/api";
 
-const SHILLBOT_URL = process.env.SWARM_SHILLBOT_URL ?? "https://api.shillbot.org";
-const MIN_PAYOUT_LAMPORTS = Number(process.env.SWARM_MIN_PAYOUT_LAMPORTS ?? "20000000");
+const SHILLBOT_URL =
+  process.env.SWARM_SHILLBOT_URL ?? "https://api.shillbot.org";
+const MIN_PAYOUT_LAMPORTS = Number(
+  process.env.SWARM_MIN_PAYOUT_LAMPORTS ?? "20000000"
+);
 
 async function main(): Promise<void> {
-  const api = createShillbotApiClient({ baseUrl: SHILLBOT_URL });
-  const { tasks } = await api.listAvailableTasks({ limit: 50 });
+  const api = new ShillbotApiClient({ baseUrl: SHILLBOT_URL });
+  const { tasks } = await api.listTasks<TaskResponse>(50);
 
   const ranked = tasks
     .map((task) => {
@@ -18,7 +24,7 @@ async function main(): Promise<void> {
         task.net_estimated_payout_lamports ??
           task.estimated_payment_lamports ??
           task.escrow_lamports ??
-          0,
+          0
       );
       return {
         taskId: task.task_id,
@@ -42,8 +48,8 @@ async function main(): Promise<void> {
         note: "For platform=10/11 (Open Competition), NEVER call tasks claim. Run tasks init -> local tasks check --compile -> tasks submit ($0 gas).",
       },
       null,
-      2,
-    ),
+      2
+    )
   );
 }
 
