@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.56",
+    "version": "0.4.57",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -6544,6 +6544,169 @@
         }
       ]
     },
+    "/v1/code/external-providers": {
+      "get": {
+        "tags": [
+          "Code Mode"
+        ],
+        "summary": "List live 1P APIs and 3P paid MCP tools",
+        "description": "Returns a 30-second cached self-routing catalog of live first-party metered REST APIs (`/v1/code/external-fetch`) and registered third-party Streamable HTTP MCP tools (`/v1/code/mcp-call`), including `kind`, `dispatch_endpoint`, `unit_cost_micro_usdc`, inline HTTP 402 eligibility, input/output JSON Schemas, example call payloads, and `circuit_open` status. Free and unauthenticated.",
+        "operationId": "code_external_providers",
+        "responses": {
+          "200": {
+            "description": "Live 30s-cached self-routing catalog of 1P REST APIs and 3P paid MCP tools",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeExternalProvidersResponse"
+                }
+              }
+            }
+          }
+        },
+        "servers": [
+          {
+            "url": "https://mcp.swarm.tips",
+            "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://mcp.swarm.tips",
+          "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+        }
+      ]
+    },
+    "/v1/code/mcp-call": {
+      "post": {
+        "tags": [
+          "Code Mode"
+        ],
+        "summary": "Call a registered 3P Streamable HTTP MCP tool",
+        "description": "Invokes a registered third-party Streamable HTTP MCP tool (`tools/call`) at exact list price using Prepaid USDC (`prepaid_x402_usdc`), or statelessly via an inline x402 v2 `PAYMENT-SIGNATURE` header (for calls `>= $0.01`, adding a `$0.0015` rail surcharge). Input and output JSON Schemas are validated offline in Rust; any vendor timeout, schema violation, multi-event SSE stream, or `isError: true` response bills `$0` (auto-refunding inline 402 call value `V` to Prepaid USDC with `$0` return gas).",
+        "operationId": "code_mcp_call",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeMcpCallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Schema-validated 3P MCP tool response with Prepaid USDC settlement receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeMcpCallResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid buyer arguments ($0 charged, 0 vendor strikes) or inline 402 below $0.01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Insufficient Prepaid USDC balance — includes PAYMENT-REQUIRED header when call >= $0.01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Bucket mismatch or SSRF policy blocked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or inactive 3P MCP vendor/tool",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "3P vendor fault, SSE/schema violation, or error ($0 charged; inline 402 credited to Prepaid USDC)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "3P vendor circuit open, overloaded, or gateway unavailable ($0 charged)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "3P vendor timed out ($0 charged)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeModeQuotaError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_jwt": []
+          }
+        ],
+        "servers": [
+          {
+            "url": "https://mcp.swarm.tips",
+            "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://mcp.swarm.tips",
+          "description": "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder"
+        }
+      ]
+    },
     "/v1/code/search": {
       "post": {
         "tags": [
@@ -10630,6 +10793,13 @@
             },
             "type": "object"
           },
+          "idempotency_key": {
+            "description": "Optional idempotency key (`1..=128` chars) forwarded to `mcp-external-egress` for bounded\n5-minute replay protection preventing double-billing on retries after `504` timeouts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "max_cost_micro_usdc": {
             "description": "Maximum micro-USDC willing to reserve for this call (`1..=250_000`, default `10_000`).",
             "format": "int64",
@@ -10745,6 +10915,295 @@
         ],
         "type": "object"
       },
+      "CodeExternalProviderEntry": {
+        "description": "Self-routing catalog entry returned by `GET /v1/code/external-providers`.",
+        "properties": {
+          "allowed_methods": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "allowed_path_prefixes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "circuit_open": {
+            "type": "boolean"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dispatch_endpoint": {
+            "description": "Canonical gateway endpoint (`\"/v1/code/external-fetch\"` or `\"/v1/code/mcp-call\"`).",
+            "type": "string"
+          },
+          "example_call": {},
+          "inline_402_eligible": {
+            "type": "boolean"
+          },
+          "inline_402_total_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "input_schema": {},
+          "kind": {
+            "description": "`\"rest_api\"` for 1P REST APIs, `\"mcp_tool\"` for 3P paid MCP tools.",
+            "type": "string"
+          },
+          "max_resp_bytes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output_schema": {},
+          "provider_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tool_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unit_cost_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vendor_payout_wallet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "provider_id",
+          "kind",
+          "dispatch_endpoint",
+          "unit_cost_micro_usdc",
+          "inline_402_eligible",
+          "configured",
+          "circuit_open"
+        ],
+        "type": "object"
+      },
+      "CodeExternalProvidersResponse": {
+        "description": "Response returned by `GET /v1/code/external-providers`.",
+        "properties": {
+          "cached_ttl_secs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gas_note": {
+            "type": "string"
+          },
+          "inline_402_min_call_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inline_402_rail_surcharge_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_prepaid_deposit_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/CodeExternalProviderEntry"
+            },
+            "type": "array"
+          },
+          "treasury_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "providers",
+          "min_prepaid_deposit_micro_usdc",
+          "inline_402_min_call_micro_usdc",
+          "inline_402_rail_surcharge_micro_usdc",
+          "gas_note",
+          "cached_ttl_secs"
+        ],
+        "type": "object"
+      },
+      "CodeMcpCallRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/code/mcp-call` and `swarm.call(\"mcp_call\", ...)`.",
+        "properties": {
+          "arguments": {
+            "description": "Tool input arguments validated offline against the vendor's registered `input_schema`."
+          },
+          "bucket": {
+            "description": "Optional explicit economic bucket guard: must be omitted or `\"prepaid_x402_usdc\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idempotency_key": {
+            "description": "Optional idempotency key (`1..=128` chars) preventing duplicate billing on retries.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_cost_micro_usdc": {
+            "description": "Maximum micro-USDC willing to pay for this call (`2_000..=5_000_000`, default `10_000`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tool_name": {
+            "description": "Registered tool name exposed by `vendor_id`.",
+            "type": "string"
+          },
+          "vendor_id": {
+            "description": "Registered 3P MCP vendor ID (from `GET /v1/code/external-providers`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vendor_id",
+          "tool_name"
+        ],
+        "type": "object"
+      },
+      "CodeMcpCallResponse": {
+        "description": "Response returned by `POST /v1/code/mcp-call` and `swarm.call(\"mcp_call\", ...)`.",
+        "properties": {
+          "actual_cost_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "available_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "bytes_read": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "caller_tier": {
+            "type": "string"
+          },
+          "explorer_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "latency_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "protocol_fee_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refunded_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reservation_id": {
+            "type": "string"
+          },
+          "reserved_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result": {},
+          "tool_name": {
+            "type": "string"
+          },
+          "untrusted_data": {
+            "description": "Always `true`: third-party MCP responses are untrusted prompt-injection surface.",
+            "type": "boolean"
+          },
+          "vendor_id": {
+            "type": "string"
+          },
+          "vendor_net_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vendor_payout_wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "vendor_id",
+          "tool_name",
+          "result",
+          "bytes_read",
+          "latency_ms",
+          "reservation_id",
+          "reserved_micro_usdc",
+          "actual_cost_micro_usdc",
+          "protocol_fee_micro_usdc",
+          "vendor_net_micro_usdc",
+          "refunded_micro_usdc",
+          "available_micro_usdc",
+          "bucket",
+          "caller_tier",
+          "vendor_payout_wallet",
+          "untrusted_data"
+        ],
+        "type": "object"
+      },
       "CodeModeCallerLimits": {
         "properties": {
           "batch_max_calls": {
@@ -10817,11 +11276,60 @@
       },
       "CodeModeQuotaError": {
         "properties": {
+          "accepts": {
+            "items": {},
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "balance_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cost_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "current_tier": {
             "type": "string"
           },
           "error": {
             "type": "string"
+          },
+          "explorer_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gas_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inline_402_eligible": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "inline_402_total_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "limit": {
             "minimum": 0,
@@ -10830,6 +11338,14 @@
           "message": {
             "type": "string"
           },
+          "new_balance_micro_usdc": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "next_tier": {
             "type": [
               "string",
@@ -10837,6 +11353,12 @@
             ]
           },
           "recovery": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refund_credited_to": {
             "type": [
               "string",
               "null"
@@ -10852,6 +11374,18 @@
           },
           "retryable": {
             "type": "boolean"
+          },
+          "treasury_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vendor_payout_wallet": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

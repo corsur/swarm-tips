@@ -191,6 +191,7 @@ const args = parseArgs(process.argv);
 const mcpSpecPath = args.mcp;
 const shillbotSpecPath = args.shillbot;
 const gameSpecPath = args.game;
+const updateMcpPath = args["update-mcp"];
 const sanitizeExisting = Boolean(args["sanitize-existing"]);
 const strictDocs = Boolean(args["strict-docs"]);
 const mcpOutPath = resolve(swarmTipsRoot, "services/mcp-server/openapi.merged.json");
@@ -201,7 +202,72 @@ let mergedDoc;
 let seenOperationCount = 0;
 let removedInternalOps = 0;
 
-if (sanitizeExisting && !shillbotSpecPath && !gameSpecPath) {
+if (updateMcpPath && !shillbotSpecPath && !gameSpecPath) {
+  const existing = JSON.parse(readFileSync(mcpOutPath, "utf8"));
+  const freshMcp = JSON.parse(readFileSync(updateMcpPath, "utf8"));
+  const mcpServer = {
+    url: "https://mcp.swarm.tips",
+    description: "Swarm Tips Discovery, Inbox, Topic Boards, A2A & Verify Builder",
+  };
+  const nextPaths = {};
+  for (const [pathKey, item] of Object.entries(existing.paths ?? {})) {
+    const firstServerUrl = item?.servers?.[0]?.url;
+    if (firstServerUrl !== mcpServer.url) {
+      nextPaths[pathKey] = deepClone(item);
+    }
+  }
+  const emptyRename = new Map();
+  for (const [pathKey, rawItem] of Object.entries(freshMcp.paths ?? {})) {
+    const item = rewriteRefsAndSecurity(deepClone(rawItem), emptyRename);
+    let keptMethods = 0;
+    for (const method of HTTP_METHODS) {
+      if (item[method] && typeof item[method] === "object") {
+        if (isInternalAuthOnlyOperation(item[method])) {
+          delete item[method];
+          removedInternalOps += 1;
+          continue;
+        }
+        item[method].servers = [mcpServer];
+        keptMethods += 1;
+      }
+    }
+    if (keptMethods > 0) {
+      item.servers = [mcpServer];
+      nextPaths[pathKey] = item;
+    }
+  }
+  const nextSchemas = { ...(existing.components?.schemas ?? {}) };
+  for (const [name, schema] of Object.entries(freshMcp.components?.schemas ?? {})) {
+    nextSchemas[name] = sortDeep(rewriteRefsAndSecurity(deepClone(schema), emptyRename));
+  }
+  const { paths: sanitizedPaths, removedOps } = pruneInternalAuthRoutes(nextPaths);
+  removedInternalOps += removedOps;
+  const sortedPaths = {};
+  for (const pathKey of Object.keys(sanitizedPaths).sort()) {
+    sortedPaths[pathKey] = sanitizedPaths[pathKey];
+    for (const method of HTTP_METHODS) {
+      if (sortedPaths[pathKey]?.[method]) seenOperationCount += 1;
+    }
+  }
+  const sortedSchemas = {};
+  for (const schemaKey of Object.keys(nextSchemas).sort()) {
+    sortedSchemas[schemaKey] = sortDeep(nextSchemas[schemaKey]);
+  }
+  mergedDoc = {
+    ...existing,
+    info: {
+      ...existing.info,
+      version: sdkVersion,
+    },
+    paths: sortedPaths,
+    components: {
+      ...(existing.components ?? {}),
+      schemas: sortedSchemas,
+    },
+  };
+  assertValidSecuritySchemes(mergedDoc);
+  validateOpenApiDocs(mergedDoc, { strictDocs });
+} else if (sanitizeExisting && !shillbotSpecPath && !gameSpecPath) {
   const existing = JSON.parse(readFileSync(mcpOutPath, "utf8"));
   const { paths: sanitizedPaths, removedOps } = pruneInternalAuthRoutes(existing.paths);
   removedInternalOps = removedOps;

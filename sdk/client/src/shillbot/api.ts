@@ -1149,6 +1149,22 @@ export class ShillbotApiClient {
       body: JSON.stringify(request),
     });
   }
+  /** List active registered 3P paid Streamable HTTP MCP vendors (`GET /v1/mcp/vendors`). */
+  listMcpVendors<TResponse = Record<string, unknown>>(): Promise<TResponse> {
+    return this.http.get<TResponse>("/v1/mcp/vendors", null);
+  }
+  /**
+   * Register or dry-run validate a 3P paid Streamable HTTP MCP server (`POST /v1/mcp/vendors`).
+   * Pass `dryRun: true` to verify endpoint URL, compile JSON Schemas, check Solana USDC token
+   * account (ATA), preview the 85% net split / 24h payout hold, and optionally run a sample probe.
+   */
+  registerMcpVendor<TResponse = Record<string, unknown>>(
+    request: Record<string, unknown>,
+    opts?: { dryRun?: boolean },
+  ): Promise<TResponse> {
+    const suffix = opts?.dryRun ? "?dry_run=true" : "";
+    return this.post<TResponse>(`/v1/mcp/vendors${suffix}`, request);
+  }
   listAgentTasks<TTask = unknown>() {
     return this.get<TaskListResponse<TTask> | TTask[]>("/agent/tasks");
   }

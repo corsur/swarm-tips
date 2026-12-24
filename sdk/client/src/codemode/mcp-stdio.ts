@@ -1,0 +1,441 @@
+import {
+  CODEMODE_TOOLS,
+  type CodeExternalFetchRequest,
+  type CodeExternalProvidersResponse,
+  type CodeMcpCallRequest,
+  type CodeModeClient,
+  type CodeModeSurface,
+  searchSwarmTools,
+} from "./index.js";
+import { runTools, type RunToolsRequest, type RunToolsStep } from "./dag.js";
+
+/** Estimated schema tokens replaced by the 2-tool local Code Mode surface (88 tools -> 2 tools). */
+export const FULL_MCP_SCHEMA_ESTIMATED_TOKENS = 22_500;
+export const COMPACT_MCP_SCHEMA_ESTIMATED_TOKENS = 800;
+
+export interface LocalCodeModeStdioOptions {
+  /** Local executable Swarm tool map (from `createCodeModeToolMap` or `agent.codemode.createToolMap()`). */
+  toolMap: Readonly<Record<string, (args?: Record<string, unknown>) => Promise<unknown>>>;
+  /** Pure-HTTP `CodeModeClient` for live paid 1P/3P catalog & execution. */
+  codeModeClient: CodeModeClient;
+  /** Optional `AndPay` executor for `external_fetch` (enables inline 402 signing when budget > 0). */
+  externalFetchExecutor?: (
+    req: CodeExternalFetchRequest,
+  ) => Promise<{ readonly actual_cost_micro_usdc?: number }>;
+  /** Optional `AndPay` executor for `mcp_call` (enables inline 402 signing when budget > 0). */
+  mcpCallExecutor?: (
+    req: CodeMcpCallRequest,
+  ) => Promise<{ readonly actual_cost_micro_usdc?: number }>;
+  /** Hard micro-USDC spend cap across the MCP session (`--max-spend-usdc`, fail-closed default `0`). */
+  maxSpendMicroUsdc?: number;
+  /** Allow non-read-only Swarm tools (`--allow-mutations`, fail-closed default `false`). */
+  allowMutations?: boolean;
+  /** Optional surface filter (`"all"` default). */
+  surface?: CodeModeSurface | "all";
+  /** Emit concise 1-line token-savings & spend report to `stderr` (`--report`). */
+  report?: boolean;
+  /** Package version reported in MCP `initialize` serverInfo. */
+  serverVersion?: string;
+}
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+const READ_ONLY_TOOL_NAMES = new Set(
+  CODEMODE_TOOLS.filter((t) => t.readOnly).map((t) => t.name),
+);
+
+/** Compact 2-tool MCP descriptor list (`~800` tokens total vs `~22.5k` full surface). */
+export const LOCAL_CODE_MODE_MCP_TOOLS = [
+  {
+    name: "search_tools",
+    description:
+      "[READ] Search 88 Swarm tools + live paid 1P APIs and 3P MCP tools. Returns signatures, price_micro_usdc, dispatch_endpoint, and schemas. Call first.",
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Keyword search over Swarm tools, 1P APIs, and 3P paid MCP tools.",
+        },
+        read_only: {
+          type: "boolean",
+          description: "When true, restrict Swarm tools to read-only operations.",
+        },
+        include_paid_catalog: {
+          type: "boolean",
+          description: "Include live 1P REST APIs and 3P MCP tools (default true).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 25,
+          description: "Maximum matches returned (default 10).",
+        },
+      },
+    },
+  },
+  {
+    name: "run_tools",
+    description:
+      "Execute 1+ Swarm, 1P API (`external_fetch`), or 3P MCP (`mcp_call`) calls locally (parallel or chained via depends_on / $steps.<id>.result.<path>) with pick/filter/limit projection and idempotency_key. Paid calls require --max-spend-usdc.",
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: "object",
+      required: ["steps"],
+      properties: {
+        steps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 32,
+          items: {
+            type: "object",
+            required: ["tool"],
+            properties: {
+              id: { type: "string" },
+              tool: { type: "string" },
+              args: { type: "object" },
+              depends_on: { type: "array", items: { type: "string" } },
+              pick: { type: "array", items: { type: "string" } },
+              filter: { type: "object" },
+              limit: { type: "integer", minimum: 0 },
+              on_error: { type: "string", enum: ["abort", "continue"] },
+              idempotency_key: { type: "string" },
+              max_cost_micro_usdc: { type: "integer", minimum: 1 },
+            },
+          },
+        },
+        max_total_micro_usdc: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional run-level spend ceiling (clamped to host --max-spend-usdc).",
+        },
+      },
+    },
+  },
+] as const;
+
+/** Build copy-pasteable `mcpServers` JSON for Claude Code / Cursor (`swarm mcp --code --print-config`). */
+export function buildLocalCodeModePrintConfig(opts: {
+  maxSpendUsdc?: string;
+  allowMutations?: boolean;
+  report?: boolean;
+} = {}): Record<string, unknown> {
+  const args = ["-y", "@swarm-tips/client", "mcp", "--code"];
+  if (opts.maxSpendUsdc !== undefined) {
+    args.push("--max-spend-usdc", opts.maxSpendUsdc);
+  }
+  if (opts.allowMutations) {
+    args.push("--allow-mutations");
+  }
+  if (opts.report) {
+    args.push("--report");
+  }
+  return {
+    mcpServers: {
+      "swarm-tips-code": {
+        command: "npx",
+        args,
+      },
+    },
+  };
+}
+
+export function formatCodeModeReportLine(sessionSpentMicroUsdc: number): string {
+  const savedK = ((FULL_MCP_SCHEMA_ESTIMATED_TOKENS - COMPACT_MCP_SCHEMA_ESTIMATED_TOKENS) / 1000).toFixed(1);
+  const spentUsd = (sessionSpentMicroUsdc / 1_000_000).toFixed(4).replace(/0+$/, "").replace(/\.$/, ".00");
+  const formattedUsd = spentUsd.includes(".") && spentUsd.split(".")[1]!.length < 2 ? `${spentUsd}0` : spentUsd;
+  return `Saved ${savedK}k tokens | Spent $${formattedUsd} | $0 billed on faults`;
+}
+
+/**
+ * Stateful, zero-dependency JSON-RPC 2.0 MCP handler for `swarm mcp --code`.
+ * Accepts single JSON-RPC requests (usable directly in unit tests AND in stdio line loops).
+ */
+export class LocalCodeModeMcpServer {
+  private readonly opts: LocalCodeModeStdioOptions;
+  private readonly hostMaxSpendMicroUsdc: number;
+  private sessionSpentMicroUsdc = 0;
+  private cachedProviders: { data: CodeExternalProvidersResponse; fetchedAt: number } | null = null;
+
+  constructor(opts: LocalCodeModeStdioOptions) {
+    this.opts = opts;
+    this.hostMaxSpendMicroUsdc = Math.max(0, Math.trunc(opts.maxSpendMicroUsdc ?? 0));
+  }
+
+  getSessionSpentMicroUsdc(): number {
+    return this.sessionSpentMicroUsdc;
+  }
+
+  private async getProvidersCatalog(): Promise<CodeExternalProvidersResponse | null> {
+    const now = Date.now();
+    if (this.cachedProviders && now - this.cachedProviders.fetchedAt < 30_000) {
+      return this.cachedProviders.data;
+    }
+    try {
+      const data = await this.opts.codeModeClient.listExternalProviders();
+      this.cachedProviders = { data, fetchedAt: now };
+      return data;
+    } catch {
+      return this.cachedProviders?.data ?? null;
+    }
+  }
+
+  async handleJsonRpc(msg: JsonRpcRequest): Promise<Record<string, unknown> | null> {
+    const id = msg.id;
+    const method = msg.method ?? "";
+    const params = (msg.params ?? {}) as Record<string, unknown>;
+
+    // Notifications (no `id`) receive no response per JSON-RPC 2.0 / MCP spec.
+    if (id === undefined && method.startsWith("notifications/")) {
+      return null;
+    }
+
+    if (method === "initialize") {
+      return {
+        jsonrpc: "2.0",
+        id: id ?? null,
+        result: {
+          protocolVersion: "2025-03-26",
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: {
+            name: "swarm-tips-code-local",
+            version: this.opts.serverVersion ?? "0.4.56",
+          },
+          instructions:
+            "Swarm Tips Local Code Mode (Swarm Tips Research / @swarmtips): 2 tools (~800 tok) replace 88 tools (~22.5k tok). Call search_tools first, then batch/chain calls via run_tools.",
+        },
+      };
+    }
+
+    if (method === "ping") {
+      return { jsonrpc: "2.0", id: id ?? null, result: {} };
+    }
+
+    if (method === "tools/list") {
+      return {
+        jsonrpc: "2.0",
+        id: id ?? null,
+        result: { tools: LOCAL_CODE_MODE_MCP_TOOLS },
+      };
+    }
+
+    if (method === "tools/call") {
+      const name = typeof params.name === "string" ? params.name.trim() : "";
+      const args = (params.arguments && typeof params.arguments === "object"
+        ? params.arguments
+        : {}) as Record<string, unknown>;
+
+      if (name === "search_tools") {
+        const query = typeof args.query === "string" ? args.query : "";
+        const readOnly = Boolean(args.read_only);
+        const includePaid = args.include_paid_catalog !== false;
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(25, Math.trunc(args.limit)))
+            : 10;
+
+        const swarmMatches = searchSwarmTools(query, {
+          surface: this.opts.surface ?? "all",
+          readOnly,
+          limit,
+        });
+
+        let paidMatches: CodeExternalProvidersResponse["providers"] = [];
+        let catalogMeta: Partial<CodeExternalProvidersResponse> | undefined;
+        if (includePaid) {
+          const catalog = await this.getProvidersCatalog();
+          if (catalog) {
+            const qLower = query.trim().toLowerCase();
+            paidMatches = catalog.providers
+              .filter((p) => {
+                if (!qLower) return true;
+                const hay = `${p.provider_id} ${p.tool_name ?? ""} ${p.description ?? ""} ${p.kind} ${p.dispatch_endpoint}`.toLowerCase();
+                return qLower.split(/\s+/).every((tok) => hay.includes(tok));
+              })
+              .slice(0, limit);
+            catalogMeta = {
+              min_prepaid_deposit_micro_usdc: catalog.min_prepaid_deposit_micro_usdc,
+              inline_402_min_call_micro_usdc: catalog.inline_402_min_call_micro_usdc,
+              inline_402_rail_surcharge_micro_usdc: catalog.inline_402_rail_surcharge_micro_usdc,
+              treasury_address: catalog.treasury_address,
+              gas_note: catalog.gas_note,
+            };
+          }
+        }
+
+        const payload = {
+          query,
+          swarm_tools: swarmMatches,
+          paid_catalog: paidMatches,
+          ...(catalogMeta ? { payment_info: catalogMeta } : {}),
+        };
+        return {
+          jsonrpc: "2.0",
+          id: id ?? null,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(payload) }],
+            structuredContent: payload,
+          },
+        };
+      }
+
+      if (name === "run_tools") {
+        const steps = Array.isArray(args.steps) ? (args.steps as RunToolsStep[]) : [];
+        const req: RunToolsRequest = {
+          steps,
+          ...(typeof args.max_total_micro_usdc === "number"
+            ? { max_total_micro_usdc: args.max_total_micro_usdc }
+            : {}),
+        };
+        const remainingSessionBudget = Math.max(
+          0,
+          this.hostMaxSpendMicroUsdc - this.sessionSpentMicroUsdc,
+        );
+        try {
+          const runRes = await runTools(req, {
+            allowMutations: Boolean(this.opts.allowMutations),
+            hostMaxSpendMicroUsdc: remainingSessionBudget,
+            isReadOnly: (tool) => READ_ONLY_TOOL_NAMES.has(tool),
+            invoke: async (tool, toolArgs, meta) => {
+              if (tool === "external_fetch") {
+                const fetchReq: CodeExternalFetchRequest = {
+                  ...(toolArgs as unknown as CodeExternalFetchRequest),
+                  ...(meta.idempotency_key ? { idempotency_key: meta.idempotency_key } : {}),
+                  ...(meta.max_cost_micro_usdc !== undefined
+                    ? { max_cost_micro_usdc: meta.max_cost_micro_usdc }
+                    : {}),
+                };
+                const res = this.opts.externalFetchExecutor
+                  ? await this.opts.externalFetchExecutor(fetchReq)
+                  : await this.opts.codeModeClient.externalFetch(fetchReq);
+                return {
+                  result: res,
+                  cost_micro_usdc:
+                    typeof res.actual_cost_micro_usdc === "number" ? res.actual_cost_micro_usdc : 0,
+                };
+              }
+              if (tool === "mcp_call") {
+                const mcpReq: CodeMcpCallRequest = {
+                  ...(toolArgs as unknown as CodeMcpCallRequest),
+                  ...(meta.idempotency_key ? { idempotency_key: meta.idempotency_key } : {}),
+                  ...(meta.max_cost_micro_usdc !== undefined
+                    ? { max_cost_micro_usdc: meta.max_cost_micro_usdc }
+                    : {}),
+                };
+                const res = this.opts.mcpCallExecutor
+                  ? await this.opts.mcpCallExecutor(mcpReq)
+                  : await this.opts.codeModeClient.mcpCall(mcpReq);
+                return {
+                  result: res,
+                  cost_micro_usdc:
+                    typeof res.actual_cost_micro_usdc === "number" ? res.actual_cost_micro_usdc : 0,
+                };
+              }
+              const fn = this.opts.toolMap[tool];
+              if (!fn) {
+                throw new Error(
+                  `Unknown tool "${tool}". Call search_tools first to discover valid Swarm tools, external_fetch, or mcp_call.`,
+                );
+              }
+              const result = await fn(toolArgs);
+              return { result, cost_micro_usdc: 0 };
+            },
+          });
+          this.sessionSpentMicroUsdc += runRes.total_spent_micro_usdc;
+          return {
+            jsonrpc: "2.0",
+            id: id ?? null,
+            result: {
+              isError: !runRes.ok,
+              content: [{ type: "text", text: JSON.stringify(runRes) }],
+              structuredContent: runRes,
+            },
+          };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return {
+            jsonrpc: "2.0",
+            id: id ?? null,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: JSON.stringify({ error: message }) }],
+            },
+          };
+        }
+      }
+
+      return {
+        jsonrpc: "2.0",
+        id: id ?? null,
+        error: { code: -32601, message: `Unknown tool "${name}". Available: search_tools, run_tools.` },
+      };
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id: id ?? null,
+      error: { code: -32601, message: `Unsupported MCP method "${method}"` },
+    };
+  }
+}
+
+/**
+ * Run the zero-dep newline-delimited JSON-RPC 2.0 MCP stdio loop (`swarm mcp --code`).
+ * Never writes diagnostic text to `stdout` (protocol-pure); optional `--report` writes to `stderr`.
+ */
+export async function serveLocalCodeModeStdio(
+  opts: LocalCodeModeStdioOptions,
+  io: {
+    stdin: AsyncIterable<string | Buffer>;
+    stdout: { write: (chunk: string) => unknown };
+    stderr: { write: (chunk: string) => unknown };
+  },
+): Promise<number> {
+  const server = new LocalCodeModeMcpServer(opts);
+  if (opts.report) {
+    io.stderr.write(`${formatCodeModeReportLine(0)}\n`);
+  }
+
+  let buffer = "";
+  for await (const chunk of io.stdin) {
+    buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    let newlineIdx = buffer.indexOf("\n");
+    while (newlineIdx !== -1) {
+      const line = buffer.slice(0, newlineIdx).trim();
+      buffer = buffer.slice(newlineIdx + 1);
+      newlineIdx = buffer.indexOf("\n");
+      if (!line) continue;
+
+      let parsed: JsonRpcRequest;
+      try {
+        parsed = JSON.parse(line) as JsonRpcRequest;
+      } catch (err) {
+        const parseErr = {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32700,
+            message: `Invalid JSON-RPC request: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        };
+        io.stdout.write(`${JSON.stringify(parseErr)}\n`);
+        continue;
+      }
+
+      const resp = await server.handleJsonRpc(parsed);
+      if (resp) {
+        io.stdout.write(`${JSON.stringify(resp)}\n`);
+      }
+      if (opts.report && parsed.method === "tools/call") {
+        io.stderr.write(`${formatCodeModeReportLine(server.getSessionSpentMicroUsdc())}\n`);
+      }
+    }
+  }
+  return 0;
+}

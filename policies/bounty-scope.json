@@ -275,7 +275,7 @@
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Isolated SSRF-hardened external API egress proxy for declarative MCP provider tools. Blind internal pre-bounty audit completed (PASS, 26/26 Wave C findings closed with cross-layer regression matrices, live E2E verified); cash SOL bounties remain OFF (pre_audit) until explicit founder promotion to in_scope."
+      "notes": "Isolated SSRF-hardened external API egress proxy and stateless 3P Streamable HTTP MCP bridge (offline jsonschema input/output validation, single-frame SSE gate, 4-slot per-vendor bulkheads). Cash SOL bounties remain OFF (pre_audit) until blind internal audit of the 3P bridge completes and explicit founder promotion to in_scope."
     },
     {
       "id": "examples",

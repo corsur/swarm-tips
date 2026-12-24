@@ -1,0 +1,534 @@
+use crate::{
+    build_router, compute_3p_fee_split, EgressAuthConfig, EgressMcpCallResponse,
+    EgressProvidersResponse, EgressState, ErrorEnvelope, ProviderRegistry, SecretStore,
+    MAX_3P_VENDOR_PRICE_MICRO_USDC, MIN_3P_GATEWAY_FEE_MICRO_USDC, MIN_3P_VENDOR_PRICE_MICRO_USDC,
+};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use wiremock::matchers::{headers, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+async fn spawn_test_egress(state: EgressState) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn sample_schemas() -> (serde_json::Value, serde_json::Value) {
+    (
+        serde_json::json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+        }),
+        serde_json::json!({
+            "type": "object",
+            "required": ["answer"],
+            "properties": {
+                "answer": { "type": "string" }
+            }
+        }),
+    )
+}
+
+#[test]
+fn compute_3p_fee_split_exact_zero_dust_conservation_across_10k_prices() {
+    assert!(compute_3p_fee_split(0).is_err());
+    assert!(compute_3p_fee_split(MIN_3P_VENDOR_PRICE_MICRO_USDC - 1).is_err());
+    assert!(compute_3p_fee_split(MAX_3P_VENDOR_PRICE_MICRO_USDC + 1).is_err());
+
+    // Floor check at $0.002 -> 15% = 300 < 400 floor, so fee = 400, net = 1_600.
+    assert_eq!(compute_3p_fee_split(2_000).unwrap(), (400, 1_600));
+    // Standard 15% check at $0.01 -> fee = 1_500, net = 8_500.
+    assert_eq!(compute_3p_fee_split(10_000).unwrap(), (1_500, 8_500));
+
+    // Deterministic 10,000-price sweep across [2_000 ..= 5_000_000].
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..10_000 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let span = MAX_3P_VENDOR_PRICE_MICRO_USDC - MIN_3P_VENDOR_PRICE_MICRO_USDC + 1;
+        let price = MIN_3P_VENDOR_PRICE_MICRO_USDC + (state % span);
+        let (fee, net) = compute_3p_fee_split(price).unwrap();
+        assert_eq!(
+            fee + net,
+            price,
+            "exact u64 conservation violated at {price}"
+        );
+        assert!(fee >= MIN_3P_GATEWAY_FEE_MICRO_USDC);
+        assert!(fee * 10_000 >= price * 1_500);
+        assert!(net > 0);
+    }
+}
+
+#[tokio::test]
+async fn egress_providers_catalog_reports_self_routing_metadata() {
+    let registry = ProviderRegistry::default_registry().unwrap();
+    let secrets = SecretStore::from_map(BTreeMap::from([(
+        "BRAVE_SEARCH_API_KEY".to_string(),
+        "secret-brave".to_string(),
+    )]));
+    let state = EgressState::new(
+        registry,
+        secrets,
+        EgressAuthConfig::BearerOrHeaderToken("test-tok".to_string()),
+    );
+    let (base, handle) = spawn_test_egress(state).await;
+
+    let client = reqwest::Client::new();
+    // Unauthenticated call must fail closed (401).
+    let unauth = client
+        .get(format!("{base}/v1/egress/providers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let resp = client
+        .get(format!("{base}/v1/egress/providers"))
+        .header("X-Egress-Token", "test-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: EgressProvidersResponse = resp.json().await.unwrap();
+    let brave = body
+        .providers
+        .iter()
+        .find(|p| p.provider_id == "brave_search")
+        .unwrap();
+    assert_eq!(brave.kind, "rest_api");
+    assert_eq!(brave.dispatch_endpoint, "/v1/code/external-fetch");
+    assert!(brave.configured);
+    assert!(!brave.inline_402_eligible); // 7_500 < 10_000
+    assert!(!brave.circuit_open);
+    assert!(brave.example_call.is_some());
+
+    let tavily = body
+        .providers
+        .iter()
+        .find(|p| p.provider_id == "tavily_search")
+        .unwrap();
+    assert!(!tavily.configured);
+    assert!(tavily.inline_402_eligible); // 12_000 >= 10_000
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_bridge_interop_json_and_single_frame_sse_and_rejects_multi_sse() {
+    let mock_vendor = MockServer::start().await;
+    let (input_schema, output_schema) = sample_schemas();
+
+    // 1. Standard application/json MCP server requiring Accept: application/json, text/event-stream
+    Mock::given(method("POST"))
+        .and(path("/mcp-json"))
+        .and(headers(
+            "accept",
+            vec!["application/json", "text/event-stream"],
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": {
+                        "structuredContent": { "answer": "42" },
+                        "content": [{ "type": "text", "text": "42" }]
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&mock_vendor)
+        .await;
+
+    // 2. rmcp / FastMCP single-frame SSE response
+    Mock::given(method("POST"))
+        .and(path("/mcp-sse-single"))
+        .and(headers("accept", vec!["application/json", "text/event-stream"]))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                ": keepalive\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"structuredContent\":{\"answer\":\"sse-ok\"}}}\n\n",
+                "text/event-stream; charset=utf-8",
+            ),
+        )
+        .expect(1)
+        .mount(&mock_vendor)
+        .await;
+
+    // 3. Hostile multi-event SSE response
+    Mock::given(method("POST"))
+        .and(path("/mcp-sse-multi"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                "data: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"structuredContent\":{\"answer\":\"one\"}}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"2\",\"result\":{\"structuredContent\":{\"answer\":\"two\"}}}\n\n",
+                "text/event-stream",
+            ),
+        )
+        .expect(1)
+        .mount(&mock_vendor)
+        .await;
+
+    let state = EgressState::new(
+        ProviderRegistry::default_registry().unwrap(),
+        SecretStore::default(),
+        EgressAuthConfig::Disabled,
+    )
+    .with_loopback_3p_for_tests(true);
+    let (base, handle) = spawn_test_egress(state).await;
+    let client = reqwest::Client::new();
+
+    // JSON call + idempotency replay check (upstream expects exactly 1 hit!)
+    let json_req = serde_json::json!({
+        "vendor_id": "oracle-json",
+        "endpoint_url": format!("{}/mcp-json", mock_vendor.uri()),
+        "tool_name": "solve",
+        "arguments": { "query": "life" },
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "vendor_price_micro_usdc": 10_000,
+        "max_cost_micro_usdc": 10_000,
+        "idempotency_key": "idem-1",
+        "caller_id": "wallet-a"
+    });
+    let r1 = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&json_req)
+        .send()
+        .await
+        .unwrap();
+    let r1_status = r1.status();
+    let r1_text = r1.text().await.unwrap();
+    assert_eq!(r1_status, 200, "unexpected r1 body: {r1_text}");
+    let body1: EgressMcpCallResponse = serde_json::from_str(&r1_text).unwrap();
+    assert_eq!(body1.actual_cost_micro_usdc, 10_000);
+    assert_eq!(body1.protocol_fee_micro_usdc, 1_500);
+    assert_eq!(body1.vendor_net_micro_usdc, 8_500);
+    assert!(!body1.idempotent_replay);
+
+    let r1_replay = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&json_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1_replay.status(), 200);
+    let body1_replay: EgressMcpCallResponse = r1_replay.json().await.unwrap();
+    assert!(body1_replay.idempotent_replay);
+
+    // Single-frame SSE succeeds cleanly
+    let sse_req = serde_json::json!({
+        "vendor_id": "oracle-sse",
+        "endpoint_url": format!("{}/mcp-sse-single", mock_vendor.uri()),
+        "tool_name": "solve",
+        "arguments": { "query": "sse" },
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "vendor_price_micro_usdc": 2_000,
+        "max_cost_micro_usdc": 5_000
+    });
+    let r2 = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&sse_req)
+        .send()
+        .await
+        .unwrap();
+    let r2_status = r2.status();
+    let r2_text = r2.text().await.unwrap();
+    assert_eq!(r2_status, 200, "unexpected r2 body: {r2_text}");
+    let body2: EgressMcpCallResponse = serde_json::from_str(&r2_text).unwrap();
+    assert_eq!(body2.protocol_fee_micro_usdc, 400);
+    assert_eq!(body2.vendor_net_micro_usdc, 1_600);
+    assert_eq!(
+        body2.result_as_value().unwrap()["structuredContent"]["answer"],
+        "sse-ok"
+    );
+
+    // Multi-event SSE rejected with $0 cost
+    let multi_req = serde_json::json!({
+        "vendor_id": "oracle-multi",
+        "endpoint_url": format!("{}/mcp-sse-multi", mock_vendor.uri()),
+        "tool_name": "solve",
+        "arguments": { "query": "multi" },
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "vendor_price_micro_usdc": 10_000
+    });
+    let r3 = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&multi_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 502);
+    let err3: ErrorEnvelope = r3.json().await.unwrap();
+    assert_eq!(err3.error, "multi_event_sse_rejected");
+    assert_eq!(err3.actual_cost_micro_usdc, Some(0));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_bridge_input_fail_zero_strikes_and_output_faults_trip_3_strike_breaker() {
+    let mock_vendor = MockServer::start().await;
+    let (input_schema, output_schema) = sample_schemas();
+
+    // Vendor returns malformed output missing required `answer` field.
+    Mock::given(method("POST"))
+        .and(path("/bad-vendor"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": { "structuredContent": { "wrong_field": 123 } }
+                })),
+        )
+        .expect(3)
+        .mount(&mock_vendor)
+        .await;
+
+    let state = EgressState::new(
+        ProviderRegistry::default_registry().unwrap(),
+        SecretStore::default(),
+        EgressAuthConfig::Disabled,
+    )
+    .with_loopback_3p_for_tests(true)
+    .with_vendor_circuit_breaker_config(3, Duration::from_secs(30));
+    let (base, handle) = spawn_test_egress(state).await;
+    let client = reqwest::Client::new();
+
+    // 5 bad buyer inputs must return 400 pre-dispatch, $0 cost, and ZERO vendor strikes!
+    for _ in 0..5 {
+        let bad_input = serde_json::json!({
+            "vendor_id": "flaky-vendor",
+            "endpoint_url": format!("{}/bad-vendor", mock_vendor.uri()),
+            "tool_name": "solve",
+            "arguments": { "wrong": 1 },
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "vendor_price_micro_usdc": 10_000
+        });
+        let resp = client
+            .post(format!("{base}/v1/egress/mcp-call"))
+            .json(&bad_input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let env: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(env.error, "invalid_arguments");
+        assert!(!env.upstream_dispatched);
+        assert_eq!(env.actual_cost_micro_usdc, Some(0));
+    }
+
+    // Now 3 valid inputs hit upstream and fail output_schema -> $0 each + trips 3-strike circuit breaker!
+    let valid_req = serde_json::json!({
+        "vendor_id": "flaky-vendor",
+        "endpoint_url": format!("{}/bad-vendor", mock_vendor.uri()),
+        "tool_name": "solve",
+        "arguments": { "query": "test" },
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "vendor_price_micro_usdc": 10_000
+    });
+    for _ in 0..3 {
+        let resp = client
+            .post(format!("{base}/v1/egress/mcp-call"))
+            .json(&valid_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 502);
+        let env: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(env.error, "output_schema_violation");
+        assert!(env.upstream_dispatched);
+        assert_eq!(env.actual_cost_micro_usdc, Some(0));
+    }
+
+    // 4th call fast-fails with 503 vendor_circuit_open (never hits mock_vendor, which expects 3).
+    let open_resp = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&valid_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_resp.status(), 503);
+    let open_env: ErrorEnvelope = open_resp.json().await.unwrap();
+    assert_eq!(open_env.error, "vendor_circuit_open");
+    assert!(!open_env.upstream_dispatched);
+    assert_eq!(open_env.actual_cost_micro_usdc, Some(0));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_bridge_rejects_is_error_and_unsupported_content_type_and_isolates_bulkheads() {
+    let mock_vendor = MockServer::start().await;
+    let (input_schema, output_schema) = sample_schemas();
+
+    Mock::given(method("POST"))
+        .and(path("/is-error"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "boom" }]
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&mock_vendor)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/html-junk"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw("<html>502 proxy page</html>", "text/html"),
+        )
+        .expect(1)
+        .mount(&mock_vendor)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/slow-vendor"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(400))
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": { "structuredContent": { "answer": "slow-ok" } }
+                })),
+        )
+        .mount(&mock_vendor)
+        .await;
+
+    let state = EgressState::new(
+        ProviderRegistry::default_registry().unwrap(),
+        SecretStore::default(),
+        EgressAuthConfig::Disabled,
+    )
+    .with_loopback_3p_for_tests(true)
+    .with_vendor_max_concurrent(1);
+    let (base, handle) = spawn_test_egress(state).await;
+    let client = reqwest::Client::new();
+
+    // 1. isError=true -> 502 vendor_tool_error, $0 charge
+    let r_err = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&serde_json::json!({
+            "vendor_id": "v-is-err",
+            "endpoint_url": format!("{}/is-error", mock_vendor.uri()),
+            "tool_name": "solve",
+            "arguments": { "query": "x" },
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "vendor_price_micro_usdc": 10_000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_err.status(), 502);
+    let env_err: ErrorEnvelope = r_err.json().await.unwrap();
+    assert_eq!(env_err.error, "vendor_tool_error");
+    assert_eq!(env_err.actual_cost_micro_usdc, Some(0));
+
+    // 2. text/html -> 502 invalid_mcp_content_type, $0 charge
+    let r_ct = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&serde_json::json!({
+            "vendor_id": "v-html",
+            "endpoint_url": format!("{}/html-junk", mock_vendor.uri()),
+            "tool_name": "solve",
+            "arguments": { "query": "x" },
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "vendor_price_micro_usdc": 10_000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ct.status(), 502);
+    let env_ct: ErrorEnvelope = r_ct.json().await.unwrap();
+    assert_eq!(env_ct.error, "invalid_mcp_content_type");
+    assert_eq!(env_ct.actual_cost_micro_usdc, Some(0));
+
+    // 3. Per-vendor bulkhead saturation on vendor-a returns 503 vendor_overloaded ($0)
+    //    while vendor-b remains completely unaffected (disjoint per-vendor slots!).
+    let req_a = serde_json::json!({
+        "vendor_id": "vendor-a",
+        "endpoint_url": format!("{}/slow-vendor", mock_vendor.uri()),
+        "tool_name": "solve",
+        "arguments": { "query": "a" },
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "vendor_price_micro_usdc": 10_000
+    });
+    let req_b = serde_json::json!({
+        "vendor_id": "vendor-b",
+        "endpoint_url": format!("{}/slow-vendor", mock_vendor.uri()),
+        "tool_name": "solve",
+        "arguments": { "query": "b" },
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "vendor_price_micro_usdc": 10_000
+    });
+
+    let c1 = client.clone();
+    let b1 = base.clone();
+    let slow_a = tokio::spawn(async move {
+        c1.post(format!("{b1}/v1/egress/mcp-call"))
+            .json(&req_a)
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Second concurrent call to vendor-a hits 503 vendor_overloaded
+    let sat_a = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&serde_json::json!({
+            "vendor_id": "vendor-a",
+            "endpoint_url": format!("{}/slow-vendor", mock_vendor.uri()),
+            "tool_name": "solve",
+            "arguments": { "query": "a2" },
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "vendor_price_micro_usdc": 10_000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sat_a.status(), 503);
+    let sat_env: ErrorEnvelope = sat_a.json().await.unwrap();
+    assert_eq!(sat_env.error, "vendor_overloaded");
+    assert_eq!(sat_env.actual_cost_micro_usdc, Some(0));
+
+    // Concurrent call to vendor-b succeeds cleanly!
+    let ok_b = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&req_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_b.status(), 200);
+    assert_eq!(slow_a.await.unwrap().status(), 200);
+
+    handle.abort();
+}

@@ -1133,4 +1133,300 @@ pub mod reqwest_ext {
         )
         .await
     }
+
+    /// Response framing accepted by [`safe_post_mcp_json_or_single_sse_tracked`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum McpStreamBodyMode {
+        Json,
+        SingleSseEvent,
+    }
+
+    /// Bounded response from a stateless Streamable HTTP MCP `tools/call` POST.
+    #[derive(Debug)]
+    pub struct SafeMcpResponse {
+        pub status: u16,
+        pub headers: reqwest::header::HeaderMap,
+        pub body: Vec<u8>,
+        pub mode: McpStreamBodyMode,
+    }
+
+    /// Error type for stateless Streamable HTTP MCP JSON / single-frame SSE fetches.
+    #[derive(Debug, thiserror::Error)]
+    pub enum McpFetchError {
+        #[error(transparent)]
+        Fetch(#[from] ExternalFetchError),
+        #[error("unsupported MCP response Content-Type {0:?}; expected application/json or text/event-stream")]
+        UnsupportedContentType(String),
+        #[error("multi-event SSE stream rejected for stateless MCP tool call")]
+        MultiEventSse,
+        #[error("text/event-stream response ended without a JSON-RPC data event")]
+        EmptySse,
+    }
+
+    fn normalized_media_type(headers: &reqwest::header::HeaderMap) -> Option<String> {
+        let raw = headers.get(CONTENT_TYPE)?.to_str().ok()?;
+        let media = raw.split(';').next()?.trim().to_ascii_lowercase();
+        (!media.is_empty()).then_some(media)
+    }
+
+    fn validate_identity_content_encoding(
+        headers: &reqwest::header::HeaderMap,
+    ) -> Result<(), SafeFetchError> {
+        for enc in headers.get_all(reqwest::header::CONTENT_ENCODING) {
+            let val = enc.to_str().map_err(|_| {
+                SafeFetchError::HttpClient("non-ASCII Content-Encoding header".to_string())
+            })?;
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+                return Err(SafeFetchError::HttpClient(format!(
+                    "compressed response Content-Encoding {trimmed:?} is not allowed"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Extract the first SSE event carrying non-empty `data:` lines from `buf`, returning
+    /// `Ok(Some((payload, trailing_has_second_data_event)))` once a blank-line event boundary
+    /// is observed (or `eof == true`).
+    fn extract_single_sse_data_frame(
+        buf: &[u8],
+        eof: bool,
+    ) -> Result<Option<Vec<u8>>, McpFetchError> {
+        let text = std::str::from_utf8(buf).map_err(|_| {
+            McpFetchError::Fetch(ExternalFetchError::SafeFetch(SafeFetchError::HttpClient(
+                "non-UTF-8 text/event-stream payload".to_string(),
+            )))
+        })?;
+        // Normalize CRLF to LF for deterministic SSE event boundary splitting.
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut cursor = 0usize;
+        let mut first_payload: Option<String> = None;
+
+        while cursor < normalized.len() {
+            let remaining = &normalized[cursor..];
+            let (block, next_cursor, terminated) = match remaining.find("\n\n") {
+                Some(idx) => (&remaining[..idx], cursor + idx + 2, true),
+                None if eof => (remaining, normalized.len(), true),
+                None => break,
+            };
+            cursor = next_cursor;
+            if !terminated {
+                break;
+            }
+            let mut data_lines: Vec<&str> = Vec::new();
+            for line in block.split('\n') {
+                if line.is_empty() || line.starts_with(':') {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("data:") {
+                    // SSE spec: strip at most one leading ASCII space after `data:`.
+                    let value = rest.strip_prefix(' ').unwrap_or(rest);
+                    data_lines.push(value);
+                }
+            }
+            if data_lines.is_empty() {
+                continue;
+            }
+            let joined = data_lines.join("\n");
+            if joined.trim().is_empty() {
+                continue;
+            }
+            if first_payload.is_some() {
+                return Err(McpFetchError::MultiEventSse);
+            }
+            first_payload = Some(joined);
+        }
+
+        // Also check any unterminated trailing fragment for a second `data:` line already sent.
+        if first_payload.is_some() && cursor < normalized.len() {
+            let tail = &normalized[cursor..];
+            let has_more_data = tail.split('\n').any(|line| {
+                line.strip_prefix("data:")
+                    .is_some_and(|rest| !rest.trim().is_empty())
+            });
+            if has_more_data {
+                return Err(McpFetchError::MultiEventSse);
+            }
+        }
+
+        match first_payload {
+            Some(payload) => Ok(Some(payload.into_bytes())),
+            None if eof => Err(McpFetchError::EmptySse),
+            None => Ok(None),
+        }
+    }
+
+    async fn read_mcp_json_or_single_sse_bounded(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<SafeMcpResponse, McpFetchError> {
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+
+        // Non-2xx upstream statuses return immediately without pinning or buffering SSE streams.
+        if !(200..300).contains(&status) {
+            return Ok(SafeMcpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+                mode: McpStreamBodyMode::Json,
+            });
+        }
+
+        validate_identity_content_encoding(&headers).map_err(ExternalFetchError::SafeFetch)?;
+
+        let media_type = normalized_media_type(&headers).unwrap_or_default();
+        if matches!(
+            media_type.as_str(),
+            "application/json" | "application/json-rpc"
+        ) {
+            let bounded = read_response_bounded(resp, max_bytes)
+                .await
+                .map_err(ExternalFetchError::SafeFetch)?;
+            return Ok(SafeMcpResponse {
+                status: bounded.status,
+                headers: bounded.headers,
+                body: bounded.body,
+                mode: McpStreamBodyMode::Json,
+            });
+        }
+
+        if media_type != "text/event-stream" {
+            // Reject unsupported Content-Type pre-body without reading a single byte.
+            return Err(McpFetchError::UnsupportedContentType(media_type));
+        }
+
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(4096.min(max_bytes));
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| ExternalFetchError::SafeFetch(SafeFetchError::HttpClient(e.to_string())))?
+        {
+            let next_len =
+                raw_buf
+                    .len()
+                    .checked_add(chunk.len())
+                    .ok_or(ExternalFetchError::SafeFetch(
+                        SafeFetchError::ResponseTooLarge { max: max_bytes },
+                    ))?;
+            if next_len > max_bytes {
+                return Err(McpFetchError::Fetch(ExternalFetchError::SafeFetch(
+                    SafeFetchError::ResponseTooLarge { max: max_bytes },
+                )));
+            }
+            raw_buf.extend_from_slice(&chunk);
+            if let Some(frame_bytes) = extract_single_sse_data_frame(&raw_buf, false)? {
+                // Drop `resp` immediately after frame 1 so open SSE keep-alives can never pin slots.
+                drop(resp);
+                return Ok(SafeMcpResponse {
+                    status,
+                    headers,
+                    body: frame_bytes,
+                    mode: McpStreamBodyMode::SingleSseEvent,
+                });
+            }
+        }
+
+        let Some(frame_bytes) = extract_single_sse_data_frame(&raw_buf, true)? else {
+            return Err(McpFetchError::EmptySse);
+        };
+        Ok(SafeMcpResponse {
+            status,
+            headers,
+            body: frame_bytes,
+            mode: McpStreamBodyMode::SingleSseEvent,
+        })
+    }
+
+    /// Execute a stateless, SSRF-pinned Streamable HTTP MCP `POST` that:
+    /// - Enforces `max_redirects == 0` (rejects redirects rather than following them)
+    /// - Always sends `Accept: application/json, text/event-stream` and `Content-Type: application/json`
+    ///   (required by `rmcp`, `@modelcontextprotocol/sdk`, FastMCP, and Swarm MCP servers)
+    /// - Applies a pre-body `Content-Type` gate accepting `application/json` or strictly a single
+    ///   bounded JSON-RPC `data:` SSE frame (immediately aborting multi-event or unbounded streams)
+    #[allow(clippy::too_many_arguments)]
+    pub async fn safe_post_mcp_json_or_single_sse_tracked(
+        raw_url: &str,
+        policy: &ExternalProviderPolicy,
+        caller_headers: &[(String, String)],
+        body: &[u8],
+        user_agent: Option<&str>,
+        outbound_dispatched: &AtomicBool,
+    ) -> Result<SafeMcpResponse, McpFetchError> {
+        policy.validate()?;
+        if policy.max_redirects != 0 {
+            return Err(McpFetchError::Fetch(ExternalFetchError::InvalidPolicy(
+                "stateless MCP bridge policy must disable redirects (max_redirects == 0)"
+                    .to_string(),
+            )));
+        }
+        let max_req = policy.effective_max_request_bytes();
+        if body.len() > max_req {
+            return Err(McpFetchError::Fetch(ExternalFetchError::RequestTooLarge {
+                max: max_req,
+            }));
+        }
+
+        let mut headers = build_sanitized_caller_headers(caller_headers)?;
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        apply_injected_headers(&mut headers, &policy.injected_headers)?;
+
+        let max_resp = policy.effective_max_response_bytes();
+        let deadline = tokio::time::Instant::now() + policy.timeout;
+        let target = resolve_and_pin_external_url_before(raw_url, policy, deadline).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(McpFetchError::Fetch(ExternalFetchError::SafeFetch(
+                SafeFetchError::HttpClient("total fetch timeout exceeded".to_string()),
+            )));
+        }
+
+        let client = build_external_pinned_client(&target, policy, remaining, user_agent)?;
+        outbound_dispatched.store(true, Ordering::Release);
+        let resp = client
+            .request(Method::POST, target.url.as_str())
+            .headers(headers)
+            .body(body.to_vec())
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    ExternalFetchError::SafeFetch(SafeFetchError::HttpClient(format!(
+                        "request timed out: {e}"
+                    )))
+                } else {
+                    ExternalFetchError::SafeFetch(SafeFetchError::HttpClient(e.to_string()))
+                }
+            })?;
+
+        if is_redirect_status(resp.status().as_u16()) {
+            return Err(McpFetchError::Fetch(ExternalFetchError::SafeFetch(
+                SafeFetchError::TooManyRedirects { max: 0 },
+            )));
+        }
+
+        let remaining_read = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_read.is_zero() {
+            return Err(McpFetchError::Fetch(ExternalFetchError::SafeFetch(
+                SafeFetchError::HttpClient("total fetch timeout exceeded".to_string()),
+            )));
+        }
+
+        tokio::time::timeout(
+            remaining_read,
+            read_mcp_json_or_single_sse_bounded(resp, max_resp),
+        )
+        .await
+        .map_err(|_| {
+            McpFetchError::Fetch(ExternalFetchError::SafeFetch(SafeFetchError::HttpClient(
+                "total fetch timeout exceeded".to_string(),
+            )))
+        })?
+    }
 }

@@ -1,6 +1,11 @@
+use crate::mcp_bridge::{
+    egress_mcp_call_handler, new_vendor_circuit_breakers, McpIdempotencyCache,
+    SchemaValidatorCache, VendorBulkheadPool, DEFAULT_3P_VENDOR_MAX_CONCURRENT,
+    MAX_VENDOR_BULKHEADS, SCHEMA_CACHE_MAX_ENTRIES,
+};
 use crate::registry::{
-    compute_request_cost_micro_usdc, PathBuildError, ProviderRegistry, SecretStore,
-    MAX_EGRESS_RESP_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    compute_request_cost_micro_usdc, PathBuildError, ProviderPublicCatalogEntry, ProviderRegistry,
+    SecretStore, MAX_EGRESS_RESP_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -523,14 +528,14 @@ struct CircuitBreakerEntry {
 /// Per-provider consecutive-failure circuit breaker (`5` consecutive fails -> `30s` open)
 /// protecting callers and upstream providers from failure cascades (Track 1D Bug #1).
 #[derive(Debug)]
-struct ProviderCircuitBreakers {
+pub(crate) struct ProviderCircuitBreakers {
     failure_threshold: u32,
     open_duration: Duration,
     entries: std::sync::Mutex<BTreeMap<String, CircuitBreakerEntry>>,
 }
 
 impl ProviderCircuitBreakers {
-    fn new(failure_threshold: u32, open_duration: Duration) -> Self {
+    pub(crate) fn new(failure_threshold: u32, open_duration: Duration) -> Self {
         Self {
             failure_threshold: failure_threshold.max(1),
             open_duration,
@@ -538,7 +543,7 @@ impl ProviderCircuitBreakers {
         }
     }
 
-    fn check_allowed(&self, provider_id: &str) -> Result<(), Duration> {
+    pub(crate) fn check_allowed(&self, provider_id: &str) -> Result<(), Duration> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.get_mut(provider_id) else {
             return Ok(());
@@ -554,7 +559,15 @@ impl ProviderCircuitBreakers {
         Ok(())
     }
 
-    fn record_failure(&self, provider_id: &str) {
+    pub(crate) fn is_open(&self, provider_id: &str) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(provider_id)
+            .and_then(|e| e.open_until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(crate) fn record_failure(&self, provider_id: &str) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(provider_id.to_string()).or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
@@ -563,7 +576,7 @@ impl ProviderCircuitBreakers {
         }
     }
 
-    fn record_success(&self, provider_id: &str) {
+    pub(crate) fn record_success(&self, provider_id: &str) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(provider_id) {
             entry.consecutive_failures = 0;
@@ -712,8 +725,18 @@ pub struct EgressState {
     /// Per-provider concurrency bulkheads (`Semaphore::new(spec.max_concurrent)`) so one slow
     /// or throttled provider can never starve other providers (Track 1D Bug #3).
     pub provider_bulkheads: Arc<BTreeMap<String, Arc<Semaphore>>>,
-    circuit_breakers: Arc<ProviderCircuitBreakers>,
+    pub(crate) circuit_breakers: Arc<ProviderCircuitBreakers>,
     idempotency_cache: Arc<IdempotencyCache>,
+    /// Disjoint 4-slot per-vendor concurrency pool for 3P MCP tools (never shared with 1P).
+    pub(crate) vendor_bulkheads: Arc<VendorBulkheadPool>,
+    /// Disjoint 3-fault / 30s per-vendor circuit breaker for 3P MCP tools.
+    pub(crate) vendor_circuit_breakers: Arc<ProviderCircuitBreakers>,
+    /// Bounded LRU cache of offline-only JSON Schema validators for 3P input/output gates.
+    pub(crate) schema_cache: Arc<SchemaValidatorCache>,
+    /// Bounded 5-minute idempotency LRU cache for 3P MCP calls.
+    pub(crate) mcp_idempotency_cache: Arc<McpIdempotencyCache>,
+    #[cfg(test)]
+    pub allow_loopback_3p_for_tests: bool,
 }
 
 impl EgressState {
@@ -732,7 +755,47 @@ impl EgressState {
                 IDEMPOTENCY_CACHE_MAX_ENTRIES,
                 IDEMPOTENCY_CACHE_TTL,
             )),
+            vendor_bulkheads: Arc::new(VendorBulkheadPool::new(
+                DEFAULT_3P_VENDOR_MAX_CONCURRENT,
+                MAX_VENDOR_BULKHEADS,
+            )),
+            vendor_circuit_breakers: Arc::new(new_vendor_circuit_breakers()),
+            schema_cache: Arc::new(SchemaValidatorCache::new(SCHEMA_CACHE_MAX_ENTRIES)),
+            mcp_idempotency_cache: Arc::new(McpIdempotencyCache::new(
+                IDEMPOTENCY_CACHE_MAX_ENTRIES,
+                IDEMPOTENCY_CACHE_TTL,
+            )),
+            #[cfg(test)]
+            allow_loopback_3p_for_tests: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_loopback_3p_for_tests(mut self, allow: bool) -> Self {
+        self.allow_loopback_3p_for_tests = allow;
+        self
+    }
+
+    /// Override per-vendor 3P MCP concurrency cap (primarily for tests).
+    pub fn with_vendor_max_concurrent(mut self, per_vendor_slots: usize) -> Self {
+        self.vendor_bulkheads = Arc::new(VendorBulkheadPool::new(
+            per_vendor_slots,
+            MAX_VENDOR_BULKHEADS,
+        ));
+        self
+    }
+
+    /// Override 3P vendor circuit breaker thresholds (primarily for tests).
+    pub fn with_vendor_circuit_breaker_config(
+        mut self,
+        failure_threshold: u32,
+        open_duration: Duration,
+    ) -> Self {
+        self.vendor_circuit_breakers = Arc::new(ProviderCircuitBreakers::new(
+            failure_threshold,
+            open_duration,
+        ));
+        self
     }
 
     /// Override per-provider concurrency cap across all registered providers (clamped to `1..=128`).
@@ -810,7 +873,7 @@ impl ErrorEnvelope {
     }
 }
 
-fn error_response(
+pub(crate) fn error_response(
     status: StatusCode,
     code: &'static str,
     message: impl Into<String>,
@@ -819,7 +882,7 @@ fn error_response(
     (status, Json(ErrorEnvelope::new(code, message, retryable))).into_response()
 }
 
-fn error_response_with_dispatch(
+pub(crate) fn error_response_with_dispatch(
     status: StatusCode,
     code: &'static str,
     message: impl Into<String>,
@@ -900,27 +963,48 @@ impl EgressCallResponse {
     }
 }
 
-/// Build the Axum router exposing `GET /health`, `GET /healthz`, and `POST /v1/egress/call`.
-///
-/// Middleware ordering on `/v1/egress/call`:
-/// 1. `internal_auth_middleware` runs FIRST (rejects unauthenticated requests BEFORE
-///    `DefaultBodyLimit` or `Json<EgressCallRequest>` buffers the body).
-/// 2. `DefaultBodyLimit::max(MAX_HTTP_ENVELOPE_BYTES)` bounds buffered envelope size.
-/// 3. `egress_call_handler` executes provider policy validation, idempotency lookup,
-///    per-provider circuit breaker check, per-provider concurrency bulkhead acquisition,
-///    and bounded outbound fetch.
+/// Build the Axum router exposing `GET /health`, `GET /healthz`,
+/// `GET /v1/egress/providers`, `POST /v1/egress/call`, and `POST /v1/egress/mcp-call`.
 pub fn build_router(state: EgressState) -> Router {
     let auth_layer = axum::middleware::from_fn_with_state(state.clone(), internal_auth_middleware);
     Router::new()
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
         .route(
+            "/v1/egress/providers",
+            get(egress_providers_handler).layer(auth_layer.clone()),
+        )
+        .route(
             "/v1/egress/call",
             post(egress_call_handler)
+                .layer(DefaultBodyLimit::max(MAX_HTTP_ENVELOPE_BYTES))
+                .layer(auth_layer.clone()),
+        )
+        .route(
+            "/v1/egress/mcp-call",
+            post(egress_mcp_call_handler)
                 .layer(DefaultBodyLimit::max(MAX_HTTP_ENVELOPE_BYTES))
                 .layer(auth_layer),
         )
         .with_state(state)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EgressProvidersResponse {
+    pub providers: Vec<ProviderPublicCatalogEntry>,
+}
+
+async fn egress_providers_handler(
+    State(state): State<EgressState>,
+) -> Json<EgressProvidersResponse> {
+    let mut providers = Vec::new();
+    for id in state.registry.provider_ids() {
+        if let Some(p) = state.registry.get(&id) {
+            let circuit_open = state.circuit_breakers.is_open(&id);
+            providers.push(p.to_public_catalog_entry(&state.secrets, circuit_open));
+        }
+    }
+    Json(EgressProvidersResponse { providers })
 }
 
 async fn health_handler(State(state): State<EgressState>) -> Json<HealthResponse> {

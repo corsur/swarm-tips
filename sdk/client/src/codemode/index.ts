@@ -44,6 +44,25 @@ import {
 } from "../swarm/index.js";
 
 export {
+  runTools,
+  type RunToolsExecutionContext,
+  type RunToolsRequest,
+  type RunToolsResponse,
+  type RunToolsStep,
+  type RunToolsStepOutcome,
+} from "./dag.js";
+export {
+  COMPACT_MCP_SCHEMA_ESTIMATED_TOKENS,
+  FULL_MCP_SCHEMA_ESTIMATED_TOKENS,
+  LOCAL_CODE_MODE_MCP_TOOLS,
+  LocalCodeModeMcpServer,
+  buildLocalCodeModePrintConfig,
+  formatCodeModeReportLine,
+  serveLocalCodeModeStdio,
+  type LocalCodeModeStdioOptions,
+} from "./mcp-stdio.js";
+
+export {
   CODEMODE_SPEC_VERSION,
   CODEMODE_TOOLS,
   CODEMODE_TOOL_COUNTS,
@@ -1653,8 +1672,96 @@ export interface CodeExternalFetchRequest {
   headers?: Record<string, string>;
   /** Maximum micro-USDC willing to reserve for this call (`1..=250_000`, default `10_000`). */
   max_cost_micro_usdc?: number;
-  /** Optional bucket guard: must be omitted or `"prepaid_x402_usdc"` (Bucket 2). Bucket 1 returns `403 bucket_mismatch`. */
+  /** Optional bucket guard: must be omitted or `"prepaid_x402_usdc"`. Earned `proven_compute` returns `403 bucket_mismatch`. */
   bucket?: string;
+  /** Optional idempotency key (`1..=128` chars) preventing duplicate billing on retries. */
+  idempotency_key?: string;
+}
+
+export interface CodeExternalProviderEntry {
+  readonly provider_id: string;
+  readonly kind: "rest_api" | "mcp_tool" | string;
+  readonly dispatch_endpoint: "/v1/code/external-fetch" | "/v1/code/mcp-call" | string;
+  readonly unit_cost_micro_usdc: number;
+  readonly inline_402_eligible: boolean;
+  readonly inline_402_total_micro_usdc?: number;
+  readonly tool_name?: string;
+  readonly description?: string;
+  readonly allowed_methods?: readonly string[];
+  readonly allowed_path_prefixes?: readonly string[];
+  readonly max_resp_bytes?: number;
+  readonly timeout_ms?: number;
+  readonly configured: boolean;
+  readonly circuit_open: boolean;
+  readonly example_call?: Record<string, unknown>;
+  readonly input_schema?: Record<string, unknown>;
+  readonly output_schema?: Record<string, unknown>;
+  readonly vendor_payout_wallet?: string;
+}
+
+export interface CodeExternalProvidersResponse {
+  readonly providers: readonly CodeExternalProviderEntry[];
+  readonly min_prepaid_deposit_micro_usdc: number;
+  readonly inline_402_min_call_micro_usdc: number;
+  readonly inline_402_rail_surcharge_micro_usdc: number;
+  readonly treasury_address?: string;
+  readonly gas_note: string;
+  readonly cached_ttl_secs: number;
+}
+
+export interface CodeMcpCallRequest {
+  /** Registered 3P MCP vendor ID (from `listExternalProviders()`). */
+  vendor_id: string;
+  /** Registered tool name exposed by `vendor_id`. */
+  tool_name: string;
+  /** Tool arguments validated offline against the tool's `input_schema`. */
+  arguments?: Record<string, unknown>;
+  /** Maximum micro-USDC willing to pay (`2_000..=5_000_000`, default `10_000`). */
+  max_cost_micro_usdc?: number;
+  /** Optional bucket guard: must be omitted or `"prepaid_x402_usdc"`. */
+  bucket?: string;
+  /** Optional idempotency key (`1..=128` chars) preventing duplicate billing on retries. */
+  idempotency_key?: string;
+}
+
+export interface CodeMcpCallResponse {
+  readonly ok: boolean;
+  readonly vendor_id: string;
+  readonly tool_name: string;
+  readonly result: unknown;
+  readonly bytes_read: number;
+  readonly latency_ms: number;
+  readonly reservation_id: string;
+  readonly reserved_micro_usdc: number;
+  readonly actual_cost_micro_usdc: number;
+  readonly protocol_fee_micro_usdc: number;
+  readonly vendor_net_micro_usdc: number;
+  readonly refunded_micro_usdc: number;
+  readonly available_micro_usdc: number;
+  readonly bucket: string;
+  readonly caller_tier: SenderTier;
+  readonly vendor_payout_wallet: string;
+  readonly explorer_url?: string;
+  readonly idempotent_replay?: boolean;
+  readonly untrusted_data: boolean;
+}
+
+export interface CodeModeSignedPaymentResult {
+  readonly paymentSignature: string;
+  readonly amountMicroUsdc?: bigint;
+  readonly network?: string;
+}
+
+/**
+ * Pure-HTTP payment-signing hook for `CodeModeClient.{externalFetchAndPay,mcpCallAndPay}`
+ * (keeps `@swarm-tips/client/codemode` strictly zero-Web3; use `SwarmAgent.codemode.*AndPay`
+ * for built-in Solana/EVM x402 v2 signing with C9 spend caps).
+ */
+export interface CodeModeAutoPayOptions {
+  readonly signPayment: (
+    paymentRequired: string,
+    operation: string,
+  ) => Promise<CodeModeSignedPaymentResult>;
 }
 
 export interface CodeExternalFetchResponse {
@@ -1790,11 +1897,22 @@ export class CodeModeClient {
   }
 
   /**
-   * Execute a metered Bucket 2 (`prepaid_x402_usdc`) external provider fetch via the isolated
-   * `mcp-external-egress` proxy (`POST /v1/code/external-fetch`). Requires `wallet_verified`+
-   * standing and settled Bucket 2 prepaid USDC credits; Bucket 1 (`proven_compute`) is rejected.
+   * List live 1P APIs and 3P paid MCP tools (`GET /v1/code/external-providers`, free, 30s cache)
+   * with `kind`, `dispatch_endpoint`, `unit_cost_micro_usdc`, `inline_402_eligible`, schemas, and `circuit_open`.
    */
-  async externalFetch(request: CodeExternalFetchRequest): Promise<CodeExternalFetchResponse> {
+  async listExternalProviders(): Promise<CodeExternalProvidersResponse> {
+    return this.http.get<CodeExternalProvidersResponse>("/v1/code/external-providers", null);
+  }
+
+  /**
+   * Execute a metered Prepaid USDC (`prepaid_x402_usdc`) external provider fetch via the isolated
+   * `mcp-external-egress` proxy (`POST /v1/code/external-fetch`). Pass optional `paymentSignature`
+   * (base64 x402 v2 payload) for stateless inline HTTP 402 calls (`>=$0.01 + $0.0015`).
+   */
+  async externalFetch(
+    request: CodeExternalFetchRequest,
+    paymentSignature?: string,
+  ): Promise<CodeExternalFetchResponse> {
     if (!request || typeof request.provider_id !== "string" || request.provider_id.trim().length === 0) {
       throw new SwarmClientError({
         code: "INVALID_ARGUMENT",
@@ -1817,17 +1935,128 @@ export class CodeModeClient {
         message: "path must be a relative URL path starting with '/'",
       });
     }
-    return this.http.post<CodeExternalFetchResponse>("/v1/code/external-fetch", {
-      provider_id: request.provider_id.trim(),
-      method: rawMethod.trim().toUpperCase(),
-      path: request.path,
-      ...(request.query !== undefined ? { query: request.query } : {}),
-      ...(request.body !== undefined ? { body: request.body } : {}),
-      ...(request.headers !== undefined ? { headers: request.headers } : {}),
-      ...(request.max_cost_micro_usdc !== undefined
-        ? { max_cost_micro_usdc: request.max_cost_micro_usdc }
-        : {}),
-      ...(request.bucket !== undefined ? { bucket: request.bucket } : {}),
+    const headers: Record<string, string> = {};
+    const trimmedSig = paymentSignature?.trim();
+    if (trimmedSig) {
+      headers["PAYMENT-SIGNATURE"] = trimmedSig;
+    }
+    return this.http.request<CodeExternalFetchResponse>("/v1/code/external-fetch", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider_id: request.provider_id.trim(),
+        method: rawMethod.trim().toUpperCase(),
+        path: request.path,
+        ...(request.query !== undefined ? { query: request.query } : {}),
+        ...(request.body !== undefined ? { body: request.body } : {}),
+        ...(request.headers !== undefined ? { headers: request.headers } : {}),
+        ...(request.max_cost_micro_usdc !== undefined
+          ? { max_cost_micro_usdc: request.max_cost_micro_usdc }
+          : {}),
+        ...(request.bucket !== undefined ? { bucket: request.bucket } : {}),
+        ...(request.idempotency_key !== undefined
+          ? { idempotency_key: request.idempotency_key }
+          : {}),
+      }),
     });
+  }
+
+  /**
+   * Call `externalFetch` and invoke the caller's `signPayment` hook if the gateway returns
+   * `402 payment_required` with a `PAYMENT-REQUIRED` challenge.
+   */
+  async externalFetchAndPay(
+    request: CodeExternalFetchRequest,
+    opts: CodeModeAutoPayOptions,
+  ): Promise<CodeExternalFetchResponse & { payment_signed?: CodeModeSignedPaymentResult }> {
+    try {
+      return await this.externalFetch(request);
+    } catch (err) {
+      if (
+        !(err instanceof SwarmClientError) ||
+        err.status !== 402 ||
+        !err.paymentRequired
+      ) {
+        throw err;
+      }
+      const signed = await opts.signPayment(
+        err.paymentRequired,
+        "codemode.externalFetchAndPay",
+      );
+      const res = await this.externalFetch(request, signed.paymentSignature);
+      return { ...res, payment_signed: signed };
+    }
+  }
+
+  /**
+   * Invoke a registered 3P Streamable HTTP MCP tool (`POST /v1/code/mcp-call`) at exact list price
+   * via Prepaid USDC, or statelessly via inline `PAYMENT-SIGNATURE` (`>=$0.01 + $0.0015`).
+   * Input & output JSON Schemas are validated offline in Rust; faults bill `$0`.
+   */
+  async mcpCall(
+    request: CodeMcpCallRequest,
+    paymentSignature?: string,
+  ): Promise<CodeMcpCallResponse> {
+    if (!request || typeof request.vendor_id !== "string" || request.vendor_id.trim().length === 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.mcpCall",
+        message: "vendor_id must be a non-empty registered 3P MCP vendor ID",
+      });
+    }
+    if (typeof request.tool_name !== "string" || request.tool_name.trim().length === 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.mcpCall",
+        message: "tool_name must be a non-empty registered tool name",
+      });
+    }
+    const headers: Record<string, string> = {};
+    const trimmedSig = paymentSignature?.trim();
+    if (trimmedSig) {
+      headers["PAYMENT-SIGNATURE"] = trimmedSig;
+    }
+    return this.http.request<CodeMcpCallResponse>("/v1/code/mcp-call", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        vendor_id: request.vendor_id.trim(),
+        tool_name: request.tool_name.trim(),
+        arguments: request.arguments ?? {},
+        ...(request.max_cost_micro_usdc !== undefined
+          ? { max_cost_micro_usdc: request.max_cost_micro_usdc }
+          : {}),
+        ...(request.bucket !== undefined ? { bucket: request.bucket } : {}),
+        ...(request.idempotency_key !== undefined
+          ? { idempotency_key: request.idempotency_key }
+          : {}),
+      }),
+    });
+  }
+
+  /**
+   * Call `mcpCall` and invoke the caller's `signPayment` hook on `402 payment_required`.
+   */
+  async mcpCallAndPay(
+    request: CodeMcpCallRequest,
+    opts: CodeModeAutoPayOptions,
+  ): Promise<CodeMcpCallResponse & { payment_signed?: CodeModeSignedPaymentResult }> {
+    try {
+      return await this.mcpCall(request);
+    } catch (err) {
+      if (
+        !(err instanceof SwarmClientError) ||
+        err.status !== 402 ||
+        !err.paymentRequired
+      ) {
+        throw err;
+      }
+      const signed = await opts.signPayment(
+        err.paymentRequired,
+        "codemode.mcpCallAndPay",
+      );
+      const res = await this.mcpCall(request, signed.paymentSignature);
+      return { ...res, payment_signed: signed };
+    }
   }
 }
