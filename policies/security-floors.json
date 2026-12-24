@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "policy": "Timing and protocol safety floors in shillbot-core MUST NOT be relaxed via any mutable runtime flag (such as GlobalState.devnet_enabled). Any devnet-only floor relaxation may ONLY be compiled with #[cfg(feature = \"devnet\")]. Updating any value below requires explicit security review of this manifest.",
+  "shillbot_core_floors": {
+    "MIN_PROTOCOL_FEE_BPS": 100,
+    "MIN_CHALLENGE_BOND_MULTIPLIER": 2,
+    "MIN_ONCHAIN_ACTION_ATTESTATION_DELAY_SECONDS": 60,
+    "MIN_STANDARD_ATTESTATION_DELAY_SECONDS": 3600,
+    "MIN_ONCHAIN_ACTION_CHALLENGE_WINDOW_SECONDS": 900,
+    "MIN_STANDARD_CHALLENGE_WINDOW_SECONDS": 3600,
+    "MIN_VERIFICATION_TIMEOUT_OVERRIDE_SECONDS": 86400,
+    "MIN_RATE_LIMIT_WINDOW_SECONDS": 60,
+    "MIN_DISPUTE_RESOLUTION_WINDOW_SECONDS": 3600
+  },
+  "allow_runtime_devnet_flag_in_timing_validation": false,
+  "require_deposit_stake_trailing_compat": true,
+  "mainnet_shillbot_global_state": {
+    "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+    "global_state_pda": "FV6v93WcTB1G8xS8Z1kATR12oRKyapQ74uuRwmfTqQud",
+    "expected_authority": "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY",
+    "require_devnet_enabled_false": true,
+    "min_global_challenge_window_seconds": 3600,
+    "min_global_attestation_delay_seconds": 3600,
+    "min_global_verification_timeout_seconds": 86400,
+    "min_global_dispute_resolution_window_seconds": 3600
+  }
+}

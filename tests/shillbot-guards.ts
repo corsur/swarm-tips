@@ -354,9 +354,7 @@ describe("shillbot-guards (bankrun, discrete)", () => {
         await setDevnetEnabled(ctx, true);
       }
 
-      // Devnet mode (`devnet_enabled = true`): legacy kind=0 also permitted,
-      // and per-task timing overrides >= 1s are permitted on non-OnChainAction
-      // platforms so devnet E2E never has to wait out mainnet windows.
+      // Devnet mode (`devnet_enabled = true`): legacy kind=0 also permitted.
       const { task } = await createTask(ctx, client, {
         escrowLamports: ESCROW,
         platform: ONCHAIN_ACTION_PLATFORM,
@@ -370,19 +368,39 @@ describe("shillbot-guards (bankrun, discrete)", () => {
       assert.equal(fetched.attestationDelayOverride, 60);
       assert.equal(fetched.challengeWindowOverride, 900);
 
-      const { task: fastDevnetTask } = await createTask(ctx, client, {
-        escrowLamports: ESCROW,
-        platform: 0,
-        verificationKind: 0,
-        requiresApproval: false,
-        attestationDelayOverride: 1,
-        challengeWindowOverride: 1,
-      });
-      const fastFetched = await ctx.rt.program.account.task.fetch(
-        fastDevnetTask
+      // Non-OnChainAction platforms MUST keep the 3600s floor on both overrides
+      // even when `devnet_enabled = true` (never relax timing floors via runtime flag).
+      await expectErr(
+        createTask(ctx, client, {
+          escrowLamports: ESCROW,
+          platform: 0,
+          verificationKind: 0,
+          requiresApproval: false,
+          attestationDelayOverride: 60,
+        }),
+        /TimingOverrideOutOfBounds/
       );
-      assert.equal(fastFetched.attestationDelayOverride, 1);
-      assert.equal(fastFetched.challengeWindowOverride, 1);
+      await expectErr(
+        createTask(ctx, client, {
+          escrowLamports: ESCROW,
+          platform: 0,
+          verificationKind: 0,
+          requiresApproval: false,
+          challengeWindowOverride: 900,
+        }),
+        /TimingOverrideOutOfBounds/
+      );
+      await expectErr(
+        createTask(ctx, client, {
+          escrowLamports: ESCROW,
+          platform: 0,
+          verificationKind: 0,
+          requiresApproval: false,
+          attestationDelayOverride: 1,
+          challengeWindowOverride: 1,
+        }),
+        /TimingOverrideOutOfBounds/
+      );
 
       await expectErr(
         createTask(ctx, client, {

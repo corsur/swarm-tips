@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -37,5 +38,26 @@ jobs:
       - name: Install preflight deps
         run: pnpm install --frozen-lockfile
 
+      - name: Verify live Mainnet Shillbot GlobalState invariants (hard-fail)
+        id: global_state
+        run: node scripts/ops/check-mainnet-global-state.mjs
+
       - name: Run mainnet preflight (no spend, no secrets)
+        id: preflight
         run: pnpm exec tsx scripts/ops/mainnet-smoke.ts
+
+      - name: Open or update mainnet alert issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="[Mainnet Alert] Shillbot GlobalState / Preflight Invariant Failure"
+          EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${TITLE}\" in:title" --json number --jq '.[0].number // empty')"
+          BODY="Daily Mainnet Smoke preflight failed on run ${RUN_URL}. Inspect GlobalState invariants (\`devnet_enabled\`, \`authority\`, \`challenge_window_seconds\`, \`attestation_delay_seconds\`, \`verification_timeout_seconds\`, \`dispute_resolution_window_seconds\`) against \`policies/security-floors.json\`."
+          if [ -n "${EXISTING}" ]; then
+            gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "${BODY}"
+          fi

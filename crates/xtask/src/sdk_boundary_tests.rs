@@ -767,3 +767,146 @@ fn merged_openapi_has_100_percent_summaries_descriptions_and_root_tags() {
         missing.join("\n")
     );
 }
+
+fn extract_rust_fn_body<'a>(src: &'a str, fn_sig_prefix: &str) -> &'a str {
+    let start = src
+        .find(fn_sig_prefix)
+        .unwrap_or_else(|| panic!("missing function `{fn_sig_prefix}`"));
+    let rest = &src[start..];
+    let open_rel = rest
+        .find('{')
+        .unwrap_or_else(|| panic!("missing opening brace for `{fn_sig_prefix}`"));
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_rel) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return &rest[..=idx];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced braces in `{fn_sig_prefix}`");
+}
+
+fn parse_rust_int_const(src: &str, name: &str) -> i64 {
+    let needle = format!("pub const {name}:");
+    let line = src
+        .lines()
+        .find(|l| l.trim_start().starts_with(&needle))
+        .unwrap_or_else(|| panic!("missing `pub const {name}` in crates/shillbot-core/src/lib.rs"));
+    let rhs = line
+        .split_once('=')
+        .map(|(_, r)| r)
+        .unwrap_or_else(|| panic!("malformed const `{name}`: {line}"))
+        .trim()
+        .trim_end_matches(';')
+        .replace('_', "");
+    rhs.parse::<i64>()
+        .unwrap_or_else(|e| panic!("failed to parse `{name}` (`{rhs}`): {e}"))
+}
+
+#[test]
+fn security_floors_manifest_prevents_silent_timing_floor_or_compat_weakening() {
+    let root = repo_root();
+    let manifest_raw = std::fs::read_to_string(root.join("policies/security-floors.json"))
+        .expect("read policies/security-floors.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_raw).expect("parse policies/security-floors.json");
+
+    let shillbot_core_src = std::fs::read_to_string(root.join("crates/shillbot-core/src/lib.rs"))
+        .expect("read crates/shillbot-core/src/lib.rs");
+
+    // 1. Every security floor constant in `crates/shillbot-core/src/lib.rs` must match
+    //    `policies/security-floors.json` exactly so changes require an explicit policy diff.
+    let floors = manifest["shillbot_core_floors"]
+        .as_object()
+        .expect("shillbot_core_floors object");
+    assert!(
+        floors.len() >= 9,
+        "policies/security-floors.json must pin all shillbot-core floor constants"
+    );
+    for (const_name, expected_val) in floors {
+        let expected = expected_val
+            .as_i64()
+            .unwrap_or_else(|| panic!("{const_name} in security-floors.json must be integer"));
+        let actual = parse_rust_int_const(&shillbot_core_src, const_name);
+        assert_eq!(
+            actual, expected,
+            "shillbot-core constant `{const_name}` ({actual}) drifted from policies/security-floors.json ({expected}); update policies/security-floors.json explicitly with security review"
+        );
+    }
+
+    // 2. Runtime `devnet_enabled` MUST NEVER be referenced inside timing-floor validation
+    //    functions unless explicitly opted into in `policies/security-floors.json`
+    //    (floors may only be relaxed via compile-time `#[cfg(feature = "devnet")]`).
+    let allow_runtime_devnet = manifest["allow_runtime_devnet_flag_in_timing_validation"]
+        .as_bool()
+        .expect("allow_runtime_devnet_flag_in_timing_validation bool");
+    if !allow_runtime_devnet {
+        for fn_sig in [
+            "fn min_attestation_delay_for_platform(",
+            "fn min_challenge_window_for_platform(",
+            "fn check_optional_override_bounds(",
+            "pub fn validate_timing_overrides(",
+        ] {
+            let body = extract_rust_fn_body(&shillbot_core_src, fn_sig);
+            assert!(
+                !body.contains("devnet_enabled"),
+                "`{fn_sig}` must NOT reference runtime `devnet_enabled` (use compile-time #[cfg(feature = \"devnet\")] or update policies/security-floors.json with security review)"
+            );
+        }
+    }
+
+    // 3. Property test guard must exist in `crates/shillbot-core/tests/security_floors.rs`.
+    let prop_test =
+        std::fs::read_to_string(root.join("crates/shillbot-core/tests/security_floors.rs"))
+            .expect("read crates/shillbot-core/tests/security_floors.rs");
+    assert!(
+        prop_test.contains("proptest!")
+            && prop_test.contains(
+                "timing_override_floors_are_strictly_invariant_to_runtime_devnet_flag"
+            ),
+        "crates/shillbot-core/tests/security_floors.rs must keep the proptest! devnet_enabled invariance guard"
+    );
+
+    // 4. `coordination-game/deposit_stake.rs` trailing `global_config` backward compatibility
+    //    must stay intact unless explicitly updated in `policies/security-floors.json`.
+    let require_compat = manifest["require_deposit_stake_trailing_compat"]
+        .as_bool()
+        .expect("require_deposit_stake_trailing_compat bool");
+    if require_compat {
+        let deposit_src = std::fs::read_to_string(
+            root.join("programs/coordination-game/src/instructions/deposit_stake.rs"),
+        )
+        .expect("read deposit_stake.rs");
+        let live_stake_body = extract_rust_fn_body(&deposit_src, "pub(crate) fn live_stake(");
+        assert!(
+            live_stake_body.contains("return Ok(DEFAULT_STAKE_LAMPORTS);"),
+            "deposit_stake::live_stake must preserve trailing-account DEFAULT_STAKE_LAMPORTS backward compatibility unless policies/security-floors.json is explicitly updated"
+        );
+        assert!(
+            deposit_src.contains("fn an_old_client_sending_no_global_config_still_deposits("),
+            "deposit_stake.rs must keep the backward-compat unit test `an_old_client_sending_no_global_config_still_deposits`"
+        );
+    }
+
+    // 5. Mainnet GlobalState invariant checker stays wired into both daily mainnet-smoke
+    //    (hard-fail) and shillbot-program deploy-mainnet (warn-only).
+    let smoke_wf = std::fs::read_to_string(root.join(".github/workflows/mainnet-smoke.yml"))
+        .expect("read mainnet-smoke.yml");
+    assert!(
+        smoke_wf.contains("scripts/ops/check-mainnet-global-state.mjs"),
+        "mainnet-smoke.yml must invoke scripts/ops/check-mainnet-global-state.mjs"
+    );
+    let shillbot_wf = std::fs::read_to_string(root.join(".github/workflows/shillbot-program.yml"))
+        .expect("read shillbot-program.yml");
+    assert!(
+        shillbot_wf.contains("scripts/ops/check-mainnet-global-state.mjs --warn-only"),
+        "shillbot-program.yml must invoke scripts/ops/check-mainnet-global-state.mjs --warn-only"
+    );
+}

@@ -11,3 +11,6 @@ warnings = "deny"
 [lints.clippy]
 all = "deny"
 arithmetic_side_effects = "deny"
+
+[dev-dependencies]
+proptest = "1"

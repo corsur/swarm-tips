@@ -38,6 +38,9 @@ export const DEVNET_RPC =
   process.env.RPC_URL ??
   "https://api.devnet.solana.com";
 
+export const DEVNET_GENESIS_HASH =
+  "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+
 /** Load a keypair from ~/.config/solana/<name>.json. */
 export function loadKeypair(name: string): Keypair {
   const path = join(homedir(), ".config/solana", name);
@@ -155,6 +158,11 @@ export interface DevnetHarness {
 
 /** Bootstrap a devnet connection + Program + a SolanaRuntime<Shillbot> adapter. */
 export function connectDevnet(): DevnetHarness {
+  if (/mainnet/i.test(DEVNET_RPC)) {
+    throw new Error(
+      `Refusing connectDevnet() against mainnet-like RPC URL (${DEVNET_RPC})`
+    );
+  }
   const authority = loadKeypair("id.json");
   const attester = loadKeypair("test.json");
   const agent = loadKeypair("shillbot-game-platform-agent.json");
@@ -294,6 +302,12 @@ export async function applyParams(
   h: DevnetHarness,
   p: ParamSnapshot
 ): Promise<void> {
+  const genesisHash = await h.connection.getGenesisHash();
+  if (genesisHash !== DEVNET_GENESIS_HASH) {
+    throw new Error(
+      `Refusing devnet-harness applyParams/updateParams on non-devnet cluster (${genesisHash}; expected devnet ${DEVNET_GENESIS_HASH})`
+    );
+  }
   await h.program.methods
     .updateParams(
       p.protocolFeeBps,
